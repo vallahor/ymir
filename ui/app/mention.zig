@@ -619,7 +619,7 @@ pub const Row = struct {
 pub const ROWS_MAX = @max(PATHS_MAX + WORKERS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
 
 /// Owned display facts of one worker in the current session (value-only, no pointers).
-pub const WorkerEntry = struct {
+pub const SubagentEntry = struct {
     id_bytes: [WORKER_ID_BYTES_MAX]u8 = undefined,
     id_len: u8 = 0,
     title_bytes: [LABEL_BYTES_MAX]u8 = undefined,
@@ -628,34 +628,34 @@ pub const WorkerEntry = struct {
     role_tag_len: u8 = 0,
     role_icon: ymui.command.Icon = .square,
 
-    pub fn id(entry: *const WorkerEntry) []const u8 {
+    pub fn id(entry: *const SubagentEntry) []const u8 {
         return entry.id_bytes[0..entry.id_len];
     }
 
-    pub fn title(entry: *const WorkerEntry) []const u8 {
+    pub fn title(entry: *const SubagentEntry) []const u8 {
         return entry.title_bytes[0..entry.title_len];
     }
 
-    pub fn role_tag(entry: *const WorkerEntry) []const u8 {
+    pub fn role_tag(entry: *const SubagentEntry) []const u8 {
         return entry.role_tag_bytes[0..entry.role_tag_len];
     }
 };
 
 /// Bounded worker snapshot shared by the composer and the `@` popup.
-pub const WorkerRoster = struct {
-    entries: [WORKERS_MAX]WorkerEntry = undefined,
+pub const SubagentRoster = struct {
+    entries: [WORKERS_MAX]SubagentEntry = undefined,
     count: u8 = 0,
 
-    pub fn clear(roster: *WorkerRoster) void {
+    pub fn clear(roster: *SubagentRoster) void {
         roster.count = 0;
     }
 
-    pub fn slice(roster: *const WorkerRoster) []const WorkerEntry {
+    pub fn slice(roster: *const SubagentRoster) []const SubagentEntry {
         return roster.entries[0..roster.count];
     }
 
     pub fn add(
-        roster: *WorkerRoster,
+        roster: *SubagentRoster,
         worker_id: []const u8,
         display_title: []const u8,
         role_tag: []const u8,
@@ -663,7 +663,7 @@ pub const WorkerRoster = struct {
     ) void {
         if (roster.count >= WORKERS_MAX) return;
         if (!is_worker_ref_id(worker_id)) return;
-        var entry: WorkerEntry = .{ .role_icon = role_icon };
+        var entry: SubagentEntry = .{ .role_icon = role_icon };
         @memcpy(entry.id_bytes[0..worker_id.len], worker_id);
         entry.id_len = @intCast(worker_id.len);
         const title_src = if (display_title.len > 0) display_title else "Worker";
@@ -680,8 +680,8 @@ pub const WorkerRoster = struct {
 
     /// Unique worker matching `worker_id`; null when absent or duplicated
     /// (reference: src/gui/app_worker_refs.odin:71-80).
-    pub fn find(roster: *const WorkerRoster, worker_id: []const u8) ?*const WorkerEntry {
-        var found: ?*const WorkerEntry = null;
+    pub fn find(roster: *const SubagentRoster, worker_id: []const u8) ?*const SubagentEntry {
+        var found: ?*const SubagentEntry = null;
         for (roster.entries[0..roster.count]) |*entry| {
             if (!std.mem.eql(u8, entry.id(), worker_id)) continue;
             if (found != null) return null;
@@ -762,7 +762,7 @@ pub const Menu = struct {
     symbols_state: wire.SymbolsState = .hint,
     bind_path: bool = false,
     store: std.ArrayList(u8) = .empty,
-    workers: WorkerRoster = .{},
+    workers: SubagentRoster = .{},
     /// The keys of this frame after a typed character, for `take_pending`.
     pending: [PENDING_MAX]MenuKey = undefined,
     pending_len: u8 = 0,
@@ -1476,7 +1476,7 @@ pub fn is_worker_ref_id(id: []const u8) bool {
     return true;
 }
 
-fn worker_matches(entry: *const WorkerEntry, filter: []const u8, explicit: bool) bool {
+fn worker_matches(entry: *const SubagentEntry, filter: []const u8, explicit: bool) bool {
     if (filter.len == 0) return true;
     if (filter.len > palette_file.FILTER_BYTES_MAX) return false;
     var runs: [palette_file.FILTER_BYTES_MAX]palette_file.Span = undefined;
@@ -1597,7 +1597,7 @@ fn classify_mention_chip(
     text: []const u8,
     m: Mention,
     triggers: *const state.TriggerTable,
-    workers: *const WorkerRoster,
+    workers: *const SubagentRoster,
 ) ?ChipKind {
     const tok = text[m.start..m.end];
     if (worker_chip_id(tok, triggers)) |id| {
@@ -1610,7 +1610,7 @@ fn classify_mention_chip(
     return null;
 }
 
-fn match_worker_ref_at(text: []const u8, at: u32, workers: *const WorkerRoster) ?u32 {
+fn match_worker_ref_at(text: []const u8, at: u32, workers: *const SubagentRoster) ?u32 {
     if (!std.mem.startsWith(u8, text[at..], WORKER_REF_PREFIX)) return null;
     const id_start = at + @as(u32, WORKER_REF_PREFIX.len);
     const window_end = @min(
@@ -1654,7 +1654,7 @@ pub fn scan_inline_chips(
     out: *std.ArrayList(CachedInlineChip),
     text: []const u8,
     triggers: *const state.TriggerTable,
-    workers: *const WorkerRoster,
+    workers: *const SubagentRoster,
 ) Allocator.Error!void {
     out.clearRetainingCapacity();
     const len: u32 = @intCast(text.len);
@@ -1705,7 +1705,7 @@ pub fn scan_inline_chips(
 
 fn inline_chip_context_hash(
     triggers: *const state.TriggerTable,
-    workers: *const WorkerRoster,
+    workers: *const SubagentRoster,
 ) u64 {
     var hasher = std.hash.Wyhash.init(0);
     for (triggers.*) |trigger| {
@@ -1749,7 +1749,7 @@ pub const InlineChipCache = struct {
         gpa: Allocator,
         text: []const u8,
         triggers: *const state.TriggerTable,
-        workers: *const WorkerRoster,
+        workers: *const SubagentRoster,
     ) Allocator.Error!void {
         const len: u32 = @intCast(text.len);
         const txt_hash = std.hash.Wyhash.hash(0, text);
@@ -1810,7 +1810,7 @@ pub fn next_inline_chip(
     text: []const u8,
     from: u32,
     triggers: *const state.TriggerTable,
-    workers: *const WorkerRoster,
+    workers: *const SubagentRoster,
     active_popup_start: ?u32,
     caret: ?u32,
 ) ?InlineChip {
@@ -2685,7 +2685,7 @@ test "mention: Tokens.expand writes ref quote and ref paste matching reference f
 }
 
 test "mention: next_inline_chip classifies file, symbol, and worker chips and skips code/unknown" {
-    var roster: WorkerRoster = .{};
+    var roster: SubagentRoster = .{};
     roster.add("yw_1111111111111111", "NM1 Check", "supervisor", .diamond);
     roster.add("yw_dup1111111111111", "Dup A", "worker", .square);
     roster.add("yw_dup1111111111111", "Dup B", "worker", .square);
@@ -2726,7 +2726,7 @@ test "mention: next_inline_chip classifies file, symbol, and worker chips and sk
 }
 
 test "mention: InlineChipCache matches next_inline_chip and rescans only on version changes" {
-    var roster: WorkerRoster = .{};
+    var roster: SubagentRoster = .{};
     roster.add("yw_1111111111111111", "Worker Alpha", "worker", .bot);
     const text =
         "see @src/main.zig and `@src/ignored.zig` plus @ui/app/mention.zig:next@ " ++

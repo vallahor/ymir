@@ -25,7 +25,7 @@ const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
 const providers_file = @import("settings_providers.zig");
 const plugins_file = @import("settings_plugins.zig");
-const WorkerDiff = @import("WorkerDiff.zig");
+const SubagentDiff = @import("SubagentDiff.zig");
 
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
@@ -75,7 +75,7 @@ pub const SessionPage = struct {
     sessions: []const wire.SessionSummary,
     next: ?[]const u8 = null,
     /// The subagents/list replies; the rosters are built at install, with the dismissals.
-    rosters: [Rosters.OWNERS_MAX][]const wire.WorkerInfo = @splat(&.{}),
+    rosters: [Rosters.OWNERS_MAX][]const wire.SubagentInfo = @splat(&.{}),
     received: [Rosters.OWNERS_MAX]bool = @splat(false),
     partial: bool = false,
 };
@@ -201,7 +201,7 @@ fn left_roster(
     client: *Client,
     arena: Allocator,
     id: []const u8,
-) ymir_client.client.Error!?[]const wire.WorkerInfo {
+) ymir_client.client.Error!?[]const wire.SubagentInfo {
     if (!client.serves(.@"subagents/list")) return null;
     const list = client.call(
         arena,
@@ -215,7 +215,7 @@ fn left_roster(
 }
 
 /// `owner` gets `rows` in place of its old sidebar rows.
-fn replace_roster(app: *App, owner: []const u8, rows: []const wire.WorkerInfo) void {
+fn replace_roster(app: *App, owner: []const u8, rows: []const wire.SubagentInfo) void {
     app.side.background.remove(owner);
     const view = app.view_index(owner);
     const dismissed: *const worker_tabs.Dismissals =
@@ -279,7 +279,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     var method: wire.Method = .@"subagents/list";
     const page = try fetch_rosters(client, arena, first, &method);
     var left: ?[]const u8 = null;
-    var left_rows: ?[]const wire.WorkerInfo = null;
+    var left_rows: ?[]const wire.SubagentInfo = null;
     if (app.current()) |current| {
         left = try arena.dupe(u8, current);
         left_rows = try left_roster(client, arena, current);
@@ -543,7 +543,7 @@ fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8)
     const shown = app.worker_loaded() orelse return;
     if (next) |id| if (std.mem.eql(u8, id, shown)) return;
     const old = try arena.dupe(u8, shown);
-    app.worker_load = .{};
+    app.subagent_load = .{};
     app.worker_timeline.clear();
     app.worker_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
@@ -558,8 +558,8 @@ fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8)
 /// `run`: the worker is a run read from its run folder; no event of it comes on its own.
 fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run: bool) Error!void {
     if (app.worker_loaded()) |shown| {
-        if (std.mem.eql(u8, shown, id) and app.worker_load.state == .ready) {
-            app.worker_load.polled = run;
+        if (std.mem.eql(u8, shown, id) and app.subagent_load.state == .ready) {
+            app.subagent_load.polled = run;
             return;
         }
     }
@@ -585,7 +585,7 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run
     try app.worker_timeline.load(arena, snapshot);
     app.worker_view.reset_content();
     app.set_worker_load(id, .ready);
-    app.worker_load.polled = run;
+    app.subagent_load.polled = run;
     // The recorded diff of a worker tab lists the edits of the timeline just read.
     if (app.diff.pick.recorded()) app.diff_pending = true;
     // A run's session/read finds no session; its own title names it until a live title.
@@ -599,7 +599,7 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run
 /// An event of the worker on screen goes into its own timeline. A gap reads it again.
 fn apply_worker(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     if (event.type == .resync) {
-        app.worker_load.state = .loading;
+        app.subagent_load.state = .loading;
         if (app.intent == .none and app.active_worker_tab() != null) app.intent = .worker_read;
         return .applied;
     }
@@ -692,7 +692,7 @@ fn older_items(
     const id, const timeline, const view = switch (target) {
         .session => .{ app.current() orelse return, &app.timeline, &app.view },
         .worker => blk: {
-            if (app.worker_load.state != .ready) return;
+            if (app.subagent_load.state != .ready) return;
             const loaded = app.worker_loaded() orelse return;
             break :blk .{ loaded, &app.worker_timeline, &app.worker_view };
         },
@@ -830,7 +830,7 @@ fn perform_intent(
             try load_worker(app, client, arena, id, false);
         },
         .worker_poll => {
-            if (app.worker_load.state != .ready) return;
+            if (app.subagent_load.state != .ready) return;
             const id = try arena.dupe(u8, app.worker_loaded() orelse return);
             const params: wire.SubscribeParams = .{
                 .session = id,
@@ -1075,22 +1075,22 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
 
 /// Reads the git counts of the open session's workers for the counts of their sidebar rows:
 /// each read is the worker's Diff view read (`vcs/diff` with the worker), at most
-/// `WorkerDiff.READS_MAX` per call, the most important due worker first. A failed read keeps
+/// `SubagentDiff.READS_MAX` per call, the most important due worker first. A failed read keeps
 /// the last count, pending; only a lost link is an error.
-pub fn poll_worker_diffs(app: *App, client: *Client, arena: Allocator) LinkError!void {
+pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkError!void {
     const session = app.current() orelse return;
     const now_ms = app.wall_ms;
-    var candidates: [WorkerDiff.ENTRIES_MAX]WorkerDiff.Candidate = undefined;
+    var candidates: [SubagentDiff.ENTRIES_MAX]SubagentDiff.Candidate = undefined;
     const roster = app.workers.count;
     for (candidates[0..roster], 0..) |*candidate, index| {
         const i: u32 = @intCast(index);
         const id = app.workers.session_id(i);
         candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], now_ms);
     }
-    var picks: [WorkerDiff.READS_MAX]u32 = undefined;
-    for (app.worker_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {
+    var picks: [SubagentDiff.READS_MAX]u32 = undefined;
+    for (app.subagent_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {
         const candidate = candidates[index];
-        const read: WorkerDiff.Read = read: {
+        const read: SubagentDiff.Read = read: {
             const result = client.call(arena, .@"vcs/diff", .{
                 .session = session,
                 .worker = candidate.id,
@@ -1099,12 +1099,12 @@ pub fn poll_worker_diffs(app: *App, client: *Client, arena: Allocator) LinkError
                 else => break :read .failed,
             };
             if (result.removed) break :read .gone;
-            const counts = WorkerDiff.count_result(arena, result) catch |err| switch (err) {
+            const counts = SubagentDiff.count_result(arena, result) catch |err| switch (err) {
                 error.OutOfMemory, error.TooManyFiles => break :read .failed,
             };
             break :read .{ .counts = counts };
         };
-        app.worker_diff.finish(candidate, now_ms, read);
+        app.subagent_diff.finish(candidate, now_ms, read);
     }
 }
 
@@ -1234,7 +1234,7 @@ fn sync_storage_worktrees(
     const to_clean = app.storage_page.take_cleanup_runs(&cleanup_runs);
     if (to_clean.len > 0) {
         if (client.serves(.@"x-ymir/subagents/cleanup")) {
-            const params: wire.XWorkerCleanupParams = switch (project) {
+            const params: wire.XSubagentCleanupParams = switch (project) {
                 .id => |id| .{ .action = .discard, .runs = to_clean, .project = id },
                 .root => |root| .{ .action = .discard, .runs = to_clean, .root = root },
             };
@@ -1740,7 +1740,7 @@ fn set_worker_model(
     app: *App,
     client: *Client,
     arena: Allocator,
-    pick: palette_file.WorkerPick,
+    pick: palette_file.SubagentPick,
 ) Error!void {
     var params: wire.Params(.@"subagents/set_model") = .{
         .session = try arena.dupe(u8, pick.worker.get()),
@@ -1788,13 +1788,13 @@ fn dispatch_cleanup_request(
     for (0..req.count) |i| {
         runs[i] = try arena.dupe(u8, req.id_at(@intCast(i)));
     }
-    const wire_action: wire.XWorkerCleanupAction = switch (req.action) {
+    const wire_action: wire.XSubagentCleanupAction = switch (req.action) {
         .plan => .plan,
         .keep => .keep,
         .retry => .retry,
         .discard => .discard,
     };
-    const params: wire.XWorkerCleanupParams = switch (project) {
+    const params: wire.XSubagentCleanupParams = switch (project) {
         .id => |id| .{ .action = wire_action, .runs = runs, .project = id },
         .root => |root| .{ .action = wire_action, .runs = runs, .root = root },
     };
@@ -3189,7 +3189,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         };
     }
     if (event.type == .@"subagent.updated") {
-        const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
+        const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse return .ignored;
         app.update_worker(data) catch
             app.composer.set_notice(.info, "Subagent list is partial", .{});
         _ = try app.timeline.apply(scratch, event);

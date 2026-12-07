@@ -525,7 +525,7 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
     if (fixture.disk_free) |free| app.toasts.observe_disk(free);
     const worker = fixture.worker_open orelse return;
-    const index = app.workers.find(worker) orelse return error.UnknownWorker;
+    const index = app.workers.find(worker) orelse return error.UnknownSubagent;
     app.open_worker(@backingInt(index));
     if (fixture.worker_snapshot) |snapshot| {
         try app.worker_timeline.load(arena, snapshot);
@@ -1121,7 +1121,7 @@ fn app_loop(
             if (app.host_status.state != before) pending = .host;
             if (had_host_work and !ymir_app.link.has_pending_work(app)) pending = .intent;
             // New worker counts draw; a worker behind the read budget gets the next poll.
-            if (app.worker_diff.take_redraw()) pending = .intent;
+            if (app.subagent_diff.take_redraw()) pending = .intent;
             // Paths answered by the host: draw again with them.
             if (app.paths.take_changed()) pending = .intent;
             // A started sign-in's page (Settings > Providers) opens in the browser.

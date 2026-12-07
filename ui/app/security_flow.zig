@@ -310,12 +310,12 @@ pub const StartSync = struct {
 
 /// Bounded deduplicated list of seen host project worker directories.
 /// reference: src/gui/app_security.odin:208 (link_workers)
-pub const WorkerDirs = struct {
+pub const SubagentDirs = struct {
     entries: [WORKERS_SEEN_MAX][PATH_BYTES_MAX]u8 = undefined,
     lens: [WORKERS_SEEN_MAX]u16 = @splat(0),
     count: u32 = 0,
 
-    pub fn remember(dirs: *WorkerDirs, path: []const u8) bool {
+    pub fn remember(dirs: *SubagentDirs, path: []const u8) bool {
         if (path.len == 0 or path.len > PATH_BYTES_MAX) return false;
         for (0..dirs.count) |i| {
             if (std.mem.eql(u8, dirs.entries[i][0..dirs.lens[i]], path)) return false;
@@ -327,7 +327,7 @@ pub const WorkerDirs = struct {
         return true;
     }
 
-    pub fn at(dirs: *const WorkerDirs, index: u32) []const u8 {
+    pub fn at(dirs: *const SubagentDirs, index: u32) []const u8 {
         assert(index < dirs.count);
         return dirs.entries[index][0..dirs.lens[index]];
     }
@@ -421,7 +421,7 @@ test "security flow: link_sync_start deduplicates and link_workers tracks unique
     try testing.expect(!sync.needs_sync(.auto, false, 4));
     try testing.expect(sync.needs_sync(.ask, false, 4));
 
-    var dirs: WorkerDirs = .{};
+    var dirs: SubagentDirs = .{};
     try testing.expect(dirs.remember("/p/.ymir/workers"));
     try testing.expect(!dirs.remember("/p/.ymir/workers"));
     try testing.expect(dirs.remember("/q/.ymir/workers"));

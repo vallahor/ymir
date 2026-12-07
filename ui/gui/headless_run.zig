@@ -622,7 +622,7 @@ const Runner = struct {
     resolved_cleanup: std.ArrayList([]const u8) = .empty,
     resumed_workers: std.ArrayList([]const u8) = .empty,
     paused_workers: std.ArrayList([]const u8) = .empty,
-    worker_models: std.ArrayList(WorkerModelOverride) = .empty,
+    worker_models: std.ArrayList(SubagentModelOverride) = .empty,
     project_patch: ?[]const u8 = null,
     files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
@@ -638,7 +638,7 @@ const Runner = struct {
     oracle_owner_len: u8 = 0,
     btw_seq: u32 = 0,
 
-    const WorkerModelOverride = struct {
+    const SubagentModelOverride = struct {
         session: []const u8,
         model: ?[]const u8 = null,
         thinking: ?[]const u8 = null,
@@ -1117,7 +1117,7 @@ const Runner = struct {
         }
     }
 
-    fn apply_worker_overrides(runner: *const Runner, info: wire.WorkerInfo) wire.WorkerInfo {
+    fn apply_worker_overrides(runner: *const Runner, info: wire.SubagentInfo) wire.SubagentInfo {
         var out = info;
         if (string_listed(runner.resolved_cleanup.items, info.session)) {
             out.needs_you = false;
@@ -1152,7 +1152,7 @@ const Runner = struct {
     fn find_worker_session(
         runner: *const Runner,
         id: []const u8,
-    ) ?gui.headless_fixture.WorkerSession {
+    ) ?gui.headless_fixture.SubagentSession {
         const state = if (runner.host_state) |*parsed| &parsed.value else return null;
         for (state.worker_sessions) |ws| {
             if (std.mem.eql(u8, ws.session, id)) return ws;
@@ -1162,8 +1162,8 @@ const Runner = struct {
 
     fn apply_worker_session_settings(
         runner: *Runner,
-        worker: ymir_app.subagent_tabs.Worker,
-        ws: gui.headless_fixture.WorkerSession,
+        worker: ymir_app.subagent_tabs.Subagent,
+        ws: gui.headless_fixture.SubagentSession,
     ) void {
         if (ws.title.len > 0) runner.app.workers.set_name(worker, ws.title);
         runner.app.workers.set_display(worker, .null);
@@ -1186,12 +1186,12 @@ const Runner = struct {
         for (summaries) |summary| {
             for (state.workers_list) |entry| {
                 if (!std.mem.eql(u8, entry.session, summary.id)) continue;
-                const copy = try arena.alloc(wire.WorkerInfo, entry.workers.len);
+                const copy = try arena.alloc(wire.SubagentInfo, entry.workers.len);
                 for (entry.workers, copy) |w, *dst| {
                     dst.* = runner.apply_worker_overrides(w);
                 }
                 rosters.append(summary.id, copy, &.{}) catch |err| switch (err) {
-                    error.InvalidWorker, error.TooManyWorkers => break,
+                    error.InvalidSubagent, error.TooManySubagents => break,
                 };
                 for (copy) |w| {
                     const ws = runner.find_worker_session(w.session) orelse continue;
@@ -1214,7 +1214,7 @@ const Runner = struct {
         const owner = runner.app.btw.parent_of(session_id);
         for (state.workers_list) |entry| {
             if (!std.mem.eql(u8, entry.session, owner)) continue;
-            const copy = try arena.alloc(wire.WorkerInfo, entry.workers.len);
+            const copy = try arena.alloc(wire.SubagentInfo, entry.workers.len);
             for (entry.workers, copy) |w, *dst| {
                 dst.* = runner.apply_worker_overrides(w);
             }
@@ -1273,9 +1273,9 @@ const Runner = struct {
         const worker = app.workers.opened[tab];
         const id = try arena.dupe(u8, app.worker_tab_id(tab));
         if (app.worker_loaded()) |shown| {
-            if (std.mem.eql(u8, shown, id) and app.worker_load.state == .ready) return;
+            if (std.mem.eql(u8, shown, id) and app.subagent_load.state == .ready) return;
         }
-        app.worker_load = .{};
+        app.subagent_load = .{};
         app.worker_timeline.clear();
         app.worker_view.reset();
         const ws = runner.find_worker_session(id) orelse {
@@ -1531,32 +1531,32 @@ const Runner = struct {
     }
 
     /// The scripted host's `vcs/diff` reply of each picked worker, counted as `link.zig`
-    /// `poll_worker_diffs` counts a live one; a worker with no reply reads as failed.
-    fn poll_scripted_worker_diffs(runner: *Runner, arena: Allocator) !void {
+    /// `poll_subagent_diffs` counts a live one; a worker with no reply reads as failed.
+    fn poll_scripted_subagent_diffs(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
-        const WorkerDiff = @FieldType(App, "worker_diff");
+        const SubagentDiff = @FieldType(App, "subagent_diff");
         const roster = app.workers.count;
         if (roster == 0) return;
         const wall_ms = app.wall_ms;
-        var candidates: [WorkerDiff.ENTRIES_MAX]WorkerDiff.Candidate = undefined;
+        var candidates: [SubagentDiff.ENTRIES_MAX]SubagentDiff.Candidate = undefined;
         for (candidates[0..roster], 0..) |*candidate, index| {
             const i: u32 = @intCast(index);
             const id = app.workers.session_id(i);
             candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], wall_ms);
         }
-        var picks: [WorkerDiff.READS_MAX]u32 = undefined;
-        for (app.worker_diff.begin(candidates[0..roster], wall_ms, &picks)) |index| {
+        var picks: [SubagentDiff.READS_MAX]u32 = undefined;
+        for (app.subagent_diff.begin(candidates[0..roster], wall_ms, &picks)) |index| {
             const candidate = candidates[index];
-            const read: WorkerDiff.Read = read: {
+            const read: SubagentDiff.Read = read: {
                 const parsed = runner.host_state orelse break :read .failed;
                 for (parsed.value.worker_diffs) |entry| {
                     if (!std.mem.eql(u8, entry.worker, candidate.id)) continue;
                     if (entry.result.removed) break :read .gone;
-                    break :read .{ .counts = try WorkerDiff.count_result(arena, entry.result) };
+                    break :read .{ .counts = try SubagentDiff.count_result(arena, entry.result) };
                 }
                 break :read .failed;
             };
-            app.worker_diff.finish(candidate, wall_ms, read);
+            app.subagent_diff.finish(candidate, wall_ms, read);
         }
     }
 
@@ -1898,7 +1898,7 @@ const Runner = struct {
             export_request != null or image_opened or storage_changed or
             github_changed or terminal_changed or plan_exported or runner.app.plan.read_pending;
         try runner.perform();
-        return busy or runner.app.worker_diff.take_redraw();
+        return busy or runner.app.subagent_diff.take_redraw();
     }
 
     // Scripts start after the initial attempt, whether it attached or drew an error.
@@ -2597,7 +2597,7 @@ const Runner = struct {
             },
         }
         if (app.plan.take_read()) try runner.apply_scripted_plan(arena);
-        try runner.poll_scripted_worker_diffs(arena);
+        try runner.poll_scripted_subagent_diffs(arena);
     }
 
     /// An armed `agent-fail` refuses this command: the composer shows the error.

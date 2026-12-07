@@ -6,7 +6,7 @@ const worker_activity = @import("subagent_activity.zig");
 const worker_tabs = @import("subagent_tabs.zig");
 
 const Point = ymui.metrics.Point;
-const WorkerKind = worker_activity.WorkerKind;
+const SubagentKind = worker_activity.SubagentKind;
 const RunId = worker_tabs.RunId;
 
 /// Closed set of target menu kinds opened from a sidebar row.
@@ -26,7 +26,7 @@ pub const SideTarget = struct {
     kind: SideTargetKind = .none,
     owner: ?RunId = null,
     id: ?RunId = null,
-    worker_kind: WorkerKind = .ymir,
+    worker_kind: SubagentKind = .ymir,
 
     pub fn owner_id(t: *const SideTarget) []const u8 {
         return if (t.owner) |*id| id.get() else "";
@@ -63,7 +63,7 @@ pub fn ctxm_open_target(
     owner: []const u8,
     kind: SideTargetKind,
     id: []const u8,
-    worker_kind: WorkerKind,
+    worker_kind: SubagentKind,
     at: Point,
 ) void {
     if (kind == .none or owner.len == 0 or id.len == 0) return;
@@ -82,11 +82,11 @@ pub fn ctxm_open_target(
 }
 
 /// Live worker fact used for stable target resolution.
-pub const LiveWorker = struct {
+pub const LiveSubagent = struct {
     id: []const u8,
     name: []const u8 = "",
-    kind: WorkerKind = .ymir,
-    role: worker_activity.WorkerRole = .unknown,
+    kind: SubagentKind = .ymir,
+    role: worker_activity.SubagentRole = .unknown,
     wanted: i32 = 0,
 };
 
@@ -95,13 +95,13 @@ pub const LiveSession = struct {
     id: []const u8,
     is_btw: bool = false,
     oracle_id: []const u8 = "",
-    workers: []const LiveWorker = &.{},
+    workers: []const LiveSubagent = &.{},
 };
 
 pub const ResolvedTarget = struct {
     owner_index: usize,
     worker_index: ?usize = null,
-    worker: ?LiveWorker = null,
+    worker: ?LiveSubagent = null,
 };
 
 /// Resolve stable owner and target IDs against live sessions and workers.
@@ -156,7 +156,7 @@ pub fn side_target_draft_reason(draft: DraftState) []const u8 {
 pub fn side_target_ask_reason(
     target: *const SideTarget,
     draft: DraftState,
-    worker: ?LiveWorker,
+    worker: ?LiveSubagent,
 ) []const u8 {
     const why = side_target_draft_reason(draft);
     if (why.len > 0) return why;
@@ -187,7 +187,7 @@ pub const INSERT_BYTES_MAX = 512;
 /// Format a typed or human-readable target reference for insertion into Main's composer.
 pub fn side_target_reference(
     target: *const SideTarget,
-    worker: ?LiveWorker,
+    worker: ?LiveSubagent,
     buffer: *[REF_BYTES_MAX]u8,
 ) []const u8 {
     if (target.kind == .oracle) {
@@ -306,7 +306,7 @@ test "side_target_clear and ctxm_open_target: manage target identity and clear r
 
 // reference: src/gui/app_sidebar_actions.odin:25
 test "side_target_resolve: matches stable owner and live worker or oracle, ignoring placeholders" {
-    const workers = [_]LiveWorker{
+    const workers = [_]LiveSubagent{
         .{ .id = "yw_one", .name = "lane-1", .kind = .ymir, .wanted = 0 },
         .{ .id = "yw_placeholder", .name = "pending", .kind = .ymir, .wanted = 1 },
     };
@@ -344,7 +344,7 @@ test "side_target_resolve: matches stable owner and live worker or oracle, ignor
 
 // reference: src/gui/app_sidebar_actions.odin:50
 test "side_target_draft_reason, ask_reason, reference, pick, and tip match reference texts" {
-    const workers = [_]LiveWorker{
+    const workers = [_]LiveSubagent{
         .{ .id = "yw_row1", .name = "alpha", .kind = .ymir },
         .{ .id = "sub_99", .name = "helper", .kind = .subagent },
     };

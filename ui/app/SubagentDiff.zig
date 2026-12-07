@@ -8,7 +8,7 @@
 //! - A poll reads at most `READS_MAX` workers: the most important due one first (running or
 //!   cleaning, then ended within `RECENT_MS`, then the rest), then the one that waited longest.
 //! - A gone worktree keeps its last count and is not read again.
-const WorkerDiff = @This();
+const SubagentDiff = @This();
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -116,7 +116,7 @@ redraw: bool = false,
 /// due candidates to read (lowest class first, then the longest waiting), and marks each other
 /// due worker pending.
 pub fn begin(
-    cache: *WorkerDiff,
+    cache: *SubagentDiff,
     candidates: []const Candidate,
     now_ms: i64,
     picks: *[READS_MAX]u32,
@@ -173,7 +173,7 @@ fn listed(candidates: []const Candidate, id: []const u8) ?Candidate {
     return null;
 }
 
-fn find(cache: *const WorkerDiff, id: []const u8) ?u32 {
+fn find(cache: *const SubagentDiff, id: []const u8) ?u32 {
     for (cache.entries[0..cache.count], 0..) |*entry, index| {
         if (std.mem.eql(u8, entry.id.get(), id)) return @intCast(index);
     }
@@ -181,7 +181,7 @@ fn find(cache: *const WorkerDiff, id: []const u8) ?u32 {
 }
 
 /// Never read, or its count is older than its class's refresh; a gone worktree is never due.
-fn due(cache: *const WorkerDiff, candidate: Candidate, now_ms: i64) bool {
+fn due(cache: *const SubagentDiff, candidate: Candidate, now_ms: i64) bool {
     const index = cache.find(candidate.id) orelse return true;
     const entry = &cache.entries[index];
     if (entry.gone) return false;
@@ -189,19 +189,19 @@ fn due(cache: *const WorkerDiff, candidate: Candidate, now_ms: i64) bool {
 }
 
 /// Whether `a` is read before `b`: the lower class, then the one never read or read longest ago.
-fn before(cache: *const WorkerDiff, a: Candidate, b: Candidate) bool {
+fn before(cache: *const SubagentDiff, a: Candidate, b: Candidate) bool {
     if (a.class != b.class) return @backingInt(a.class) < @backingInt(b.class);
     return cache.read_at(a.id) < cache.read_at(b.id);
 }
 
 /// The wall time of the last read of `id`; never read: the earliest.
-fn read_at(cache: *const WorkerDiff, id: []const u8) i64 {
+fn read_at(cache: *const SubagentDiff, id: []const u8) i64 {
     const index = cache.find(id) orelse return std.math.minInt(i64);
     return cache.entries[index].read_at_ms;
 }
 
 /// The read of `candidate` at `now_ms`. A failed read or a gone worktree keeps the last count.
-pub fn finish(cache: *WorkerDiff, candidate: Candidate, now_ms: i64, read: Read) void {
+pub fn finish(cache: *SubagentDiff, candidate: Candidate, now_ms: i64, read: Read) void {
     const index = cache.find(candidate.id) orelse add: {
         assert(cache.count < ENTRIES_MAX);
         cache.entries[cache.count] = .{
@@ -240,7 +240,7 @@ pub fn finish(cache: *WorkerDiff, candidate: Candidate, now_ms: i64, read: Read)
 }
 
 /// True once after a poll changed the rows.
-pub fn take_redraw(cache: *WorkerDiff) bool {
+pub fn take_redraw(cache: *SubagentDiff) bool {
     const redraw = cache.redraw;
     cache.redraw = false;
     return redraw;
@@ -249,7 +249,7 @@ pub fn take_redraw(cache: *WorkerDiff) bool {
 /// The counts of worker `id` for its sidebar row, without the test files when `hide_tests`
 /// (the Diff view's switch); null: no read gave them.
 pub fn shown(
-    cache: *const WorkerDiff,
+    cache: *const SubagentDiff,
     id: []const u8,
     hide_tests: bool,
 ) ?sidebar_detail.DiffCounts {
@@ -320,7 +320,7 @@ fn worker(id: []const u8, class: Class) Candidate {
 const SOME: Counts = .{ .added = 4, .deleted = 2 };
 
 /// One poll at `now_ms`: each picked candidate reads `read`. The number of reads.
-fn poll_once(cache: *WorkerDiff, candidates: []const Candidate, now_ms: i64, read: Read) usize {
+fn poll_once(cache: *SubagentDiff, candidates: []const Candidate, now_ms: i64, read: Read) usize {
     var picks: [READS_MAX]u32 = undefined;
     const picked = cache.begin(candidates, now_ms, &picks);
     for (picked) |index| cache.finish(candidates[index], now_ms, read);
@@ -330,7 +330,7 @@ fn poll_once(cache: *WorkerDiff, candidates: []const Candidate, now_ms: i64, rea
 // no reference test: the old app's sidebar-git-counts lesson names the rule, its test is a
 //   git fixture (see link_test.zig and host_test.zig)
 test "worker diff: a running worker is read before recent and old ones; old ones wait longer" {
-    var cache: WorkerDiff = .{};
+    var cache: SubagentDiff = .{};
     var candidates = [_]Candidate{
         worker("old", .old), worker("recent", .recent), worker("run", .active),
     };
@@ -351,7 +351,7 @@ test "worker diff: a running worker is read before recent and old ones; old ones
 }
 
 test "worker diff: a count stays while the start stays; a late or failed read marks it pending" {
-    var cache: WorkerDiff = .{};
+    var cache: SubagentDiff = .{};
     const ids = [_][]const u8{ "w0", "w1", "w2", "w3" };
     var candidates: [ids.len]Candidate = undefined;
     for (&candidates, ids) |*candidate, id| candidate.* = worker(id, .active);
@@ -387,7 +387,7 @@ test "worker diff: a count stays while the start stays; a late or failed read ma
 }
 
 test "worker diff: a gone worktree keeps its last count and is not read again" {
-    var cache: WorkerDiff = .{};
+    var cache: SubagentDiff = .{};
     const candidates = [_]Candidate{worker("w", .active)};
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = SOME }));
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS + REFRESH_MS, .gone));
@@ -402,7 +402,7 @@ test "worker diff: a gone worktree keeps its last count and is not read again" {
 }
 
 test "worker diff: hide-tests leaves the test files out of the shown count" {
-    var cache: WorkerDiff = .{};
+    var cache: SubagentDiff = .{};
     const candidates = [_]Candidate{worker("w", .active)};
     const counts: Counts = .{ .added = 949, .deleted = 33, .test_added = 9, .test_deleted = 3 };
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = counts }));
@@ -436,7 +436,7 @@ test "worker diff: count_result sums omitted files and splits test counts" {
     try testing.expectEqual(50, counts.test_added);
     try testing.expectEqual(10, counts.test_deleted);
 
-    var cache: WorkerDiff = .{};
+    var cache: SubagentDiff = .{};
     const candidates = [_]Candidate{worker("w", .active)};
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = counts }));
     const no_tests = cache.shown("w", true) orelse return error.TestExpectedCounts;

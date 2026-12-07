@@ -119,7 +119,7 @@ pub const File = struct {
 };
 
 /// Metadata for the active worker worktree diff source (`app_panel.odin:485-550`).
-pub const WorkerContext = struct {
+pub const SubagentContext = struct {
     active: bool = false,
     shared: bool = false,
     removed: bool = false,
@@ -128,16 +128,16 @@ pub const WorkerContext = struct {
     base_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     base_len: u8 = 0,
 
-    pub fn worktree(ctx: *const WorkerContext) []const u8 {
+    pub fn worktree(ctx: *const SubagentContext) []const u8 {
         return ctx.worktree_bytes[0..ctx.worktree_len];
     }
 
-    pub fn base(ctx: *const WorkerContext) []const u8 {
+    pub fn base(ctx: *const SubagentContext) []const u8 {
         return ctx.base_bytes[0..ctx.base_len];
     }
 
     pub fn set(
-        ctx: *WorkerContext,
+        ctx: *SubagentContext,
         active: bool,
         wt: []const u8,
         base_ref: []const u8,
@@ -155,7 +155,7 @@ pub const WorkerContext = struct {
         ctx.base_len = @intCast(blen);
     }
 
-    pub fn clear(ctx: *WorkerContext) void {
+    pub fn clear(ctx: *SubagentContext) void {
         ctx.* = .{};
     }
 };
@@ -408,7 +408,7 @@ pub const DiffView = struct {
     truncated: bool = false,
     error_bytes: [ERROR_BYTES_MAX]u8 = undefined,
     error_len: u16 = 0,
-    worker: WorkerContext = .{},
+    worker: SubagentContext = .{},
     tree: bool = false,
     folded_dirs: [FOLDED_DIRS_MAX]u64 = undefined,
     folded_dirs_len: u8 = 0,

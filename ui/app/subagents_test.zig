@@ -4,9 +4,9 @@ const workers_file = @import("subagents.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
 const io = testing.io;
-const Workers = workers_file.Workers;
+const Subagents = workers_file.Subagents;
 
-fn name_of(w: *const Workers, pick: workers_file.Pick) []const u8 {
+fn name_of(w: *const Subagents, pick: workers_file.Pick) []const u8 {
     return w.profiles.items[pick.index].name;
 }
 
@@ -14,7 +14,7 @@ test "state workers: profiles, scopes and fallbacks" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var w: Workers = .init(gpa);
+    var w: Subagents = .init(gpa);
     defer w.deinit();
     try workers_file.load(&w, io, tmp.dir, workers_file.FILE); // no file: the defaults
     try testing.expectEqual(4, w.profiles.items.len);
@@ -68,7 +68,7 @@ test "state workers: profiles, scopes and fallbacks" {
     // A round trip.
     w.manual = true;
     try testing.expect(workers_file.save(&w, io, tmp.dir));
-    var w2: Workers = .init(gpa);
+    var w2: Subagents = .init(gpa);
     defer w2.deinit();
     try workers_file.load(&w2, io, tmp.dir, workers_file.FILE);
     try testing.expectEqual(4, w2.profiles.items.len);

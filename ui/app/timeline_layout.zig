@@ -346,13 +346,13 @@ pub const UserFoldState = struct {
 };
 
 /// Worker id-to-tab-label mapping entry for `sender_label`.
-pub const WorkerRef = struct {
+pub const SubagentRef = struct {
     id: []const u8,
     label: []const u8,
 };
 
 /// Resolves a mail sender id to a display label ("Main", "Oracle", worker label, or raw id).
-pub fn sender_label(sender: []const u8, workers: []const WorkerRef) []const u8 {
+pub fn sender_label(sender: []const u8, workers: []const SubagentRef) []const u8 {
     if (std.mem.startsWith(u8, sender, "sup:")) return "Main";
     if (std.mem.eql(u8, sender, "oracle")) return "Oracle";
     for (workers) |w| {
@@ -362,7 +362,7 @@ pub fn sender_label(sender: []const u8, workers: []const WorkerRef) []const u8 {
 }
 
 /// Draws the accent "From <sender>" tag over a mail/steer message with a sender id tooltip.
-pub fn draw_mail_tag(ctx: *Context, sender: []const u8, workers: []const WorkerRef) Error!void {
+pub fn draw_mail_tag(ctx: *Context, sender: []const u8, workers: []const SubagentRef) Error!void {
     const name = sender_label(sender, workers);
     var label_buf: [256]u8 = undefined;
     const text = std.fmt.bufPrint(&label_buf, "From {s}", .{name}) catch "From";
@@ -882,7 +882,7 @@ fn nonce_hex(text: []const u8) bool {
     return true;
 }
 
-fn notice_sender_label(sender: []const u8, workers: []const WorkerRef) []const u8 {
+fn notice_sender_label(sender: []const u8, workers: []const SubagentRef) []const u8 {
     if (std.mem.startsWith(u8, sender, "sup:")) return "supervisor";
     if (std.mem.eql(u8, sender, "oracle")) return "oracle";
     for (workers) |w| {
@@ -896,7 +896,7 @@ fn notice_sender_label(sender: []const u8, workers: []const WorkerRef) []const u
 /// reference: ui/gui/testdata/headless/mail_from.txt
 pub fn parse_automatic_notice(
     raw: []const u8,
-    workers: []const WorkerRef,
+    workers: []const SubagentRef,
     header_buf: *[256]u8,
 ) AutoNotice {
     var text = std.mem.trim(u8, raw, " \t\r\n");
@@ -1298,7 +1298,7 @@ test "timeline layout: stepped user message fold state and thresholds" {
 
 // reference: src/gui/app_layout.odin:479 (mail_tag and sender_label)
 test "timeline layout: sender_label and draw_mail_tag" {
-    const workers = [_]WorkerRef{
+    const workers = [_]SubagentRef{
         .{ .id = "w_1", .label = "Fix layout" },
     };
     try std.testing.expectEqualStrings("Main", sender_label("sup:/tmp/s.jsonl", &workers));
@@ -1312,7 +1312,7 @@ test "timeline layout: sender_label and draw_mail_tag" {
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
     defer t.deinit();
     var harness = struct {
-        workers: []const WorkerRef,
+        workers: []const SubagentRef,
         pub fn run(self: *@This(), c: *Context) Error!void {
             try draw_mail_tag(c, "w_1", self.workers);
         }
@@ -1434,7 +1434,7 @@ test "timeline notice: with a nonce an untagged head is quoted text" {
     }
     const end = "[ymir_worker completed #1a2b3c4d] **lexer** (runId `yw_1`, exit 0)\nTokens ready";
     var hbuf: [256]u8 = undefined;
-    const workers = [_]WorkerRef{};
+    const workers = [_]SubagentRef{};
     try std.testing.expect(is_auto_notice(end));
     const parsed = parse_automatic_notice(end, &workers, &hbuf);
     try std.testing.expectEqual(NoticeKind.worker_end, parsed.kind);
@@ -1457,7 +1457,7 @@ test "timeline notice: with a nonce an untagged head is quoted text" {
 
 // reference: src/agent/auto_notice_test.odin:7
 test "timeline layout: automatic notices, error condensation, fold steps and unseen label" {
-    const workers = [_]WorkerRef{.{ .id = "yw_abc", .label = "lexer" }};
+    const workers = [_]SubagentRef{.{ .id = "yw_abc", .label = "lexer" }};
     var hbuf: [256]u8 = undefined;
 
     const m1 = parse_automatic_notice("#35 from yw_abc:\nDone parsing.", &workers, &hbuf);

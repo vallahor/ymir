@@ -1800,7 +1800,7 @@ test "Settings text controls: duplicate the selected profile and stack narrow ch
     try s.settle();
     try s.click("worker_profile_1");
     try s.click("worker_profile_duplicate");
-    const profiles = &s.app.worker_profiles;
+    const profiles = &s.app.subagent_profiles;
     const items = profiles.config.profiles.items;
     try testing.expectEqual(5, items.len);
     try testing.expectEqual(4, @backingInt(profiles.selected));
@@ -2045,36 +2045,36 @@ test "settings nav: caret stays in search and disappears on every page button" {
 // reference: src/gui/app_sidebar_detail.odin:85-86 (THEME.add is the add ink, THEME.del the
 // remove ink): the role dots take the ink tokens, not the diff fills.
 test "settings workers: reviewer and planner dots use ink tokens, not diff fills" {
-    const WorkerProfiles = @import("WorkerProfiles.zig");
-    try testing.expectEqual(ymui.command.ColorToken.danger, WorkerProfiles.role_color(.reviewer));
-    try testing.expectEqual(ymui.command.ColorToken.success, WorkerProfiles.role_color(.planner));
+    const SubagentProfiles = @import("SubagentProfiles.zig");
+    try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.reviewer));
+    try testing.expectEqual(ymui.command.ColorToken.success, SubagentProfiles.role_color(.planner));
 }
 
 // reference: src/gui/app_settings_workers.odin:61 (role_color, model_short, pill_name,
 // quota/cleanup labels, cell_bounds, collect_providers, account_anchor, curve_points).
 test "settings workers: role color, model_short, pill_name, labels, map providers, and curves" {
-    const WorkerProfiles = @import("WorkerProfiles.zig");
+    const SubagentProfiles = @import("SubagentProfiles.zig");
     const workers_model = @import("subagents.zig");
 
     // role_color: distinct tokens per role
-    try testing.expectEqual(ymui.command.ColorToken.accent, WorkerProfiles.role_color(.main));
-    try testing.expectEqual(ymui.command.ColorToken.success, WorkerProfiles.role_color(.worker));
-    try testing.expectEqual(ymui.command.ColorToken.warning, WorkerProfiles.role_color(.scout));
-    try testing.expectEqual(ymui.command.ColorToken.danger, WorkerProfiles.role_color(.oracle));
+    try testing.expectEqual(ymui.command.ColorToken.accent, SubagentProfiles.role_color(.main));
+    try testing.expectEqual(ymui.command.ColorToken.success, SubagentProfiles.role_color(.worker));
+    try testing.expectEqual(ymui.command.ColorToken.warning, SubagentProfiles.role_color(.scout));
+    try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.oracle));
 
     // model_short
-    try testing.expectEqualStrings("Agent's default", WorkerProfiles.model_short(""));
-    try testing.expectEqualStrings("gpt-6", WorkerProfiles.model_short("openai/gpt-6"));
-    try testing.expectEqualStrings("bare-model", WorkerProfiles.model_short("bare-model"));
+    try testing.expectEqualStrings("Agent's default", SubagentProfiles.model_short(""));
+    try testing.expectEqualStrings("gpt-6", SubagentProfiles.model_short("openai/gpt-6"));
+    try testing.expectEqualStrings("bare-model", SubagentProfiles.model_short("bare-model"));
 
     // pill_name: exact 32 codepoints stays intact; 33 codepoints truncates at 31 + ellipsis
-    var pill_buf: [WorkerProfiles.PILL_BYTES_MAX]u8 = undefined;
+    var pill_buf: [SubagentProfiles.PILL_BYTES_MAX]u8 = undefined;
     const exact_32 = "12345678901234567890123456789012";
-    try testing.expectEqualStrings(exact_32, WorkerProfiles.pill_name(&pill_buf, exact_32));
+    try testing.expectEqualStrings(exact_32, SubagentProfiles.pill_name(&pill_buf, exact_32));
     const over_32 = "123456789012345678901234567890123";
     try testing.expectEqualStrings(
         "1234567890123456789012345678901\u{2026}",
-        WorkerProfiles.pill_name(&pill_buf, over_32),
+        SubagentProfiles.pill_name(&pill_buf, over_32),
     );
     // Multi-byte UTF-8 codepoint boundary check: 33 two-byte characters ("é" x 33)
     var utf8_33: [66]u8 = undefined;
@@ -2084,21 +2084,21 @@ test "settings workers: role color, model_short, pill_name, labels, map provider
         if (idx < 31) @memcpy(expected_31[idx * 2 ..][0..2], "é");
     }
     @memcpy(expected_31[62..65], "\u{2026}");
-    const shortened = WorkerProfiles.pill_name(&pill_buf, &utf8_33);
+    const shortened = SubagentProfiles.pill_name(&pill_buf, &utf8_33);
     try testing.expect(std.unicode.utf8ValidateSlice(shortened));
     try testing.expectEqualStrings(&expected_31, shortened);
 
     // quota_label and cleanup_label
     var qbuf: [16]u8 = undefined;
-    try testing.expectEqualStrings("off", WorkerProfiles.quota_label(&qbuf, 0));
-    try testing.expectEqualStrings("80 %", WorkerProfiles.quota_label(&qbuf, 80));
+    try testing.expectEqualStrings("off", SubagentProfiles.quota_label(&qbuf, 0));
+    try testing.expectEqualStrings("80 %", SubagentProfiles.quota_label(&qbuf, 80));
     var cbuf: [24]u8 = undefined;
-    try testing.expectEqualStrings("never", WorkerProfiles.cleanup_label(&cbuf, -1));
-    try testing.expectEqualStrings("right away", WorkerProfiles.cleanup_label(&cbuf, 0));
-    try testing.expectEqualStrings("after 30 s", WorkerProfiles.cleanup_label(&cbuf, 30));
+    try testing.expectEqualStrings("never", SubagentProfiles.cleanup_label(&cbuf, -1));
+    try testing.expectEqualStrings("right away", SubagentProfiles.cleanup_label(&cbuf, 0));
+    try testing.expectEqualStrings("after 30 s", SubagentProfiles.cleanup_label(&cbuf, 30));
 
     // cell_bounds vertical inset
-    const cell = WorkerProfiles.cell_bounds(10, 20, 100, 30, 1.0);
+    const cell = SubagentProfiles.cell_bounds(10, 20, 100, 30, 1.0);
     try testing.expectApproxEqAbs(@as(f32, 10), cell.x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 22), cell.y, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 26), cell.height, 0.01);
@@ -2111,22 +2111,22 @@ test "settings workers: role color, model_short, pill_name, labels, map provider
         .fallback = "anthropic/claude-sonnet",
     });
     profile.routes.set(.scout, .{ .model = "openai/gpt-5-mini" });
-    var prov_buf: [WorkerProfiles.PROVIDERS_MAX][]const u8 = undefined;
-    const prov_count = WorkerProfiles.collect_providers(&profile, &prov_buf);
+    var prov_buf: [SubagentProfiles.PROVIDERS_MAX][]const u8 = undefined;
+    const prov_count = SubagentProfiles.collect_providers(&profile, &prov_buf);
     const provs = prov_buf[0..prov_count];
     try testing.expect(prov_count >= 2);
     try testing.expectEqualStrings("anthropic", provs[0]);
     try testing.expectEqualStrings("openai", provs[1]);
 
     // account_anchor and curve_points
-    const anchor = WorkerProfiles.account_anchor(provs, "openai", 300, 10, 34, 28);
+    const anchor = SubagentProfiles.account_anchor(provs, "openai", 300, 10, 34, 28);
     try testing.expectApproxEqAbs(@as(f32, 300), anchor.x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 10 + 34 + 14), anchor.y, 0.01);
-    const fallback_anchor = WorkerProfiles.account_anchor(provs, "missing", 300, 10, 34, 28);
+    const fallback_anchor = SubagentProfiles.account_anchor(provs, "missing", 300, 10, 34, 28);
     try testing.expectApproxEqAbs(@as(f32, 10 + 14), fallback_anchor.y, 0.01);
 
-    var pts: [WorkerProfiles.CURVE_POINTS]ymui.Canvas.Point = undefined;
-    WorkerProfiles.curve_points(.{ .x = 0, .y = 0 }, .{ .x = 100, .y = 50 }, &pts);
+    var pts: [SubagentProfiles.CURVE_POINTS]ymui.Canvas.Point = undefined;
+    SubagentProfiles.curve_points(.{ .x = 0, .y = 0 }, .{ .x = 100, .y = 50 }, &pts);
     try testing.expectApproxEqAbs(@as(f32, 0), pts[0].x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 100), pts[pts.len - 1].x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 50), pts[pts.len - 1].y, 0.01);
@@ -2164,24 +2164,24 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     // Duplicate -> Rename inline -> Commit with Enter -> Delete with confirmation
     try s.scroll_to("worker_profile_duplicate");
     try s.click("worker_profile_duplicate");
-    try testing.expectEqual(@as(usize, 5), s.app.worker_profiles.config.profiles.items.len);
+    try testing.expectEqual(@as(usize, 5), s.app.subagent_profiles.config.profiles.items.len);
     try s.scroll_to("worker_profile_rename");
     try s.click("worker_profile_rename");
     try testing.expect(s.has("worker_profile_name"));
     try s.renderer.write_text(" Custom");
     try s.press(.enter);
-    try testing.expect(!s.app.worker_profiles.renaming);
+    try testing.expect(!s.app.subagent_profiles.renaming);
     try testing.expect(std.mem.endsWith(
         u8,
-        s.app.worker_profiles.config.profiles.items[4].name,
+        s.app.subagent_profiles.config.profiles.items[4].name,
         " Custom",
     ));
     // Two-click delete confirmation
     try s.scroll_to("worker_profile_delete");
     try s.click("worker_profile_delete");
-    try testing.expect(s.app.worker_profiles.deleting);
+    try testing.expect(s.app.subagent_profiles.deleting);
     try s.click("worker_profile_delete");
-    try testing.expectEqual(@as(usize, 4), s.app.worker_profiles.config.profiles.items.len);
+    try testing.expectEqual(@as(usize, 4), s.app.subagent_profiles.config.profiles.items.len);
 
     // Select profile 0, open route model menu, and pick "Agent's default" via Enter
     try s.scroll_to("worker_profile_0");
@@ -2194,7 +2194,7 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try s.press(.enter);
     try testing.expectEqualStrings(
         "",
-        s.app.worker_profiles.config.profiles.items[0].routes.get(.worker).model,
+        s.app.subagent_profiles.config.profiles.items[0].routes.get(.worker).model,
     );
 
     // Prewalk toggle updates app.prewalk

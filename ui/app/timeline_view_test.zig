@@ -4908,7 +4908,7 @@ const TABLE_WORKERS = "| Worker | Estado | Progresso |\n" ++
     "| HS1 | rodando | Leu `ui/app/timeline_view.zig` e mediu as colunas; " ++
     "nada desde a última mensagem |\n" ++
     "| HS2 | rodando | Adiciona `OverlayBar` ao kit para blocos de código e saída |\n" ++
-    "| W3 | parado | Esperando revisão do lote em `tools/worker_profiles.zig` |\n" ++
+    "| W3 | parado | Esperando revisão do lote em `tools/subagent_profiles.zig` |\n" ++
     "| W4 | rodando | Ainda sem cor no tema Targino; falta medir o contraste |\n" ++
     "| W5 | concluído | Testes verdes, `zig build check -Dgui` passou |\n" ++
     "| W6 | rodando | Move `tools/gate.lua` para Zig, com os passos do gate |\n" ++

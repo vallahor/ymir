@@ -116,7 +116,7 @@ pub const Persistence = struct {
 
     pub fn restore_workers(p: *const Persistence, io: Io, app: *App) Allocator.Error!void {
         const dir = p.directory() orelse return;
-        try workers.load(&app.worker_profiles.config, io, dir, workers.FILE);
+        try workers.load(&app.subagent_profiles.config, io, dir, workers.FILE);
     }
 
     pub fn refresh_storage(io: Io, app: *App, directory_handle: ?Dir) bool {
@@ -202,9 +202,9 @@ pub const Persistence = struct {
         project: []const u8,
     ) void {
         p.save(io, gpa, app, project) catch |err| std.log.warn("GUI state not saved: {t}", .{err});
-        if (app.worker_profiles.changed) {
+        if (app.subagent_profiles.changed) {
             const dir = p.directory() orelse return;
-            if (!workers.save(&app.worker_profiles.config, io, dir)) {
+            if (!workers.save(&app.subagent_profiles.config, io, dir)) {
                 std.log.warn("Worker profiles not saved.", .{});
             }
         }

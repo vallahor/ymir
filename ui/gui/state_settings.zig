@@ -27,7 +27,7 @@ pub const AskMode = enum {
     on,
     prefer,
 };
-pub const QuitWorkers = enum {
+pub const QuitSubagents = enum {
     ask,
     stop,
     keep,
@@ -129,7 +129,7 @@ pub const Settings = struct {
     workers_max: i32 = 4,
     workers_max_session: i32 = 4,
     workers_extra: i32 = 4,
-    quit_workers: QuitWorkers = .ask,
+    quit_workers: QuitSubagents = .ask,
     worker_quota_confirm: i32 = 80,
     workers_cleanup_s: i32 = 10,
     vcs: VcsMode = .auto,

@@ -21,14 +21,14 @@ pub const HOST_BYTES_MAX = 16 << 20;
 
 pub const Error = error{ OutOfMemory, BadMessage, Reply, UnknownMessage, NoSession };
 
-/// One root session's `subagents/list` reply (`wire.WorkersListResult` keyed by session).
-pub const SessionWorkers = struct {
+/// One root session's `subagents/list` reply (`wire.SubagentsListResult` keyed by session).
+pub const SessionSubagents = struct {
     session: []const u8,
-    workers: []const wire.WorkerInfo = &.{},
+    workers: []const wire.SubagentInfo = &.{},
 };
 
 /// One worker session's `session/read` and `subscribe` replay data.
-pub const WorkerSession = struct {
+pub const SubagentSession = struct {
     session: []const u8,
     title: []const u8 = "",
     settings: []const wire.SettingValue = &.{},
@@ -39,7 +39,7 @@ pub const WorkerSession = struct {
 };
 
 /// One worker's `vcs/diff` reply (`wire.VcsDiffResult` keyed by worker session id).
-pub const WorkerDiffReply = struct {
+pub const SubagentDiffReply = struct {
     worker: []const u8,
     result: wire.VcsDiffResult,
 };
@@ -47,11 +47,11 @@ pub const WorkerDiffReply = struct {
 /// Sibling `host.json` beside `--fixture FILE`: scripted replies for worker and planner host
 /// queries, using the wire structs from `server/src/wire/protocol.zig` / `ui/client/wire.zig`.
 pub const HostState = struct {
-    workers_list: []const SessionWorkers = &.{},
+    workers_list: []const SessionSubagents = &.{},
     plan_read: wire.PlanReadResult = .{},
-    worker_sessions: []const WorkerSession = &.{},
-    worker_diffs: []const WorkerDiffReply = &.{},
-    cleanup_plan: []const wire.XWorkerCleanupPlanItem = &.{},
+    worker_sessions: []const SubagentSession = &.{},
+    worker_diffs: []const SubagentDiffReply = &.{},
+    cleanup_plan: []const wire.XSubagentCleanupPlanItem = &.{},
     /// When set, `subagents/set_model` refuses with this error text instead of applying.
     set_model_error: []const u8 = "",
     /// When set, `subagents/resume` refuses with this error text instead of resuming.

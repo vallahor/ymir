@@ -4026,14 +4026,14 @@ fn first_line_len(text: []const u8) u32 {
     return @intCast(std.mem.findScalar(u8, text, '\n') orelse text.len);
 }
 
-pub const WorkerRef = struct {
+pub const SubagentRef = struct {
     index: u32,
     run_id: []const u8,
     agent: []const u8 = "",
     task: []const u8 = "",
 };
 
-fn find_worker(workers: []const WorkerRef, run_id: []const u8) ?WorkerRef {
+fn find_worker(workers: []const SubagentRef, run_id: []const u8) ?SubagentRef {
     if (run_id.len == 0) return null;
     for (workers) |w| {
         if (std.mem.eql(u8, w.run_id, run_id)) return w;
@@ -4076,7 +4076,7 @@ pub const DrawOptions = struct {
     /// Default output wrap setting (`out_wraps`).
     wrap_lines: bool = false,
     /// Optional worker lookup for delegate refs and tool header worker links.
-    workers: []const WorkerRef = &.{},
+    workers: []const SubagentRef = &.{},
     /// The user turned the minimap rail off (Settings, Outline).
     rail_hidden: bool = false,
     /// A fixed time zone offset for the notice times; null: the local offset.
@@ -7914,7 +7914,7 @@ fn draw_line(
             }
         },
         .auto_notice => {
-            var wrefs: [64]timeline_layout.WorkerRef = undefined;
+            var wrefs: [64]timeline_layout.SubagentRef = undefined;
             const wn = @min(draw_options.workers.len, wrefs.len);
             for (draw_options.workers[0..wn], 0..) |w, wi| {
                 const lbl = if (w.agent.len > 0) w.agent else w.run_id;
@@ -8003,7 +8003,7 @@ fn draw_line(
                 }
             },
             .mail => {
-                var wrefs: [64]timeline_layout.WorkerRef = undefined;
+                var wrefs: [64]timeline_layout.SubagentRef = undefined;
                 const wn = @min(draw_options.workers.len, wrefs.len);
                 for (draw_options.workers[0..wn], 0..) |w, wi| {
                     const lbl = if (w.agent.len > 0) w.agent else w.run_id;
@@ -8146,7 +8146,7 @@ fn draw_line(
                 } else raw_subject;
                 // Worker link in tool header (app_tools.odin:445-451, 576-597).
                 const link_who = tool_row.worker_link_name(row.title, row.tool_run, subject);
-                const link_match: ?WorkerRef = if (link_who.len > 0)
+                const link_match: ?SubagentRef = if (link_who.len > 0)
                     find_worker(draw_options.workers, row.tool_run)
                 else
                     null;
