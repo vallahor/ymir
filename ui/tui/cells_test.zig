@@ -40,46 +40,67 @@ fn expect_graphemes(text: []const u8, method: WidthMethod, expected: []const []c
     }
 }
 
-test "tui cells: width, ASCII, wide and combining graphemes" {
-    try expect_graphemes("a日e\u{301}", .grapheme_cluster, &.{ "a", "日", "e\u{301}" }, &.{ 1, 2, 1 });
-    try expect_graphemes("a日e\u{301}", .wcwidth, &.{ "a", "日", "e\u{301}" }, &.{ 1, 2, 1 });
-}
-
-test "tui cells: width, an emoji ZWJ sequence is one wide cluster, or its first emoji for wcwidth" {
+test "tui cells: width classifies ASCII, wide, emoji, VS16, flags, controls and bad UTF-8" {
     const family = "\u{1f469}\u{200d}\u{1f4bb}";
-    try expect_graphemes(family, .grapheme_cluster, &.{family}, &.{2});
-    try expect_graphemes(family, .explicit, &.{family}, &.{2});
-    try expect_graphemes(family, .wcwidth, &.{"\u{1f469}"}, &.{2});
-}
-
-test "tui cells: width, VS16 makes a cluster wide only with mode 2027" {
     const heart = "\u{2764}\u{fe0f}";
-    try expect_graphemes(heart, .grapheme_cluster, &.{heart}, &.{2});
-    try expect_graphemes(heart, .wcwidth, &.{heart}, &.{1});
-}
-
-test "tui cells: width, a flag is one cluster, or its first indicator for wcwidth" {
     const flag = "\u{1f1ef}\u{1f1f5}";
-    try expect_graphemes(flag, .grapheme_cluster, &.{flag}, &.{2});
-    try expect_graphemes(flag, .wcwidth, &.{"\u{1f1ef}"}, &.{2});
-}
-
-test "tui cells: width, a keycap, a skin tone and a tag flag are one wide cluster" {
     const keycap = "1\u{fe0f}\u{20e3}";
-    try expect_graphemes(keycap, .grapheme_cluster, &.{keycap}, &.{2});
     const thumb = "\u{1f44d}\u{1f3fd}";
-    try expect_graphemes(thumb, .grapheme_cluster, &.{thumb}, &.{2});
     const england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
-    try expect_graphemes(england, .grapheme_cluster, &.{england}, &.{2});
     const flags = "\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}";
-    try expect_graphemes(flags, .grapheme_cluster, &.{ flags[0..8], flags[8..] }, &.{ 2, 2 });
-}
-
-test "tui cells: width, controls and lone marks draw nothing; bad UTF-8 is U+FFFD" {
-    try expect_graphemes("a\x1b[31mb\n", .grapheme_cluster, &.{ "a", "[", "3", "1", "m", "b" }, &.{ 1, 1, 1, 1, 1, 1 });
-    try expect_graphemes("\u{301}x", .grapheme_cluster, &.{"x"}, &.{1});
-    try expect_graphemes("\xffz", .grapheme_cluster, &.{ "\u{fffd}", "z" }, &.{ 1, 1 });
-    try expect_graphemes("\x7f\u{85}", .wcwidth, &.{}, &.{});
+    const Case = struct {
+        input: []const u8,
+        method: cells.WidthMethod,
+        out: []const []const u8,
+        widths: []const u2,
+    };
+    const cases = [_]Case{
+        .{
+            .input = "a日e\u{301}",
+            .method = .grapheme_cluster,
+            .out = &.{ "a", "日", "e\u{301}" },
+            .widths = &.{ 1, 2, 1 },
+        },
+        .{
+            .input = "a日e\u{301}",
+            .method = .wcwidth,
+            .out = &.{ "a", "日", "e\u{301}" },
+            .widths = &.{ 1, 2, 1 },
+        },
+        .{ .input = family, .method = .grapheme_cluster, .out = &.{family}, .widths = &.{2} },
+        .{ .input = family, .method = .explicit, .out = &.{family}, .widths = &.{2} },
+        .{ .input = family, .method = .wcwidth, .out = &.{"\u{1f469}"}, .widths = &.{2} },
+        .{ .input = heart, .method = .grapheme_cluster, .out = &.{heart}, .widths = &.{2} },
+        .{ .input = heart, .method = .wcwidth, .out = &.{heart}, .widths = &.{1} },
+        .{ .input = flag, .method = .grapheme_cluster, .out = &.{flag}, .widths = &.{2} },
+        .{ .input = flag, .method = .wcwidth, .out = &.{"\u{1f1ef}"}, .widths = &.{2} },
+        .{ .input = keycap, .method = .grapheme_cluster, .out = &.{keycap}, .widths = &.{2} },
+        .{ .input = thumb, .method = .grapheme_cluster, .out = &.{thumb}, .widths = &.{2} },
+        .{ .input = england, .method = .grapheme_cluster, .out = &.{england}, .widths = &.{2} },
+        .{
+            .input = flags,
+            .method = .grapheme_cluster,
+            .out = &.{ flags[0..8], flags[8..] },
+            .widths = &.{ 2, 2 },
+        },
+        .{
+            .input = "a\x1b[31mb\n",
+            .method = .grapheme_cluster,
+            .out = &.{ "a", "[", "3", "1", "m", "b" },
+            .widths = &.{ 1, 1, 1, 1, 1, 1 },
+        },
+        .{ .input = "\u{301}x", .method = .grapheme_cluster, .out = &.{"x"}, .widths = &.{1} },
+        .{
+            .input = "\xffz",
+            .method = .grapheme_cluster,
+            .out = &.{ "\u{fffd}", "z" },
+            .widths = &.{ 1, 1 },
+        },
+        .{ .input = "\x7f\u{85}", .method = .wcwidth, .out = &.{}, .widths = &.{} },
+    };
+    for (cases) |case| {
+        try expect_graphemes(case.input, case.method, case.out, case.widths);
+    }
 }
 
 test "tui cells: width, a cluster longer than a cell holds becomes a blank of its width" {
@@ -554,12 +575,10 @@ fn wide_and_links(method: WidthMethod) !void {
     try model.frame();
 }
 
-test "tui model: wide graphemes and links, mode 2027 on" {
-    try wide_and_links(.grapheme_cluster);
-}
-
-test "tui model: wide graphemes and links, mode 2027 off" {
-    try wide_and_links(.wcwidth);
+test "tui model: wide graphemes and links with mode 2027 on and off" {
+    for ([_]cells.WidthMethod{ .grapheme_cluster, .wcwidth }) |method| {
+        try wide_and_links(method);
+    }
 }
 
 test "tui model: rule 4 at the clip edge and the last column" {

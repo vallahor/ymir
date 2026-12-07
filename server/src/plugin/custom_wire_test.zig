@@ -202,76 +202,29 @@ fn expect_unsupported(runtime: Runtime) !void {
     try testing.expect(outcome.is_error);
 }
 
-test "custom wire lua: the example registers its provider" {
-    try expect_register(.lua);
-}
-test "custom wire native: the example registers its provider" {
-    try expect_register(.native);
-}
-test "custom wire lua: the request goes to the base with the NDJSON accept header" {
-    try expect_request(.lua);
-}
-test "custom wire native: the request goes to the base with the NDJSON accept header" {
-    try expect_request(.native);
-}
-test "custom wire lua: an unsupported content block fails the request" {
-    try expect_request_refused(.lua);
-}
-test "custom wire native: an unsupported content block fails the request" {
-    try expect_request_refused(.native);
-}
-test "custom wire lua: split NDJSON bytes stream as events" {
-    try expect_stream(.lua, GOOD_EVENTS, &GOOD);
-}
-test "custom wire native: split NDJSON bytes stream as events" {
-    try expect_stream(.native, GOOD_EVENTS, &GOOD);
-}
-test "custom wire lua: an unknown record kind fails" {
-    try expect_failure(.lua, &.{"{\"kind\":\"unknown\"}\n"});
-}
-test "custom wire native: an unknown record kind fails" {
-    try expect_failure(.native, &.{"{\"kind\":\"unknown\"}\n"});
-}
-test "custom wire lua: a negative usage count fails" {
-    try expect_failure(.lua, &.{"{\"kind\":\"usage\",\"input\":-1,\"output\":3}\n"});
-}
-test "custom wire native: a negative usage count fails" {
-    try expect_failure(.native, &.{"{\"kind\":\"usage\",\"input\":-1,\"output\":3}\n"});
-}
-test "custom wire lua: a fractional usage count fails" {
-    try expect_failure(.lua, &.{"{\"kind\":\"usage\",\"input\":1.5,\"output\":3}\n"});
-}
-test "custom wire native: a fractional usage count fails" {
-    try expect_failure(.native, &.{"{\"kind\":\"usage\",\"input\":1.5,\"output\":3}\n"});
-}
-test "custom wire lua: a stream without a terminal record fails" {
-    try expect_failure(.lua, &.{"{\"kind\":\"text\",\"value\":\"a\"}\n"});
-}
-test "custom wire native: a stream without a terminal record fails" {
-    try expect_failure(.native, &.{"{\"kind\":\"text\",\"value\":\"a\"}\n"});
-}
-test "custom wire lua: a record after the terminal record fails" {
-    try expect_failure(.lua, &.{"{\"kind\":\"done\"}\n{\"kind\":\"text\",\"value\":\"a\"}\n"});
-}
-test "custom wire native: a record after the terminal record fails" {
-    try expect_failure(.native, &.{"{\"kind\":\"done\"}\n{\"kind\":\"text\",\"value\":\"a\"}\n"});
-}
-test "custom wire lua: a tool that was not offered fails" {
-    try expect_failure(
-        .lua,
-        &.{"{\"kind\":\"tool\",\"id\":\"c\",\"name\":\"rm\",\"arguments\":{}}\n{\"kind\":\"done" ++
-            "\"}\n"},
-    );
-}
-test "custom wire native: a tool that was not offered fails" {
-    try expect_failure(
-        .native,
-        &.{"{\"kind\":\"tool\",\"id\":\"c\",\"name\":\"rm\",\"arguments\":{}}\n{\"kind\":\"done" ++
-            "\"}\n"},
-    );
-}
-test "custom wire native: provider.custom-wire.response is unsupported" {
+test "custom wire: Lua and native register, build requests, refuse blocks, and stream" {
+    for ([_]Runtime{ .lua, .native }) |runtime| {
+        try expect_register(runtime);
+        try expect_request(runtime);
+        try expect_request_refused(runtime);
+        try expect_stream(runtime, GOOD_EVENTS, &GOOD);
+    }
     try expect_unsupported(.native);
+}
+
+test "custom wire: Lua and native fail closed on invalid records and unoffered tools" {
+    const bad_streams = [_][]const []const u8{
+        &.{"{\"kind\":\"unknown\"}\n"},
+        &.{"{\"kind\":\"usage\",\"input\":-1,\"output\":3}\n"},
+        &.{"{\"kind\":\"usage\",\"input\":1.5,\"output\":3}\n"},
+        &.{"{\"kind\":\"text\",\"value\":\"a\"}\n"},
+        &.{"{\"kind\":\"done\"}\n{\"kind\":\"text\",\"value\":\"a\"}\n"},
+        &.{"{\"kind\":\"tool\",\"id\":\"c\",\"name\":\"rm\",\"arguments\":{}}\n{\"kind\":\"done" ++
+            "\"}\n"},
+    };
+    for ([_]Runtime{ .lua, .native }) |runtime| {
+        for (bad_streams) |chunks| try expect_failure(runtime, chunks);
+    }
 }
 
 /// A plugin that keeps its last input and answers with `output`.

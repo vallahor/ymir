@@ -318,11 +318,8 @@ fn approval_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expectEqualStrings("once", (try screen.decision(intent)).string);
 }
 
-test "app card: an approval traps the keys and y answers once, in cells" {
+test "app card: an approval traps the keys and y answers once, in cells and pixels" {
     try approval_frames(cells, "card_approval_cells.txt");
-}
-
-test "app card: an approval traps the keys and y answers once, in pixels" {
     try approval_frames(pixels, "card_approval_pixels.txt");
 }
 
@@ -366,11 +363,8 @@ fn select_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expect((try screen.decision(cancelled)).object.get("cancelled").?.bool);
 }
 
-test "app card: a select dialog in the flow, 2 picks, Escape cancels, in cells" {
+test "app card: a select dialog in the flow, 2 picks, Escape cancels, in cells and pixels" {
     try select_frames(cells, "card_select_flow_cells.txt");
-}
-
-test "app card: a select dialog in the flow, 2 picks, Escape cancels, in pixels" {
     try select_frames(pixels, "card_select_flow_pixels.txt");
 }
 
@@ -440,11 +434,8 @@ fn palette_frames(
     try testing.expectEqual(chosen, app.take_intent());
 }
 
-test "app slash menu: the rows above the prompt, Manage skills opens the navigation, in cells" {
+test "app slash menu: rows above prompt, Manage skills opens nav, in cells and pixels" {
     try palette_frames(cells, "slash_menu_cells.txt", "palette_values_cells.txt");
-}
-
-test "app slash menu: the rows above the prompt, Manage skills opens the navigation, in pixels" {
     try palette_frames(pixels, "slash_menu_pixels.txt", "palette_values_pixels.txt");
 }
 
@@ -1442,11 +1433,8 @@ fn mention_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expectEqualStrings("see @sr", app.composer.text());
 }
 
-test "app mention: the @ path lists files and Tab picks one, in cells" {
+test "app mention: the @ path lists files and Tab picks one, in cells and pixels" {
     try mention_frames(cells, "mention_cells.txt");
-}
-
-test "app mention: the @ path lists files and Tab picks one, in pixels" {
     try mention_frames(pixels, "mention_pixels.txt");
 }
 
@@ -2370,11 +2358,8 @@ fn shell_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expectEqual(Intent{ .submit = .queue }, app.take_intent());
 }
 
-test "app shell line: !! shows its tag before Enter, in cells" {
+test "app shell line: !! shows its tag before Enter, in cells and pixels" {
     try shell_frames(cells, "shell_cells.txt");
-}
-
-test "app shell line: !! shows its tag before Enter, in pixels" {
     try shell_frames(pixels, "shell_pixels.txt");
 }
 
@@ -2439,11 +2424,8 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expect(screen.ctx.find_tag("spinner") == null);
 }
 
-test "app status: model, mode, tokens, cost; the spinner needs the focus, in cells" {
+test "app status: model, mode, tokens, cost; spinner needs focus, in cells and pixels" {
     try status_frames(cells, "status_running_cells.txt");
-}
-
-test "app status: model, mode, tokens, cost; the spinner needs the focus, in pixels" {
     try status_frames(pixels, "status_running_pixels.txt");
 }
 
