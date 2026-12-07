@@ -394,7 +394,9 @@ fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
 }
 
 fn folded(context: *anyopaque) void {
-    const focus = if (from(context).focus) |*focus| focus else return;
+    const owner = from(context);
+    owner.lesson_hints.on_fold();
+    const focus = if (owner.focus) |*focus| focus else return;
     focus.state.folded();
 }
 
@@ -630,5 +632,69 @@ test "note sources: without coordination no worker counts and no status line" {
     try testing.expectEqualStrings(
         "",
         try agent_sources.vtable.focus(agent_sources.context, testing.allocator, &.{}),
+    );
+}
+
+test "note sources: folded clears lesson hints seen even without focus" {
+    const lesson_mod = @import("../lessons/lesson.zig");
+    const lesson_store = @import("../lessons/store.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" },
+    );
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var clock: FakeClock = .{ .wall = 1767323100000 };
+    var s = try lesson_store.open(db, null, testing.io, top, lesson_mod.DEFAULT_DIR, null);
+    const saved = (try lesson_store.write(arena, &s, .{
+        .topic = "render",
+        .title = "Atlas overflow",
+        .symptom = "quokka renderer glyph atlas overflowed beyond texture bounds",
+        .cause = "the atlas never grows",
+        .fix = "grow the atlas",
+        .cites = &.{"src/a.zig"},
+        .set = .initMany(&.{ .topic, .title, .symptom, .cause, .fix, .cites }),
+    }, clock.wall)).saved;
+
+    // Session without `focus`: folded() must still reset lesson_hints seen state.
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = top },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), db, top),
+    };
+    defer note_sources.deinit();
+    try testing.expect(note_sources.focus == null);
+    const agent_sources = note_sources.sources();
+    const fail_call: notes.Call = .{
+        .name = "bash",
+        .args_json = "{}",
+        .text = "error: quokka renderer glyph atlas overflowed beyond texture\n",
+        .is_error = true,
+    };
+    const want = try Hints.line(arena, saved.id, clock.wall, "Atlas overflow", "grow the atlas");
+    try testing.expectEqualStrings(
+        want,
+        try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
+    );
+    // Repeat before fold does not spam.
+    try testing.expectEqualStrings(
+        "",
+        try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
+    );
+    try testing.expect(note_sources.lesson_hints.loaded);
+    // Context fold resets seen state while keeping signature cache loaded.
+    agent_sources.vtable.folded(agent_sources.context);
+    try testing.expect(note_sources.lesson_hints.loaded);
+    // Same failure after fold resurfaces the lesson.
+    try testing.expectEqualStrings(
+        want,
+        try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
     );
 }

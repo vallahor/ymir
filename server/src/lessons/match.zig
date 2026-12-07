@@ -11,6 +11,10 @@ const search = @import("../search/search.zig");
 
 pub const ERROR_HITS = 5;
 pub const ERROR_FRAC = 0.5;
+/// Lessons surfaced for a single failure at most.
+pub const TOP_N: u32 = 2;
+/// Ranked candidates kept for dedupe, seen and staleness filtering.
+pub const CANDIDATES_MAX: u32 = 16;
 /// Bytes of error lines looked at.
 pub const ERROR_TEXT = 4096;
 /// A text without error lines: its last bytes.
@@ -205,29 +209,103 @@ pub const Match = struct {
     ok: bool,
 };
 
+/// Ranked passing matches ordered best-first, bounded by `CANDIDATES_MAX`.
+pub const TopMatches = struct {
+    items: [CANDIDATES_MAX]Match = undefined,
+    len: u32 = 0,
+
+    pub fn slice(matches: *const TopMatches) []const Match {
+        return matches.items[0..matches.len];
+    }
+};
+
+pub const MatchOptions = struct {
+    /// Maximum ranked matches to keep (capped at `CANDIDATES_MAX`).
+    limit: u32 = TOP_N,
+};
+
+fn error_words(
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error!std.StringHashMapUnmanaged(void) {
+    var have: std.StringHashMapUnmanaged(void) = .empty;
+    for (try search.query_words(arena, try error_text(arena, text))) |word|
+        try have.put(arena, word, {});
+    return have;
+}
+
+fn score_signature(
+    have: *const std.StringHashMapUnmanaged(void),
+    signature: []const []const u8,
+    index: usize,
+) Match {
+    var n: u32 = 0;
+    for (signature) |word| {
+        if (have.contains(word)) n += 1;
+    }
+    const frac = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(signature.len));
+    return .{
+        .best = @intCast(index),
+        .hits = n,
+        .frac = frac,
+        .ok = n >= ERROR_HITS and frac >= ERROR_FRAC,
+    };
+}
+
+fn match_better(candidate: Match, current: Match) bool {
+    return candidate.frac > current.frac or
+        (candidate.frac == current.frac and candidate.hits > current.hits);
+}
+
+fn insert_ranked(out: *TopMatches, limit: u32, candidate: Match) void {
+    if (limit == 0) return;
+    var pos: u32 = out.len;
+    while (pos > 0 and match_better(candidate, out.items[pos - 1])) : (pos -= 1) {}
+    if (pos >= limit) return;
+    const new_len = @min(out.len + 1, limit);
+    var shift = new_len - 1;
+    while (shift > pos) : (shift -= 1) {
+        out.items[shift] = out.items[shift - 1];
+    }
+    out.items[pos] = candidate;
+    out.len = new_len;
+}
+
+/// The best up to `options.limit` (default `TOP_N`, capped at `CANDIDATES_MAX`) matching lessons
+/// above `ERROR_HITS` and `ERROR_FRAC`, ordered best-first.
+pub fn error_matches(
+    arena: Allocator,
+    signatures_of: []const []const []const u8,
+    text: []const u8,
+    options: MatchOptions,
+) Allocator.Error!TopMatches {
+    const limit = @min(options.limit, CANDIDATES_MAX);
+    var out: TopMatches = .{};
+    if (limit == 0 or signatures_of.len == 0) return out;
+    const have = try error_words(arena, text);
+    for (signatures_of, 0..) |signature, i| {
+        if (signature.len == 0) continue;
+        const scored = score_signature(&have, signature, i);
+        if (!scored.ok) continue;
+        insert_ranked(&out, limit, scored);
+    }
+    return out;
+}
+
 /// The lesson whose signature a failure text matches best.
 pub fn error_match(
     arena: Allocator,
     signatures_of: []const []const []const u8,
     text: []const u8,
 ) Allocator.Error!Match {
-    var have: std.StringHashMapUnmanaged(void) = .empty;
-    for (try search.query_words(arena, try error_text(arena, text))) |word|
-        try have.put(arena, word, {});
+    const have = try error_words(arena, text);
     var found: Match = .{ .best = null, .hits = 0, .frac = 0, .ok = false };
     for (signatures_of, 0..) |signature, i| {
         if (signature.len == 0) continue;
-        var n: u32 = 0;
-        for (signature) |word| {
-            if (have.contains(word)) n += 1;
-        }
-        const frac = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(signature.len));
-        const better = found.best == null or frac > found.frac or (frac == found.frac and
-            n > found.hits);
-        if (n > 0 and better)
-            found = .{ .best = @intCast(i), .hits = n, .frac = frac, .ok = false };
+        const scored = score_signature(&have, signature, i);
+        if (scored.hits == 0) continue;
+        if (found.best == null or match_better(scored, found)) found = scored;
     }
-    found.ok = found.best != null and found.hits >= ERROR_HITS and found.frac >= ERROR_FRAC;
     return found;
 }
 
@@ -283,4 +361,46 @@ test "lesson match: the error lines are the lines that say error; else the text'
     const arena = arena_state.allocator();
     try testing.expectEqualStrings("Error: boom\n", try error_text(arena, "a\nError: boom\nb"));
     try testing.expectEqualStrings("all fine", try error_text(arena, "all fine"));
+}
+
+test "lesson match: error_matches ranks passing lessons best-first up to TOP_N and limit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = [_]lesson.Lesson{
+        .{
+            .title = "Partial",
+            .symptom = "alpha bravo charlie delta echo foxtrot golf hotel",
+        },
+        .{
+            .title = "Strong",
+            .symptom = "quokka wombat numbat platypus echidna",
+        },
+        .{
+            .title = "Weak",
+            .symptom = "zephyr nimbus cirrus stratus cumulus",
+        },
+        .{
+            .title = "Medium",
+            .symptom = "cobalt nickel copper silver bronze platinum",
+        },
+    };
+    const sigs = try signatures(arena, &rows);
+    const text =
+        "error: alpha bravo charlie delta echo\n" ++
+        "error: quokka wombat numbat platypus echidna\n" ++
+        "error: cobalt nickel copper silver bronze\n" ++
+        "error: zephyr nimbus\n";
+    // Strong: 5/5 = 1.0, Medium: 5/6 = 0.833, Partial: 5/8 = 0.625, Weak: 2/5 (fails threshold).
+    const top2 = try error_matches(arena, sigs, text, .{});
+    try testing.expectEqual(TOP_N, top2.len);
+    try testing.expectEqual(1, top2.slice()[0].best.?);
+    try testing.expectEqual(3, top2.slice()[1].best.?);
+    try testing.expect(top2.slice()[0].ok and top2.slice()[1].ok);
+
+    const all = try error_matches(arena, sigs, text, .{ .limit = CANDIDATES_MAX });
+    try testing.expectEqual(3, all.len);
+    try testing.expectEqual(1, all.slice()[0].best.?);
+    try testing.expectEqual(3, all.slice()[1].best.?);
+    try testing.expectEqual(0, all.slice()[2].best.?);
 }
