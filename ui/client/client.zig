@@ -100,6 +100,7 @@ pub const ServerRequest = struct {
 pub const Message = union(enum) {
     event: wire.Event,
     request: ServerRequest,
+    host_closing: wire.XHostClosingParams,
     /// A notification, a server request or an event type this client does not know: its
     /// method or its event type. A client ignores it.
     unknown: []const u8,
@@ -481,7 +482,7 @@ pub const Client = struct {
                     subscription.delivered_seq = seq;
                 }
             },
-            .request, .unknown => {},
+            .request, .host_closing, .unknown => {},
         }
         return message;
     }
@@ -829,6 +830,18 @@ pub fn decode_message(arena: Allocator, line: []const u8) error{ OutOfMemory, Ba
             };
             return .{ .request = .{ .id = id, .method = method, .request = request } };
         },
+        .@"x-ymir/host/closing" => {
+            const closing = std.json.parseFromValueLeaky(
+                wire.XHostClosingParams,
+                arena,
+                notification.params,
+                DECODE,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadMessage,
+            };
+            return .{ .host_closing = closing };
+        },
     }
 }
 
@@ -860,6 +873,16 @@ test "client: decode a reply, an event, an unknown event type and a server reque
     try std.testing.expectEqual(2, request.request.request.available_decisions.len);
 
     try std.testing.expectError(error.BadMessage, decode_message(arena, "not json"));
+    const closing = (try decode_message(arena,
+        \\{"jsonrpc":"2.0","method":"x-ymir/host/closing","params":{"close_clients":true}}
+    )).?;
+    try std.testing.expect(closing.host_closing.close_clients);
+
+    const closing_keep = (try decode_message(arena,
+        \\{"jsonrpc":"2.0","method":"x-ymir/host/closing","params":{}}
+    )).?;
+    try std.testing.expect(!closing_keep.host_closing.close_clients);
+
     try std.testing.expectError(error.BadMessage, decode_message(arena,
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.completed","at":"t","data":{},"seq":"x"}}
     ));

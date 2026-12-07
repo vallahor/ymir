@@ -135,9 +135,11 @@ full gate does not hold the merge (user decision 2026-12-03,
   printed by `zig build verify_table -Dbase=<base>`).
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. Every speed claim requires a
   `ReleaseFast` measurement.
-- Gate and preview builds ([docs/gate.md](gate.md)):
+- Gate and restart builds ([docs/gate.md](gate.md)):
   - `zig build gate -- REV` runs the gate in a clean clone and writes `.ymir/local/runs/gate-SHA/`.
-  - `zig build preview` builds a `ReleaseFast` GUI binary of `HEAD`.
+  - `zig build restart` builds `main` (reusing `DIR/release-SHA` if present), updates `DIR/current`,
+    and restarts the host and GUI (`-Dbuild_only` builds without restarting; `zig build stop` stops
+    the running host and GUI).
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip
   that passes receives the tag `green/<sha>`; preview builds and restarts use the last green tip
   only. A gate failure gets a fix lane immediately while other lanes continue.

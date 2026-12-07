@@ -47,6 +47,7 @@ pub const Method = struct {
 const mutating: Flags = .{ .mutating = true };
 const experimental: Flags = .{ .experimental = true };
 const notification: Flags = .{ .notification = true };
+const notification_experimental: Flags = .{ .notification = true, .experimental = true };
 const mutating_experimental: Flags = .{ .mutating = true, .experimental = true };
 
 fn entry(name: []const u8, level: Level, side: Side, flags: Flags, served: Served) Method {
@@ -163,6 +164,8 @@ pub const table = [_]Method{
     entry("x-ymir/session/untrash", .admin, .client, experimental, .host),
     entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
     entry("x-ymir/host/summary", .view, .client, experimental, .host),
+    entry("x-ymir/host/shutdown", .admin, .client, experimental, .host),
+    entry("x-ymir/host/closing", .view, .server, notification_experimental, .none),
     entry("x-ymir/subagents/cleanup", .admin, .client, experimental, .host),
     // Settings > Workers: the runs at once of every project's scheduler (kv `limits`).
     entry("x-ymir/subagents/limits", .admin, .client, experimental, .host),
@@ -235,8 +238,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 98: 102 minus x-ymir/net/{list,get,edit,control}.
-    try testing.expectEqual(@as(usize, 98), table.len);
+    // 100: 98 plus x-ymir/host/{shutdown,closing}.
+    try testing.expectEqual(@as(usize, 100), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -251,7 +254,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 72), advertised.len);
+    try testing.expectEqual(@as(usize, 73), advertised.len);
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",
@@ -268,6 +271,15 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("x-ymir/sessions/open").?).served);
     try testing.expectEqual(Level.view, get(find("x-ymir/host/summary").?).level);
     try testing.expectEqual(Served.host, get(find("x-ymir/host/summary").?).served);
+    const host_shutdown = get(find("x-ymir/host/shutdown").?);
+    try testing.expectEqual(Level.admin, host_shutdown.level);
+    try testing.expect(host_shutdown.flags.experimental);
+    try testing.expectEqual(Served.host, host_shutdown.served);
+    const host_closing = get(find("x-ymir/host/closing").?);
+    try testing.expectEqual(Side.server, host_closing.side);
+    try testing.expect(host_closing.flags.notification);
+    try testing.expect(host_closing.flags.experimental);
+    try testing.expectEqual(Served.none, host_closing.served);
     for ([_][]const u8{
         "x-ymir/net/list",
         "x-ymir/net/get",

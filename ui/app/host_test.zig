@@ -181,7 +181,7 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
                 ended = true;
                 break;
             },
-            .request, .unknown => {},
+            .request, .host_closing, .unknown => {},
         }
     }
     try testing.expect(ended);
@@ -298,7 +298,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
                 ended = true;
                 break;
             },
-            .request, .unknown => {},
+            .request, .host_closing, .unknown => {},
         }
     }
     try testing.expect(ended);
@@ -1280,9 +1280,26 @@ test "app: a real host: running codemode carries lua_display before item.complet
                     break;
                 }
             },
-            .request, .unknown => {},
+            .request, .host_closing, .unknown => {},
         }
     }
     try testing.expect(saw_running_display);
     try testing.expect(saw_completed);
+}
+
+test "link: host_closing with close_clients sets quit_dialog.go" {
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+
+    try testing.expect(!app.quit_dialog.go);
+    try testing.expectEqual(
+        ymir_client.timeline.Change.ignored,
+        try link.apply(&app, testing.allocator, .{ .host_closing = .{ .close_clients = false } }),
+    );
+    try testing.expect(!app.quit_dialog.go);
+    try testing.expectEqual(
+        ymir_client.timeline.Change.applied,
+        try link.apply(&app, testing.allocator, .{ .host_closing = .{ .close_clients = true } }),
+    );
+    try testing.expect(app.quit_dialog.go);
 }

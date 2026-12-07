@@ -27,7 +27,7 @@ Options of the three steps:
 | `-Drelease_gui_debug` | a tester release with an unstripped Debug GUI; the name ends in `-debug` |
 | `-Drelease_debug` | builds Debug: a check of the steps, never a release |
 
-A preview build of HEAD for a test before a release: `zig build preview` ([gate.md](gate.md#the-preview-build)).
+To build and restart `main` (or another revision) before a release: `zig build restart` (`-Dbuild_only` to build without restarting; [gate.md](gate.md#restart-and-build)).
 
 ## The files
 

@@ -160,6 +160,7 @@ pub const Method = enum {
     @"x-ymir/session/untrash",
     @"x-ymir/sessions/open",
     @"x-ymir/host/summary",
+    @"x-ymir/host/shutdown",
     @"x-ymir/subagents/cleanup",
     @"x-ymir/subagents/limits",
     @"x-ymir/worktree/create",
@@ -167,7 +168,12 @@ pub const Method = enum {
 };
 
 /// The methods the server sends to this client.
-pub const ServerMethod = enum { event, @"request/approval", @"request/dialog" };
+pub const ServerMethod = enum {
+    event,
+    @"request/approval",
+    @"request/dialog",
+    @"x-ymir/host/closing",
+};
 
 // Model
 
@@ -1257,6 +1263,18 @@ pub const XHostSummaryResult = struct {
     reclaimable_bytes: i64 = 0,
 };
 
+pub const XHostShutdownParams = struct {
+    close_clients: bool = false,
+};
+
+pub const XHostShutdownResult = struct {
+    ok: bool = false,
+};
+
+pub const XHostClosingParams = struct {
+    close_clients: bool = false,
+};
+
 pub const XWorkerCleanupAction = enum(u8) { plan, keep, retry, discard };
 
 pub const XWorkerCleanupParams = struct {
@@ -1413,6 +1431,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/session/untrash" => XSessionUntrashParams,
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
+        .@"x-ymir/host/shutdown" => XHostShutdownParams,
         .@"x-ymir/subagents/cleanup" => XWorkerCleanupParams,
         .@"x-ymir/subagents/limits" => XWorkerLimitsParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
@@ -1479,6 +1498,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/session/untrash" => XSessionUntrashResult,
         .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
+        .@"x-ymir/host/shutdown" => XHostShutdownResult,
         .@"x-ymir/subagents/cleanup" => XWorkerCleanupResult,
         .@"x-ymir/subagents/limits" => Empty,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,

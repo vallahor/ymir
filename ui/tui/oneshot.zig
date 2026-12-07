@@ -776,7 +776,7 @@ fn read_messages(
         const event = switch (message) {
             .event => |event| event,
             // An approval or a dialog also comes as `request.opened`: it is answered there.
-            .request, .unknown => continue,
+            .request, .host_closing, .unknown => continue,
         };
         if (!std.mem.eql(u8, event.session, state.session)) continue;
         const request = try take_event(state, arena, format, out, event) orelse continue;

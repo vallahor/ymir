@@ -1,7 +1,8 @@
-# Gate and preview builds
+# Gate and restart builds
 
-Two `zig build` steps run the integration gate and make a preview build. They need Zig 0.17.1 and git, and no
-script: they work the same on macOS, Linux and Windows. Run them from a checkout.
+The `zig build` steps below run the integration gate, build and restart the app on `main`, and stop the running
+host. They need Zig 0.17.1 and git, and no shell script: they work the same on macOS, Linux and Windows. Run them
+from any checkout or worktree.
 
 ## The gate
 
@@ -50,7 +51,7 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 | Option | Effect |
 |---|---|
 | `-Dgate_steps=fmt,doc_check` | runs only these steps (names from the list above; default: all) |
-| `-Dgate_fff=LIB` | the fff library. Default: `YMIR_FFF_LIB`, else `ymir-gate/current/libfff_c.*` in the user cache folder (the preview build below makes it) |
+| `-Dgate_fff=LIB` | the fff library. Default: `YMIR_FFF_LIB`, else `ymir-gate/current/libfff_c.*` in the user cache folder (`zig build restart` below makes it) |
 | `-Dgate_out=DIR` | the folder of `gate-SHA` (default `.ymir/local/runs` in the checkout) |
 | `-Dgate_path=DIRS` | folders put first on `PATH`. Default on macOS: `/opt/homebrew/bin` when it exists, for `rg` |
 | `-Dgate_jobs=N` | `-jN` of each build (default 2) |
@@ -58,21 +59,29 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 | `-Dgate_tag` | tags REV `green/SHA` when every default step passes (local, no push) |
 | `-Dgate_keep` | keeps the clone folder and prints its path |
 
-## The preview build
+## Restart and build
 
-`zig build preview [-Dpreview_out=DIR] [-Dpreview_restart] [-- REV]` builds REV (default `HEAD`) with ReleaseFast
-and the GUI, for a test of the app before a release. The program is `tools/gate/preview.zig`.
+`zig build restart [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
+builds REV (default `main`, falling back to `HEAD` when no `main` ref exists) with ReleaseFast and the GUI,
+updates `DIR/current`, and restarts the host and GUI. `zig build stop [-Dstate=DIR]` stops the running host and
+connected GUI windows cleanly. The program is `tools/gate/restart.zig`.
 
-1. It makes a shared clone of REV in a new folder in DIR, runs `zig build --fetch` there, then
-   `zig build install gui -Doptimize=ReleaseFast -Dgui -p DIR/release-SHA -j2`.
-2. Each file of `DIR/release-SHA/bin` (`ymir`, `ymir-server`, the other binaries and the fff library of the release
-   package) gets a hard link in `DIR/release-SHA`, or a copy when the file system has no hard links.
-3. `DIR/current` names `DIR/release-SHA`: a symbolic link that one rename replaces, or on Windows a folder with
-   copies of the files.
-4. On POSIX, it atomically writes an executable `DIR/restart.command` pointing at `DIR/current`, so restarts use
-   one permanent launcher without manual edits. With `-Dpreview_restart` on macOS, it opens `DIR/restart.command`
-   in Terminal after updating `DIR/current`.
-5. It removes the clone.
+1. If `DIR/release-SHA` already contains both `ymir-server` and `ymir` (and `-Drebuild` is not set), it reuses
+   that folder without cloning or compiling.
+2. Otherwise it makes a shared clone of REV in a new folder in DIR, runs `zig build --fetch` there, then builds
+   `zig build install gui -Doptimize=ReleaseFast -Dgui -p DIR/release-SHA.building -j2`, hard-links (or copies)
+   each file of `bin/` beside the release folder, atomically renames `DIR/release-SHA.building` to
+   `DIR/release-SHA`, and removes the clone.
+3. With `-Dbuild_only`, it points `DIR/current` at `DIR/release-SHA` (an atomic symlink rename on POSIX, or folder
+   copies on Windows) and exits without touching any running host or GUI.
+4. Without `-Dbuild_only`, it hands off the restart to a detached child of the same binary so stopping the old host
+   and GUI survives even when invoked from inside ymir:
+   - stops the running host and connected GUI windows for the state folder via `x-ymir/host/shutdown`
+     (`close_clients: true`), falling back to the kernel-verified peer PID for older hosts;
+   - updates `DIR/current` to `DIR/release-SHA`;
+   - starts `DIR/current/ymir-server --host` detached and waits for its `ready` line;
+   - starts `DIR/current/ymir` detached.
 
-Default DIR: `ymir-gate` in the user cache folder, where the gate takes its fff library. `-Dpreview_jobs=N` sets
-`-jN` (default 2).
+Default DIR: `ymir-gate` in the user cache folder, where the gate takes its fff library. `-Drestart_jobs=N` sets
+`-jN` (default 2). `-Dstate=DIR` overrides `YMIR_STATE_DIR` (default `~/.ymir` on POSIX, `%LOCALAPPDATA%\ymir` on
+Windows).

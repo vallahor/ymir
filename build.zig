@@ -429,25 +429,46 @@ pub fn build(b: *std.Build) void {
     const triage_desc = "Triage a failed gate folder into triage.txt and triage.json " ++
         "(DIR after --)";
     b.step("gate_triage", triage_desc).dependOn(&gate_triage.step);
-    // `zig build preview [-Dpreview_out=DIR] [-Dpreview_restart] [-- REV]`: a ReleaseFast GUI
-    // build of REV (default HEAD) in DIR/release-SHA and DIR/current (docs/gate.md,
-    // tools/gate/preview.zig).
-    const preview = gate_run(b, "preview");
-    preview.addArgs(&.{ "--zig", b.graph.zig_exe });
-    const preview_out = b.option([]const u8, "preview_out", "Preview: the output folder " ++
+    // `zig build restart [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N]
+    // [-Dstate=DIR] [-- REV]` and `zig build stop [-Dstate=DIR]` (docs/gate.md,
+    // tools/gate/restart.zig).
+    const restart_out = b.option([]const u8, "restart_out", "Restart: the output folder " ++
         "(default: ymir-gate in the user cache folder)");
-    if (preview_out) |out| preview.addArgs(&.{ "--out", out });
-    const preview_jobs = b.option(u16, "preview_jobs", "Preview: -jN of the build (default 2)");
-    preview.addArgs(&.{ "--jobs", b.fmt("{d}", .{preview_jobs orelse 2}) });
-    const preview_restart = b.option(
+    const restart_jobs = b.option(u16, "restart_jobs", "Restart: -jN of the build (default 2)");
+    const restart_state = b.option(
+        []const u8,
+        "state",
+        "Restart/stop: override the ymir state folder",
+    );
+    const build_only = b.option(
         bool,
-        "preview_restart",
-        "Preview: open DIR/restart.command after updating DIR/current",
+        "build_only",
+        "Restart: build REV and update DIR/current without stopping or starting host/GUI",
     ) orelse false;
-    if (preview_restart) preview.addArg("--restart");
-    preview.addPassthruArgs();
-    b.step("preview", "Build REV (default HEAD) with ReleaseFast and the GUI into DIR/release-SHA")
-        .dependOn(&preview.step);
+    const rebuild = b.option(
+        bool,
+        "rebuild",
+        "Restart: rebuild REV even when DIR/release-SHA already exists",
+    ) orelse false;
+
+    const restart = gate_run(b, "restart");
+    restart.addArgs(&.{ "--zig", b.graph.zig_exe });
+    if (restart_out) |out| restart.addArgs(&.{ "--out", out });
+    restart.addArgs(&.{ "--jobs", b.fmt("{d}", .{restart_jobs orelse 2}) });
+    if (restart_state) |state| restart.addArgs(&.{ "--state", state });
+    if (build_only) restart.addArg("--build-only");
+    if (rebuild) restart.addArg("--rebuild");
+    restart.addPassthruArgs();
+    b.step(
+        "restart",
+        "Build REV (default main) if needed, update DIR/current and restart host + GUI",
+    ).dependOn(&restart.step);
+
+    const stop = gate_run(b, "restart");
+    stop.addArg("--stop-only");
+    if (restart_state) |state| stop.addArgs(&.{ "--state", state });
+    b.step("stop", "Stop the running ymir host and connected GUI windows cleanly")
+        .dependOn(&stop.step);
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = gate_run(b, "smoke");
@@ -1749,7 +1770,7 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "headless_check",
     "gate",
     "triage",
-    "preview",
+    "restart",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1766,6 +1787,37 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .target = b.graph.host,
             .optimize = .Debug,
         }));
+    }
+    if (std.mem.eql(u8, name, "restart")) {
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        const host_safe_root = b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        });
+        const restart_client = b.createModule(.{
+            .root_source_file = b.path("ui/client/root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "safe_root", .module = host_safe_root }},
+        });
+        const client_test_opts = b.addOptions();
+        client_test_opts.addOption([]const u8, "ymir_server", "");
+        restart_client.addOptions("test_options", client_test_opts);
+        const client_build_opts = b.addOptions();
+        client_build_opts.addOption([]const u8, "build_id", "dev");
+        client_build_opts.addOption([]const u8, "version", "dev");
+        const wire_hash = std.hash.Fnv1a_64.hash(@embedFile("docs/api/schema-v1.json"));
+        client_build_opts.addOption([]const u8, "wire_id", b.fmt("{x:0>16}", .{wire_hash}));
+        restart_client.addOptions("build_options", client_build_opts);
+        module.addImport("ymir_client", restart_client);
+        module.link_libc = true;
     }
     const smoke = std.mem.eql(u8, name, "smoke");
     const headless = std.mem.eql(u8, name, "headless_check");

@@ -12,7 +12,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
 - `docs/development.md`: full coding, handoff, review, build, gate, and worktree/cache reference.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
-- `docs/gate.md`: `zig build gate` and `zig build preview` steps.
+- `docs/gate.md`: `zig build gate`, `zig build restart`, and `zig build stop` steps.
 - `docs/lessons/decisions/`: recorded user decisions (read titles and cite before picking a
   backend, default, or wording; also query `lessons{}`).
 

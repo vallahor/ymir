@@ -2281,6 +2281,18 @@ pub const XHostSummaryResult = struct {
     };
 };
 
+pub const XHostShutdownParams = struct {
+    close_clients: bool = false,
+};
+
+pub const XHostShutdownResult = struct {
+    ok: bool = true,
+};
+
+pub const XHostClosingParams = struct {
+    close_clients: bool = false,
+};
+
 pub const XWorkerCleanupAction = enum { plan, keep, retry, discard };
 
 pub const XWorkerCleanupParams = struct {
@@ -2460,6 +2472,8 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/session/untrash", XSessionUntrashParams, XSessionUntrashResult),
     types("x-ymir/sessions/open", XOpenSessionsParams, XOpenSessionsResult),
     types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
+    types("x-ymir/host/shutdown", XHostShutdownParams, XHostShutdownResult),
+    types("x-ymir/host/closing", XHostClosingParams, null),
     types("x-ymir/subagents/cleanup", XWorkerCleanupParams, XWorkerCleanupResult),
     types("x-ymir/subagents/limits", XWorkerLimitsParams, Empty),
     types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),

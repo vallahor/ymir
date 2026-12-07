@@ -244,7 +244,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
         const message = (try client.poll_message(arena)) orelse return changed;
         const update = switch (message) {
             .event => |update| update,
-            .request, .unknown => continue,
+            .request, .host_closing, .unknown => continue,
         };
         if (!std.mem.eql(u8, update.session, app.session())) continue;
         if (update.seq) |seq| if (seq <= app.timeline.last_seq) continue;

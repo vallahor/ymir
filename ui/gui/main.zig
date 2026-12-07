@@ -1144,6 +1144,7 @@ fn app_loop(
         try floats.sync(app.gpa, renderer.io, app);
         app.toasts.live_ms = renderer.now_ms();
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
+        if (app.quit_dialog.go) break;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
         if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
             .folder = folder,

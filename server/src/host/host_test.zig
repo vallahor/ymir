@@ -5836,3 +5836,92 @@ test "host: session/items serves a worker run folder before a cursor" {
     try testing.expect(std.mem.find(u8, page, "\"Run Q 6\"") == null);
     try testing.expect(std.mem.find(u8, page, "\"next\"") == null);
 }
+
+test "host: x-ymir/host/shutdown validates auth/params, notifies clients and stops" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const listen_dir = try paths.join(gpa, .native, &.{ base, "listen" });
+    defer gpa.free(listen_dir);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    var joined = false;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(io);
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+
+    // Client 1: view-only client (simulates a GUI or viewer that must be rejected on shutdown
+    // and notified on close_clients=true).
+    var viewer: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(viewer.fd);
+    var line: [1024]u8 = undefined;
+    _ = try send_request(
+        &viewer,
+        &line,
+        1,
+        "initialize",
+        "{\"protocol_version\":1,\"level\":\"view\"}",
+    );
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const refused = try send_request(
+        &viewer,
+        &line,
+        2,
+        "x-ymir/host/shutdown",
+        "{\"close_clients\":true}",
+    );
+    try testing.expect(std.mem.find(u8, refused, "\"forbidden\"") != null);
+
+    // Client 2: local drive/admin caller.
+    var admin: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(admin.fd);
+    _ = try send_request(&admin, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try admin.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    const bad = try send_request(
+        &admin,
+        &line,
+        2,
+        "x-ymir/host/shutdown",
+        "{\"close_clients\":\"yes\"}",
+    );
+    try testing.expect(std.mem.find(u8, bad, "\"invalid_params\"") != null);
+
+    const ok = try send_request(
+        &admin,
+        &line,
+        3,
+        "x-ymir/host/shutdown",
+        "{\"close_clients\":true}",
+    );
+    try testing.expect(std.mem.find(u8, ok, "\"ok\":true") != null);
+
+    const closing = try viewer.expect("\"x-ymir/host/closing\"");
+    try testing.expect(std.mem.find(u8, closing, "\"close_clients\":true") != null);
+
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}

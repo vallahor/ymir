@@ -191,6 +191,7 @@ later `initialize` replies.
 | `x-ymir/session/untrash` | admin | host | `session`, `project` or `root` | `{restored}` |
 | `x-ymir/sessions/open` | drive | host | `op` (`get` or `set`), `sessions` | `{sessions}` |
 | `x-ymir/host/summary` | view | host | `project` or `root` | `{active_workers, cleanup_workers, dirty_worktrees, caches, reclaimable_bytes}` |
+| `x-ymir/host/shutdown` | admin | host | `{close_clients?}` | `{ok}` (stops the host cleanly; when `close_clients` is true, sends `x-ymir/host/closing` to other connected clients first) |
 | `x-ymir/subagents/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
 | `x-ymir/subagents/limits` | admin | host | `global`, `session`, `missing` | `{}` |
 | `x-ymir/worktree/create` | admin | host | `branch`, `project` or `root` | `{path, branch, created_branch}` |
@@ -479,7 +480,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
-`x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/subagents/cleanup` and
+`x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
 `x-ymir/worktree/create` are not in the schema file. The schema includes `session/export`; the wire id identifies
 the current schema bytes.
 

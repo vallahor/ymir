@@ -569,6 +569,31 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         };
     }
     h.stopping = true;
+    // On Windows named pipes, overlapped writes started by flush_all need a brief drain so
+    // shutdown replies and closing notifications reach clients before their handles close.
+    if (transport.is_windows) {
+        const drain_deadline = loop.now_ns() +| (200 * std.time.ns_per_ms);
+        var drain_rounds: u32 = 0;
+        while (drain_rounds < 256) : (drain_rounds += 1) {
+            var pending_writes = false;
+            for (h.clients) |*entry| {
+                if (entry.live and
+                    (entry.stream.write_op.pending or entry.outbox.pending_bytes() > 0))
+                {
+                    pending_writes = true;
+                    break;
+                }
+            }
+            if (!pending_writes) break;
+            const now = loop.now_ns();
+            if (now >= drain_deadline) break;
+            const ready_events = loop.wait(&events, drain_deadline - now) catch break;
+            for (ready_events) |ev| {
+                if (decode(ev.token).kind == .client) dispatch(&h, ev);
+            }
+            flush_all(&h);
+        }
+    }
     for (h.clients, 0..) |*entry, slot| {
         if (entry.live) client_close(&h, @intCast(slot));
         client_release(&h, @intCast(slot));
@@ -1269,6 +1294,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"x-ymir/session/untrash",
         .@"x-ymir/sessions/open",
         .@"x-ymir/host/summary",
+        .@"x-ymir/host/shutdown",
         .@"x-ymir/providers/pool",
         .@"x-ymir/subagents/cleanup",
         .@"x-ymir/subagents/limits",
@@ -1281,6 +1307,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 .@"x-ymir/session/untrash" => gui_ops.serve_session_untrash(h, ref, id, raw, known),
                 .@"x-ymir/sessions/open" => gui_ops.serve_open_sessions(h, ref, id, raw),
                 .@"x-ymir/host/summary" => gui_ops.serve_host_summary(h, ref, id, raw, known),
+                .@"x-ymir/host/shutdown" => serve_host_shutdown(h, ref, id, params),
                 .@"x-ymir/subagents/cleanup" => workers.serve_cleanup(h, ref, id, raw),
                 .@"x-ymir/subagents/limits" => workers.serve_limits(h, ref, id, raw),
                 .@"x-ymir/worktree/create" => gui_ops.serve_worktree_create(h, ref, id, raw, known),
@@ -1500,6 +1527,29 @@ pub fn reply_overloaded(h: *Host, ref: Ref, id: []const u8, message: []const u8)
         .{work.RETRY_MS},
     ) catch unreachable;
     reply_error_extra(h, ref, id, .overloaded, message, text);
+}
+
+/// `x-ymir/host/shutdown`: stops the host cleanly after flushing the reply and optional
+/// `x-ymir/host/closing` notifications to other connected clients.
+fn serve_host_shutdown(h: *Host, ref: Ref, id: []const u8, params: []const Member) void {
+    const close_member = members_module.find(params, "close_clients");
+    if (close_member) |value| switch (value.kind) {
+        .true, .false => {},
+        else => return reply_error(h, ref, id, .invalid_params, "close_clients: a boolean"),
+    };
+    const close_clients = close_member != null and close_member.?.kind == .true;
+    reply_raw(h, ref, id, .result, "{\"ok\":true}");
+    if (close_clients) {
+        const notice =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"x-ymir/host/closing\"," ++
+            "\"params\":{\"close_clients\":true}}";
+        for (h.clients, 0..) |*entry, slot| {
+            if (!entry.live or !entry.initialized) continue;
+            if (slot == ref.slot and entry.gen == ref.gen) continue;
+            push_line(h, h.client_ref(@intCast(slot)), notice);
+        }
+    }
+    h.stopping = true;
 }
 
 /// The member of a JSON-RPC reply that holds its value.

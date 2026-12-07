@@ -32,7 +32,7 @@ const TurnSeen = struct {
             const message = try client.next_message(arena);
             const event = switch (message) {
                 .event => |event| event,
-                .request, .unknown => continue,
+                .request, .host_closing, .unknown => continue,
             };
             try testing.expect(try timeline.apply(arena, event) != .resync);
             if (event.seq) |seq| {
