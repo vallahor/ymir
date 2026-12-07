@@ -11162,10 +11162,17 @@ pub fn workflow_call(
 
             var id_buf: [19]u8 = undefined;
             const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
+            const display_name = if (name.len > 0)
+                name
+            else if (wf_path.len > 0)
+                std.fs.path.basename(wf_path)
+            else
+                "workflow";
             const wf_run: run_module.Run = .{
                 .role = .workflow,
                 .worktree = false,
                 .id = id,
+                .name = display_name,
                 .parent = coordination.coordinator.caller.id,
                 .cwd = coordination.coordinator.caller.cwd,
                 .task = "workflow",
@@ -19918,6 +19925,7 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
     const wf_id = parsed.object.get("run").?.string;
 
     const wf_row = (try db_module.run_get(host.db, arena, wf_id)).?;
+    try testing.expectEqualStrings("pol-chain", wf_row.name);
     try testing.expect(std.mem.find(u8, wf_row.policy, "exec rm *") != null);
     try testing.expectEqual(run_module.State.done, wf_row.state);
 
