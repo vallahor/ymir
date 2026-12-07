@@ -284,6 +284,73 @@ test "view keep: worker folds" {
     try T.expect(app.worker_view.open.isSet(3));
 }
 
+test "view keep: working timer survives tab switches and resets on a new turn" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 30));
+    defer t.deinit();
+    t.frame_ms = 0;
+
+    try app.set_sessions(&.{.{ .id = "root", .status = .running }});
+    try app.set_current("root");
+    try app.timeline.load(arena.allocator(), .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "root", .status = .running, .last_seq = 1 },
+        .turn = .{ .id = "t_1", .status = .running },
+    });
+    try app.update_worker(.{ .session = "w_1", .state = "running", .name = "worker" });
+
+    // Main draws first at t = 1s -> "Working for 0:00", anchored at 1000 ms.
+    t.clock_ms = 1_000;
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
+
+    // Switch to worker tab at t = 12s, load a cached worker timeline running turn t_w1.
+    t.clock_ms = 12_000;
+    app.open_worker(0);
+    try app.worker_timeline.load(arena.allocator(), .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "w_1", .status = .running, .last_seq = 1 },
+        .turn = .{ .id = "t_w1", .status = .running },
+    });
+    app.set_worker_load("w_1", .ready);
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
+
+    // Return to Main at t = 16s -> elapsed must still be 15s (not reset to 0:00).
+    t.clock_ms = 16_000;
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:15") != null);
+
+    // Return to cached Worker at t = 20s -> elapsed must still be 8s (since 12s).
+    t.clock_ms = 20_000;
+    app.open_worker(0);
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:08") != null);
+
+    // While away on the worker tab, Main starts a brand new turn t_2.
+    try app.timeline.load(arena.allocator(), .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "root", .status = .running, .last_seq = 2 },
+        .turn = .{ .id = "t_2", .status = .running },
+    });
+    t.clock_ms = 25_000;
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
+
+    // Completing t_2 clears the working line and timer.
+    app.timeline.turn_status = .completed;
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Working for") == null);
+    try T.expectEqual(@as(?u64, null), app.view.working_since_ms);
+}
+
 test "view keep: worker terminal" {
     var app: App = .init(gpa);
     defer app.deinit();

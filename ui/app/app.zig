@@ -926,7 +926,7 @@ pub const App = struct {
             );
             app.worker_load = .{};
             // The cache took the timeline: the view's lines name rows that are gone.
-            app.worker_view.reset();
+            app.worker_view.reset_content();
         }
     }
 
@@ -945,7 +945,7 @@ pub const App = struct {
             &app.worker_expanded,
         );
         if (restored == null) return;
-        app.worker_view.reset();
+        app.worker_view.reset_content();
         app.set_worker_load(id, .ready);
     }
 
