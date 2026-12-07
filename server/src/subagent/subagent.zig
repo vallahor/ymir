@@ -404,7 +404,8 @@ pub fn start_verb_of(sub_role: SubagentRole, resolved_kind: ?TaskKind) input_che
             .investigate => .investigate,
             .design => .design,
             .docs => .docs,
-            .integrate => .integrate,
+            // S9 will switch `.integrate` to `.integrate` once `resolve_role` admits worker `of=`.
+            .integrate => .code,
             .review, .eval, .summarize => .code,
         } else .code,
     };
@@ -1150,5 +1151,38 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     )) {
         .ok => {},
         .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "S7 C8: native worker kind=integrate starts without of= and preserves kind" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    switch (try decode_start(
+        arena,
+        null,
+        null,
+        "{\"role\":\"worker\",\"kind\":\"integrate\",\"task\":\"merge\",\"accept\":[\"zig build test\"]}",
+    )) {
+        .ok => |dec| {
+            try testing.expectEqual(SubagentRole.worker, dec.role);
+            try testing.expect(std.mem.indexOf(u8, dec.payload_json, "\"kind\":\"integrate\"") != null);
+        },
+        .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    switch (try decode_start(
+        arena,
+        null,
+        null,
+        "{\"role\":\"worker\",\"kind\":\"integrate\",\"task\":\"merge\"}",
+    )) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: accept is required: accept={\"<check that proves it>\"}. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
     }
 }
