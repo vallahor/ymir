@@ -959,7 +959,7 @@ const Runner = struct {
             const message = try runner.decode_line(line) orelse continue;
             const event = switch (message) {
                 .event => |event| event,
-                .request, .unknown => continue,
+                .request, .host_closing, .unknown => continue,
             };
             switch (event.type) {
                 .@"session.updated" => {
@@ -1297,7 +1297,7 @@ const Runner = struct {
             const message = try runner.decode_line(line) orelse continue;
             const event = switch (message) {
                 .event => |ev| ev,
-                .request, .unknown => continue,
+                .request, .host_closing, .unknown => continue,
             };
             _ = try app.worker_timeline.apply(arena, event);
         }

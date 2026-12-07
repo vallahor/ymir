@@ -3081,6 +3081,13 @@ fn grammars_never(app: *App, client: *Client, arena: Allocator) Error!void {
 pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!Change {
     const event = switch (message) {
         .event => |event| event,
+        .host_closing => |closing| {
+            if (closing.close_clients) {
+                app.quit_dialog.go = true;
+                return .applied;
+            }
+            return .ignored;
+        },
         .request, .unknown => return .ignored,
     };
     if (event.type == .@"turn.started") app.btw.mark_used(event.session);

@@ -85,6 +85,7 @@ pub fn decode_line(arena: Allocator, line: []const u8, unknown: *[]const u8) Err
     const session = switch (message) {
         .event => |event| event.session,
         .request => |request| request.request.session,
+        .host_closing => "",
         .unknown => |name| {
             unknown.* = name;
             return error.UnknownMessage;
