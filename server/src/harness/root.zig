@@ -23,6 +23,7 @@ test {
     _ = files;
     _ = @import("files_test.zig");
     _ = read_defs;
+    _ = @import("read_defs_test.zig");
     _ = @import("defs_cache.zig");
     _ = @import("file_cache.zig");
     _ = outcome;
