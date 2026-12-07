@@ -25,6 +25,10 @@ pub const NEEDLE_BYTES_MAX: usize = types.NEEDLE_BYTES_MAX;
 pub const BASE64_SHIFTED_MIN_CHARS: usize = 12;
 /// Streaming redactor scan chunk size in bytes.
 pub const STREAM_CHUNK_BYTES: usize = types.STREAM_CHUNK_BYTES;
+/// Maximum Base64 credential token length buffered for `Basic <b64>` decoded payload inspection.
+pub const BASIC_TOKEN_BYTES_MAX: usize = 12 * 1024;
+/// Maximum decoded byte length corresponding to `BASIC_TOKEN_BYTES_MAX`.
+const BASIC_DECODED_BYTES_MAX: usize = (BASIC_TOKEN_BYTES_MAX / 4) * 3;
 /// Maximum HTTP header/trailer block accepted for obs-fold normalization.
 pub const HEADER_BLOCK_BYTES_MAX: usize = 256 * 1024;
 /// Default ceiling on decoded stream bytes before rejecting potential decompression bombs.
@@ -119,8 +123,9 @@ pub const Redactor = struct {
     pub fn init(gpa: Allocator, secrets: []const SecretInput) InitError!Redactor {
         if (secrets.len > REDACT_SECRETS_MAX) return error.TooManySecrets;
 
-        var list: std.ArrayList(Needle) = .empty;
-        errdefer free_needle_list(gpa, &list);
+        const max_cap = @min(secrets.len * NEEDLES_PER_SECRET_MAX, NEEDLES_TOTAL_MAX);
+        var builder = try NeedleBuilder.init(gpa, max_cap);
+        errdefer builder.deinit_all(gpa);
 
         for (secrets, 0..) |entry, idx| {
             if (entry.bytes.len == 0) return error.SecretTooShort;
@@ -130,14 +135,15 @@ pub const Redactor = struct {
                 .weak
             else
                 entry.strength;
-            try expand_secret_needles(gpa, &list, entry.bytes, eff_strength, @intCast(idx));
+            try expand_secret_needles(gpa, &builder, entry.bytes, eff_strength, @intCast(idx));
         }
 
-        const needles = try list.toOwnedSlice(gpa);
+        const needles = try builder.to_exact_slice(gpa);
         errdefer free_needle_slice(gpa, needles);
 
         var max_len: usize = 0;
         var counts: [256]u16 = @splat(0);
+        defer std.crypto.secureZero(u16, &counts);
         for (needles) |needle| {
             assert(needle.bytes.len > 0);
             if (needle.bytes.len > max_len) max_len = needle.bytes.len;
@@ -158,6 +164,7 @@ pub const Redactor = struct {
         }
 
         var write_pos: [256]u16 = @splat(0);
+        defer std.crypto.secureZero(u16, &write_pos);
         for (0..256) |b| write_pos[b] = buckets[b].start;
 
         for (needles, 0..) |needle, idx| {
@@ -208,10 +215,18 @@ pub const Redactor = struct {
         for (self.needles) |needle| {
             if (needle.bytes.len > 0) gpa.free(needle.bytes);
         }
-        if (self.needles.len > 0) gpa.free(self.needles);
+        if (self.needles.len > 0) {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.needles));
+            gpa.free(self.needles);
+        }
         if (self.bucket_entries.len > 0) gpa.free(self.bucket_entries);
         self.* = undefined;
     }
+};
+
+const BasicState = enum(u8) {
+    none,
+    expect_token,
 };
 
 /// Bounded rolling context state for weak-secret boundary and header/field checks.
@@ -222,7 +237,8 @@ const ContextState = struct {
     recent_len: u8 = 0,
     in_header_ctx: bool = false,
     in_field_ctx: bool = false,
-    in_basic_ctx: bool = false,
+    in_basic_payload: bool = false,
+    basic_state: BasicState = .none,
 
     fn reset(self: *ContextState) void {
         self.zeroize();
@@ -235,11 +251,12 @@ const ContextState = struct {
         self.recent_len = 0;
         self.in_header_ctx = false;
         self.in_field_ctx = false;
-        self.in_basic_ctx = false;
+        self.in_basic_payload = false;
+        self.basic_state = .none;
     }
 
     fn in_secret_context(self: *const ContextState) bool {
-        return self.in_header_ctx or self.in_field_ctx or self.in_basic_ctx;
+        return self.in_header_ctx or self.in_field_ctx or self.in_basic_payload;
     }
 
     fn allows_weak(self: *const ContextState, right_byte: ?u8) bool {
@@ -254,13 +271,13 @@ const ContextState = struct {
         if (byte == '\n' or byte == '\r') {
             self.in_header_ctx = false;
             self.in_field_ctx = false;
-            self.in_basic_ctx = false;
+            self.basic_state = .none;
             self.recent_len = 0;
             return;
         }
 
         if (is_field_terminator(byte)) self.in_field_ctx = false;
-        if (is_basic_terminator(byte)) self.in_basic_ctx = false;
+        if (byte != ' ' and byte != '\t') self.basic_state = .none;
 
         const lower = std.ascii.toLower(byte);
         if (self.recent_len < CONTEXT_RING_BYTES) {
@@ -284,9 +301,11 @@ const ContextState = struct {
             {
                 self.in_field_ctx = true;
             }
-        } else if (byte == ' ') {
-            if (ends_with_word_boundary(win, "basic ")) {
-                self.in_basic_ctx = true;
+        } else if (byte == ' ' or byte == '\t') {
+            if (ends_with_word_boundary(win, "basic ") or
+                ends_with_word_boundary(win, "basic\t"))
+            {
+                self.basic_state = .expect_token;
             }
         }
     }
@@ -298,6 +317,7 @@ const ContextState = struct {
             return;
         }
         self.prev_byte = ']';
+        self.basic_state = .none;
         self.recent_len = 0;
     }
 };
@@ -306,9 +326,12 @@ const ContextState = struct {
 ///
 /// [review:policy] Overlap tail size `R = max_needle_len` guarantees every match starting before
 /// `safe_end = w - R` lies strictly inside the scan window along with its right lookahead byte
-/// `W[e]`, preventing split-chunk leaks and weak-secret boundary fragmentation.
+/// `W[e]`, preventing split-chunk leaks and weak-secret boundary fragmentation. In `Basic ` auth
+/// contexts, the scan window holds up to `BASIC_TOKEN_BYTES_MAX` bytes so Base64 credentials
+/// split across arbitrary chunks are decoded into a zeroized scratch buffer and redacted whole.
 pub const StreamRedactor = struct {
     buf: []u8,
+    decode_buf: []u8,
     tail_len: usize,
     max_needle_len: usize,
     ctx: ContextState,
@@ -316,10 +339,27 @@ pub const StreamRedactor = struct {
 
     pub fn init(gpa: Allocator, redactor: *const Redactor) Allocator.Error!StreamRedactor {
         const max_len = redactor.max_needle_len;
-        const cap = if (max_len == 0) 0 else max_len + STREAM_CHUNK_BYTES;
-        const buf: []u8 = if (cap == 0) &.{} else try gpa.alloc(u8, cap);
+        if (max_len == 0) {
+            return .{
+                .buf = &.{},
+                .decode_buf = &.{},
+                .tail_len = 0,
+                .max_needle_len = 0,
+                .ctx = .{},
+                .finished = false,
+            };
+        }
+        const hold_cap = @max(max_len, BASIC_TOKEN_BYTES_MAX);
+        const cap = hold_cap + STREAM_CHUNK_BYTES;
+        const buf = try gpa.alloc(u8, cap);
+        errdefer {
+            std.crypto.secureZero(u8, buf);
+            gpa.free(buf);
+        }
+        const decode_buf = try gpa.alloc(u8, BASIC_DECODED_BYTES_MAX);
         return .{
             .buf = buf,
+            .decode_buf = decode_buf,
             .tail_len = 0,
             .max_needle_len = max_len,
             .ctx = .{},
@@ -329,6 +369,7 @@ pub const StreamRedactor = struct {
 
     pub fn zeroize(self: *StreamRedactor) void {
         if (self.buf.len > 0) std.crypto.secureZero(u8, self.buf);
+        if (self.decode_buf.len > 0) std.crypto.secureZero(u8, self.decode_buf);
         self.ctx.zeroize();
         self.tail_len = 0;
     }
@@ -341,6 +382,7 @@ pub const StreamRedactor = struct {
     pub fn deinit(self: *StreamRedactor, gpa: Allocator) void {
         self.zeroize();
         if (self.buf.len > 0) gpa.free(self.buf);
+        if (self.decode_buf.len > 0) gpa.free(self.decode_buf);
         self.* = undefined;
     }
 
@@ -360,6 +402,7 @@ pub const StreamRedactor = struct {
         }
 
         const r = self.max_needle_len;
+        const hold_cap = @max(r, BASIC_TOKEN_BYTES_MAX);
         var offset: usize = 0;
         while (offset < chunk.len) {
             const avail = self.buf.len - self.tail_len;
@@ -371,9 +414,9 @@ pub const StreamRedactor = struct {
             offset += take;
 
             const safe_end = if (w > r) w - r else 0;
-            const consumed = try self.scan_and_emit(redactor, self.buf[0..w], safe_end, out);
+            const consumed = try self.scan_and_emit(redactor, self.buf[0..w], safe_end, false, out);
             const remain = w - consumed;
-            assert(remain <= r);
+            assert(remain <= hold_cap);
             if (remain > 0 and consumed > 0) {
                 @memmove(self.buf[0..remain], self.buf[consumed..w]);
             }
@@ -396,7 +439,7 @@ pub const StreamRedactor = struct {
         if (self.tail_len == 0) return;
 
         const w = self.tail_len;
-        const consumed = try self.scan_and_emit(redactor, self.buf[0..w], w, out);
+        const consumed = try self.scan_and_emit(redactor, self.buf[0..w], w, true, out);
         assert(consumed == w);
         std.crypto.secureZero(u8, self.buf[0..w]);
         self.tail_len = 0;
@@ -407,12 +450,37 @@ pub const StreamRedactor = struct {
         redactor: *const Redactor,
         window: []const u8,
         safe_end: usize,
+        is_eof: bool,
         out: *Io.Writer,
     ) Io.Writer.Error!usize {
         var pos: usize = 0;
         var emit_start: usize = 0;
 
         while (pos < safe_end) {
+            if (self.ctx.basic_state == .expect_token and is_base64_token_byte(window[pos])) {
+                var tok_end = pos;
+                while (tok_end < window.len and
+                    is_base64_token_byte(window[tok_end]) and
+                    tok_end - pos < BASIC_TOKEN_BYTES_MAX) : (tok_end += 1)
+                {}
+
+                const token_complete = tok_end < window.len or is_eof or
+                    (tok_end - pos == BASIC_TOKEN_BYTES_MAX);
+                if (!token_complete) break;
+
+                if (basic_token_contains_secret(redactor, window[pos..tok_end], self.decode_buf)) {
+                    if (pos > emit_start) {
+                        try out.writeAll(window[emit_start..pos]);
+                    }
+                    try out.writeAll(REDACTED_MARKER);
+                    self.ctx.advance_redacted(window[pos..tok_end]);
+                    pos = tok_end;
+                    emit_start = pos;
+                    continue;
+                }
+                self.ctx.basic_state = .none;
+            }
+
             if (find_match_at(redactor, window, pos, &self.ctx)) |match_len| {
                 if (pos > emit_start) {
                     try out.writeAll(window[emit_start..pos]);
@@ -609,32 +677,59 @@ pub fn redact_decoded_slice(
     return out.toOwnedSlice();
 }
 
+fn obs_fold_newline_len(raw: []const u8, i: usize) ?usize {
+    if (raw[i] == '\r' and i + 2 < raw.len and raw[i + 1] == '\n' and
+        (raw[i + 2] == ' ' or raw[i + 2] == '\t'))
+    {
+        return 2;
+    }
+    if (raw[i] == '\n' and i + 1 < raw.len and
+        (raw[i + 1] == ' ' or raw[i + 1] == '\t'))
+    {
+        return 1;
+    }
+    return null;
+}
+
 /// Normalizes obsolete HTTP header/trailer line folding (`CRLF/LF` + SP/HTAB -> single SP).
 pub fn unfold_http_headers(gpa: Allocator, raw: []const u8) HeaderError![]u8 {
     if (raw.len > HEADER_BLOCK_BYTES_MAX) return error.HeaderTooLarge;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer {
-        if (out.items.len > 0) std.crypto.secureZero(u8, out.items);
-        out.deinit(gpa);
-    }
-    try out.ensureTotalCapacity(gpa, raw.len);
 
+    var exact_len: usize = 0;
     var i: usize = 0;
     while (i < raw.len) {
-        const crlf_fold = raw[i] == '\r' and i + 2 < raw.len and raw[i + 1] == '\n' and
-            (raw[i + 2] == ' ' or raw[i + 2] == '\t');
-        const lf_fold = raw[i] == '\n' and i + 1 < raw.len and
-            (raw[i + 1] == ' ' or raw[i + 1] == '\t');
-        if (crlf_fold or lf_fold) {
-            i += if (crlf_fold) 2 else 1;
+        if (obs_fold_newline_len(raw, i)) |nl_len| {
+            i += nl_len;
             while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
-            out.appendAssumeCapacity(' ');
+            exact_len += 1;
             continue;
         }
-        out.appendAssumeCapacity(raw[i]);
+        exact_len += 1;
         i += 1;
     }
-    return out.toOwnedSlice(gpa);
+
+    const out = try gpa.alloc(u8, exact_len);
+    errdefer {
+        if (out.len > 0) std.crypto.secureZero(u8, out);
+        gpa.free(out);
+    }
+
+    var pos: usize = 0;
+    i = 0;
+    while (i < raw.len) {
+        if (obs_fold_newline_len(raw, i)) |nl_len| {
+            i += nl_len;
+            while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
+            out[pos] = ' ';
+            pos += 1;
+            continue;
+        }
+        out[pos] = raw[i];
+        pos += 1;
+        i += 1;
+    }
+    assert(pos == exact_len);
+    return out;
 }
 
 /// Normalizes HTTP header/trailer folding and redacts the unfolded block in one pass.
@@ -722,11 +817,52 @@ fn is_field_terminator(b: u8) bool {
     };
 }
 
-fn is_basic_terminator(b: u8) bool {
-    return switch (b) {
-        ' ', '\t', ';', ',', '"', '\'', '\r', '\n' => true,
-        else => false,
+fn is_base64_token_byte(b: u8) bool {
+    return (b >= 'A' and b <= 'Z') or
+        (b >= 'a' and b <= 'z') or
+        (b >= '0' and b <= '9') or
+        b == '+' or b == '/' or b == '-' or b == '_' or b == '=';
+}
+
+fn decode_basic_token(token: []const u8, dst: []u8) ?[]u8 {
+    if (token.len == 0 or token.len > BASIC_TOKEN_BYTES_MAX) return null;
+    const has_url = std.mem.findAny(u8, token, "-_") != null;
+    const has_std = std.mem.findAny(u8, token, "+/") != null;
+    if (has_url and has_std) return null;
+    const has_pad = std.mem.findScalar(u8, token, '=') != null;
+
+    const decoder: std.base64.Base64Decoder = if (has_url)
+        (if (has_pad) std.base64.url_safe.Decoder else std.base64.url_safe_no_pad.Decoder)
+    else
+        (if (has_pad) std.base64.standard.Decoder else std.base64.standard_no_pad.Decoder);
+
+    const decoded_len = decoder.calcSizeForSlice(token) catch return null;
+    if (decoded_len == 0 or decoded_len > dst.len) return null;
+    decoder.decode(dst[0..decoded_len], token) catch {
+        std.crypto.secureZero(u8, dst[0..decoded_len]);
+        return null;
     };
+    return dst[0..decoded_len];
+}
+
+fn basic_token_contains_secret(
+    redactor: *const Redactor,
+    token: []const u8,
+    decode_buf: []u8,
+) bool {
+    const decoded = decode_basic_token(token, decode_buf) orelse return false;
+    defer std.crypto.secureZero(u8, decoded);
+
+    var decoded_ctx: ContextState = .{ .in_basic_payload = true };
+    defer decoded_ctx.zeroize();
+
+    for (0..decoded.len) |i| {
+        if (find_match_at(redactor, decoded, i, &decoded_ctx) != null) {
+            return true;
+        }
+        decoded_ctx.feed_byte(decoded[i]);
+    }
+    return false;
 }
 
 fn ends_with_header_prefix(win: []const u8, suffix: []const u8) bool {
@@ -762,15 +898,45 @@ fn zeroize_bucket_entries(entries: []BucketEntry) void {
     }
 }
 
-fn free_needle_list(gpa: Allocator, list: *std.ArrayList(Needle)) void {
-    for (list.items) |needle| {
-        if (needle.bytes.len > 0) {
-            std.crypto.secureZero(u8, needle.bytes);
-            gpa.free(needle.bytes);
-        }
+const NeedleBuilder = struct {
+    items: []Needle,
+    len: usize = 0,
+
+    fn init(gpa: Allocator, max_cap: usize) Allocator.Error!NeedleBuilder {
+        const items: []Needle = if (max_cap == 0) &.{} else try gpa.alloc(Needle, max_cap);
+        return .{ .items = items, .len = 0 };
     }
-    list.deinit(gpa);
-}
+
+    fn slice(self: *const NeedleBuilder) []Needle {
+        return self.items[0..self.len];
+    }
+
+    fn to_exact_slice(self: *NeedleBuilder, gpa: Allocator) Allocator.Error![]Needle {
+        const exact: []Needle = if (self.len == 0) &.{} else try gpa.alloc(Needle, self.len);
+        if (self.len > 0) @memcpy(exact, self.items[0..self.len]);
+        if (self.items.len > 0) {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.items));
+            gpa.free(self.items);
+        }
+        self.items = &.{};
+        self.len = 0;
+        return exact;
+    }
+
+    fn deinit_all(self: *NeedleBuilder, gpa: Allocator) void {
+        for (self.items[0..self.len]) |needle| {
+            if (needle.bytes.len > 0) {
+                std.crypto.secureZero(u8, needle.bytes);
+                gpa.free(needle.bytes);
+            }
+        }
+        if (self.items.len > 0) {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.items));
+            gpa.free(self.items);
+        }
+        self.* = undefined;
+    }
+};
 
 fn free_needle_slice(gpa: Allocator, slice: []Needle) void {
     for (slice) |needle| {
@@ -779,20 +945,24 @@ fn free_needle_slice(gpa: Allocator, slice: []Needle) void {
             gpa.free(needle.bytes);
         }
     }
-    if (slice.len > 0) gpa.free(slice);
+    if (slice.len > 0) {
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(slice));
+        gpa.free(slice);
+    }
 }
 
 fn append_needle_dedup(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     per_secret_added: *u32,
     candidate: []const u8,
     form: types.RedactForm,
     strength: types.SecretStrength,
     secret_index: u16,
 ) InitError!void {
-    if (candidate.len == 0 or candidate.len > NEEDLE_BYTES_MAX) return;
-    for (list.items) |*existing| {
+    if (candidate.len == 0) return;
+    if (candidate.len > NEEDLE_BYTES_MAX) return error.NeedleLimitExceeded;
+    for (builder.slice()) |*existing| {
         if (std.mem.eql(u8, existing.bytes, candidate)) {
             if (strength == .strong and existing.strength == .weak) {
                 existing.strength = .strong;
@@ -801,25 +971,24 @@ fn append_needle_dedup(
         }
     }
     if (per_secret_added.* >= NEEDLES_PER_SECRET_MAX) return error.NeedleLimitExceeded;
-    if (list.items.len >= NEEDLES_TOTAL_MAX) return error.NeedleLimitExceeded;
+    if (builder.len >= NEEDLES_TOTAL_MAX or builder.len >= builder.items.len) {
+        return error.NeedleLimitExceeded;
+    }
 
     const owned = try gpa.dupe(u8, candidate);
-    errdefer {
-        std.crypto.secureZero(u8, owned);
-        gpa.free(owned);
-    }
-    try list.append(gpa, .{
+    builder.items[builder.len] = .{
         .bytes = owned,
         .form = form,
         .strength = strength,
         .secret_index = secret_index,
-    });
+    };
+    builder.len += 1;
     per_secret_added.* += 1;
 }
 
 fn expand_secret_needles(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     secret: []const u8,
     strength: types.SecretStrength,
     secret_index: u16,
@@ -827,21 +996,21 @@ fn expand_secret_needles(
     var added: u32 = 0;
 
     // 1. Raw secret.
-    try append_needle_dedup(gpa, list, &added, secret, .raw, strength, secret_index);
+    try append_needle_dedup(gpa, builder, &added, secret, .raw, strength, secret_index);
 
     // 2. URL percent-encoded (RFC 3986 non-unreserved upper/lower + punctuation-heavy variants).
-    try add_percent_variants(gpa, list, &added, secret, strength, secret_index);
+    try add_percent_variants(gpa, builder, &added, secret, strength, secret_index);
 
     // 3. Form-encoded (`application/x-www-form-urlencoded`, only distinct when spaces exist).
     if (std.mem.findScalar(u8, secret, ' ') != null) {
-        try add_form_plus_variants(gpa, list, &added, secret, strength, secret_index);
+        try add_form_plus_variants(gpa, builder, &added, secret, strength, secret_index);
     }
 
     // 4. JSON-escaped (standard escapes, HTML-safe escapes, and forward-slash escape).
-    try add_json_variants(gpa, list, &added, secret, strength, secret_index);
+    try add_json_variants(gpa, builder, &added, secret, strength, secret_index);
 
     // 5. Base64 standard & URL-safe (exact padded/unpadded + strong 3-phase shifted slices).
-    try add_base64_variants(gpa, list, &added, secret, strength, secret_index);
+    try add_base64_variants(gpa, builder, &added, secret, strength, secret_index);
 }
 
 fn is_url_unreserved(b: u8) bool {
@@ -862,36 +1031,49 @@ const PercentMode = enum(u8) {
     all_bytes_upper,
 };
 
+fn keep_percent_byte(byte: u8, mode: PercentMode) bool {
+    return switch (mode) {
+        .rfc3986_upper, .rfc3986_lower => is_url_unreserved(byte),
+        .non_alnum_upper => is_alnum(byte),
+        .all_bytes_upper => false,
+    };
+}
+
 fn encode_percent(gpa: Allocator, secret: []const u8, mode: PercentMode) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer {
-        if (out.items.len > 0) std.crypto.secureZero(u8, out.items);
-        out.deinit(gpa);
+    var exact_len: usize = 0;
+    for (secret) |byte| {
+        exact_len += if (keep_percent_byte(byte, mode)) 1 else 3;
     }
-    try out.ensureTotalCapacity(gpa, secret.len);
+
+    const out = try gpa.alloc(u8, exact_len);
+    errdefer {
+        if (out.len > 0) std.crypto.secureZero(u8, out);
+        gpa.free(out);
+    }
     const digits = switch (mode) {
         .rfc3986_lower => "0123456789abcdef",
         .rfc3986_upper, .non_alnum_upper, .all_bytes_upper => "0123456789ABCDEF",
     };
 
+    var pos: usize = 0;
     for (secret) |byte| {
-        const keep = switch (mode) {
-            .rfc3986_upper, .rfc3986_lower => is_url_unreserved(byte),
-            .non_alnum_upper => is_alnum(byte),
-            .all_bytes_upper => false,
-        };
-        if (keep) {
-            try out.append(gpa, byte);
+        if (keep_percent_byte(byte, mode)) {
+            out[pos] = byte;
+            pos += 1;
         } else {
-            try out.appendSlice(gpa, &[_]u8{ '%', digits[byte >> 4], digits[byte & 0x0f] });
+            out[pos] = '%';
+            out[pos + 1] = digits[byte >> 4];
+            out[pos + 2] = digits[byte & 0x0f];
+            pos += 3;
         }
     }
-    return out.toOwnedSlice(gpa);
+    assert(pos == exact_len);
+    return out;
 }
 
 fn add_percent_variants(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     added: *u32,
     secret: []const u8,
     strength: types.SecretStrength,
@@ -902,14 +1084,14 @@ fn add_percent_variants(
         std.crypto.secureZero(u8, upper);
         gpa.free(upper);
     }
-    try append_needle_dedup(gpa, list, added, upper, .url_percent_upper, strength, secret_index);
+    try append_needle_dedup(gpa, builder, added, upper, .url_percent_upper, strength, secret_index);
 
     const lower = try encode_percent(gpa, secret, .rfc3986_lower);
     defer {
         std.crypto.secureZero(u8, lower);
         gpa.free(lower);
     }
-    try append_needle_dedup(gpa, list, added, lower, .url_percent_lower, strength, secret_index);
+    try append_needle_dedup(gpa, builder, added, lower, .url_percent_lower, strength, secret_index);
 
     var punct_count: usize = 0;
     var has_unreserved_punct = false;
@@ -928,7 +1110,7 @@ fn add_percent_variants(
         }
         try append_needle_dedup(
             gpa,
-            list,
+            builder,
             added,
             non_alnum,
             .url_percent_upper,
@@ -944,34 +1126,53 @@ fn add_percent_variants(
             std.crypto.secureZero(u8, full);
             gpa.free(full);
         }
-        try append_needle_dedup(gpa, list, added, full, .url_percent_upper, strength, secret_index);
+        try append_needle_dedup(
+            gpa,
+            builder,
+            added,
+            full,
+            .url_percent_upper,
+            strength,
+            secret_index,
+        );
     }
 }
 
 fn encode_form_plus(gpa: Allocator, secret: []const u8, uppercase: bool) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer {
-        if (out.items.len > 0) std.crypto.secureZero(u8, out.items);
-        out.deinit(gpa);
+    var exact_len: usize = 0;
+    for (secret) |byte| {
+        exact_len += if (byte == ' ' or is_url_unreserved(byte)) 1 else 3;
     }
-    try out.ensureTotalCapacity(gpa, secret.len);
+
+    const out = try gpa.alloc(u8, exact_len);
+    errdefer {
+        if (out.len > 0) std.crypto.secureZero(u8, out);
+        gpa.free(out);
+    }
     const digits = if (uppercase) "0123456789ABCDEF" else "0123456789abcdef";
 
+    var pos: usize = 0;
     for (secret) |byte| {
         if (byte == ' ') {
-            try out.append(gpa, '+');
+            out[pos] = '+';
+            pos += 1;
         } else if (is_url_unreserved(byte)) {
-            try out.append(gpa, byte);
+            out[pos] = byte;
+            pos += 1;
         } else {
-            try out.appendSlice(gpa, &[_]u8{ '%', digits[byte >> 4], digits[byte & 0x0f] });
+            out[pos] = '%';
+            out[pos + 1] = digits[byte >> 4];
+            out[pos + 2] = digits[byte & 0x0f];
+            pos += 3;
         }
     }
-    return out.toOwnedSlice(gpa);
+    assert(pos == exact_len);
+    return out;
 }
 
 fn add_form_plus_variants(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     added: *u32,
     secret: []const u8,
     strength: types.SecretStrength,
@@ -982,14 +1183,14 @@ fn add_form_plus_variants(
         std.crypto.secureZero(u8, upper);
         gpa.free(upper);
     }
-    try append_needle_dedup(gpa, list, added, upper, .form_plus, strength, secret_index);
+    try append_needle_dedup(gpa, builder, added, upper, .form_plus, strength, secret_index);
 
     const lower = try encode_form_plus(gpa, secret, false);
     defer {
         std.crypto.secureZero(u8, lower);
         gpa.free(lower);
     }
-    try append_needle_dedup(gpa, list, added, lower, .form_plus, strength, secret_index);
+    try append_needle_dedup(gpa, builder, added, lower, .form_plus, strength, secret_index);
 }
 
 const JsonEscapeMode = struct {
@@ -998,54 +1199,84 @@ const JsonEscapeMode = struct {
     uppercase_hex: bool = false,
 };
 
+fn json_escaped_byte_len(byte: u8, mode: JsonEscapeMode) usize {
+    return switch (byte) {
+        '"', '\\', 0x08, 0x0c, '\n', '\r', '\t' => 2,
+        '/' => if (mode.escape_slash) 2 else 1,
+        '<', '>', '&' => if (mode.escape_html) 6 else 1,
+        else => if (byte < 0x20) 6 else 1,
+    };
+}
+
+fn copy_into(dst: []u8, pos: *usize, src: []const u8) void {
+    @memcpy(dst[pos.* .. pos.* + src.len], src);
+    pos.* += src.len;
+}
+
 fn encode_json_escaped(
     gpa: Allocator,
     secret: []const u8,
     mode: JsonEscapeMode,
 ) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer {
-        if (out.items.len > 0) std.crypto.secureZero(u8, out.items);
-        out.deinit(gpa);
+    var exact_len: usize = 0;
+    for (secret) |byte| {
+        exact_len += json_escaped_byte_len(byte, mode);
     }
-    try out.ensureTotalCapacity(gpa, secret.len);
+
+    const out = try gpa.alloc(u8, exact_len);
+    errdefer {
+        if (out.len > 0) std.crypto.secureZero(u8, out);
+        gpa.free(out);
+    }
     const digits = if (mode.uppercase_hex) "0123456789ABCDEF" else "0123456789abcdef";
 
+    var pos: usize = 0;
     for (secret) |byte| {
         switch (byte) {
-            '"' => try out.appendSlice(gpa, "\\\""),
-            '\\' => try out.appendSlice(gpa, "\\\\"),
-            '/' => if (mode.escape_slash)
-                try out.appendSlice(gpa, "\\/")
-            else
-                try out.append(gpa, '/'),
-            0x08 => try out.appendSlice(gpa, "\\b"),
-            0x0c => try out.appendSlice(gpa, "\\f"),
-            '\n' => try out.appendSlice(gpa, "\\n"),
-            '\r' => try out.appendSlice(gpa, "\\r"),
-            '\t' => try out.appendSlice(gpa, "\\t"),
+            '"' => copy_into(out, &pos, "\\\""),
+            '\\' => copy_into(out, &pos, "\\\\"),
+            '/' => copy_into(out, &pos, if (mode.escape_slash) "\\/" else "/"),
+            0x08 => copy_into(out, &pos, "\\b"),
+            0x0c => copy_into(out, &pos, "\\f"),
+            '\n' => copy_into(out, &pos, "\\n"),
+            '\r' => copy_into(out, &pos, "\\r"),
+            '\t' => copy_into(out, &pos, "\\t"),
             '<', '>', '&' => if (mode.escape_html) {
-                try out.appendSlice(gpa, &[_]u8{
+                copy_into(out, &pos, &[_]u8{
                     '\\', 'u', '0', '0', digits[byte >> 4], digits[byte & 0x0f],
                 });
-            } else {
-                try out.append(gpa, byte);
-            },
+            } else copy_into(out, &pos, &.{byte}),
             else => if (byte < 0x20) {
-                try out.appendSlice(gpa, &[_]u8{
+                copy_into(out, &pos, &[_]u8{
                     '\\', 'u', '0', '0', digits[byte >> 4], digits[byte & 0x0f],
                 });
-            } else {
-                try out.append(gpa, byte);
-            },
+            } else copy_into(out, &pos, &.{byte}),
         }
     }
-    return out.toOwnedSlice(gpa);
+    assert(pos == exact_len);
+    return out;
+}
+
+fn add_json_mode(
+    gpa: Allocator,
+    builder: *NeedleBuilder,
+    added: *u32,
+    secret: []const u8,
+    strength: types.SecretStrength,
+    secret_index: u16,
+    mode: JsonEscapeMode,
+) InitError!void {
+    const enc = try encode_json_escaped(gpa, secret, mode);
+    defer {
+        std.crypto.secureZero(u8, enc);
+        gpa.free(enc);
+    }
+    try append_needle_dedup(gpa, builder, added, enc, .json_escaped, strength, secret_index);
 }
 
 fn add_json_variants(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     added: *u32,
     secret: []const u8,
     strength: types.SecretStrength,
@@ -1064,70 +1295,31 @@ fn add_json_variants(
         }
     }
 
-    const std_lower = try encode_json_escaped(gpa, secret, .{});
-    defer {
-        std.crypto.secureZero(u8, std_lower);
-        gpa.free(std_lower);
-    }
-    try append_needle_dedup(gpa, list, added, std_lower, .json_escaped, strength, secret_index);
-
+    try add_json_mode(gpa, builder, added, secret, strength, secret_index, .{});
     if (has_hex_ctrl) {
-        const std_upper = try encode_json_escaped(gpa, secret, .{ .uppercase_hex = true });
-        defer {
-            std.crypto.secureZero(u8, std_upper);
-            gpa.free(std_upper);
-        }
-        try append_needle_dedup(gpa, list, added, std_upper, .json_escaped, strength, secret_index);
+        try add_json_mode(gpa, builder, added, secret, strength, secret_index, .{
+            .uppercase_hex = true,
+        });
     }
-
     if (has_html) {
-        const html_lower = try encode_json_escaped(gpa, secret, .{ .escape_html = true });
-        defer {
-            std.crypto.secureZero(u8, html_lower);
-            gpa.free(html_lower);
-        }
-        try append_needle_dedup(
-            gpa,
-            list,
-            added,
-            html_lower,
-            .json_escaped,
-            strength,
-            secret_index,
-        );
-
-        const html_upper = try encode_json_escaped(gpa, secret, .{
+        try add_json_mode(gpa, builder, added, secret, strength, secret_index, .{
+            .escape_html = true,
+        });
+        try add_json_mode(gpa, builder, added, secret, strength, secret_index, .{
             .escape_html = true,
             .uppercase_hex = true,
         });
-        defer {
-            std.crypto.secureZero(u8, html_upper);
-            gpa.free(html_upper);
-        }
-        try append_needle_dedup(
-            gpa,
-            list,
-            added,
-            html_upper,
-            .json_escaped,
-            strength,
-            secret_index,
-        );
     }
-
     if (has_slash) {
-        const slash = try encode_json_escaped(gpa, secret, .{ .escape_slash = true });
-        defer {
-            std.crypto.secureZero(u8, slash);
-            gpa.free(slash);
-        }
-        try append_needle_dedup(gpa, list, added, slash, .json_escaped, strength, secret_index);
+        try add_json_mode(gpa, builder, added, secret, strength, secret_index, .{
+            .escape_slash = true,
+        });
     }
 }
 
 fn add_base64_variants(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     added: *u32,
     secret: []const u8,
     strength: types.SecretStrength,
@@ -1135,7 +1327,7 @@ fn add_base64_variants(
 ) InitError!void {
     try add_base64_family(
         gpa,
-        list,
+        builder,
         added,
         secret,
         strength,
@@ -1146,7 +1338,7 @@ fn add_base64_variants(
     );
     try add_base64_family(
         gpa,
-        list,
+        builder,
         added,
         secret,
         strength,
@@ -1159,7 +1351,7 @@ fn add_base64_variants(
 
 fn add_base64_family(
     gpa: Allocator,
-    list: *std.ArrayList(Needle),
+    builder: *NeedleBuilder,
     added: *u32,
     secret: []const u8,
     strength: types.SecretStrength,
@@ -1176,7 +1368,7 @@ fn add_base64_family(
         gpa.free(pad_buf);
     }
     const padded = padded_enc.encode(pad_buf, secret);
-    try append_needle_dedup(gpa, list, added, padded, form, strength, secret_index);
+    try append_needle_dedup(gpa, builder, added, padded, form, strength, secret_index);
 
     // Exact unpadded encoding (deduplicated when secret.len % 3 == 0).
     const unpad_len = unpadded_enc.calcSize(secret.len);
@@ -1186,7 +1378,7 @@ fn add_base64_family(
         gpa.free(unpad_buf);
     }
     const unpadded = unpadded_enc.encode(unpad_buf, secret);
-    try append_needle_dedup(gpa, list, added, unpadded, form, strength, secret_index);
+    try append_needle_dedup(gpa, builder, added, unpadded, form, strength, secret_index);
 
     // Weak secrets never emit shifted Base64 interior slices.
     if (strength != .strong) return;
@@ -1225,7 +1417,7 @@ fn add_base64_family(
         if (encoded.len <= lead_drop + tail_drop) continue;
         const interior = encoded[lead_drop .. encoded.len - tail_drop];
         if (interior.len < BASE64_SHIFTED_MIN_CHARS) continue;
-        try append_needle_dedup(gpa, list, added, interior, form, strength, secret_index);
+        try append_needle_dedup(gpa, builder, added, interior, form, strength, secret_index);
     }
 }
 
@@ -1397,11 +1589,20 @@ test "vault redact: multi-encoding matrix (raw, url, form, json, b64 std/url 3-p
 
                 const line = try std.fmt.allocPrint(gpa, "Authorization: Basic {s}\n", .{b64});
                 defer gpa.free(line);
-
                 const redacted = try redact_slice(gpa, &sec_red, line);
                 defer gpa.free(redacted);
-                try testing.expect(std.mem.find(u8, redacted, REDACTED_MARKER) != null);
-                try testing.expect(!std.mem.eql(u8, redacted, line));
+                try testing.expectEqualStrings(
+                    "Authorization: Basic " ++ REDACTED_MARKER ++ "\n",
+                    redacted,
+                );
+
+                // Exercise 3-phase shifted Base64 interior needles outside Basic context as well.
+                const blob_line = try std.fmt.allocPrint(gpa, "blob: {s}\n", .{b64});
+                defer gpa.free(blob_line);
+                const blob_redacted = try redact_slice(gpa, &sec_red, blob_line);
+                defer gpa.free(blob_redacted);
+                try testing.expect(std.mem.find(u8, blob_redacted, REDACTED_MARKER) != null);
+                try testing.expect(!std.mem.eql(u8, blob_redacted, blob_line));
             }
         }
     }
@@ -1652,4 +1853,124 @@ test "vault redact: enforces REDACT_SECRETS_MAX limit and handles empty redactor
         slot.* = .{ .bytes = "StrongSecret#1234", .strength = .strong };
     }
     try testing.expectError(error.TooManySecrets, Redactor.init(gpa, &too_many));
+
+    // Oversized needle candidates fail closed with NeedleLimitExceeded instead of dropping.
+    var builder = try NeedleBuilder.init(gpa, 1);
+    defer builder.deinit_all(gpa);
+    const oversized = try gpa.alloc(u8, NEEDLE_BYTES_MAX + 1);
+    defer gpa.free(oversized);
+    @memset(oversized, 'x');
+    var added: u32 = 0;
+    try testing.expectError(
+        error.NeedleLimitExceeded,
+        append_needle_dedup(gpa, &builder, &added, oversized, .raw, .strong, 0),
+    );
+}
+
+test "vault redact: Basic auth decoded payload redacts weak secrets one-shot and chunk-split" {
+    const gpa = testing.allocator;
+    const inputs = [_]SecretInput{
+        .{ .bytes = "dev", .strength = .weak },
+    };
+
+    var redactor = try Redactor.init(gpa, &inputs);
+    defer redactor.deinit(gpa);
+
+    // base64("user:dev") -> "dXNlcjpkZXY=" (padded) and "dXNlcjpkZXY" (unpadded).
+    const basic_padded = "Authorization: Basic dXNlcjpkZXY=\r\n";
+    const expected_crlf = "Authorization: Basic " ++ REDACTED_MARKER ++ "\r\n";
+
+    // One-shot redaction: padded, unpadded, EOF-terminated, and URL-safe variants.
+    const r_padded = try redact_slice(gpa, &redactor, basic_padded);
+    defer gpa.free(r_padded);
+    try testing.expectEqualStrings(expected_crlf, r_padded);
+
+    const r_unpadded = try redact_slice(gpa, &redactor, "Authorization: Basic dXNlcjpkZXY");
+    defer gpa.free(r_unpadded);
+    try testing.expectEqualStrings("Authorization: Basic " ++ REDACTED_MARKER, r_unpadded);
+
+    // URL-safe Base64 containing '-' / '_' around weak secret (0xfb 0xff -> "-_8" in url_safe).
+    const url_raw = "\xfb\xff:dev";
+    var url_b64_buf: [16]u8 = undefined;
+    const url_b64 = std.base64.url_safe.Encoder.encode(&url_b64_buf, url_raw);
+    const url_hdr = try std.fmt.allocPrint(gpa, "Authorization: Basic {s}\r\n", .{url_b64});
+    defer gpa.free(url_hdr);
+    const r_url = try redact_slice(gpa, &redactor, url_hdr);
+    defer gpa.free(r_url);
+    try testing.expectEqualStrings(expected_crlf, r_url);
+
+    // HTTP obs-fold before Basic token.
+    const folded_basic = "Authorization: Basic\r\n   dXNlcjpkZXY=\r\n";
+    const r_folded = try redact_http_headers(gpa, &redactor, folded_basic);
+    defer gpa.free(r_folded);
+    try testing.expectEqualStrings(expected_crlf, r_folded);
+
+    // Chunk-split adversarial tests: 1-byte, 2-byte, 3-byte, and every single split index.
+    for ([_]usize{ 1, 2, 3 }) |step| {
+        var stream = try StreamRedactor.init(gpa, &redactor);
+        defer stream.deinit(gpa);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        var i: usize = 0;
+        while (i < basic_padded.len) : (i += step) {
+            const end = @min(i + step, basic_padded.len);
+            try stream.feed(&redactor, basic_padded[i..end], &out.writer);
+        }
+        try stream.finish(&redactor, &out.writer);
+        try testing.expectEqualStrings(expected_crlf, out.written());
+        try testing.expect(std.mem.find(u8, out.written(), "dXNl") == null);
+    }
+
+    for (1..basic_padded.len) |split| {
+        var stream = try StreamRedactor.init(gpa, &redactor);
+        defer stream.deinit(gpa);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        try stream.feed(&redactor, basic_padded[0..split], &out.writer);
+        try stream.feed(&redactor, basic_padded[split..], &out.writer);
+        try stream.finish(&redactor, &out.writer);
+        try testing.expectEqualStrings(expected_crlf, out.written());
+    }
+
+    // EOF right after token (no trailing CRLF), fed 1 byte at a time.
+    {
+        const eof_basic = "Authorization: Basic dXNlcjpkZXY=";
+        var stream = try StreamRedactor.init(gpa, &redactor);
+        defer stream.deinit(gpa);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        for (0..eof_basic.len) |i| {
+            try stream.feed(&redactor, eof_basic[i .. i + 1], &out.writer);
+        }
+        try stream.finish(&redactor, &out.writer);
+        try testing.expectEqualStrings("Authorization: Basic " ++ REDACTED_MARKER, out.written());
+    }
+
+    // Negative case: Authorization: Basic base64("user:other") stays intact (one-shot & 1-byte).
+    const benign = "Authorization: Basic dXNlcjpvdGhlcg==\r\n";
+    const r_benign = try redact_slice(gpa, &redactor, benign);
+    defer gpa.free(r_benign);
+    try testing.expectEqualStrings(benign, r_benign);
+
+    {
+        var stream = try StreamRedactor.init(gpa, &redactor);
+        defer stream.deinit(gpa);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        for (0..benign.len) |i| {
+            try stream.feed(&redactor, benign[i .. i + 1], &out.writer);
+        }
+        try stream.finish(&redactor, &out.writer);
+        try testing.expectEqualStrings(benign, out.written());
+    }
+
+    // Negative case: prose "basic developer" must not corrupt "developer".
+    const prose = "This is basic developer documentation.";
+    const r_prose = try redact_slice(gpa, &redactor, prose);
+    defer gpa.free(r_prose);
+    try testing.expectEqualStrings(prose, r_prose);
 }
