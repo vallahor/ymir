@@ -2801,13 +2801,16 @@ test "policy_prerun: a helper call is checked by the helper it is, whatever its 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var clock: FakeClock = .{ .wall = 5 };
-    const pol = "{\"rules\":[{\"deny\":\"spawn * model=p/denied *\"},{\"deny\":\"signal yw_a\"}]}";
+    const pol = "{\"rules\":[{\"deny\":\"plan step\"},{\"deny\":\"signal yw_a\"}]}";
     var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
     defer gate.deinit();
-    const steps = "\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\",\"model\":\"p/denied\"}]}";
     const Pair = struct { name: []const u8, plain: []const u8, with_action: []const u8 };
     const pairs = [_]Pair{
-        .{ .name = "plan", .plain = "{" ++ steps, .with_action = "{\"action\":\"show\"," ++ steps },
+        .{
+            .name = "plan",
+            .plain = "{\"step\":2}",
+            .with_action = "{\"action\":\"show\",\"step\":2}",
+        },
         .{
             .name = "worker",
             .plain = "{\"id\":\"yw_a\",\"cancel\":true}",
@@ -3070,7 +3073,7 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
     var clock: FakeClock = .{ .wall = 5 };
     const pol = "{\"rules\":[{\"deny\":\"spawn * model=*opus*\",\"why\":\"workers run on " ++
         "cheaper models here\"},{\"deny\":\"signal yw_keep\"},{\"deny\":\"msg *\"}," ++
-        "{\"deny\":\"plan create\"}]}";
+        "{\"deny\":\"plan decide\"}]}";
     var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
     defer gate.deinit();
     const opus = "Blocked by the project policy: workers run on cheaper models here " ++
@@ -3108,8 +3111,8 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
         },
         .{
             .tool = "plan",
-            .args = "{\"action\":\"create\",\"title\":\"t\"}",
-            .text = "Blocked by the project policy rule \"deny plan create\".",
+            .args = "{\"action\":\"decide\",\"what\":\"x\"}",
+            .text = "Blocked by the project policy rule \"deny plan decide\".",
         },
         .{
             .tool = "plan",
@@ -3221,7 +3224,7 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
             .args = "{\"log\":5}",
             .text = blocked ++ "\"deny exec git log\".",
         },
-        // The plan verbs of a step's state and an entry's kind, and a plan's starts.
+        // The plan verbs of a step's state and an entry's kind.
         .{
             .tool = "plan",
             .args = "{\"action\":\"step\",\"step\":1,\"state\":\"done\"}",
@@ -3231,12 +3234,6 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
             .tool = "plan",
             .args = "{\"action\":\"entry\",\"kind\":\"review\",\"text\":\"ok\"}",
             .text = blocked ++ "\"deny plan review\".",
-        },
-        .{
-            .tool = "plan",
-            .args = "{\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
-                "\"worktree\":false}]}",
-            .text = blocked ++ "\"deny spawn * model=*opus*\".",
         },
     };
     for (cases) |case| {

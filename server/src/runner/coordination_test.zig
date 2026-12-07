@@ -67,7 +67,7 @@ test "workflow step closes on a pass result" {
     defer owner.deinit();
     const plan_id = (try planner.create(owner.planner_db, tree, "s_1", "p", "", &.{
         .{ .title = "s1", .kind = .code, .who = "yw_step1", .accept = &.{"builds"} },
-        .{ .title = "s2", .kind = .code, .who = "yw_step2" },
+        .{ .title = "s2", .kind = .code, .who = "yw_step2", .needs = &.{1} },
     }, 1000)).ok;
 
     const ids = [_][]const u8{ "yw_step1", "yw_step2" };
@@ -135,4 +135,39 @@ test "workflow step closes on a pass result" {
     try testing.expectEqual(planner.StepState.done, after.steps[0].state);
     try testing.expectEqual(@as(?bool, true), after.steps[0].criteria[0].pass);
     try testing.expect(after.steps[1].state != .done);
+
+    // A pass of the final step closes it and leaves the plan, step and link rows present.
+    var final_coord: Coordination = undefined;
+    try final_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{
+            .id = "yw_step2",
+            .session = "s_1",
+            .cwd = tree,
+            .role = .worker,
+            .plan = plan_id,
+        },
+        .reply_timeout_ms = 10_000,
+    });
+    defer final_coord.deinit();
+    const final_helpers = final_coord.helpers();
+    const final_res = try final_helpers.call(
+        final_helpers.context,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"checks\":[\"tests exit 0\"]}",
+        &stop,
+        null,
+    );
+    try testing.expect(!final_res.failed);
+
+    const final_plan = (try planner.load(owner.planner_db, arena, plan_id)) orelse
+        return error.TestPlanMissing;
+    try testing.expectEqual(planner.PlanState.done, final_plan.state);
+    try testing.expectEqual(@as(usize, 2), final_plan.steps.len);
+    try testing.expectEqual(planner.StepState.done, final_plan.steps[0].state);
+    try testing.expectEqual(@as(?bool, true), final_plan.steps[0].criteria[0].pass);
+    try testing.expectEqual(planner.StepState.done, final_plan.steps[1].state);
+    try testing.expectEqualSlices(u32, &.{1}, final_plan.steps[1].needs);
 }

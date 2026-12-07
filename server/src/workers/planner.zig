@@ -560,6 +560,9 @@ pub const StepUpdate = struct {
     checker: []const u8 = "",
     /// The checker is the plan's own session, which may check any step.
     owner: bool = false,
+    /// When every step ends, keep the plan, step and link rows and mark the plan done instead of
+    /// deleting them.
+    keep_on_end: bool = false,
 };
 
 pub const Changed = struct {
@@ -719,7 +722,18 @@ pub fn set_step(
     for (plan.steps) |other| all_ended = all_ended and ended(other.state);
     if (all_ended) {
         assert(changed.next_active == 0);
-        try delete_rows(db, id);
+        if (update.keep_on_end) {
+            var statement = try db.prepare(
+                "UPDATE plan SET state = ?1, updated = ?2 WHERE id = ?3",
+            );
+            defer statement.finalize();
+            try statement.bind_int(1, @backingInt(PlanState.done));
+            try statement.bind_int(2, now_ms);
+            try statement.bind_int(3, id);
+            _ = try statement.step();
+        } else {
+            try delete_rows(db, id);
+        }
         changed.plan_ended = true;
     } else {
         try exec_plan(db, "UPDATE plan SET updated = max(updated, 0) WHERE id = ?1", id);

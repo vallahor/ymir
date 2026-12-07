@@ -193,6 +193,20 @@ const Rig = struct {
             .{ .stop = &rig.stop },
         );
     }
+
+    fn seed_plan(rig: *Rig, title: []const u8, steps: []const planner.StepIn) !i64 {
+        const id = (try planner.create(
+            rig.planner_db,
+            rig.coordinator.caller.cwd,
+            rig.coordinator.caller.session,
+            title,
+            "",
+            steps,
+            rig.fake_clock.wall,
+        )).ok;
+        rig.coordinator.caller.plan = id;
+        return id;
+    }
 };
 
 test "worker start: a standard name stays byte-identical" {
@@ -239,8 +253,8 @@ test "worker start: a missing or unusable name is inferred from the task" {
     _ = try rig.go("subagent.code{task='Trim the cache\\nsecond line', " ++
         "name=string.rep('x', 97), scout_skip='no files'}");
     // A plan step with an unusable name takes its standardized title.
-    _ = try rig.go("tools.plan{title='P', steps={{title='DX:  build  it', task='c', " ++
-        "name='   ', scout_skip='no files'}}}");
+    _ = try rig.seed_plan("P", &.{.{ .title = "DX:  build  it" }});
+    _ = try rig.go("subagent.code{step=1, task='c', name='   ', scout_skip='no files'}");
     try testing.expectEqual(@as(usize, 4), rig.scheduler.actor.entries.items.len);
     try testing.expectEqualStrings("Fix the parser bug", rig.scheduler.actor.get(0).name);
     try testing.expectEqualStrings(
@@ -1037,7 +1051,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     const oracle_plan = try rig.go(
         "return tools.plan({title=\"P\", steps={{title=\"s\"}}, expect=\"fail\"})",
     );
-    try testing.expect(std.mem.find(u8, oracle_plan.text, "an oracle only answers") != null);
+    try testing.expect(std.mem.find(u8, oracle_plan.text, "plan{title, steps} is removed") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     // The oracle answers a worker's call to main that it took; main gets a notice of the
     // answer.
@@ -1107,11 +1121,12 @@ test "workers tools: start, native worker and plan steps enforce both deny rules
         \\  policy={rules={{deny="exec git push *"}}}})
     );
     rig.coordinator.control = rig.direct.control();
+    _ = try rig.seed_plan("P", &.{.{ .title = "s1" }});
     _ = try rig.go(
         \\subagent.code{task="a", name="one", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}
-        \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files",
-        \\  policy={rules={{deny="exec git push *"}}}}}}
+        \\subagent.code{task="c", step=1, scout_skip="no files",
+        \\  policy={rules={{deny="exec git push *"}}}}
     );
     try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
     const expected = try rig.arena.allocator().print(
@@ -1275,69 +1290,12 @@ test "workers tools: claim, decisions and plan carry the reference schema bytes"
 const REFERENCE_PLAN_LEN: usize = 2179;
 const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
-test "workers tools: plan with a create action shows the outline" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const created = try rig.go(
-        "text(tools.plan{action='create', title='t', steps={{title='s',accept={}}}})",
-    );
-    try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", created.text);
-    try testing.expect(!created.failed);
-}
-
-test "workers tools: plan create adds a design step and keeps uses and who" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const created = try rig.go("text(tools.plan{action='create', title='Ship', steps={" ++
-        "{title='build', design=true, accept={'tests pass'}, task='Build it.', " ++
-        "scout_skip='no files'}, {title='docs', uses={1}, who='main'}}})");
-    try testing.expect(!created.failed);
-    // The design step comes before its work step; needs and uses name the work steps.
-    try testing.expectEqualStrings("P1 \"Ship\" (open, 0/3 done)\n" ++
-        "  [>] 1 Design: build · 0/4 criteria passed\n" ++
-        "  [ ] 2 build · needs 1 · 0/1 criteria passed\n" ++
-        "  [ ] 3 docs · main · uses 2\n" ++
-        // The task of input 1 belongs to its work step, which waits for the design.
-        "step 2: worker: not started: step 2 needs step [1] to end first", created.text);
-    const made = (try planner.load(rig.planner_db, rig.arena.allocator(), 1)) orelse
-        return error.TestUnexpectedResult;
-    const design = [_][]const u8{
-        "Invariants listed",
-        "Design recorded in notes",
-        "Tests include failure cases",
-        "Reviewer approved",
-    };
-    try testing.expectEqual(design.len, made.steps[0].criteria.len);
-    for (design, made.steps[0].criteria) |want, criterion| {
-        try testing.expectEqualStrings(want, criterion.text);
-    }
-}
-
-test "workers tools: plan create tells what it did to the other open plans" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    _ = try rig.go("return tools.plan{action='create', title='Old', steps={'a'}}");
-    const second = try rig.go("text(tools.plan{action='create', title='Mid', steps={'a', 'b'}})");
-    try testing.expectEqualStrings("P2 \"Mid\" (open, 0/2 done)\n  [>] 1 a\n  [ ] 2 b\n" ++
-        "replaced P1 (no work started)", second.text);
-    _ = try rig.go("return tools.plan{action='entry', step=1, kind='report', text='did it'}");
-    const third = try rig.go("text(tools.plan{action='create', title='New', steps={'x'}})");
-    try testing.expectEqualStrings("P3 \"New\" (open, 0/1 done)\n  [>] 1 x\n" ++
-        "kept P2 \"Mid\" (step 1 active · 1 entry): work started, so it stays open. While " ++
-        "both are open, every write needs plan=N (plan=3 for the new plan, plan=2 for this " ++
-        "one); show with no plan shows P3. Finish it or drop it (plan action=drop " ++
-        "plan=2).", third.text);
-}
-
 test "workers tools: plan entry says what it saved and refuses with the reason" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    _ = try rig.go("return tools.plan{action='create', title='Ship', steps={'build'}}");
+    _ = try rig.seed_plan("Ship", &.{.{ .title = "build" }});
     const long = try arena.alloc(u8, 70000);
     @memset(long, 'x');
     const saved = [_][2][]const u8{
@@ -1414,47 +1372,15 @@ test "workers tools: plan entry says what it saved and refuses with the reason" 
     }
 }
 
-test "workers tools: plan create refusals name the limit and say that no plan was made" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const arena = rig.arena.allocator();
-    const cases = [_][2][]const u8{
-        .{
-            "{\"action\":\"create\",\"title\":\" \",\"steps\":[\"a\"]}",
-            "plan create needs a title.",
-        },
-        .{
-            // Eight steps and one design step are nine steps.
-            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[{\"title\":\"1\"," ++
-                "\"design\":true}," ++
-                "\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}",
-            "plan create: 9 steps (design steps count), the most a plan has is 8: a plan is " ++
-                "one delivery. Split the work into plans of at most 8 steps, or merge steps. " ++
-                "No plan was made and none was replaced.",
-        },
-        .{
-            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[\"a\",{\"title\":\"b\"," ++
-                "\"accept\":" ++
-                "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}]}",
-            "plan create: step 2 has 9 accept criteria, at most 8. No plan was made.",
-        },
-    };
-    for (cases) |case| {
-        const result = try rig.coordinator.call(arena, .plan, case[0]);
-        try testing.expect(result.failed);
-        try testing.expectEqualStrings(case[1], result.text);
-        try testing.expectEqual(0, rig.coordinator.caller.plan);
-    }
-}
-
 test "workers tools: plan lists, records a decision and drops the plan" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
+    const empty = try rig.go("text(tools.plan{action='list'})");
+    try testing.expect(!empty.failed);
+    try testing.expectEqualStrings("This project has no plans.", empty.text);
+    _ = try rig.seed_plan("release", &.{ .{ .title = "check" }, .{ .title = "finish" } });
     const output = try rig.go(
-        \\text(tools.plan{action='list'})
-        \\tools.plan{action='create', title='release', steps={'check', 'finish'}}
         \\text(tools.plan{action='list'})
         \\text(tools.plan{action='decide', what='Use p', why='Less work', evidence='test'})
         \\text(tools.plan{action='decide', decision=1, result='kept'})
@@ -1465,7 +1391,7 @@ test "workers tools: plan lists, records a decision and drops the plan" {
     );
     try testing.expect(!output.failed);
     try testing.expectEqualStrings(
-        "This project has no plans.\nP1 \"release\" (open)\n" ++
+        "P1 \"release\" (open)\n" ++
             "P1 decision D1 saved\nP1 decision D1 saved\n" ++
             "P1 \"release\" dropped (0/2 steps done) and removed from the planner.\n" ++
             "This project has no plans.\nfalse\nplan: no open plan to drop.",
@@ -1473,40 +1399,29 @@ test "workers tools: plan lists, records a decision and drops the plan" {
     );
 }
 
-test "workers tools: plan create keeps its guide data after streaming" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const Stream = @import("../codemode/stream.zig");
-    const stream = try Stream.create(
-        testing.allocator,
-        testing.io,
-        rig.coord.catalog(),
-        .{ .mode = .on },
-    );
-    defer stream.destroy();
-    const code = "text(tools.plan{action='create',title='t',steps={{title='s',accept={}}}})";
-    try stream.feed("{\"code\":\"" ++ code ++ "\"}");
-    const result = (try stream.finish(rig.arena.allocator(), code, &rig.stop)).?;
-    try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", result.text);
-    try testing.expectEqual(1, result.nested.len);
-    try testing.expectEqual(1, result.nested[0].created_plan);
-}
-
 test "workers tools: plan keeps the acceptance gate" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const created = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", " ++
-        "steps={{title=\"build\", " ++
-        "accept={\"tests pass\"}}, {title=\"docs\", needs={1}}}}");
-    try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)\n" ++
+    _ = try rig.seed_plan("Ship", &.{
+        .{ .title = "build", .accept = &.{"tests pass"} },
+        .{ .title = "docs", .needs = &.{1} },
+    });
+    const shown = try rig.go("return tools.plan{action=\"show\"}");
+    try testing.expect(std.mem.find(u8, shown.text, "P1 \"Ship\" (open, 0/2 done)\n" ++
         "  [>] 1 build · 0/1 criteria passed\n  [ ] 2 docs · needs 1") != null);
     const early = try rig.go("return tools.plan({action=\"step\", step=2, " ++
         "state=\"active\", expect=\"fail\"})");
     try testing.expect(
         std.mem.find(u8, early.text, "plan: step 2 needs step [1] to end first") != null,
     );
+    const direct_done = try rig.go("return tools.plan({action=\"step\", step=1, " ++
+        "state=\"done\", expect=\"fail\"})");
+    try testing.expect(std.mem.find(
+        u8,
+        direct_done.text,
+        "plan: the host closes step 1 from the child's typed done{} result, not state=\"done\".",
+    ) != null);
     const no_step = try rig.go("return tools.plan({action=\"step\", step=9, " ++
         "brief=\"x\", expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, no_step.text, "plan: P1 has steps 1-2") != null);
@@ -1515,9 +1430,11 @@ test "workers tools: step packet gives a step worker the done contract and the c
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
-        "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}, " ++
-        "{title=\"docs\", needs={1}}, {title=\"other\"}}}");
+    _ = try rig.seed_plan("Ship", &.{
+        .{ .title = "build", .summary = "the binary", .accept = &.{"tests pass"} },
+        .{ .title = "docs", .needs = &.{1} },
+        .{ .title = "other" },
+    });
     const started = try rig.go(
         "return subagent.code{task='Build it.', step=1, scout_skip='no files'}.text",
     );
@@ -1543,8 +1460,7 @@ test "workers tools: step packet of a step with no criteria names the host's clo
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", " ++
-        "steps={{title=\"build\"}}}");
+    _ = try rig.seed_plan("Ship", &.{.{ .title = "build" }});
     const started = try rig.go(
         "return subagent.code{task='Build it.', step=1, scout_skip='no files'}.text",
     );
@@ -1560,8 +1476,9 @@ test "workers tools: reviewer packet gives the step's criteria and the review ca
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
-        "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}}}");
+    _ = try rig.seed_plan("Ship", &.{
+        .{ .title = "build", .summary = "the binary", .accept = &.{"tests pass"} },
+    });
     const started = try rig.go(
         "return subagent.code{task='Build it.', step=1, scout_skip='no files'}.text",
     );
@@ -1640,12 +1557,7 @@ test "workers tools: plan payload refusals come before the planner" {
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const created = try rig.coordinator.call(
-        arena,
-        .plan,
-        "{\"action\":\"create\",\"title\":\"Keep\",\"steps\":[\"One\",\"Two\"]}",
-    );
-    try testing.expect(!created.failed);
+    _ = try rig.seed_plan("Keep", &.{ .{ .title = "One" }, .{ .title = "Two" } });
     // The whole shape follows one field's error.
     const shaped = [_][2][]const u8{
         .{
@@ -2702,32 +2614,6 @@ test "workers tools: query caps the visible rows at 200" {
     try testing.expectEqualStrings("query: limit is an integer from 1 to 200", too_many.text);
 }
 
-test "workers tools: plan starts every eligible task and reports each refusal" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const created = try rig.coordinator.call(rig.arena.allocator(), .plan,
-        \\{"title":"P","steps":[
-        \\ {"title":"one","task":"A","scout_skip":"no files"},
-        \\ {"title":"blocked","task":"B","scout_skip":"no files","needs":[1]},
-        \\ {"title":"no evidence","task":"C"},
-        \\ {"title":"four","task":"D","scout_skip":"no files","model":"m/x"},
-        \\ {"title":"no task"}]}
-    );
-    const items = try std.json.parseFromSliceLeaky(
-        []const Coordinator.PlanStart,
-        rig.arena.allocator(),
-        created.details_json,
-        .{},
-    );
-    try testing.expectEqual(4, items.len);
-    try testing.expect(items[0].run != null);
-    try testing.expect(items[1].@"error" != null);
-    try testing.expect(items[2].@"error" != null);
-    try testing.expect(items[3].run != null);
-    try testing.expectEqualStrings("m/x", rig.scheduler.actor.get(1).model);
-}
-
 test "workers tools: start defaults to a managed tree only in a checkout with a commit" {
     var rig: Rig = undefined;
     try rig.init();
@@ -2914,10 +2800,7 @@ test "task kind: start step takes the step kind without a kind argument" {
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const created = try rig.go(
-        "return tools.plan{title='Ship', steps={{title='Bug', kind='fix'}}}.text",
-    );
-    try testing.expect(!created.failed);
+    _ = try rig.seed_plan("Ship", &.{.{ .title = "Bug", .kind = .fix }});
     const started = try rig.go(
         "return tools.subagent{role='worker', task='fix the bug', step=1, " ++
             "scout_skip='no files'}",
@@ -2946,16 +2829,17 @@ test "task kind: a step and start without kind keep today's output byte for byte
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const created = try rig.go(
-        "return tools.plan{title='Ship', steps={{title='Build', accept={'tests pass'}}, " ++
-            "{title='Verify', needs={1}}}}.text",
-    );
-    try testing.expect(!created.failed);
+    _ = try rig.seed_plan("Ship", &.{
+        .{ .title = "Build", .accept = &.{"tests pass"} },
+        .{ .title = "Verify", .needs = &.{1} },
+    });
+    const shown = try rig.go("return tools.plan{action='show'}");
+    try testing.expect(!shown.failed);
     try testing.expectEqualStrings(
         "P1 \"Ship\" (open, 0/2 done)\n" ++
             "  [>] 1 Build · 0/1 criteria passed\n" ++
             "  [ ] 2 Verify · needs 1",
-        created.text,
+        shown.text,
     );
     // The native subagent tool with no kind: the start infers it.
     const started = try rig.go(
@@ -2984,15 +2868,7 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
     defer rig.deinit();
     const arena = rig.arena.allocator();
 
-    // Unknown kind on a plan step is refused with the seven names.
-    const bad_step = try rig.go(
-        "local ok, why = pcall(tools.plan, {title='Bad', steps={{title='x', kind='bogus'}}}); " ++
-            "assert(not ok); return why",
-    );
-    try testing.expect(!bad_step.failed);
-    try testing.expect(std.mem.find(u8, bad_step.text, run_module.TaskKind.NAMES) != null);
-
-    // Explicit empty kind at start is also refused with the seven names.
+    // Explicit empty kind at start is refused with the seven names.
     const empty_kind = try rig.coordinator.worker_start(
         arena,
         "{\"task\":\"x\",\"kind\":\"\",\"scout_skip\":\"no files\"}",
@@ -3001,14 +2877,19 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
     try testing.expect(empty_kind.failed);
     try testing.expectEqualStrings(Coordinator.KIND_ERROR, empty_kind.text);
 
-    // Explicit kind overrides a step's kind; a plan step with task inherits step kind.
-    const made = try rig.go(
-        "return tools.plan{title='Ship', steps={" ++
-            "{title='Fix bug', kind='fix', task='repro and fix', scout_skip='no files'}, " ++
-            "{title='Write docs', kind='fix'}}}.text",
+    // Explicit kind overrides a step's kind; starting a step without kind inherits step kind.
+    _ = try rig.seed_plan("Ship", &.{
+        .{ .title = "Fix bug", .kind = .fix },
+        .{ .title = "Write docs", .kind = .fix },
+    });
+    const shown = try rig.go("return tools.plan{action='show'}");
+    try testing.expect(!shown.failed);
+    try testing.expect(std.mem.find(u8, shown.text, "1 Fix bug · kind fix") != null);
+    const inherited = try rig.go(
+        "return tools.subagent{role='worker', task='repro and fix', step=1, " ++
+            "scout_skip='no files'}",
     );
-    try testing.expect(!made.failed);
-    try testing.expect(std.mem.find(u8, made.text, "1 Fix bug · kind fix") != null);
+    try testing.expect(!inherited.failed);
     try testing.expectEqual(run_module.TaskKind.fix, rig.scheduler.actor.get(0).kind);
 
     const override = try rig.go(
@@ -3259,9 +3140,11 @@ test "orch-role read-back: start, worker_start, subagent tools, subagent.*, plan
     try expect_prompt_role_line(nt_rev_row, "Role: reviewer.");
 
     // 4. Plan step start with kind='review' -> stored reviewer + reviewer prompt line.
-    const plan_res = try rig.go(
-        "return plan{title='Role plan', steps={{title='Review step', kind='review', " ++
-            "task='check step', scout_skip='no files'}}}.text",
+    _ = try rig.seed_plan("Role plan", &.{.{ .title = "Review step", .kind = .review }});
+    const plan_res = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"check step\",\"step\":1,\"scout_skip\":\"no files\"}",
+        .{},
     );
     try testing.expect(!plan_res.failed);
     const plan_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(9).id)).?;
@@ -3784,11 +3667,9 @@ test "orch-verbs eval: subagent.eval fills defaults, target result, and skips sc
     );
 
     // 2. Plan-step worker: accept defaults to step criteria; goal override works.
-    const plan_res = try rig.go(
-        "return plan{title='eval plan', steps={{title='step 1', " ++
-            "accept={'step crit A', 'step crit B'}}}}",
-    );
-    try testing.expect(!plan_res.failed);
+    _ = try rig.seed_plan("eval plan", &.{
+        .{ .title = "step 1", .accept = &.{ "step crit A", "step crit B" } },
+    });
     const sw = try rig.go(
         "return subagent.code{task='implement step 1', step=1, scout_skip='no files'}",
     );
@@ -4035,6 +3916,26 @@ test "orchestrator subagent.code refused orchestrator_needs_workflow" {
     );
     try testing.expect(native.failed);
     try testing.expectEqualStrings(want, native.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+
+    // Native tools.plan creation is also refused for an orchestrator and writes no plan row.
+    const plan_want = "plan{title, steps} is removed. Several steps: workflow.start{...} " ++
+        "(main) or workflow.run{...} (orchestrator).";
+    const plan_script = try rig.go(
+        "return tools.plan({action='create', title='P', steps={'a'}}, {expect='fail'})",
+    );
+    try testing.expect(std.mem.find(u8, plan_script.text, plan_want) != null);
+    const plan_native = try rig.coordinator.call(
+        rig.arena.allocator(),
+        .plan,
+        "{\"action\":\"create\",\"title\":\"P\",\"steps\":[\"a\"]}",
+    );
+    try testing.expect(plan_native.failed);
+    try testing.expectEqualStrings(plan_want, plan_native.text);
+    var plan_rows = try rig.planner_db.prepare("SELECT count(*) FROM plan");
+    defer plan_rows.finalize();
+    try testing.expect(try plan_rows.step());
+    try testing.expectEqual(@as(i64, 0), plan_rows.column_int(0));
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 

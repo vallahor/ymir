@@ -6,9 +6,8 @@ const Allocator = std.mem.Allocator;
 const run = @import("run.zig");
 const Role = run.Role;
 
-/// A coordination call, as the route sees it. One tool can give more than one call: `plan{}`
-/// with steps starts their tasks (`plan_start`), and a `msg{}` to an ended own child resumes
-/// it (`child_resume`).
+/// A coordination call, as the route sees it. One tool can give more than one call: a `msg{}`
+/// to an ended own child resumes it (`child_resume`).
 pub const CoordCall = enum {
     /// A `subagent.<verb>{}` that starts a child.
     start,
@@ -16,10 +15,8 @@ pub const CoordCall = enum {
     subagent_inline,
     /// `subagent.list/status/msg/cancel/wait`.
     subagent_manage,
-    /// `plan{}` without steps: show, list, step changes, entries, decisions.
+    /// `plan{}`: show, list, step changes, entries, decisions.
     plan,
-    /// `plan{}` with steps: it starts the step tasks.
-    plan_start,
     /// `msg{}` to an ended own child: it resumes the child.
     child_resume,
     /// `workflow{}` and `workflow.resume/patch`: the owner's control of a workflow.
@@ -48,7 +45,6 @@ pub const CoordCall = enum {
     pub fn starts(call: CoordCall) bool {
         return switch (call) {
             .start,
-            .plan_start,
             .child_resume,
             .workflow,
             .workflow_start,
@@ -138,7 +134,7 @@ pub const RemovedCall = enum {
             .close => "close{} is removed. " ++ HOST_CLOSES_STEP,
             .step_done => "step_done{} is removed. " ++ HOST_CLOSES_STEP,
             .review => "review{} is removed. A reviewer ends with " ++
-                "done{verdict=..., blockers=..., notes=...}.",
+                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
             .report => "report{} is removed. Use done{...}.",
         };
     }
@@ -186,7 +182,6 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
         .subagent_inline,
         .subagent_manage,
         .plan,
-        .plan_start,
         .child_resume,
         .workflow,
         .agent,
@@ -305,7 +300,6 @@ test "route: table rows per role" {
     // The calls each role may not make; every other call is allowed.
     const STARTS = [_]CoordCall{
         .start,
-        .plan_start,
         .child_resume,
         .workflow,
         .workflow_start,
@@ -383,10 +377,10 @@ test "route: refusal texts" {
         try text(arena, .subagent_starts_nothing, .{ .role = .worker, .call = .start }),
     );
     try testing.expectEqualStrings(
-        "plan_start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
+        "start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
             "plan, worker, msg, done, deliver, approval, decision, consult, " ++
             "wait, handoff.",
-        try text(arena, .not_in_role, .{ .role = .reviewer, .call = .plan_start }),
+        try text(arena, .not_in_role, .{ .role = .reviewer, .call = .start }),
     );
     try testing.expectEqualStrings(
         "start{} is removed. One lane: subagent.code{task=...}. " ++
@@ -434,7 +428,7 @@ test "route: refusal texts" {
         .{
             RemovedCall.review,
             "review{} is removed. A reviewer ends with " ++
-                "done{verdict=..., blockers=..., notes=...}.",
+                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
         },
         .{ RemovedCall.report, "report{} is removed. Use done{...}." },
     };

@@ -213,7 +213,7 @@ const WorkerVerb = enum { start, @"resume", model, cancel };
 /// The `action` words of the msg tool that send; the others read or answer.
 const MsgVerb = enum { send, call, progress, forward };
 /// The `action` words of the plan tool that change the plan; `show` reads.
-const PlanVerb = enum { create, step, entry, decide };
+const PlanVerb = enum { step, entry, decide };
 /// The argument words that change a plan verb: a step `state` and an entry `kind`.
 const PlanWord = enum { done, review };
 /// The `action` words of worker_look that act; the others read.
@@ -482,27 +482,14 @@ fn coordination_actions(
         .plan => {
             if (verb) |word| {
                 const target = switch (std.meta.stringToEnum(PlanVerb, word) orelse return) {
-                    .create => "create",
                     .step => if (plan_word(document, "state") == .done) "close" else "step",
                     .entry => if (plan_word(document, "kind") == .review) "review" else "step",
                     .decide => "decide",
                 };
                 return out.append(arena, .{ .kind = .plan, .target = target });
             }
-            // plan{title, steps}: a create and a start per step with a task; plan{step}: a
-            // step; plan{}: a read.
-            if (document.find(ROOT, "title") != null) {
-                try out.append(arena, .{ .kind = .plan, .target = "create" });
-                const steps = document.find(ROOT, "steps") orelse return;
-                if (document.tag(steps) != .array) return;
-                for (0..document.len(steps)) |position| {
-                    const step = document.element(steps, @intCast(position));
-                    if (document.tag(step) != .object) continue;
-                    if (document.find(step, "task") == null) continue;
-                    if (out.items.len > CALL_ACTIONS_MAX) return;
-                    try start_spawn(arena, out, runs, "start", document, step);
-                }
-            } else if (document.find(ROOT, "step") != null) {
+            // plan{step}: a step; plan{}: a read.
+            if (document.find(ROOT, "step") != null) {
                 try out.append(arena, .{ .kind = .plan, .target = "step" });
             }
         },
@@ -3831,7 +3818,7 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{
             .tool = "plan",
             .args = "{\"action\":\"create\",\"title\":\"t\"}",
-            .actions = "plan create;",
+            .actions = "",
         },
         .{
             .tool = "plan",
@@ -3875,7 +3862,7 @@ test "coordination actions: each tool and helper gives the actions of its effect
             .args = "{\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
                 "\"model\":\"m3\"," ++
                 "\"worktree\":false},{\"title\":\"b\"}]}",
-            .actions = "plan create;spawn worker model=m3 worktree=no;",
+            .actions = "",
         },
         .{ .tool = "plan", .args = "{\"step\":2}", .actions = "plan step;" },
         .{ .tool = "plan", .args = "{}", .actions = "" },
@@ -3929,7 +3916,6 @@ test "coordination actions: coord gives the actions of the helper its verb names
     const fixed: FixedRuns = .{ .model = "main-model", .rows = &rows };
     const in_tree: FixedRuns = .{ .model = "main-model", .worktree = true };
     const Case = struct { args: []const u8, actions: []const u8, runs: *const FixedRuns = &fixed };
-    const plan_task = "\"steps\":[{\"title\":\"a\",\"task\":\"x\",\"model\":\"p/denied\"}]}";
     const cases = [_]Case{
         .{
             .args = "{\"verb\":\"start\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
@@ -3963,17 +3949,12 @@ test "coordination actions: coord gives the actions of the helper its verb names
         },
         .{ .args = "{\"verb\":\"worker\",\"id\":\"yw_a\",\"cancel\":true}", .actions = "signal yw_a;" },
         .{ .args = "{\"verb\":\"worker\",\"id\":\"yw_a\"}", .actions = "" },
-        .{
-            .args = "{\"verb\":\"plan\",\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
-                "\"model\":\"m3\",\"worktree\":false},{\"title\":\"b\"}]}",
-            .actions = "plan create;spawn worker model=m3 worktree=no;",
-        },
         .{ .args = "{\"verb\":\"plan\",\"step\":2}", .actions = "plan step;" },
         .{ .args = "{\"verb\":\"plan\"}", .actions = "" },
         // The verb decides, as the helper that runs: an `action` field does not count.
         .{
-            .args = "{\"verb\":\"plan\",\"action\":\"show\",\"title\":\"t\"," ++ plan_task,
-            .actions = "plan create;spawn worker model=p/denied worktree=no;",
+            .args = "{\"verb\":\"plan\",\"action\":\"show\",\"step\":2}",
+            .actions = "plan step;",
         },
         .{
             .args = "{\"verb\":\"worker\",\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
@@ -4015,9 +3996,8 @@ test "coordination actions: a helper call is checked by the helper it is, whatev
     const cases = [_]Case{
         .{
             .tool = "plan",
-            .args = "{\"action\":\"show\",\"title\":\"t\",\"steps\":[{\"title\":\"a\"," ++
-                "\"task\":\"x\",\"model\":\"p/denied\"}]}",
-            .actions = "plan create;spawn worker model=p/denied worktree=no;",
+            .args = "{\"action\":\"show\",\"step\":2}",
+            .actions = "plan step;",
         },
         .{
             .tool = "worker",

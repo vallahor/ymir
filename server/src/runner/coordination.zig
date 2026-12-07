@@ -4320,6 +4320,7 @@ fn close_own_step(
         .checks = checks,
         .checker = row.id,
         .owner = true,
+        .keep_on_end = true,
     }, now_ms)) {
         .ok => {},
         .refused => |why| std.log.warn(
@@ -12192,15 +12193,23 @@ test "runner coordination: worker start and plan steps name only selected skills
         host.stop.store(true, .release);
         thread.join();
     };
+    coordination.coordinator.caller.plan = (try planner.create(
+        coordination.planner_db,
+        coordination.coordinator.caller.cwd,
+        coordination.coordinator.caller.session,
+        "t",
+        "",
+        &.{.{ .title = "s" }},
+        1,
+    )).ok;
     const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
         \\local function e(s) local _, err = pcall(tools.worker, {action='start', task='t',
         \\  scout_skip='p', skills=s}) return tostring(err) end
         \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
         \\local r = {e({'simple'}), e({'other'}), e({'a', 'b', 'c', 'd', 'e'}), e({1}), e('x')}
-        \\r[6] = p({title='t', steps={{title='s', skills={'other'}}}})
-        \\plan{title='t', steps={{title='s', skills={' sample', 'sample'}}}}
-        \\r[7] = p({step=1, skills={'other'}})
-        \\r[8] = tools.worker{action='start', task='t', name='w', scout_skip='p',
+        \\plan{step=1, skills={' sample', 'sample'}}
+        \\r[6] = p({step=1, skills={'other'}})
+        \\r[7] = tools.worker{action='start', task='t', name='w', scout_skip='p',
         \\  skills={' sample', 'sample'}, worktree=true, policy={rules={{deny='exec git push *'}}}}
         \\return table.concat(r, '\n')
     , .{ .stop = &stop });
@@ -12216,12 +12225,10 @@ test "runner coordination: worker start and plan steps name only selected skills
             "worker start: skills must be an array of skill names\n" ++
             "worker start: skills must be an array of skill names\n" ++
             "plan: skill other is not selected by the user; plan and worker " ++
-            "metadata cannot select it\n" ++
-            "plan: skill other is not selected by the user; plan and worker " ++
             "metadata cannot select it\n",
         result.text[0 .. std.mem.findLast(u8, result.text, "\n").? + 1],
     );
-    // The refused create made no plan; the one plan's step keeps the selected name once.
+    // The plan's step keeps the selected name once.
     try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
     const loaded = (try planner.load(coordination.planner_db, arena.allocator(), 1)) orelse
         return error.TestUnexpectedResult;

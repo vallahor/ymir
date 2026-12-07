@@ -6,6 +6,7 @@ const clock_module = @import("../clock.zig");
 const codemode = @import("../codemode/codemode.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const start_context = @import("../workers/start_context.zig");
+const planner = @import("../workers/planner.zig");
 
 test {
     _ = @import("db_read.zig");
@@ -281,30 +282,88 @@ test "quote refusal: consult, msg and start quote the model, action and skill" {
     });
 }
 
-test "quote refusal: plan create, list, step and drop quote the titles" {
-    try expect_calls(&.{.{
-        .source = "local v = " ++ LUA_VALUE ++ "\n" ++
-            "local t = {tools.plan{action='create', title=v, steps={'b', v}}}\n" ++
-            "t[#t+1] = tools.plan{action='list'}\n" ++
+test "quote refusal: plan list, step and drop quote the titles" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    };
+    const title = "a\"b\\c\x01\x7f\u{e9}\u{1f600}\u{fffd}";
+    coordination.coordinator.caller.plan = (try planner.create(
+        coordination.planner_db,
+        "/p",
+        "s_1",
+        title,
+        "",
+        &.{ .{ .title = "b" }, .{ .title = title } },
+        1,
+    )).ok;
+    const step_res = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "local t = {tools.plan{action='list'}}\n" ++
             "t[#t+1] = tools.plan{action='step', step=1, state='skipped'}\n" ++
             "t[#t+1] = tools.plan{action='step', step=2, state='skipped'}\n" ++
-            "t[#t+1] = tools.plan{action='create', title=v, steps={'c'}}\n" ++
-            "t[#t+1] = tools.plan{action='drop'}\n" ++
             "return table.concat(t, '\\n--\\n')",
-        .text = "P1 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (open, 0/2 done)\n" ++
-            "  [>] 1 b\n" ++
-            "  [ ] 2 a\"b\\c\x01\x7f\u{e9}\u{1f600}\u{fffd}\n--\n" ++
-            "P1 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (open)\n--\n" ++
+        options,
+    );
+    try testing.expectEqualStrings(
+        "P1 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (open)\n--\n" ++
             "P1 step 1 \"b\": skipped; next: step 2 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}" ++
             "\u{fffd}\" is active\n--\n" ++
             "P1 step 2 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\": skipped; every step " ++
             "ended: P1 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" done (0/2 steps) and " ++
-            "removed from the planner\n--\n" ++
-            "P2 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (open, 0/1 done)\n" ++
-            "  [>] 1 c\n--\n" ++
-            "P2 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" dropped (0/1 steps done) and " ++
+            "removed from the planner",
+        step_res.text,
+    );
+    coordination.coordinator.caller.plan = (try planner.create(
+        coordination.planner_db,
+        "/p",
+        "s_1",
+        title,
+        "",
+        &.{.{ .title = "c" }},
+        2,
+    )).ok;
+    const drop_res = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.plan{action='drop'}",
+        options,
+    );
+    try testing.expectEqualStrings(
+        "P2 \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" dropped (0/1 steps done) and " ++
             "removed from the planner.",
-    }});
+        drop_res.text,
+    );
 }
 
 test "quote refusal: search quotes the source and the query" {

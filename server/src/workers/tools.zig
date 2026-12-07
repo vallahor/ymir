@@ -2454,25 +2454,6 @@ pub fn worktree_base(
     return hash;
 }
 
-const StepArg = struct {
-    title: []const u8,
-    kind: ?[]const u8 = null,
-    summary: []const u8 = "",
-    who: []const u8 = "",
-    design: bool = false,
-    accept: []const []const u8 = &.{},
-    needs: []const u32 = &.{},
-    uses: []const u32 = &.{},
-    task: ?[]const u8 = null,
-    name: []const u8 = "",
-    model: []const u8 = "",
-    effort: ?std.json.Value = null,
-    scout: ?std.json.Value = null,
-    scout_skip: ?[]const u8 = null,
-    policy: ?std.json.Value = null,
-    skills: []const []const u8 = &.{},
-};
-
 pub const PlanStart = struct {
     step: u32,
     run: ?[]const u8 = null,
@@ -2545,91 +2526,15 @@ fn step_skills(
     return kept.items;
 }
 
-/// Why no plan with `title` and `steps` is made, with the limit and what to do; null when the
-/// planner decides.
-fn plan_create_refusal(
-    arena: Allocator,
-    title: []const u8,
-    steps: []const planner.StepIn,
-) Allocator.Error!?[]const u8 {
-    if (std.mem.trim(u8, title, " \t\r\n").len == 0) return "plan create needs a title.";
-    const count = planner.expanded_count(steps);
-    if (count > planner.PLAN_STEPS_MAX) return try arena.print(
-        "plan create: {d} steps (design steps count), the most a plan has is {d}: a plan is " ++
-            "one delivery. Split the work into plans of at most {d} steps, or merge steps. " ++
-            "No plan was made and none was replaced.",
-        .{ count, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
-    );
-    for (steps, 1..) |step, n| {
-        if (step.accept.len > planner.CRITERIA_MAX) return try arena.print(
-            "plan create: step {d} has {d} accept criteria, at most {d}. No plan was made.",
-            .{ n, step.accept.len, planner.CRITERIA_MAX },
-        );
-    }
-    return null;
-}
-
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
-    if (args.action == .create and args.steps.len == 0) {
+    if (args.action == .create or args.steps.len != 0) {
         return coordinator.refuse(
             arena,
-            "plan create needs at least one step (steps={{\"...\"}} or {{{{title=\"...\"}}}}).",
-            .{},
+            "{s}",
+            .{route_module.RemovedCall.plan.refusal_text()},
         );
     }
     const now = coordinator.clock.wall_ms();
-    if (args.steps.len != 0) {
-        try coordinator.may_call(arena, .plan_start);
-        const steps = try arena.alloc(planner.StepIn, args.steps.len);
-        const inputs = try arena.alloc(StepArg, args.steps.len);
-        for (args.steps, inputs, steps, 1..) |input, *in, *out, step_n| {
-            in.* = switch (input) {
-                .string => |title| .{ .title = title },
-                .object => try std.json.parseFromValueLeaky(StepArg, arena, input, .{
-                    .ignore_unknown_fields = true,
-                }),
-                else => return coordinator.refuse(arena, "plan: give a string or step object", .{}),
-            };
-            const parsed_kind = start_kind(in.kind) catch return coordinator.refuse(
-                arena,
-                "plan: step {d} kind must be one of: " ++ run_module.TaskKind.NAMES,
-                .{step_n},
-            );
-            out.* = .{
-                .title = in.title,
-                .summary = in.summary,
-                .who = in.who,
-                .accept = in.accept,
-                .needs = in.needs,
-                .uses = in.uses,
-                .skills = try std.mem.join(arena, "\n", try coordinator.step_skills(
-                    arena,
-                    in.skills,
-                )),
-                .design = in.design,
-                .kind = parsed_kind,
-            };
-        }
-        if (try plan_create_refusal(arena, args.title, steps)) |why| {
-            return coordinator.refuse(arena, "{s}", .{why});
-        }
-        var others: planner.Others = .{ .arena = arena };
-        const id = switch (try planner.create_noting(
-            coordinator.planner_db,
-            coordinator.caller.cwd,
-            coordinator.caller.session,
-            args.title,
-            args.summary,
-            steps,
-            now,
-            &others,
-        )) {
-            .ok => |id| id,
-            .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
-        };
-        coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, inputs, others);
-    }
     const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
     switch (args.action orelse .show) {
         .entry => {
@@ -2651,6 +2556,16 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             "plan: {t} is not available through this tool",
             .{args.action.?},
         ),
+    }
+    if ((args.step != 0 or args.action == .step) and
+        std.meta.stringToEnum(planner.StepState, args.state) == .done)
+    {
+        return coordinator.refuse(
+            arena,
+            "plan: the host closes step {d} from the child's typed done{{}} result, " ++
+                "not state=\"done\".",
+            .{args.step},
+        );
     }
     if (args.action == .show and id == 0) return coordinator.refuse(
         arena,
@@ -3025,62 +2940,6 @@ fn plan_decision_field(
     if (std.mem.findAny(u8, line, "\r\n") != null) {
         return coordinator.refuse(arena, "plan: {t} is one line", .{field});
     }
-}
-
-fn start_steps(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    id: i64,
-    steps: []const StepArg,
-    others: planner.Others,
-) CallError!Result {
-    var text: std.Io.Writer.Allocating = .init(arena);
-    const created = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "plan: no plan P{d}.", .{id});
-    try planner.write_outline(&text.writer, created);
-    try planner.write_create_note(coordinator.planner_db, &text.writer, id, others);
-    var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
-    var len: u32 = 0;
-    var n: u32 = 0;
-    for (steps) |input| {
-        // A design step takes the number before its work step; the task is the work step's.
-        n += 1 + @as(u32, @intFromBool(input.design));
-        const task = input.task orelse continue;
-        const result = coordinator.start(arena, .{
-            .task = task,
-            .step = n,
-            .name = input.name,
-            .model = input.model,
-            .effort = input.effort orelse .{ .number_string = "" },
-            .scout = input.scout,
-            .scout_skip = input.scout_skip,
-            .policy = input.policy,
-        }) catch |err| switch (err) {
-            error.Refused => Result{ .text = coordinator.last_refusal, .failed = true },
-            else => return err,
-        };
-        if (result.failed) {
-            items[len] = .{ .step = n, .@"error" = result.text };
-        } else {
-            const started = try std.json.parseFromSliceLeaky(
-                struct { run: []const u8 },
-                arena,
-                result.details_json,
-                .{ .ignore_unknown_fields = true },
-            );
-            items[len] = .{ .step = n, .run = started.run };
-        }
-        len += 1;
-        try text.writer.print("\nstep {d}: {s}", .{ n, result.text });
-    }
-    return .{
-        .text = text.written(),
-        .created_plan = id,
-        .details_json = try std.json.Stringify.valueAlloc(
-            arena,
-            items[0..len],
-            .{ .emit_null_optional_fields = false },
-        ),
-    };
 }
 
 /// An entry on step `n` of plan `id`: one short line says what was saved. A review by any run
