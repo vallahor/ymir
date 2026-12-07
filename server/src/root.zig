@@ -88,6 +88,8 @@ comptime {
 pub const script = @import("script.zig");
 /// The policy: actions, rules, layers, the floor, the check and the audit log.
 pub const policy = @import("policy/root.zig");
+/// The encrypted credential vault: sealed storage and zeroized secret buffers.
+pub const vault = @import("vault/root.zig");
 pub const providers = @import("providers/root.zig");
 /// The harness tools behind the tool catalog.
 pub const harness = @import("harness/root.zig");
@@ -227,6 +229,7 @@ test {
     _ = sandbox;
     _ = script;
     _ = policy;
+    _ = vault;
     _ = @import("lua/script_lib.zig");
     _ = @import("lua/ast.zig");
     _ = @import("lua/lexer.zig");

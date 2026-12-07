@@ -166,6 +166,17 @@
             },
             .docs = .{"docs/security.md"},
         },
+        .{
+            .id = "credential_vault",
+            .group = .server_exec,
+            .name = "Encrypted credential vault, egress injection, and redaction",
+            .summary = "AES-256-GCM vault, opaque handles, host/placement injection, chained grants, and 2-layer redaction.",
+            .review = .policy,
+            .skill = .zig_lang,
+            .test_filter = "vault",
+            .code = .{"server/src/vault/"},
+            .docs = .{ "docs/security.md", "docs/design/credential-vault.md" },
+        },
 
         // --- Server coordination & wire --------------------------------------
         .{
@@ -315,6 +326,12 @@
             .summary = "Every build, check, gate, release, and bench step is native Zig in build.zig or tools/, never Lua/sh.",
             .code = .{ "build.zig", "tools/" },
             .docs = .{"docs/gate.md"},
+        },
+        .{
+            .id = "zero_leak_credentials",
+            .summary = "Subagents hold opaque handles only; raw secrets unseal only at approved egress and redact on every sink.",
+            .code = .{ "server/src/vault/", "server/src/policy/", "server/src/harness/" },
+            .docs = .{"docs/design/credential-vault.md"},
         },
     },
 }
