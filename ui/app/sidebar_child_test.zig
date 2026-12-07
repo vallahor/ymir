@@ -55,7 +55,7 @@ const Screen = struct {
         return s.ctx.find_tag(tag) != null;
     }
 
-    fn load_workers(s: *Screen, rows: []const client.wire.WorkerInfo) !void {
+    fn load_workers(s: *Screen, rows: []const client.wire.SubagentInfo) !void {
         try T.expect(!s.app.load_workers(rows));
         try s.frame();
     }
@@ -283,7 +283,7 @@ fn full_tree(s: *Screen) !void {
     try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
     try s.app.set_current("root");
     var ids: [64][8]u8 = undefined;
-    var rows: [64]client.wire.WorkerInfo = undefined;
+    var rows: [64]client.wire.SubagentInfo = undefined;
     for (&rows, &ids, 0..) |*row, *id, i| {
         const text = try std.mem.print(id, "yw_{d:0>2}", .{i});
         const nested = i > 0 and i < 32;
@@ -493,9 +493,9 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     try T.expect(!try s.selected("child_2_0"));
 }
 
-const RUNNING: client.wire.WorkerInfo = .{ .session = "work", .state = "running" };
-const DONE: client.wire.WorkerInfo = .{ .session = "review", .state = "done" };
-const OTHER: client.wire.WorkerInfo = .{ .session = "foreign", .state = "running" };
+const RUNNING: client.wire.SubagentInfo = .{ .session = "work", .state = "running" };
+const DONE: client.wire.SubagentInfo = .{ .session = "review", .state = "done" };
+const OTHER: client.wire.SubagentInfo = .{ .session = "foreign", .state = "running" };
 
 fn dismiss_owner(s: *Screen) !void {
     s.app.workers_cleanup_s = -1;
@@ -687,7 +687,7 @@ test "dismiss workers: a restart lists no worker whose cleanup time passed while
     const ended_ms: i64 = 1_800_000_000_000;
     var old = DONE;
     old.ended_ms = ended_ms;
-    var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
+    var recent: client.wire.SubagentInfo = .{ .session = "recent", .state = "done" };
     recent.ended_ms = ended_ms + 15_000;
     s.app.wall_ms = ended_ms + 20_000;
     try s.load_workers(&.{ RUNNING, old, recent });
@@ -712,9 +712,9 @@ test "dismiss workers: a background row's ended workers go by wall time, with no
     });
     s.app.workers_cleanup_s = 10;
     const ended_ms: i64 = 1_800_000_000_000;
-    var old: client.wire.WorkerInfo = .{ .session = "old", .state = "done" };
+    var old: client.wire.SubagentInfo = .{ .session = "old", .state = "done" };
     old.ended_ms = ended_ms;
-    var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
+    var recent: client.wire.SubagentInfo = .{ .session = "recent", .state = "done" };
     recent.ended_ms = ended_ms + 15_000;
     try s.app.side.background.append("other", &.{ OTHER, old, recent }, &.{});
     s.app.wall_ms = ended_ms + 20_000;
@@ -727,7 +727,7 @@ test "dismiss workers: a background row's ended workers go by wall time, with no
 }
 
 const NOW_MS: i64 = 1_800_000_000_000;
-const LEAD: client.wire.WorkerInfo = .{
+const LEAD: client.wire.SubagentInfo = .{
     .session = "lead",
     .state = "running",
     .parent_id = "sup:root",
@@ -736,14 +736,14 @@ const LEAD: client.wire.WorkerInfo = .{
     .diff_del = 3,
     .diff_ready = true,
 };
-const SUB: client.wire.WorkerInfo = .{
+const SUB: client.wire.SubagentInfo = .{
     .session = "sub",
     .state = "running",
     .parent_id = "lead",
     .depth = 1,
     .started_ms = NOW_MS - 7 * 60_000,
 };
-const SUB_DONE: client.wire.WorkerInfo = .{
+const SUB_DONE: client.wire.SubagentInfo = .{
     .session = "sub_done",
     .state = "done",
     .parent_id = "lead",
@@ -1015,7 +1015,7 @@ test "sidebar: live workers past the slots show as a +N more row" {
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
     const slots = @import("subagent_tabs.zig").WORKERS_MAX;
-    var rows: [slots + 3]client.wire.WorkerInfo = undefined;
+    var rows: [slots + 3]client.wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     for (&rows, &ids, 0..) |*row, *bytes, i| {
         row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
@@ -1040,7 +1040,7 @@ test "sidebar: a live worker event with every slot taken counts in the +N more r
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
     const slots = @import("subagent_tabs.zig").WORKERS_MAX;
-    var rows: [slots]client.wire.WorkerInfo = undefined;
+    var rows: [slots]client.wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     for (&rows, &ids, 0..) |*row, *bytes, i| {
         row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
@@ -1282,15 +1282,15 @@ test "sidebar worker rows: a running worker shows its git counts; no counts show
     try s.frame();
     _ = try s.text_box("child_0_0", "—");
     _ = try s.text_box("child_0_1", "—");
-    const WorkerDiff = @import("WorkerDiff.zig");
-    const candidate: WorkerDiff.Candidate = .of(
+    const SubagentDiff = @import("SubagentDiff.zig");
+    const candidate: SubagentDiff.Candidate = .of(
         "edits",
         s.app.workers.states[0],
         &s.app.workers.meta[0],
         s.app.wall_ms,
     );
-    const counts: WorkerDiff.Counts = .{ .added = 377, .deleted = 8 };
-    s.app.worker_diff.finish(candidate, s.app.wall_ms, .{ .counts = counts });
+    const counts: SubagentDiff.Counts = .{ .added = 377, .deleted = 8 };
+    s.app.subagent_diff.finish(candidate, s.app.wall_ms, .{ .counts = counts });
     try s.frame();
     try T.expectEqual(.success, try text_color(&s, "child_0_0", "+377"));
     try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));
@@ -1493,7 +1493,7 @@ test "sidebar: a dismissed ended worker takes no slot from a running one" {
     try s.load_workers(&.{DONE});
     try s.dismiss("session_0");
     const slots = @import("subagent_tabs.zig").WORKERS_MAX;
-    var rows: [slots + 1]client.wire.WorkerInfo = undefined;
+    var rows: [slots + 1]client.wire.SubagentInfo = undefined;
     var ids: [slots][16]u8 = undefined;
     for (rows[0..slots], &ids, 0..) |*row, *bytes, i| {
         const live = i < 6;
@@ -1523,7 +1523,7 @@ test "sidebar: running workers get rows before 70 ended ones; +N more counts the
     defer s.deinit();
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
-    var rows: [76]client.wire.WorkerInfo = undefined;
+    var rows: [76]client.wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     for (&rows, &ids, 0..) |*row, *bytes, i| {
         const live = i < 6;

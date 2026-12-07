@@ -1,6 +1,6 @@
 //! Settings > Workers: worker limits, quit/cleanup/thinking/prewalk behavior, scoped profiles,
 //! editable role route table with filterable picker, and roles-to-accounts route map.
-const WorkerProfiles = @This();
+const SubagentProfiles = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
@@ -67,7 +67,7 @@ pub const PageOptions = struct {
     workers_extra: i32 = 4,
     worker_quota_confirm: i32 = 80,
     workers_cleanup_s: i32 = 10,
-    quit_workers: state_file.QuitWorkers = .ask,
+    quit_workers: state_file.QuitSubagents = .ask,
     prewalk: bool = false,
     project_root: []const u8 = "",
     session_id: []const u8 = "",
@@ -77,7 +77,7 @@ pub const PageOptions = struct {
     pub const DEFAULT: PageOptions = .{};
 };
 
-config: model.Workers,
+config: model.Subagents,
 selected: Index = @fromBackingInt(0),
 changed: bool = false,
 filter_owner: u64 = 0,
@@ -91,11 +91,11 @@ name_len: u32 = 0,
 field: Id = .none,
 two_lines: bool = false,
 
-pub fn init(gpa: Allocator) WorkerProfiles {
+pub fn init(gpa: Allocator) SubagentProfiles {
     return .{ .config = .init(gpa) };
 }
 
-pub fn deinit(profiles: *WorkerProfiles) void {
+pub fn deinit(profiles: *SubagentProfiles) void {
     profiles.config.deinit();
     profiles.* = undefined;
 }
@@ -241,7 +241,7 @@ pub fn provider_display_name(pv: []const u8) []const u8 {
 }
 
 pub fn draw(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     options: *PageOptions,
     palette: *const palette_file.Palette,
@@ -259,7 +259,7 @@ pub fn draw(
 }
 
 fn draw_profiles_section(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     options: *const PageOptions,
     palette: *const palette_file.Palette,
@@ -292,7 +292,7 @@ fn draw_profiles_section(
     try profiles.draw_route_map(ctx, status);
 }
 
-fn pills(profiles: *WorkerProfiles, ctx: *Context, narrow: bool) Error!void {
+fn pills(profiles: *SubagentProfiles, ctx: *Context, narrow: bool) Error!void {
     const items = profiles.config.profiles.items;
     var tree = elements.open(ctx);
     const pill_box = div().at(@src()).w(.grow).gap(.xs).pt(.sm).pb(.xs);
@@ -323,7 +323,7 @@ fn pills(profiles: *WorkerProfiles, ctx: *Context, narrow: bool) Error!void {
     }
 }
 
-fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
+fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     const selected = @backingInt(profiles.selected);
     if (profiles.deleting) {
@@ -400,7 +400,7 @@ fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
     }
 }
 
-fn rename_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
+fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     const selected = @backingInt(profiles.selected);
     for (ctx.frame_events()) |*event| {
@@ -444,7 +444,7 @@ fn rename_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
 }
 
 fn scope_rows(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     options: *const PageOptions,
 ) Error!void {
@@ -497,7 +497,7 @@ fn scope_rows(
 }
 
 fn wk_field(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     label: []const u8,
     value: []const u8,
@@ -529,7 +529,7 @@ fn wk_field(
 }
 
 fn wk_button(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     label: []const u8,
     menu_kind: MenuKind,
@@ -678,7 +678,7 @@ fn wk_button(
 }
 
 fn route_table(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     palette: *const palette_file.Palette,
     status: *const status_file.Status,
@@ -780,7 +780,7 @@ fn head_text(text: []const u8) elements.Element {
 }
 
 fn draw_fallback_cell(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     role: model.Role,
     fallback: []const u8,
@@ -809,7 +809,7 @@ fn draw_fallback_cell(
     try profiles.wk_button(ctx, text, .model, fc, fb_tag, role, true, .grow, opts, palette);
 }
 
-fn auto_fallback_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
+fn auto_fallback_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const config = &profiles.config;
     var note_buf: [256]u8 = undefined;
     const note = std.mem.print(
@@ -838,7 +838,7 @@ fn auto_fallback_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
 }
 
 fn draw_route_map(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     status: *const status_file.Status,
 ) Error!void {
@@ -1029,7 +1029,7 @@ fn paint_map(
 }
 
 fn draw_limits_section(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     options: *PageOptions,
 ) Error!void {
@@ -1235,8 +1235,8 @@ fn cleanup_row(
 
 fn quit_row(
     ctx: *Context,
-    value: *state_file.QuitWorkers,
-    def: state_file.QuitWorkers,
+    value: *state_file.QuitSubagents,
+    def: state_file.QuitSubagents,
 ) Error!void {
     const row = try SettingsRow.new("On quit")
         .description("What quitting Ymir does with the subagents of its sessions that still " ++
@@ -1271,7 +1271,7 @@ fn quit_row(
 }
 
 fn thinking_workers_row(
-    profiles: *WorkerProfiles,
+    profiles: *SubagentProfiles,
     ctx: *Context,
     options: *const PageOptions,
 ) Error!void {

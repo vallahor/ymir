@@ -438,7 +438,7 @@ pub const Snapshot = struct {
     queue: []const QueueEntry = &.{},
     requests: []const Request = &.{},
     history_cursor: ?[]const u8 = null,
-    workers: []const WorkerInfo = &.{},
+    workers: []const SubagentInfo = &.{},
 };
 
 /// No snapshot: the events after `after_seq` follow. A snapshot: the events after
@@ -1207,7 +1207,7 @@ pub const XOpenSessionsResult = struct {
     sessions: []const XOpenSessionEntry = &.{},
 };
 
-pub const WorkersStartParams = struct {
+pub const SubagentsStartParams = struct {
     session: []const u8,
     task: []const u8,
     plan: ?i64 = null,
@@ -1216,7 +1216,7 @@ pub const WorkersStartParams = struct {
 };
 
 /// `subagents/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
-pub const WorkersSetModelParams = struct {
+pub const SubagentsSetModelParams = struct {
     session: []const u8,
     /// `provider/id`.
     model: ?[]const u8 = null,
@@ -1256,8 +1256,8 @@ pub const XDirtyWorktree = struct {
 };
 
 pub const XHostSummaryResult = struct {
-    active_workers: []const WorkerInfo = &.{},
-    cleanup_workers: []const WorkerInfo = &.{},
+    active_workers: []const SubagentInfo = &.{},
+    cleanup_workers: []const SubagentInfo = &.{},
     dirty_worktrees: []const XDirtyWorktree = &.{},
     caches: []const XCacheSummary = &.{},
     reclaimable_bytes: i64 = 0,
@@ -1275,10 +1275,10 @@ pub const XHostClosingParams = struct {
     close_clients: bool = false,
 };
 
-pub const XWorkerCleanupAction = enum(u8) { plan, keep, retry, discard };
+pub const XSubagentCleanupAction = enum(u8) { plan, keep, retry, discard };
 
-pub const XWorkerCleanupParams = struct {
-    action: XWorkerCleanupAction,
+pub const XSubagentCleanupParams = struct {
+    action: XSubagentCleanupAction,
     runs: []const []const u8 = &.{},
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
@@ -1286,22 +1286,22 @@ pub const XWorkerCleanupParams = struct {
 
 /// Settings > Workers: runs at once over every tree and in one main session's tree.
 /// `missing`: write only where a project has no limits yet.
-pub const XWorkerLimitsParams = struct {
+pub const XSubagentLimitsParams = struct {
     global: u32,
     session: u32,
     missing: bool = false,
 };
 
-pub const XWorkerCleanupPlanItem = struct {
+pub const XSubagentCleanupPlanItem = struct {
     run_id: []const u8,
     path: []const u8,
     branch: []const u8 = "",
 };
 
-pub const XWorkerCleanupResult = struct {
+pub const XSubagentCleanupResult = struct {
     ended: []const []const u8 = &.{},
     failed: []const u8 = "",
-    plan: []const XWorkerCleanupPlanItem = &.{},
+    plan: []const XSubagentCleanupPlanItem = &.{},
 };
 
 pub const XWorktreeCreateParams = struct {
@@ -1393,8 +1393,8 @@ pub fn Params(comptime method: Method) type {
         .@"session/items" => ItemsParams,
         .@"files/history" => FilesHistoryParams,
         .@"files/undo" => FilesUndoParams,
-        .@"subagents/start" => WorkersStartParams,
-        .@"subagents/set_model" => WorkersSetModelParams,
+        .@"subagents/start" => SubagentsStartParams,
+        .@"subagents/set_model" => SubagentsSetModelParams,
         .@"x-ymir/continuation", .@"x-ymir/payload" => XParams,
         .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
@@ -1432,8 +1432,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
         .@"x-ymir/host/shutdown" => XHostShutdownParams,
-        .@"x-ymir/subagents/cleanup" => XWorkerCleanupParams,
-        .@"x-ymir/subagents/limits" => XWorkerLimitsParams,
+        .@"x-ymir/subagents/cleanup" => XSubagentCleanupParams,
+        .@"x-ymir/subagents/limits" => XSubagentLimitsParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
     };
 }
@@ -1455,7 +1455,7 @@ pub fn Result(comptime method: Method) type {
         .@"subagents/discard",
         .@"subagents/set_model",
         => Empty,
-        .@"subagents/list" => WorkersListResult,
+        .@"subagents/list" => SubagentsListResult,
         .@"plan/read" => PlanReadResult,
         .@"x-ymir/backlog/list" => XBacklogListResult,
         .@"session/stats" => SessionStats,
@@ -1499,7 +1499,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
         .@"x-ymir/host/shutdown" => XHostShutdownResult,
-        .@"x-ymir/subagents/cleanup" => XWorkerCleanupResult,
+        .@"x-ymir/subagents/cleanup" => XSubagentCleanupResult,
         .@"x-ymir/subagents/limits" => Empty,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
     };
@@ -1601,10 +1601,10 @@ pub const InboxUpdatedData = struct {
     items: []const MailEntry = &.{},
 };
 
-pub const WorkerUpdatedData = WorkerInfo;
+pub const SubagentUpdatedData = SubagentInfo;
 
-/// Compact plan progress carried on `WorkerInfo.plan_summary`.
-pub const WorkerPlanSummary = struct {
+/// Compact plan progress carried on `SubagentInfo.plan_summary`.
+pub const SubagentPlanSummary = struct {
     id: i64,
     title: []const u8 = "",
     state: []const u8 = "",
@@ -1615,10 +1615,10 @@ pub const WorkerPlanSummary = struct {
 };
 
 /// Thinking/effort level of a worker run on the wire.
-pub const WorkerEffort = enum { adaptive, off, low, medium, high, xhigh };
+pub const SubagentEffort = enum { adaptive, off, low, medium, high, xhigh };
 
-/// The workflow progress of a workflow run on `WorkerInfo.workflow`.
-pub const WorkerWorkflow = struct {
+/// The workflow progress of a workflow run on `SubagentInfo.workflow`.
+pub const SubagentWorkflow = struct {
     name: []const u8 = "",
     step: u32 = 0,
     verb: []const u8 = "",
@@ -1628,13 +1628,13 @@ pub const WorkerWorkflow = struct {
 
 /// One worker of `subagents/list`, `subagent.updated`, or a snapshot: its own session (the run id)
 /// and its run state plus optional S8 worker metadata, hierarchy, diff counts, timing and plan.
-pub const WorkerInfo = struct {
+pub const SubagentInfo = struct {
     session: []const u8,
     state: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
     model: []const u8 = "",
-    effort: ?WorkerEffort = null,
+    effort: ?SubagentEffort = null,
     /// The run's own usage; null: the host sent none.
     usage: ?Usage = null,
     name: []const u8 = "",
@@ -1661,16 +1661,16 @@ pub const WorkerInfo = struct {
     base: []const u8 = "",
     result: []const u8 = "",
     @"error": []const u8 = "",
-    plan_summary: ?WorkerPlanSummary = null,
+    plan_summary: ?SubagentPlanSummary = null,
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
-    workflow: ?WorkerWorkflow = null,
+    workflow: ?SubagentWorkflow = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
 };
 
 /// `subagents/list`: the workers whose tree has the session at its root. An empty list is left out.
-pub const WorkersListResult = struct {
-    workers: []const WorkerInfo = &.{},
+pub const SubagentsListResult = struct {
+    workers: []const SubagentInfo = &.{},
 };
 
 /// Closed set of plan lifecycle states returned by `plan/read`.
@@ -1965,7 +1965,7 @@ pub const ReferenceData = struct {
     summary: ?[]const u8 = null,
 };
 
-pub const WorkerData = struct {
+pub const SubagentData = struct {
     session: []const u8 = "",
 };
 
@@ -2035,8 +2035,8 @@ test "wire: a session ref is a string or an object with an id" {
     try std.testing.expectError(error.UnexpectedToken, as_number);
 }
 
-// no reference test: Zig wire S8 WorkerInfo contract (commit 28b6d01a:docs/wire.md:272)
-test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
+// no reference test: Zig wire S8 SubagentInfo contract (commit 28b6d01a:docs/wire.md:272)
+test "wire: SubagentInfo decodes minimal legacy snapshots and full S8 records" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2044,7 +2044,7 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
     const minimal = try std.json.parseFromSliceLeaky(
-        WorkerInfo,
+        SubagentInfo,
         arena,
         "{\"session\":\"yw_old\",\"state\":\"running\"}",
         options,
@@ -2055,7 +2055,7 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqual(false, minimal.needs_you);
     try testing.expectEqual(false, minimal.diff_ready);
     try testing.expectEqual(null, minimal.plan_summary);
-    try testing.expect(!@hasField(WorkerInfo, "net"));
+    try testing.expect(!@hasField(SubagentInfo, "net"));
 
     const full_json =
         \\{"session":"yw_full","state":"running","plan":4,"step":2,"model":"anthropic/claude-opus-5-5",
@@ -2070,7 +2070,7 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
         \\"net":{"run":"nr_1","name":"review","state":"failed","transition":"build",
         \\"reason":"the check failed"}}
     ;
-    const full = try std.json.parseFromSliceLeaky(WorkerInfo, arena, full_json, options);
+    const full = try std.json.parseFromSliceLeaky(SubagentInfo, arena, full_json, options);
     try testing.expectEqualStrings("yw_full", full.session);
     try testing.expectEqualStrings("anthropic/claude-opus-5-5", full.model);
     try testing.expectEqualStrings("lane-a", full.name);

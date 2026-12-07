@@ -1190,12 +1190,13 @@ test "worker diff: a real host: the sidebar count of a vcs/diff read equals the 
     try testing.expectEqual(2, totals.del);
 
     // The sidebar's count of the same read.
-    const WorkerDiff = @import("WorkerDiff.zig");
-    const candidate: WorkerDiff.Candidate = .{ .id = "w", .started_ms = 1, .class = .active };
-    var picks: [WorkerDiff.READS_MAX]u32 = undefined;
-    _ = app.worker_diff.begin(&.{candidate}, 0, &picks);
-    app.worker_diff.finish(candidate, 0, .{ .counts = try WorkerDiff.count_result(arena, result) });
-    const counts = app.worker_diff.shown("w", false) orelse return error.TestExpectedCounts;
+    const SubagentDiff = @import("SubagentDiff.zig");
+    const candidate: SubagentDiff.Candidate = .{ .id = "w", .started_ms = 1, .class = .active };
+    var picks: [SubagentDiff.READS_MAX]u32 = undefined;
+    _ = app.subagent_diff.begin(&.{candidate}, 0, &picks);
+    const read_counts = try SubagentDiff.count_result(arena, result);
+    app.subagent_diff.finish(candidate, 0, .{ .counts = read_counts });
+    const counts = app.subagent_diff.shown("w", false) orelse return error.TestExpectedCounts;
     try testing.expectEqual(totals.add, @as(u64, @intCast(counts.added)));
     try testing.expectEqual(totals.del, @as(u64, @intCast(counts.deleted)));
 }

@@ -49,7 +49,7 @@ pub const Error = Allocator.Error;
 pub const DrawError = ymui.context.Error || Allocator.Error;
 
 /// Snapshot of a worker's plan-related facts passed into popup measurement and draw.
-pub const WorkerFacts = struct {
+pub const SubagentFacts = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     display_title: []const u8 = "",
@@ -224,7 +224,7 @@ fn trim_blank(text: []const u8) []const u8 {
 }
 
 /// True when the task-only page has a description, brief, last report, or pending planner.
-pub fn task_has_content(w: *const WorkerFacts) bool {
+pub fn task_has_content(w: *const SubagentFacts) bool {
     return trim_blank(w.display_description).len > 0 or
         trim_blank(w.brief).len > 0 or
         trim_blank(w.task).len > 0 or
@@ -233,7 +233,7 @@ pub fn task_has_content(w: *const WorkerFacts) bool {
 }
 
 /// True when the worker has at least one owned or assigned plan page.
-pub fn has_any_plan(w: *const WorkerFacts) bool {
+pub fn has_any_plan(w: *const SubagentFacts) bool {
     const ids = plan_popup_ids(w);
     for (ids.slice()) |id| {
         if (id > 0) return true;
@@ -242,13 +242,13 @@ pub fn has_any_plan(w: *const WorkerFacts) bool {
 }
 
 /// True when opening the worker plan popup has a plan or task content to show.
-pub fn can_open(w: *const WorkerFacts) bool {
+pub fn can_open(w: *const SubagentFacts) bool {
     return has_any_plan(w) or task_has_content(w);
 }
 
 /// Choose the worker's default plan or task page
 /// (reference: src/gui/app_plan_popup.odin:45).
-pub fn worker_plan_default(w: *const WorkerFacts) i64 {
+pub fn worker_plan_default(w: *const SubagentFacts) i64 {
     if (w.own_plan != 0) return w.own_plan;
     if (w.plan != 0 and w.plan_step > 0) return w.plan;
     if (w.assigned_plans.len > 0) return w.assigned_plans[0];
@@ -257,7 +257,7 @@ pub fn worker_plan_default(w: *const WorkerFacts) i64 {
 
 /// List the worker's owned and assigned plan pages, newest first
 /// (reference: src/gui/app_plan_popup.odin:52).
-pub fn plan_popup_ids(w: *const WorkerFacts) PlanIds {
+pub fn plan_popup_ids(w: *const SubagentFacts) PlanIds {
     var ids: PlanIds = .{};
     ids.add(w.own_plan);
     if (w.plan_step > 0) ids.add(w.plan);
@@ -287,7 +287,7 @@ pub fn plan_popup_ids(w: *const WorkerFacts) PlanIds {
 
 /// Validate the selected plan page or fall back to the default
 /// (reference: src/gui/app_plan_popup.odin:78).
-pub fn worker_plan_selected(w: *const WorkerFacts) i64 {
+pub fn worker_plan_selected(w: *const SubagentFacts) i64 {
     if (w.plan_pick != 0) {
         const want = @max(w.plan_pick, 0);
         const ids = plan_popup_ids(w);
@@ -304,7 +304,7 @@ pub fn plan_popup_pitch(line_h_ui: f32, scale: f32) f32 {
 }
 
 /// Hash the worker facts displayed by the popup (reference: src/gui/app_plan_popup.odin:107).
-pub fn plan_popup_facts(maybe_w: ?*const WorkerFacts, status: []const u8) u64 {
+pub fn plan_popup_facts(maybe_w: ?*const SubagentFacts, status: []const u8) u64 {
     const w = maybe_w orelse return 0;
     var h = std.hash.Fnv1a_64.init();
     h.update(w.id);
@@ -326,7 +326,7 @@ pub fn plan_popup_facts(maybe_w: ?*const WorkerFacts, status: []const u8) u64 {
 }
 
 /// Check whether the worker owns a plan (reference: src/gui/app_plan_popup.odin:123).
-pub fn plan_popup_own(w: *const WorkerFacts, id: i64) bool {
+pub fn plan_popup_own(w: *const SubagentFacts, id: i64) bool {
     if (id == w.own_plan) return true;
     for (w.plan_history) |hist| {
         if (hist == id) return true;
@@ -378,7 +378,7 @@ fn write_tip(w: *Writer, step: Step) Writer.Error!void {
 }
 
 /// Key the popup by worker identity (reference: src/gui/app_plan_popup.odin:230).
-pub fn plan_owner(maybe_w: ?*const WorkerFacts) Id {
+pub fn plan_owner(maybe_w: ?*const SubagentFacts) Id {
     const w = maybe_w orelse return .none;
     if (w.id.len == 0) return .none;
     const h = std.hash.Wyhash.hash(0x504c414e, w.id);
@@ -464,7 +464,7 @@ pub const MeasureOptions = struct {
     generation: u64 = 0,
     font_gen: u64 = 0,
     line_h: LineHeights = .{},
-    worker: ?*const WorkerFacts = null,
+    worker: ?*const SubagentFacts = null,
     loading: bool = false,
 };
 
@@ -644,7 +644,7 @@ pub fn plan_popup_close_rect(pop: Rect, scale: f32) Rect {
 /// (reference: src/gui/app_plan_popup.odin:235).
 pub fn plan_anchor_publish(
     state: *PopupState,
-    maybe_w: ?*const WorkerFacts,
+    maybe_w: ?*const SubagentFacts,
     keep: Rect,
     timeline: Rect,
     scale: f32,
@@ -674,7 +674,7 @@ pub fn plan_popup_geometry(
     ctx: ?*const Context,
     keep: Rect,
     tl: Rect,
-    w: *const WorkerFacts,
+    w: *const SubagentFacts,
     scale: f32,
     font_gen: u64,
     line_h: LineHeights,
@@ -738,7 +738,7 @@ pub fn plan_popup_prepare(
     state: *PopupState,
     plans: *const plan_view.PlanView,
     ctx: ?*const Context,
-    maybe_w: ?*const WorkerFacts,
+    maybe_w: ?*const SubagentFacts,
     settings_open: bool,
     panel_maxed: bool,
     scale: f32,
@@ -799,7 +799,7 @@ pub fn worker_plan_popup(
     state: *PopupState,
     ctx: *Context,
     keep: Rect,
-    maybe_w: ?*const WorkerFacts,
+    maybe_w: ?*const SubagentFacts,
     composer_empty: bool,
 ) DrawError!PopupOutcome {
     var outcome: PopupOutcome = .{};

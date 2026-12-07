@@ -67,7 +67,7 @@ pub const ChatWidth = enum(u8) { comfortable, wide, full };
 pub const SendKey = enum(u8) { enter, cmd_enter };
 pub const NotifyMode = enum(u8) { off, flash, system };
 pub const AskMode = enum(u8) { off, on, prefer };
-pub const QuitWorkers = enum(u8) { ask, stop, keep };
+pub const QuitSubagents = enum(u8) { ask, stop, keep };
 pub const VcsMode = enum(u8) { auto, git, jj };
 pub const SecurityMode = enum(u8) { read_only, ask, auto, full };
 
@@ -171,7 +171,7 @@ pub const Settings = struct {
     workers_max: i32 = 4,
     workers_max_session: i32 = 4,
     workers_extra: i32 = 4,
-    quit_workers: QuitWorkers = .ask,
+    quit_workers: QuitSubagents = .ask,
     /// A worker start asks when its plan's weekly quota is at or past this percent; 0: off.
     worker_quota_confirm: i32 = 80,
     /// Seconds before finished workers leave the sidebar; -1: never.

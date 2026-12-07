@@ -524,7 +524,7 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
         const kind = event.object.get("type") orelse return error.NoType;
         if (!std.mem.eql(u8, kind.string, "subagent.updated")) continue;
         const data = (event.object.get("data") orelse return error.NoData).object;
-        const id = (data.get("session") orelse return error.NoWorker).string;
+        const id = (data.get("session") orelse return error.NoSubagent).string;
         const state = (data.get("state") orelse return error.NoState).string;
         for (seen.items) |*worker| {
             if (std.mem.eql(u8, worker.id, id)) {

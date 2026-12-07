@@ -87,7 +87,7 @@ pub const Buffers = struct {
     activity: [worker_activity.STATUS_BYTES_MAX]u8 = undefined,
 };
 
-pub const Worker = struct {
+pub const Subagent = struct {
     title: []const u8,
     /// It has a display title: its name and its id show under it.
     display: bool = false,
@@ -130,7 +130,7 @@ pub const Oracle = struct {
 };
 
 /// The card of a worker (src/gui/app_sidebar_card.odin:20-55).
-pub fn worker_view(worker: Worker, buffers: *Buffers) View {
+pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
     const sidebar_mod = @import("sidebar.zig");
     var snap = worker.snapshot orelse worker_activity.Snapshot{
         .state = worker.state,
@@ -1000,7 +1000,7 @@ test "sidebar_card: the cleanup body drops the reference awaiting-you prefix" {
 // wk_role_* in src/i18n/i18n.odin:921-934, 1155-1160. Titles come from the sidebar, not the view.
 test "sidebar_card: real adapters give the reference card texts" {
     var bufs: Buffers = .{};
-    var w: Worker = .{
+    var w: Subagent = .{
         .title = "entry-store",
         .id = "yw_1",
         .state = .done,

@@ -2621,7 +2621,7 @@ fn add_test_worker(app: *App, json_text: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const info = try std.json.parseFromSliceLeaky(
-        wire.WorkerInfo,
+        wire.SubagentInfo,
         arena.allocator(),
         json_text,
         .{ .ignore_unknown_fields = true },
@@ -2648,7 +2648,7 @@ test "composer chips: worker ‹agent:…› and @worker:yw_… draw role icon a
     screen.app.composer.set_text(prompt);
     try screen.settle();
     try testing.expectEqualStrings(prompt, screen.app.composer.text());
-    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingWorkerChip;
+    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingSubagentChip;
     var saw_diamond = false;
     var saw_circle = false;
     var saw_sup_title = false;
@@ -2700,7 +2700,7 @@ test "composer chips: @ popup lists matching workers and inserts @worker referen
     try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
     try screen.settle();
     try testing.expectEqualStrings("ask @worker:yw_2222222222222222", screen.app.composer.text());
-    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingWorkerChip;
+    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingSubagentChip;
 
     // Explicit `@worker:` prefix lists workers without waiting on files/find.
     screen.app.composer.set_text("");
@@ -2830,11 +2830,11 @@ test "composer chips: worker chip click and focused Enter select worker tab" {
     screen.app.composer.set_text("ping @worker:yw_1111111111111111 ");
     try screen.settle();
     const chip_id = screen.ctx.find_tag("worker_mention_chip") orelse
-        return error.MissingWorkerChip;
-    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingWorkerChip;
+        return error.MissingSubagentChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingSubagentChip;
     try screen.t.click(chip.center());
     try screen.settle();
-    const tab = screen.app.active_worker_tab() orelse return error.WorkerTabNotSelected;
+    const tab = screen.app.active_worker_tab() orelse return error.SubagentTabNotSelected;
     const wi = screen.app.workers.index_at(tab);
     try testing.expectEqualStrings("yw_1111111111111111", screen.app.workers.session_id(wi));
 
@@ -2847,11 +2847,11 @@ test "composer chips: worker chip click and focused Enter select worker tab" {
     try screen.t.push(.{ .key = .{ .code = .tab, .action = .press } });
     try screen.settle();
     const focused_id = screen.ctx.find_tag("worker_mention_chip") orelse
-        return error.MissingWorkerChip;
+        return error.MissingSubagentChip;
     try testing.expectEqual(focused_id, screen.ctx.focus);
     try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
     try screen.settle();
-    const tab2 = screen.app.active_worker_tab() orelse return error.WorkerTabNotSelected;
+    const tab2 = screen.app.active_worker_tab() orelse return error.SubagentTabNotSelected;
     const wi2 = screen.app.workers.index_at(tab2);
     try testing.expectEqualStrings("yw_1111111111111111", screen.app.workers.session_id(wi2));
 }

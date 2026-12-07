@@ -39,7 +39,7 @@ const Status = status_file.Status;
 const SETTINGS = status_file.SETTINGS;
 const THINKING_SETTING = status_file.THINKING_SETTING;
 const Thinking = status_file.Thinking;
-const WorkerId = @import("subagent_tabs.zig").RunId;
+const SubagentId = @import("subagent_tabs.zig").RunId;
 const THEME_SETTING = status_file.THEME_SETTING;
 const Schema = schema_file.Schema;
 const themes = ymui.themes;
@@ -154,8 +154,8 @@ pub const Chosen = union(enum) {
 };
 
 /// A choice of the models level for a worker: `subagents/set_model`.
-pub const WorkerPick = struct {
-    worker: WorkerId,
+pub const SubagentPick = struct {
+    worker: SubagentId,
     chosen: Chosen,
 };
 
@@ -329,7 +329,7 @@ pub const Palette = struct {
     model_card: ymui.Id = .none,
     /// The worker whose model the models level picks (a worker's "Change model…"); null: the
     /// session's model. Each other open of the models level clears it.
-    worker_target: ?WorkerId = null,
+    worker_target: ?SubagentId = null,
     /// The host's state: the models level says why no list comes.
     host: HostStatus.State = .hidden,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
@@ -455,14 +455,14 @@ pub const Palette = struct {
 
     /// A worker's "Change model…": the models level picks the model of `worker`.
     /// reference: src/gui/app_worker_model.odin:53 (worker_model_open).
-    pub fn open_worker_models(palette: *Palette, worker: WorkerId) void {
+    pub fn open_worker_models(palette: *Palette, worker: SubagentId) void {
         palette.open_models();
         palette.worker_target = worker;
     }
 
     /// The pick for the worker target: a model row, the typed model, or the thinking column of
     /// the open models level. Null: the choice is the session's (`settings/write`).
-    pub fn worker_pick(palette: *const Palette, chosen: Chosen) ?WorkerPick {
+    pub fn worker_pick(palette: *const Palette, chosen: Chosen) ?SubagentPick {
         const worker = palette.worker_target orelse return null;
         switch (chosen) {
             .model, .typed => {},
@@ -3331,7 +3331,7 @@ test "palette: a worker's Change model picks for the worker until the next open"
         .{ .provider = "zai", .id = "glm-flash", .name = "GLM Flash" },
     } };
     try palette.fill(testing.allocator, .{}, models, &.{});
-    const worker = try WorkerId.from("yw_1");
+    const worker = try SubagentId.from("yw_1");
     palette.open_worker_models(worker);
     try testing.expectEqual(Level.models, palette.level);
     var buffer: [ROWS_MAX]Row = undefined;

@@ -256,7 +256,7 @@ pub const Composer = struct {
     /// Byte offset of an open `@` mention popup; suppresses chip drawing while picking.
     mention_popup_start: ?u32 = null,
     /// Current session workers for drawing and resolving inline worker chips.
-    workers: mention_file.WorkerRoster = .{},
+    workers: mention_file.SubagentRoster = .{},
     /// Cached sorted inline visual chips for the current draft, triggers and worker roster.
     inline_chips: mention_file.InlineChipCache = .{},
     /// Interactive file/symbol/worker chips drawn in the last frame.

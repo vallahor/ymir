@@ -914,7 +914,7 @@ pub const Timeline = struct {
                 data.detail = .text;
             },
             .worker => {
-                const fields = try decode(wire.WorkerData, scratch, item.data);
+                const fields = try decode(wire.SubagentData, scratch, item.data);
                 try timeline.set(&data.title, fields.session);
                 data.detail = .text;
             },

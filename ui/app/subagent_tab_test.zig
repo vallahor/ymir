@@ -42,7 +42,7 @@ test "worker tab: the active command shows elapsed seconds and clears on complet
     try app.set_current("root");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const run = try std.json.parseFromSliceLeaky(client.wire.WorkerInfo, arena.allocator(),
+    const run = try std.json.parseFromSliceLeaky(client.wire.SubagentInfo, arena.allocator(),
         \\{"session":"w_run","state":"running","activity":"tool",
         \\ "running_tool":{"call":"zig build","since_ms":10000}}
     , .{ .ignore_unknown_fields = true });
@@ -96,7 +96,7 @@ fn update_from_json(app: *App, json: []const u8) !void {
     defer arena.deinit();
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const row = try std.json.parseFromSliceLeaky(
-        client.wire.WorkerInfo,
+        client.wire.SubagentInfo,
         arena.allocator(),
         json,
         options,
@@ -544,7 +544,7 @@ test "worker tab rules: each role shows its own icon in its tab and its sidebar 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const rows = try std.json.parseFromSliceLeaky(
-        []client.wire.WorkerInfo,
+        []client.wire.SubagentInfo,
         arena.allocator(),
         \\[{"session":"w_plain","state":"running","role":"worker"},
         \\ {"session":"w_sup","state":"running","agent":"worker","role":"supervisor"},
@@ -813,7 +813,7 @@ test "worker tab: switching tabs while output grows draws each worker's own rows
     try expect_worker_frame(ctx, &beta, "Alpha");
     // Back to the first worker: its kept timeline returns and draws its own rows.
     app.activate_worker_tab(try tab_of(&app, "w_a"));
-    try T.expect(app.worker_load.state == .ready);
+    try T.expect(app.subagent_load.state == .ready);
     _ = try t.settle(ctx, &app);
     try expect_worker_frame(ctx, &alpha, "Beta");
     try stream_output(&app, scratch, "w_a", &seq_a, &out_a, "alpha");
@@ -823,7 +823,7 @@ test "worker tab: switching tabs while output grows draws each worker's own rows
     app.activate_worker_tab(null);
     _ = try t.settle(ctx, &app);
     app.activate_worker_tab(try tab_of(&app, "w_b"));
-    try T.expect(app.worker_load.state == .ready);
+    try T.expect(app.subagent_load.state == .ready);
     _ = try t.settle(ctx, &app);
     try expect_worker_frame(ctx, &beta, "Alpha");
 }
@@ -854,7 +854,7 @@ test "worker tab: double-click selects a word and Cmd+C copies it" {
             break;
         }
     }
-    const pos = hit_pos orelse return error.MissingWorkerReply;
+    const pos = hit_pos orelse return error.MissingSubagentReply;
     try t.script.push(.{ .mouse = .{
         .button = .left,
         .action = .press,
@@ -1072,7 +1072,7 @@ test "worker tab: wire effort shows next to model in status bar and sidebar card
     try T.expect(std.mem.find(u8, t.recorded(), "claude-opus-5-5 · medium") != null);
 
     // Background worker also keeps model and effort for its sidebar hover card.
-    const bg_rows = [_]client.wire.WorkerInfo{.{
+    const bg_rows = [_]client.wire.SubagentInfo{.{
         .session = "w_bg",
         .state = "running",
         .name = "reviewer",

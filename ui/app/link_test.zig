@@ -633,7 +633,7 @@ test "worker objective: session/read display title wins over the session name an
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    const worker: ymir_client.wire.WorkerInfo = .{
+    const worker: ymir_client.wire.SubagentInfo = .{
         .session = "w",
         .state = "running",
         .plan = 8,
@@ -644,7 +644,7 @@ test "worker objective: session/read display title wins over the session name an
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
     try testing.expectEqualStrings("root", app.current().?);
     try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
-    const roster: []const ymir_client.wire.WorkerInfo =
+    const roster: []const ymir_client.wire.SubagentInfo =
         &.{ .{ .session = "w2", .state = "done" }, worker };
     try testing.expect(!app.workers.load(roster, &.{}));
     try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
@@ -715,7 +715,7 @@ test "worker objective: a missing name and incomplete plan never show the task o
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const worker = try std.json.parseFromSliceLeaky(
-        ymir_client.wire.WorkerInfo,
+        ymir_client.wire.SubagentInfo,
         arena.allocator(),
         "{\"session\":\"yw_one\",\"state\":\"queued\",\"plan\":1," ++
             "\"task\":\"Do not display this brief\"}",
@@ -917,7 +917,7 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     try testing.expectEqual(0, app.worker_tab_count());
     try testing.expectEqual(0, app.worker_count());
     const capacity = @import("subagent_tabs.zig").WORKERS_MAX;
-    var workers: [capacity + 1]ymir_client.wire.WorkerInfo = undefined;
+    var workers: [capacity + 1]ymir_client.wire.SubagentInfo = undefined;
     var ids: [workers.len][16]u8 = undefined;
     for (&workers, &ids, 0..) |*worker, *bytes, i| {
         worker.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "done" };
@@ -1140,7 +1140,7 @@ test "worker footer draws live worker facts from the host" {
     defer ctx.destroy(testing.allocator);
     var t: Testing = .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
-    var worker: ymir_client.wire.WorkerInfo = .{
+    var worker: ymir_client.wire.SubagentInfo = .{
         .session = "yw_live",
         .agent = "worker",
         .state = "running",
@@ -2601,15 +2601,15 @@ test "worker diff: a row counts the worker's vcs/diff read and keeps it after a 
     try app.set_current("root");
     app.wall_ms = 1_800_000_000_000;
     try app.workers.update(.{ .session = "w", .state = "running" });
-    try link.poll_worker_diffs(&app, &client, arena.allocator());
-    const counts = app.worker_diff.shown("w", false) orelse return error.TestExpectedCounts;
+    try link.poll_subagent_diffs(&app, &client, arena.allocator());
+    const counts = app.subagent_diff.shown("w", false) orelse return error.TestExpectedCounts;
     try testing.expectEqual(949, counts.added);
     try testing.expectEqual(33, counts.deleted);
     try testing.expect(counts.ready and !counts.pending);
     // The next refresh fails: the count stays, marked pending.
-    app.wall_ms += @import("WorkerDiff.zig").REFRESH_MS;
-    try link.poll_worker_diffs(&app, &client, arena.allocator());
-    const kept = app.worker_diff.shown("w", false) orelse return error.CountDropped;
+    app.wall_ms += @import("SubagentDiff.zig").REFRESH_MS;
+    try link.poll_subagent_diffs(&app, &client, arena.allocator());
+    const kept = app.subagent_diff.shown("w", false) orelse return error.CountDropped;
     try testing.expectEqual(949, kept.added);
     try testing.expectEqual(33, kept.deleted);
     try testing.expect(kept.ready and kept.pending);

@@ -18,10 +18,10 @@ const TextRole = ymui.metrics.TextRole;
 const wire = client.wire;
 
 /// Closed set of worker run kinds (Ymir managed worker, starter delegate, or provider subagent).
-pub const WorkerKind = enum(u8) { ymir, delegate, subagent };
+pub const SubagentKind = enum(u8) { ymir, delegate, subagent };
 
 /// Closed set of accepted worker roles reported on the wire.
-pub const WorkerRole = enum(u8) {
+pub const SubagentRole = enum(u8) {
     unknown,
     worker,
     supervisor,
@@ -30,9 +30,9 @@ pub const WorkerRole = enum(u8) {
     specialist,
     oracle,
 
-    pub fn parse(raw: []const u8) WorkerRole {
+    pub fn parse(raw: []const u8) SubagentRole {
         if (raw.len == 0) return .unknown;
-        const map = std.StaticStringMap(WorkerRole).initComptime(.{
+        const map = std.StaticStringMap(SubagentRole).initComptime(.{
             .{ "worker", .worker },
             .{ "supervisor", .orchestrator },
             .{ "orchestrator", .orchestrator },
@@ -43,7 +43,7 @@ pub const WorkerRole = enum(u8) {
         return map.get(raw) orelse .unknown;
     }
 
-    pub fn tag(role: WorkerRole) []const u8 {
+    pub fn tag(role: SubagentRole) []const u8 {
         return switch (role) {
             .unknown => "",
             .worker => "worker",
@@ -56,16 +56,16 @@ pub const WorkerRole = enum(u8) {
 };
 
 /// Closed set of worker specialties carried with role metadata.
-pub const WorkerSpecialty = enum(u8) {
+pub const SubagentSpecialty = enum(u8) {
     unknown,
     scout,
     researcher,
     review,
     planner,
 
-    pub fn parse(raw: []const u8) WorkerSpecialty {
+    pub fn parse(raw: []const u8) SubagentSpecialty {
         if (raw.len == 0) return .unknown;
-        const map = std.StaticStringMap(WorkerSpecialty).initComptime(.{
+        const map = std.StaticStringMap(SubagentSpecialty).initComptime(.{
             .{ "scout", .scout },
             .{ "researcher", .researcher },
             .{ "review", .review },
@@ -75,7 +75,7 @@ pub const WorkerSpecialty = enum(u8) {
         return map.get(raw) orelse .unknown;
     }
 
-    pub fn tag(specialty: WorkerSpecialty) []const u8 {
+    pub fn tag(specialty: SubagentSpecialty) []const u8 {
         return switch (specialty) {
             .unknown => "",
             .scout => "scout",
@@ -199,10 +199,10 @@ pub const CostKind = enum(u8) { unknown, reported, estimated };
 
 /// Read-only view of worker metrics and lifecycle facts for status, activity, detail, and cards.
 pub const Snapshot = struct {
-    kind: WorkerKind = .ymir,
+    kind: SubagentKind = .ymir,
     state: worker_tabs.State = .running,
-    role: WorkerRole = .unknown,
-    specialty: WorkerSpecialty = .unknown,
+    role: SubagentRole = .unknown,
+    specialty: SubagentSpecialty = .unknown,
     agent: []const u8 = "",
     activity: Activity = .unknown,
     reason: Reason = .none,
@@ -340,7 +340,7 @@ pub fn worker_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) [
     };
 }
 
-/// The state of a workflow step row on `WorkerInfo.workflow`.
+/// The state of a workflow step row on `SubagentInfo.workflow`.
 pub const WorkflowState = enum {
     pending,
     running,
@@ -757,10 +757,10 @@ const TITLE_TOKENS_MAX: usize = 32;
 /// Maximum input bytes scanned by `normalize_title_name`.
 const TITLE_SCAN_BYTES_MAX: usize = 512;
 
-/// Inputs for `derived_display_title`, owned by the client alongside `WorkerRole`.
+/// Inputs for `derived_display_title`, owned by the client alongside `SubagentRole`.
 pub const DisplayTitleInput = struct {
-    role: WorkerRole = .unknown,
-    specialty: WorkerSpecialty = .unknown,
+    role: SubagentRole = .unknown,
+    specialty: SubagentSpecialty = .unknown,
     /// Validated explicit `display_title` from session metadata; when non-empty it wins.
     display_title: []const u8 = "",
     /// Raw worker `name` from the wire (never the run id).
@@ -1012,7 +1012,7 @@ fn clip_utf8_ellipsis(text: []const u8, limit: usize, out: []u8) []const u8 {
 /// 2026-12-04, lesson 206): supervisor `diamond`, worker `square` (the reference's
 /// worker_role_icon, src/gui/app_worker_metadata.odin:10-19), reviewer `circle`, oracle
 /// `triangle`. The shape names the role; the status changes only its color.
-pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
+pub fn worker_role_icon(role: SubagentRole, specialty: SubagentSpecialty) Icon {
     return switch (role) {
         .supervisor, .orchestrator => .diamond,
         .reviewer => .circle,
@@ -1024,11 +1024,11 @@ pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
 /// Build the worker role / specialty metadata label shown on hover cards and tabs.
 pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8) []const u8 {
     const is_review = snapshot.specialty == .review or
-        (snapshot.role == .unknown and WorkerSpecialty.parse(snapshot.agent) == .review);
+        (snapshot.role == .unknown and SubagentSpecialty.parse(snapshot.agent) == .review);
     const effective_role = if (snapshot.role != .unknown)
         snapshot.role
     else
-        WorkerRole.parse(snapshot.agent);
+        SubagentRole.parse(snapshot.agent);
 
     const role_label: []const u8 = switch (effective_role) {
         .supervisor, .orchestrator => "Orchestrator",

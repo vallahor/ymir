@@ -82,21 +82,21 @@ test "cleanup dialog: opening a worker whose cleanup waits for you opens the mod
 // reference: src/gui/app_cleanup.odin:222
 test "cleanup dialog: add_run deduplicates, strips prefix, and filters by project" {
     var k: CleanupDialog = .{};
-    const w1: CleanupDialog.WorkerInput = .{
+    const w1: CleanupDialog.SubagentInput = .{
         .id = "r1",
         .label = "Refactor parser",
         .result = "needs you: 2 uncommitted files",
         .project_dir = "/proj/a",
         .needs_you = true,
     };
-    const w2: CleanupDialog.WorkerInput = .{
+    const w2: CleanupDialog.SubagentInput = .{
         .id = "r2",
         .label = "Add tests",
         .result = "unmerged commits",
         .project_dir = "/proj/b",
         .needs_you = true,
     };
-    const w3: CleanupDialog.WorkerInput = .{
+    const w3: CleanupDialog.SubagentInput = .{
         .id = "r3",
         .label = "gamma",
         .project_dir = "/proj/a",
@@ -109,8 +109,8 @@ test "cleanup dialog: add_run deduplicates, strips prefix, and filters by projec
     try testing.expectEqualStrings("Refactor parser", k.items()[0].label());
     try testing.expectEqualStrings("2 uncommitted files", k.items()[0].why());
 
-    const all = [_]CleanupDialog.WorkerInput{ w1, w2, w3 };
-    var out: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    const all = [_]CleanupDialog.SubagentInput{ w1, w2, w3 };
+    var out: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
     try testing.expectEqual(@as(usize, 1), CleanupDialog.waiting_in(&all, "/proj/a", &out).len);
     try testing.expectEqual(@as(usize, 1), CleanupDialog.waiting_in(&all, "/proj/b", &out).len);
     try testing.expectEqual(@as(usize, 2), CleanupDialog.waiting_in(&all, "", &out).len);
@@ -211,7 +211,7 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
         }
     };
     var screen: Screen = .{};
-    const workers = [_]CleanupDialog.WorkerInput{
+    const workers = [_]CleanupDialog.SubagentInput{
         .{
             .id = "r1",
             .label = "Worker A",
@@ -284,7 +284,7 @@ test "cleanup dialog: per-worker rows draw actions and keep group actions" {
         }
     };
     var screen: Screen = .{};
-    const workers = [_]CleanupDialog.WorkerInput{
+    const workers = [_]CleanupDialog.SubagentInput{
         .{
             .id = "yr_3",
             .label = "worker: Drop the cache",
@@ -351,7 +351,7 @@ test "cleanup dialog: per-worker discard confirms and targets that worker only" 
         }
     };
     var screen: Screen = .{};
-    const workers = [_]CleanupDialog.WorkerInput{
+    const workers = [_]CleanupDialog.SubagentInput{
         .{
             .id = "yr_3",
             .label = "worker: Drop the cache",
@@ -417,7 +417,7 @@ test "cleanup dialog: pending workers do not open cleanup while need-you row doe
         .{ .id = "mmm", .title = "bring it back", .status = .idle },
     });
     try app.set_current("lll");
-    const lll_workers = [_]client.wire.WorkerInfo{
+    const lll_workers = [_]client.wire.SubagentInfo{
         .{ .session = "yr_3", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
         .{ .session = "yr_2", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
         .{ .session = "yr_1", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
@@ -439,7 +439,7 @@ test "cleanup dialog: pending workers do not open cleanup while need-you row doe
         },
         .{ .session = "w_parent_a", .name = "active_parent", .state = "sleeping" },
     };
-    const mmm_workers = [_]client.wire.WorkerInfo{
+    const mmm_workers = [_]client.wire.SubagentInfo{
         .{
             .session = "w_bring",
             .name = "pending_bring",

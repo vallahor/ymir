@@ -21,7 +21,7 @@ const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
 const WindowThemes = @import("WindowThemes.zig");
-const WorkerProfiles = @import("WorkerProfiles.zig");
+const SubagentProfiles = @import("SubagentProfiles.zig");
 const SandboxView = @import("SandboxView.zig");
 const CodeChecks = @import("CodeChecks.zig");
 const StoragePage = @import("StoragePage.zig");
@@ -465,8 +465,8 @@ pub const Window = struct {
         ui_font: *i32,
         code_font: *i32,
         themes: *WindowThemes,
-        profiles: *WorkerProfiles,
-        worker_opts: *WorkerProfiles.PageOptions,
+        profiles: *SubagentProfiles,
+        worker_opts: *SubagentProfiles.PageOptions,
         sandbox_view: *const SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
@@ -542,7 +542,7 @@ pub const Window = struct {
             },
             .status_bar => .{ .status_row = status_format.value().len > 0 },
             .workers => blk: {
-                const def = WorkerProfiles.PageOptions.DEFAULT;
+                const def = SubagentProfiles.PageOptions.DEFAULT;
                 break :blk .{
                     .workers_max = worker_opts.workers_max != def.workers_max,
                     .workers_max_session = worker_opts.workers_max_session !=
@@ -622,7 +622,7 @@ pub const Window = struct {
                 },
                 .status_bar => status_format.* = .{},
                 .workers => {
-                    const def = WorkerProfiles.PageOptions.DEFAULT;
+                    const def = SubagentProfiles.PageOptions.DEFAULT;
                     worker_opts.workers_max = def.workers_max;
                     worker_opts.workers_max_session = def.workers_max_session;
                     worker_opts.workers_extra = def.workers_extra;
@@ -1072,8 +1072,8 @@ pub const Window = struct {
         ui_font: *i32,
         code_font: *i32,
         themes: *WindowThemes,
-        profiles: *WorkerProfiles,
-        worker_opts: *WorkerProfiles.PageOptions,
+        profiles: *SubagentProfiles,
+        worker_opts: *SubagentProfiles.PageOptions,
         sandbox_view: *const SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,

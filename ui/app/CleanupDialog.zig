@@ -47,7 +47,7 @@ pub const DiscardTree = struct {
 };
 
 /// Snapshot of a worker considered for cleanup (src/gui/app_cleanup.odin:107).
-pub const WorkerInput = struct {
+pub const SubagentInput = struct {
     id: []const u8,
     label: []const u8,
     result: []const u8 = "",
@@ -182,7 +182,7 @@ pub fn clear_runs(k: *CleanupDialog) void {
 }
 
 /// Adds a distinct run with its label and reason (src/gui/app_cleanup.odin:107).
-pub fn add_run(k: *CleanupDialog, w: WorkerInput) void {
+pub fn add_run(k: *CleanupDialog, w: SubagentInput) void {
     if (w.id.len == 0 or w.id.len > ID_BYTES_MAX or k.run_count >= RUNS_MAX) return;
     for (k.runs[0..k.run_count]) |*existing| {
         if (std.mem.eql(u8, existing.id(), w.id)) return;
@@ -211,10 +211,10 @@ pub fn add_run(k: *CleanupDialog, w: WorkerInput) void {
 
 /// Collects distinct workers needing cleanup in `project_dir` (src/gui/app_cleanup.odin:140).
 pub fn waiting_in(
-    workers: []const WorkerInput,
+    workers: []const SubagentInput,
     project_dir: []const u8,
-    out: *[RUNS_MAX]WorkerInput,
-) []const WorkerInput {
+    out: *[RUNS_MAX]SubagentInput,
+) []const SubagentInput {
     var count: usize = 0;
     for (workers) |w| {
         if (!w.needs_you) continue;
@@ -235,7 +235,7 @@ pub fn waiting_in(
 }
 
 /// Opens the cleanup dialog for one worker (src/gui/app_cleanup.odin:130).
-pub fn open_worker(k: *CleanupDialog, w: WorkerInput) void {
+pub fn open_worker(k: *CleanupDialog, w: SubagentInput) void {
     if (k.busy()) return;
     k.clear_runs();
     k.add_run(w);
@@ -250,12 +250,12 @@ pub fn open_worker(k: *CleanupDialog, w: WorkerInput) void {
 /// Opens the cleanup dialog from the sidebar "N need you" row with per-worker and group actions.
 pub fn open_need_you(
     k: *CleanupDialog,
-    workers: []const WorkerInput,
+    workers: []const SubagentInput,
     project_dir: []const u8,
 ) void {
     if (k.busy()) return;
     k.clear_runs();
-    var waiting_buf: [RUNS_MAX]WorkerInput = undefined;
+    var waiting_buf: [RUNS_MAX]SubagentInput = undefined;
     for (waiting_in(workers, project_dir, &waiting_buf)) |w| {
         k.add_run(w);
     }
@@ -268,10 +268,14 @@ pub fn open_need_you(
 }
 
 /// Opens the cleanup dialog for all waiting workers in a project (src/gui/app_cleanup.odin:155).
-pub fn open_project(k: *CleanupDialog, workers: []const WorkerInput, project_dir: []const u8) void {
+pub fn open_project(
+    k: *CleanupDialog,
+    workers: []const SubagentInput,
+    project_dir: []const u8,
+) void {
     if (k.busy()) return;
     k.clear_runs();
-    var waiting_buf: [RUNS_MAX]WorkerInput = undefined;
+    var waiting_buf: [RUNS_MAX]SubagentInput = undefined;
     for (waiting_in(workers, project_dir, &waiting_buf)) |w| {
         k.add_run(w);
     }

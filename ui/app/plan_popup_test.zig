@@ -55,7 +55,7 @@ test "plan popup: the row skills suffix is empty without skills" {
 test "plan popup: pages walk newest first and fall back cleanly" {
     const history = [_]i64{ 5, 3, 2 };
     const assigned = [_]i64{ 4, 3 };
-    var w: plan_popup.WorkerFacts = .{
+    var w: plan_popup.SubagentFacts = .{
         .id = "w",
         .own_plan = 5,
         .plan = 7,
@@ -198,7 +198,7 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
     };
     var layout: plan_popup.PlanPopupLayout = .{};
     defer plan_popup.plan_popup_layout_destroy(gpa, &layout);
-    const w: plan_popup.WorkerFacts = .{ .id = "me", .own_plan = 1 };
+    const w: plan_popup.SubagentFacts = .{ .id = "me", .own_plan = 1 };
 
     try plan_popup.plan_popup_measure(gpa, &layout, null, p, .{
         .width = 100,
@@ -229,7 +229,7 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
     try testing.expect(layout.height < h);
 
     // Worker with no plan: title, run status, task brief, and last report fill the page.
-    const w2: plan_popup.WorkerFacts = .{
+    const w2: plan_popup.SubagentFacts = .{
         .id = "idle",
         .display_title = "Investigate cleanup",
         .brief = "Find why worktrees remain.",
@@ -289,7 +289,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     var state: plan_popup.PopupState = .{};
     defer state.deinit(gpa);
     const p: plan_popup.Plan = .{ .id = 1, .title = "Owned popup" };
-    var w: plan_popup.WorkerFacts = .{ .id = "w1", .plan = 1, .plan_popup = true };
+    var w: plan_popup.SubagentFacts = .{ .id = "w1", .plan = 1, .plan_popup = true };
 
     try plan_popup.plan_popup_measure(gpa, &state.layout, null, p, .{
         .width = 200,
@@ -301,7 +301,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     try renderer.press_key(.escape, .{});
     const EscapeStep = struct {
         state: *plan_popup.PopupState,
-        w: *plan_popup.WorkerFacts,
+        w: *plan_popup.SubagentFacts,
         outcome: plan_popup.PopupOutcome = .{},
         pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
             self.outcome = try plan_popup.worker_plan_popup(
@@ -374,7 +374,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     w.plan_popup = true;
     const ZeroStep = struct {
         state: *plan_popup.PopupState,
-        w: *const plan_popup.WorkerFacts,
+        w: *const plan_popup.SubagentFacts,
         pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
             _ = try plan_popup.worker_plan_popup(gpa, self.state, c, .{}, self.w, true);
         }
@@ -396,7 +396,7 @@ test "plan popup: missing page stays idle without redraw loop and closes on Esca
     var state: plan_popup.PopupState = .{};
     defer state.deinit(gpa);
     const history = [_]i64{ 10, 9 };
-    var w: plan_popup.WorkerFacts = .{
+    var w: plan_popup.SubagentFacts = .{
         .id = "missing-page",
         .own_plan = 10,
         .plan_pick = 9,
@@ -410,7 +410,7 @@ test "plan popup: missing page stays idle without redraw loop and closes on Esca
     const RunStep = struct {
         state: *plan_popup.PopupState,
         plans: *const plan_view.PlanView,
-        w: *plan_popup.WorkerFacts,
+        w: *plan_popup.SubagentFacts,
         keep: ymui.metrics.Rect,
         tl: ymui.metrics.Rect,
         outcome: plan_popup.PopupOutcome = .{},
@@ -482,7 +482,7 @@ test "plan popup: assigned parent plan hides sibling steps and tracks availabili
         .steps = &steps,
     };
     const assigned = [_]i64{1};
-    var w: plan_popup.WorkerFacts = .{
+    var w: plan_popup.SubagentFacts = .{
         .id = "worker",
         .display_title = "Repair saved entries",
         .plan = 1,
@@ -525,7 +525,7 @@ test "plan popup: distinguishes unknown planner from confirmed task-only absence
     var layout: plan_popup.PlanPopupLayout = .{};
     defer plan_popup.plan_popup_layout_destroy(gpa, &layout);
 
-    var w: plan_popup.WorkerFacts = .{
+    var w: plan_popup.SubagentFacts = .{
         .id = "untracked",
         .display_title = "Investigate worker cleanup",
         .display_description = "Find why completed worktrees remain.",
@@ -572,7 +572,7 @@ test "plan popup: cache removal bumps generation and clears stale step detail" {
             .stamp = 1,
         }},
     });
-    const w: plan_popup.WorkerFacts = .{
+    const w: plan_popup.SubagentFacts = .{
         .id = "worker",
         .plan = 7,
         .plan_step = 1,

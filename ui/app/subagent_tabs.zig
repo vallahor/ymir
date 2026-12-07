@@ -7,7 +7,7 @@ const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
 
 /// The open session's workers, in roster order.
 pub const WORKERS_MAX: u32 = 64;
-pub const Worker = enum(u16) { _ };
+pub const Subagent = enum(u16) { _ };
 
 pub const State = enum(u8) {
     queued,
@@ -54,7 +54,7 @@ pub const State = enum(u8) {
         };
     }
 };
-pub const Error = error{ TooManyWorkers, InvalidWorker };
+pub const Error = error{ TooManySubagents, InvalidSubagent };
 
 /// How far the read of a worker's own timeline came.
 pub const Load = enum { loading, ready, failed, missing };
@@ -154,9 +154,9 @@ fn InlineText(comptime max_bytes: usize) type {
 
 /// S8 wire metadata kept per worker in the open session's roster.
 pub const Meta = struct {
-    kind: worker_activity.WorkerKind = .ymir,
-    role: worker_activity.WorkerRole = .unknown,
-    specialty: worker_activity.WorkerSpecialty = .unknown,
+    kind: worker_activity.SubagentKind = .ymir,
+    role: worker_activity.SubagentRole = .unknown,
+    specialty: worker_activity.SubagentSpecialty = .unknown,
     activity: worker_activity.Activity = .unknown,
     reason: worker_activity.Reason = .none,
     cleanup: worker_activity.CleanupPhase = .none,
@@ -203,9 +203,9 @@ pub const Meta = struct {
     workflow_verb: InlineText(WORKFLOW_VERB_BYTES_MAX) = .{},
     workflow_reason: InlineText(WORKFLOW_REASON_BYTES_MAX) = .{},
 
-    pub fn from_wire(data: wire.WorkerInfo) Meta {
+    pub fn from_wire(data: wire.SubagentInfo) Meta {
         var meta: Meta = .{
-            .role = worker_activity.WorkerRole.parse(data.role),
+            .role = worker_activity.SubagentRole.parse(data.role),
             .activity = worker_activity.Activity.parse(data.activity),
             .reason = worker_activity.Reason.parse(data.reason),
             .cleanup = parse_cleanup_phase(data.phase),
@@ -219,8 +219,8 @@ pub const Meta = struct {
             .started_ms = data.started_ms,
             .ended_ms = data.ended_ms,
         };
-        if (worker_activity.WorkerSpecialty.parse(data.role) == .review or
-            worker_activity.WorkerSpecialty.parse(data.agent) == .review or
+        if (worker_activity.SubagentSpecialty.parse(data.role) == .review or
+            worker_activity.SubagentSpecialty.parse(data.agent) == .review or
             data.of.len > 0)
         {
             if (meta.role == .unknown) meta.role = .worker;
@@ -356,8 +356,8 @@ fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
 
 /// Compact sidebar metadata for background sessions' workers.
 pub const BackgroundMeta = struct {
-    role: worker_activity.WorkerRole = .unknown,
-    specialty: worker_activity.WorkerSpecialty = .unknown,
+    role: worker_activity.SubagentRole = .unknown,
+    specialty: worker_activity.SubagentSpecialty = .unknown,
     agent: InlineText(AGENT_BYTES_MAX) = .{},
     model: InlineText(MODEL_BYTES_MAX) = .{},
     thinking: InlineText(THINKING_BYTES_MAX) = .{},
@@ -418,7 +418,7 @@ pub const RunId = struct {
     len: u8,
 
     pub fn from(id: []const u8) Error!RunId {
-        if (id.len == 0 or id.len > ID_MAX) return error.InvalidWorker;
+        if (id.len == 0 or id.len > ID_MAX) return error.InvalidSubagent;
         var result: RunId = .{ .len = @intCast(id.len) };
         @memcpy(result.bytes[0..id.len], id);
         return result;
@@ -436,10 +436,10 @@ pub const Dismissals = struct {
     const entries_max = 2 * WORKERS_MAX;
     entries: std.MultiArrayList(Entry) = .empty,
 
-    pub const ReserveError = std.mem.Allocator.Error || error{TooManyWorkers};
+    pub const ReserveError = std.mem.Allocator.Error || error{TooManySubagents};
 
     pub fn reserve(list: *Dismissals, gpa: std.mem.Allocator, count: u32) ReserveError!void {
-        if (list.entries.len + count > entries_max) return error.TooManyWorkers;
+        if (list.entries.len + count > entries_max) return error.TooManySubagents;
         try list.entries.ensureUnusedCapacity(gpa, count);
     }
 
@@ -512,7 +512,7 @@ pub const Dismissals = struct {
         }
     }
 
-    pub fn update(list: *Dismissals, tabs: *Tabs, worker: Worker) void {
+    pub fn update(list: *Dismissals, tabs: *Tabs, worker: Subagent) void {
         const index = @backingInt(worker);
         const id = tabs.session_id(index);
         const i = list.find(id) orelse return;
@@ -532,7 +532,7 @@ pub const Dismissals = struct {
     pub fn load(
         list: *Dismissals,
         tabs: *Tabs,
-        rows: []const wire.WorkerInfo,
+        rows: []const wire.SubagentInfo,
         complete: bool,
     ) void {
         var i = list.entries.len;
@@ -550,7 +550,7 @@ pub const Dismissals = struct {
     }
 
     /// `rows` is a background owner's subagents/list reply, with the workers that got no slot.
-    pub fn load_background(list: *Dismissals, rows: []const wire.WorkerInfo) void {
+    pub fn load_background(list: *Dismissals, rows: []const wire.SubagentInfo) void {
         var i = list.entries.len;
         while (i > 0) {
             i -= 1;
@@ -577,7 +577,7 @@ pub const NeedYou = struct {
     name: InlineText(AGENT_BYTES_MAX) = .{},
     result: InlineText(RESULT_BYTES_MAX) = .{},
 
-    fn from_wire(entry: wire.WorkerInfo) Error!NeedYou {
+    fn from_wire(entry: wire.SubagentInfo) Error!NeedYou {
         var need_you: NeedYou = .{ .id = try RunId.from(entry.session) };
         need_you.name.set(entry.name);
         const held_by = worker_activity.HeldBy.parse(entry.held_by);
@@ -609,7 +609,7 @@ pub const Counts = struct { more: u32 = 0, need_you: u32 = 0 };
 
 /// True when a listed worker goes to the need-you row, not to a slot: its cleanup waits for
 /// a person and it does not run.
-pub fn counts_as_need_you(entry: wire.WorkerInfo) bool {
+pub fn counts_as_need_you(entry: wire.SubagentInfo) bool {
     if (!entry.needs_you) return false;
     const state = std.meta.stringToEnum(State, entry.state) orelse return false;
     return switch (state) {
@@ -621,7 +621,7 @@ pub fn counts_as_need_you(entry: wire.WorkerInfo) bool {
 /// Where a listed worker goes: the need-you row, a slot, or nowhere.
 const Place = enum { need_you, live, ended, dismissed };
 
-fn place_of(entry: wire.WorkerInfo, dismissed: *const Dismissals) Place {
+fn place_of(entry: wire.SubagentInfo, dismissed: *const Dismissals) Place {
     if (counts_as_need_you(entry)) return .need_you;
     // An unknown state takes a live slot, where its update fails as an invalid worker.
     const state = std.meta.stringToEnum(State, entry.state) orelse return .live;
@@ -647,7 +647,7 @@ const Cut = struct {
 
 /// Live workers take the `free` slots first; ended ones take only the slots left, newest
 /// first. A dismissed ended worker takes no slot and no count.
-fn cut_of(list: []const wire.WorkerInfo, free: u32, dismissed: *const Dismissals) Cut {
+fn cut_of(list: []const wire.SubagentInfo, free: u32, dismissed: *const Dismissals) Cut {
     var live: u32 = 0;
     var ended: u32 = 0;
     for (list) |entry| switch (place_of(entry, dismissed)) {
@@ -660,7 +660,7 @@ fn cut_of(list: []const wire.WorkerInfo, free: u32, dismissed: *const Dismissals
     return .{ .live = live_cut, .ended = ended -| ended_free };
 }
 
-fn row_of(rows: []const wire.WorkerInfo, id: []const u8) ?wire.WorkerInfo {
+fn row_of(rows: []const wire.SubagentInfo, id: []const u8) ?wire.SubagentInfo {
     for (rows) |row| {
         if (std.mem.eql(u8, row.session, id)) return row;
     }
@@ -783,11 +783,11 @@ pub const Background = struct {
     pub fn append(
         self: *Background,
         owner: []const u8,
-        list: []const wire.WorkerInfo,
+        list: []const wire.SubagentInfo,
         dismissed: *const Dismissals,
     ) Error!void {
         if (list.len == 0) return;
-        if (self.owner_count == OWNERS_MAX) return error.TooManyWorkers;
+        if (self.owner_count == OWNERS_MAX) return error.TooManySubagents;
         const start = self.count;
         const need_you_start = self.need_you_kept;
         const owner_id = try RunId.from(owner);
@@ -820,11 +820,11 @@ pub const Background = struct {
                 },
             }
             const state = std.meta.stringToEnum(State, entry.state) orelse
-                return error.InvalidWorker;
+                return error.InvalidSubagent;
             self.ids[self.count] = try RunId.from(entry.session);
             self.states[self.count] = state;
             var bg_meta: BackgroundMeta = .{
-                .role = worker_activity.WorkerRole.parse(entry.role),
+                .role = worker_activity.SubagentRole.parse(entry.role),
                 .needs_you = entry.needs_you,
                 .paused = entry.paused,
                 .diff_add = @intCast(std.math.clamp(entry.diff_add, std.math.minInt(i32), std.math.maxInt(i32))),
@@ -836,8 +836,8 @@ pub const Background = struct {
                 .depth = @intCast(@min(@max(entry.depth, 0), 255)),
             };
             // A reviewer role, agent, or `of` link maps to the review specialty.
-            if (worker_activity.WorkerSpecialty.parse(entry.role) == .review or
-                worker_activity.WorkerSpecialty.parse(entry.agent) == .review or
+            if (worker_activity.SubagentSpecialty.parse(entry.role) == .review or
+                worker_activity.SubagentSpecialty.parse(entry.agent) == .review or
                 entry.of.len > 0)
             {
                 if (bg_meta.role == .unknown) bg_meta.role = .worker;
@@ -891,7 +891,7 @@ pub const Tabs = struct {
     plan_popups: [WORKERS_MAX]bool = @splat(false),
     loading: bool = false,
     count: u16 = 0,
-    opened: [WORKERS_MAX]Worker = undefined,
+    opened: [WORKERS_MAX]Subagent = undefined,
     kinds: [WORKERS_MAX]Kind = undefined,
     open_count: u16 = 0,
     active: ?u32 = null,
@@ -951,14 +951,14 @@ pub const Tabs = struct {
         return self.states[idx].color();
     }
 
-    pub fn set_name(self: *Tabs, worker: Worker, title: []const u8) void {
+    pub fn set_name(self: *Tabs, worker: Subagent, title: []const u8) void {
         const identity = &self.identities[@backingInt(worker)];
         const kept = @import("ymui").markdown.clip_utf8(title, identity.name.len);
         @memcpy(identity.name[0..kept.len], kept);
         identity.name_len = @intCast(kept.len);
     }
 
-    pub fn set_display(self: *Tabs, worker: Worker, value: wire.Value) void {
+    pub fn set_display(self: *Tabs, worker: Subagent, value: wire.Value) void {
         const identity = &self.identities[@backingInt(worker)];
         const title = display_text(value);
         @memcpy(identity.display[0..title.len], title);
@@ -1010,7 +1010,7 @@ pub const Tabs = struct {
         return identity.description[0..identity.description_len];
     }
 
-    pub fn find(self: *const Tabs, id: []const u8) ?Worker {
+    pub fn find(self: *const Tabs, id: []const u8) ?Subagent {
         for (0..self.count) |i| {
             if (std.mem.eql(u8, self.session_id(@intCast(i)), id)) {
                 return @fromBackingInt(@intCast(i));
@@ -1033,7 +1033,7 @@ pub const Tabs = struct {
     /// A worker with every slot taken: a live one counts once in `counts.more`. Its end keeps
     /// it there, as an ended worker with no row, or moves it to `counts.need_you` when its
     /// cleanup waits for a person.
-    fn count_past_slots(self: *Tabs, data: wire.WorkerInfo, state: State) Error!void {
+    fn count_past_slots(self: *Tabs, data: wire.SubagentInfo, state: State) Error!void {
         const kept = self.past_ids[0..self.past_kept];
         const found: ?usize = for (kept, 0..) |*past, index| {
             if (std.mem.eql(u8, past.get(), data.session)) break index;
@@ -1041,7 +1041,7 @@ pub const Tabs = struct {
         switch (state) {
             .queued, .running, .sleeping => {
                 if (found != null) return;
-                if (self.past_kept == WORKERS_MAX) return error.TooManyWorkers;
+                if (self.past_kept == WORKERS_MAX) return error.TooManySubagents;
                 self.past_ids[self.past_kept] = try RunId.from(data.session);
                 self.past_kept += 1;
                 self.counts.more += 1;
@@ -1084,9 +1084,9 @@ pub const Tabs = struct {
         return false;
     }
 
-    pub fn update(self: *Tabs, data: wire.WorkerInfo) Error!void {
-        const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidWorker;
-        if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidWorker;
+    pub fn update(self: *Tabs, data: wire.SubagentInfo) Error!void {
+        const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidSubagent;
+        if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidSubagent;
         const worker = self.find(data.session) orelse add: {
             const i: u16 = if (self.count < WORKERS_MAX) slot: {
                 const next_slot = self.count;
@@ -1115,7 +1115,7 @@ pub const Tabs = struct {
             self.plan_picks[i] = 0;
             self.plan_popups[i] = false;
             self.states[i] = next;
-            break :add @as(Worker, @fromBackingInt(i));
+            break :add @as(Subagent, @fromBackingInt(i));
         };
         const i = @backingInt(worker);
         if (self.states[i] != next) {
@@ -1148,7 +1148,7 @@ pub const Tabs = struct {
 
     /// Rebuild by session id, not snapshot order. An absent worker loses its tab.
     /// `dismissed` is the owner's dismissals: a dismissed ended worker gets no slot.
-    pub fn load(self: *Tabs, list: []const wire.WorkerInfo, dismissed: *const Dismissals) bool {
+    pub fn load(self: *Tabs, list: []const wire.SubagentInfo, dismissed: *const Dismissals) bool {
         const Saved = struct {
             id: RunId,
             state: State,
@@ -1301,7 +1301,7 @@ pub const Tabs = struct {
         return if (self.kinds[last] == .preview) last else null;
     }
 
-    fn add_tab(self: *Tabs, worker: Worker, kind: Kind) void {
+    fn add_tab(self: *Tabs, worker: Subagent, kind: Kind) void {
         std.debug.assert(self.open_count < self.count);
         const last = self.open_count;
         const preview = self.preview_tab();
@@ -1316,7 +1316,7 @@ pub const Tabs = struct {
         return tab < self.open_count and self.kinds[tab] == .pinned;
     }
 
-    pub fn find_tab(self: *const Tabs, worker: Worker) ?u32 {
+    pub fn find_tab(self: *const Tabs, worker: Subagent) ?u32 {
         for (0..self.open_count) |i| {
             if (self.opened[i] == worker) return @intCast(i);
         }
@@ -1325,7 +1325,7 @@ pub const Tabs = struct {
 
     pub fn open(self: *Tabs, index: u32) void {
         if (index >= self.count) return;
-        const worker: Worker = @fromBackingInt(@intCast(index));
+        const worker: Subagent = @fromBackingInt(@intCast(index));
         for (0..self.open_count) |i| {
             if (self.opened[i] == worker) {
                 self.active = self.leave(@intCast(i));
@@ -1430,7 +1430,7 @@ pub fn active_expanded(
 
 /// Cached inactive worker view state kept across tab switches.
 pub const CachedView = struct {
-    kind: worker_activity.WorkerKind = .ymir,
+    kind: worker_activity.SubagentKind = .ymir,
     id: RunId,
     stamp: ViewStamp = .{},
     weight: usize = 0,
@@ -1444,20 +1444,20 @@ pub const CachedView = struct {
 };
 
 /// Bounded LRU-FIFO cache of up to `WCACHE_MAX` worker views within `WCACHE_BYTES`.
-pub const WorkerViewCache = struct {
+pub const SubagentViewCache = struct {
     entries: std.ArrayList(CachedView) = .empty,
 
-    pub fn deinit(self: *WorkerViewCache, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *SubagentViewCache, gpa: std.mem.Allocator) void {
         self.clear(gpa);
         self.entries.deinit(gpa);
     }
 
-    pub fn clear(self: *WorkerViewCache, gpa: std.mem.Allocator) void {
+    pub fn clear(self: *SubagentViewCache, gpa: std.mem.Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(gpa);
         self.entries.clearRetainingCapacity();
     }
 
-    pub fn total_weight(self: *const WorkerViewCache) usize {
+    pub fn total_weight(self: *const SubagentViewCache) usize {
         var total: usize = 0;
         for (self.entries.items) |entry| total += entry.weight;
         return total;
@@ -1467,9 +1467,9 @@ pub const WorkerViewCache = struct {
     /// Rejects oversized views (`weight > WCACHE_BYTES`) and frees them instead
     /// (wcache_put, src/gui/app_workers.odin:550-585).
     pub fn put(
-        self: *WorkerViewCache,
+        self: *SubagentViewCache,
         gpa: std.mem.Allocator,
-        kind: worker_activity.WorkerKind,
+        kind: worker_activity.SubagentKind,
         id_str: []const u8,
         stamp: ViewStamp,
         weight: usize,
@@ -1522,9 +1522,9 @@ pub const WorkerViewCache = struct {
     /// A mismatched entry is evicted instead of serving stale bytes
     /// (wcache_take, src/gui/app_workers.odin:603-629).
     pub fn take(
-        self: *WorkerViewCache,
+        self: *SubagentViewCache,
         gpa: std.mem.Allocator,
-        kind: worker_activity.WorkerKind,
+        kind: worker_activity.SubagentKind,
         id_str: []const u8,
         expected_stamp: ?ViewStamp,
         timeline: *client.timeline.Timeline,
@@ -1763,8 +1763,8 @@ test "worker_tabs: delegates_follow_runs syncs metadata, status, diff and stats"
     var delegates = [_]DelegateRow{.{ .id = try RunId.from("yw_1"), .state = .running }};
     try testing.expect(delegates_follow_runs(&delegates, &tabs));
     try testing.expectEqual(State.done, delegates[0].state);
-    try testing.expectEqual(worker_activity.WorkerRole.reviewer, delegates[0].meta.role);
-    try testing.expectEqual(worker_activity.WorkerSpecialty.review, delegates[0].meta.specialty);
+    try testing.expectEqual(worker_activity.SubagentRole.reviewer, delegates[0].meta.role);
+    try testing.expectEqual(worker_activity.SubagentSpecialty.review, delegates[0].meta.specialty);
     try testing.expectEqual(@as(i32, 12), delegates[0].meta.diff_add);
     try testing.expectEqual(@as(i64, 1000), delegates[0].meta.input);
     // Second sync with unchanged data reports no change.
@@ -1772,8 +1772,8 @@ test "worker_tabs: delegates_follow_runs syncs metadata, status, diff and stats"
 }
 
 // reference: src/gui/app_workers.odin:550 (wcache_put), :603 (wcache_take)
-test "worker_tabs: WorkerViewCache respects count and byte limits and validates stamps" {
-    var cache: WorkerViewCache = .{};
+test "worker_tabs: SubagentViewCache respects count and byte limits and validates stamps" {
+    var cache: SubagentViewCache = .{};
     defer cache.deinit(testing.allocator);
 
     // Oversized entry is rejected cleanly.
@@ -1923,7 +1923,7 @@ test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
 
 /// A roster in start order: `running` live workers first, then ended ones. The shots of
 /// 2026-12-05: long-running workers that started before many short ones ended.
-fn roster_live_first(rows: []wire.WorkerInfo, ids: [][16]u8, running: u32) !void {
+fn roster_live_first(rows: []wire.SubagentInfo, ids: [][16]u8, running: u32) !void {
     for (rows, ids, 0..) |*row, *bytes, i| {
         const live = i < running;
         const prefix = if (live) "run" else "done";
@@ -1944,7 +1944,7 @@ fn has_id(ids: []const RunId, id: []const u8) bool {
 // no reference test: the reference cut the roster with no "+N more" row (user shots
 //   2026-12-05: "+6 more" and no row while 6 workers ran).
 test "worker_tabs: running workers take the slots before 70 ended ones" {
-    var rows: [76]wire.WorkerInfo = undefined;
+    var rows: [76]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
     var tabs: Tabs = .{};
@@ -1960,7 +1960,7 @@ test "worker_tabs: running workers take the slots before 70 ended ones" {
 // no reference test: the reference cut the roster with no "+N more" row (user shots
 //   2026-12-05: "+6 more" and no row while 6 workers ran).
 test "worker_tabs: a background owner's running workers take the slots before 70 ended ones" {
-    var rows: [76]wire.WorkerInfo = undefined;
+    var rows: [76]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
     var background: Background = .{};
@@ -1976,7 +1976,7 @@ test "worker_tabs: a background owner's running workers take the slots before 70
 
 // no reference test: user shots 2026-12-05 (a dismissed ended worker took a running one's slot).
 test "worker_tabs: a background owner's dismissed ended worker takes no slot or count" {
-    var rows: [WORKERS_MAX + 1]wire.WorkerInfo = undefined;
+    var rows: [WORKERS_MAX + 1]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
     var dismissed: Dismissals = .{};
@@ -1998,7 +1998,7 @@ test "worker_tabs: a background owner's dismissed ended worker takes no slot or 
 }
 
 test "worker_tabs: a live update evicts the oldest free ended slot when full" {
-    var rows: [WORKERS_MAX]wire.WorkerInfo = undefined;
+    var rows: [WORKERS_MAX]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 0);
     var tabs: Tabs = .{};
@@ -2024,7 +2024,7 @@ test "worker_tabs: a live update evicts the oldest free ended slot when full" {
 }
 
 test "worker_tabs: a live update falls back to +N more when every ended slot is open" {
-    var rows: [WORKERS_MAX]wire.WorkerInfo = undefined;
+    var rows: [WORKERS_MAX]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 0);
     var tabs: Tabs = .{};
@@ -2039,11 +2039,11 @@ test "worker_tabs: a live update falls back to +N more when every ended slot is 
 }
 
 test "worker_tabs: a removed background owner leaves the other owners their rows" {
-    const first = [_]wire.WorkerInfo{
+    const first = [_]wire.SubagentInfo{
         .{ .session = "w_1", .state = "running" },
         .{ .session = "w_2", .state = "done", .needs_you = true },
     };
-    const second = [_]wire.WorkerInfo{
+    const second = [_]wire.SubagentInfo{
         .{ .session = "w_3", .state = "running" },
         .{ .session = "w_4", .state = "failed", .needs_you = true },
     };

@@ -117,7 +117,7 @@ pub const Intent = union(enum) {
     older_items: OlderTarget,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
-    /// Ask for the events of the worker on screen after its last one (`WorkerLoad.polled`).
+    /// Ask for the events of the worker on screen after its last one (`SubagentLoad.polled`).
     worker_poll,
     /// Make a session in the project, then open it.
     create,
@@ -157,7 +157,7 @@ pub const Intent = union(enum) {
     /// The palette's choice: `settings/write` at the scope of its key.
     write_setting: palette_file.Chosen,
     /// The models level's choice for a worker: `subagents/set_model`.
-    set_worker_model: palette_file.WorkerPick,
+    set_worker_model: palette_file.SubagentPick,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
@@ -293,7 +293,7 @@ pub const SessionEntry = struct {
     }
 };
 
-pub const WorkerLoad = struct {
+pub const SubagentLoad = struct {
     id: ?worker_tabs.RunId = null,
     state: worker_tabs.Load = .loading,
     /// Read from its run folder: no runner on the host sends its events, so the tab asks for
@@ -424,7 +424,7 @@ pub const App = struct {
     crumb_menu: crumb_menu_file.Menu = .{},
     title_drag: title_strip.Drag = .{},
     workers: worker_tabs.Tabs = .{},
-    worker_profiles: @import("WorkerProfiles.zig"),
+    subagent_profiles: @import("SubagentProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
     start_worktree: start_view.WorktreePrompt = .{},
@@ -442,16 +442,16 @@ pub const App = struct {
     limits_sync: struct { global: i32 = 0, session: i32 = 0, started: bool = false } = .{},
     workers_extra: i32 = @as(@import("state.zig").Settings, .{}).workers_extra,
     worker_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).worker_quota_confirm,
-    quit_workers: @import("state.zig").QuitWorkers = .ask,
+    quit_workers: @import("state.zig").QuitSubagents = .ask,
     prewalk: bool = false,
     /// The worker whose own session fills `worker_timeline`, and how far its read came.
-    worker_load: WorkerLoad = .{},
+    subagent_load: SubagentLoad = .{},
     /// The live recorded-edit counts of the workers for their sidebar rows.
-    worker_diff: @import("WorkerDiff.zig") = .{},
+    subagent_diff: @import("SubagentDiff.zig") = .{},
     /// The timeline of the worker on screen, read only.
     worker_timeline: Timeline,
     worker_view: timeline_view.View = .{},
-    worker_cache: worker_tabs.WorkerViewCache = .{},
+    subagent_cache: worker_tabs.SubagentViewCache = .{},
     panel_keep: worker_tabs.PanelKeep = .{},
     main_expanded: worker_tabs.ExpandedSet = .empty,
     worker_expanded: worker_tabs.ExpandedSet = .empty,
@@ -701,7 +701,7 @@ pub const App = struct {
             .worker_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
-            .worker_profiles = .init(gpa),
+            .subagent_profiles = .init(gpa),
         };
     }
 
@@ -718,7 +718,7 @@ pub const App = struct {
         app.timeline.deinit();
         app.worker_timeline.deinit();
         app.worker_view.deinit(app.gpa);
-        app.worker_cache.deinit(app.gpa);
+        app.subagent_cache.deinit(app.gpa);
         app.panel_keep.deinit(app.gpa);
         app.main_expanded.deinit(app.gpa);
         app.worker_expanded.deinit(app.gpa);
@@ -747,7 +747,7 @@ pub const App = struct {
             state_file.free_list(app.gpa, entry.value_ptr);
         }
         app.auto_skills_project.deinit(app.gpa);
-        app.worker_profiles.deinit();
+        app.subagent_profiles.deinit();
         app.fonts.deinit(app.gpa);
         app.code_checks.deinit();
         app.terminals.deinit(app.gpa);
@@ -910,9 +910,9 @@ pub const App = struct {
         const idx = app.workers.index_at(tab);
         const id = app.workers.session_id(idx);
         app.panel_keep.save(app.gpa, id, .{ .right_open = app.panels.shown(.right) });
-        if (app.worker_shown(tab) and app.worker_load.state == .ready) {
+        if (app.worker_shown(tab) and app.subagent_load.state == .ready) {
             const weight = app.worker_timeline.row_count() * 128 + app.worker_expanded.count() * 64;
-            app.worker_cache.put(
+            app.subagent_cache.put(
                 app.gpa,
                 app.workers.meta[idx].kind,
                 id,
@@ -924,7 +924,7 @@ pub const App = struct {
                 &app.worker_timeline,
                 &app.worker_expanded,
             );
-            app.worker_load = .{};
+            app.subagent_load = .{};
             // The cache took the timeline: the view's lines name rows that are gone.
             app.worker_view.reset_content();
         }
@@ -936,7 +936,7 @@ pub const App = struct {
     /// view lays out every row again.
     fn restore_worker(app: *App, index: u32) void {
         const id = app.workers.session_id(index);
-        const restored = app.worker_cache.take(
+        const restored = app.subagent_cache.take(
             app.gpa,
             app.workers.meta[index].kind,
             id,
@@ -1127,7 +1127,7 @@ pub const App = struct {
         return app.views.items.len - 1;
     }
 
-    pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
+    pub fn load_workers(app: *App, rows: []const wire.SubagentInfo) bool {
         const dismissed = &app.views.items[0].dismissed;
         const partial = app.workers.load(rows, dismissed);
         app.side.forest_cache.invalidate();
@@ -1136,7 +1136,7 @@ pub const App = struct {
         return partial;
     }
 
-    pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
+    pub fn update_worker(app: *App, row: wire.SubagentUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
         app.side.forest_cache.invalidate();
         // A worker past the slots only changes the counts.
@@ -1195,7 +1195,7 @@ pub const App = struct {
                 continue;
             }
             list.reserve(app.gpa, 1) catch |err| switch (err) {
-                error.TooManyWorkers => continue,
+                error.TooManySubagents => continue,
                 error.OutOfMemory => return error.OutOfMemory,
             };
             list.hide_at(id, state, app.workers.meta[worker].ended_ms);
@@ -1229,7 +1229,7 @@ pub const App = struct {
                 const id = background.ids[i].get();
                 if (view.dismissed.hidden(id)) continue;
                 view.dismissed.reserve(app.gpa, 1) catch |err| switch (err) {
-                    error.TooManyWorkers => continue,
+                    error.TooManySubagents => continue,
                     error.OutOfMemory => return error.OutOfMemory,
                 };
                 view.dismissed.hide_at(id, state, ended_ms);
@@ -1240,12 +1240,12 @@ pub const App = struct {
 
     pub fn set_worker_load(app: *App, id: []const u8, state: worker_tabs.Load) void {
         // The id comes from the roster, which checked its length.
-        app.worker_load = .{ .id = worker_tabs.RunId.from(id) catch unreachable, .state = state };
+        app.subagent_load = .{ .id = worker_tabs.RunId.from(id) catch unreachable, .state = state };
     }
 
     /// The worker whose timeline `worker_timeline` holds; null: none.
     pub fn worker_loaded(app: *const App) ?[]const u8 {
-        if (app.worker_load.id) |*id| return id.get();
+        if (app.subagent_load.id) |*id| return id.get();
         return null;
     }
 
@@ -1270,7 +1270,7 @@ pub const App = struct {
     ) []const u8 {
         const tab = app.active_worker_tab() orelse
             return worker_tabs.empty_text(buffer, null, .loading, app.workers_max);
-        const load = if (app.worker_shown(tab)) app.worker_load.state else .loading;
+        const load = if (app.worker_shown(tab)) app.subagent_load.state else .loading;
         const state = app.workers.states[app.workers.index_at(tab)];
         return worker_tabs.empty_text(buffer, state, load, app.workers_max);
     }
@@ -2885,7 +2885,7 @@ pub const App = struct {
     pub fn active_worker_facts(
         app: *const App,
         assigned_buf: *[plan_popup_file.PLAN_IDS_MAX]i64,
-    ) ?plan_popup_file.WorkerFacts {
+    ) ?plan_popup_file.SubagentFacts {
         const tab = app.active_worker_tab() orelse return null;
         const idx = app.workers.index_at(tab);
         const id = app.workers.session_id(idx);
@@ -2959,8 +2959,8 @@ pub const App = struct {
     /// (src/gui/app_quit.odin:39).
     pub fn collect_quit_workers(
         app: *const App,
-        out: *[QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap,
-    ) []const QuitDialog.WorkerSnap {
+        out: *[QuitDialog.LIVE_MAX]QuitDialog.SubagentSnap,
+    ) []const QuitDialog.SubagentSnap {
         var count: usize = 0;
         const n = app.worker_count();
         for (0..n) |i| {
@@ -2988,7 +2988,7 @@ pub const App = struct {
     /// Evaluates a window close / app quit request (src/gui/app_quit.odin:94).
     /// Returns true if the app may quit immediately; false if the quit dialog opened.
     pub fn request_quit(app: *App, now_ms: u64) bool {
-        var live_buf: [QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap = undefined;
+        var live_buf: [QuitDialog.LIVE_MAX]QuitDialog.SubagentSnap = undefined;
         const live = app.collect_quit_workers(&live_buf);
         const outcome = app.quit_dialog.request(&app.quit_workers, app.remote_host, live.len);
         if (outcome.remember_setting != null) app.quit_workers_changed = true;
@@ -3261,7 +3261,7 @@ pub const App = struct {
         {
             var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
             const maybe_facts = app.active_worker_facts(&assigned_buf);
-            const facts_ptr: ?*const plan_popup_file.WorkerFacts = if (maybe_facts) |*f|
+            const facts_ptr: ?*const plan_popup_file.SubagentFacts = if (maybe_facts) |*f|
                 f
             else
                 null;
@@ -3765,7 +3765,7 @@ pub const App = struct {
             app.toasts.push(.info, "Saved layout", ctx.now_ms +| toasts_file.ERROR_MS);
             ctx.refresh(@src());
         }
-        var quit_live_buf: [QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap = undefined;
+        var quit_live_buf: [QuitDialog.LIVE_MAX]QuitDialog.SubagentSnap = undefined;
         const quit_live_list = app.collect_quit_workers(&quit_live_buf);
         try app.quit_dialog.draw(ctx, quit_live_list, &app.quit_workers);
         if (app.quit_dialog.take_outcome()) |outcome| {
@@ -4033,7 +4033,7 @@ pub const App = struct {
         if (timeline_lines > 0) {
             var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
             const shown = app.worker_shown(tab);
-            const ready = shown and app.worker_load.state == .ready;
+            const ready = shown and app.subagent_load.state == .ready;
             var none: Timeline = .init(app.gpa);
             defer none.deinit();
             try timeline_view.draw(
@@ -4093,7 +4093,7 @@ pub const App = struct {
     fn follow_worker_run(app: *App, ctx: *Context) void {
         const tab = app.active_worker_tab() orelse return;
         if (!app.worker_shown(tab)) return;
-        const load = &app.worker_load;
+        const load = &app.subagent_load;
         if (load.state != .ready or !load.polled or load.end_read) return;
         if (load.poll_ms == 0) load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
         if (ctx.now_ms < load.poll_ms) return ctx.wake_at(load.poll_ms, @src());
@@ -5412,7 +5412,7 @@ pub const App = struct {
         if (finding and (popup == .card or popup == .palette or popup == .skills or
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
         if (timeline_lines > 0) {
-            var worker_refs_buf: [worker_tabs.WORKERS_MAX]timeline_view.WorkerRef = undefined;
+            var worker_refs_buf: [worker_tabs.WORKERS_MAX]timeline_view.SubagentRef = undefined;
             const worker_n = @min(app.worker_count(), worker_tabs.WORKERS_MAX);
             for (0..worker_n) |wi| {
                 const idx: u32 = @intCast(wi);
@@ -6268,7 +6268,7 @@ pub const App = struct {
     /// Syncs current-session worker display titles and role icons into the composer and `@`
     /// popup (reference: src/gui/app_worker_refs.odin:61-100).
     fn sync_mention_workers(app: *App) void {
-        var roster: mention_file.WorkerRoster = .{};
+        var roster: mention_file.SubagentRoster = .{};
         const count = @min(app.worker_count(), mention_file.WORKERS_MAX);
         for (0..count) |i| {
             const idx: u32 = @intCast(i);
@@ -6440,7 +6440,7 @@ pub const App = struct {
             .enabled = ctx.reduce_motion,
             .system_default = app.system_reduce_motion orelse false,
         };
-        var worker_opts: @import("WorkerProfiles.zig").PageOptions = .{
+        var worker_opts: @import("SubagentProfiles.zig").PageOptions = .{
             .workers_max = app.workers_max,
             .workers_max_session = app.workers_max_session,
             .workers_extra = app.workers_extra,
@@ -6466,7 +6466,7 @@ pub const App = struct {
             &app.ui_font,
             &app.code_font,
             &app.window_themes,
-            &app.worker_profiles,
+            &app.subagent_profiles,
             &worker_opts,
             &app.sandbox_view,
             &app.code_checks,

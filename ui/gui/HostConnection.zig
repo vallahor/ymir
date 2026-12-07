@@ -160,7 +160,7 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
                 return connection.lost(app, now);
             if (link.perform(app, &connection.client, arena, connection.project)) |_| {
                 if (app.open_details != null) return;
-                link.poll_worker_diffs(app, &connection.client, arena) catch
+                link.poll_subagent_diffs(app, &connection.client, arena) catch
                     connection.lost(app, now);
             } else |_| connection.lost(app, now);
             connection.follow_folder(app);

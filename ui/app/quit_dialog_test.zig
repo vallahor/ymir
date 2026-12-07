@@ -7,13 +7,13 @@ const QuitDialog = @import("QuitDialog.zig");
 const state_file = @import("state.zig");
 
 const testing = std.testing;
-const QuitWorkers = state_file.QuitWorkers;
-const WorkerSnap = QuitDialog.WorkerSnap;
+const QuitSubagents = state_file.QuitSubagents;
+const SubagentSnap = QuitDialog.SubagentSnap;
 const Context = ymui.Context;
 
 // reference: src/gui/app_quit_test.odin:14
 test "quit dialog: cache cost formats tokens, USD+, and shortest TTL" {
-    const ws = [_]WorkerSnap{
+    const ws = [_]SubagentSnap{
         .{ .model = "anthropic/claude-opus-4-7", .ctx_tokens = 120_000, .running = true },
         .{ .model = "fake/m", .ctx_tokens = 30_000, .running = true },
     };
@@ -33,7 +33,7 @@ test "quit dialog: cache cost formats tokens, USD+, and shortest TTL" {
 // reference: src/gui/app_quit_test.odin:31
 test "quit dialog: asks only with live workers, Remember persists, second quit stops" {
     var q: QuitDialog = .{};
-    var setting: QuitWorkers = .ask;
+    var setting: QuitSubagents = .ask;
 
     // No live workers -> quit at once.
     const o0 = q.request(&setting, false, 0);
@@ -41,11 +41,11 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
     try testing.expect(!q.open);
 
     // Paused workers do not count as live.
-    const subs = [_]WorkerSnap{
+    const subs = [_]SubagentSnap{
         .{ .id = "w1", .running = true, .paused = false, .is_ymir = true },
         .{ .id = "w2", .running = true, .paused = true, .is_ymir = true },
     };
-    var live_buf: [QuitDialog.LIVE_MAX]WorkerSnap = undefined;
+    var live_buf: [QuitDialog.LIVE_MAX]SubagentSnap = undefined;
     const live = QuitDialog.quit_live(&subs, &live_buf);
     try testing.expectEqual(@as(usize, 1), live.len);
     try testing.expect(QuitDialog.quit_session_live(&subs));
@@ -61,7 +61,7 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
     try testing.expect(o2.should_quit);
     try testing.expect(o2.pause_workers);
     try testing.expect(!q.open and q.go);
-    try testing.expectEqual(QuitWorkers.ask, setting);
+    try testing.expectEqual(QuitSubagents.ask, setting);
 
     // Remember = true + .keep persists setting.
     q = .{};
@@ -70,8 +70,8 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
     const o3 = q.answer(.keep, &setting);
     try testing.expect(o3.should_quit);
     try testing.expect(!o3.pause_workers);
-    try testing.expectEqual(QuitWorkers.keep, setting);
-    try testing.expectEqual(@as(?QuitWorkers, .keep), o3.remember_setting);
+    try testing.expectEqual(QuitSubagents.keep, setting);
+    try testing.expectEqual(@as(?QuitSubagents, .keep), o3.remember_setting);
 
     // Subsequent quit with remembered .keep quits immediately without dialog.
     q = .{};
@@ -82,9 +82,9 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
 
 // reference: src/gui/app_quit.odin:35
 test "quit dialog: remote host forces keep choice and pause phase settles by deadline" {
-    try testing.expectEqual(QuitWorkers.keep, QuitDialog.quit_choice(.ask, true));
-    try testing.expectEqual(QuitWorkers.keep, QuitDialog.quit_choice(.stop, true));
-    try testing.expectEqual(QuitWorkers.stop, QuitDialog.quit_choice(.stop, false));
+    try testing.expectEqual(QuitSubagents.keep, QuitDialog.quit_choice(.ask, true));
+    try testing.expectEqual(QuitSubagents.keep, QuitDialog.quit_choice(.stop, true));
+    try testing.expectEqual(QuitSubagents.stop, QuitDialog.quit_choice(.stop, false));
 
     // Token formatter covers raw, k, and M suffixes.
     var buf: [QuitDialog.TOKEN_BYTES_MAX]u8 = undefined;
@@ -113,8 +113,8 @@ test "quit dialog: modal draws worker list with overflow, Remember toggle, and k
     const gpa = testing.allocator;
     const Screen = struct {
         quit: QuitDialog = .{ .open = true },
-        setting: QuitWorkers = .ask,
-        workers: [10]WorkerSnap = undefined,
+        setting: QuitSubagents = .ask,
+        workers: [10]SubagentSnap = undefined,
 
         pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
             try self.quit.draw(ctx, &self.workers, &self.setting);

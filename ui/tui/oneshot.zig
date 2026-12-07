@@ -221,7 +221,7 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
 /// reply, and a worker list over its limit.
 pub const MainError = Writer.Error || ymir_client.client.Error ||
     std.json.ParseError(std.json.Scanner) ||
-    error{TooManyWorkers};
+    error{TooManySubagents};
 
 pub fn main_run_granted(
     init: std.process.Init,
@@ -351,14 +351,14 @@ fn fail(err_out: *Writer, comptime format: []const u8, args: anytype) Writer.Err
 /// The worker states of a live worker; any other state is an ended one.
 const LiveState = enum { queued, running, sleeping };
 
-const Worker = struct {
+const Subagent = struct {
     id_buffer: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined,
     id_len: u8 = 0,
     live: bool = false,
     /// `subagents/cancel` went out for it.
     cancel_sent: bool = false,
 
-    fn id(worker: *const Worker) []const u8 {
+    fn id(worker: *const Subagent) []const u8 {
         return worker.id_buffer[0..worker.id_len];
     }
 };
@@ -386,7 +386,7 @@ const Run = struct {
     /// The session's worker tree at the last `subagents/list`: the sums of each run's own usage.
     worker_cost: f64 = 0,
     worker_tokens: i64 = 0,
-    workers: [WORKERS_MAX]Worker = undefined,
+    workers: [WORKERS_MAX]Subagent = undefined,
     worker_count: u32 = 0,
     capped: bool = false,
     /// A turn runs past the cap: the next pass interrupts it.
@@ -447,7 +447,7 @@ const Run = struct {
         state: *Run,
         arena: Allocator,
         event: wire.Event,
-    ) error{ OutOfMemory, TooManyWorkers }!?wire.Request {
+    ) error{ OutOfMemory, TooManySubagents }!?wire.Request {
         switch (event.type) {
             .@"turn.started" => {
                 state.busy = true;
@@ -489,7 +489,7 @@ const Run = struct {
             },
             .@"request.opened" => return try decode(wire.Request, arena, event.data),
             .@"subagent.updated" => {
-                const data = try decode(wire.WorkerUpdatedData, arena, event.data) orelse
+                const data = try decode(wire.SubagentUpdatedData, arena, event.data) orelse
                     return null;
                 const live = std.meta.stringToEnum(LiveState, data.state) != null;
                 _ = try state.set_worker(data.session, live);
@@ -502,7 +502,7 @@ const Run = struct {
     /// A `subagents/list` of the session: the worker tree's totals (they replace the last ones)
     /// and the state of each run. The list holds the whole tree: a worker it leaves out ended
     /// (its row went away), so it no longer counts as live.
-    fn take_workers(state: *Run, listed: wire.WorkersListResult) error{TooManyWorkers}!void {
+    fn take_workers(state: *Run, listed: wire.SubagentsListResult) error{TooManySubagents}!void {
         state.worker_cost = 0;
         state.worker_tokens = 0;
         var seen: std.bit_set.Static(WORKERS_MAX) = .empty;
@@ -520,14 +520,14 @@ const Run = struct {
     }
 
     /// Records the state of worker `id` and returns its index in `workers`.
-    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManyWorkers}!u32 {
+    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManySubagents}!u32 {
         for (state.workers[0..state.worker_count], 0..) |*worker, index| {
             if (std.mem.eql(u8, worker.id(), id)) {
                 worker.live = live;
                 return @intCast(index);
             }
         }
-        if (state.worker_count == WORKERS_MAX) return error.TooManyWorkers;
+        if (state.worker_count == WORKERS_MAX) return error.TooManySubagents;
         const worker = &state.workers[state.worker_count];
         worker.* = .{ .live = live };
         const length = @min(id.len, worker.id_buffer.len);
@@ -866,7 +866,7 @@ fn read_workers(
     state: *Run,
     client: *Client,
     arena: Allocator,
-) error{ OutOfMemory, TooManyWorkers }!bool {
+) error{ OutOfMemory, TooManySubagents }!bool {
     if (client.call(arena, .@"subagents/list", .{ .session = state.session })) |listed| {
         try state.take_workers(listed);
     } else |err| switch (err) {
@@ -884,7 +884,7 @@ fn end_session(
     state: *Run,
     client: *Client,
     arena: Allocator,
-) error{ OutOfMemory, TooManyWorkers }!bool {
+) error{ OutOfMemory, TooManySubagents }!bool {
     if (try read_stats(state, client, arena)) return true;
     if (try read_workers(state, client, arena)) return true;
     client.unsubscribe(arena, state.session) catch |err| switch (err) {
@@ -992,7 +992,7 @@ fn expect_output_listed(
     if (listed) |text| {
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         try state.take_workers(
-            try std.json.parseFromSliceLeaky(wire.WorkersListResult, arena, text, options),
+            try std.json.parseFromSliceLeaky(wire.SubagentsListResult, arena, text, options),
         );
     }
     if (state.over_cap()) state.capped = true;

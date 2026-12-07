@@ -329,7 +329,7 @@ pub const TreeLines = packed struct(u8) {
 };
 
 /// An owner's workers with no row each, as one count row below its worker rows.
-pub const WorkerRest = struct {
+pub const SubagentRest = struct {
     owner: u32,
     kind: enum(u8) {
         /// Live workers past the roster slots.
@@ -350,7 +350,7 @@ pub const Line = union(enum) {
     session: SessionLine,
     child: Child,
     btw: SideChild,
-    rest: WorkerRest,
+    rest: SubagentRest,
     more: More,
     gap: Gap,
     divider,
@@ -366,14 +366,14 @@ pub const Item = struct {
 
 /// Ordered nested worker entry returned by `side_workers` and `nest_reviews`
 /// (Side_Worker, src/gui/app_sidebar.odin:373).
-pub const SideWorker = struct {
+pub const SideSubagent = struct {
     index: u32,
     depth: u8 = 0,
 };
 
 /// Cached forest of nested worker rows (src/gui/app_sidebar.odin:410-505).
-pub const WorkerForestCache = struct {
-    rows: [workers.WORKERS_MAX]SideWorker = undefined,
+pub const SubagentForestCache = struct {
+    rows: [workers.WORKERS_MAX]SideSubagent = undefined,
     row_count: u32 = 0,
     inputs: [workers.WORKERS_MAX]u32 = undefined,
     input_count: u32 = 0,
@@ -381,11 +381,11 @@ pub const WorkerForestCache = struct {
     view: ?u32 = null,
     valid: bool = false,
 
-    pub fn invalidate(self: *WorkerForestCache) void {
+    pub fn invalidate(self: *SubagentForestCache) void {
         self.valid = false;
     }
 
-    pub fn slice(self: *const WorkerForestCache) []const SideWorker {
+    pub fn slice(self: *const SubagentForestCache) []const SideSubagent {
         return self.rows[0..self.row_count];
     }
 };
@@ -464,7 +464,7 @@ pub const Side = struct {
     pending: ?workers.RunId = null,
     wheeled: bool = false,
     revealed: u32 = 0,
-    forest_cache: WorkerForestCache = .{},
+    forest_cache: SubagentForestCache = .{},
     hover_card: HoverCard = .{},
     /// The worker row that the pointer clicked: it shows no hover card over the opened tab
     /// until the pointer leaves it.
@@ -988,7 +988,7 @@ pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []con
 
 /// Derive provider subagent depth from its session path ("/session/" count)
 /// (worker_depth, src/gui/app_sidebar.odin:510-512).
-pub fn worker_depth(kind: worker_activity.WorkerKind, id: []const u8) u8 {
+pub fn worker_depth(kind: worker_activity.SubagentKind, id: []const u8) u8 {
     if (kind != .subagent) return 0;
     var count: u8 = 0;
     var pos: usize = 0;
@@ -1006,7 +1006,7 @@ pub const NestInput = struct {
     spawn_parent: []const u8 = "",
     running: bool = false,
     cleaning: bool = false,
-    kind: worker_activity.WorkerKind = .ymir,
+    kind: worker_activity.SubagentKind = .ymir,
 };
 
 /// Build and cache a cycle-safe display forest from explicit review targets (`of`) or
@@ -1014,12 +1014,12 @@ pub const NestInput = struct {
 /// the explicit review hide-with-target policy
 /// (nest_reviews, src/gui/app_sidebar.odin:410-505).
 pub fn nest_reviews(
-    cache: *WorkerForestCache,
+    cache: *SubagentForestCache,
     all: []const NestInput,
     tops: []const u32,
     subs: []const u32,
     viewing_index: ?u32,
-) []const SideWorker {
+) []const SideSubagent {
     const total_inputs = tops.len + subs.len;
     var same = cache.valid and cache.view == viewing_index and
         cache.split == tops.len and cache.input_count == total_inputs;
@@ -1139,7 +1139,7 @@ pub fn nest_reviews(
 
     // Iterative DFS emitting roots and nested descendants.
     var out_count: u32 = 0;
-    var stack: [workers.WORKERS_MAX]SideWorker = undefined;
+    var stack: [workers.WORKERS_MAX]SideSubagent = undefined;
     for (tops) |root| {
         if (root >= n or !visible[root] or parent[root] != null) continue;
         var sp: usize = 0;
@@ -1196,7 +1196,7 @@ pub fn nest_reviews(
 }
 
 /// Choose and order workers below an open session (side_workers, src/gui/app_sidebar.odin:380-406).
-fn side_workers(app: *App, owner: u32) []const SideWorker {
+fn side_workers(app: *App, owner: u32) []const SideSubagent {
     const range = app.worker_rows(owner);
     if (range.count == 0) return &.{};
     const is_cur = app.is_current(owner);
@@ -1253,7 +1253,7 @@ fn side_workers(app: *App, owner: u32) []const SideWorker {
 
     // Background session workers.
     const count = @min(range.count, workers.WORKERS_MAX);
-    var bg_cache: WorkerForestCache = .{};
+    var bg_cache: SubagentForestCache = .{};
     for (0..count) |offset| {
         const bg_idx = range.start + @as(u32, @intCast(offset));
         all[offset] = .{
@@ -1879,7 +1879,7 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
 
 fn draw_need_you_card(app: *const App, ctx: *Context, row: Rect, owner: u32) Error!void {
     if (owner >= app.sessions.items.len) return;
-    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
     const waiting = cleanup_waiting_owner(app, owner, &waiting_buf);
     const total = @max(app.worker_counts(owner).need_you, @as(u32, @intCast(waiting.len)));
     if (total == 0) return;
@@ -1904,7 +1904,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         app.background_worker_display_title(i, &derived_buf);
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
     var now_buffers: worker_activity.NowBuffers = .{};
-    var worker: sidebar_card.Worker = .{
+    var worker: sidebar_card.Subagent = .{
         .title = title,
         .id = run,
         .state = state,
@@ -2235,7 +2235,7 @@ const PlainLine = struct {
     line: union(enum) {
         pinned,
         divider,
-        rest: struct { rest: WorkerRest, card: bool },
+        rest: struct { rest: SubagentRest, card: bool },
         more: struct { more: More, card: bool, less: bool },
     },
     at: usize,
@@ -2742,7 +2742,7 @@ fn side_target_row(
     owner: u32,
     kind: sidebar_actions.SideTargetKind,
     target_id: []const u8,
-    worker_kind: worker_activity.WorkerKind,
+    worker_kind: worker_activity.SubagentKind,
     enabled: bool,
 ) bool {
     if (!enabled) return false;
@@ -2782,7 +2782,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         return;
     };
     const is_cur = app.is_current(owner_idx);
-    var live_workers: [workers.WORKERS_MAX]sidebar_actions.LiveWorker = undefined;
+    var live_workers: [workers.WORKERS_MAX]sidebar_actions.LiveSubagent = undefined;
     var live_count: usize = 0;
     // A paused worker's menu has Resume (src/gui/app_ctxmenu.odin:155).
     var paused = false;
@@ -3088,13 +3088,16 @@ fn draw_child(
     else
         app.background_worker_display_title(i, &derived_buf);
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
-    const role: worker_activity.WorkerRole = if (current)
+    const role: worker_activity.SubagentRole = if (current)
         app.workers.meta[i].role
     else
         app.side.background.meta[i].role;
     const needs_you = if (current) app.workers.meta[i].needs_you else app.side.background.meta[i].needs_you;
     const cleaning = if (current) app.workers.meta[i].cleanup != .none else false;
-    const worker_kind: worker_activity.WorkerKind = if (current) app.workers.meta[i].kind else .ymir;
+    const worker_kind: worker_activity.SubagentKind = if (current)
+        app.workers.meta[i].kind
+    else
+        .ymir;
 
     const id = try ctx.make_id(@src(), .{ .text = run });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
@@ -3174,7 +3177,7 @@ fn draw_child(
         break :blk @max(0, @round(exact * density) / density);
     } else @max(0, @floor((look.height - name_h - detail_lines * detail_h) / 2));
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
-    const specialty: worker_activity.WorkerSpecialty = if (current)
+    const specialty: worker_activity.SubagentSpecialty = if (current)
         app.workers.meta[i].specialty
     else
         app.side.background.meta[i].specialty;
@@ -3237,7 +3240,7 @@ fn draw_child(
     };
     // The worker's Diff view read wins (same files and hide-tests switch as the view); without
     // a read, the host's counts show.
-    const live = if (current) app.worker_diff.shown(run, app.diff.hide_tests) else null;
+    const live = if (current) app.subagent_diff.shown(run, app.diff.hide_tests) else null;
     const counts: sidebar_detail.DiffCounts = if (live) |transcript| transcript else if (current) .{
         .added = app.workers.meta[i].diff_add,
         .deleted = app.workers.meta[i].diff_del,
@@ -3460,8 +3463,8 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                     hidden_count += 1;
                 }
             }
-            var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
-            var distinct_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+            var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
+            var distinct_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
             const waiting = CleanupDialog.waiting_in(
                 cleanup_waiting_in(app, p_idx, &waiting_buf),
                 "",
@@ -3499,7 +3502,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             if (app.find_session(target_path)) |idx| {
                 app.dismiss_workers(idx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.TooManyWorkers => app.composer.set_notice(
+                    error.TooManySubagents => app.composer.set_notice(
                         .info,
                         "Subagent list is full",
                         .{},
@@ -3614,7 +3617,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
         .worker_cleanup => {
             // wcu_open_project (src/gui/app_ctxmenu.odin:277, src/gui/app_cleanup.odin:155).
             if (find_project_by_key(app, target_path)) |p_idx| {
-                var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+                var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
                 app.cleanup.open_project(cleanup_waiting_in(app, p_idx, &waiting_buf), "");
                 ctx.refresh(@src());
             }
@@ -3629,7 +3632,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
 fn append_owner_waiting(
     app: *const App,
     owner: u32,
-    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput,
+    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput,
     count: *usize,
 ) void {
     const current = app.is_current(owner);
@@ -3678,8 +3681,8 @@ fn append_owner_waiting(
 fn cleanup_waiting_owner(
     app: *const App,
     owner: u32,
-    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput,
-) []const CleanupDialog.WorkerInput {
+    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput,
+) []const CleanupDialog.SubagentInput {
     var count: usize = 0;
     if (owner < app.sessions.items.len) append_owner_waiting(app, owner, out, &count);
     return out[0..count];
@@ -3688,8 +3691,8 @@ fn cleanup_waiting_owner(
 fn cleanup_waiting_in(
     app: *const App,
     project: u8,
-    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput,
-) []const CleanupDialog.WorkerInput {
+    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput,
+) []const CleanupDialog.SubagentInput {
     var count: usize = 0;
     for (app.sessions.items, 0..) |entry, session_index| {
         if (entry.project != project) continue;
@@ -3779,7 +3782,7 @@ pub fn draw_session_menu_card(
     if (dismiss) {
         app.dismiss_workers(index) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooManyWorkers => app.composer.set_notice(.info, "Subagent list is full", .{}),
+            error.TooManySubagents => app.composer.set_notice(.info, "Subagent list is full", .{}),
         };
         app.diff.launcher = .closed;
         ctx.refresh(@src());
@@ -3791,7 +3794,7 @@ fn draw_rest(
     app: *App,
     ctx: *Context,
     sizes: Sizes,
-    rest: WorkerRest,
+    rest: SubagentRest,
     card: bool,
     at: usize,
     frame: Frame,
@@ -3829,7 +3832,7 @@ fn draw_rest(
     }
     if (line.picked != .need_you) return;
     assert(rest.owner < app.sessions.items.len);
-    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
     app.cleanup.open_need_you(cleanup_waiting_owner(app, rest.owner, &waiting_buf), "");
     ctx.refresh(@src());
 }
@@ -4020,7 +4023,7 @@ test "sidebar: worker_who, fmt_worker, title_prose and new_title format labels" 
 
 // reference: src/gui/app_sidebar.odin:410 (nest_reviews), :510 (worker_depth)
 test "sidebar: nest_reviews nests explicit reviews, flattens cycles, and worker_depth counts subagents" {
-    var cache: WorkerForestCache = .{};
+    var cache: SubagentForestCache = .{};
     const inputs = [_]NestInput{
         .{ .id = "yw_a", .running = true },
         .{ .id = "yw_rev", .of = "yw_a", .running = true },

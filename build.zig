@@ -1411,10 +1411,10 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(connection_tests).step);
-    // The live worker list against a real host whose project.db the test fills.
-    const live_workers_tests = b.addTest(.{
+    // The live subagent list against a real host whose project.db the test fills.
+    const live_subagents_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("ui/gui/live_workers_test.zig"),
+            .root_source_file = b.path("ui/gui/live_subagents_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -1427,7 +1427,7 @@ fn add_gui(
         }),
         .filters = test_filters,
     });
-    ui_test.dependOn(&b.addRunArtifact(live_workers_tests).step);
+    ui_test.dependOn(&b.addRunArtifact(live_subagents_tests).step);
     var skill_options = main_options;
     skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
     const skill_tests = b.addTest(.{

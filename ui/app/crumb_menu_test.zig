@@ -8,15 +8,15 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const Testing = ymui.testing.Testing;
 
-const first: client.wire.WorkerInfo = .{ .session = "w_first", .state = "queued" };
-const second: client.wire.WorkerInfo = .{ .session = "w_second", .state = "running" };
+const first: client.wire.SubagentInfo = .{ .session = "w_first", .state = "queued" };
+const second: client.wire.SubagentInfo = .{ .session = "w_second", .state = "running" };
 
 const Screen = struct {
     app: App,
     ctx: *ymui.Context,
     t: Testing,
 
-    fn init(s: *Screen, workers: []const client.wire.WorkerInfo) !void {
+    fn init(s: *Screen, workers: []const client.wire.SubagentInfo) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
         s.app.set_project("project");
@@ -84,7 +84,7 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     try s.expect_text("z=10 role=ui color=muted \"queued\"");
     for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));
     try s.click("crumb_pick_w_second");
-    const active = s.app.active_worker_tab() orelse return error.NoWorkerTab;
+    const active = s.app.active_worker_tab() orelse return error.NoSubagentTab;
     try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
     // The active worker tab is a notebook tab in tab_active (lesson 170).
@@ -139,7 +139,7 @@ test "worker breadcrumb: keyboard traversal opens the menu and selects the highl
     try s.t.press_key(.down, .{});
     try s.t.press_key(.enter, .{});
     try s.settle();
-    const active = s.app.active_worker_tab() orelse return error.NoWorkerTab;
+    const active = s.app.active_worker_tab() orelse return error.NoSubagentTab;
     try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
     // Opening a worker asks for its read-only view and nothing else.

@@ -13,7 +13,7 @@ const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;
 const text = elements.text;
-const QuitWorkers = state_file.QuitWorkers;
+const QuitSubagents = state_file.QuitSubagents;
 const assert = std.debug.assert;
 
 pub const QUIT_W: f32 = 520;
@@ -26,7 +26,7 @@ pub const COST_LINE_BYTES_MAX: u32 = 256;
 pub const TOKEN_BYTES_MAX: u32 = 32;
 
 /// Snapshot of one worker run inspected at quit time (src/gui/app_quit.odin:39).
-pub const WorkerSnap = struct {
+pub const SubagentSnap = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     display_title: []const u8 = "",
@@ -38,7 +38,7 @@ pub const WorkerSnap = struct {
     paused: bool = false,
     is_ymir: bool = true,
 
-    pub fn is_live(w: WorkerSnap) bool {
+    pub fn is_live(w: SubagentSnap) bool {
         return w.is_ymir and w.running and !w.paused;
     }
 };
@@ -60,7 +60,7 @@ pub const Outcome = struct {
     /// True when live workers should be paused (Stop and save).
     pause_workers: bool = false,
     /// Non-null when Remember was checked and the `quit_workers` setting changed.
-    remember_setting: ?QuitWorkers = null,
+    remember_setting: ?QuitSubagents = null,
 };
 
 /// Progress state when pausing worker trees before shutdown.
@@ -125,13 +125,13 @@ pub fn cache_write_price(model: []const u8) ?f64 {
 }
 
 /// Effective quit behavior; remote hosts force `.keep` (src/gui/app_quit.odin:34).
-pub fn quit_choice(setting: QuitWorkers, remote: bool) QuitWorkers {
+pub fn quit_choice(setting: QuitSubagents, remote: bool) QuitSubagents {
     if (remote) return .keep;
     return setting;
 }
 
 /// Collects live (running, not paused) ymir worker runs into `out` (src/gui/app_quit.odin:39).
-pub fn quit_live(workers: []const WorkerSnap, out: *[LIVE_MAX]WorkerSnap) []const WorkerSnap {
+pub fn quit_live(workers: []const SubagentSnap, out: *[LIVE_MAX]SubagentSnap) []const SubagentSnap {
     var count: usize = 0;
     for (workers) |w| {
         if (!w.is_live()) continue;
@@ -144,7 +144,7 @@ pub fn quit_live(workers: []const WorkerSnap, out: *[LIVE_MAX]WorkerSnap) []cons
 
 /// Checks whether a session owns at least one live (running, not paused) worker
 /// (src/gui/app_quit.odin:153).
-pub fn quit_session_live(workers: []const WorkerSnap) bool {
+pub fn quit_session_live(workers: []const SubagentSnap) bool {
     for (workers) |w| {
         if (w.is_live()) return true;
     }
@@ -162,7 +162,7 @@ pub fn quit_ttl_min(model: []const u8) u32 {
 }
 
 /// Estimates total tokens, cache-write rebuild USD, and shortest TTL (src/gui/app_quit.odin:55).
-pub fn quit_cost(workers: []const WorkerSnap) QuitCost {
+pub fn quit_cost(workers: []const SubagentSnap) QuitCost {
     var c: QuitCost = .{ .priced = true };
     for (workers) |w| {
         c.tokens +|= w.ctx_tokens;
@@ -235,7 +235,7 @@ pub fn quit_cost_lines(c: QuitCost) CostLines {
 /// A second quit while the dialog is open takes the default (`.stop`).
 pub fn request(
     q: *QuitDialog,
-    setting: *QuitWorkers,
+    setting: *QuitSubagents,
     remote: bool,
     live_count: usize,
 ) Outcome {
@@ -266,8 +266,8 @@ pub fn request(
 }
 
 /// Applies the dialog choice, persisting it if Remember is checked (src/gui/app_quit.odin:112).
-pub fn answer(q: *QuitDialog, how: QuitWorkers, setting: *QuitWorkers) Outcome {
-    var remembered: ?QuitWorkers = null;
+pub fn answer(q: *QuitDialog, how: QuitSubagents, setting: *QuitSubagents) Outcome {
+    var remembered: ?QuitSubagents = null;
     if (q.remember and how != .ask and setting.* != how) {
         setting.* = how;
         remembered = how;
@@ -318,8 +318,8 @@ pub fn take_outcome(q: *QuitDialog) ?Outcome {
 pub fn draw(
     q: *QuitDialog,
     ctx: *Context,
-    workers: []const WorkerSnap,
-    setting: *QuitWorkers,
+    workers: []const SubagentSnap,
+    setting: *QuitSubagents,
 ) ymui.context.Error!void {
     const metrics = &ctx.metrics;
     const pixel = metrics.unit == .pixel;
@@ -337,7 +337,7 @@ pub fn draw(
     const card = result.card orelse return;
     defer modal.end(ctx);
 
-    var live_buf: [LIVE_MAX]WorkerSnap = undefined;
+    var live_buf: [LIVE_MAX]SubagentSnap = undefined;
     const live = quit_live(workers, &live_buf);
     var title_buf: [64]u8 = undefined;
     const title = if (live.len == 1)

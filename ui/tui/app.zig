@@ -139,7 +139,7 @@ pub fn workflow_text(app: *const App) []const u8 {
     return app.workflow_bytes[0..app.workflow_len];
 }
 
-pub fn update_worker(app: *App, info: wire.WorkerInfo) void {
+pub fn update_worker(app: *App, info: wire.SubagentInfo) void {
     if (info.workflow) |wf| {
         const line = worker_activity.workflow_line(.{
             .name = wf.name,
@@ -317,7 +317,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
         },
         .@"subagent.updated" => {
             const data = std.json.parseFromValueLeaky(
-                wire.WorkerUpdatedData,
+                wire.SubagentUpdatedData,
                 arena,
                 update.data,
                 options,
