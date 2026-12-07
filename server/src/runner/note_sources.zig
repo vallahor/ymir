@@ -10,14 +10,14 @@ const Allocator = std.mem.Allocator;
 const notes = @import("../agent/notes.zig");
 const project_notes = @import("../harness/project_notes.zig");
 const Hints = @import("../lessons/hints.zig");
-const Push = @import("../workers/status_push.zig");
+const Push = @import("../subagent/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
-const worker_db = @import("../workers/db.zig");
+const worker_db = @import("../subagent/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
-const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
-const worker_wire = @import("../workers/wire.zig");
-const backlog = @import("../workers/backlog.zig");
+const SESSION_PREFIX = @import("../subagent/actor.zig").SESSION_PREFIX;
+const worker_wire = @import("../subagent/wire.zig");
+const backlog = @import("../subagent/backlog.zig");
 const FoldController = @import("../backend/fold.zig");
 const notice = @import("../agent/notice.zig");
 
@@ -44,7 +44,7 @@ pub const Focus = struct {
 /// The bytes of drift lines that wait for the runner's loop; past them a line is dropped.
 const DRIFT_BYTES_MAX = 16 * 1024;
 
-/// The host's drift lines (`workers/wire.zig`) between the agent's thread and the runner's loop.
+/// The host's drift lines (`subagent/wire.zig`) between the agent's thread and the runner's loop.
 pub const DriftLines = struct {
     mutex: std.Io.Mutex = .init,
     bytes: [DRIFT_BYTES_MAX]u8 = undefined,
@@ -440,7 +440,7 @@ fn status(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
 
 const testing = std.testing;
 const store = @import("../store/store.zig");
-const workers_db = @import("../workers/db.zig");
+const workers_db = @import("../subagent/db.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
 
 test "note sources: with workers the sleep hint counts the live children and the status lines come" {

@@ -543,7 +543,7 @@ model, not a grant: the policy check never reads it. Tests:
 ### The backlog
 
 The backlog stores the user's questions and answers in the `backlog` table in planner.db
-(`server/src/workers/backlog.zig`). Each session of a project sees the same items. A fold does not change the
+(`server/src/subagent/backlog.zig`). Each session of a project sees the same items. A fold does not change the
 stored items or add a backlog block to the fold note. An item is a `question` or a `task`; its state is `open`,
 `approved`, `rejected`, `done` or `blocked`. An id is never given again.
 
@@ -563,7 +563,7 @@ The backlog grants nothing: the policy check never reads it. Tests:
 ### The risk review
 
 With the setting `review_risky` on, a worker's risky change gets an independent review before its parent hears of
-the end (`server/src/workers/risk_review.zig`).
+the end (`server/src/subagent/risk_review.zig`).
 
 - At `done{}`, the worker's runner reads the diff of its checkout since the fork point: the merge base of its HEAD
   and the HEAD of the main checkout, plus the uncommitted changes of tracked files. A path that names security
@@ -594,20 +594,20 @@ the end (`server/src/workers/risk_review.zig`).
   held stops the reviewer, and the notice goes at once with `review failed: cancelled`.
 - The held notice survives a host restart: the run row keeps the review and `told`. At `recover()`, a done run
   whose review notice was not told is held again, and the review goes on. The notice's mail rows and the `told`
-  mark of the run row go in one transaction (`server/src/workers/scheduler.zig:Scheduler.tell`): a crash between
+  mark of the run row go in one transaction (`server/src/subagent/scheduler.zig:Scheduler.tell`): a crash between
   them leaves neither, so the restart sends the notice exactly once.
 
 A reviewer never stops the end: every outcome releases the notice. Tests:
-`server/src/workers/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
-`server/src/workers/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
-`server/src/workers/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
-`server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
-`server/src/workers/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
-`server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
-`server/src/workers/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
-`server/src/workers/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the worker's own",
-`server/src/workers/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
-`server/src/workers/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
+`server/src/subagent/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
+`server/src/subagent/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
+`server/src/subagent/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
+`server/src/subagent/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
+`server/src/subagent/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
+`server/src/subagent/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
+`server/src/subagent/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
+`server/src/subagent/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the worker's own",
+`server/src/subagent/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
+`server/src/subagent/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
 `server/src/runner/coordination.zig` "risk review: wait{} on a held worker ends only at the release and gives the verdict" and
 `server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
 
@@ -729,28 +729,28 @@ accepts it. The sandbox reads the list when the session starts.
 # 7. Workers and the planner
 
 A worker is a run of the agent that another agent started. Each project has one scheduler in the host
-(`server/src/workers/scheduler.zig:Scheduler`); its bell is served on the host loop and its git work runs on the
-host pool (`server/src/host/workers.zig:Project`). The decisions are in a pure actor (`server/src/workers/actor.zig:Actor`):
+(`server/src/subagent/scheduler.zig:Scheduler`); its bell is served on the host loop and its git work runs on the
+host pool (`server/src/host/workers.zig:Project`). The decisions are in a pure actor (`server/src/subagent/actor.zig:Actor`):
 it takes one message (`admit`, `start_failed`, `prepared`, `turn_ended`, `exited`, `cancel`, `resume`, `mail`, `told`, `tick`) and
 returns effects (`persist`, `prepare`, `spawn`, `kill`, `end_notice`). The scheduler only runs the effects, so the
 actor tests need no process, no store and no clock.
 
 **SQLite is the message channel.** Requests, replies and mail are rows of `project.db`
-(`server/src/workers/db.zig:mail_send`). A row is the message; a bell ring on a local UDP socket only says "look
-again" (`server/src/workers/bell.zig:Bell`). Every reader waits the same way: it reads, waits for the bell or a short
-slice, and reads again (`server/src/workers/bell.zig:await_row`). Rows survive a restart of any process. A mail row
+(`server/src/subagent/db.zig:mail_send`). A row is the message; a bell ring on a local UDP socket only says "look
+again" (`server/src/subagent/bell.zig:Bell`). Every reader waits the same way: it reads, waits for the bell or a short
+slice, and reads again (`server/src/subagent/bell.zig:await_row`). Rows survive a restart of any process. A mail row
 that was read is delivered, not answered: a call ends only with its reply row.
 
 **Runs.** A start request writes the run `queued` before the reply goes. A queued run takes a slot when the limits
 allow it. When its turn ends in a wait (`message`, `reply`, `worker`, `children`, `timer`), its process ends and the
 run sleeps. When the wait ends, the scheduler starts a new runner from the run's own session, so a waiting worker
 holds no process. After a host restart, a run that was running is queued again with the cause `host_restart`
-(`server/src/workers/scheduler.zig:Scheduler`); a sleeping run stays asleep without a process.
+(`server/src/subagent/scheduler.zig:Scheduler`); a sleeping run stays asleep without a process.
 
 **A run row and the scheduler agree.** A run change whose row write does not reach `project.db` stays in memory,
 marked unsaved, with one log line; each tick writes the row again. A live row (`queued`, `running`, `sleeping`) that
 no scheduler entry holds is adopted at the tree check interval (`ADOPT_CHECK_MS`, 30 s), and before a cancel or a
-resume would answer "no such run" (`server/src/workers/scheduler.zig:Scheduler`). A running one has no process: it
+resume would answer "no such run" (`server/src/subagent/scheduler.zig:Scheduler`). A running one has no process: it
 dies with the cause `crash` and the error "no scheduler held it (its record was lost); its agent is gone", and its
 parent gets the end notice. A queued or sleeping one goes on. Each adoption writes an `adopted` event.
 
@@ -766,65 +766,65 @@ at most 32 rows (`server/src/runner/process.zig:worker_prompt`).
 | any other | ends the run |
 
 A provider 429 is the provider's own refusal: the run ends with the cause `quota` and the provider's message
-(`server/src/workers/run.zig:cause_of_failure`). Usage, spend and quota windows are data only: no quota percentage
+(`server/src/subagent/run.zig:cause_of_failure`). Usage, spend and quota windows are data only: no quota percentage
 stops, holds or asks to confirm a start.
 
 **End notice.** When a run ends, its parent gets one mail row from `ymir`:
 ``[ymir_worker completed|cancelled|FAILED] **agent** (runId `id`, exit N)``, a usage line, then the run's full last
-answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). Before the answer
+answer, which the scheduler keeps on the run row (`server/src/subagent/scheduler.zig:end_text`). Before the answer
 come the open steps of the run's plan step and of the newest plan the run made, one line each
 (`P3.1 Build: blocked (no key); acceptance 1 unchecked, 0 failed`), and a line that the snapshot is status only
-(`server/src/workers/progress.zig:terminal_text`). A session's own
+(`server/src/subagent/progress.zig:terminal_text`). A session's own
 workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
 The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
 until the scheduler releases it.
 
 **Git facts.** At `done{}`, a worker's runner reads the git facts of its checkout (its worktree, else its cwd):
 the HEAD commit, the branch, the base (the branch of the main checkout), the commits ahead of and behind the
-base, and the count of uncommitted files (`server/src/workers/git_facts.zig:read`). Each fact is one git command
+base, and the count of uncommitted files (`server/src/subagent/git_facts.zig:read`). Each fact is one git command
 with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stays unknown, and `done{}` goes on.
 The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
 `done{}` details get `git`, and the run row keeps them (`report_git`). A checkout with no commit
 since the base and no uncommitted file has no changes: a pass needs no checks, the line says
 `no changes; no checks needed`, and no risk review runs. Tests:
-`server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
+`server/src/subagent/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
 `server/src/runner/coordination.zig` "runner coordination: done{} gives git facts and red-green evidence to the model".
 
 **Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
-`git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
+`git worktree add` runs on a pool thread (`server/src/subagent/prep.zig:Prep`): the run stays queued and holds no
 slot, and the start reply does not wait for git. The start's `copy` list names files that git does not track (a
 local config, for example); the preparation copies them into the new tree from the project. A path outside the project or a
 missing file goes in a notice that the run's first prompt shows, and the run starts anyway.
 
 **Cleanup.** The cleanup state is apart from the run state: `waiting`, `asked`, `approved`, `done` or `deleted`
-(`server/src/workers/run.zig:Cleanup`). When a run with a tree ends, its cleanup waits. A cleaner on the host pool
-checks the tree (`server/src/workers/cleanup.zig:Cleaner`). A tree whose branch is merged into the base goes. If
+(`server/src/subagent/run.zig:Cleanup`). When a run with a tree ends, its cleanup waits. A cleaner on the host pool
+checks the tree (`server/src/subagent/cleanup.zig:Cleaner`). A tree whose branch is merged into the base goes. If
 not, its `cleanup_why` says that it waits for approval (no mail goes to the parent), and the parent decides with a
 `cleanup` request (`approve`, `keep` or `retry`). A retry spends the asks; then a person decides. An approved tree
 with files in it waits for a person. Git never forces, and the removal is verified before the run is saved
-(`server/src/workers/cleanup.zig:remove`). A resume sets the asks back to 0.
+(`server/src/subagent/cleanup.zig:remove`). A resume sets the asks back to 0.
 
 **The pinned binary.** A worker runs the host's own build: `<workers dir>/bin/<build id>/<binary>`, a hard link of
-the host's binary, or a copy on another volume (`server/src/workers/pin.zig:pin`). A rebuild that replaces the binary
+the host's binary, or a copy on another volume (`server/src/subagent/pin.zig:pin`). A rebuild that replaces the binary
 does not change the workers of a running host.
 
-**Limits.** Three scopes set how many runs go at once (`server/src/workers/limits.zig:trees_step`): `global` and
+**Limits.** Three scopes set how many runs go at once (`server/src/subagent/limits.zig:trees_step`): `global` and
 `session` come from the settings, and a tree limit replaces both for one session's tree until the tree or its plan
 ends. These are slot counts only; the core has no cost, token or time budget.
 
 **Claims.** A run claims paths, folders or globs before it writes there (`claim{paths}` in codemode). The claims
-are one JSON text in the project's kv row `bus` (`server/src/workers/db.zig:claim_take`). A claim that overlaps
+are one JSON text in the project's kv row `bus` (`server/src/subagent/db.zig:claim_take`). A claim that overlaps
 the claim of another run waits in line: the call raises `busy: P held by X`, the holder gets mail, and the next in
 line gets an urgent mail when the path is its own. A run's end lets its claims go
-(`server/src/workers/bus.zig:Bus.release`).
+(`server/src/subagent/bus.zig:Bus.release`).
 
 **Status.** Clients see a phase (`queued`, `running`, `idle`, `blocked`, `done`, `failed`) and a reason in it,
-computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`). A worker's agent
+computed from the run row and the host's facts (`server/src/subagent/status.zig:status_of`). A worker's agent
 sends each focus level it crosses as a `drift` line (`server/src/agent/focus.zig`): the run shows
 `running: drifting (signal)` until a round with no signal past its level; at the second level the parent gets an
 urgent `[ymir focus]` mail.
 
-**Plans and acceptance.** Plans live in `STATE/planner.db` (`server/src/workers/planner.zig:set_step`). A plan has
+**Plans and acceptance.** Plans live in `STATE/planner.db` (`server/src/subagent/planner.zig:set_step`). A plan has
 up to 8 steps; each step has acceptance criteria. The store enforces the rules, not the model:
 
 | Change | Refused when |
@@ -836,7 +836,7 @@ up to 8 steps; each step has acceptance criteria. The store enforces the rules, 
 When a step ends, the next one becomes active; when every step ended, the plan's rows go.
 
 **Coordination tools.** `start`, `worker_start`, `plan`, `close`, `review`, `msg`, `wait`, `consult` and `query`
-are codemode tools (`server/src/workers/tools.zig:CoordCatalog`). A runner puts them on top of its own catalog with
+are codemode tools (`server/src/subagent/tools.zig:CoordCatalog`). A runner puts them on top of its own catalog with
 `Coordination.catalog` (`server/src/runner/coordination.zig`); the session's catalog takes it as an input
 (`server/src/runner/session_catalog.zig:Inputs`). A worker runner always has them; a session runner has them when its
 project has project.db. The `codemode` call itself has no policy action: each nested call meets the policy. `start{}` without a step needs a `name`. `start{}`,
@@ -850,7 +850,7 @@ spawn, and it cannot consult or start workers. An oracle answers the workers' ca
 starts no workers; each reply sends main an `[ymir oracle]` notice with the question and the answer.
 
 **The oracle cycle.** Main is busy while a turn runs; the server has no continuation states. While main is busy, its runner checks about once a second (`server/src/runner/runner.zig:oracle_check`); the
-decision is pure and reads the time through the clock (`server/src/workers/oracle.zig:check`):
+decision is pure and reads the time through the clock (`server/src/subagent/oracle.zig:check`):
 
 1. A call to `sup:<main>` that waited 30 s (`ORACLE_AFTER_MS`) while main is busy starts a cycle, at most one at a
    time and not sooner than 60 s (`ORACLE_AGAIN_MS`) after the last ask. Main publishes `x-ymir/oracle`
@@ -872,8 +872,8 @@ decision is pure and reads the time through the clock (`server/src/workers/oracl
    capture's messages as the `agent_message` rows of session `o_...` and the setting row `x-ymir/oracle`
    `{seed, source, generation}` (`server/src/host/work.zig:fork_write`); then the host starts its runner. The
    oracle reads its own rows, never the seed. Before its first turn it becomes the handler of main's calls: a `kv`
-   row of `project.db` (`server/src/workers/db.zig:oracle_set`), so the route survives a restart.
-3. The oracle takes only calls, only while it is their handler (`server/src/workers/db.zig:oracle_take`), and
+   row of `project.db` (`server/src/subagent/db.zig:oracle_set`), so the route survives a restart.
+3. The oracle takes only calls, only while it is their handler (`server/src/subagent/db.zig:oracle_take`), and
    answers them in one turn. It acts as `sup:<main>` with the oracle role: its reply answers the call, and main
    gets the `[ymir oracle]` notice.
 4. When main is idle again, or every routed call has its reply, main publishes `{end: true}`. The unanswered
@@ -918,7 +918,7 @@ limits keep what one client reads at a time bounded.
 ### Per-run created paths
 
 The `created_path` table in `ROOT/.ymir/local/project.db` (`shared/schema.zig`,
-`server/src/workers/created_paths.zig`) records each filesystem path and git branch that the engine creates
+`server/src/subagent/created_paths.zig`) records each filesystem path and git branch that the engine creates
 for a worker run. The table is created on first use (`created_path` and its index `created_path_run`).
 
 Columns: `run` (worker run id), `kind` (closed enum), `path` (path or ref name), `created_at` (creation
@@ -946,7 +946,7 @@ the `refs/heads/` prefix (for example `ymir/<id>`).
 rows remain open (`removed_at IS NULL`) until the cleanup lane consumes `created_path` and removes them.
 
 **Read routes.** Supervisors and tools read the table through `query{from="created"}`
-(`server/src/workers/query.zig`), scoped to the caller's session tree like `runs`, with filters on `run`,
+(`server/src/subagent/query.zig`), scoped to the caller's session tree like `runs`, with filters on `run`,
 `kind`, `removed` (boolean), and `removed_at`. Cleanup code reads open rows in Zig through
 `created_paths.list_open`.
 

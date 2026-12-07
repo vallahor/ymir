@@ -3,8 +3,8 @@
 const Continuation = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const planner = @import("../workers/planner.zig");
-const Coordinator = @import("../workers/tools.zig");
+const planner = @import("../subagent/planner.zig");
+const Coordinator = @import("../subagent/tools.zig");
 
 state: State = .Disabled,
 cause: Cause = .None,

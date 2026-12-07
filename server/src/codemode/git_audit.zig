@@ -1,7 +1,7 @@
 //! Classify zero-context Git hunks and changed paths for the audit report.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Bus = @import("../workers/bus.zig");
+const Bus = @import("../subagent/bus.zig");
 const file_helpers = @import("file_helpers.zig");
 const languages = @import("../settings/languages.zig");
 

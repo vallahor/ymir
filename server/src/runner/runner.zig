@@ -48,15 +48,15 @@ const audit = @import("../policy/audit.zig");
 const approval_module = @import("../policy/approval.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 const Host = @import("../plugin/host.zig");
-const limit_module = @import("../workers/limit.zig");
-const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
-const worker_db = @import("../workers/db.zig");
-const run_module = @import("../workers/run.zig");
+const limit_module = @import("../subagent/limit.zig");
+const SESSION_PREFIX = @import("../subagent/actor.zig").SESSION_PREFIX;
+const worker_db = @import("../subagent/db.zig");
+const run_module = @import("../subagent/run.zig");
 const diff_meta = @import("../git/diff_meta.zig");
 const untracked = @import("../git/untracked.zig");
 const NoteSources = @import("note_sources.zig");
 const Continuation = @import("continuation.zig");
-const oracle_module = @import("../workers/oracle.zig");
+const oracle_module = @import("../subagent/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
 const trust_module = @import("../settings/trust.zig");
@@ -97,7 +97,7 @@ pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
 const ask_card_module = @import("ask_card.zig");
 const reload_slot_module = @import("reload_slot.zig");
-const backlog_module = @import("../workers/backlog.zig");
+const backlog_module = @import("../subagent/backlog.zig");
 pub const Backend = claude_module.Backend;
 pub const Queue = @import("queue.zig");
 pub const QUEUE_MAX = Queue.QUEUE_MAX;
@@ -249,7 +249,7 @@ command_context: std.ArrayList(u8) = .empty,
 command_stop: std.atomic.Value(bool) = .init(false),
 /// The client and the model share one session's skill selection and payload.
 skills: ?*@import("skill_session.zig") = null,
-coordinator: ?*@import("../workers/tools.zig") = null,
+coordinator: ?*@import("../subagent/tools.zig") = null,
 /// The process loop gates automatic turns while it owns a saved wait.
 holds_mail_wait: bool = false,
 mail_wait_cancelled: bool = false,
@@ -280,7 +280,7 @@ limit_held: bool = false,
 turn_started_ms: i64 = 0,
 /// The agent's totals when the running turn began: `turn.completed` reports the difference.
 turn_from: agent_module.Stats = .{},
-/// The oracle cycle of a main session (`workers/oracle.zig`), and the wall ms of the last
+/// The oracle cycle of a main session (`subagent/oracle.zig`), and the wall ms of the last
 /// check (0: none yet).
 oracle_cycle: oracle_module.Cycle = .{},
 oracle_checked_ms: i64 = 0,
@@ -1324,7 +1324,7 @@ fn release_standalone_claims(runner: *const Runner) void {
         return;
     };
     if (notes.len == 0) return;
-    const Bell = @import("../workers/bell.zig");
+    const Bell = @import("../subagent/bell.zig");
     var bell = Bell.open(runner.io) catch |err| {
         std.log.warn("runner: could not ring claim recipients: {t}", .{err});
         return;

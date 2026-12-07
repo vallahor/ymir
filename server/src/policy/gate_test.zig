@@ -1286,7 +1286,7 @@ test "policy gate: a worker's ask is a deny" {
 
 // reference: src/agent_core/policy_ask_test.odin:100 (its no-user and timeout cases).
 test "policy gate: a worker's ask goes up its chain; no user, or no answer in time, is a deny" {
-    const db_module = @import("../workers/db.zig");
+    const db_module = @import("../subagent/db.zig");
     var clock: FakeClock = .{ .wall = 5 };
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -1361,7 +1361,7 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
 // "lonely" whose top session has no process; then `"unattended":"wait"` with a 0.1 s
 // `ask_timeout_s`).
 test "policy_worker_approval: no client is a deny at once; unattended wait times out" {
-    const db_module = @import("../workers/db.zig");
+    const db_module = @import("../subagent/db.zig");
     const SystemClock = @import("../clock.zig").SystemClock;
     var clock: SystemClock = .init(testing.io);
     var t = try db_module.TestDb.init();
@@ -1593,7 +1593,7 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
 }
 
 test "policy_approval_batch: a worker's batch posts all its asks before it waits for any" {
-    const db_module = @import("../workers/db.zig");
+    const db_module = @import("../subagent/db.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1660,7 +1660,7 @@ fn stop_later(flag: *std.atomic.Value(bool)) void {
 // no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
 // (no hit; the stop path is policy_ask.odin:330 approval_wait).
 test "policy gate: a stop ends a worker's open ask at once, as a deny that closes the row" {
-    const db_module = @import("../workers/db.zig");
+    const db_module = @import("../subagent/db.zig");
     var clock: FakeClock = .{ .wall = 5 };
     var t = try db_module.TestDb.init();
     defer t.deinit();

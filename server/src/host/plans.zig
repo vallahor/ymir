@@ -2,7 +2,7 @@
 const std = @import("std");
 const host = @import("host.zig");
 const store = @import("../store/store.zig");
-const planner = @import("../workers/planner.zig");
+const planner = @import("../subagent/planner.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 

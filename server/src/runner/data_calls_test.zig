@@ -5,8 +5,8 @@ const Coordination = @import("coordination.zig");
 const clock_module = @import("../clock.zig");
 const codemode = @import("../codemode/codemode.zig");
 const catalog_module = @import("../codemode/catalog.zig");
-const start_context = @import("../workers/start_context.zig");
-const planner = @import("../workers/planner.zig");
+const start_context = @import("../subagent/start_context.zig");
+const planner = @import("../subagent/planner.zig");
 
 test {
     _ = @import("db_read.zig");
@@ -20,7 +20,7 @@ fn expect_calls(cases: []const Case) !void {
     try expect_calls_as(.main, cases);
 }
 
-fn expect_calls_as(role: @import("../workers/tools.zig").Role, cases: []const Case) !void {
+fn expect_calls_as(role: @import("../subagent/tools.zig").Role, cases: []const Case) !void {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var tmp = testing.tmpDir(.{});
@@ -770,8 +770,8 @@ fn lane_write(cwd: []const u8, rel: []const u8, body: []const u8) !void {
 
 test "worker lane: reports tip, merged_base, tests, golden diff, checks, and base-moved next" {
     const gpa = testing.allocator;
-    const worker_db = @import("../workers/db.zig");
-    const run_module = @import("../workers/run.zig");
+    const worker_db = @import("../subagent/db.zig");
+    const run_module = @import("../subagent/run.zig");
 
     var clock: clock_module.FakeClock = .{ .wall = 50_000 };
     var tmp = testing.tmpDir(.{});

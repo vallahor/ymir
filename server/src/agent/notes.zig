@@ -11,7 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const StepState = @import("../workers/planner.zig").StepState;
+const StepState = @import("../subagent/planner.zig").StepState;
 const sqlite = @import("../store/sqlite.zig");
 
 /// A receiver longer than this is not compared: no chain pattern.

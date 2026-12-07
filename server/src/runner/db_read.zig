@@ -1,10 +1,10 @@
 //! The runner's read-only db{} and transcript{} helpers.
 
 const std = @import("std");
-const Query = @import("../workers/query.zig");
+const Query = @import("../subagent/query.zig");
 const peer = @import("../policy/peer.zig");
-const quote_alloc = @import("../workers/link.zig").quote_alloc;
-const quote_write = @import("../workers/link.zig").quote_write;
+const quote_alloc = @import("../subagent/link.zig").quote_alloc;
+const quote_write = @import("../subagent/link.zig").quote_write;
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const Result = @import("../codemode/catalog.zig").Result;
@@ -3078,7 +3078,7 @@ test "peer: S1-4 cross_read locks at session, project local, and global with ses
     const t_run = try transcript(place, testing.io, arena, "{\"id\":\"yw_x\"}", &stop, null, .{});
     try testing.expect(t_run.failed);
     try testing.expectEqualStrings(t_sess.text, t_run.text);
-    const link_mod = @import("../workers/link.zig");
+    const link_mod = @import("../subagent/link.zig");
     const runs_dir = try std.fs.path.join(arena, &.{ f.local, "runs" });
     try f.tmp.dir.createDirPath(testing.io, "repo/.ymir/local/runs/019a2b3c4d5e6f70");
     _ = try PeerFixture.make_session_db(

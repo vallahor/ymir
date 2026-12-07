@@ -13,7 +13,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
-const planner = @import("../workers/planner.zig");
+const planner = @import("../subagent/planner.zig");
 const Allocator = std.mem.Allocator;
 
 /// The two tools. The agent runs them itself; no other tool set has them.

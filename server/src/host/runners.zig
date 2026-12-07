@@ -201,7 +201,7 @@ const Launch = struct {
     result: Result = .{},
 
     const Result = struct {
-        db: ?@import("../workers/db.zig").Db = null,
+        db: ?@import("../subagent/db.zig").Db = null,
         child: ?host.Started = null,
     };
 

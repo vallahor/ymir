@@ -1985,10 +1985,10 @@ test "harness reference: warm shell" {
 test "harness procs: command_tail shows the model command without status_export" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const worker_wire = @import("../workers/wire.zig");
-    const Run = @import("../workers/run.zig").Run;
-    const Status = @import("../workers/status.zig");
-    const StatusPush = @import("../workers/status_push.zig");
+    const worker_wire = @import("../subagent/wire.zig");
+    const Run = @import("../subagent/run.zig").Run;
+    const Status = @import("../subagent/status.zig");
+    const StatusPush = @import("../subagent/status_push.zig");
     var fixture: Fixture = undefined;
     try fixture.init();
     try fixture.procs.start(.{

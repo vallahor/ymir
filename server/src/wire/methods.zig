@@ -132,7 +132,7 @@ pub const table = [_]Method{
     entry("x-ymir/oracle", .drive, .client, experimental, .none),
     entry("x-ymir/continue_at", .drive, .client, experimental, .none),
     entry("x-ymir/usage", .view, .client, experimental, .runner),
-    // The project's backlog (workers/backlog.zig). Its event is not stored, so no reply has a seq.
+    // The project's backlog (subagent/backlog.zig). Its event is not stored, so no reply has a seq.
     entry("x-ymir/backlog/list", .view, .client, experimental, .runner),
     entry("x-ymir/backlog/answer", .drive, .client, experimental, .runner),
     entry("x-ymir/backlog/set", .drive, .client, experimental, .runner),

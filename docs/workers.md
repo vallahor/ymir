@@ -29,7 +29,7 @@ A worker is an actor with an address, a parent and an end. Its parent is the ses
 ### Worker names
 
 A start never refuses a worker because of its name (`start{}`, `worker{action = "start"}` and plan
-steps; `server/src/workers/worker_name.zig`):
+steps; `server/src/subagent/worker_name.zig`):
 
 - The standard form: each run of blanks and controls is one space, the ends are trimmed, and a
   leading lane code with `:` or `-` becomes `CODE topic` (`NM3: fix` gives `NM3 fix`), as the GUI

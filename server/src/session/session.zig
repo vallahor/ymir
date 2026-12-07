@@ -18,7 +18,7 @@ const protocol = @import("../wire/protocol.zig");
 const frame = @import("../wire/frame.zig");
 const paths = @import("../platform/paths.zig");
 pub const lock = @import("lock.zig");
-const worker_info = @import("../workers/info.zig");
+const worker_info = @import("../subagent/info.zig");
 const highlight = @import("../syntax/highlight.zig");
 
 pub const Db = sqlite.Db;

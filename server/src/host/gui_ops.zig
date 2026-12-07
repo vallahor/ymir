@@ -13,8 +13,8 @@ const paths = @import("../platform/paths.zig");
 const store = @import("../store/store.zig");
 const session_module = @import("../session/session.zig");
 const trust_module = @import("../settings/trust.zig");
-const worker_info = @import("../workers/info.zig");
-const run_module = @import("../workers/run.zig");
+const worker_info = @import("../subagent/info.zig");
+const run_module = @import("../subagent/run.zig");
 
 const OPEN_SESSIONS_FILE = "open_sessions.json";
 const OPEN_SESSIONS_MAX = 128;

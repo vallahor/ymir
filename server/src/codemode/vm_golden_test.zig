@@ -944,7 +944,7 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
                 .{},
             ),
             .effect = effect_of(name),
-            // The shipped plan tool sends empty planner lists as [] (workers/tools.zig).
+            // The shipped plan tool sends empty planner lists as [] (subagent/tools.zig).
             .plan_lists = std.mem.eql(u8, name, "plan"),
             .nested_refusal = if (nested) null else reason,
             .strict = if (o.get("strict")) |s| s.bool else false,

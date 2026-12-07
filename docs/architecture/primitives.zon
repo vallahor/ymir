@@ -176,7 +176,7 @@
             .review = .policy,
             .skill = .zig_lang,
             .test_filter = "workers",
-            .code = .{ "server/src/workers/", "server/src/lessons/", "server/src/checks/" },
+            .code = .{ "server/src/subagent/", "server/src/lessons/", "server/src/checks/" },
             .docs = .{ "docs/workers.md", "docs/backlog.md" },
         },
         .{
@@ -301,13 +301,13 @@
         .{
             .id = "closed_sets_are_enums",
             .summary = "Closed sets (roles, states, verbs, refusals, methods) stay Zig enums; strings convert only at edges.",
-            .code = .{ "server/src/workers/route.zig", "server/src/workers/commitments.zig" },
+            .code = .{ "server/src/subagent/route.zig", "server/src/subagent/commitments.zig" },
             .docs = .{"AGENTS.md"},
         },
         .{
             .id = "policy_before_effects",
             .summary = "Policy and route checks run before any file write, shell command, or subagent/workflow spawn.",
-            .code = .{ "server/src/policy/", "server/src/workers/route.zig" },
+            .code = .{ "server/src/policy/", "server/src/subagent/route.zig" },
             .docs = .{"docs/security.md"},
         },
         .{

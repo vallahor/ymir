@@ -6,12 +6,12 @@ const Coordination = @import("coordination.zig");
 const TestHost = @import("TestHost.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
-const db_module = @import("../workers/db.zig");
-const Bell = @import("../workers/bell.zig");
-const requests = @import("../workers/requests.zig");
-const run_module = @import("../workers/run.zig");
-const planner = @import("../workers/planner.zig");
-const git_facts = @import("../workers/git_facts.zig");
+const db_module = @import("../subagent/db.zig");
+const Bell = @import("../subagent/bell.zig");
+const requests = @import("../subagent/requests.zig");
+const run_module = @import("../subagent/run.zig");
+const planner = @import("../subagent/planner.zig");
+const git_facts = @import("../subagent/git_facts.zig");
 
 fn own_pid() i64 {
     return switch (@import("builtin").os.tag) {

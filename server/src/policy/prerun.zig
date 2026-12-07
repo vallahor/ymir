@@ -18,7 +18,7 @@ const audit = @import("audit.zig");
 const action = @import("action.zig");
 const section = @import("section.zig");
 const Document = @import("../wire/document.zig");
-const subagent_module = @import("../workers/subagent.zig");
+const subagent_module = @import("../subagent/subagent.zig");
 const Policy = check_module.Policy;
 
 pub const Error = std.mem.Allocator.Error;

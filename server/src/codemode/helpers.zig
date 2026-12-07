@@ -25,7 +25,7 @@ const regex_call = @import("../regex/call.zig");
 const steps_lane = @import("steps_lane.zig");
 const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
-const red_green_mod = @import("../workers/red_green.zig");
+const red_green_mod = @import("../subagent/red_green.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -637,7 +637,7 @@ pub const Coordination = struct {
     test_record: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
-        record: @import("../workers/red_green.zig").Record,
+        record: @import("../subagent/red_green.zig").Record,
     ) Allocator.Error!void = null,
     /// The caller's current absolute claim patterns; null result means the read failed.
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
@@ -647,7 +647,7 @@ pub const Coordination = struct {
     inline_stage_open: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
-        kind: @import("../workers/run.zig").TaskKind,
+        kind: @import("../subagent/run.zig").TaskKind,
     ) Allocator.Error!?[]const u8 = null,
 };
 
@@ -3769,7 +3769,7 @@ fn run_runner(
             const exit = try get_field(ev, b, "exit");
             const stopped = value.truthy(try get_field(ev, b, "killed"));
             if (exit.kind == .int and !stopped) {
-                const red_green = @import("../workers/red_green.zig");
+                const red_green = @import("../subagent/red_green.zig");
                 const failed = try arena.alloc([]const u8, ran.failures.len);
                 for (ran.failures, failed) |item, *id| {
                     id.* = try red_green.failure_id(arena, item.pkg, item.name);

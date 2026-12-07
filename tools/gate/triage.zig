@@ -2883,7 +2883,7 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
     const root = try common.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     const repo = try common.join(arena, &.{ root, "repo" });
     const gate_dir = try common.join(arena, &.{ root, "gate-eeee5555" });
-    const workers_dir = try common.join(arena, &.{ repo, "server", "src", "workers" });
+    const workers_dir = try common.join(arena, &.{ repo, "server", "src", "subagent" });
     const runner_dir = try common.join(arena, &.{ repo, "server", "src", "runner" });
 
     const cwd = Io.Dir.cwd();
@@ -2912,7 +2912,7 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
             "// footer\n",
     });
     _ = try run_git_checked(arena, io, repo, &.{
-        "git", "add", "server/src/workers/tools.zig", "server/src/runner/process.zig",
+        "git", "add", "server/src/subagent/tools.zig", "server/src/runner/process.zig",
     });
     _ = try run_git_checked(arena, io, repo, &.{
         "git", "commit", "-m", "Initial schema and test",
@@ -2928,7 +2928,7 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
             "    \"{\\\"properties\\\":{\\\"action\\\":{},\\\"agent\\\":{}," ++
             "\\\"base\\\":{\\\"type\\\":\\\"string\\\"},\\\"discard\\\":{}}}\";\n",
     });
-    _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/workers/tools.zig" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/subagent/tools.zig" });
     _ = try run_git_checked(arena, io, repo, &.{
         "git", "commit", "-m", "Add base field to worker schema",
     });
@@ -2996,7 +2996,7 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
     try std.testing.expect(std.mem.find(
         u8,
         txt,
-        "cause: text 'base' added in server/src/workers/tools.zig -> ",
+        "cause: text 'base' added in server/src/subagent/tools.zig -> ",
     ) != null);
     try std.testing.expect(std.mem.find(u8, txt, schema_sha[0..8]) != null);
     try std.testing.expect(std.mem.find(u8, txt, det1_merge[0..8]) != null);

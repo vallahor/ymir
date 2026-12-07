@@ -185,7 +185,7 @@ fn run_host(config: host.Config, code: *u8) void {
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
 
 /// Waits for a UDP bell ring (up to WAIT_MS) and drains queued datagrams.
-fn wait_bell(bell: *@import("../workers/bell.zig")) !void {
+fn wait_bell(bell: *@import("../subagent/bell.zig")) !void {
     var poll_fd = [1]c.pollfd{.{ .fd = bell.socket.handle, .events = c.POLL.IN, .revents = 0 }};
     if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) return error.Timeout;
     var buffer: [16]u8 = undefined;
@@ -531,8 +531,8 @@ fn handshake_and_exit(source: ExitSource) !void {
 
     // The project had no project.db: the runner's start made it, with the host's bell in it.
     {
-        const db_module = @import("../workers/db.zig");
-        const requests = @import("../workers/requests.zig");
+        const db_module = @import("../subagent/db.zig");
+        const requests = @import("../subagent/requests.zig");
         const store = @import("../store/store.zig");
         const db_path = try paths.project_file(gpa, .native, root, .project_db);
         defer gpa.free(db_path);
@@ -1366,7 +1366,7 @@ const WorkerModelInput = enum { session_file, one_shot, state_flag, worker_pick 
 
 const WorkerModelError = @import("safe_root").Error || project.Error || paths.Error ||
     session_module.OpenError || @import("../store/store.zig").OpenError ||
-    @import("../workers/db.zig").Error || @import("../providers/fake.zig").Server.ServeError ||
+    @import("../subagent/db.zig").Error || @import("../providers/fake.zig").Server.ServeError ||
     std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError || std.Io.Dir.ReadFileAllocError ||
     std.Io.Dir.RealPathFileAllocError || std.Io.net.Ip4Address.ParseError ||
     std.Io.net.IpAddress.ListenError || std.Thread.SpawnError || std.Io.ConcurrentError ||
@@ -1410,7 +1410,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     } });
     for ([_][]const u8{ home, state, temp }) |path| try std.Io.Dir.cwd().createDirPath(io, path);
     if (input == .one_shot) {
-        const git = @import("../workers/risk_review.zig").git;
+        const git = @import("../subagent/risk_review.zig").git;
         const config = try git(arena, io, root, &.{ "config", "core.hooksPath", "/dev/null" });
         try testing.expect(config != null);
         const commit = try git(arena, io, root, &.{
@@ -1588,7 +1588,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const project_db = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
     var db = try store.open(.project, project_db, .read_only, &refusal);
     defer db.close();
-    const runs = try @import("../workers/db.zig").run_load(db, arena, false);
+    const runs = try @import("../subagent/db.zig").run_load(db, arena, false);
     try testing.expectEqual(1, runs.len);
     try testing.expectEqualStrings("loopback/m-variant", runs[0].model);
     if (input == .one_shot) try testing.expect(runs[0].worktree);
@@ -1615,9 +1615,9 @@ fn expect_pick_restart(
 ) WorkerModelError!void {
     const fake = @import("../providers/fake.zig");
     const store = @import("../store/store.zig");
-    const requests = @import("../workers/requests.zig");
-    const db_module = @import("../workers/db.zig");
-    const Bell = @import("../workers/bell.zig");
+    const requests = @import("../subagent/requests.zig");
+    const db_module = @import("../subagent/db.zig");
+    const Bell = @import("../subagent/bell.zig");
     const io = testing.io;
     var buffer: [1024]u8 = undefined;
     _ = try result_of(try send_request(
@@ -3241,7 +3241,7 @@ fn worker_recovery(recorded: bool) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
-    const db_module = @import("../workers/db.zig");
+    const db_module = @import("../subagent/db.zig");
     const store = @import("../store/store.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3333,9 +3333,9 @@ fn worker_recovery(recorded: bool) !void {
     try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
 }
 
-fn expect_worker_recovery(db: @import("../workers/db.zig").Db, recovered: bool) !void {
+fn expect_worker_recovery(db: @import("../subagent/db.zig").Db, recovered: bool) !void {
     const gpa = testing.allocator;
-    const rows = try @import("../workers/db.zig").run_load(db, gpa, true);
+    const rows = try @import("../subagent/db.zig").run_load(db, gpa, true);
     defer {
         for (rows) |*row| row.deinit(gpa);
         gpa.free(rows);
@@ -3343,7 +3343,7 @@ fn expect_worker_recovery(db: @import("../workers/db.zig").Db, recovered: bool) 
     try testing.expectEqual(1, rows.len);
     try testing.expectEqual(.running, rows[0].state);
     try testing.expectEqual(@as(u32, if (recovered) 2 else 1), rows[0].attempts);
-    const cause = @import("../workers/run.zig").EndCause.host_restart;
+    const cause = @import("../subagent/run.zig").EndCause.host_restart;
     try testing.expectEqual(@intFromBool(recovered), rows[0].retries.counts[@backingInt(cause)]);
 }
 
@@ -3412,10 +3412,10 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     const gpa = testing.allocator;
     const io = testing.io;
     const store = @import("../store/store.zig");
-    const db_module = @import("../workers/db.zig");
-    const requests = @import("../workers/requests.zig");
-    const Bell = @import("../workers/bell.zig");
-    const Run = @import("../workers/run.zig").Run;
+    const db_module = @import("../subagent/db.zig");
+    const requests = @import("../subagent/requests.zig");
+    const Bell = @import("../subagent/bell.zig");
+    const Run = @import("../subagent/run.zig").Run;
 
     var random: [4]u8 = undefined;
     io.random(&random);
@@ -3634,10 +3634,10 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     const gpa = testing.allocator;
     const io = testing.io;
     const store = @import("../store/store.zig");
-    const db_module = @import("../workers/db.zig");
-    const requests = @import("../workers/requests.zig");
-    const Bell = @import("../workers/bell.zig");
-    const run_module = @import("../workers/run.zig");
+    const db_module = @import("../subagent/db.zig");
+    const requests = @import("../subagent/requests.zig");
+    const Bell = @import("../subagent/bell.zig");
+    const run_module = @import("../subagent/run.zig");
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4198,7 +4198,7 @@ fn git_ok(io: std.Io, root: []const u8, args: []const []const u8) !bool {
         .argv = argv[0 .. 3 + args.len],
         .stdout_limit = .limited(1 << 12),
         .stderr_limit = .limited(1 << 12),
-        .timeout = @import("../workers/prep.zig").git_deadline(io),
+        .timeout = @import("../subagent/prep.zig").git_deadline(io),
     });
     return result.term.success();
 }
@@ -4260,11 +4260,11 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     const gpa = testing.allocator;
     const io = testing.io;
     const store = @import("../store/store.zig");
-    const db_module = @import("../workers/db.zig");
-    const requests = @import("../workers/requests.zig");
-    const Bell = @import("../workers/bell.zig");
-    const Prep = @import("../workers/prep.zig");
-    const Run = @import("../workers/run.zig").Run;
+    const db_module = @import("../subagent/db.zig");
+    const requests = @import("../subagent/requests.zig");
+    const Bell = @import("../subagent/bell.zig");
+    const Prep = @import("../subagent/prep.zig");
+    const Run = @import("../subagent/run.zig").Run;
 
     var random: [4]u8 = undefined;
     io.random(&random);
@@ -5121,8 +5121,8 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         w2.close();
     }
     const store = @import("../store/store.zig");
-    const run_module = @import("../workers/run.zig");
-    const workers_db = @import("../workers/db.zig");
+    const run_module = @import("../subagent/run.zig");
+    const workers_db = @import("../subagent/db.zig");
     const wt_clean_dir = try paths.join(arena, .native, &.{ root, ".ymir", "local", "worktrees", "yw_clean1" });
     try std.Io.Dir.cwd().createDirPath(io, wt_clean_dir);
     {
@@ -5320,7 +5320,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     // 5b. x-ymir/workers/limits: two windows, as src/agent/workers_test.odin:489. A first
     // send writes only where no limits are yet; the last change wins.
     {
-        const limits_module = @import("../workers/limits.zig");
+        const limits_module = @import("../subagent/limits.zig");
         const project_db_path = try paths.project_file(arena, .native, root, .project_db);
         const pdb_z = try arena.dupeSentinel(u8, project_db_path, 0);
         const sends = [_]struct { []const u8, limits_module.Limits }{

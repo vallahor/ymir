@@ -1272,7 +1272,7 @@ const SteerTool = struct {
 test "running worker steer reaches the next provider request" {
     const Coordination = @import("../runner/coordination.zig");
     const NoteSources = @import("../runner/note_sources.zig");
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1344,7 +1344,7 @@ const NoticeTool = struct {
         _: *const std.atomic.Value(bool),
     ) tools_module.Result {
         const self: *NoticeTool = @ptrCast(@alignCast(context));
-        const worker_db = @import("../workers/db.zig");
+        const worker_db = @import("../subagent/db.zig");
         for ([_]worker_db.Mail{
             .{
                 .event_kind = .notice,
@@ -1378,7 +1378,7 @@ const NoticeTool = struct {
 test "busy session mail joins the next provider request; its calls stay unread" {
     const NoteSources = @import("../runner/note_sources.zig");
     const store = @import("../store/store.zig");
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1426,7 +1426,7 @@ test "busy session mail joins the next provider request; its calls stay unread" 
 test "busy worker mail joins the next provider request: its parent's first; calls stay unread" {
     const NoteSources = @import("../runner/note_sources.zig");
     const store = @import("../store/store.zig");
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1480,7 +1480,7 @@ test "busy worker mail joins the next provider request: its parent's first; call
 
 /// A tool whose run mails the parent `sup:s_1` the host's end notices of its worker.
 const EndNoticeTool = struct {
-    db: @import("../workers/db.zig").Db,
+    db: @import("../subagent/db.zig").Db,
 
     fn run(
         context: *anyopaque,
@@ -1488,7 +1488,7 @@ const EndNoticeTool = struct {
         _: tools_module.Call,
         _: *const std.atomic.Value(bool),
     ) tools_module.Result {
-        const worker_db = @import("../workers/db.zig");
+        const worker_db = @import("../subagent/db.zig");
         const self: *EndNoticeTool = @ptrCast(@alignCast(context));
         for ([_][]const u8{ NO_REPORT_NOTICE, COMPLETED_NOTICE }) |text| {
             _ = worker_db.mail_send(
@@ -1516,7 +1516,7 @@ const COMPLETED_NOTICE = "[ymir_worker completed] **worker** (runId `yw_1`, exit
 test "agent mail: a worker's end notices reach the busy parent's next request as one message" {
     const Coordination = @import("../runner/coordination.zig");
     const NoteSources = @import("../runner/note_sources.zig");
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -6116,7 +6116,7 @@ test "agent core: rewind keeps the exploration after a fold and sends the remind
     );
 }
 
-const rewind_planner = @import("../workers/planner.zig");
+const rewind_planner = @import("../subagent/planner.zig");
 
 fn open_rewind_plan(
     who: []const u8,
@@ -9207,7 +9207,7 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
 
 // reference: src/agent_core/mail_state_test.odin:109
 test "runner restart delivers a saved worker completion once to the parent provider" {
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11144,7 +11144,7 @@ test "agent credential rotation: required model credits end a Claude worker with
     h.native.config.credential_rotator = rot.rotator();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "continue" });
-    const end: @import("../workers/wire.zig").End = end: {
+    const end: @import("../subagent/wire.zig").End = end: {
         for (0..10_000) |_| {
             const seen = h.wake.snapshot();
             switch (agent.next() orelse return error.MissingRefusal) {
@@ -11163,7 +11163,7 @@ test "agent credential rotation: required model credits end a Claude worker with
     const typed = end.provider_end orelse return error.MissingProviderEnd;
     try testing.expectEqual(types.FailClass.permanent, typed.class);
     try testing.expectEqual(0, typed.tried);
-    const run = @import("../workers/run.zig");
+    const run = @import("../subagent/run.zig");
     try testing.expectEqual(run.EndCause.provider, end.cause());
     try testing.expectEqual(null, run.retry_delay_ms(end.cause(), 0));
     var other = end;
@@ -11414,7 +11414,7 @@ test "fold notice: off by default, fires once at threshold, rearms after fold" {
 
 test "keeper S9 A2: fold triages 3 said rows into 1 constraint, 1 request and 0 ack in order" {
     const NoteSources = @import("../runner/note_sources.zig");
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const store = @import("../store/store.zig");
 
     var tmp = testing.tmpDir(.{});
@@ -11522,7 +11522,7 @@ test "keeper S9 A2: fold triages 3 said rows into 1 constraint, 1 request and 0 
 
 test "keeper S9 A1: before_fold and N-row threshold triage keep original said rows linked" {
     const NoteSources = @import("../runner/note_sources.zig");
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const keeper = @import("keeper.zig");
     const store = @import("../store/store.zig");
 
@@ -11633,7 +11633,7 @@ test "keeper S9 A1: before_fold and N-row threshold triage keep original said ro
 test "keeper S9 cost: skipped rows do not repeat threshold call until a new said row arrives" {
     const NoteSources = @import("../runner/note_sources.zig");
     const store = @import("../store/store.zig");
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const keeper = @import("keeper.zig");
 
     var tmp = testing.tmpDir(.{});
@@ -11742,7 +11742,7 @@ test "keeper S9 cost: skipped rows do not repeat threshold call until a new said
 
 test "keeper S9 A3: keeper failures leave rows untriaged and fold continues" {
     const NoteSources = @import("../runner/note_sources.zig");
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const keeper = @import("keeper.zig");
     const store = @import("../store/store.zig");
 
@@ -11880,7 +11880,7 @@ test "keeper S9 A3: keeper failures leave rows untriaged and fold continues" {
 
 test "keeper S9 A4: keeper extracts exact verbatim substrings and never drops or alters said rows" {
     const NoteSources = @import("../runner/note_sources.zig");
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const keeper = @import("keeper.zig");
     const store = @import("../store/store.zig");
 

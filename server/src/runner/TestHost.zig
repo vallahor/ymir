@@ -3,11 +3,11 @@
 
 const std = @import("std");
 const testing = std.testing;
-const db_module = @import("../workers/db.zig");
-const Bell = @import("../workers/bell.zig");
-const requests = @import("../workers/requests.zig");
-const run_module = @import("../workers/run.zig");
-const Scheduler = @import("../workers/scheduler.zig");
+const db_module = @import("../subagent/db.zig");
+const Bell = @import("../subagent/bell.zig");
+const requests = @import("../subagent/requests.zig");
+const run_module = @import("../subagent/run.zig");
+const Scheduler = @import("../subagent/scheduler.zig");
 
 const TestHost = @This();
 

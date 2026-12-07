@@ -15,7 +15,7 @@ const test_options = @import("test_options");
 const Host = @import("../plugin/host.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const policy_layers = @import("../policy/layers.zig");
-const workers_db = @import("../workers/db.zig");
+const workers_db = @import("../subagent/db.zig");
 const BackendDriver = @import("backend_driver.zig");
 
 const SKIP = builtin.os.tag == .windows;

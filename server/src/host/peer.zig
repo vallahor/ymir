@@ -14,10 +14,10 @@ const project_module = @import("../platform/project.zig");
 const paths = @import("../platform/paths.zig");
 const session_module = @import("../session/session.zig");
 const sqlite = @import("../store/sqlite.zig");
-const db_module = @import("../workers/db.zig");
-const requests = @import("../workers/requests.zig");
-const Scheduler = @import("../workers/scheduler.zig");
-const Query = @import("../workers/query.zig");
+const db_module = @import("../subagent/db.zig");
+const requests = @import("../subagent/requests.zig");
+const Scheduler = @import("../subagent/scheduler.zig");
+const Query = @import("../subagent/query.zig");
 
 const ProjectLookup = union(enum) {
     found: u32,

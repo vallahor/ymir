@@ -74,7 +74,7 @@ fn check_path_or_name(
             if (!try env_secret(arena, arg)) return .{};
             var quoted: std.Io.Writer.Allocating = .init(arena);
             defer quoted.deinit();
-            @import("../workers/link.zig").quote_write(&quoted.writer, arg) catch
+            @import("../subagent/link.zig").quote_write(&quoted.writer, arg) catch
                 return error.OutOfMemory;
             return .{ .line = try arena.print(ENV_LINE, .{quoted.written()}) };
         },

@@ -899,7 +899,7 @@ test "merge plan: step filters include DET-3 schema field-list and text-literal 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
     const runner_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, workers_dir);

@@ -394,7 +394,7 @@ test "reference receivers: git and git_data on a real repository" {
         "[]",
     );
     // The reference appends to the agent's claims; here the caller's live run claims.
-    try @import("../workers/db.zig").run_put(
+    try @import("../subagent/db.zig").run_put(
         coordination.db,
         testing.allocator,
         &.{ .id = "yw_git", .parent = "sup:s_reference", .state = .running },
@@ -771,7 +771,7 @@ test "reference: read and grep admit an external session spill" {
 
 // reference: src/agent_core/tool_catalog_test.odin:14
 test "reference: native catalog checks model schemas and worker wait availability" {
-    const Role = @import("../workers/tools.zig").Role;
+    const Role = @import("../subagent/tools.zig").Role;
     for ([_]Role{ .main, .worker }) |role| {
         var project: ReferenceProject = undefined;
         try project.init(.auto);
@@ -2118,7 +2118,7 @@ test "ledger harness reference: worker stop needs no source" {
     const key = (try scout_tool.Watches.key(arena, project.harness.context.root, request)) orelse
         return error.MissingWatchKey;
     try watches.capture(key, start, false, "retained local data");
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const Agent = @import("agent.zig");
     const refusal: Agent.Gate = .{ .check_fn = struct {
         fn check(_: ?*anyopaque, _: Agent.ToolCall) Agent.GateResult {
@@ -2140,7 +2140,7 @@ test "ledger harness reference: worker stop needs no source" {
 
 // reference: src/agent_core/scout_clone_test.odin:15
 test "reference scout: clone evidence into a worker session" {
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
@@ -2238,7 +2238,7 @@ fn clone_evidence_id(body: []const u8) error{MissingEvidence}![]const u8 {
 
 // reference: src/agent_core/worker_scout_bounds_test.odin:109
 test "reference worker scout: receiver cannot see denied source" {
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     var project: ReferenceProject = undefined;
     try project.init(.read_only);
     defer project.deinit();
@@ -2285,7 +2285,7 @@ test "ledger harness reference: a fold keeps scout evidence still shown by a clo
     const prefix = "Evidence ";
     const start = std.mem.find(u8, result.text, prefix) orelse return error.MissingEvidence;
     const id = std.mem.sliceTo(result.text[start + prefix.len ..], ' ');
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const context: worker.Context = .{ .scout = &project.session.scout, .gate = .none };
     const bytes = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = id }}, .{});
     const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
@@ -2949,7 +2949,7 @@ test "ledger tools: default revert without a revert bit" {
 fn ledger_lua_coordination(
     project: *ReferenceProject,
     coordination: *Coordination,
-    role: @import("../workers/tools.zig").Role,
+    role: @import("../subagent/tools.zig").Role,
     id: []const u8,
     session: []const u8,
 ) !void {

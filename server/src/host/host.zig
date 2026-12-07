@@ -51,8 +51,8 @@ pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
 pub const gui_ops = @import("gui_ops.zig");
 const keep_awake = @import("keep_awake.zig");
-const Bell = @import("../workers/bell.zig");
-const Prep = @import("../workers/prep.zig");
+const Bell = @import("../subagent/bell.zig");
+const Prep = @import("../subagent/prep.zig");
 
 pub const Fd = c.fd_t;
 /// The value of a slot without a file: -1, or the invalid handle on Windows.

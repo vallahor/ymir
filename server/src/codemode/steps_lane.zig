@@ -6,7 +6,7 @@ const Io = std.Io;
 const checks_config = @import("checks_config.zig");
 const check_config = @import("../checks/config.zig");
 const test_report = @import("test_report.zig");
-const risk_review = @import("../workers/risk_review.zig");
+const risk_review = @import("../subagent/risk_review.zig");
 const failure_lines = @import("../harness/failure_lines.zig");
 const build_gate = @import("../harness/build_gate.zig");
 

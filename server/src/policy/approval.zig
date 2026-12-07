@@ -24,8 +24,8 @@ const check_module = @import("check.zig");
 const store = @import("../store/store.zig");
 const schema = @import("../store/schema.zig");
 const sqlite = @import("../store/sqlite.zig");
-const db_module = @import("../workers/db.zig");
-const run_module = @import("../workers/run.zig");
+const db_module = @import("../subagent/db.zig");
+const run_module = @import("../subagent/run.zig");
 const Clock = @import("../clock.zig").Clock;
 
 pub const Db = sqlite.Db;

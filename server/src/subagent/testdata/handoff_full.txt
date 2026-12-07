@@ -34,8 +34,8 @@ Git:
   ahead: 3 (behind 1)
   diff: 4 files, +120 -18
 Uncommitted files:
-  - server/src/workers/handoff.zig
-  - server/src/workers/resume_note.zig
+  - server/src/subagent/handoff.zig
+  - server/src/subagent/resume_note.zig
   (2 more)
 Last checks:
   - exit 0: zig build check

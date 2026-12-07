@@ -1,9 +1,9 @@
 //! Verify a named test at the merge base and at HEAD when history has no pair.
 const std = @import("std");
 const builtin = @import("builtin");
-const red_green = @import("../workers/red_green.zig");
-const git = @import("../workers/risk_review.zig").git;
-const git_facts = @import("../workers/git_facts.zig");
+const red_green = @import("../subagent/red_green.zig");
+const git = @import("../subagent/risk_review.zig").git;
+const git_facts = @import("../subagent/git_facts.zig");
 const checks = @import("../codemode/checks_config.zig");
 const parsers = @import("../codemode/lua_parsers.zig");
 const test_report = @import("../codemode/test_report.zig");

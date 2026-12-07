@@ -21,7 +21,7 @@ const value = @import("../lua/value.zig");
 const hint_module = @import("hint.zig");
 const regex_call = @import("../regex/call.zig");
 const harness_catalog = @import("../harness/catalog.zig");
-const route = @import("../workers/route.zig");
+const route = @import("../subagent/route.zig");
 
 /// The end of the check's error: nothing ran.
 pub const PRE_CHECK_NOTE = "no code ran: the check before the run found it";

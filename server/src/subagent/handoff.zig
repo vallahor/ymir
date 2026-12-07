@@ -1308,8 +1308,8 @@ test "workers handoff: renders full packet matching golden" {
             .diff_del = 18,
         },
         .uncommitted = &.{
-            "server/src/workers/handoff.zig",
-            "server/src/workers/resume_note.zig",
+            "server/src/subagent/handoff.zig",
+            "server/src/subagent/resume_note.zig",
         },
         .uncommitted_more = 2,
         .last_checks = &.{

@@ -13,19 +13,19 @@ const catalog_module = @import("../codemode/catalog.zig");
 const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
-const changes_module = @import("../workers/changes.zig");
-const db_module = @import("../workers/db.zig");
-const typed_wait = @import("../workers/typed_wait.zig");
+const changes_module = @import("../subagent/changes.zig");
+const db_module = @import("../subagent/db.zig");
+const typed_wait = @import("../subagent/typed_wait.zig");
 const NoteSources = @import("note_sources.zig");
-const Bell = @import("../workers/bell.zig");
-const Bus = @import("../workers/bus.zig");
-const requests = @import("../workers/requests.zig");
-const Coordinator = @import("../workers/tools.zig");
+const Bell = @import("../subagent/bell.zig");
+const Bus = @import("../subagent/bus.zig");
+const requests = @import("../subagent/requests.zig");
+const Coordinator = @import("../subagent/tools.zig");
 const db_read = @import("db_read.zig");
-const run_module = @import("../workers/run.zig");
-const route = @import("../workers/route.zig");
-const retained_tree = @import("../workers/retained_tree.zig");
-const planner = @import("../workers/planner.zig");
+const run_module = @import("../subagent/run.zig");
+const route = @import("../subagent/route.zig");
+const retained_tree = @import("../subagent/retained_tree.zig");
+const planner = @import("../subagent/planner.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
@@ -34,20 +34,20 @@ const profile = @import("../sandbox/profile.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const lesson_calls = @import("../lessons/calls.zig");
 const ask_card_module = @import("ask_card.zig");
-const backlog = @import("../workers/backlog.zig");
-const commitments = @import("../workers/commitments.zig");
-const risk_review = @import("../workers/risk_review.zig");
-const git_facts = @import("../workers/git_facts.zig");
-const result_module = @import("../workers/result.zig");
-const branch_ledger = @import("../workers/branch_ledger.zig");
-const created_paths = @import("../workers/created_paths.zig");
-const red_green = @import("../workers/red_green.zig");
-const Status = @import("../workers/status.zig");
-const limits_module = @import("../workers/limits.zig");
+const backlog = @import("../subagent/backlog.zig");
+const commitments = @import("../subagent/commitments.zig");
+const risk_review = @import("../subagent/risk_review.zig");
+const git_facts = @import("../subagent/git_facts.zig");
+const result_module = @import("../subagent/result.zig");
+const branch_ledger = @import("../subagent/branch_ledger.zig");
+const created_paths = @import("../subagent/created_paths.zig");
+const red_green = @import("../subagent/red_green.zig");
+const Status = @import("../subagent/status.zig");
+const limits_module = @import("../subagent/limits.zig");
 const red_green_run = @import("red_green_run.zig");
-const housekeeping = @import("../workers/housekeeping.zig");
-const lane_report_module = @import("../workers/lane_report.zig");
-const worker_query = @import("../workers/query.zig");
+const housekeeping = @import("../subagent/housekeeping.zig");
+const lane_report_module = @import("../subagent/lane_report.zig");
+const worker_query = @import("../subagent/query.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
 const policy_layers = @import("../policy/layers.zig");
@@ -57,12 +57,12 @@ const PolicyGate = @import("../policy/gate.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const builtin = @import("builtin");
 const Procs = @import("../harness/procs.zig");
-const worker_wire = @import("../workers/wire.zig");
+const worker_wire = @import("../subagent/wire.zig");
 const native_module = @import("../agent/agent.zig");
-const look_module = @import("../workers/look.zig");
-const link_module = @import("../workers/link.zig");
-const resume_note = @import("../workers/resume_note.zig");
-const handoff_module = @import("../workers/handoff.zig");
+const look_module = @import("../subagent/look.zig");
+const link_module = @import("../subagent/link.zig");
+const resume_note = @import("../subagent/resume_note.zig");
+const handoff_module = @import("../subagent/handoff.zig");
 const focus_age_text = @import("../agent/focus.zig").age_text;
 
 gpa: Allocator,
@@ -814,7 +814,7 @@ fn release_claims(
     return .{ .text = out.written() };
 }
 
-/// claim{paths, priority?}: claims each path for the caller (workers/bus.zig). A path that
+/// claim{paths, priority?}: claims each path for the caller (subagent/bus.zig). A path that
 /// another run holds waits in line: its line is "busy: P held by X; a mail comes when
 /// granted" and the outcome is busy; the other paths are granted. A relative path is under
 /// the caller's cwd, so claims in another worktree do not block. details:
@@ -1612,7 +1612,7 @@ fn subagent(
 }
 
 /// start{task, kind?, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a
-/// missing or unusable name is inferred (workers/worker_name.zig). details: {run, text}.
+/// missing or unusable name is inferred (subagent/worker_name.zig). details: {run, text}.
 fn start(
     coordination: *Coordination,
     arena: Allocator,
@@ -3484,7 +3484,7 @@ fn worker(
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
-    const worker_name = @import("../workers/worker_name.zig");
+    const worker_name = @import("../subagent/worker_name.zig");
     const new_name: ?[]const u8 = if (args.cancel or act_model) null else if (args.name) |given|
         try worker_name.standard(arena, given) orelse return .{
             .text = "worker name: give a short name with a letter or digit, at most 96 bytes",
@@ -7523,7 +7523,7 @@ fn branch_prune_list_result(
 }
 
 /// backlog{add=TEXT, kind?}, backlog{id=N, done=REF}, backlog{id=N, blocked=NEED}: the agent's
-/// part of the project's backlog (workers/backlog.zig).
+/// part of the project's backlog (subagent/backlog.zig).
 fn backlog_call(
     coordination: *Coordination,
     arena: Allocator,
@@ -10097,7 +10097,7 @@ fn native_workflow(
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 const workflow_runtime = @import("../workflow/runtime.zig");
-const subagent_module = @import("../workers/subagent.zig");
+const subagent_module = @import("../subagent/subagent.zig");
 
 const PathResolveError = std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError;
 
@@ -11468,7 +11468,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
     const arena = memory.allocator();
-    const wit = @import("../workers/risk_review.zig");
+    const wit = @import("../subagent/risk_review.zig");
     const tree = try git_facts.test_repo(arena, io, &tmp);
     const root = std.fs.path.dirname(tree).?;
     const merged = try std.fs.path.join(arena, &.{ root, "yw_merge" });
@@ -11629,7 +11629,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
 
 const testing = std.testing;
 const codemode = @import("../codemode/codemode.zig");
-const Scheduler = @import("../workers/scheduler.zig");
+const Scheduler = @import("../subagent/scheduler.zig");
 
 const Empty = struct {
     fn list(_: *anyopaque) []const catalog_module.Tool {
@@ -11699,7 +11699,7 @@ const TestHost = @import("TestHost.zig");
 /// Keep real jobs between phases so the test can inspect the committed row from the
 /// separate receiver connection and change ordinary Git, file or DB state.
 const RetainedFixture = struct {
-    const Cleaner = @import("../workers/cleanup.zig").Cleaner;
+    const Cleaner = @import("../subagent/cleanup.zig").Cleaner;
     const Pool = @import("../loop/pool.zig");
     const stdio = testing.io;
     const gpa = testing.allocator;
@@ -11830,7 +11830,7 @@ const RetainedFixture = struct {
     }
 
     fn git_line(arena: Allocator, root: []const u8, args: []const []const u8) ![]const u8 {
-        const git = @import("../workers/risk_review.zig").git;
+        const git = @import("../subagent/risk_review.zig").git;
         const result = (try git(arena, stdio, root, args)) orelse return error.GitFailed;
         return std.mem.trimEnd(u8, result, "\r\n");
     }
@@ -14870,7 +14870,7 @@ fn review_later(host: *TestHost, run: u32) void {
 
 fn review_later_steps(host: *TestHost, run: u32) !void {
     try testing.io.sleep(.fromMilliseconds(100), .awake);
-    const executor: @import("../workers/prep.zig").Executor = .{
+    const executor: @import("../subagent/prep.zig").Executor = .{
         .context = host,
         .submit_fn = TestHost.no_reads,
     };
@@ -16473,7 +16473,7 @@ test "query reference: oracle tree includes its own session and its main" {
     var fixture: QueryFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const Query = @import("../workers/query.zig");
+    const Query = @import("../subagent/query.zig");
     fixture.runner.coordinator.caller = .{
         .id = "sup:s_one",
         .session = "s_orc",
@@ -17755,7 +17755,7 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
     // Create a temp git repo and a worktree with 1 commit ahead of base.
     const nested = try git_facts.test_repo(arena, io, &tmp);
     const repo_root = std.fs.path.dirname(nested).?;
-    const base_sha_raw = (try @import("../workers/risk_review.zig").git(
+    const base_sha_raw = (try @import("../subagent/risk_review.zig").git(
         arena,
         io,
         repo_root,
@@ -17763,7 +17763,7 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
     )).?;
     const base_sha = std.mem.trim(u8, base_sha_raw, " \t\r\n");
     const wt_c = try arena.print("{s}/wt_c", .{repo_root});
-    _ = (try @import("../workers/risk_review.zig").git(
+    _ = (try @import("../subagent/risk_review.zig").git(
         arena,
         io,
         repo_root,
@@ -17773,14 +17773,19 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
         .sub_path = try arena.print("{s}/work.txt", .{wt_c}),
         .data = "work\n",
     });
-    _ = (try @import("../workers/risk_review.zig").git(arena, io, wt_c, &.{ "add", "work.txt" })).?;
-    _ = (try @import("../workers/risk_review.zig").git(
+    _ = (try @import("../subagent/risk_review.zig").git(
+        arena,
+        io,
+        wt_c,
+        &.{ "add", "work.txt" },
+    )).?;
+    _ = (try @import("../subagent/risk_review.zig").git(
         arena,
         io,
         wt_c,
         &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "work" },
     )).?;
-    const tip_sha_raw = (try @import("../workers/risk_review.zig").git(
+    const tip_sha_raw = (try @import("../subagent/risk_review.zig").git(
         arena,
         io,
         wt_c,

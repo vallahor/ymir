@@ -17,7 +17,7 @@ const rules = @import("rules.zig");
 const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
-const run_module = @import("../workers/run.zig");
+const run_module = @import("../subagent/run.zig");
 const secrets_module = @import("../platform/secrets.zig");
 const write_target = @import("../platform/write_target.zig");
 

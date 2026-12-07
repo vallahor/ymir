@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const backlog = @import("../workers/backlog.zig");
+const backlog = @import("../subagent/backlog.zig");
 
 /// Untriaged `said` row count that triggers keeper triage outside a fold.
 pub const TRIAGE_THRESHOLD: u32 = 5;

@@ -527,7 +527,7 @@ test "diff lint: texts section lists changed refusal literals with golden status
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, src_dir);
 
@@ -818,7 +818,7 @@ test "diff lint: golden inside test block of same file marks added literal updat
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, src_dir);
 

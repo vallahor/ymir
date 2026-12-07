@@ -4,13 +4,13 @@
 const std = @import("std");
 const testing = std.testing;
 const clock_module = @import("../clock.zig");
-const workers_db = @import("../workers/db.zig");
-const branch_ledger = @import("../workers/branch_ledger.zig");
-const run_module = @import("../workers/run.zig");
-const Scheduler = @import("../workers/scheduler.zig");
-const lifetime = @import("../workers/lifetime.zig");
-const requests = @import("../workers/requests.zig");
-const Coordinator = @import("../workers/tools.zig");
+const workers_db = @import("../subagent/db.zig");
+const branch_ledger = @import("../subagent/branch_ledger.zig");
+const run_module = @import("../subagent/run.zig");
+const Scheduler = @import("../subagent/scheduler.zig");
+const lifetime = @import("../subagent/lifetime.zig");
+const requests = @import("../subagent/requests.zig");
+const Coordinator = @import("../subagent/tools.zig");
 const store = @import("../store/store.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
@@ -1330,7 +1330,7 @@ test "workflow patch: golden texts for workflow tool, codemode helper, decide, p
 }
 
 test "workflow patch: leaves workflow_code unchanged when resume is refused" {
-    const cleanup_module = @import("../workers/cleanup.zig");
+    const cleanup_module = @import("../subagent/cleanup.zig");
     const Pool = @import("../loop/pool.zig");
 
     var rig = try Rig.init();

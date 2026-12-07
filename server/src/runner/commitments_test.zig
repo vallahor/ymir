@@ -8,7 +8,7 @@ const catalog_module = @import("../codemode/catalog.zig");
 const helpers = @import("../codemode/helpers.zig");
 const store = @import("../store/store.zig");
 const schema = @import("../store/schema.zig");
-const run_module = @import("../workers/run.zig");
+const run_module = @import("../subagent/run.zig");
 
 const Empty = struct {
     fn list(_: *anyopaque) []const catalog_module.Tool {

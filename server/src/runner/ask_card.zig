@@ -16,7 +16,7 @@ const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const ymir_db = @import("../store/ymir_db.zig");
-const backlog = @import("../workers/backlog.zig");
+const backlog = @import("../subagent/backlog.zig");
 const guard = @import("../sandbox/guard.zig");
 const home_secrets = @import("../platform/secrets.zig");
 

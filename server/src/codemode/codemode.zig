@@ -25,7 +25,7 @@ const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
 const support_json = @import("../lua/support/json.zig");
 const coordination_module = @import("../runner/coordination.zig");
-const subagent_module = @import("../workers/subagent.zig");
+const subagent_module = @import("../subagent/subagent.zig");
 const support_io = @import("../lua/support/io.zig");
 const io_lib = @import("../lua/io_lib.zig");
 const os_lib = @import("../lua/os_lib.zig");
@@ -63,7 +63,7 @@ const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
 const platform_paths = @import("../platform/paths.zig");
 const sqlite = @import("../store/sqlite.zig");
-const worker_db = @import("../workers/db.zig");
+const worker_db = @import("../subagent/db.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;

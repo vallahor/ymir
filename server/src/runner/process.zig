@@ -18,7 +18,7 @@ const claude_settings = @import("claude_settings.zig");
 const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const Native = @import("../agent/agent.zig");
-const created_paths = @import("../workers/created_paths.zig");
+const created_paths = @import("../subagent/created_paths.zig");
 const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -79,7 +79,7 @@ const store = @import("../store/store.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
-const start_scout = @import("../workers/start_scout.zig");
+const start_scout = @import("../subagent/start_scout.zig");
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
 const codemode_run = @import("../codemode/codemode.zig");
@@ -88,21 +88,21 @@ const tooling = @import("../codemode/tooling.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
-const worker_db = @import("../workers/db.zig");
-const worker_wire = @import("../workers/wire.zig");
-const limit_module = @import("../workers/limit.zig");
-const worker_run_module = @import("../workers/run.zig");
-const resume_note = @import("../workers/resume_note.zig");
+const worker_db = @import("../subagent/db.zig");
+const worker_wire = @import("../subagent/wire.zig");
+const limit_module = @import("../subagent/limit.zig");
+const worker_run_module = @import("../subagent/run.zig");
+const resume_note = @import("../subagent/resume_note.zig");
 const WorkerRun = worker_run_module.Run;
 const WorkerRole = worker_run_module.Role;
-const Status = @import("../workers/status.zig");
+const Status = @import("../subagent/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
 const AskCard = @import("ask_card.zig").Card;
 const GrantCard = @import("ask_card.zig").GrantCard;
 const oracle_seed = @import("oracle_seed.zig");
-const Coordinator = @import("../workers/tools.zig");
-const planner = @import("../workers/planner.zig");
+const Coordinator = @import("../subagent/tools.zig");
+const planner = @import("../subagent/planner.zig");
 const Focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
@@ -502,7 +502,7 @@ fn worker_start_notice(
     var targets: []const @import("../harness/explore.zig").Found = &.{};
     const evidence = try tool.worker_evidence(arena, brief, &targets, map.len > 0, &stop);
     const named = if (scout) |ctx|
-        try @import("../workers/named_code.zig").notice(arena, ctx, row.task, targets)
+        try @import("../subagent/named_code.zig").notice(arena, ctx, row.task, targets)
     else
         "";
     return join_worker_notice(arena, &.{ head, map, if (named.len > 0) named else evidence });
@@ -1846,8 +1846,8 @@ pub fn run(
         if (coordinated) try coordination.restore_saved_wait(&run_row);
         const first_prompt = try worker_prompt(arena, root, run_row, note);
         if (run_row.resume_text.len == 0) {
-            const start_context = @import("../workers/start_context.zig");
-            const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
+            const start_context = @import("../subagent/start_context.zig");
+            const git = try @import("../subagent/start_git.zig").notice(arena, io, launch);
             const lessons = try start_context.lessons(arena, run_row.lessons, if (coordinated) .{
                 .gpa = gpa,
                 .io = io,
@@ -5968,7 +5968,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
         .settings_file = "",
     };
     var system_clock: SystemClock = .init(io);
-    const RunRole = @import("../workers/run.zig").Role;
+    const RunRole = @import("../subagent/run.zig").Role;
     const cases = [_]struct { agent: RunRole, role: Coordinator.Role }{
         .{ .agent = .worker, .role = .worker },
         .{ .agent = .reviewer, .role = .reviewer },
@@ -6215,7 +6215,7 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const Scheduler = @import("../workers/scheduler.zig");
+    const Scheduler = @import("../subagent/scheduler.zig");
     const Server = @import("../providers/fake.zig").Server;
     const requests_per_turn: u32 = if (case.reply == null)
         0
@@ -6336,7 +6336,7 @@ const WorkerProviderRunners = struct {
 };
 
 fn test_worker_provider_turn(
-    scheduler: *@import("../workers/scheduler.zig"),
+    scheduler: *@import("../subagent/scheduler.zig"),
     index: u32,
     descriptor: *const descriptor_module.Descriptor,
     clock: *@import("../clock.zig").FakeClock,
@@ -8652,7 +8652,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, " ++
         "plan?:integer}} (structured=true); errors raise.\n";
     const signature_data: [2047 - signature_head.len]u8 = @splat('x');
-    const signature_context = try @import("../workers/start_context.zig").notice(arena, .{
+    const signature_context = try @import("../subagent/start_context.zig").notice(arena, .{
         .io = io,
         .cwd = root,
         .role = .reviewer,
@@ -8745,7 +8745,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     try test_git(arena, root, &.{ "add", "a.zig", "b.txt" });
     const commit = &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fixture" };
     try test_git(arena, root, commit);
-    const git = @import("../workers/risk_review.zig").git;
+    const git = @import("../subagent/risk_review.zig").git;
     const sha = try git(arena, io, root, &.{ "rev-parse", "HEAD" }) orelse return error.NoHead;
     const named_row: WorkerRun = .{ .id = "yw_named", .task = named_task };
     try tmp.dir.writeFile(io, .{ .sub_path = "root/b.txt", .data = "not committed\n" });
@@ -9149,7 +9149,7 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
-    const Actor = @import("../workers/actor.zig");
+    const Actor = @import("../subagent/actor.zig");
     const fake = @import("../providers/fake.zig");
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -9236,7 +9236,7 @@ test "runner process: first request gets receiver git; resumed request gets the 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const checkout = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const checkout = try @import("../subagent/git_facts.zig").test_repo(arena, io, &tmp);
     const root = std.fs.path.dirname(checkout).?;
     try tmp.dir.createDirPath(io, "repo/.ymir/local");
     try tmp.dir.writeFile(io, .{
@@ -9384,7 +9384,7 @@ test "runner process: first request gets receiver git; resumed request gets the 
         try arena.print("{s}/session.db", .{root}),
     };
 
-    const Actor = @import("../workers/actor.zig");
+    const Actor = @import("../subagent/actor.zig");
     var actor: Actor = .init(arena, .{});
     defer actor.deinit();
     var effects: Actor.Effects = .{};
@@ -9630,7 +9630,7 @@ test "runner process: a worker gets the grant note of a hidden path only when it
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const checkout = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const checkout = try @import("../subagent/git_facts.zig").test_repo(arena, io, &tmp);
     const root = std.fs.path.dirname(checkout).?;
     try tmp.dir.createDirPath(io, "repo/.ymir/local");
     // The hidden path: a dot entry of the home, outside the project, that only its owner
@@ -10493,9 +10493,9 @@ fn test_headless_claim(case: HeadlessClaimCase) !void {
 }
 
 const ClaimTestScheduler = struct {
-    const Scheduler = @import("../workers/scheduler.zig");
-    const Bell = @import("../workers/bell.zig");
-    const requests = @import("../workers/requests.zig");
+    const Scheduler = @import("../subagent/scheduler.zig");
+    const Bell = @import("../subagent/bell.zig");
+    const requests = @import("../subagent/requests.zig");
 
     bell: Bell,
     db: worker_db.Db,
@@ -10974,7 +10974,7 @@ test "wait review: the handling request delivers the named call before re-parkin
     const io = testing.io;
     const gpa = testing.allocator;
     const fake = @import("../providers/fake.zig");
-    const Scheduler = @import("../workers/scheduler.zig");
+    const Scheduler = @import("../subagent/scheduler.zig");
     var rig: CoordinationRig = undefined;
     rig.arena_state = .init(gpa);
     defer rig.arena_state.deinit();
@@ -14336,7 +14336,7 @@ fn expect_model_request(
         if (worker) {
             const row: WorkerRun = .{ .id = REQUEST_WORKER, .task = "Inspect the fixture file." };
             const brief = try worker_prompt(arena, root, row, "");
-            const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
+            const git = try @import("../subagent/start_git.zig").notice(arena, io, launch);
             const notice = try worker_start_notice(arena, brief, row, &catalog.codemode, null, git);
             try agent.send_notice(.{ .text = notice, .literal = true });
             try agent.prompt(.{ .text = brief });
@@ -16101,7 +16101,7 @@ test "runner process: worker starts with antigravity + effort and live-switches 
     );
 
     // Open project.db and admit a worker run with antigravity/gemini-4-neon + high effort.
-    const Scheduler = @import("../workers/scheduler.zig");
+    const Scheduler = @import("../subagent/scheduler.zig");
     const db_path = try paths.project_file(arena, paths.Os.native, root, .project_db);
     if (std.fs.path.dirname(db_path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
     const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
@@ -17462,7 +17462,7 @@ fn attach_backlog_project(
 test "runner process: backlog project wired after runner open reaches native fold ledger" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const session_module = @import("../backend/root.zig").session;
     var clock_state: @import("../clock.zig").FakeClock = .{};
     const clock = clock_state.clock();
@@ -17571,7 +17571,7 @@ test "runner process: backlog project wired after runner open reaches native fol
 test "runner process: backend driver wired with ledger carries open requests in handoff and fold" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const session_module = @import("../backend/root.zig").session;
     var clock_state: @import("../clock.zig").FakeClock = .{};
     const clock = clock_state.clock();
@@ -17699,7 +17699,7 @@ test "runner process: backend driver wired with ledger carries open requests in 
 test "user request S2 A4: user message with no helper call appears in next fold note ledger" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const agent_fold = @import("../agent/fold.zig");
     const backend_fold = @import("../backend/fold.zig");
     var clock_state: @import("../clock.zig").FakeClock = .{};
@@ -17779,8 +17779,8 @@ test "user request S2 A4: user message with no helper call appears in next fold 
 test "user request S2 A5: worker resume note and restart prompt hold ledger block after kill" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const Actor = @import("../workers/actor.zig");
-    const backlog = @import("../workers/backlog.zig");
+    const Actor = @import("../subagent/actor.zig");
+    const backlog = @import("../subagent/backlog.zig");
     var clock_state: @import("../clock.zig").FakeClock = .{};
     const clock = clock_state.clock();
 
@@ -17851,7 +17851,7 @@ fn resume_note_for_worker(
     const base_note = try resume_note.text(arena, io, run_row, log, ledger);
     const coord = coordination orelse return base_note;
     if (!coord.handoff_on_resume) return base_note;
-    return @import("../workers/handoff.zig").append_after_note(.{
+    return @import("../subagent/handoff.zig").append_after_note(.{
         .project = coord.db,
         .planner = coord.planner_db,
         .io = io,
@@ -17896,7 +17896,7 @@ test "runner process: resume note appends handoff packet only when handoff_on_re
         .resume_text = "continue work",
         .created_ms = 1000,
     };
-    try @import("../workers/db.zig").run_put(coord.db, gpa, &row, "s_phr", null);
+    try @import("../subagent/db.zig").run_put(coord.db, gpa, &row, "s_phr", null);
 
     const base_note = try resume_note.text(arena, io, &row, .none, "");
     const got_off = try resume_note_for_worker(arena, io, &row, .none, "", &coord);

@@ -37,7 +37,7 @@ const Area = struct {
 const AREAS = [_]Area{
     .{ .name = "server codemode", .folder = "server/src/codemode", .contracts = SERVER_TEXT },
     .{ .name = "harness", .folder = "server/src/harness", .contracts = SERVER_TEXT },
-    .{ .name = "workers", .folder = "server/src/workers", .contracts = SERVER_TEXT },
+    .{ .name = "workers", .folder = "server/src/subagent", .contracts = SERVER_TEXT },
     .{ .name = "runner text", .folder = "server/src/runner", .contracts = SERVER_TEXT },
     .{ .name = "policy", .folder = "server/src/policy" },
     .{ .name = "sandbox", .folder = "server/src/sandbox" },
@@ -104,14 +104,14 @@ pub const REVIEW_RULES = [_]ReviewRule{
     .{ .match = .exact, .path = "server/src/mcp/cli.zig", .class = .consent },
     .{ .match = .exact, .path = "server/src/host/plugin_settings.zig", .class = .consent },
     // Worktree cleanup, artifact deletion, retention and housekeeping.
-    .{ .match = .exact, .path = "server/src/workers/cleanup.zig", .class = .data_removal },
+    .{ .match = .exact, .path = "server/src/subagent/cleanup.zig", .class = .data_removal },
     .{
         .match = .exact,
-        .path = "server/src/workers/cleanup_artifacts.zig",
+        .path = "server/src/subagent/cleanup_artifacts.zig",
         .class = .data_removal,
     },
-    .{ .match = .exact, .path = "server/src/workers/retention.zig", .class = .data_removal },
-    .{ .match = .exact, .path = "server/src/workers/housekeeping.zig", .class = .data_removal },
+    .{ .match = .exact, .path = "server/src/subagent/retention.zig", .class = .data_removal },
+    .{ .match = .exact, .path = "server/src/subagent/housekeeping.zig", .class = .data_removal },
 };
 
 pub const ReviewReason = struct {
@@ -725,7 +725,7 @@ test "verify table: review field classifies all six review classes and clean pat
         "server/src/settings/trust.zig",
         "server/src/providers/credential_pool.zig",
         "server/src/plugin/consent.zig",
-        "server/src/workers/cleanup.zig",
+        "server/src/subagent/cleanup.zig",
     };
     const summary = try classify_paths(arena, &paths);
     try std.testing.expect(summary.required);
@@ -768,7 +768,7 @@ test "verify table: DET-1 schema field list and changed text literal add cross-f
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
     const runner_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, workers_dir);
@@ -876,7 +876,7 @@ test "verify table: --json includes extra_filters and merges them into filters" 
     const arena = arena_state.allocator();
     const areas = [_]JsonArea{.{
         .name = "workers",
-        .folder = "server/src/workers",
+        .folder = "server/src/subagent",
         .tests = 2,
         .filters = &.{"workers"},
         .contracts = &.{},

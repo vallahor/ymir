@@ -1795,7 +1795,7 @@ test "scout watch: selector refusal reaches each caller" {
     var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
     defer layer.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
     const reason = "composed scout watch=true is unsupported";
     for ([_][]const u8{ "symbol", "pattern" }) |field| {
@@ -1835,7 +1835,7 @@ test "scout watch: each receiver captures and refreshes once" {
     var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
     defer layer.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
     const args = "{\"path\":\"file.md\",\"json\":true,\"watch\":true}";
     const implicit = try fixture.scout.call(arena, "{\"depth\":1}", false);
@@ -2015,7 +2015,7 @@ test "scout watch: pending worker recipe stops the watch" {
     const started = try fixture.scout.call(arena, "{\"path\":\"src\",\"watch\":true}", false);
     try testing.expect(!started.failed);
     try testing.expectEqual(1, watches.count);
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const result = try worker.receive_bounded(
         arena,
         .{ .scout = &fixture.scout, .gate = .none },
@@ -2043,7 +2043,7 @@ test "scout watch: do not capture omitted worker output" {
     var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
     defer watches.clear();
     fixture.scout.watches = &watches;
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
     const recipes = try std.json.parseFromSliceLeaky(
         Value,
@@ -2227,7 +2227,7 @@ test "scout watch: watch registration has bounds and a canonical stop" {
             return .{ .deny = "scout refused" };
         }
     }.check };
-    const worker = @import("../workers/start_scout.zig");
+    const worker = @import("../subagent/start_scout.zig");
     const stop = "[{\"recipe\":{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}}]";
     const context: worker.Context = .{ .scout = &fixture.scout, .gate = denied };
     _ = try worker.receive_bounded(arena, context, stop, "", 0);
@@ -4239,7 +4239,7 @@ test "scout query: expired handles survive in recall and clone" {
     try expect_contains(old.text, "Expired: ");
     try expect_contains(old.text, rerun);
 
-    const handoff = @import("../workers/start_scout.zig");
+    const handoff = @import("../subagent/start_scout.zig");
     const selection = try arena.print("[{{\"clone\":{f}}}]", .{std.json.fmt(id, .{})});
     const seeds = try decode_packet(arena, selection);
     const seed = try handoff.prepare(

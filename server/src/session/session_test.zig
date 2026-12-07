@@ -12,8 +12,8 @@ const project = @import("../platform/project.zig");
 const files = @import("../settings/files.zig");
 const settings_table = @import("../settings/table.zig");
 const frame = @import("../wire/frame.zig");
-const worker_db = @import("../workers/db.zig");
-const Run = @import("../workers/run.zig").Run;
+const worker_db = @import("../subagent/db.zig");
+const Run = @import("../subagent/run.zig").Run;
 
 const TestDir = struct {
     tmp: testing.TmpDir,

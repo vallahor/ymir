@@ -13,7 +13,7 @@ bytes_out: u64,
 pub const Tool = union(enum) {
     builtin: @import("../harness/catalog.zig").Kind,
     helper: @import("helpers.zig").Helper,
-    worker: @import("../workers/tools.zig").Name,
+    worker: @import("../subagent/tools.zig").Name,
     native: enum { skill, lsp, git_state, test_run, checkpoint, rewind },
     scout,
     mcp,

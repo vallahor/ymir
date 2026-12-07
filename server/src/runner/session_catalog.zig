@@ -1542,7 +1542,7 @@ test "session catalog: each catalog layer marks its call ids with its own bit" {
         PLUGIN_BIT,
         lsp_tool.LSP_BIT,
         CheckCatalog.CHECK_BIT,
-        @import("../workers/tools.zig").COORD_BIT,
+        @import("../subagent/tools.zig").COORD_BIT,
     };
     var seen: u32 = 0;
     for (bits) |bit| {

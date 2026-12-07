@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 const search = @import("search.zig");
 const sqlite = @import("../store/sqlite.zig");
 const project = @import("../platform/project.zig");
-const planner = @import("../workers/planner.zig");
+const planner = @import("../subagent/planner.zig");
 
 const Db = sqlite.Db;
 const Index = search.Index;

@@ -16,7 +16,7 @@ const FakeClock = @import("../clock.zig").FakeClock;
 const highlight = @import("../syntax/highlight.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
-const limit_module = @import("../workers/limit.zig");
+const limit_module = @import("../subagent/limit.zig");
 const Procs = @import("../harness/procs.zig");
 const Searcher = @import("../search/backends.zig");
 const codec = @import("../wire/codec.zig");
@@ -206,7 +206,7 @@ fn run_turn(runner: *Runner) !void {
 
 test "ymir-run continuation sends only the next authorized ready step" {
     const Coordination = @import("coordination.zig");
-    const planner = @import("../workers/planner.zig");
+    const planner = @import("../subagent/planner.zig");
     const gpa = testing.allocator;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1108,7 +1108,7 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
         .actions = &.{"exec make all"},
         .chain = &.{"yw_a"},
     };
-    try @import("../workers/db.zig").run_put(
+    try @import("../subagent/db.zig").run_put(
         runner.project_db,
         testing.allocator,
         &.{ .id = "yw_a", .parent = "sup:s_1", .state = .running },
@@ -1147,7 +1147,7 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
 /// workers mid, builder and sib. `cards` reads the cards from the wire.
 const QueueTop = struct {
     const approval_module = @import("../policy/approval.zig");
-    const workers_db = @import("../workers/db.zig");
+    const workers_db = @import("../subagent/db.zig");
 
     fixture: *Fixture,
     gate: PolicyGate,
@@ -7147,7 +7147,7 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
 
 // reference: src/agent_core/queue_test.odin:555
 test "runner mail: an idle main takes its mail into a turn; a busy main's watch leaves it" {
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
@@ -7249,7 +7249,7 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
 // reference: src/agent_core/agent_core.odin:849 (notice_message: held mail is a notice);
 //   audit 1202 M10 showed it as a user prompt.
 test "runner mail: the turn of an idle main's mail stores it as a notice, not a prompt" {
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
@@ -7278,7 +7278,7 @@ const CONTINUE_LINE = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/start\",\
 // src/agent_core/workers.odin:1407).
 // reference: src/agent_core/continuation_test.odin:351
 test "runner mail: mail held at the open waits for Continue; later mail starts turns" {
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
@@ -7346,7 +7346,7 @@ test "runner mail: mail held at the open waits for Continue; later mail starts t
 // no prompt case. The reference's begin ends the hold for a user prompt, steer or follow-up
 // (src/agent_core/agent_core.odin:1419).
 test "runner mail: a user prompt ends the hold" {
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
@@ -7369,7 +7369,7 @@ test "runner mail: a user prompt ends the hold" {
 // reference: src/agent_core/oracle_test.odin:21
 test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
     const gpa = testing.allocator;
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const transcript = @import("../agent/transcript.zig");
     const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
@@ -7681,7 +7681,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
 // no reference test: git grep -inE 'seed.*(remove|delet)' a0301b53d -- '*_test.odin'
 test "runner oracle: a new ask removes the seed of the ask before it; the close removes the last one" {
     const gpa = testing.allocator;
-    const worker_db = @import("../workers/db.zig");
+    const worker_db = @import("../subagent/db.zig");
     const transcript = @import("../agent/transcript.zig");
     const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
@@ -9408,7 +9408,7 @@ fn record_read_worker(fixture: *Fixture, runner: *Runner) !void {
     });
     const path = try std.fs.path.join(testing.allocator, &.{ fixture.root, folder });
     defer testing.allocator.free(path);
-    try @import("../workers/db.zig").run_put(runner.project_db, testing.allocator, &.{
+    try @import("../subagent/db.zig").run_put(runner.project_db, testing.allocator, &.{
         .id = "yw_read",
         .task = "read notes",
         .name = "reader",
@@ -9655,8 +9655,8 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     defer runner.close();
 
     // Insert worker rows (own worktree, shared cwd, and removed worktree) in project.db.
-    const run_module = @import("../workers/run.zig");
-    const workers_db = @import("../workers/db.zig");
+    const run_module = @import("../subagent/run.zig");
+    const workers_db = @import("../subagent/db.zig");
     const r_own: run_module.Run = .{
         .id = "yw_diff1",
         .name = "w1",
@@ -9996,7 +9996,7 @@ fn open_test_planner(
 }
 
 test "user request S2 A1: host prompt captures user message as verbatim said row" {
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
@@ -10031,7 +10031,7 @@ test "user request S2 A1: host prompt captures user message as verbatim said row
 }
 
 test "user request S2 A2: user steer during a turn is captured as a said row" {
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
@@ -10062,7 +10062,7 @@ test "user request S2 A2: user steer during a turn is captured as a said row" {
 }
 
 test "user request S2 A3: worker session user message lands with worker run and session" {
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
@@ -10089,7 +10089,7 @@ test "user request S2 A3: worker session user message lands with worker run and 
 }
 
 test "user request S2 A5: main session restart prompt holds ledger block after runner kill" {
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
@@ -10126,7 +10126,7 @@ test "user request S2 A5: main session restart prompt holds ledger block after r
 }
 
 test "user request S2 A6: reopen db keeps >4KiB said row whole while block line is cut" {
-    const backlog = @import("../workers/backlog.zig");
+    const backlog = @import("../subagent/backlog.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
@@ -10181,8 +10181,8 @@ test "user request S2 A6: reopen db keeps >4KiB said row whole while block line 
 }
 
 test "user request S2 A7: ymir-made user rows are not captured as said" {
-    const backlog = @import("../workers/backlog.zig");
-    const worker_db = @import("../workers/db.zig");
+    const backlog = @import("../subagent/backlog.zig");
+    const worker_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
