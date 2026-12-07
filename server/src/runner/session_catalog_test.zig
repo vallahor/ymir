@@ -1450,8 +1450,8 @@ test "codemode reference: unknown helper fields" {
         " paths')\n" ++
         "\t\tbad(region, {path='a.txt', line=1}, 'region: unknown field bogus; " ++
         "fields: path, line, region')\n" ++
-        "\t\tbad(wait_mail, {seconds=0}, 'wait_mail: unknown field bogus; field" ++
-        "s: seconds, call, timeout')\n" ++
+        "\t\tbad(wait, {mail=true, seconds=0}, 'wait: unknown field bogus; field" ++
+        "s: ids, mail, seconds, call, timeout')\n" ++
         "\t\tbad(tools.skill, {load='x'}, 'skill: unknown field bogus; fields: " ++
         "load, drop, select, deselect')\n" ++
         "\t\treturn 'unknown fields refused'\n" ++
@@ -2843,7 +2843,7 @@ const NATIVE_CONTRACT_SCRIPT =
     "il or db.required==json.null, 'db: its required list is an expression:" ++
     " unknown')\nassert(contract('scout').returns[2].required[1]=='queries' " ++
     "and not contract('scout').returns[2].unknown and contract('lessons').a" ++
-    "rgs.lenient)\nassert(contract('wait_mail').returns[1].unknown)\nassert(n" ++
+    "rgs.lenient)\nassert(contract('wait').returns[1].unknown)\nassert(n" ++
     "ot pcall(contract, 'no_such_tool'))\nassert(signature('tools.read'):fin" ++
     "d('contract(\"tools.read\")', 1, true) and signature('tests'):find('cont" ++
     "ract(\"tests\")', 1, true))\n-- the library root form: in the path tools'" ++

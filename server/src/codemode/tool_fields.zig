@@ -55,10 +55,10 @@ const BEHAVIOR = [_][]const u8{
 };
 
 /// The tools whose intent is fixed before the field check.
-pub const Intent = enum { worker, msg, plan, claim };
+pub const Intent = enum { msg, plan, claim };
 
 /// The call options every tool takes besides its schema fields.
-const CallOption = enum { expect, always };
+pub const CallOption = enum { expect, always };
 
 /// What the check gives the call: the note for the result text ("": none) and the fields
 /// the call does not send.
@@ -221,9 +221,14 @@ fn positional(ev: *Eval, t: TableId, schema: helpers.SchemaFields) LuaFailure!vo
     try value.raw_set(&ev.o, ev.arena, t, one, NIL);
 }
 
+/// Parse a call option (expect, always): a key every call takes besides its fields.
+pub fn parse_option(key: []const u8) ?CallOption {
+    return std.meta.stringToEnum(CallOption, key);
+}
+
 /// A call option (expect, always): a key every call takes besides its fields.
 pub fn is_option(key: []const u8) bool {
-    return std.meta.stringToEnum(CallOption, key) != null;
+    return parse_option(key) != null;
 }
 
 /// The fixes into the script's table: a field gone is removed; a moved or made field is set.
@@ -459,33 +464,6 @@ fn intent(
                 try text_value(ev, "claim"),
                 "",
             );
-        },
-        .worker => {
-            if (f.present("arg") and !f.present("id")) f.move("id", "arg");
-            const resume_like = is_str(ev, f, "action", "steer") or is_str(
-                ev,
-                f,
-                "action",
-                "resume",
-            );
-            if (resume_like and (!f.present("text") or is_str(ev, f, "text", ""))) {
-                const alt = first_truthy(f, &.{ "message", "msg", "task" });
-                if (alt.kind == .string and value.as_str(&ev.o, alt).len > 0) {
-                    f.set("text", alt, "");
-                    for ([_][]const u8{ "message", "msg", "task" }) |k| f.remove(k);
-                } else {
-                    const act = try val_text(ev, f.get("action"));
-                    const id = first_truthy(f, &.{"id"});
-                    try problems.append(
-                        arena,
-                        try arena.print(
-                            "{s} needs text: tools.worker{{action=\"{s}\", id={s}, text=\"what " ++
-                                "to do now\"}}",
-                            .{ act, act, if (truth(id)) try val_text(ev, id) else "ID" },
-                        ),
-                    );
-                }
-            }
         },
         .msg => {
             if (!f.present("to") or is_str(ev, f, "to", "")) {

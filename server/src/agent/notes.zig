@@ -175,7 +175,7 @@ pub const PATTERN_TEXT = std.EnumArray(Pattern, []const u8).init(.{
         "local ok,o=check{paths={p}}",
     .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok " ++
         "and tools.bash{command=\"<test>\"} or o)",
-    .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in one " ++
+    .send_wait = "hint: only when blocked or asked to wait: send then subagent.wait in one " ++
         "codemode script; main delegates and stays available",
     .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
         "tools.edit{path=p,...}; check{paths={p}}",
@@ -470,8 +470,9 @@ pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Er
 }
 
 /// The pointer of a refused or ended shell sleep: the codemode waits that end at once.
-pub const SLEEP_POINTER = "use the codemode helpers wait_workers{ids={...}, seconds=N} or " ++
-    "wait_mail(seconds) instead of a shell sleep: they end when a worker ends or mail comes.";
+pub const SLEEP_POINTER = "use the codemode helpers subagent.wait{ids={...}, seconds=N} or " ++
+    "wait{mail=true, seconds=N} instead of a shell sleep: " ++
+    "they end when a worker ends or mail comes.";
 /// The refusal of a command that only sleeps SLEEP_POLL_MIN_S or longer.
 pub const SLEEP_REFUSAL = "sleep refused: " ++ SLEEP_POINTER;
 /// The longest sleep that the note sources wait for; a longer one waits this long.
@@ -572,7 +573,7 @@ test "codemode reference: each direct call pattern hints once" {
             "local ok,o=check{paths={p}}",
         .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; " ++
             "text(ok and tools.bash{command=\"<test>\"} or o)",
-        .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in one " ++
+        .send_wait = "hint: only when blocked or asked to wait: send then subagent.wait in one " ++
             "codemode script; main delegates and stays available",
         .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
             "tools.edit{path=p,...}; check{paths={p}}",
@@ -895,7 +896,7 @@ test "reference contract: pattern hints once per pattern" {
             "ok,o=check{paths={p}}",
         .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; " ++
             "text(ok and tools.bash{command=\"<test>\"} or o)",
-        .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in " ++
+        .send_wait = "hint: only when blocked or asked to wait: send then subagent.wait in " ++
             "one codemode script; main delegates and stays available",
         .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
             "tools.edit{path=p,...}; check{paths={p}}",

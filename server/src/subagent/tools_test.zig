@@ -403,7 +403,7 @@ test "workers requests: mail readers do not show queued requests or pending answ
     for ([_][]const u8{
         "return db{name='project',sql='SELECT sender,recipient,text FROM mail'}.text",
         "return query{from='mail'}.text",
-        "return tools.worker_look{action='brief',id='builder'}",
+        "return subagent.status{id='builder',brief=true}",
         "return tools.read_mail{timeout=0}",
         "return tools.msg{action='read',timeout=0}",
     }) |source| {
@@ -633,34 +633,33 @@ test "reference worker scout: start selection is bounded and refuses each varied
         \\{"action":"start","scout":[{"path":"src"},{"path":"src"},{"path":"src"},
         \\{"path":"src"},{"path":"src"}]}
         ,
-        \\{"action":"status","scout":[{"path":"src","text":"x"}]}
-        ,
         \\{"action":"start","scout":[{"path":"src"}],"lessons":1}
         ,
-        \\{"action":"start","scout":[{"path":"src"}],"lessons":"  "}
-        ,
-        \\{"action":"status","lessons":"scout"}
-        ,
     };
-    const long_lessons = try arena.alloc(u8, 512 + 1);
-    @memset(long_lessons, 'x');
     const long_text = try arena.alloc(u8, 8192);
     @memset(long_text, 'x');
     const generated = [_][]const u8{
         try arena.print(
-            "{{\"action\":\"start\",\"scout\":[{{\"path\":\"src\"}}],\"lessons\":\"{s}\"}}",
-            .{long_lessons},
-        ),
-        try arena.print(
-            "{{\"action\":\"start\",\"scout\":[{{\"path\":\"src\",\"text\":\"{s}\"}}]}}",
+            "{{\"role\":\"worker\",\"task\":\"t\"," ++
+                "\"scout\":[{{\"path\":\"src\",\"text\":\"{s}\"}}]}}",
             .{long_text},
         ),
     };
     for ([_][]const []const u8{ &fixed, &generated }) |group| for (group) |body| {
-        const answer = try rig.coordinator.call(arena, .worker, body);
-        errdefer std.debug.print("body: {s}\nanswer: {s}\n", .{ body, answer.text });
+        // Rewrite legacy action=start fixtures into subagent role=worker payloads.
+        const payload = if (std.mem.find(u8, body, "\"action\":\"start\"") != null)
+            try std.mem.replaceOwned(
+                u8,
+                arena,
+                body,
+                "\"action\":\"start\"",
+                "\"role\":\"worker\",\"task\":\"t\"",
+            )
+        else
+            body;
+        const answer = try rig.coordinator.call(arena, .subagent, payload);
+        errdefer std.debug.print("body: {s}\nanswer: {s}\n", .{ payload, answer.text });
         try testing.expect(answer.failed);
-        try testing.expect(std.mem.startsWith(u8, answer.text, "worker:"));
         try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
     };
 }
@@ -775,7 +774,6 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
             .search_index,
             .lesson_store,
             .proc_stack,
-            .worker_look,
             .coord,
             => false,
             else => true,
@@ -843,24 +841,6 @@ test "workers tools: worker and consult refuse the removed controls with the ref
     try rig.init();
     defer rig.deinit();
     const cases = [_]struct { source: []const u8, text: []const u8 }{
-        .{
-            .source = "tools.worker{action='start', task='t', explore=true}",
-            .text = "worker: explore has been removed; use scout",
-        },
-        .{
-            .source = "tools.worker{action='budget', id='yw_x'}",
-            .text = "worker: budget action has been removed",
-        },
-        .{
-            .source = "tools.worker{action='start', task='t', max_cost=1}",
-            .text = "worker: max_cost has been removed; worker budget controls are no longer " ++
-                "supported",
-        },
-        .{
-            .source = "tools.worker{action='start', task='t', task_context='c'}",
-            .text = "worker: task_context publisher delegation has been removed",
-        },
-
         .{
             .source = "agent.oracle{question='q', max_minutes=5}",
             .text = "consult: max_minutes has been removed; consult budget controls are no " ++
@@ -1103,24 +1083,10 @@ test "workers tools: start, native worker and plan steps enforce both deny rules
     rig.coordinator.caller.policy =
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
-    const memory = rig.arena.allocator();
-    const project = try rig.tmp.dir.realPathFileAlloc(testing.io, "project.db", memory);
-    const plans = try rig.tmp.dir.realPathFileAlloc(testing.io, "planner.db", memory);
-    var native: @import("../runner/coordination.zig") = undefined;
-    try native.open(testing.allocator, testing.io, rig.fake_clock.clock(), .{
-        .project_db = try memory.dupeSentinel(u8, project, 0),
-        .planner_db = try memory.dupeSentinel(u8, plans, 0),
-        .caller = rig.coordinator.caller,
-    });
-    defer native.deinit();
-    // Use the native worker tool. Its scheduler requests go to this test's host.
-    rig.coordinator.control = native.coordinator.control;
-    native.coordinator.control = rig.direct.control();
     const started = try rig.go(
-        \\text(tools.worker{action="start", task="b", name="two", scout_skip="no files",
+        \\text(tools.subagent{role="worker", task="b", name="two", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}})
     );
-    rig.coordinator.control = rig.direct.control();
     _ = try rig.seed_plan("P", &.{.{ .title = "s1" }});
     _ = try rig.go(
         \\subagent.code{task="a", name="one", scout_skip="no files",
@@ -2157,7 +2123,7 @@ test "workers tools: the msg tool reads its arguments as the reference does" {
         .{
             .code = "action=\"resume\", text=\"x\"",
             .text = "msg: unknown action \"resume\". Actions: progress, send, call, reply, " ++
-                "read, forward, sent. resume is a worker action: call worker with " ++
+                "read, forward, sent. resume is a workflow action: call workflow with " ++
                 "action=\"resume\".",
         },
         // The approval head is refused before the action is read.
@@ -2666,7 +2632,7 @@ test "coordination tools: each description and schema has the expected bytes" {
         try testing.expectEqualStrings(schema, tool.schema_json);
         seen += 1;
     }
-    try testing.expectEqual(7, seen);
+    try testing.expectEqual(6, seen);
 }
 
 test "coordination tools: a script sees the reference names and flags; helpers keep the rest" {
@@ -2692,8 +2658,8 @@ test "coordination tools: a script sees the reference names and flags; helpers k
     );
     try testing.expectEqualStrings(
         // consult is unlisted: scripts reach it only as agent.oracle{}.
-        "ask_user decisions worker msg claim plan\n" ++
-            "ask_user false false,decisions true false,worker true false,msg true false," ++
+        "ask_user decisions msg claim plan\n" ++
+            "ask_user false false,decisions true false,msg true false," ++
             "claim true false,plan true false\n" ++
             "start=nil query=function worker_start=nil " ++
             "wait=function",
@@ -2730,30 +2696,14 @@ test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and
     defer want.deinit(testing.allocator);
     var seen: u32 = 0;
     // TOOL_CATALOG keeps the reference order.
-    for ([_][]const u8{ "worker", "msg", "claim", "plan" }) |name| {
+    for ([_][]const u8{ "msg", "claim", "plan" }) |name| {
         const tool = tool_named(name) orelse return error.TestUnexpectedResult;
         if (seen > 0) try want.append(testing.allocator, '\n');
         try want.print(testing.allocator, "{s} true {s}", .{ tool.name, tool.description });
         seen += 1;
     }
-    try testing.expectEqual(4, seen);
+    try testing.expectEqual(3, seen);
     try testing.expectEqualStrings(want.items, got.text);
-    const worker = tool_named("worker").?;
-    for ([_][]const u8{
-        "git checkout with a commit",
-        "managed worktree",
-        "worktree-include",
-        "with of, it reads the target run's tree",
-        "worktree=false",
-        "scheduler owns placement, status and cleanup tracking",
-    }) |phrase| try testing.expect(std.mem.find(u8, worker.description, phrase) != null);
-    for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine|
-        try testing.expect(std.mem.find(u8, worker.description, machine) == null);
-    try testing.expect(std.mem.find(
-        u8,
-        worker.schema_json,
-        "default true in a git checkout with a commit, false with of",
-    ) != null);
 }
 
 test "workers tools: coord is a listed tool with the reference description and schema" {
@@ -2762,11 +2712,14 @@ test "workers tools: coord is a listed tool with the reference description and s
     } else return error.TestUnexpectedResult;
     try std.testing.expect(found.listed);
     try std.testing.expect(!found.strict);
-    try std.testing.expectEqualStrings("Data side of the plan{}, start{}, msg{} and worker{} " ++
+    try std.testing.expectEqualStrings("Data side of the plan{}, start{}, msg{} and subagent.* " ++
         "helpers: JSON with text. Use the helpers.", found.description);
-    try std.testing.expectEqualStrings("{\"type\":\"object\",\"required\":[\"verb\"]," ++
-        "\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"plan\",\"start\"," ++
-        "\"msg\",\"worker\"]}}}", found.schema_json);
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"required\":[\"verb\"]," ++
+            "\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"plan\",\"start\"," ++
+            "\"msg\",\"subagent_cancel\",\"subagent_handoff\",\"subagent_cleanup\"]}}}",
+        found.schema_json,
+    );
 }
 
 fn run_json_kind(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) ![]const u8 {

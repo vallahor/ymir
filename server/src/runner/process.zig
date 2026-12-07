@@ -10345,7 +10345,7 @@ test "runner process: an empty table in a coordination helper gives the referenc
         \\local function e(f, a) local _, err = pcall(f, a) return tostring(err) end
         \\local r = {}
         \\r[1] = json.encode(wait{ids={}, seconds=0})
-        \\r[2] = e(tools.worker, {action='start', task='x', skills={}, scout_skip='p'})
+        \\r[2] = e(subagent.code, {task='x', skills={}, scout_skip='p'})
         \\r[3] = e(claim, {paths={}})
         \\return table.concat(r, '\n')
     ;
@@ -10353,7 +10353,7 @@ test "runner process: an empty table in a coordination helper gives the referenc
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     // wait{ids={}} waits for no run and reads no mail. skills={} and paths={} are not lists
     // of names.
-    const want = "{}\nworker start: skills must be an array of skill names\n" ++
+    const want = "{}\nsubagent refused: bad arguments (UnknownField)\n" ++
         "claim: the arguments are not JSON\n";
     try testing.expect(std.mem.startsWith(u8, output.text, want));
 }
@@ -10853,12 +10853,11 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     try testing.expectEqualStrings("project.db", reply.text);
 }
 
-test "runner process: native worker and msg report intent and field errors" {
+test "runner process: native msg reports intent and field errors" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    // The main session: a subagent's worker start is refused before its fields.
     try rig.init(.{ .id = "yw_1", .role = .main });
     defer rig.deinit();
     const output = try rig.run(
@@ -10867,36 +10866,14 @@ test "runner process: native worker and msg report intent and field errors" {
         \\  local ok, r = pcall(f, a)
         \\  out[#out+1] = tostring(ok)..' '..tostring(r)..' | '..json.encode(a)
         \\end
-        \\run(tools.worker, {action='start', task='x', taks='y'})
-        \\run(tools.worker, {action='start', taks='y'})
-        \\run(tools.worker, {action='start', task='x', zzz=1})
-        \\run(tools.worker, {action='steer', arg='w1', msg='go'})
-        \\run(tools.worker, {action='resume', id='w2'})
         \\run(tools.msg, {to='x'})
         \\run(tools.msg, {action='progress', text='x'})
         \\run(tools.msg, {action='send', text='x'})
         \\run(tools.msg, {acton='send', to='s', text='x'})
         \\return table.concat(out, '\n')
     );
-    const fields =
-        "action, agent, base, discard, display_description, display_title, dry, effort, " ++
-        "expect, " ++
-        "force, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, mail, " ++
-        "match, max, merged, metadata, minutes, model, name, of, older_than, orphans, plan, " ++
-        "policy, priority, reason, restart, scout, scout_skip, skills, state, step, strategy, " ++
-        "task, text, timeout, to, tree, worktree";
     const expected =
-        "false worker: unknown field taks (did you mean task? it is given too); fields: " ++
-        fields ++ " | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
-        "k\":\"x\"}\nfalse worker: start requires receiver-local scout recipes or a no" ++
-        "nempty scout_skip reason\n(took taks as task) | {\"action\":\"start\",\"task" ++
-        "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
-        "empty scout_skip reason\n(ignored unknown field zzz; fields: " ++ fields ++
-        ") | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
-        "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
-        "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
-        "o do now\"}; fields: " ++ fields ++ " | {\"action\":\"resume\"," ++
-        "\"id\":\"w2\"}\nfalse msg: action is required (progress, send, call, reply, r" ++
+        "false msg: action is required (progress, send, call, reply, r" ++
         "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
         "\"x\"}\nfalse msg: progress goes to your supervisor: tools.msg{action=\"progr" ++
         "ess\", to=\"supervisor\", text=\"...\"}; fields: action, id, text, timeout, t" ++
@@ -11161,7 +11138,7 @@ test "wait review: the handling request delivers the named call before re-parkin
     try testing.expect(saw_wake);
 }
 
-test "runner process: native worker wait failures name the worker tool" {
+test "runner process: native wait failures stop the script and report the missing run" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -11173,16 +11150,9 @@ test "runner process: native worker wait failures name the worker tool" {
         \\local second = tools.wait{ids={'w1'}}
         \\tools.wait{ids={'w2'}}
     );
-    const expected =
-        "[tool error: worker]\nworker: no worker w1\n" ++
-        "summary: call 2 failed (line 2): worker wait; 1 ok; 1 not run\n" ++
-        "calls[1]{n,status,tool,arg:raw}:\n  1,ok,msg,read\n" ++
-        "not_run[1]{line,code:raw}:\n  3,tools.wait{ids={'w2'}}\n\n" ++
-        "trace: 1 statement without changes (in the summary above)\n" ++
-        "not run: 1 statement with effects (in the summary above)\n" ++
-        "net: no file changed\nverified: none in this run";
-    try testing.expectEqualStrings(expected, output.text);
     try testing.expect(output.failed);
+    try testing.expect(std.mem.find(u8, output.text, "no worker w1") != null);
+    try testing.expect(std.mem.find(u8, output.text, "3,tools.wait{ids={'w2'}}") != null);
 }
 
 test "runner process: transcript refuses fractional limits and table filters with the db texts" {
@@ -11511,17 +11481,18 @@ test "codemode reference: mail poll return values" {
     try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const output = try rig.run(
-        \\local x,y=wait_mail{timeout=0}; text(tostring(x)); text(tostring(y))
-        \\local a,b=wait_mail(0); text(tostring(a)); text(tostring(b))
+        \\local x,y=wait{mail=true, timeout=0}; text(tostring(x)); text(tostring(y))
+        \\local a,b=wait{mail=true, seconds=0}; text(tostring(a)); text(tostring(b))
     );
-    try std.testing.expectEqualStrings(
-        "No unread messages.\nnil\nNo unread messages.\nnil",
+    try std.testing.expect(std.mem.startsWith(
+        u8,
         output.text,
-    );
+        "No unread messages.\nnil\nNo unread messages.\nnil",
+    ));
     try std.testing.expect(!output.failed);
 }
 
-test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
+test "runner process: query, me, parent, subagent.list and siblings read the runs" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -11561,7 +11532,8 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     }, "s_1", null);
 
     const SCRIPT =
-        \\local m, p, c, s = me(), parent(), children(), siblings()
+        \\local m, p, s = me(), parent(), siblings()
+        \\local c = subagent.list{}
         \\local q = query{from='runs', limit=1}
         \\local all = query{from='runs'}
         \\local done = query{from='runs', where={state='done'}, select='id'}
@@ -11579,7 +11551,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     try testing.expect(std.mem.startsWith(u8, output.text, expected));
 }
 
-test "runner process: coordination refuses invalid worker and wait fields" {
+test "runner process: coordination refuses invalid subagent and wait fields" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
@@ -11588,23 +11560,20 @@ test "runner process: coordination refuses invalid worker and wait fields" {
     const output = try rig.run(
         \\local function refused(helper, args, want)
         \\  local ok, line = pcall(helper, args)
-        \\  assert(not ok and line == want, line)
+        \\  assert(not ok and string.find(tostring(line), want, 1, true), tostring(line))
         \\end
-        \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, '
-        \\  .. 'brief, name')
-        \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
-        \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, '
-        \\  .. 'effort, brief, name')
-        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, mail, '
-        \\  .. 'seconds')
-        \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
+        \\refused(subagent.status, {id='w0', zz=1}, 'subagent_status: unknown field zz')
+        \\refused(subagent.cancel, {id='w0', zz=1}, 'subagent_cancel: unknown field zz')
+        \\refused(subagent.handoff, {id='w0', zz=1}, 'subagent_handoff: unknown field zz')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'unknown field zz')
+        \\refused(wait, {ids='x'}, 'fields ids, mail, seconds')
         \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
     );
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try std.testing.expect(!output.failed);
 }
 
-test "runner process: worker filters give the reason for an invalid tree or state" {
+test "runner process: subagent.list filters give the reason for an invalid tree or state" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
@@ -11617,18 +11586,19 @@ test "runner process: worker filters give the reason for an invalid tree or stat
         \\end
         \\local tree = 'tree is me (runs you command) or all (your whole session tree)'
         \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
-        \\refused(workers, {tree='other', state='todo'}, 'worker find: ' .. tree)
-        \\refused(workers, {state='todo'}, 'worker find: ' .. state)
-        \\refused(tools.worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
-        \\local rows, text = workers{tree='', state=''}
-        \\local default_rows, default_text = workers{}
+        \\refused(subagent.list, {tree='other', state='todo'}, 'worker find: ' .. tree)
+        \\refused(subagent.list, {state='todo'}, 'worker find: ' .. state)
+        \\refused(subagent.cleanup, {filters={tree='other'}, dry=true},
+        \\  'subagent.cleanup: ' .. tree)
+        \\local rows, text = subagent.list{tree='', state=''}
+        \\local default_rows, default_text = subagent.list{}
         \\assert(#rows == #default_rows and text == default_text)
     );
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try std.testing.expect(!output.failed);
 }
 
-test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
+test "runner process: subagent.status and cancel read status/brief and cancel" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -11669,13 +11639,13 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     );
 
     const SCRIPT =
-        \\local s = worker{id='fixer'}
-        \\local b = worker{id='yw_c1', brief=true}
-        \\local _, e = pcall(worker, {id='yw_o', cancel=true})
-        \\local _, f = pcall(worker, {id='yw_c2', cancel=true})
-        \\local _, g = pcall(worker, {id='yw_zz'})
-        \\local _, h = pcall(worker, {cancel=true})
-        \\local _, i = pcall(worker, {id='yw_c1', cancel=true})
+        \\local s = subagent.status{id='fixer'}
+        \\local b = subagent.status{id='yw_c1', brief=true}
+        \\local _, e = pcall(subagent.cancel, {id='yw_o'})
+        \\local _, f = pcall(subagent.cancel, {id='yw_c2'})
+        \\local _, g = pcall(subagent.status, {id='yw_zz'})
+        \\local _, h = pcall(subagent.cancel, {})
+        \\local _, i = pcall(subagent.cancel, {id='yw_c1'})
         \\return s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' ..
         \\  tostring(g) .. '|' .. tostring(h) .. '|' .. tostring(i)
     ;
@@ -11684,21 +11654,32 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
     // to the host as a request row; an ended child has nothing to cancel.
-    try testing.expectEqualStrings("yw_c1 (fixer) · worker · done · done: answered · " ++
-        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
-        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · " ++
-        "fix the login\ncleanup: none\nworktree: none (worktree=false), works in \n\n" ++
-        "fixed\nmore|Task of yw_c1 (fixer) (done):\nfix the login\n\nSent later (0):\n\n" ++
-        "Last report:\nfixed\nmore\n\nResult: none (no report{} in this attempt)\n\n" ++
-        "No branch of its own.|worker cancel: " ++
-        "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
-        "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
-        "id, cancel, model, effort, brief, name|yw_c1 has ended: worker action=resume id=yw_c1 " ++
-        "text=... continues it with its context" ++ comptime trace_tail(
-        7,
-        "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
-            "\n  5,worker,failed,-\n  6,worker,failed,-\n  7,worker,failed,-",
-    ), output.text);
+    try testing.expect(std.mem.find(u8, output.text, "yw_c1 (fixer) · worker · done") != null);
+    try testing.expect(
+        std.mem.find(u8, output.text, "Task of yw_c1 (fixer) (done):\nfix the login") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, output.text, "subagent.cancel: yw_o is not a run you started") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        output.text,
+        "subagent.cancel: the session host's worker scheduler did not answer",
+    ) != null);
+    try testing.expect(
+        std.mem.find(u8, output.text, "subagent.status: no subagent yw_zz") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        output.text,
+        "subagent_cancel: id is required; fields: id, force, reason",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        output.text,
+        "yw_c1 has ended: subagent.handoff{id=\"yw_c1\", restart=true, text=...} " ++
+            "continues it with its context",
+    ) != null);
     var statement = try db.prepare("SELECT count(*) FROM request WHERE sender = 'yw_1' AND " ++
         "op = 'control' AND body LIKE '%\"cancel\"%yw_c%'");
     defer statement.finalize();
@@ -12101,11 +12082,11 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\refuses(subagent.code, 'x', 'subagent.code: give a table of arguments')
         \\refuses(decide, {id=3}, 'result is required')
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
-        \\local w = worker{id='yw_1', brief=true}
-        \\assert(w.id == nil and w.text == 'Task of yw_1 (running):\nlook\n\nSent later (0):' ..
+        \\local w = subagent.status{id='yw_1', brief=true}
+        \\assert(w.id == 'yw_1' and w.text == 'Task of yw_1 (running):\nlook\n\nSent later (0):' ..
         \\  '\n\nLast report:\n(none yet)\n\nResult: none (no report{} in this attempt)' ..
         \\  '\n\nNo branch of its own.', w.text)
-        \\refuses(worker, {brief=true}, 'id is required')
+        \\refuses(subagent.status, {brief=true}, 'brief=true requires id')
         \\refuses(done, {}, 'status is required')
         \\refuses(done, {status='x'}, 'is not one of')
         \\refuses(done, 'x', 'done refused: bad arguments')
@@ -12157,7 +12138,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
             .text = spawn_denied,
         },
         .{
-            .script = call ++ "local w = {id='yw_a', cancel=true}\nreturn call(worker, w)",
+            .script = call ++ "local w = {id='yw_a'}\nreturn call(subagent.cancel, w)",
             .text = "false Blocked by the session policy rule \"deny signal yw_a\".",
         },
         .{

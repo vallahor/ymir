@@ -9,15 +9,14 @@ const Allocator = std.mem.Allocator;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",            "print",     "store",     "load",         "around",
-    "outline",         "region",    "refs",      "where",        "claim",
-    "check",           "tests",     "headless",  "steps",        "gate",
-    "git",             "git_data",  "stacks",    "tail",         "wait_for",
-    "procs",           "search",    "wait_mail", "wait_workers", "decision",
-    "me",              "parent",    "children",  "siblings",     "workers",
-    "worker_activity", "brief_of",  "db",        "query",        "transcript",
-    "read_all",        "read_json", "jsonl",     "lines",        "replace_all",
-    "edit_files",      "signature", "outcome",   "await",        "fmt",
+    "text",      "print",    "store",    "load",        "around",
+    "outline",   "region",   "refs",     "where",       "claim",
+    "check",     "tests",    "headless", "steps",       "gate",
+    "git",       "git_data", "stacks",   "tail",        "wait_for",
+    "procs",     "search",   "decision", "me",          "parent",
+    "siblings",  "db",       "query",    "transcript",  "read_all",
+    "read_json", "jsonl",    "lines",    "replace_all", "edit_files",
+    "signature", "outcome",  "await",    "fmt",
 };
 
 /// The longest name the edit distance compares; a longer one is near no name.
@@ -268,10 +267,7 @@ pub fn hint_for(
     for (
         [_][]const u8{
             "plan",
-            "worker",
             "msg",
-            "wait_workers",
-            "wait_mail",
         },
     ) |t| {
         if (has(msg, try arena.print("{s}: command not found", .{t}))) {
@@ -1023,8 +1019,8 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
     try testing.expectEqualStrings(
         "there is no zzqqxxyyww: the helpers are text, print, store, load, around, outline, " ++
             "region, refs, where, claim, check, tests, headless, steps, gate, git, git_data, " ++
-            "stacks, tail, wait_for, procs, search, wait_mail, wait_workers, decision, me, " ++
-            "parent, children, siblings, workers, worker_activity, brief_of, db, query, " ++
+            "stacks, tail, wait_for, procs, search, decision, me, " ++
+            "parent, siblings, db, query, " ++
             "transcript, read_all, read_json, " ++
             "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
             "tools.NAME{...} calls a tool (ALL_TOOLS lists them).",
@@ -1368,10 +1364,10 @@ test "codemode hint: an unquoted format string in the shell" {
 
 test "codemode hint: a script call written as a shell command" {
     try expect_hint(
-        "tools.bash{command='worker'}",
-        "[exit 127 · 2 ms]\nsh: worker: command not found",
+        "tools.bash{command='msg'}",
+        "[exit 127 · 2 ms]\nsh: msg: command not found",
         &.{},
-        "worker is a script call, not a shell command: write it in Lua (tools.worker{...} or " ++
+        "msg is a script call, not a shell command: write it in Lua (tools.msg{...} or " ++
             "the helper).",
     );
 }

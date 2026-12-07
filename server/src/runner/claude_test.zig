@@ -361,8 +361,8 @@ test "runner claude: mail wake: a bare sleep of 5 s or more is denied; a short o
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "tool deny: sleep refused: use the codemode helpers wait_workers{ids={...}, " ++
-            "seconds=N} or wait_mail(seconds) instead of a shell sleep: they end when a " ++
+        "tool deny: sleep refused: use the codemode helpers subagent.wait{ids={...}, " ++
+            "seconds=N} or wait{mail=true, seconds=N} instead of a shell sleep: they end when a " ++
             "worker ends or mail comes.",
         try agent_turn(&fixture.claude, arena, "sleep 30"),
     );

@@ -220,7 +220,7 @@ fn missing_lesson(comptime id: []const u8) Result {
 
 fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
     return switch (helper) {
-        .wait, .wait_workers => if (has(args, "\"seconds\":7"))
+        .wait => if (has(args, "\"seconds\":7"))
             .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"timeout\"}" }
         else if (has(args, "\"call\":9"))
             .{ .text = "mail #9 from w2: the answer", .mail_taken = true }
@@ -268,7 +268,7 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
                 "ep\":2}",
         },
         .parent => .{ .text = "no parent run", .failed = true },
-        .children, .siblings => .{
+        .siblings => .{
             .text = "1 run",
             .details_json = "[" ++
                 "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]",
@@ -288,9 +288,18 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .text = "pass · s",
             .details_json = "{\"status\":\"pass\",\"summary\":\"s\",\"line\":\"pass · s\"}",
         },
-        .worker => .{
+        .subagent_cancel => .{
             .text = "w1 · cancelled",
             .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}",
+        },
+        .subagent_wait => .{
+            .text = "w1 · ended\n\nthe report\nline 2",
+            .details_json = "{\"w1\":{\"id\":\"yw_r1\",\"next\":\"review\",\"phase\":\"done\"," ++
+                "\"reason\":\"pass\",\"report\":\"the report\\nline 2\"," ++
+                "\"result\":{\"status\":\"pass\",\"summary\":\"s\"},\"since\":9," ++
+                "\"state\":\"ended\",\"status\":\"ended\"," ++
+                "\"text\":\"w1 · ended\\n\\nthe report\\nline 2\"," ++
+                "\"verdict\":\"approve\",\"verdict_by\":\"rv\"}}",
         },
         .consult => .{ .text = "Use the bell." },
         .ask_user => .{

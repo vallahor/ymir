@@ -63,7 +63,17 @@ pub const ParsedArgs = union(enum) {
 /// Tree and state have their own refusal text. Decode them before the other filters.
 pub fn decode_args(arena: Allocator, input: std.json.Value) std.json.ParseFromValueError!ParsedArgs {
     if (input != .object) return .{ .refused = "the arguments are not an object" };
-    var fields = input.object;
+    var fields = try input.object.clone(arena);
+    if (fields.get("filters")) |nested| {
+        if (nested != .object) return .{ .refused = "filters must be an object" };
+        var it = nested.object.iterator();
+        while (it.next()) |entry| {
+            if (!fields.contains(entry.key_ptr.*)) {
+                try fields.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
+        _ = fields.orderedRemove("filters");
+    }
     const tree_text = filter_text(fields, "tree");
     const tree: Tree = if (tree_text.len == 0) .me else std.meta.stringToEnum(Tree, tree_text) orelse
         return .{ .refused = "tree is me (runs you command) or all (your whole session tree)" };

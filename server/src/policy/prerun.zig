@@ -144,11 +144,18 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                 .subagent => blk: {
                     const verb = std.meta.stringToEnum(subagent_module.Verb, field) orelse
                         return null;
-                    const role = verb.start_role() orelse return null;
-                    break :blk .{
-                        .name = "subagent",
-                        .native = false,
-                        .injected_role = @tagName(role),
+                    if (verb.start_role()) |role| {
+                        break :blk .{
+                            .name = "subagent",
+                            .native = false,
+                            .injected_role = @tagName(role),
+                        };
+                    }
+                    break :blk switch (verb) {
+                        .cancel => .{ .name = "subagent_cancel", .native = false },
+                        .handoff => .{ .name = "subagent_handoff", .native = false },
+                        .cleanup => .{ .name = "subagent_cleanup", .native = false },
+                        else => return null,
                     };
                 },
                 .agent => blk: {

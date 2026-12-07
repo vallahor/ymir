@@ -844,17 +844,17 @@ fn prerun_refusal(
 
 /// The tool order of ALL_TOOLS and TOOL_CATALOG, as the model reads it.
 const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
-    .{ "read", 0 },          .{ "write", 1 },            .{ "edit", 2 },
-    .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
-    .{ "ls", 6 },            .{ "scout", 7 },            .{ "ask_user", 8 },
-    .{ "decisions", 9 },     .{ "codemode", 10 },        .{ "worker", 11 },
-    .{ "msg", 12 },          .{ "claim", 13 },           .{ "plan", 14 },
-    .{ "read_link", 15 },    .{ "consult", 16 },         .{ "checkpoint", 17 },
-    .{ "rewind", 18 },       .{ "check", 19 },           .{ "lsp", 20 },
-    .{ "skill", 21 },        .{ "test_run", 22 },        .{ "git_state", 23 },
-    .{ "code_outline", 24 }, .{ "search_index", 25 },    .{ "lesson_store", 26 },
-    .{ "proc_stack", 27 },   .{ "worker_look", 28 },     .{ "db_query", 29 },
-    .{ "coord", 30 },        .{ "reload_settings", 31 }, .{ "powershell", 3 },
+    .{ "read", 0 },          .{ "write", 1 },         .{ "edit", 2 },
+    .{ "bash", 3 },          .{ "grep", 4 },          .{ "find", 5 },
+    .{ "ls", 6 },            .{ "scout", 7 },         .{ "ask_user", 8 },
+    .{ "decisions", 9 },     .{ "codemode", 10 },     .{ "msg", 12 },
+    .{ "claim", 13 },        .{ "plan", 14 },         .{ "read_link", 15 },
+    .{ "consult", 16 },      .{ "checkpoint", 17 },   .{ "rewind", 18 },
+    .{ "check", 19 },        .{ "lsp", 20 },          .{ "skill", 21 },
+    .{ "test_run", 22 },     .{ "git_state", 23 },    .{ "code_outline", 24 },
+    .{ "search_index", 25 }, .{ "lesson_store", 26 }, .{ "proc_stack", 27 },
+    .{ "db_query", 29 },     .{ "coord", 30 },        .{ "reload_settings", 31 },
+    .{ "powershell", 3 },
 });
 
 /// The tools a script sees: the listed ones, in SCRIPT_ORDER; a tool with no place there
@@ -1887,7 +1887,7 @@ fn coordination_refusal(
     const runner = runner_of(ev);
     const gate = runner.options.gate orelse return null;
     const name: []const u8, const args: []const u8 = switch (helper) {
-        .plan, .msg, .worker => .{
+        .plan, .msg, .subagent_cancel, .subagent_handoff, .subagent_cleanup => .{
             "coord",
             try coord_args(ev.arena, helper, args_json),
         },
@@ -2008,11 +2008,8 @@ fn setup(ev: *Eval) LuaFailure!void {
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     const mail_wait = value.raw_get_str(&ev.o, ev.globals, "wait");
-    const wait_mail = try lib.builtin(ev, "wait_mail", lua_wait_mail);
-    const mail_values = try ev.arena.dupe(Value, &.{mail_wait});
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_mail.u.func))] = mail_values;
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait_mail", wait_mail);
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait_mail", wait_mail);
+    const subagent_wait = try coordination_builtin(ev, .subagent_wait);
+    const subagent_list = try coordination_builtin(ev, .subagent_list);
     const alias = try lib.builtin(ev, "__index", tools_alias);
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
@@ -2044,21 +2041,24 @@ fn setup(ev: *Eval) LuaFailure!void {
     try entry_helpers(ev, table);
     // Mail and run waits share the router. Only tools.wait can end a worker's turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
-    const wait_values = try ev.arena.dupe(Value, &.{ mail_wait, NIL });
+    const wait_values = try ev.arena.dupe(Value, &.{ mail_wait, NIL, subagent_wait });
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_values;
     var wait = wait_any;
     if (runner.options.coordination) |coordination| {
         if (coordination.worker_wait) {
             const turn_wait = value.raw_get_str(&ev.o, helper_tools, "wait");
             wait = try lib.builtin(ev, "wait", lua_wait_any);
-            const worker_values = try ev.arena.dupe(Value, &.{ mail_wait, turn_wait });
+            const worker_values = try ev.arena.dupe(
+                Value,
+                &.{ mail_wait, turn_wait, subagent_wait },
+            );
             ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait.u.func))] = worker_values;
         }
     }
     try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
-    try setup_subagent(ev, wait_any);
-    try setup_agent(ev, helper_tools);
+    try setup_subagent(ev, wait_any, subagent_list);
+    try setup_agent(ev, helper_tools, subagent_list);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -2440,37 +2440,14 @@ fn remember_text(
     });
 }
 
-/// Validates mail-only fields and passes them to the same mail receiver as wait{}.
-fn lua_wait_mail(ev: *Eval, args: []const Value, function: FuncId) LuaFailure![]const Value {
-    const given = lib.arg(args, 0);
-    const fields = try value.new_table(&ev.o, ev.arena, 0, .none);
-    switch (given.kind) {
-        .int, .float => try value.raw_set_str(&ev.o, ev.arena, fields, "seconds", given),
-        .table => {
-            const named = try helpers.check_named(ev, .wait_mail, given, false);
-            const call = value.raw_get_str(&ev.o, named, "call");
-            if (value.truthy(call)) try value.raw_set_str(&ev.o, ev.arena, fields, "call", call);
-            const seconds = value.raw_get_str(&ev.o, named, "seconds");
-            const timeout = value.raw_get_str(&ev.o, named, "timeout");
-            const duration = if (value.truthy(seconds)) seconds else timeout;
-            if (value.truthy(duration)) {
-                try value.raw_set_str(&ev.o, ev.arena, fields, "seconds", duration);
-            }
-        },
-        else => {},
-    }
-    const target = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(function))][0];
-    assert(target.kind == .function);
-    return wait_for_mail(ev, target.u.func, value.table_value(fields));
-}
-
-/// tools.wait and tools.read_mail: ids (or id, run) wait for those workers through the
-/// global wait_workers{}; else the next mail through the wait helper without a trace row,
-/// because a mail wait changes no file. A number is the seconds; nil gives no fields.
+/// tools.wait, subagent.wait and tools.read_mail: ids (or id, run) wait for those subagents;
+/// else the next mail through the wait helper without a trace row, because a mail wait changes
+/// no file. A number is the seconds; nil gives no fields.
 fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const captures = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const mail_wait = captures[0];
     const turn_wait = captures[1];
+    const run_wait = captures[2];
     var given = lib.arg(args, 0);
     switch (given.kind) {
         .int, .float => {
@@ -2503,7 +2480,7 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const q = try value.new_table(&ev.o, ev.arena, 0, .none);
     var target = mail_wait;
     if (ids.kind != .nil) {
-        target = value.raw_get_str(&ev.o, ev.globals, "wait_workers");
+        target = run_wait;
         if (ids.kind != .table) {
             const list = try value.new_table(&ev.o, ev.arena, 0, .none);
             try value.raw_set(&ev.o, ev.arena, list, value.int_value(1), ids);
@@ -2512,10 +2489,6 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         try value.raw_set_str(&ev.o, ev.arena, q, "ids", ids);
         const mail = Field.get(ev, fields, "mail");
         if (value.truthy(mail)) try value.raw_set_str(&ev.o, ev.arena, q, "mail", mail);
-        if (target.kind != .function) return eval.throw_at_caller(ev, try ev.arena.print(
-            "attempt to call a {s} value (global 'wait_workers')",
-            .{value.type_name(target)},
-        ));
     } else {
         try value.raw_set_str(&ev.o, ev.arena, q, "call", Field.get(ev, fields, "call"));
     }
@@ -4622,10 +4595,16 @@ fn call_coordination(
     return result;
 }
 
-fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
+fn coordination_builtin(ev: *Eval, helper: helpers.Helper) LuaFailure!Value {
+    const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
+    const vals = try ev.arena.alloc(Value, 1);
+    vals[0] = value.int_value(@backingInt(helper));
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    return f;
+}
+
+fn setup_subagent(ev: *Eval, wait_fn: Value, list_fn: Value) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const worker_fn = value.raw_get_str(&ev.o, ev.globals, "worker");
-    const workers_fn = value.raw_get_str(&ev.o, ev.globals, "workers");
     const msg_fn = value.raw_get_str(&ev.o, ev.globals, "msg");
     for (std.enums.values(subagent_module.Verb)) |verb| {
         const verb_name = @tagName(verb);
@@ -4647,21 +4626,13 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
                 ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
                 break :blk f;
             },
-            .list => workers_fn,
-            .status => blk: {
-                const f = try lib.builtin(ev, verb_name, lua_subagent_status);
-                const vals = try ev.arena.dupe(Value, &.{worker_fn});
-                ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-                break :blk f;
-            },
+            .list => list_fn,
+            .status => try coordination_builtin(ev, .subagent_status),
             .msg => msg_fn,
-            .cancel => blk: {
-                const f = try lib.builtin(ev, verb_name, lua_subagent_cancel);
-                const vals = try ev.arena.dupe(Value, &.{worker_fn});
-                ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-                break :blk f;
-            },
+            .cancel => try coordination_builtin(ev, .subagent_cancel),
             .wait => wait_fn,
+            .handoff => try coordination_builtin(ev, .subagent_handoff),
+            .cleanup => try coordination_builtin(ev, .subagent_cleanup),
         };
         try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
     }
@@ -4670,7 +4641,7 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
 
 /// The `agent.*` calls. `helper_tools` holds every catalog tool, listed or not: agent.oracle is
 /// the unlisted consult tool, so it keeps the consult arguments, texts and gate.
-fn setup_agent(ev: *Eval, helper_tools: TableId) LuaFailure!void {
+fn setup_agent(ev: *Eval, helper_tools: TableId, list_fn: Value) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     for (std.enums.values(AgentVerb)) |verb| {
         const verb_name = @tagName(verb);
@@ -4678,8 +4649,8 @@ fn setup_agent(ev: *Eval, helper_tools: TableId) LuaFailure!void {
             .summarize => try lib.builtin(ev, verb_name, lua_agent_summarize),
             .orchestrator => try lib.builtin(ev, verb_name, lua_agent_orchestrator),
             .oracle => value.raw_get_str(&ev.o, helper_tools, "consult"),
-            // Read-only: the caller's subagents, as workers{} lists them.
-            .status => value.raw_get_str(&ev.o, ev.globals, "workers"),
+            // Read-only: the caller's subagents, as subagent.list{} lists them.
+            .status => list_fn,
         };
         try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
     }
@@ -4819,34 +4790,14 @@ fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]co
     };
 }
 
-fn lua_subagent_status(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const worker_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
-    return eval.call_value(ev, worker_fn, args);
-}
-
-fn lua_subagent_cancel(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const worker_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
-    const given = lib.arg(args, 0);
-    if (given.kind != .table) return eval.throw(ev, "subagent.cancel: give a table with id=");
-    const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
-    var key = NIL;
-    while (value.table_next(&ev.o, given.u.t, key)) |next| {
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
-    }
-    try value.raw_set_str(&ev.o, ev.arena, copy, "cancel", value.bool_value(true));
-    return eval.call_value(ev, worker_fn, &.{value.table_value(copy)});
-}
-
 fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const helper: helpers.Helper = @fromBackingInt(
         @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i),
     );
     const name = @tagName(helper);
-    const fields = if (helper == .wait_workers)
-        try helpers.wait_workers_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
+    const fields = if (helper == .subagent_wait)
+        try helpers.subagent_wait_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
     else
         try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
     if (helper == .wait and fields.kind != .table and fields.kind != .nil) {
@@ -4873,9 +4824,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
     var wait_left_ms: i64 = 0;
-    const waits = helper == .wait or helper == .wait_workers;
+    const waits = helper == .wait or helper == .subagent_wait;
     const link = runner.options.coordination;
-    const native_wait = waits and if (link) |coordination| coordination.native_wait else false;
+    const native_wait = helper == .wait and !wait_for_runs(ev, fields) and
+        if (link) |coordination| coordination.native_wait else false;
     if (waits) {
         if (runner.wait_interrupted and !mail_poll(ev, helper, fields)) {
             return eval.throw(ev, WAIT_INTERRUPTED);
@@ -4917,8 +4869,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         try call_coordination(ev, runner, coord, helper, call_json)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
-    else if (helper == .wait_workers and runner.catalog.find("wait") != null)
-        // The catalog's wait takes the ids too: it serves wait_workers{} (tools.wait{ids=...}).
+    else if (helper == .subagent_wait and runner.catalog.find("wait") != null)
+        // The catalog's wait takes the ids too: it serves subagent.wait{ids=...}.
         try call_catalog(ev, runner, "wait", call_json, true)
     else
         return eval.throw(
@@ -4926,7 +4878,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
     const took_ms = runner.clock.untimed_mark() - untimed_from;
-    if (!native_wait and (UNTIMED.has(name) or helper == .wait_workers)) {
+    if (!native_wait and (UNTIMED.has(name) or helper == .subagent_wait)) {
         runner.clock.add_untimed(took_ms);
     }
     if (waits) {
@@ -4993,7 +4945,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         ev.o.tables.items(.text_key)[@backingInt(details.u.t)] = value.str_of(key);
         return lib.ret1(ev, details);
     }
-    if (helper == .workers or helper == .worker) {
+    if (helper == .subagent_list) {
         const payload = if (result.details_json.len == 0) NIL else try json.decode(
             ev,
             try value.str_copy(&ev.o, ev.arena, result.details_json),
@@ -5002,19 +4954,73 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             value.raw_get_str(&ev.o, payload.u.t, "runs")
         else
             NIL;
-        if (helper == .workers) {
-            if (rows.kind == .nil) rows = try json.decode(
+        if (rows.kind == .nil) rows = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, "[]"),
+        );
+        return lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
+    }
+    if (helper == .subagent_status) {
+        if (result.details_json.len > 0) {
+            const details = try json.decode(
                 ev,
-                try value.str_copy(&ev.o, ev.arena, "[]"),
+                try value.str_copy(&ev.o, ev.arena, result.details_json),
             );
-            return lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
+            if (details.kind == .table) {
+                return lib.ret1(ev, try helpers.status_look_result(ev, details));
+            }
+            return lib.ret1(ev, details);
         }
-        // Housekeeping returns text; its rows remain in outcome().
-        if (rows.kind != .nil or payload.kind == .nil) {
-            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+    }
+    if (helper == .subagent_cleanup) {
+        const out = if (result.details_json.len > 0) try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        ) else value.table_value(try value.new_table(&ev.o, ev.arena, 0, .object));
+        if (out.kind == .table) {
+            if (value.raw_get_str(&ev.o, out.u.t, "text").kind == .nil) {
+                try value.raw_set_str(
+                    &ev.o,
+                    ev.arena,
+                    out.u.t,
+                    "text",
+                    try value.str_copy(&ev.o, ev.arena, result.text),
+                );
+            }
+            return lib.ret1(ev, helpers.text_result(ev, out.u.t));
         }
-        if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
-        return lib.ret1(ev, payload);
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+    }
+    if (helper == .subagent_cancel or helper == .subagent_handoff) {
+        if (result.details_json.len > 0) {
+            const payload = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, result.details_json),
+            );
+            if (payload.kind == .table) {
+                if (value.raw_get_str(&ev.o, payload.u.t, "text").kind == .nil) {
+                    try value.raw_set_str(
+                        &ev.o,
+                        ev.arena,
+                        payload.u.t,
+                        "text",
+                        try value.str_copy(&ev.o, ev.arena, result.text),
+                    );
+                }
+                return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
+            }
+            return lib.ret1(ev, payload);
+        }
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set_str(
+            &ev.o,
+            ev.arena,
+            out,
+            "text",
+            try value.str_copy(&ev.o, ev.arena, result.text),
+        );
+        return lib.ret1(ev, helpers.text_result(ev, out));
     }
     if (native_wait and helper == .wait and !wait_for_runs(ev, fields)) {
         const details = try detail_object(ev.arena, result.details_json);
@@ -5039,13 +5045,6 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         result.details_json,
         "{\"outcome\":\"timeout\"}",
     )) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
-    if (helper == .brief_of or helper == .worker_activity) {
-        const details = try json.decode(
-            ev,
-            try value.str_copy(&ev.o, ev.arena, result.details_json),
-        );
-        return lib.ret1(ev, try helpers.worker_look_result(ev, details));
-    }
     switch (helper) {
         .decision => {
             const details = if (result.details_json.len > 0)
@@ -5094,11 +5093,9 @@ fn textual(helper: helpers.Helper) bool {
         .plan,
         .subagent,
         .msg,
-        .worker,
         .db,
         .query,
         .changes,
-        .handoff,
         .transcript,
         => true,
         else => false,
@@ -5229,7 +5226,7 @@ fn call_wait_tools(
     const seconds = @min(args.seconds, @as(f64, @floatFromInt(wait_left_ms)) / 1000);
     const clock = runner.options.coordination.?.wait_clock;
     const admitted_ms = if (clock) |source| source.wall_ms() else null;
-    var scope: catalog_module.WaitScope = .{
+    const scope: catalog_module.WaitScope = .{
         .targets = &.{},
         .deadline_ms = if (admitted_ms) |at| at +| duration_ms else null,
         .active_until_ms = if (admitted_ms) |at| at +| active_ms else null,
@@ -5253,89 +5250,7 @@ fn call_wait_tools(
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
     }
-    if (ids.len > runner.options.calls_max) return eval.throw(ev, form);
-    const targets = try arena.alloc([]const u8, ids.len);
-    for (ids, targets) |item, *target| {
-        if (item != .string) return eval.throw(ev, form);
-        target.* = item.string;
-    }
-    scope.targets = targets;
-    if (targets.len == 0 and runner.catalog.find("worker") != null) {
-        const empty = try nested_with_wait(
-            ev,
-            runner,
-            .{ .other = "worker" },
-            "{\"action\":\"wait\"}",
-            false,
-            .agents,
-            .ok,
-            scope,
-        );
-        if (empty.failed) return tool_error(ev, "worker", empty.text);
-    }
-    var rows: std.json.ObjectMap = .empty;
-    var notice: ?std.json.Value = null;
-    var typed: ?std.json.ObjectMap = null;
-    var mail_text: []const u8 = "";
-    const Action = enum { wait, status };
-    for (targets) |id| {
-        const woke = if (typed) |fields| wait_woke(fields) else false;
-        const waiting = notice == null and !woke;
-        const payload = try std.json.Stringify.valueAlloc(arena, .{
-            .action = if (waiting) Action.wait else Action.status,
-            .id = id,
-            .timeout = if (waiting) seconds else 0,
-            .mail = if (waiting and args.mail) true else null,
-        }, .{ .emit_null_optional_fields = false });
-        const result = try nested_with_wait(
-            ev,
-            runner,
-            .{ .other = "worker" },
-            payload,
-            false,
-            .agents,
-            .ok,
-            scope,
-        );
-        if (result.failed) return tool_error(ev, "worker", result.text);
-        const got = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return eval.throw(ev, "wait: the worker result is not JSON");
-        };
-        if (got == .object) {
-            const row = if (got.object.get(id)) |row| row else try worker_wait_row(ev, runner, id, got.object, result.text);
-            try rows.put(arena, id, row);
-            if (notice == null) notice = got.object.get("notice");
-            if (!woke and got.object.get("woke") != null) typed = got.object;
-        }
-    }
-    if (notice) |note| try rows.put(arena, "notice", note);
-    if (typed) |fields| {
-        for ([_][]const u8{
-            "woke",
-            "matched",
-            "status",
-            "events",
-            "remaining_ms",
-            "woke_by",
-            "mail",
-        }) |name| {
-            if (fields.get(name)) |field| try rows.put(arena, name, field);
-        }
-        if (fields.get("mail")) |field| {
-            if (field == .string) mail_text = field.string;
-        }
-    }
-    return .{
-        .text = mail_text,
-        .mail_taken = mail_text.len > 0,
-        .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
-    };
-}
-
-fn wait_woke(fields: std.json.ObjectMap) bool {
-    const woke = fields.get("woke") orelse return false;
-    return woke == .bool and woke.bool;
+    return eval.throw(ev, form);
 }
 
 fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
@@ -5343,40 +5258,6 @@ fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Va
         error.OutOfMemory => error.OutOfMemory,
         else => .null,
     };
-}
-
-// reference: src/cm_lib/control.odin:208
-fn worker_wait_row(ev: *Eval, runner: *Runner, id: []const u8, got: std.json.ObjectMap, text: []const u8) LuaFailure!std.json.Value {
-    const arena = ev.arena;
-    var row: std.json.ObjectMap = .empty;
-    const run_id = got.get("run") orelse std.json.Value{ .string = id };
-    try row.put(arena, "id", run_id);
-    try row.put(arena, "text", .{ .string = text });
-    for ([_][]const u8{ "phase", "reason", "next", "since", "verdict", "verdict_by" }) |key| {
-        const val = got.get(key) orelse continue;
-        if (val == .string and val.string.len == 0 and std.mem.eql(u8, key, "next")) continue;
-        try row.put(arena, key, val);
-    }
-    if (got.get("state")) |state| {
-        try row.put(arena, "state", state);
-        try row.put(arena, "status", state);
-        const State = enum { ended };
-        if (state == .string and std.meta.stringToEnum(State, state.string) != null) {
-            const report_text = if (std.mem.cut(u8, text, "\n\n")) |parts| parts[1] else "";
-            try row.put(arena, "report", .{ .string = report_text });
-            if (runner.catalog.find("worker_look")) |tool| {
-                const args = try std.json.Stringify.valueAlloc(arena, .{ .action = "result", .id = run_id }, .{});
-                const result = try nested_call(ev, runner, .{ .other = "worker_look" }, args, false, tool.effect, .any);
-                if (!result.failed) {
-                    const look = try detail_object(arena, result.text);
-                    if (look == .object) if (look.object.get("result")) |data| {
-                        try row.put(arena, "result", data);
-                    };
-                }
-            }
-        }
-    }
-    return .{ .object = row };
 }
 
 const MCP_BUDGET_MARGIN_MS: i64 = 10_000;

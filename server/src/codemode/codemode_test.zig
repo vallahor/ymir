@@ -1744,8 +1744,8 @@ test "codemode: parallel is an unknown name: a call gives the unknown-name resul
             "no code ran: the check before the run found it\nhint: there is no parallel: the " ++
             "helpers are text, print, store, load, around, outline, region, refs, where, " ++
             "claim, check, tests, headless, steps, gate, git, git_data, stacks, tail, " ++
-            "wait_for, procs, search, wait_mail, wait_workers, decision, me, parent, children, " ++
-            "siblings, workers, worker_activity, brief_of, db, query, transcript, read_all, " ++
+            "wait_for, procs, search, decision, me, parent, " ++
+            "siblings, db, query, transcript, read_all, " ++
             "read_json, jsonl, lines, " ++
             "replace_all, edit_files, signature, outcome, await, fmt; tools.NAME{...} calls a " ++
             "tool (ALL_TOOLS lists them).\n" ++

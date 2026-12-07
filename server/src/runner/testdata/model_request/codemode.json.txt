@@ -156,32 +156,32 @@ ly for numbers; tostring(v) for a boolean or nil), nil (no null), no continue (g
 ext::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(
 f(x)).text.\nHelpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outli
 ne, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_fo
-r, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planne
-r, a session or run id), transcript{id}.\nFor isolated implementation, use subagent.code{} in it
-s managed worktree; no manual git worktree add.\nBrief: base, scope, dependencies, limits, accep
-tance checks and report.\nPass the code you read in the brief to spare a reread.\ntext(subagent.
-code{task=[=[<goal, scope, check, report>\nEvidence: <path:lines: what they show>\nFirst script:
- <next call>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo scout id: scout={{path
-=\"<file or folder>\"}}, or name the files in the task: subagent runs their scout. scout_skip=\"
-<why>\" only for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only o
-n explicit user wait or a blocking dependency with no useful work left; no polling. Verify accep
-tance, review and integration before closing a step.\nCoordination (implicit run, plan, step, pa
-rent; a refusal names the fix): plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=
-ID: another plan. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{nam
-e=} -> {run,role,text} (inline=true: stage checklist + schema, starts nothing); subagent.list|st
-atus|msg|cancel|wait.\nworkflow.start (main: async, its end comes as mail)|run (orchestrator)|re
-sume|patch; inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).\ndo
-ne{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends; a pass 
-result closes its workflow step. deliver{verb,status,summary,checks?,result?}: main/oracle/orche
-strator ends an inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child:
- resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps
-\"|\"runs\"|\"mail\"|...}. Also agent.oracle{question,handoff}, agent.status{}, decisions, ask_u
-ser; checkpoint and rewind act after the script.\nOutcomes: every call and helper takes expect=\
-"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's 
-ok) stops the run before the next call with effects; reads still run. expect=\"fail\" or \"any\"
- gives a raising call's error as its value. A call with always=true runs even after a stop (a re
-store).","parameters":{"type":"object","properties":{"code":{"type":"string","description":"Lua 
-5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If
- the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false}],"tool_choice":"au
-to","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_a
-6684da9e6e5d848","reasoning":{"summary":"auto"}}
+r, procs; me(), parent(), siblings(); db (read-only SELECT: project, session, planner, a session
+ or run id), transcript{id}.\nFor isolated implementation, use subagent.code{} in its managed wo
+rktree; no manual git worktree add.\nBrief: base, scope, dependencies, limits, acceptance checks
+ and report.\nPass the code you read in the brief to spare a reread.\ntext(subagent.code{task=[=
+[<goal, scope, check, report>\nEvidence: <path:lines: what they show>\nFirst script: <next call>
+]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo scout id: scout={{path=\"<file or 
+folder>\"}}, or name the files in the task: subagent runs their scout. scout_skip=\"<why>\" only
+ for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only on explicit u
+ser wait or a blocking dependency with no useful work left; no polling. Verify acceptance, revie
+w and integration before closing a step.\nCoordination (implicit run, plan, step, parent; a refu
+sal names the fix): plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID: another 
+plan. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,
+role,text} (inline=true: stage checklist + schema, starts nothing); subagent.list|status|msg|can
+cel|wait|handoff|cleanup.\nworkflow.start (main: async, its end comes as mail)|run (orchestrator
+)|resume|patch; inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).
+\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends; a p
+ass result closes its workflow step. deliver{verb,status,summary,checks?,result?}: main/oracle/o
+rchestrator ends an inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own ch
+ild: resumes it). wait{mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also age
+nt.oracle{question,handoff}, agent.status{}, decisions, ask_user; checkpoint and rewind act afte
+r the script.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\
+". A failure the script does not read (r.ok, r.exit, check's ok) stops the run before the next c
+all with effects; reads still run. expect=\"fail\" or \"any\" gives a raising call's error as it
+s value. A call with always=true runs even after a stop (a restore).","parameters":{"type":"obje
+ct","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes 
+and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==
+]."}},"required":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"inc
+lude":["reasoning.encrypted_content"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summ
+ary":"auto"}}

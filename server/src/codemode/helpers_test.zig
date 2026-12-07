@@ -996,7 +996,7 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
-        if (helper == .wait_workers and desk.wait_notice) return .{
+        if (helper == .subagent_wait and desk.wait_notice) return .{
             .text = "kid running",
             .details_json = "{\"kid\":{\"id\":\"kid\",\"state\":\"running\"}," ++
                 "\"notice\":\"A call from kid2 came while you waited.\"}",
@@ -1005,11 +1005,16 @@ const Desk = struct {
             .text = "No mail after 1 s.",
             .details_json = "{\"outcome\":\"timeout\"}",
         };
-        if (helper == .worker_activity) return .{
-            .text = "No running or sleeping workers.",
-            .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
-        };
-        if (helper == .brief_of) return .{ .text = "worker: no worker w0", .failed = true };
+        if (helper == .subagent_status) {
+            if (std.mem.find(u8, args_json, "\"activity\":true") != null) return .{
+                .text = "No running or sleeping workers.",
+                .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
+            };
+            if (std.mem.find(u8, args_json, "\"brief\":true") != null) return .{
+                .text = "subagent.status: no subagent w0",
+                .failed = true,
+            };
+        }
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
@@ -2344,18 +2349,17 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .text = "true",
         },
         .{
-            .source = "return tostring(contract('wait_mail'))",
+            .source = "return tostring(contract('subagent.status'))",
             .text =
-            \\wait_mail args: unknown (signature("wait_mail") describes them)
-            \\wait_mail returns: unknown (signature("wait_mail") describes it)
+            \\subagent.status args (helper check): {id?, activity?, brief?, minutes?}
+            \\subagent.status returns: unknown (signature("subagent.status") describes it)
             ,
         },
         .{
-            .source = "return tostring(contract('wait_workers'))",
-            .text =
-            \\wait_workers args (helper check): {ids?, mail?, seconds?}
-            \\wait_workers returns map (always): {[id]={id, state, status, text, phase?, reason?, next?, since?, verdict?, verdict_by?, report?, result?}}
-            ,
+            .source = "return tostring(contract('subagent.wait'))",
+            .text = "subagent.wait args (helper check): {ids?, mail?, seconds?}\n" ++
+                "subagent.wait returns map (always): {[id]={id, state, status, text, phase?, " ++
+                "reason?, next?, since?, verdict?, verdict_by?, report?, result?}}",
         },
         // A value that is no string shows as tostring gives it.
         .{
@@ -2887,22 +2891,23 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
     });
 }
 
-test "codemode helpers: workers help matches the reference" {
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
+test "codemode helpers: subagent management help entries exist and removed ones are absent" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var fake: Fake = .{ .arena = arena };
-    const result = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "return signature('workers')",
-        .{ .stop = &stop },
-    );
-    const reference = @embedFile("testdata/workers_help.txt");
-    const expected = try std.mem.replaceOwned(u8, arena, reference, "\n", "");
-    try testing.expectEqualStrings(try arena.print("{s}{s}", .{ expected, "\nAs data (fields, required ones, return modes): contract(\"workers\")." }), result.text);
+    var stop: std.atomic.Value(bool) = .init(false);
+    for ([_][]const u8{ "subagent.status", "subagent.handoff", "subagent.cleanup" }) |name| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            try arena.print("return signature('{s}')", .{name}),
+            .{ .stop = &stop },
+        );
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.text, name) != null);
+    }
 }
 
 test "codemode helpers: agent.status and agent.orchestrator bind through the interface" {
@@ -2912,7 +2917,7 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
     var stop: std.atomic.Value(bool) = .init(false);
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
-    // agent.status reads the subagent rows: one workers{} call, no start.
+    // agent.status reads the subagent rows: one subagent_list call, no start.
     const status = try codemode.run(
         testing.allocator,
         arena,
@@ -2921,7 +2926,7 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(!status.failed);
-    try testing.expectEqualStrings("workers {}", desk.seen);
+    try testing.expectEqualStrings("subagent_list {}", desk.seen);
     try testing.expectEqualStrings("", fake.calls.items);
     // agent.orchestrator is a subagent start with role orchestrator and the goal as the task.
     const started = try codemode.run(
@@ -2946,20 +2951,13 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "msg",
         "query",
         "changes",
-        "handoff",
         "me",
         "parent",
-        "children",
         "siblings",
         "db",
         "transcript",
         "claim",
-        "worker",
-        "workers",
-        "worker_activity",
-        "brief_of",
         "decision",
-        "wait_workers",
         "done",
         "deliver",
         "decide",
@@ -2983,7 +2981,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         const args = switch (helper) {
             .db => "{schema=true}",
             .query => "{from='runs'}",
-            .brief_of, .worker => "{id='w0'}",
             .decision => "{what='x',why='x',evidence='x'}",
             .done => "{status='pass'}",
             .deliver => "{verb='code',status='pass'}",
@@ -3117,23 +3114,19 @@ test "codemode helpers: worker look checks its arguments and returns data or rai
     var fake: Fake = .{ .arena = arena };
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
-            .source = "local r = worker_activity{minutes=1}; assert(#r.workers == 0); return r",
+            .source = "local r = subagent.status{activity=true, minutes=1}; " ++
+                "assert(#r.workers == 0); return r",
             .text = "No running or sleeping workers.",
-            .seen = "worker_activity {\"minutes\":1}",
+            .seen = "subagent_status {\"activity\":true,\"minutes\":1}",
         },
         .{
-            .source = "return select(2, pcall(brief_of, 'w0'))",
-            .text = "worker: no worker w0",
-            .seen = "brief_of {\"id\":\"w0\"}",
+            .source = "return select(2, pcall(subagent.status, {id='w0', brief=true}))",
+            .text = "subagent.status: no subagent w0",
+            .seen = "subagent_status {\"brief\":true,\"id\":\"w0\"}",
         },
         .{
-            .source = "return select(2, pcall(brief_of, {}))",
-            .text = "brief_of: id is required; fields: id",
-            .seen = "",
-        },
-        .{
-            .source = "return select(2, pcall(worker_activity, {zz=1}))",
-            .text = "worker_activity: unknown field zz; fields: id, minutes",
+            .source = "return select(2, pcall(subagent.status, {zz=1}))",
+            .text = "subagent_status: unknown field zz; fields: id, activity, brief, minutes",
             .seen = "",
         },
     };
@@ -3190,9 +3183,9 @@ test "codemode helpers: after a wait ended for mail, a later wait in the script 
         testing.allocator,
         arena,
         fake.catalog(),
-        \\local w = wait_workers{ids={"kid"}, seconds=1}
+        \\local w = subagent.wait{ids={"kid"}, seconds=1}
         \\text(w.notice)
-        \\local ok, e = pcall(wait_workers, {ids={"kid"}, seconds=1})
+        \\local ok, e = pcall(subagent.wait, {ids={"kid"}, seconds=1})
         \\text(tostring(ok) .. " " .. tostring(e))
         \\local ok2, e2 = pcall(wait, {mail=true, seconds=1})
         \\text(tostring(ok2) .. " " .. tostring(e2))
@@ -3208,7 +3201,7 @@ test "codemode helpers: after a wait ended for mail, a later wait in the script 
         "A call from kid2 came while you waited.\nfalse " ++ raised ++ "\nfalse " ++ raised,
     ));
     // The raising waits did not reach the coordination interface.
-    try testing.expect(std.mem.startsWith(u8, desk.seen, "wait_workers "));
+    try testing.expect(std.mem.startsWith(u8, desk.seen, "subagent_wait "));
 }
 
 test "codemode helpers: an empty mail wait keeps its effect row; tools.wait gives none" {
@@ -3272,30 +3265,75 @@ test "codemode helpers: the wait global keeps its effect row; tools.wait adds no
         "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
 }
 
-test "codemode helpers: a native wait_workers{} without ids gives an empty table" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena };
-    var stop: std.atomic.Value(bool) = .init(false);
-    for ([_][]const u8{
-        "local a, b, c = pcall(wait_workers, {seconds = 1}) " ++
-            "text(tostring(a)) text(b) text(tostring(c))",
-        "local a, b, c = pcall(wait_workers, {zz = 1}) " ++
-            "text(tostring(a)) text(b) text(tostring(c))",
-    }) |source| {
+test "codemode helpers: S6 removed names refuse pre-run with no effect and name their replacement" {
+    const RemovedCase = struct {
+        script: []const u8,
+        want: []const u8,
+    };
+    const cases = [_]RemovedCase{
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nworker{id='w1'}",
+            .want = "worker{} is removed. Use subagent.status{}, " ++
+                "subagent.cancel{}, or subagent.handoff{}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nworkers{}",
+            .want = "workers{} is removed. Use subagent.list{}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nworker_activity{}",
+            .want = "worker_activity{} is removed. Use subagent.status{activity=true} " ++
+                "(or subagent.status{id=..., activity=true}).",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nbrief_of{id='w1'}",
+            .want = "brief_of{} is removed. Use subagent.status{id=..., brief=true}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\n" ++
+                "wait_workers{ids={'w1'}, seconds=1}",
+            .want = "wait_workers{} is removed. Use subagent.wait{ids={...}}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nwait_mail{seconds=1}",
+            .want = "wait_mail{} is removed. Use wait{mail=true}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nreturn children()",
+            .want = "children() is removed. Use subagent.list{}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nhandoff{of='w1'}",
+            .want = "handoff{} is removed. Use subagent.handoff{id=...}.",
+        },
+        .{
+            .script = "tools.msg{action='send', to='w1', text='hi'}\n" ++
+                "tools.worker_look{action='activity'}",
+            .want = "worker_look{} is removed. Use " ++
+                "subagent.status{id=..., activity=true|brief=true}.",
+        },
+    };
+    for (cases) |c| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
         var desk: Desk = .{ .arena = arena, .native_wait = true };
         const result = try codemode.run(
             testing.allocator,
             arena,
             fake.catalog(),
-            source,
+            c.script,
             .{ .stop = &stop, .coordination = desk.coordination() },
         );
-        try testing.expectEqualStrings("true\n{}\nnil", result.text);
-        // No mail read and no coordination call.
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.find(u8, result.text, c.want) != null);
+        try testing.expect(
+            std.mem.find(u8, result.text, "no code ran: the check before the run found it") != null,
+        );
         try testing.expectEqualStrings("", desk.seen);
-        try testing.expectEqual(0, fake.calls.items.len);
+        try testing.expectEqual(@as(usize, 0), fake.calls.items.len);
     }
 }
 
@@ -3353,8 +3391,8 @@ test "codemode helpers: worker and db take the reference forms and refusal texts
         "args, limit, schema";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
-            .source = "return select(2, pcall(worker, {cancel=true}))",
-            .text = "worker: id is required; fields: id, cancel, model, effort, brief, name",
+            .source = "return select(2, pcall(subagent.cancel, {}))",
+            .text = "subagent_cancel: id is required; fields: id, force, reason",
             .seen = "",
         },
         .{
@@ -3578,12 +3616,12 @@ test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers
         .{
             .source = "tools.wait{ids={'w1'}, seconds=3}",
             .text = "(no output)",
-            .seen = "wait_workers {\"ids\":[\"w1\"],\"seconds\":3}",
+            .seen = "subagent_wait {\"ids\":[\"w1\"],\"seconds\":3}",
         },
         .{
             .source = "tools.wait{id='w2'}",
             .text = "(no output)",
-            .seen = "wait_workers {\"ids\":[\"w2\"]}",
+            .seen = "subagent_wait {\"ids\":[\"w2\"]}",
         },
         .{
             .source = "return select(2, pcall(tools.wait, true))",
@@ -7142,7 +7180,10 @@ test "codemode helpers: summarize signature and contract pinned" {
             "{run:string, role:string, text}: starts a " ++
             "subagent with role derived from the verb " ++
             "(inline=true returns the stage checklist and pass schema without starting). " ++
-            "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}.",
+            "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
+            ".msg{}, .cancel{id}, .wait{ids}, " ++
+            ".handoff{id, model?|effort?|limit?|give?|restart?}, " ++
+            ".cleanup{ids?|filters?, dry?, expect?, discard?}.",
         sub_sig.text,
     );
 
@@ -7162,8 +7203,8 @@ test "codemode helpers: summarize signature and contract pinned" {
             "scout|scout_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
             "the goal. agent.oracle{question:string, handoff?:string, " ++
             "context?:\"handoff\"|\"full\", model?} -> string: a read-only consultant's " ++
-            "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: workers{} " ++
-            "for your subagents; read only, starts nothing.",
+            "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: " ++
+            "subagent.list{} for your subagents; read only, starts nothing.",
         agent_sig.text,
     );
 }

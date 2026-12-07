@@ -73,7 +73,7 @@ pub const Kind = enum {
     body,
     /// A bash command that sleeps 5 s or more: wait_for.
     wait,
-    /// 2 or more worker status or activity calls in one batch: worker_activity{}.
+    /// 2 or more worker status or activity calls in one batch: subagent.status{activity=true}.
     workers,
     /// A shell grep, rg, find, ls or cat under a library root: the path tool's call in the root
     /// form.
@@ -142,7 +142,7 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "nothing.",
     .wait = "If this command waits for a job or a file: wait_for returns as soon as the line " ++
         "appears and stops at its timeout; a fixed sleep always waits the whole time.",
-    .workers = "If you check several workers: worker_activity{} without an id gives one line " ++
+    .workers = "If you check several workers: subagent.status{activity=true} gives one line " ++
         "per running worker of yours, in one call. It only reads.",
     .root = "If the shell command failed or you look into this library folder again: this call " ++
         "does the same by its root path NAME:REL and needs no shell or absolute path. It only " ++
@@ -495,7 +495,7 @@ pub fn hint(
     }
     if (id_count >= 2 and guide.pick(.workers)) return format_text(
         arena,
-        "{s}\ntext(worker_activity{{}})",
+        "{s}\ntext(subagent.status{{activity=true}})",
         .{TEXT.get(.workers)},
     );
 
@@ -1714,7 +1714,7 @@ test "guide hint reference workers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const status: Call = .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"yw_1\"}" };
-    const prefix = "If you check several workers: worker_activity{} without an id " ++
+    const prefix = "If you check several workers: subagent.status{activity=true} " ++
         "gives one line " ++
         "per running worker of yours, in one call. It only reads.";
     const single = try hint_batch(&guide, &arena, HINT_CONTEXT, &.{status});
@@ -1726,7 +1726,8 @@ test "guide hint reference workers" {
         .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_1\"}" },
         .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_2\"}" },
     }));
-    try testing.expectEqualStrings(prefix ++ "\ntext(worker_activity{})", try hint_batch(
+    const want = prefix ++ "\ntext(subagent.status{activity=true})";
+    try testing.expectEqualStrings(want, try hint_batch(
         &guide,
         &arena,
         HINT_CONTEXT,
@@ -2126,7 +2127,7 @@ test "guide: Workers fires for 2 status calls, at most GUIDE_HINT_MAX times a se
     };
     const text = try run_batch(&guide, &arena, context, &two);
     try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several workers"));
-    try testing.expect(std.mem.endsWith(u8, text, "text(worker_activity{})"));
+    try testing.expect(std.mem.endsWith(u8, text, "text(subagent.status{activity=true})"));
     try testing.expect((try run_batch(&guide, &arena, context, &two)).len > 0);
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
     try testing.expectEqual(@as(u8, GUIDE_HINT_MAX), guide.fired.get(.workers));

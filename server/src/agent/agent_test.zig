@@ -1255,11 +1255,12 @@ const SteerTool = struct {
         _: *const std.atomic.Value(bool),
     ) tools_module.Result {
         const self: *SteerTool = @ptrCast(@alignCast(context));
-        // The native worker tool steers; the worker{} helper takes no steer field.
+        // Steer goes through msg{to=..., text=..., urgent=true} (subagent.msg).
         const result = self.sender.coordinator.call(
             arena,
-            .worker,
-            "{\"action\":\"steer\",\"id\":\"yw_steer\",\"text\":\"Switch to src/next.zig\"}",
+            .msg,
+            "{\"action\":\"send\",\"to\":\"yw_steer\"," ++
+                "\"text\":\"Switch to src/next.zig\",\"urgent\":true}",
         ) catch return .{ .text = "could not steer", .is_error = true };
         return .{ .text = result.text, .is_error = result.failed };
     }
@@ -2279,8 +2280,8 @@ test "agent core: mail wake: a sleep-only bash while workers run ends early on m
     try testing.expectEqual(@as(usize, 4), messages.len);
     const text = messages[2].blocks[0].tool_result.parts[0].text;
     const want = "sleep: ended after 3 s: mail came. Next time use the codemode helpers " ++
-        "wait_workers{ids={...}, seconds=N} or wait_mail(seconds) instead of a shell sleep: " ++
-        "they end when a worker ends or mail comes.";
+        "subagent.wait{ids={...}, seconds=N} or wait{mail=true, seconds=N} instead of a " ++
+        "shell sleep: they end when a worker ends or mail comes.";
     try testing.expectEqualStrings(want, text[0..@min(text.len, want.len)]);
     try h.finish();
 }

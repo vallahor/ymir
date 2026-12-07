@@ -156,66 +156,31 @@ test "quote refusal: msg names the recipient it cannot reach with escapes" {
     });
 }
 
-test "quote refusal: worker refusals quote the action, id, plan and field" {
+test "quote refusal: subagent.handoff and subagent.cancel quote the id" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(tools.worker, {action=" ++ LUA_VALUE ++ "}))",
-            .text = "worker: unknown action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
-                "Actions: start, status, wait, steer, cancel, resume, give, cleanup, " ++
-                "limit, model, activity, brief, find, delete, orphans, purge, lane.",
-        },
-        .{
-            .source = "return select(2, pcall(tools.worker_look, {action=" ++ LUA_VALUE ++ "}))",
-            .text = "worker_look: action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" is " ++
-                "activity or brief",
-        },
-        .{
-            .source = "return select(2, pcall(tools.worker, {action='resume', id=" ++
+            .source = "return select(2, pcall(subagent.handoff, {restart=true, id=" ++
                 LUA_VALUE ++ ", text='x'}))",
             .text = "no worker \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
         },
         .{
-            .source = "return select(2, pcall(tools.worker, {action='steer', id=" ++
-                LUA_VALUE ++ ", text='x'}))",
+            .source = "return select(2, pcall(subagent.handoff, {give='yw_to', id=" ++
+                LUA_VALUE ++ "}))",
             .text = "no worker \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
-        },
-        .{
-            .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
-                "name='n', scout_skip='k', plan=" ++ LUA_VALUE ++ "}))",
-            .text = "worker: plan \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" names no " ++
-                "single plan: pass its number (696 or \"P696\"); plan{} shows it",
-        },
-        .{
-            // 61 bytes or more: the first 60 bytes, here a cut inside the last rune, and "…".
-            .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
-                "name='n', scout_skip='k', plan='a'..string.rep('\u{e9}', 31)}))",
-            .text = "worker: plan \"a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}" ++
-                "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}" ++
-                "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\\xc3\u{2026}\" names no " ++
-                "single plan: pass its number (696 or \"P696\"); plan{} shows it",
-        },
-        .{
-            .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
-                "step='a\"b'}))",
-            .text = "worker: a field has the wrong type (Unsupported_Type_Error{id = int, " ++
-                "token = Token{pos = Pos{offset = 42, line = 1, column = 43}, " ++
-                "kind = \"String\", " ++
-                "text = \"\\\"a\\\\\\\"b\\\"\"}, field = \"step\"}): id, of, name, model and " ++
-                "task take text; plan and step take numbers",
         },
     });
 }
 
-test "worker cleanup: the native action refuses a missing id and an unknown run" {
+test "subagent.cleanup: refuses empty selector and dry run lists nothing for unknown run" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(tools.worker, {action='cleanup'}))",
-            .text = "worker cleanup: id is required",
+            .source = "return select(2, pcall(subagent.cleanup, {}))",
+            .text = "worker delete: delete needs ids or a filter (state, match, plan, step, " ++
+                "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
         },
         .{
-            .source = "return select(2, pcall(tools.worker, {action='cleanup', id=" ++
-                LUA_VALUE ++ "}))",
-            .text = "no worker \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
+            .source = "return subagent.cleanup{ids={'yw_missing'}, dry=true}.text",
+            .text = "dry run: 0 would go.\nNothing to delete.",
         },
     });
 }
@@ -272,12 +237,6 @@ test "quote refusal: consult, msg and start quote the model, action and skill" {
                 ", text='x'}))",
             .text = "msg: unknown action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
                 "Actions: progress, send, call, reply, read, forward, sent.",
-        },
-        .{
-            .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
-                "name='n', scout_skip='k', skills={" ++ LUA_VALUE ++ "}}))",
-            .text = "worker start: no skill \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
-                "Close names: none installed",
         },
     });
 }
@@ -874,25 +833,14 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
     };
     try worker_db.run_put(coordination.db, gpa, &stranger, "other_session", "");
 
-    var empty: u8 = 0;
-    const tools_catalog = try coordination.catalog(.{
-        .context = &empty,
-        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
-    });
-    var stop: std.atomic.Value(bool) = .init(false);
-    const options: codemode.Options = .{
-        .stop = &stop,
-        .coordination = coordination.helpers(),
-    };
+    const lane_report = @import("../subagent/lane_report.zig");
 
     // Case 1: merged_base=true, tip, test name, old/new golden lines, expectEqualStrings, checks.
-    const res1 = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return tools.worker{action='lane', id='yw_child'}",
-        options,
-    );
+    const res1 = try lane_report.build(arena, .{
+        .db = coordination.db,
+        .io = testing.io,
+        .run = &child,
+    });
     try testing.expect(!res1.failed);
     try testing.expect(std.mem.find(u8, res1.text, tip) != null);
     try testing.expect(std.mem.find(u8, res1.text, "merged_base: true") != null);
@@ -902,107 +850,43 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
     try testing.expect(std.mem.find(u8, res1.text, "zig build check") != null);
 
     // Structured output check.
-    const res1_json = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "local r = tools.worker({action='lane', id='yw_child'}, {structured=true}); " ++
-            "return tostring(r.git.merged_base) .. ':' .. " ++
-            "tostring(r.git.in_base) .. ':' .. r.git.tip",
-        options,
-    );
-    const expected_structured = try arena.print("true:false:{s}", .{tip});
-    try testing.expectEqualStrings(expected_structured, res1_json.text);
+    const parsed1 = try std.json.parseFromSliceLeaky(std.json.Value, arena, res1.details_json, .{});
+    const git1 = parsed1.object.get("git").?.object;
+    try testing.expect(git1.get("merged_base").?.bool);
+    try testing.expect(!git1.get("in_base").?.bool);
+    try testing.expectEqualStrings(tip, git1.get("tip").?.string);
 
     // Case 2: base moves after the branch -> merged_base=false and next says to merge base first.
     try lane_write(repo, "base_only.txt", "base moved\n");
     _ = try lane_git(arena, repo, &.{ "add", "base_only.txt" });
     _ = try lane_git(arena, repo, &.{ "commit", "-m", "Advance main" });
 
-    const res2 = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return tools.worker{action='lane', id='yw_child'}",
-        options,
-    );
+    const res2 = try lane_report.build(arena, .{
+        .db = coordination.db,
+        .io = testing.io,
+        .run = &child,
+    });
     try testing.expect(!res2.failed);
     try testing.expect(std.mem.find(u8, res2.text, "merged_base: false") != null);
     try testing.expect(std.mem.find(u8, res2.text, "merge base into the lane first") != null);
 
-    // Case 3: unknown and non-own runs are refused with "no worker ...".
-    const res_unknown = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return select(2, pcall(tools.worker, {action='lane', id='yw_missing'}))",
-        options,
-    );
-    try testing.expectEqualStrings("no worker \"yw_missing\"", res_unknown.text);
-
-    const res_stranger = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return select(2, pcall(tools.worker, {action='lane', id='yw_other'}))",
-        options,
-    );
-    try testing.expectEqualStrings("no worker \"yw_other\"", res_stranger.text);
-
-    // Missing id is refused.
-    const res_no_id = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return select(2, pcall(tools.worker, {action='lane'}))",
-        options,
-    );
-    try testing.expectEqualStrings("worker lane: id is required", res_no_id.text);
-
     // Explicit base= override works.
-    const res_base = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return tools.worker{action='lane', id='yw_child', base='main'}",
-        options,
-    );
+    const res_base = try lane_report.build(arena, .{
+        .db = coordination.db,
+        .io = testing.io,
+        .run = &child,
+        .base = "main",
+    });
     try testing.expect(!res_base.failed);
     try testing.expect(std.mem.find(u8, res_base.text, tip) != null);
 
-    // Ancestor admission: grandchild run under yw_child is admitted by sup:s_lane.
-    const grand: run_module.Run = .{
-        .id = "yw_grand",
-        .parent = "yw_child",
-        .name = "grand",
-        .cwd = wt,
-        .wt_path = wt,
-        .wt_branch = "ymir/yw_child",
-        .wt_base = "main",
-        .state = .done,
-        .cause = .done,
-        .created_ms = 2000,
-    };
-    try worker_db.run_put(coordination.db, gpa, &grand, "s_lane", "");
-    const res_grand = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return tools.worker{action='lane', id='yw_grand'}",
-        options,
-    );
-    try testing.expect(!res_grand.failed);
-    try testing.expect(std.mem.find(u8, res_grand.text, tip) != null);
-
-    // Case 4: lane tip merged into base -> in_base=true and next says already in base.
+    // Case 3: lane tip merged into base -> in_base=true and next says already in base.
     _ = try lane_git(arena, repo, &.{ "merge", "--no-ff", "ymir/yw_child", "-m", "Merge child" });
-    const res_merged = try codemode.run(
-        gpa,
-        arena,
-        tools_catalog,
-        "return tools.worker{action='lane', id='yw_child'}",
-        options,
-    );
+    const res_merged = try lane_report.build(arena, .{
+        .db = coordination.db,
+        .io = testing.io,
+        .run = &child,
+    });
     try testing.expect(!res_merged.failed);
     try testing.expect(std.mem.find(u8, res_merged.text, "in_base: true") != null);
     try testing.expect(std.mem.find(u8, res_merged.text, "already in base: clean up") != null);

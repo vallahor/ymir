@@ -72,28 +72,26 @@ pub const Helper = enum {
     lesson,
     // flow
     outcome,
-    wait_mail,
     // coordination (the Coordination interface)
     wait,
     subagent,
+    subagent_list,
+    subagent_status,
+    subagent_cancel,
+    subagent_wait,
+    subagent_handoff,
+    subagent_cleanup,
     plan,
     msg,
     query,
     changes,
-    handoff,
     me,
     parent,
-    children,
     siblings,
     db,
     transcript,
     claim,
-    worker,
-    workers,
-    worker_activity,
-    brief_of,
     decision,
-    wait_workers,
     done,
     deliver,
     decide,
@@ -107,27 +105,20 @@ pub const Helper = enum {
     commitment,
 };
 
-/// The coordination helpers: each calls `Coordination.call`.
+/// The global coordination helpers: each calls `Coordination.call` and is bound in globals.
 pub const COORDINATION = [_]Helper{
     .wait,
     .plan,
     .msg,
     .query,
     .changes,
-    .handoff,
     .me,
     .parent,
-    .children,
     .siblings,
     .db,
     .transcript,
     .claim,
-    .worker,
-    .workers,
-    .worker_activity,
-    .brief_of,
     .decision,
-    .wait_workers,
     .done,
     .deliver,
     .decide,
@@ -138,8 +129,21 @@ pub const COORDINATION = [_]Helper{
     .commitment,
 };
 
+/// The `subagent.*` management helpers: bound only under `subagent.*` (not as globals).
+pub const SUBAGENT_MANAGEMENT = [_]Helper{
+    .subagent_list,
+    .subagent_status,
+    .subagent_cancel,
+    .subagent_wait,
+    .subagent_handoff,
+    .subagent_cleanup,
+};
+
 pub fn is_coordination(helper: Helper) bool {
     for (COORDINATION) |c| {
+        if (c == helper) return true;
+    }
+    for (SUBAGENT_MANAGEMENT) |c| {
         if (c == helper) return true;
     }
     return false;
@@ -155,36 +159,14 @@ pub const Spec = struct {
     hidden: []const []const u8 = &.{},
 };
 
-const WORKER_FILTER_FIELDS = [_][]const u8{
+const SUBAGENT_FILTER_FIELDS = [_][]const u8{
     "ids",        "id",         "state", "match",   "plan",      "step", "merged", "has_worktree",
     "has_branch", "older_than", "tree",  "orphans", "leftovers",
 };
 
-// The reference describes the worker selection and preview in the workers contract.
-const WORKERS_HELP =
-    "workers{ids?:string[] (id=), " ++
-    "state?:\"queued\"|\"running\"|\"sleeping\"|\"done\"|\"failed\"|\"cancelled\"|\"died\"|\"li" ++
-    "ve\"|\"ended\", match?:string (in id, name or task), plan?:integer, " ++
-    "step?:integer, merged?:boolean, has_worktree?:boolean, " ++
-    "has_branch?:boolean, older_than?:number (minutes since its end), " ++
-    "tree?:\"me\" (the runs you command, default)|\"all\" (your session's tree), " ++
-    "orphans?:boolean (only ymir/yw_* worktrees and branches with no run, and " ++
-    "rows whose worktree or branch is gone), leftovers?:boolean (a main session " ++
-    "only: project-wide, the runs of ended sessions that still have a worktree " ++
-    "or branch, and the orphans; rows {id, state, branch, worktree, " ++
-    "has_worktree, merged, dirty, age_min} only)} -> 2 values: rows:{{id, " ++
-    "name?, state, orphan?:\"worktree\"|\"branch\"|\"row\", plan?, step?, branch?, " ++
-    "has_branch, merged, ahead, head?, worktree?, has_worktree, " ++
-    "dirty?:\"clean\"|\"build\"|\"ignored\"|\"source\"|\"unknown\", cleanup?, age_min, " ++
-    "subject?}}, text (one line per row). Read only; worker find gives the " ++
-    "same. Delete: tools.worker{action=\"delete\", ids={...} or the same filters, " ++
-    "dry?=true, expect?=N, discard?=true} -> text; each row gets action " ++
-    "\"delete\" (dry), \"deleted\" or \"refused\" and why. Merged work goes, ignored " ++
-    "and build files too; unmerged commits or source changes need discard=true " ++
-    "(the answer gives the head commit); live runs, runs outside your tree " ++
-    "(leftovers=true: of a live session) and trees in use are refused; " ++
-    "expect=N: a different count deletes nothing and raises. The run row stays, " ++
-    "cleanup \"deleted\".";
+const SUBAGENT_CLEANUP_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{
+    "filters", "dry", "expect", "discard",
+};
 
 /// The fields of git and git_data.
 const GIT_FIELDS = [_][]const u8{
@@ -212,11 +194,7 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const WORKER_FIELDS = [_][]const u8{
-    "id",    "cancel", "force", "reason",
-    "model", "effort", "brief", "name",
-};
-const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
+const SUBAGENT_WAIT_USAGE = "subagent.wait{ids={\"w1\"}, seconds=30}: fields ids, mail, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .pick = .{
@@ -426,18 +404,44 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .wait = .{
         .fields = &.{ "ids", "mail", "seconds", "call", "timeout" },
-        .usage = "wait{ids?, mail?, seconds?}",
-        .returns = "the runs or mail that ended the wait",
-    },
-    .wait_mail = .{
-        .fields = &.{ "seconds", "call", "timeout" },
-        .usage = "wait_mail{seconds?, call?} or wait_mail(seconds)",
+        .usage = "wait{mail=true, seconds?, call?}",
         .returns = "mail text, or nil and the text after the time",
     },
     .subagent = .{
         .fields = null,
         .usage = "subagent.<verb>{task, ...}",
         .returns = "{run, role, text}",
+    },
+    .subagent_list = .{
+        .fields = &SUBAGENT_FILTER_FIELDS,
+        .usage = "subagent.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
+            "has_branch?, older_than?, tree?, orphans?, leftovers?}",
+        .returns = "rows, text",
+    },
+    .subagent_status = .{
+        .fields = &.{ "id", "activity", "brief", "minutes" },
+        .usage = "subagent.status{id?, activity?, brief?, minutes?}",
+        .returns = "status, activity or brief data and text",
+    },
+    .subagent_cancel = .{
+        .fields = &.{ "id", "force", "reason" },
+        .usage = "subagent.cancel{id, force?, reason?}",
+        .returns = "{text}",
+    },
+    .subagent_wait = .{
+        .fields = &.{ "ids", "mail", "seconds" },
+        .usage = SUBAGENT_WAIT_USAGE,
+        .returns = "the subagent status for each id, and an optional notice field",
+    },
+    .subagent_handoff = .{
+        .fields = &.{ "id", "model", "effort", "limit", "give", "restart", "text", "name" },
+        .usage = "subagent.handoff{id, model?, effort?, limit?, give?, restart?, text?}",
+        .returns = "{run, text} or {text}",
+    },
+    .subagent_cleanup = .{
+        .fields = &SUBAGENT_CLEANUP_FIELDS,
+        .usage = "subagent.cleanup{ids?|filters?, dry?, expect?, discard?}",
+        .returns = "{runs, text} or text",
     },
     .plan = .{
         .fields = &.{
@@ -464,14 +468,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "changes{since?, limit?}",
         .returns = "{items, cursor, cut, text}",
     },
-    .handoff = .{
-        .fields = &.{"of"},
-        .usage = "handoff{of}",
-        .returns = "{run, text}",
-    },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
-    .children = .{ .fields = &.{}, .usage = "children()", .returns = "the child runs" },
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
         .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
@@ -488,36 +486,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = CLAIM_USAGE,
         .returns = "true; a busy path raises",
     },
-    .workers = .{
-        .fields = &WORKER_FILTER_FIELDS,
-        .usage = WORKERS_HELP,
-        .returns = "rows, text",
-    },
-
     .decision = .{
         .fields = &(DECISION_FIELDS ++ [_][]const u8{"id"}),
         .usage = "decision{what, why, evidence, result?, step?, plan?} or decision{id, result, plan?}",
         .returns = "decision id, text",
-    },
-    .wait_workers = .{
-        .fields = &.{ "ids", "mail", "seconds" },
-        .usage = WAIT_WORKERS_USAGE,
-        .returns = "the worker status for each id, and an optional notice field",
-    },
-    .worker_activity = .{
-        .fields = &.{ "id", "minutes" },
-        .usage = "worker_activity{id?, minutes?}",
-        .returns = "activity data for one worker or {workers, text}",
-    },
-    .brief_of = .{
-        .fields = &.{"id"},
-        .usage = "brief_of{id} or brief_of(id)",
-        .returns = "the worker's brief as data and text",
-    },
-    .worker = .{
-        .fields = &WORKER_FIELDS,
-        .usage = "worker{id, cancel?|model?|brief?|name?, effort?}",
-        .returns = "{text}",
     },
     .done = .{
         .fields = &.{
@@ -873,27 +845,25 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .lessons = lua_lessons,
     .lesson = lua_lesson,
     .outcome = null,
-    .wait_mail = null,
     .wait = null,
     .subagent = null,
+    .subagent_list = null,
+    .subagent_status = null,
+    .subagent_cancel = null,
+    .subagent_wait = null,
+    .subagent_handoff = null,
+    .subagent_cleanup = null,
     .plan = null,
     .msg = null,
     .query = null,
     .changes = null,
-    .handoff = null,
     .me = null,
     .parent = null,
-    .children = null,
     .siblings = null,
     .db = null,
     .transcript = null,
     .claim = null,
-    .worker = null,
-    .workers = null,
-    .worker_activity = null,
-    .brief_of = null,
     .decision = null,
-    .wait_workers = null,
     .done = null,
     .deliver = null,
     .decide = null,
@@ -1103,18 +1073,17 @@ fn lua_workflow_action(
 
 /// The helpers that `tools.NAME` also names when no tool has the name.
 const TOOL_ALIASES = [_][]const u8{
-    "lessons",      "lesson",      "steps",      "gate",            "pick",     "read_lines",
-    "wait_workers", "decision",    "wait_mail",  "claim",           "check",    "around",
-    "outline",      "region",      "refs",       "where",           "read_all", "read_json",
-    "jsonl",        "replace_all", "edit_files", "search",          "me",       "parent",
-    "children",     "siblings",    "workers",    "worker_activity", "brief_of", "db",
-    "query",        "changes",     "handoff",    "transcript",      "tests",    "headless",
-    "git",          "git_data",    "stacks",     "tail",            "wait_for", "procs",
-    "store",        "load",
+    "lessons",    "lesson",  "steps",      "gate",      "pick",     "read_lines",
+    "decision",   "claim",   "check",      "around",    "outline",  "region",
+    "refs",       "where",   "read_all",   "read_json", "jsonl",    "replace_all",
+    "edit_files", "search",  "me",         "parent",    "siblings", "db",
+    "query",      "changes", "transcript", "tests",     "headless", "git",
+    "git_data",   "stacks",  "tail",       "wait_for",  "procs",    "store",
+    "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
-const StrictTool = enum { worker, msg, plan, claim, read_link, decisions };
+const StrictTool = enum { msg, plan, claim, read_link, decisions };
 
 /// ALL_TOOLS: the names of the tools a script may call, in catalog order. TOOL_CATALOG (when
 /// `with_catalog`: the script names it): one table per listed catalog tool, {name, description,
@@ -1423,7 +1392,6 @@ const DELIVER_FORM = "deliver{verb=\"code\"|\"fix\"|\"investigate\"|\"design\"|\
 
 /// The compatibility calls have their own required fields and positional forms.
 fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
-    if (helper == .brief_of or helper == .worker_activity) return worker_look_fields(ev, helper, given);
     assert(helper == .decision);
     const by_id = is_table(ev, given) and get(ev, given.u.t, "id").kind != .nil;
     const form: NamedForm = if (by_id) .{
@@ -1446,11 +1414,11 @@ fn one_coordination_field(ev: *Eval, key: []const u8, field: Value) LuaFailure!V
     return value.table_value(table);
 }
 
-pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!Value {
-    if (!is_table(ev, given)) return eval.throw(ev, WAIT_WORKERS_USAGE);
+pub fn subagent_wait_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!Value {
+    if (!is_table(ev, given)) return eval.throw(ev, SUBAGENT_WAIT_USAGE);
     const named_ids = get(ev, given.u.t, "ids");
     const ids = either(named_ids, given);
-    if (!is_table(ev, ids)) return eval.throw(ev, WAIT_WORKERS_USAGE);
+    if (!is_table(ev, ids)) return eval.throw(ev, SUBAGENT_WAIT_USAGE);
     const fields = try new_table(ev);
     const list = try new_list(ev);
     const length: usize = @intCast(value.raw_len(&ev.o, ids.u.t));
@@ -1474,7 +1442,7 @@ pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!V
             }
             input = value.table_value(alias);
         }
-        const named = try check_named(ev, .wait_workers, input, false);
+        const named = try check_named(ev, .subagent_wait, input, false);
         const time = get(ev, named, "seconds");
         if (value.truthy(time)) try put(ev, fields, "seconds", time);
         const mail = get(ev, named, "mail");
@@ -1485,26 +1453,9 @@ pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!V
     return value.table_value(fields);
 }
 
-/// Both worker look helpers accept a string in place of {id=...}.
-fn worker_look_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
-    const input = if (given.kind == .string) input: {
-        const fields = try new_table(ev);
-        try put(ev, fields, "id", given);
-        break :input value.table_value(fields);
-    } else if (helper == .worker_activity and !value.truthy(given))
-        value.table_value(try new_table(ev))
-    else
-        given;
-    const fields = try check_named(ev, helper, input, false);
-    if (helper == .brief_of and get(ev, fields, "id").kind == .nil) {
-        return eval.throw(ev, "brief_of: id is required; fields: id");
-    }
-    return value.table_value(fields);
-}
-
-/// The data from worker look has no top-level null fields. A brief (or an activity list)
-/// displays its text field; a single activity row has a line field instead.
-pub fn worker_look_result(ev: *Eval, details: Value) LuaFailure!Value {
+/// The structured status/activity/brief table has no top-level null fields. A brief (or an
+/// activity list) displays its text field; a single activity row has a line field instead.
+pub fn status_look_result(ev: *Eval, details: Value) LuaFailure!Value {
     if (!is_table(ev, details)) return eval.throw(ev, try ev.arena.print(
         "bad argument #1 to 'for iterator' (table expected, got {s})",
         .{value.type_name(details)},
@@ -1549,10 +1500,7 @@ pub fn rows_without_null(ev: *Eval, details: TableId) LuaFailure!void {
 pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     assert(is_coordination(helper));
     switch (helper) {
-        .brief_of,
-        .worker_activity,
-        .decision,
-        => return reference_coordination_fields(ev, helper, given),
+        .decision => return reference_coordination_fields(ev, helper, given),
         else => {},
     }
     if (helper == .db) switch (given.kind) {
@@ -1574,28 +1522,32 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         key = next.k;
         if (next.k.kind == .string) {
             const key_text = value.as_str(&ev.o, next.k);
-            if (tool_fields.is_option(key_text)) continue;
+            if (tool_fields.parse_option(key_text)) |option| switch (option) {
+                .always => continue,
+                // Only string expect ("ok"|"fail"|"any") is a call outcome option; numeric
+                // expect=N (e.g. subagent.cleanup{expect=N}) is a real argument.
+                .expect => if (next.v.kind == .string) continue,
+            };
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
     if (helper == .db) try db_aliases(ev, copy);
     const input = value.table_value(copy);
-    if (helper == .worker) return value.table_value((try check_named_form(
+    if (helper == .subagent_cancel) return value.table_value((try check_named_form(
         ev,
         helper,
         input,
         false,
         .{
-            .fields = &WORKER_FIELDS,
-            .field_text = "id, cancel, model, effort, brief, name",
+            .fields = &.{ "id", "force", "reason" },
+            .field_text = "id, force, reason",
             .required = &.{.{ .field = "id" }},
             .custom_fields = true,
         },
     )).table);
     if (helper == .wait and value.truthy(get(ev, copy, "ids"))) {
-        if (!value.truthy(get(ev, copy, "mail"))) {
-            return wait_workers_fields(ev, input, NIL);
-        }
+        if (!value.truthy(get(ev, copy, "mail")))
+            return subagent_wait_fields(ev, input, NIL);
     }
     const named = try check_named(ev, helper, input, ev.builtin_lua);
     if (helper == .transcript) try transcript_args(ev, named);

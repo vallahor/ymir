@@ -98,22 +98,19 @@ pub const Name = enum {
     approval,
     claim,
     decisions,
-    worker,
     ask_user,
     db_query,
     search_index,
     lesson_store,
     proc_stack,
-    worker_look,
     coord,
     read_link,
     workflow,
 };
 
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
-/// and lesson{}, stacks{}, worker_activity{}, brief_of{} and report{}). The runner serves
-/// each with the code of its helper.
-pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, worker_look, coord };
+/// and lesson{}, stacks{}). The runner serves each with the code of its helper.
+pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, coord };
 
 const START_FIELDS = [_][]const u8{
     "task",
@@ -131,106 +128,6 @@ const START_FIELDS = [_][]const u8{
     "lessons",
     "agent",
 };
-
-const WORKER_SCHEMA =
-    "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
-    "\"wait\",\"steer\",\"cancel\",\"resume\",\"give\"," ++
-    "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
-    "\"delete\",\"orphans\",\"purge\",\"lane\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
-    "\"start: agent role (worker or supervisor; default worker)\"," ++
-    "\"enum\":[\"worker\",\"supervisor\"]," ++
-    "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
-    "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
-    "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
-    "opped\"," ++
-    "\"type\":\"object\"},\"display_title\":{\"description\":\"UI title, ≤96 bytes; no" ++
-    "t task text\"," ++
-    "\"type\":\"string\"},\"scout_skip\":{\"description\":\"start: nonempty reason for a" ++
-    " task with no checkout source; refused when the task names checkout files; mutually" ++
-    " exclusive with scout\"," ++
-    "\"type\":\"string\",\"minLength\":1,\"maxLength\":8192},\"scout\":{" ++
-    "\"description\":\"start: required unless the task names checkout files (start runs " ++
-    "their scout) or scout_skip gives a reason. 1..4 receiver-l" ++
-    "ocal executable recipes (legacy text alone is insufficient); 8 KiB request; 24 KiB " ++
-    "bounded result. Runs in receiver checkout before first request; no inheritance. Pas" ++
-    "s selected context to supervisors.\"," ++
-    "\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{" ++
-    "\"type\":\"object\",\"oneOf\":[{\"required\":[\"path\"]},{\"required\":[\"paths\"]}" ++
-    "],\"additionalProperties\":false,\"properties\":{\"path\":{" ++
-    "\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"minItems\":1," ++
-    "\"maxItems\":4,\"items\":{\"type\":\"string\"}},\"queries\":{" ++
-    "\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{" ++
-    "\"type\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"]}" ++
-    ",\"run\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{" ++
-    "\"type\":\"string\"}},\"pattern\":{\"type\":\"string\"},\"symbol\":{" ++
-    "\"type\":\"string\"},\"mode\":{\"enum\":[\"definitions\",\"tree\"]}" ++
-    ",\"depth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8}" ++
-    ",\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{" ++
-    "\"type\":\"integer\",\"minimum\":1,\"maximum\":20000},\"json\":{" ++
-    "\"type\":\"boolean\"},\"watch\":{\"type\":\"boolean\"},\"text\":{" ++
-    "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
-    " wins over a :thinking suffix\"," ++
-    "\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
-    "\"type\":\"string\"},\"base\":{\"description\":\"lane: base branch or ref " ++
-    "(default main)\",\"type\":\"string\"}," ++
-    "\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
-    "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
-    "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"," ++
-    "\"eval\",\"summarize\"]," ++
-    "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
-    "\"type\":\"string\"},\"max\":{\"description\":\"limit: workers of your tree at once\"," ++
-    "\"type\":\"integer\"},\"metadata\":{\"type\":\"object\"},\"minutes\":{" ++
-    "\"description\":\"activity: window, default 20\",\"type\":\"number\"}" ++
-    ",\"model\":{\"description\":\"provider/id[:thinking]; start: default yours; model: " ++
-    "the new one, it keeps its session\"," ++
-    "\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"of\":{\"description\":\"start" ++
-    ": the worker this run reviews\"," ++
-    "\"type\":\"string\"},\"plan\":{\"type\":\"integer\"},\"priority\":{" ++
-    "\"type\":\"integer\"},\"restart\":{\"type\":\"string\"},\"skills\":{" ++
-    "\"description\":\"start: skills of its first request\"," ++
-    "\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"step\":{" ++
-    "\"description\":\"start: the plan step it takes\",\"type\":\"integer\"}" ++
-    ",\"strategy\":{\"type\":\"string\"},\"task\":{\"description\":\"start: complete bri" ++
-    "ef; no inherited conversation; plain English sentences with normal spaces (\\\"exit" ++
-    " 0\\\", not \\\"exit0\\\")\"," ++
-    "\"type\":\"string\"},\"text\":{\"description\":\"steer: the message; resume: what n" ++
-    "ext; cancel: why\"," ++
-    "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 86400\"," ++
-    "\"type\":\"number\"},\"mail\":{\"description\":\"wait: wake on any unread mail and " ++
-    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":" ++
-    "\"find, delet" ++
-    "e: me (the runs you command, default) or all (your session's tree)\"," ++
-    "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
-    "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
-    "hans: their yw_ id)\"," ++
-    "\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"state\":{" ++
-    "\"description\":\"find, delete: queued, running, sleeping, done, failed, cancelled," ++
-    " died, live or ended\"," ++
-    "\"type\":\"string\"},\"match\":{\"description\":\"find, delete: text in the id, name or task\"," ++
-    "\"type\":\"string\"},\"merged\":{\"description\":\"find, delete: its branch is in its base\"," ++
-    "\"type\":\"boolean\"},\"has_worktree\":{\"type\":\"boolean\"}" ++
-    ",\"has_branch\":{\"type\":\"boolean\"},\"older_than\":{\"description\":\"find, dele" ++
-    "te: minutes since its end\"," ++
-    "\"type\":\"number\"},\"orphans\":{\"description\":\"find, delete: only ymir/yw_* wo" ++
-    "rktrees and branches with no run, and rows whose worktree or branch is gone (orphan" ++
-    "s = find with orphans=true)\"," ++
-    "\"type\":\"boolean\"},\"leftovers\":{\"description\":\"find, delete, a main session" ++
-    " only: the runs of ended sessions project-wide, minimal fields\"," ++
-    "\"type\":\"boolean\"},\"dry\":{\"description\":\"delete: show what would go and wha" ++
-    "t is refused; purge (main session: ended runs): count only, default true\"," ++
-    "\"type\":\"boolean\"},\"discard\":{\"description\":\"delete: also unmerged commits " ++
-    "and source changes; the answer gives the head commit to recover them\"," ++
-    "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++
-    " else nothing goes\"," ++
-    "\"type\":\"integer\"},\"to\":{\"description\":\"give: live run id or name in your " ++
-    "session tree that takes ownership\",\"type\":\"string\"},\"force\":{\"description\":" ++
-    "\"cancel: required with reason when the run has turns or commits ahead of base\"," ++
-    "\"type\":\"boolean\"},\"reason\":{\"description\":\"cancel: required with force=true " ++
-    "when the run has turns or commits ahead of base\",\"type\":\"string\"},\"worktree\":{" ++
-    "\"description\":\"start: own git worktree (ymir" ++
-    "/<id>); default true in a git checkout with a commit, false with of; false: your fo" ++
-    "lder\"," ++
-    "\"type\":\"boolean\"}},\"required\":[\"action\"],\"type\":\"object\"}";
 
 const MSG_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\"" ++
@@ -288,19 +185,6 @@ const PLAN_SCHEMA =
     "step's notes\"},\"all\":{\"type\":\"boolean\",\"description\":\"show step=N: every e" ++
     "ntry\"},\"after\":{\"type\":\"integer\",\"description\":\"show step=N: entries after" ++
     " this id (next: N)\"}}}";
-
-const WORKER_DESCRIPTION =
-    "Delegate a finite task; start returns the id, the end comes as mail. In a git checkout w" ++
-    "ith a commit, start creates a managed worktree by default and copies configured worktree" ++
-    "-include paths. A review run (kind=review or of) never gets its own worktree; with of, " ++
-    "it reads the target run's tree. worktree=false uses the caller's tree. The scheduler owns " ++
-    "placement, status and cleanup tracking; use cleanup af" ++
-    "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
-    "rvisor acts on a run. wait: until its end or mail worth a turn " ++
-    "(default 30 s, max 86400 s); status: stat" ++
-    "e, cleanup, worktree, merge, last events; cleanup: after the merg" ++
-    "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
-    ", report.";
 
 const MSG_DESCRIPTION =
     "to: worker id/name, supervisor or * (tree). progress: useful history only, no wake; do n" ++
@@ -410,24 +294,6 @@ pub const TOOLS = [_]Tool{
         .strict = true,
     },
     .{
-        .name = "worker",
-        .description = WORKER_DESCRIPTION,
-        .schema_json = WORKER_SCHEMA,
-        .effect = .agents,
-        .fields = &.{
-            "action",       "agent",      "discard", "display_description", "display_title",
-            "dry",          "effort",     "expect",  "group",               "has_branch",
-            "has_worktree", "id",         "ids",     "kind",                "leftovers",
-            "lessons",      "match",      "max",     "merged",              "metadata",
-            "minutes",      "model",      "name",    "of",                  "older_than",
-            "orphans",      "plan",       "policy",  "priority",            "restart",
-            "scout",        "scout_skip", "skills",  "state",               "step",
-            "strategy",     "task",       "text",    "timeout",             "tree",
-            "worktree",
-        },
-        .strict = true,
-    },
-    .{
         .name = "workflow",
         .description = "Start, resume, or patch a durable workflow run " ++
             "(action: start, run, resume, or patch; inline=true: you run each stage and " ++
@@ -488,12 +354,6 @@ pub const TOOLS = [_]Tool{
         .effect = .process,
     },
     .{
-        .name = "worker_look",
-        .description = WORKER_LOOK_DESCRIPTION,
-        .schema_json = WORKER_LOOK_SCHEMA,
-        .effect = .read,
-    },
-    .{
         .name = "coord",
         .description = COORD_DESCRIPTION,
         .schema_json = COORD_SCHEMA,
@@ -511,10 +371,11 @@ pub const TOOLS = [_]Tool{
 };
 
 /// The data side of the coordination helpers: the verb names the helper that serves the call.
-pub const COORD_DESCRIPTION = "Data side of the plan{}, start{}, msg{} and worker{} helpers: " ++
+pub const COORD_DESCRIPTION = "Data side of the plan{}, start{}, msg{} and subagent.* helpers: " ++
     "JSON with text. Use the helpers.";
 pub const COORD_SCHEMA = "{\"type\":\"object\",\"required\":[\"verb\"],\"properties\":{\"verb\":" ++
-    "{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"msg\",\"worker\"]}}}";
+    "{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"msg\",\"subagent_cancel\"," ++
+    "\"subagent_handoff\",\"subagent_cleanup\"]}}}";
 
 const PROC_STACK_DESCRIPTION =
     "Data side of the stacks{} helper: the stack of a running process this agent started," ++
@@ -522,22 +383,6 @@ const PROC_STACK_DESCRIPTION =
 const PROC_STACK_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"pid\"],\"properties\":{\"pid\":{\"type\":\"inte" ++
     "ger\"}}}";
-
-const WORKER_LOOK_DESCRIPTION =
-    "Data side of the worker_activity{}, brief_of{} and report{} helpers: a worker's prog" ++
-    "ress, its brief or its result as JSON. Use the helpers.";
-const WORKER_LOOK_SCHEMA =
-    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
-    "\"string\",\"enum\":[\"activity\",\"brief\",\"report\",\"result\"]},\"id\":{\"type\"" ++
-    ":\"string\",\"description\":\"run id or name; activity without id: each live worker " ++
-    "of yours\"},\"minutes\":{\"type\":\"number\",\"description\":\"activity: the window," ++
-    " default 20\"},\"status\":{\"type\":\"string\",\"enum\":[\"pass\",\"issues\",\"block" ++
-    "ed\"]},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\",\"items\":{" ++
-    "\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"exit\":{\"type\"" ++
-    ":\"integer\"}}}},\"issues\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"n" ++
-    "ot_checked\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"red_green\":{\"t" ++
-    "ype\":\"array\",\"description\":\"regression tests: \\\"pkg.test_name\\\"\"},\"red_g" ++
-    "reen_verify\":{\"type\":\"boolean\"}}}";
 
 const DB_QUERY_DESCRIPTION =
     "Data side of the db{} and transcript{} helpers: one read-only SELECT on a ymir datab" ++
@@ -665,12 +510,6 @@ pub const Control = struct {
     ) Allocator.Error!Result = null,
 
     msg_fn: ?MsgFn = null,
-
-    worker_fn: ?*const fn (
-        context: *anyopaque,
-        arena: Allocator,
-        args_json: []const u8,
-    ) Allocator.Error!Result = null,
 
     workflow_fn: ?*const fn (
         context: *anyopaque,
@@ -885,10 +724,6 @@ fn dispatch(
             claim(coordinator.control.context, arena, args_json)
         else
             .{ .text = "claim: not available in this server yet", .failed = true },
-        .worker => if (coordinator.control.worker_fn) |worker|
-            worker(coordinator.control.context, arena, args_json)
-        else
-            .{ .text = "worker: not available in this server yet", .failed = true },
         .decisions => if (coordinator.control.decisions_fn) |read|
             read(coordinator.control.context, arena, args_json)
         else
@@ -901,7 +736,6 @@ fn dispatch(
         .search_index,
         .lesson_store,
         .proc_stack,
-        .worker_look,
         .coord,
         => |tool| data: {
             const data = coordinator.control.data_fn orelse break :data .{
@@ -942,7 +776,6 @@ fn route_call(name: Name) ?route_module.CoordCall {
         .handoff => .handoff,
         .approval => .approval,
         .decisions => .decision,
-        .worker => .worker,
         .subagent,
         .query,
         .changes,
@@ -952,7 +785,6 @@ fn route_call(name: Name) ?route_module.CoordCall {
         .search_index,
         .lesson_store,
         .proc_stack,
-        .worker_look,
         .coord,
         .read_link,
         => null,

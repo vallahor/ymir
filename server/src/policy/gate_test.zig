@@ -1429,14 +1429,14 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
     const Case = struct { tool: []const u8, args: []const u8, text: []const u8 };
     const cases = [_]Case{
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/claude-opus-4\"," ++
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/claude-opus-4\"," ++
                 "\"worktree\":false}",
             .text = opus,
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/claude-sonnet-4\"," ++
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/claude-sonnet-4\"," ++
                 "\"worktree\":false}",
             .text = "",
         },
@@ -1447,11 +1447,11 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
         },
         .{ .tool = "consult", .args = "{\"question\":\"q\",\"model\":\"p/opus\"}", .text = opus },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"cancel\",\"id\":\"yw_keep\"}",
+            .tool = "subagent_cancel",
+            .args = "{\"id\":\"yw_keep\"}",
             .text = "Blocked by the project policy rule \"deny signal yw_keep\".",
         },
-        .{ .tool = "worker", .args = "{\"action\":\"cancel\",\"id\":\"yw_other\"}", .text = "" },
+        .{ .tool = "subagent_cancel", .args = "{\"id\":\"yw_other\"}", .text = "" },
         .{
             .tool = "msg",
             .args = "{\"action\":\"send\",\"to\":\"supervisor\",\"text\":\"x\"}",
@@ -1525,8 +1525,8 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
     const cases = [_]Case{
         // A boolean worktree.
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/s\",\"worktree\":true}",
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/s\",\"worktree\":true}",
             .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
         },
         // No model: the caller's.
@@ -1537,8 +1537,8 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
         },
         // A resume: the run's own model and worktree.
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"text\":\"go\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_r\",\"restart\":true,\"text\":\"go\"}",
             .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
         },
         // A msg that wakes an ended child resumes it.
@@ -1547,10 +1547,10 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
             .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}",
             .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
         },
-        // The agent of the start.
+        // The role of the start.
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"reviewer\"," ++
+            .tool = "subagent",
+            .args = "{\"role\":\"reviewer\",\"task\":\"x\"," ++
                 "\"model\":\"p/s\"," ++
                 "\"worktree\":false}",
             .text = blocked ++ "\"deny spawn reviewer *\".",

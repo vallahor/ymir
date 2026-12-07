@@ -192,32 +192,30 @@ const ToolClass = enum {
     plan,
     /// The other plan tools: one verb each (`PLAN_VERBS`).
     plan_verb,
-    /// `worker`: the verb is the `action` argument; without one, the codemode helper
-    /// `worker{id, cancel?, model?}`.
-    worker,
+    /// `subagent.cancel{id}`: sends a signal to a subagent run.
+    subagent_cancel,
+    /// `subagent.handoff{id, model?, effort?, limit?, give?, restart?}`: read packet or
+    /// mutate lifetime (`restart`, or `model` on an ended run, spawns).
+    subagent_handoff,
+    /// `subagent.cleanup{ids?|filters?, dry?, expect?, discard?}`: worktree and branch
+    /// housekeeping (`dry=true` reads; non-dry removes worktrees and branches).
+    subagent_cleanup,
     /// `subagent`: start a subagent run.
     start,
     /// Starts a consultant.
     consult,
-    /// `worker_look`: its `report` action files the caller's result (the plan verb done); the
-    /// other actions read.
-    look,
     /// `workflow`: the verb is the `action` argument (the helpers `workflow.start`, `.run`,
     /// `.resume` and `.patch` give it too). Each verb spawns a workflow run: a start or a run
     /// (an inline one too) spawns a new one, a resume or a patch runs one again (C18).
     workflow,
 };
 
-/// The `action` words of the worker tool that make an action; the others read or wait.
-const WorkerVerb = enum { start, @"resume", model, cancel };
 /// The `action` words of the msg tool that send; the others read or answer.
 const MsgVerb = enum { send, call, progress, forward };
 /// The `action` words of the plan tool that change the plan; `show` reads.
 const PlanVerb = enum { step, entry, decide };
 /// The argument words that change a plan verb: a step `state` and an entry `kind`.
 const PlanWord = enum { done, review };
-/// The `action` words of worker_look that act; the others read.
-const LookVerb = enum { report };
 /// The `action` words of the workflow tool; each one spawns.
 const WorkflowVerb = enum { start, run, @"resume", patch };
 
@@ -232,86 +230,78 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },         .{ "skill", .free },           .{ "db_query", .free },
-    .{
-        "lesson_store",
-        .free,
-    },
+    .{ "ask_user", .free },
+    .{ "skill", .free },
+    .{ "db_query", .free },
+    .{ "lesson_store", .free },
     .{ "lesson", .free },
-    .{
-        "lessons",
-        .free,
-    },
-    .{ "search_index", .free },     .{ "claim", .free },           .{ "store", .free },
-    .{ "load", .free },             .{ "pick", .free },
-    .{
-        "json",
-        .free,
-    },
-    .{ "fmt", .free },              .{ "text", .free },
-    .{
-        "tests",
-        .free,
-    },
-    .{ "gate", .free },             .{ "steps", .free },           .{ "headless", .free },
-    .{ "test_run", .free },         .{ "query", .free },
+    .{ "lessons", .free },
+    .{ "search_index", .free },
+    .{ "claim", .free },
+    .{ "store", .free },
+    .{ "load", .free },
+    .{ "pick", .free },
+    .{ "json", .free },
+    .{ "fmt", .free },
+    .{ "text", .free },
+    .{ "tests", .free },
+    .{ "gate", .free },
+    .{ "steps", .free },
+    .{ "headless", .free },
+    .{ "test_run", .free },
+    .{ "query", .free },
     // The outline receiver admits every candidate through the search read scope.
-              .{ "code_outline", .free },
+    .{ "code_outline", .free },
     // The checker asks the gate for each path, command and formatter write.
     .{ "check", .free },
-    .{
-        "transcript",
-        .free,
-    },
+    .{ "transcript", .free },
     .{ "wait", .free },
-    .{
-        "wait_for",
-        .free,
-    },
-    .{ "procs", .free },            .{ "me", .free },              .{ "parent", .free },
-    .{ "children", .free },         .{ "siblings", .free },
-    .{
-        "checkpoint",
-        .free,
-    },
-    .{ "rewind", .free },           .{ "decisions", .free },
-    .{
-        "lsp_status",
-        .free,
-    },
-    .{ "codemode", .free },         .{ "read", .read },
-    .{
-        "grep",
-        .read,
-    },
-    .{ "find", .read },             .{ "ls", .read },              .{ "scout", .read },
+    .{ "wait_for", .free },
+    .{ "procs", .free },
+    .{ "me", .free },
+    .{ "parent", .free },
+    .{ "siblings", .free },
+    .{ "checkpoint", .free },
+    .{ "rewind", .free },
+    .{ "decisions", .free },
+    .{ "lsp_status", .free },
+    .{ "codemode", .free },
+    .{ "read", .read },
+    .{ "grep", .read },
+    .{ "find", .read },
+    .{ "ls", .read },
+    .{ "scout", .read },
     .{ "lsp", .read },
-    .{
-        "read_lines",
-        .read,
-    },
+    .{ "read_lines", .read },
     .{ "outline", .read },
-    .{
-        "region",
-        .read,
-    },
-    .{ "refs", .read },             .{ "where", .read },           .{ "search", .read },
+    .{ "region", .read },
+    .{ "refs", .read },
+    .{ "where", .read },
+    .{ "search", .read },
     .{ "tail", .read },
-    .{
-        "read_all",
-        .read,
-    },
-    .{ "write", .write },           .{ "edit", .write },
-    .{
-        "replace_all",
-        .write,
-    },
-    .{ "powershell", .powershell }, .{ "bash", .bash },            .{ "git", .git },
-    .{ "git_data", .git },          .{ "git_state", .git },        .{ "msg", .msg },
-    .{ "plan", .plan },             .{ "decide", .plan_verb },     .{ "done", .plan_verb },
-    .{ "decision", .plan_verb },    .{ "worker", .worker },        .{ "subagent", .start },
-    .{ "consult", .consult },       .{ "approval", .free },        .{ "proc_stack", .free },
-    .{ "worker_look", .look },      .{ "reload_settings", .free }, .{ "read_link", .free },
+    .{ "read_all", .read },
+    .{ "write", .write },
+    .{ "edit", .write },
+    .{ "replace_all", .write },
+    .{ "powershell", .powershell },
+    .{ "bash", .bash },
+    .{ "git", .git },
+    .{ "git_data", .git },
+    .{ "git_state", .git },
+    .{ "msg", .msg },
+    .{ "plan", .plan },
+    .{ "decide", .plan_verb },
+    .{ "done", .plan_verb },
+    .{ "decision", .plan_verb },
+    .{ "subagent", .start },
+    .{ "subagent_cancel", .subagent_cancel },
+    .{ "subagent_handoff", .subagent_handoff },
+    .{ "subagent_cleanup", .subagent_cleanup },
+    .{ "consult", .consult },
+    .{ "approval", .free },
+    .{ "proc_stack", .free },
+    .{ "reload_settings", .free },
+    .{ "read_link", .free },
     .{ "workflow", .workflow },
 });
 
@@ -440,29 +430,33 @@ fn coordination_actions(
             if (policy.role == .consultant) return;
             try start_spawn(arena, out, runs, call.tool, document, ROOT);
         },
-        .worker => {
+        .subagent_cancel => {
             const id = string_member(document, "id") orelse "";
-            const word = verb orelse {
-                // worker{id, cancel?, model?}: only a cancel acts.
-                if (true_in(document, ROOT, "cancel")) {
-                    try out.append(arena, .{ .kind = .signal, .target = id });
-                }
-                return;
-            };
-            switch (std.meta.stringToEnum(WorkerVerb, word) orelse return) {
-                .start => try start_spawn(arena, out, runs, call.tool, document, ROOT),
-                // The scheduler resumes the run as it was: a given model does not count.
-                .@"resume" => try run_spawn(arena, out, runs, try runs.run(arena, id), ""),
-                .model => {
-                    // An ended run's next start runs on the new model; a live run's switch
-                    // starts nothing.
-                    const model = given(trimmed(string_member(document, "model"))) orelse return;
-                    const found = try runs.run(arena, id) orelse return;
-                    if (found.state.live()) return;
-                    try run_spawn(arena, out, runs, found, model);
-                },
-                .cancel => try out.append(arena, .{ .kind = .signal, .target = id }),
+            try out.append(arena, .{ .kind = .signal, .target = id });
+        },
+        .subagent_handoff => {
+            const id = string_member(document, "id") orelse "";
+            const restart = if (document.find(ROOT, "restart")) |node| switch (document.tag(node)) {
+                .true => true,
+                .string => document.string(node).len > 0,
+                else => false,
+            } else false;
+            const model = given(trimmed(string_member(document, "model")));
+            if (restart) {
+                try run_spawn(arena, out, runs, try runs.run(arena, id), model orelse "");
+            } else if (model) |new_model| {
+                // An ended run's next start runs on the new model; a live run's switch
+                // starts nothing.
+                const found = try runs.run(arena, id) orelse return;
+                if (found.state.live()) return;
+                try run_spawn(arena, out, runs, found, new_model);
             }
+        },
+        .subagent_cleanup => {
+            // dry=true only previews and deletes nothing.
+            if (true_in(document, ROOT, "dry")) return;
+            try out.append(arena, .{ .kind = .git, .target = "worktree.remove" });
+            try out.append(arena, .{ .kind = .git, .target = "branch.delete" });
         },
         .msg => {
             if (verb) |word| {
@@ -496,9 +490,6 @@ fn coordination_actions(
         .plan_verb => {
             const target = PLAN_VERBS.get(call.tool).?;
             try out.append(arena, .{ .kind = .plan, .target = target });
-        },
-        .look => switch (std.meta.stringToEnum(LookVerb, verb orelse return) orelse return) {
-            .report => try out.append(arena, .{ .kind = .plan, .target = "done" }),
         },
         .workflow => {
             // The helpers send the action in the arguments, as the tool does.
@@ -797,7 +788,16 @@ pub fn actions_of_bound(
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
         },
-        .msg, .plan, .plan_verb, .worker, .start, .consult, .look, .workflow => {
+        .msg,
+        .plan,
+        .plan_verb,
+        .subagent_cancel,
+        .subagent_handoff,
+        .subagent_cleanup,
+        .start,
+        .consult,
+        .workflow,
+        => {
             const verb = if (call.helper) null else string_member(&document, "action");
             try coordination_actions(arena, policy, call, &document, known, verb, &out);
             if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = TOO_MANY_ACTIONS };
@@ -836,7 +836,14 @@ const TOO_MANY_ACTIONS: Refusal = .{
 };
 
 /// The verbs of the coord tool: each acts as the helper of the same name.
-pub const CoordVerb = enum { plan, start, msg, worker };
+pub const CoordVerb = enum {
+    plan,
+    start,
+    msg,
+    subagent_cancel,
+    subagent_handoff,
+    subagent_cleanup,
+};
 
 /// The actions of a coord call: those of the helper its verb names, by the verb only. An
 /// `action` field does not count: the helper that runs ignores it. A call with no known verb
@@ -856,7 +863,9 @@ fn coord_actions(arena: std.mem.Allocator, policy: *const Policy, call: Call) Er
         .plan => .plan,
         .start => .start,
         .msg => .msg,
-        .worker => .worker,
+        .subagent_cancel => .subagent_cancel,
+        .subagent_handoff => .subagent_handoff,
+        .subagent_cleanup => .subagent_cleanup,
     };
     var helper = call;
     helper.tool = @tagName(verb);
@@ -2497,8 +2506,8 @@ test "one check: a consultant's start and consult reach the tool; its worker can
         try testing.expectEqual(0, outcome.actions.len);
     }
     const cancel = try check(a, &policy, .{
-        .tool = "worker",
-        .args = "{\"id\":\"yw_1\",\"cancel\":true}",
+        .tool = "subagent_cancel",
+        .args = "{\"id\":\"yw_1\"}",
     }, .worker, .{}, .{});
     try testing.expectEqual(1, cancel.actions.len);
     try testing.expectEqual(action.Kind.signal, cancel.actions[0].kind);
@@ -3775,24 +3784,32 @@ test "coordination actions: each tool and helper gives the actions of its effect
     const Case = struct { tool: []const u8, args: []const u8, actions: []const u8 };
     const cases = [_]Case{
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/opus-4\"," ++
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus-4\"," ++
                 "\"worktree\":true}",
             .actions = "spawn worker model=p/opus-4 worktree=yes;",
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"reviewer\"," ++
+            .tool = "subagent",
+            .args = "{\"role\":\"reviewer\",\"task\":\"x\"," ++
                 "\"worktree\":false}",
-            .actions = "spawn reviewer model=main-model worktree=no;" ++
-                "spawn worker model=main-model worktree=no;",
+            .actions = "spawn reviewer model=main-model worktree=no;",
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"cancel\",\"id\":\"yw_a\"}",
+            .tool = "subagent_cancel",
+            .args = "{\"id\":\"yw_a\"}",
             .actions = "signal yw_a;",
         },
-        .{ .tool = "worker", .args = "{\"action\":\"status\",\"id\":\"yw_a\"}", .actions = "" },
+        .{
+            .tool = "subagent_cleanup",
+            .args = "{\"ids\":[\"yw_a\"],\"dry\":true}",
+            .actions = "",
+        },
+        .{
+            .tool = "subagent_cleanup",
+            .args = "{\"ids\":[\"yw_a\"]}",
+            .actions = "git worktree.remove;git branch.delete;",
+        },
         .{
             .tool = "consult",
             .args = "{\"question\":\"q\",\"model\":\"p/opus\"}",
@@ -3852,11 +3869,10 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{ .tool = "msg", .args = "{\"text\":\"x\"}", .actions = "msg supervisor;" },
         .{ .tool = "msg", .args = "{\"reply\":3,\"text\":\"x\"}", .actions = "" },
         .{
-            .tool = "worker",
-            .args = "{\"id\":\"yw_a\",\"cancel\":true}",
-            .actions = "signal yw_a;",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_a\"}",
+            .actions = "",
         },
-        .{ .tool = "worker", .args = "{\"id\":\"yw_a\"}", .actions = "" },
         .{
             .tool = "plan",
             .args = "{\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
@@ -3871,8 +3887,7 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{ .tool = "git_state", .args = "{\"show\":\"HEAD:a\"}", .actions = "exec git show;" },
         .{ .tool = "git", .args = "{\"blame\":{\"path\":\"a\"}}", .actions = "exec git blame;" },
         .{ .tool = "git", .args = "{\"audit\":true}", .actions = "exec git status;" },
-        .{ .tool = "worker_look", .args = "{\"action\":\"report\"}", .actions = "plan done;" },
-        .{ .tool = "worker_look", .args = "{\"action\":\"activity\"}", .actions = "" },
+
         .{ .tool = "proc_stack", .args = "{\"pid\":1}", .actions = "" },
     };
     for (cases) |case| {
@@ -3947,8 +3962,16 @@ test "coordination actions: coord gives the actions of the helper its verb names
             .args = "{\"verb\":\"msg\",\"to\":\"yw_r\",\"text\":\"go on\",\"call\":true}",
             .actions = "msg yw_r;",
         },
-        .{ .args = "{\"verb\":\"worker\",\"id\":\"yw_a\",\"cancel\":true}", .actions = "signal yw_a;" },
-        .{ .args = "{\"verb\":\"worker\",\"id\":\"yw_a\"}", .actions = "" },
+        .{ .args = "{\"verb\":\"subagent_cancel\",\"id\":\"yw_a\"}", .actions = "signal yw_a;" },
+        .{ .args = "{\"verb\":\"subagent_handoff\",\"id\":\"yw_a\"}", .actions = "" },
+        .{
+            .args = "{\"verb\":\"subagent_cleanup\",\"ids\":[\"yw_a\"],\"dry\":true}",
+            .actions = "",
+        },
+        .{
+            .args = "{\"verb\":\"subagent_cleanup\",\"ids\":[\"yw_a\"]}",
+            .actions = "git worktree.remove;git branch.delete;",
+        },
         .{ .args = "{\"verb\":\"plan\",\"step\":2}", .actions = "plan step;" },
         .{ .args = "{\"verb\":\"plan\"}", .actions = "" },
         // The verb decides, as the helper that runs: an `action` field does not count.
@@ -3957,11 +3980,7 @@ test "coordination actions: coord gives the actions of the helper its verb names
             .actions = "plan step;",
         },
         .{
-            .args = "{\"verb\":\"worker\",\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
-            .actions = "signal yw_a;",
-        },
-        .{
-            .args = "{\"verb\":\"worker\",\"action\":\"start\",\"id\":\"yw_a\",\"cancel\":true}",
+            .args = "{\"verb\":\"subagent_cancel\",\"action\":\"status\",\"id\":\"yw_a\"}",
             .actions = "signal yw_a;",
         },
         .{
@@ -4000,8 +4019,8 @@ test "coordination actions: a helper call is checked by the helper it is, whatev
             .actions = "plan step;",
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
+            .tool = "subagent_cancel",
+            .args = "{\"action\":\"status\",\"id\":\"yw_a\"}",
             .actions = "signal yw_a;",
         },
         .{
@@ -4145,21 +4164,21 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
     const reviewer = "spawn reviewer model=p/claude-opus-4 worktree=yes;";
     const cases = [_]Case{
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"text\":\"go\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_r\",\"restart\":true,\"text\":\"go\"}",
             .spawns = reviewer,
         },
-        // A given model does not change what the scheduler resumes.
+        // A given model on restart spawns with the requested model.
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"model\":\"p/sonnet\"," ++
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_r\",\"restart\":true,\"model\":\"p/sonnet\"," ++
                 "\"text\":\"go\"}",
-            .spawns = reviewer,
+            .spawns = "spawn reviewer model=p/sonnet worktree=yes;",
         },
         // An unknown id: the resume fails; the action is the caller's default spawn.
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_none\",\"text\":\"go\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_none\",\"restart\":true,\"text\":\"go\"}",
             .spawns = "spawn worker model=p/caller-model worktree=no;",
         },
         // msg{} to an ended child: a msg and the spawn of its resume; to a live child, to a
@@ -4185,16 +4204,16 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             .spawns = "msg yw_r;",
         },
         .{ .tool = "msg", .args = "{\"reply\":7,\"text\":\"ok\"}", .spawns = "" },
-        // worker model on an ended run: its next start runs on the new model; on a live run:
-        // no spawn.
+        // subagent.handoff model on an ended run: its next start runs on the new model;
+        // on a live run: no spawn.
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"model\",\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
             .spawns = "spawn worker model=p/claude-opus-4 worktree=no;",
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"model\",\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
             .spawns = "",
         },
     };
@@ -4214,31 +4233,25 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
     const Refused = struct { tool: []const u8, args: []const u8, deny: bool };
     const refused = [_]Refused{
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"text\":\"go\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_r\",\"restart\":true,\"text\":\"go\"}",
             .deny = true,
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"model\":\"p/sonnet\"," ++
-                "\"text\":\"go\"}",
-            .deny = true,
-        },
-        .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_s\",\"text\":\"go\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_s\",\"restart\":true,\"text\":\"go\"}",
             .deny = false,
         },
         .{ .tool = "msg", .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}", .deny = true },
         .{ .tool = "msg", .args = "{\"to\":\"yw_live\",\"text\":\"go on\"}", .deny = false },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"model\",\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
             .deny = true,
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"model\",\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
             .deny = false,
         },
     };
@@ -4501,21 +4514,6 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
         .model = "main-model",
         .rows = &rows,
     };
-    const meta_start = try check(
-        arena,
-        &policy,
-        .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\"," ++
-                "\"metadata\":{\"role\":\"orchestrator\"}}",
-            .runs = fixed.runs(),
-        },
-        .main,
-        .{},
-        .{},
-    );
-    try testing.expectEqual(Decision.deny, meta_start.decision);
-
     // agent.orchestrator reaches the gate as a subagent start with role orchestrator.
     const agent_start = try check(
         arena,
@@ -4532,27 +4530,26 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
     try testing.expectEqual(Decision.deny, agent_start.decision);
 
     // The edge takes only the canonical role names: "supervisor" is no orchestrator.
-    for ([_][]const u8{
-        "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
-        "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"supervisor\"}",
-    }) |args| {
-        const legacy = try actions_of(
-            arena,
-            &policy,
-            .{ .tool = "worker", .args = args, .runs = fixed.runs() },
-            .{},
-        );
-        try testing.expect(legacy.refusal == null);
-        try testing.expectEqual(@as(usize, 1), legacy.actions.len);
-        try testing.expect(std.mem.startsWith(u8, legacy.actions[0].target, "worker "));
-    }
+    const legacy = try actions_of(
+        arena,
+        &policy,
+        .{
+            .tool = "subagent",
+            .args = "{\"role\":\"supervisor\",\"task\":\"x\"}",
+            .runs = fixed.runs(),
+        },
+        .{},
+    );
+    try testing.expect(legacy.refusal == null);
+    try testing.expectEqual(@as(usize, 1), legacy.actions.len);
+    try testing.expect(std.mem.startsWith(u8, legacy.actions[0].target, "worker "));
 
     const res_orch = try check(
         arena,
         &policy,
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}",
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"yw_o\",\"restart\":true}",
             .runs = fixed.runs(),
         },
         .main,
@@ -4565,21 +4562,17 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
         arena,
         &policy,
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}",
+            .tool = "subagent",
+            .args = "{\"role\":\"reviewer\",\"task\":\"x\",\"kind\":\"review\"}",
             .runs = fixed.runs(),
         },
         .{},
     );
     try testing.expect(kind_rev.refusal == null);
-    try testing.expectEqual(@as(usize, 2), kind_rev.actions.len);
+    try testing.expectEqual(@as(usize, 1), kind_rev.actions.len);
     try testing.expectEqualStrings(
         "reviewer model=main-model worktree=no",
         kind_rev.actions[0].target,
-    );
-    try testing.expectEqualStrings(
-        "worker model=main-model worktree=no",
-        kind_rev.actions[1].target,
     );
 }
 

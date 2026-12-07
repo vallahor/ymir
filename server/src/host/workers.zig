@@ -1781,7 +1781,7 @@ const DeleteReceiver = struct {
     const work = @import("work.zig");
     const BELL_TOKEN = host.token(.bell, 0, 0, 0);
     const POOL_TOKEN = host.token(.pool_signal, 0, 0, 0);
-    const ARGS = "{action='delete', id='yw_delete', discard=true}";
+    const ARGS = "{id='yw_delete', discard=true}";
     const Answer = struct { text: []const u8, failed: bool };
 
     clock: @import("../clock.zig").FakeClock = .{},
@@ -1790,7 +1790,7 @@ const DeleteReceiver = struct {
     loop: host.Loop = undefined,
     pool: host.Pool = undefined,
     runner: Coordination = undefined,
-    /// The runner's coordination catalog: tools.worker is the worker tool.
+    /// The runner's coordination catalog.
     tools: catalog.Catalog = undefined,
     bell_ready: bool = false,
     pool_ready: bool = false,
@@ -1873,9 +1873,25 @@ const DeleteReceiver = struct {
 
     // Capture the Lua return or the caught error, without a codemode report heading.
     fn tool_call(fixture: *DeleteReceiver, arena: std.mem.Allocator, input: []const u8) !Answer {
+        return fixture.subagent_call(arena, "cleanup", input);
+    }
+
+    fn status_call(fixture: *DeleteReceiver, arena: std.mem.Allocator, input: []const u8) !Answer {
+        return fixture.subagent_call(arena, "status", input);
+    }
+
+    fn subagent_call(
+        fixture: *DeleteReceiver,
+        arena: std.mem.Allocator,
+        verb: []const u8,
+        input: []const u8,
+    ) !Answer {
         const stop_flag: std.atomic.Value(bool) = .init(false);
-        const script = try arena.print("local args = {s}; local ok, result = pcall(tools.worker, args); " ++
-            "return (ok and 'ok:' or 'error:') .. result", .{input});
+        const script = try arena.print(
+            "local args = {s}; local ok, result = pcall(subagent.{s}, args); " ++
+                "return (ok and 'ok:' or 'error:') .. tostring(result)",
+            .{ input, verb },
+        );
         const result = try codemode.run(gpa, arena, fixture.tools, script, .{
             .stop = &stop_flag,
             .coordination = fixture.runner.helpers(),
@@ -2084,14 +2100,22 @@ test "worker delete receiver: database failure, reply failure and a committed de
         "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
     // The rejected answer logs one warning (Constraint); the outcome asserts the plain failure.
     testing.log_level = .err;
-    const no_answer = fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, " ++
+    const no_answer = fixture.receive(arena, "{id='yw_delete', dry=true, " ++
         "discard=true}", true);
     testing.log_level = level;
     try DeleteReceiver.outcome(try no_answer, housekeeping.ENCODE_FAILED, true);
     try db.exec("DROP TRIGGER reject_delete_answer");
     const dry_row = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → delete");
-    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true, expect=1}", true), try arena.print("dry run: 1 would go.\n{s}", .{dry_row}), false);
-    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', discard=true, expect=2}", true), try arena.print("expect=2, but 1 would go: nothing deleted.\n{s}", .{dry_row}), true);
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, "{id='yw_delete', dry=true, discard=true, expect=1}", true),
+        try arena.print("dry run: 1 would go.\n{s}", .{dry_row}),
+        false,
+    );
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, "{id='yw_delete', discard=true, expect=2}", true),
+        try arena.print("expect=2, but 1 would go: nothing deleted.\n{s}", .{dry_row}),
+        true,
+    );
     try fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
 
@@ -2130,7 +2154,7 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
             " · head {s} · 0 min · \"init\" → refused: ",
         .{branch_head[0..12]},
     );
-    const delete_branch = "{action='delete', id='yw_branch', discard=true}";
+    const delete_branch = "{id='yw_branch', discard=true}";
     const other_tree = try std.fs.path.join(arena, &.{ root, "branch-tree" });
     _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "add", other_tree, "ymir/branch-only" });
     try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), try arena.print("{s}its branch is checked out in {s}", .{ branch_prefix, other_tree }), false);
@@ -2147,9 +2171,9 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
     try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
     try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
-    try DeleteReceiver.outcome(try fixture.tool_call(
+    try DeleteReceiver.outcome(try fixture.status_call(
         arena,
-        "{action='status', id='yw_branch'}",
+        "{id='yw_branch'}",
     ), "yw_branch · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
@@ -2178,11 +2202,15 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
     try tmp.dir.deleteFile(io, "repo/.git/refs/heads/ymir/w.lock");
 
-    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, "{id='yw_missing'}", true),
+        "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted",
+        false,
+    );
     try fixture.expect_run("yw_missing", "deleted", "", "");
-    try DeleteReceiver.outcome(try fixture.tool_call(
+    try DeleteReceiver.outcome(try fixture.status_call(
         arena,
-        "{action='status', id='yw_missing'}",
+        "{id='yw_missing'}",
     ), "yw_missing · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++

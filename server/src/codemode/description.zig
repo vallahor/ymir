@@ -115,7 +115,7 @@ const HEAD_SEARCH =
     "never text(f(x)).text.\n" ++
     "Helpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outline, " ++
     "region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, " ++
-    "wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, " ++
+    "wait_for, procs; me(), parent(), siblings(); db (read-only SELECT: project, " ++
     "session, planner, a session or run id), transcript{id}.";
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
@@ -141,14 +141,15 @@ pub const TAIL =
     "plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID: another plan. " ++
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> " ++
     "{run,role,text} (inline=true: stage checklist + schema, starts nothing); " ++
-    "subagent.list|status|msg|cancel|wait.\n" ++
+    "subagent.list|status|msg|cancel|wait|handoff|cleanup.\n" ++
     "workflow.start (main: async, its end comes as mail)|run (orchestrator)|resume|patch; " ++
     "inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).\n" ++
     "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
     "ends; a pass result closes its workflow step. " ++
     "deliver{verb,status,summary,checks?,result?}: main/oracle/orchestrator ends an inline " ++
     "stage.\n" ++
-    \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
+    "msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). " ++
+    "wait{mail=true}.\n" ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also agent.oracle{question,handoff},
     ++ " agent.status{}, decisions, ask_user; checkpoint and rewind act after the script.";
 /// The end of the `Helpers (` line for a worker that must file a report.
@@ -425,7 +426,12 @@ test "reference: codemode payload failure contract" {
         "\nHelpers (",
     }) |contract| try reference_contains_text(head, contract);
     for ([_][]const u8{
-        "plan{step", "subagent.code", "done{status", "msg{to", "worker{id", "wait{ids",
+        "plan{step",
+        "subagent.code",
+        "done{status",
+        "msg{to",
+        "subagent.list|status|msg|cancel|wait|handoff|cleanup",
+        "wait{mail=true}",
     }) |form| try reference_contains_text(TAIL, form);
     try testing.expect(std.mem.find(u8, TAIL, "tools.ymir_") == null);
     try testing.expect(std.mem.find(u8, head, "a failure raises (a bash exit other than 0 too)") ==

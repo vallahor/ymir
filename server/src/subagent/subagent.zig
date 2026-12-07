@@ -31,6 +31,8 @@ pub const Verb = enum {
     msg,
     cancel,
     wait,
+    handoff,
+    cleanup,
 
     /// One enum switch deriving the canonical `Role` from a start verb; null for management verbs.
     pub fn start_role(verb: Verb) ?SubagentRole {
@@ -38,7 +40,7 @@ pub const Verb = enum {
             .code, .fix, .investigate, .design, .docs => .worker,
             .review, .eval, .summarize => .reviewer,
             .specialist => .specialist,
-            .list, .status, .msg, .cancel, .wait => null,
+            .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
         };
     }
 
@@ -53,7 +55,7 @@ pub const Verb = enum {
             .review => .review,
             .eval => .eval,
             .summarize => .summarize,
-            .specialist, .list, .status, .msg, .cancel, .wait => null,
+            .specialist, .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
         };
     }
 };

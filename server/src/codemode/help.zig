@@ -68,7 +68,25 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{run:string, role:string, text}: starts a " ++
         "subagent with role derived from the verb " ++
         "(inline=true returns the stage checklist and pass schema without starting). " ++
-        "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
+        "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
+        ".msg{}, .cancel{id}, .wait{ids}, .handoff{id, model?|effort?|limit?|give?|restart?}, " ++
+        ".cleanup{ids?|filters?, dry?, expect?, discard?}." },
+    .{ "subagent.status", "subagent.status{id?:string, activity?:boolean, brief?:boolean, " ++
+        "minutes?:number (20)} -> {..., text}: default returns status of `id`; " ++
+        "activity=true returns live progress (optional `id`, `minutes`); " ++
+        "brief=true returns the run's brief/task and later messages (requires `id`)." },
+    .{ "subagent.handoff", "subagent.handoff{id?:string, model?:string, effort?:string, " ++
+        "limit?:integer, give?:string, restart?:boolean|string, text?:string} -> " ++
+        "{run, text} | {text}: read form (only `id`) returns the deterministic handoff packet; " ++
+        "write forms apply model/effort, tree slot limit (main only), give, or restart/resume." },
+    .{ "subagent.cleanup", "subagent.cleanup{ids?:string[] | filters?:table, dry?:boolean, " ++
+        "expect?:integer, discard?:boolean} -> {runs, text}: routes to worktree housekeeping; " ++
+        "dry=true lists without deleting; expect=N mismatch deletes nothing and reports the " ++
+        "count; unmerged commits or dirty source need discard=true." },
+    .{ "subagent.wait", "subagent.wait{ids:string[], mail?:boolean, seconds?:number} -> " ++
+        "{[id]={id, state, phase, reason, next?, since, report?, verdict?, verdict_by?, " ++
+        "result?, text}, notice?, woke_by?, mail?}: waits until any listed subagent finishes " ++
+        "(untimed, default 30, max 120); mail=true also wakes on mail." },
     .{ "agent", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
         "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
         "read-only summarize subagent on a cheap model. " ++
@@ -76,7 +94,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "-> {run, text}: main only; starts an orchestrator that owns the goal. " ++
         "agent.oracle{question:string, handoff?:string, context?:\"handoff\"|\"full\", " ++
         "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
-        "agent.status{} -> 2 values: rows, text: workers{} for your subagents; read only, " ++
+        "agent.status{} -> 2 values: rows, text: subagent.list{} for your subagents; read only, " ++
         "starts nothing." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
@@ -89,18 +107,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id)." },
-    .{ "worker", "worker{id:string, cancel?:boolean | model?:string | brief?:boolean, effort?} -> " ++
-        "{text}: status by default." },
-    .{ "wait", "wait{ids:string[], seconds?} -> wait_workers{}'s table; wait{mail=true, seconds?} " ++
-        "or no ids -> wait_mail{}'s mail text, or nil and the text." },
+    .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> mail text, or nil and " ++
+        "the text after the time (untimed, default 30, max 120); call=N: only the answer to " ++
+        "your call #N. To wait for subagents, use subagent.wait{ids={...}, seconds?}." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
         "when returned; since= (\"<at>:<kind>:<id>\" or ms integer) peeks and replays a " ++
         "page without saving the cursor. When cut=true, call changes{} again to continue." },
-    .{ "handoff", "handoff{of:string} -> {run, text}: builds a deterministic resume packet " ++
-        "for run `of` from stored db and git state, with no model call. Allowed for main, " ++
-        "oracle and orchestrators that own or are an ancestor of `of`." },
     .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
         "...\" line, so the edit after it never runs." },
     .{ "await", "await is gone: call tools directly; independent calls already run in parallel." },
@@ -133,22 +147,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "gives their bodies. For a string, message or name you cannot place." },
     .{ "region", "region{path:string, line:integer} -> string: the innermost definition holding the " ++
         "line, \"first-last signature (in Parent)\" (tools.read{path, region=line})." },
-    .{ "wait_mail", "wait_mail{seconds?:number, call?:integer} -> mail text, or nil and the text after " ++
-        "the time (untimed, default 30, max 120); call=N: only the answer to your call #N " ++
-        "(msg call returns at once)." },
-    .{ "wait_workers", "wait_workers{ids:string[], mail?:boolean, seconds?:number} -> " ++
-        "{[id]={id, " ++
-        "state:\"ended\"|\"waiting\"|\"running\"|\"timeout\", " ++
-        "phase:\"queued\"|\"running\"|\"idle\"|\"blocked\"|\"done\"|\"failed\", reason:string (e.g. " ++
-        "\"no_report\", \"waiting_lock\", \"provider\"), next?:string (what you can do), " ++
-        "since:number (ms), report?:string (final text), verdict?:\"approve\"|\"changes\"|\"none\" " ++
-        "(a review run's; \"none\": it ended with no verdict entry, its report is no " ++
-        "approval), verdict_by?:string (who recorded it), result?:table (its done{}, ended " ++
-        "only; nil without one), text:string}, notice?:string, " ++
-        "woke_by?:\"run\"|\"mail\"|\"timeout\", mail?:string}: notice (e.g. \"A call from " ++
-        "w2\"): actionable mail ended the wait; it is data, not an error, the workers may " ++
-        "still run, the later ids carry their status without a wait, the mail joins your " ++
-        "conversation when the script ends, and a later wait in the same script raises." },
+
     .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, doc path, " ++
         "bench row or URL), result?:string, step?:integer, plan?:integer} -> 2 values, not a " ++
         "table: local id, out = decision{...}. id:integer, out:string. decision{id=N, " ++
@@ -158,7 +157,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
         "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
-        "children(), siblings() (the other runs of the same parent, a session too): arrays, " ++
+        "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
     .{ "tests", "tests{packages?:string[], names?:string[], seconds?:integer} -> {ok, passed, " ++
         "failed, skipped, cached, uncounted? (packages that passed without printing a " ++
@@ -309,19 +308,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
         "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
-        "children(), siblings() (the other runs of the same parent, a session too): arrays, " ++
+        "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
-    .{ "children", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of this worker; " ++
-        "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
-        "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
-        "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
-        "children(), siblings() (the other runs of the same parent, a session too): arrays, " ++
-        "live runs first." },
+
     .{ "siblings", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of this worker; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
         "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
-        "children(), siblings() (the other runs of the same parent, a session too): arrays, " ++
+        "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
     .{ "pick", "pick(r, fields:string[], max?:integer (200)) -> {items (each: the fields asked, " ++
         "plus path and line when the item has them), shown, total? (r's when known), " ++
@@ -341,16 +335,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "values?, unknown?}}, text}: the argument contract from the native schema or the " ++
         "helper's own check, and the result of each mode; an unknown part says unknown. " ++
         "tostring gives one line per part." },
-    .{ "workers", "workers{ids?:string[] (id=), " ++
-        "state?:\"queued\"|\"running\"|\"sleeping\"|\"done\"|\"failed\"|\"cancelled\"|\"died\"|\"live\"|\"ended\", match?:string (in id, name or task), plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, has_branch?:boolean, older_than?:number (minutes since its end), tree?:\"me\" (the runs you command, default)|\"all\" (your session's tree), orphans?:boolean (only ymir/yw_* worktrees and branches with no run, and rows whose worktree or branch is gone), leftovers?:boolean (a main session only: project-wide, the runs of ended sessions that still have a worktree or branch, and the orphans; rows {id, state, branch, worktree, has_worktree, merged, dirty, age_min} only)} -> 2 values: rows:{{id, name?, state, orphan?:\"worktree\"|\"branch\"|\"row\", plan?, step?, branch?, has_branch, merged, ahead, head?, worktree?, has_worktree, dirty?:\"clean\"|\"build\"|\"ignored\"|\"source\"|\"unknown\", cleanup?, age_min, subject?}}, text (one line per row). Read only; worker find gives the same. Delete: tools.worker{action=\"delete\", ids={...} or the same filters, dry?=true, expect?=N, discard?=true} -> text; each row gets action \"delete\" (dry), \"deleted\" or \"refused\" and why. Merged work goes, ignored and build files too; unmerged commits or source changes need discard=true (the answer gives the head commit); live runs, runs outside your tree (leftovers=true: of a live session) and trees in use are refused; expect=N: a different count deletes nothing and raises. The run row stays, cleanup \"deleted\"." },
-    .{ "worker_activity", "worker_activity{id?:string, minutes?:number (20)} -> {id, name, state, branch, " ++
-        "base, minutes, ahead, ahead_window, last_commit_age_s, last_commit_subject, " ++
-        "committed={files,add,del}, uncommitted={files,add,del}, last_edit_at (unix ms), " ++
-        "tool_calls, nested_calls, edits, reads, tests (in the window), now_tool, " ++
-        "now_tool_s, now_process, now_process_s, children={{id,name,state}}, " ++
-        "plan={id,step,done,total,running,text}, line, text}; no id: {workers={...}, text} " ++
-        "(one line per running or sleeping worker of yours). Read only: project.db, " ++
-        "transcripts, git, ps." },
+
     .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|id|path (project), sql:string, args?:any[], " ++
         "limit?:integer (200, max 2000), schema?:boolean} -> {columns, rows={{col=value}}, " ++
         "count, more, text}: one read-only SELECT (or PRAGMA table_info); a session or run " ++
@@ -410,10 +395,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "last?:integer, limit?:integer (50)} -> {items={{n, at, role, tool, text}}, more, " ++
         "text}: a conversation's messages from its session.db agent_message (text: the " ++
         "message text and tool calls, thinking left out)." },
-    .{ "brief_of", "brief_of{id:string} -> {id, name, state, task, later={{at (unix ms), from, " ++
-        "kind:\"steer\"|\"resume\"|\"mail\"|\"call\", text}}, report, branch, base, ahead, " ++
-        "commits={{hash,subject}}, note (the resume note the host wrote at its last stop), " ++
-        "text}: what a fresh worker needs instead of another resume." },
+
     .{ "workflow", "workflow.start{code:string | path:string, name?:string, args?:any, " ++
         "inline?:boolean} -> {run:string, text:string}; workflow.run{code:string | path:string, " ++
         "name?:string, args?:any, inline?:boolean} -> {run:string, text:string}; " ++
@@ -506,22 +488,10 @@ pub const Arguments = struct {
 };
 
 pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
-    .{ "brief_of", Arguments{ .variants = &.{
-        .{
-            .fields = &.{"id"},
-            .required = &.{"id"},
-        },
-    } } },
     .{ "changes", Arguments{ .variants = &.{
         .{
             .fields = &.{ "since", "limit" },
             .required = &.{},
-        },
-    } } },
-    .{ "handoff", Arguments{ .variants = &.{
-        .{
-            .fields = &.{"of"},
-            .required = &.{"of"},
         },
     } } },
     .{ "db", Arguments{ .variants = &.{
@@ -701,25 +671,49 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "wait", Arguments{ .variants = &.{
+    .{ "subagent.status", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "id", "activity", "brief", "minutes" },
+            .required = &.{},
+        },
+    } } },
+    .{ "subagent.handoff", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "id", "model", "effort", "limit", "give", "restart", "text", "name" },
+            .required = &.{},
+        },
+    } } },
+    .{ "subagent.cleanup", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "ids",          "id",         "filters",    "state",
+                "match",        "plan",       "step",       "merged",
+                "has_worktree", "has_branch", "older_than", "tree",
+                "orphans",      "leftovers",  "dry",        "expect",
+                "discard",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "subagent.wait", Arguments{ .variants = &.{
         .{
             .fields = &.{ "ids", "mail", "seconds" },
-            .required = &.{"ids"},
+            .required = &.{},
         },
+    } } },
+    .{ "wait", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "mail", "seconds" },
+            .fields = &.{ "mail", "seconds", "call" },
             .required = &.{},
         },
     } } },
     .{ "wait_for", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "path", "command", "pid", "job", "match", "regex", "seconds", "every", "fail", "progress", "idle_seconds", "max_seconds" },
-            .required = &.{},
-        },
-    } } },
-    .{ "wait_workers", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "ids", "mail", "seconds" },
+            .fields = &.{
+                "path",  "command",  "pid",          "job",
+                "match", "regex",    "seconds",      "every",
+                "fail",  "progress", "idle_seconds", "max_seconds",
+            },
             .required = &.{},
         },
     } } },
@@ -727,25 +721,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "text", "path", "glob", "max" },
             .required = &.{"text"},
-        },
-    } } },
-    .{ "worker", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "id", "cancel", "force", "reason", "model", "effort", "brief", "name" },
-            .required = &.{"id"},
-        },
-    } } },
-    .{ "worker_activity", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "id", "minutes" },
-            .required = &.{},
-        },
-    } } },
-
-    .{ "workers", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "ids", "id", "state", "match", "plan", "step", "merged", "has_worktree", "has_branch", "older_than", "tree", "orphans", "leftovers" },
-            .required = &.{},
         },
     } } },
     .{ "workflow", Arguments{ .variants = &.{
@@ -885,7 +860,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\]
     },
     .{
-        "wait_workers",
+        "subagent.wait",
         \\[
         \\    {"mode":"map","optional":["phase","reason","next","since","verdict","verdict_by","report","result"],"required":["id","state","status","text"],"shape":"map","when":"always"}
         \\]

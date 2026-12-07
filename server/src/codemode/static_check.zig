@@ -44,13 +44,11 @@ const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&
     .stacks = &.{"pid"},
     .where = &.{"text"},
     .refs = &.{"name"},
-    .brief_of = &.{"id"},
     .tail = &.{"path"},
     .read_lines = &.{ "path", "lines" },
     .done = &.{"status"},
     .deliver = &.{"verb"},
     .msg = &.{"text"},
-    .worker = &.{"id"},
 });
 
 /// The first problems of the tree as one text, or null when there are none. `tools` is the
