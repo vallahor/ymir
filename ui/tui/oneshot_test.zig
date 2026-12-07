@@ -485,7 +485,7 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
     // Each model call starts a worker through codemode and costs US$ 0.6. A worker's model calls
     // get the same stream, so a worker never ends by itself: only a cancel ends it.
     const call =
-        \\{\"code\":\"start{task=\\\"wait\\\",name=\\\"w\\\",scout_skip=\\\"a test\\\"}\"}
+        \\{\"code\":\"subagent.code{task=\\\"wait\\\",name=\\\"w\\\",scout_skip=\\\"a test\\\"}\"}
     ;
     const head = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",";
     var replay: Replay = .{};
