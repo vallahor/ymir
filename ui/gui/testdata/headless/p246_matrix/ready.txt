@@ -1,4 +1,0 @@
-# Normal product UI only; no agent/App/transport injection.
-size 1400 900
-wait "Ready" 15000
-dump

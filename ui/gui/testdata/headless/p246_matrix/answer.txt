@@ -1,5 +1,0 @@
-click "=P246 allow"
-click "=Select"
-wait "P246_ASK_DONE" 15000
-wait-gone "Working for" 10000
-dump

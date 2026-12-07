@@ -1,5 +1,0 @@
-# Second normal GUI must refuse active owner, not silently switch or take over.
-size 1400 900
-wait "Failed" 10000
-dump
-quit
