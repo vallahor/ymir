@@ -23,11 +23,11 @@ wait "=xhigh"
 click "=low"
 settle
 expect-not "=Inherit (high from General)"
-click "=Workers"
-wait "=Worker review"
-wheel "=Worker review" -12
+click "=Subagents"
+wait "=Subagent review"
+wheel "=Subagent review" -12
 settle
-wait "=Workers' thinking"
+wait "=Subagents' thinking"
 expect "=Inherit (low from Project)"
 click "=Inherit (low from Project)"
 wait "=xhigh"

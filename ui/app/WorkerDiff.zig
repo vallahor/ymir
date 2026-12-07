@@ -12,7 +12,7 @@ const WorkerDiff = @This();
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
-const worker_tabs = @import("worker_tabs.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 const diff_view = @import("diff_view.zig");
 

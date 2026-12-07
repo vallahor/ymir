@@ -1424,7 +1424,7 @@ test "timeline notice: the header ends with its time and ellipsizes in the colum
         f.tz_offset_s = -3 * 3600;
         _ = try f.record();
         const result = try f.frame();
-        _ = try label_box(&result, "w · Worker ended · 11:03");
+        _ = try label_box(&result, "w · Subagent ended · 11:03");
     }
     var f = try notice_frame_at("[ymir_worker completed] **a-very-long-worker-name-" ++
         "that-does-not-fit-in-the-narrow-column-of-the-chat** (runId `yw_1`)\\nok", 420);

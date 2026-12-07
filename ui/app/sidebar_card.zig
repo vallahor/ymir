@@ -5,8 +5,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const app_file = @import("app.zig");
-const workers = @import("worker_tabs.zig");
-const worker_activity = @import("worker_activity.zig");
+const workers = @import("subagent_tabs.zig");
+const worker_activity = @import("subagent_activity.zig");
 
 const Context = ymui.Context;
 const elements = ymui.elements;
@@ -209,7 +209,7 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         body = if (failed)
             "No error details recorded."
         else if (queued)
-            "Waiting for a worker slot."
+            "Waiting for a subagent slot."
         else if (worker.state == .sleeping)
             "Waiting for input or a wake signal."
         else
@@ -739,7 +739,7 @@ const NeedYouCard = struct {
     fn render(card: *NeedYouCard, window: *elements.Window, _: *elements.Cx(NeedYouCard)) Element {
         const ctx = window.context();
         const inner = card.inner;
-        const kind_text: []const u8 = if (card.total == 1) "Worker" else "Workers";
+        const kind_text: []const u8 = if (card.total == 1) "Subagent" else "Subagents";
         var title_buf: [48]u8 = undefined;
         const title_text = std.mem.print(&title_buf, "{d} need you", .{card.total}) catch
             "Need you";
@@ -1033,7 +1033,7 @@ test "sidebar_card: real adapters give the reference card texts" {
 
     // The reference Worker's zero kind is Delegate (src/agent/workers.odin:22).
     v = worker_view(.{
-        .title = "Unnamed worker",
+        .title = "Unnamed subagent",
         .id = "",
         .state = .queued,
         .snapshot = .{ .kind = .delegate, .state = .queued },

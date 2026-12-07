@@ -11,8 +11,8 @@ const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const ask_file = @import("ask.zig");
 const markdown = ymui.markdown;
-const workers = @import("worker_tabs.zig");
-const worker_activity = @import("worker_activity.zig");
+const workers = @import("subagent_tabs.zig");
+const worker_activity = @import("subagent_activity.zig");
 const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 const sidebar_actions = @import("sidebar_actions.zig");
@@ -3214,7 +3214,7 @@ fn draw_child(
     const left_used = row_left + sizes.worker_arrow + extra_indent + sizes.worker_title_left;
     const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
     const title_room = @max(0, row_width - inset - left_used - sizes.row_right - time_w);
-    const raw_title = if (title.len > 0) title else "Unnamed worker";
+    const raw_title = if (title.len > 0) title else "Unnamed subagent";
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
@@ -3501,7 +3501,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.TooManyWorkers => app.composer.set_notice(
                         .info,
-                        "Worker list is full",
+                        "Subagent list is full",
                         .{},
                     ),
                 };
@@ -3769,17 +3769,17 @@ pub fn draw_session_menu_card(
     }
     if (!can_dismiss) return;
     const source = @src();
-    const dismiss = try ymui.list_item(ctx, source, "Dismiss workers", .{
+    const dismiss = try ymui.list_item(ctx, source, "Dismiss subagents", .{
         .tag = "session_dismiss_workers",
         .tab_index = 1,
     });
     const id = ymui.id.make(menu, source, .none);
-    const tip = "Remove this session's workers from the sidebar and close their tabs";
+    const tip = "Remove this session's subagents from the sidebar and close their tabs";
     try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
     if (dismiss) {
         app.dismiss_workers(index) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooManyWorkers => app.composer.set_notice(.info, "Worker list is full", .{}),
+            error.TooManyWorkers => app.composer.set_notice(.info, "Subagent list is full", .{}),
         };
         app.diff.launcher = .closed;
         ctx.refresh(@src());

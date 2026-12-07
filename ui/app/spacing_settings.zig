@@ -64,7 +64,7 @@ pub fn draw(
         });
         spacing.set(gap, value);
     }
-    try number_row(ctx, @src(), .none, "Sidebar worker rows", "px", &spacing.worker_row, .{
+    try number_row(ctx, @src(), .none, "Sidebar subagent rows", "px", &spacing.worker_row, .{
         .default = Spacing.DEFAULT.worker_row,
         .min = Spacing.WORKER_ROW_MIN,
         .max = Spacing.WORKER_ROW_MAX,

@@ -137,7 +137,7 @@ test "quit dialog: modal draws worker list with overflow, Remember toggle, and k
     defer t.deinit();
 
     _ = try t.settle(ctx, &screen);
-    try testing.expect(std.mem.indexOf(u8, t.recorded(), "10 workers running") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "10 subagents running") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "+2") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Stop and save") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Keep running") != null);

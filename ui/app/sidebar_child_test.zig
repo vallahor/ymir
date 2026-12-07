@@ -186,7 +186,7 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     try T.expectEqual(.square, arrow.icon);
     try T.expectEqual(.danger, arrow.color);
     // Title on the first line; status (i18n wbar_status) under it at the same left edge.
-    const title = try s.text_box("child_0_0", "Unnamed worker");
+    const title = try s.text_box("child_0_0", "Unnamed subagent");
     const status = try s.text_box("child_0_0", "Failed");
     try T.expectEqual(title.x, status.x);
     try T.expect(status.y >= title.y + title.height);
@@ -260,7 +260,7 @@ test "sidebar worker card: hover shows the card beside the row, line by line" {
     // Without description or task brief, no Description row is shown.
     const lines = [_][]const u8{
         "Worker",
-        "Unnamed worker",
+        "Unnamed subagent",
         "Failed",
         "Why it failed: No error details recorded.",
         "Click to open its transcript",
@@ -526,14 +526,14 @@ test "dismiss workers: the menu hides only this owner's rows and tabs, not its r
     const revision = s.app.timeline.revision;
 
     try s.open_menu("session_0");
-    try T.expect(std.mem.find(u8, s.t.recorded(), "\"Dismiss workers\"") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"Dismiss subagents\"") != null);
     try s.t.move_to(s.ctx, "session_dismiss_workers");
     try s.frame();
     s.t.clock_ms += 500;
     try s.frame();
     const tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
     try T.expectEqualStrings(
-        "Remove this session's workers from the sidebar and close their tabs",
+        "Remove this session's subagents from the sidebar and close their tabs",
         s.ctx.event_text(tip.text),
     );
     try T.expect(tip.owner == s.ctx.find_tag("session_dismiss_workers").?);
@@ -1014,7 +1014,7 @@ test "sidebar: live workers past the slots show as a +N more row" {
     defer s.deinit();
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
-    const slots = @import("worker_tabs.zig").WORKERS_MAX;
+    const slots = @import("subagent_tabs.zig").WORKERS_MAX;
     var rows: [slots + 3]client.wire.WorkerInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     for (&rows, &ids, 0..) |*row, *bytes, i| {
@@ -1039,7 +1039,7 @@ test "sidebar: a live worker event with every slot taken counts in the +N more r
     defer s.deinit();
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
-    const slots = @import("worker_tabs.zig").WORKERS_MAX;
+    const slots = @import("subagent_tabs.zig").WORKERS_MAX;
     var rows: [slots]client.wire.WorkerInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     for (&rows, &ids, 0..) |*row, *bytes, i| {
@@ -1136,7 +1136,7 @@ test "sidebar worker tree: the role icon on the name line, the state under the n
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
-    const title = try s.text_box("child_0_0", "Unnamed worker");
+    const title = try s.text_box("child_0_0", "Unnamed subagent");
     const state = try s.text_box("child_0_0", "Failed");
     const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
     var anchor: ?ymui.command.InkAnchor = null;
@@ -1492,7 +1492,7 @@ test "sidebar: a dismissed ended worker takes no slot from a running one" {
     try dismiss_owner(&s);
     try s.load_workers(&.{DONE});
     try s.dismiss("session_0");
-    const slots = @import("worker_tabs.zig").WORKERS_MAX;
+    const slots = @import("subagent_tabs.zig").WORKERS_MAX;
     var rows: [slots + 1]client.wire.WorkerInfo = undefined;
     var ids: [slots][16]u8 = undefined;
     for (rows[0..slots], &ids, 0..) |*row, *bytes, i| {

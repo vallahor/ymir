@@ -21,7 +21,7 @@ agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"to
 agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
 agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
 # running: it has a tab
-wait "=Unnamed worker"
+wait "=Unnamed subagent"
 # Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
 click "Work · 1 tool"
 # Keep the complete legacy execution task visible in history, not public chrome.
@@ -30,9 +30,9 @@ expect "Run the full test suite"
 drag 480 300 640 300
 # its session row (the breadcrumb says "alpha one" too)
 rclick 90 157
-click "=Dismiss workers"
+click "=Dismiss subagents"
 # its sidebar row and its tab go (the timeline keeps its Delegated row)
-wait-gone "=Unnamed worker"
+wait-gone "=Unnamed subagent"
 # Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
 expect "Work · 1 tool"
 # Explicit expansion retains the delegation history after sidebar dismissal.

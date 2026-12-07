@@ -341,9 +341,9 @@ pub fn draw(
     const live = quit_live(workers, &live_buf);
     var title_buf: [64]u8 = undefined;
     const title = if (live.len == 1)
-        "1 worker running"
+        "1 subagent running"
     else
-        std.mem.print(&title_buf, "{d} workers running", .{live.len}) catch unreachable;
+        std.mem.print(&title_buf, "{d} subagents running", .{live.len}) catch unreachable;
     var tree = elements.open(ctx);
     defer tree.close();
     {
@@ -362,7 +362,7 @@ pub fn draw(
         var body = try tree.begin(ctx, div().flex_col().w(inner).gap(.sm).pt(.toolbar_pad)
             .text_role(.small).child(text(
             "Stop and save pauses them: their sessions, worktrees and branches stay, " ++
-                "and Resume on a worker goes on later. Keep running lets them finish " ++
+                "and Resume on a subagent goes on later. Keep running lets them finish " ++
                 "in the background.",
         ).text_color(.muted)));
         defer body.end(ctx);
@@ -387,7 +387,7 @@ pub fn draw(
         try body.lower(ctx, text(cost_lines.stop()).text_color(.muted).tag("quit_stop_cost"));
         try body.lower(ctx, text(cost_lines.keep).text_color(.muted).tag("quit_keep_cost"));
         if (q.phase == .pausing) {
-            try body.lower(ctx, text("Stopping workers…").text_color(.warning)
+            try body.lower(ctx, text("Stopping subagents…").text_color(.warning)
                 .tag("quit_pausing"));
         }
     }

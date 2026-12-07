@@ -14,7 +14,7 @@ const patch = @import("diff_patch.zig");
 const body_file = @import("diff_body.zig");
 const DiffFind = @import("diff_find.zig");
 const App = @import("app.zig").App;
-const worker_activity = @import("worker_activity.zig");
+const worker_activity = @import("subagent_activity.zig");
 const frame_layout = @import("frame_layout.zig");
 pub const git_panel = @import("git_panel.zig");
 pub const jj_panel = @import("jj_panel.zig");
@@ -974,7 +974,7 @@ pub fn main_strip(
     const picked = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
     var act: TabAction = .none;
     var index: u32 = 0;
-    var ids: [@import("worker_tabs.zig").WORKERS_MAX]ymui.Id = undefined;
+    var ids: [@import("subagent_tabs.zig").WORKERS_MAX]ymui.Id = undefined;
     for (0..app.worker_tab_count()) |i| {
         const worker: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -1237,7 +1237,7 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    const workers_max = @import("worker_tabs.zig").WORKERS_MAX;
+    const workers_max = @import("subagent_tabs.zig").WORKERS_MAX;
     const EntryAction = union(enum) { diff, files, plan, terminal, image, btw, worker: u32 };
     const items_max = 6 + workers_max;
     comptime assert(items_max <= ymui.Menu.ITEMS_MAX);
@@ -1363,7 +1363,7 @@ pub fn empty_state_text(view: *const DiffView, buffer: *[192]u8) []const u8 {
     if (view.error_len > 0) return view.error_text();
     if (view.pick.recorded() or view.source == .recorded) return "No recorded patches.";
     if (view.pick == .uncommitted) return "No uncommitted changes";
-    if (view.worker.active and view.worker.removed) return "Worker worktree was removed";
+    if (view.worker.active and view.worker.removed) return "Subagent worktree was removed";
     const base_name = if (view.worker.active and view.worker.base().len > 0)
         view.worker.base()
     else
@@ -1827,13 +1827,13 @@ fn draw_worker_source_context(
     else if (view.worker.shared)
         "Shared worktree changes"
     else
-        "Read-only worker Git";
+        "Read-only subagent Git";
     const help = if (!git_source)
         "Exact recorded edit/write patches only, not all worktree changes. " ++
             "Repeated edits count again. Shell commands and missing patches are not included."
     else if (view.worker.shared)
         "Changes in the shared worktree, including edits by other agents. " ++
-            "These are not changes attributed to this worker."
+            "These are not changes attributed to this subagent."
     else
         label;
     // The details share the row evenly and clip inside their share (app_panel.odin:489-492:

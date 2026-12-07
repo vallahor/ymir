@@ -467,8 +467,8 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         }
     }
     {
-        const row = try SettingsRow.new("Worker status on top")
-            .description("A worker's transcript is read-only: its bar " ++
+        const row = try SettingsRow.new("Subagent status on top")
+            .description("A subagent's transcript is read-only: its bar " ++
                 "(status, Back to session) sits above it. Off: at the bottom, " ++
                 "in the composer's place")
             .dirty(cs.worker_bar_bottom)

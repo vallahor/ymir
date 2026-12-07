@@ -52,8 +52,8 @@ const ProviderUsage = @import("ProviderUsage.zig");
 const spend_watch = @import("spend_watch.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const Continuation = @import("Continuation.zig");
-const worker_tabs = @import("worker_tabs.zig");
-const worker_activity = @import("worker_activity.zig");
+const worker_tabs = @import("subagent_tabs.zig");
+const worker_activity = @import("subagent_activity.zig");
 pub const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
@@ -781,7 +781,7 @@ pub const App = struct {
         if (name.len > 0 and !std.mem.eql(u8, name, id)) return name;
         const plan_len = app.workers.plan_lengths[index];
         if (plan_len > 0) return app.workers.plan_labels[index][0..plan_len];
-        return "Unnamed worker";
+        return "Unnamed subagent";
     }
 
     fn worker_raw_name(app: *const App, index: u32) []const u8 {
@@ -1328,7 +1328,7 @@ pub const App = struct {
         if (app.current() != null) {
             const list = &app.views.items[0].dismissed;
             list.reserve(app.gpa, 1) catch {
-                app.composer.set_notice(.info, "Cannot close the worker tab", .{});
+                app.composer.set_notice(.info, "Cannot close the subagent tab", .{});
                 return;
             };
             list.close_tab(app.worker_tab_id(index));
@@ -4677,7 +4677,7 @@ pub const App = struct {
                         .tag = "worker_panel_loading_spinner",
                         .size = .default,
                     });
-                    _ = try ymui.label(ctx, @src(), "Loading workers…", .{ .color = .muted });
+                    _ = try ymui.label(ctx, @src(), "Loading subagents…", .{ .color = .muted });
                 } else {
                     const empty_wrap = try elements.open(ctx).begin_and_close(
                         ctx,
@@ -4685,15 +4685,15 @@ pub const App = struct {
                             .items_center().justify_center().p(.lg),
                     );
                     defer empty_wrap.end(ctx);
-                    var state = kit.EmptyState.new("No worker open")
+                    var state = kit.EmptyState.new("No subagent open")
                         .tag("worker_panel_empty")
                         .icon(.bot)
                         .description(if (app.workers.count > 0)
-                        "Select a worker from the sidebar or open the latest one."
+                        "Select a subagent from the sidebar or open the latest one."
                     else
-                        "Start a worker from chat to follow its transcript here.");
+                        "Start a subagent from chat to follow its transcript here.");
                     if (app.workers.count > 0) {
-                        state = state.action("Open worker").action_tag("worker_panel_open");
+                        state = state.action("Open subagent").action_tag("worker_panel_open");
                     }
                     if (try state.show(ctx, @src())) {
                         app.open_worker(0);
@@ -5220,7 +5220,7 @@ pub const App = struct {
             .files => "ymir: Files",
             .file => "ymir: File",
             .plan => "ymir: Plan",
-            .worker => "ymir: Worker",
+            .worker => "ymir: Subagent",
             .settings => "ymir: Settings",
         });
         const sizes = app.panels.sizes_for(&ctx.metrics);

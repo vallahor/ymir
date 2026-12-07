@@ -3,8 +3,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const plan_view = @import("plan_view.zig");
-const worker_activity = @import("worker_activity.zig");
-const worker_tabs = @import("worker_tabs.zig");
+const worker_activity = @import("subagent_activity.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;

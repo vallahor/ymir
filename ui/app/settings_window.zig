@@ -2096,18 +2096,18 @@ const LocalDiffs = struct {
         "Collapse images by default",
         "Wrap long lines",
         "Reverse wheel on tab bar",
-        "Worker bar at bottom",
+        "Subagent bar at bottom",
         "Send",
         "Triggers",
         "Highlight full access",
         "Highlight duration",
         "New projects at the end",
         "Status row",
-        "Workers at once",
-        "Workers at once per session",
+        "Subagents at once",
+        "Subagents at once per session",
         "Extra slots for priority work",
         "Weekly quota confirm",
-        "Clean up finished workers",
+        "Clean up finished subagents",
         "On quit",
         "Plan on Main, edit on Worker",
         "Tree-sitter highlighting",
@@ -2227,7 +2227,7 @@ fn value_index(values: []const []const u8, value: ?[]const u8) ?u32 {
 fn unset_text(field: index.Field) []const u8 {
     return switch (field) {
         .model => "Last used",
-        .review_model => "The worker's provider",
+        .review_model => "The subagent's provider",
         else => "None",
     };
 }

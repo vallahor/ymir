@@ -2,7 +2,7 @@
 const std = @import("std");
 const client = @import("ymir_client");
 const wire = client.wire;
-const worker_activity = @import("worker_activity.zig");
+const worker_activity = @import("subagent_activity.zig");
 const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
 
 /// The open session's workers, in roster order.
@@ -59,10 +59,13 @@ pub const Error = error{ TooManyWorkers, InvalidWorker };
 /// How far the read of a worker's own timeline came.
 pub const Load = enum { loading, ready, failed, missing };
 
-const QUEUED_NOTE = "Queued: at most {d} workers run at once; it starts when one of them ends";
-const QUEUED_SESSION_NOTE = "Queued: this session already has {d} workers running; it starts when one ends";
-const QUEUED_EXTRA_NOTE = "Queued: at most {d} workers (+{d} extra) run at once; it starts when one ends";
-const QUEUED_SESSION_EXTRA_NOTE = "Queued: this session already has {d} workers (+{d} extra) running; it starts when one ends";
+const QUEUED_NOTE = "Queued: at most {d} subagents run at once; it starts when one of them ends";
+const QUEUED_SESSION_NOTE = "Queued: this session already has {d} subagents running; " ++
+    "it starts when one ends";
+const QUEUED_EXTRA_NOTE = "Queued: at most {d} subagents (+{d} extra) run at once; " ++
+    "it starts when one ends";
+const QUEUED_SESSION_EXTRA_NOTE = "Queued: this session already has {d} subagents " ++
+    "(+{d} extra) running; it starts when one ends";
 pub const EMPTY_TEXT_BYTES_MAX = QUEUED_SESSION_EXTRA_NOTE.len + 32;
 
 /// Why the timeline of the worker on screen has no rows; `state` null: no worker is on screen.
@@ -590,11 +593,12 @@ pub const NeedYou = struct {
         return need_you;
     }
 
-    /// Its display title, else its name, else "Unnamed worker" (src/gui/app_sidebar_card.odin:22).
+    /// Its display title, else its name, else "Unnamed subagent"
+    /// (src/gui/app_sidebar_card.odin:22).
     pub fn label(need_you: *const NeedYou) []const u8 {
         if (need_you.display.len > 0) return need_you.display.get();
         if (need_you.name.len > 0) return need_you.name.get();
-        return "Unnamed worker";
+        return "Unnamed subagent";
     }
 };
 
@@ -1875,7 +1879,7 @@ test "worker_tabs: a worker held by the user keeps its cleanup why as its result
         .held_reason = why,
     });
     try testing.expectEqualStrings(why, waiting.result.get());
-    try testing.expectEqualStrings("Unnamed worker", waiting.label());
+    try testing.expectEqualStrings("Unnamed subagent", waiting.label());
 }
 
 test "worker_tabs: the context ring is the last model call, not the run's token sums" {

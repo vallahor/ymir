@@ -33,7 +33,7 @@ const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
 const Btw = @import("Btw.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
-const worker_tabs = @import("worker_tabs.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -170,7 +170,7 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
         if (app.is_current(row)) continue;
         if (view) |found| app.views.items[found].dismissed.load_background(rows);
     }
-    if (partial) app.composer.set_notice(.info, "Worker list is partial", .{});
+    if (partial) app.composer.set_notice(.info, "Subagent list is partial", .{});
 }
 
 /// The rosters of the page's sessions and of the sessions no group lists any more go; the
@@ -221,7 +221,7 @@ fn replace_roster(app: *App, owner: []const u8, rows: []const wire.WorkerInfo) v
     const dismissed: *const worker_tabs.Dismissals =
         if (view) |found| &app.views.items[found].dismissed else &.{};
     app.side.background.append(owner, rows, dismissed) catch {
-        app.composer.set_notice(.info, "Worker list is partial", .{});
+        app.composer.set_notice(.info, "Subagent list is partial", .{});
         return;
     };
     if (view) |found| app.views.items[found].dismissed.load_background(rows);
@@ -508,7 +508,7 @@ fn open_session(
     }
     if (same_owner or workers.len > 0) {
         if (app.load_workers(workers)) {
-            app.composer.set_notice(.info, "Worker list is partial", .{});
+            app.composer.set_notice(.info, "Subagent list is partial", .{});
         }
     }
     if (details == .background) {
@@ -763,7 +763,7 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     if (app.workers.count == 0 and client.serves(.@"subagents/list")) {
         const list = try client.call(arena, .@"subagents/list", .{ .session = id });
         if (app.load_workers(list.workers))
-            app.composer.set_notice(.info, "Worker list is partial", .{});
+            app.composer.set_notice(.info, "Subagent list is partial", .{});
     }
     app.offer_grammars();
     app.diff_pending = true;
@@ -1781,7 +1781,7 @@ fn dispatch_cleanup_request(
     const req = app.cleanup_pending orelse app.cleanup.take_request() orelse return;
     app.cleanup_pending = null;
     if (!client.serves(.@"x-ymir/subagents/cleanup")) {
-        apply_cleanup_error(app, req, "Worker cleanup requires host support");
+        apply_cleanup_error(app, req, "Subagent cleanup requires host support");
         return;
     }
     const runs = try arena.alloc([]const u8, req.count);
@@ -1801,7 +1801,7 @@ fn dispatch_cleanup_request(
     const res = client.call(arena, .@"x-ymir/subagents/cleanup", params) catch |err| switch (err) {
         error.Remote => {
             const msg = client.last_error.message();
-            const failed = if (msg.len > 0) msg else "Worker cleanup failed";
+            const failed = if (msg.len > 0) msg else "Subagent cleanup failed";
             apply_cleanup_error(app, req, failed);
             return;
         },
@@ -3184,7 +3184,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (event.type == .@"subagent.updated") {
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
         app.update_worker(data) catch
-            app.composer.set_notice(.info, "Worker list is partial", .{});
+            app.composer.set_notice(.info, "Subagent list is partial", .{});
         _ = try app.timeline.apply(scratch, event);
         return .applied;
     }

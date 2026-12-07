@@ -8,7 +8,7 @@ const T = std.testing;
 const gpa = T.allocator;
 const Testing = ymui.testing.Testing;
 const Icon = ymui.command.Icon;
-const worker_tabs = @import("worker_tabs.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 const link = @import("link.zig");
 
 /// The icons drawn inside the box of `tag`, in draw order; at most `out.len`.
@@ -149,8 +149,8 @@ test "worker tab: the row and the bar say what happens now and the step" {
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"sleeping\"," ++
         "\"reason\":\"waiting_worker\"}");
     _ = try t.settle(ctx, &app);
-    try T.expect(try drawn_in(ctx, "child_0_0", "Waiting on a worker"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Waiting on a worker"));
+    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Waiting on a sub"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Waiting on a subagent"));
 
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"queued\"," ++
         "\"held_by\":\"global\",\"held_reason\":\"the limit\"}");
@@ -639,7 +639,7 @@ test "worker tab rules: the dock Worker panel with no open tab shows no worker" 
     try T.expectEqual(0, app.worker_tab_count());
     app.dock_open(.worker, app.dock.find(.views).leaf);
     _ = try t.settle(ctx, &app);
-    try T.expect(std.mem.find(u8, t.recorded(), "No worker open") != null);
+    try T.expect(std.mem.find(u8, t.recorded(), "No subagent open") != null);
 }
 
 /// Reads a worker's transcript as `link.load_worker` does: its timeline loads, its view resets.
@@ -895,15 +895,15 @@ test "worker tab rules: dock Worker panel shows loading spinner or EmptyState wi
         try T.expect(ctx.find_tag("worker_panel_loading") != null);
         try T.expect(ctx.find_tag("worker_panel_loading_spinner") != null);
         try T.expect(ctx.find_tag("worker_panel_empty") == null);
-        try T.expect(std.mem.find(u8, t.recorded(), "Loading workers…") != null);
-        try T.expect(std.mem.find(u8, t.recorded(), "No worker open") == null);
+        try T.expect(std.mem.find(u8, t.recorded(), "Loading subagents…") != null);
+        try T.expect(std.mem.find(u8, t.recorded(), "No subagent open") == null);
 
         // Empty with no workers in roster: EmptyState without Open button.
         try T.expect(!app.load_workers(&.{}));
         _ = try t.settle(ctx, &app);
         try T.expect(ctx.find_tag("worker_panel_empty") != null);
         try T.expect(ctx.find_tag("worker_panel_open") == null);
-        try T.expect(std.mem.find(u8, t.recorded(), "No worker open") != null);
+        try T.expect(std.mem.find(u8, t.recorded(), "No subagent open") != null);
 
         // Empty with a worker in roster: Open worker action opens it.
         try T.expect(!app.load_workers(&.{.{ .session = "w_done", .state = "done" }}));

@@ -297,7 +297,7 @@ test "session browsing: a timed out roster does not suppress root rows" {
     try name_worker(&s, "Plan A");
     const draft_bytes = try s.draft();
     defer gpa.free(draft_bytes);
-    const titles = &.{ "Root work", "Other work", "Plan A", "Unnamed worker" };
+    const titles = &.{ "Root work", "Other work", "Plan A", "Unnamed subagent" };
     try s.frames(titles);
 
     s.client.config.timeout_ms = 50;
@@ -322,7 +322,7 @@ test "session browsing: a timed out roster does not suppress root rows" {
     s.reset();
     try s.frames(&.{ "Root work", "Fresh work", "Plan A" });
     try testing.expectEqual(0, s.title_count("Other work"));
-    try testing.expectEqual(0, s.title_count("Unnamed worker"));
+    try testing.expectEqual(0, s.title_count("Unnamed subagent"));
     try s.expect_draft(draft_bytes);
 }
 

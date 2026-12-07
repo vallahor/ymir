@@ -75,10 +75,10 @@ pub const Action = enum(u8) {
             .mark_unread => "Show the session's unread dot again",
             .reveal_finder => "Show the session file in Finder",
             .export_session => "Save the transcript as a Markdown file: messages, tool calls " ++
-                "folded, workers",
+                "folded, subagents",
             .rebuild_reload => "Build ymir again and reload it (sessions stay open)",
             .close_session => "End this session's agent (its file stays in the list)",
-            .dismiss_workers => "Remove this session's workers from the sidebar and close " ++
+            .dismiss_workers => "Remove this session's subagents from the sidebar and close " ++
                 "their tabs",
             .hide_session => "Never list this session (its project's menu shows hidden ones " ++
                 "again)",
@@ -91,7 +91,7 @@ pub const Action = enum(u8) {
             .toggle_pin_project => "Keep this project at the top of the sidebar",
             .hide_project => "Remove this project from the sidebar (⌘O adds it back)",
             .show_hidden_sessions => "List this project's hidden sessions again",
-            .worker_cleanup => "Workers of this project whose cleanup waits for you: keep or " ++
+            .worker_cleanup => "Subagents of this project whose cleanup waits for you: keep or " ++
                 "retry them all",
             .field_attach => "Pick images or files to send with the prompt",
             .field_mention => "Mention a file of the project (type @ and a name)",
@@ -316,7 +316,7 @@ pub const CtxMenu = struct {
             .action = .mark_unread,
         });
         if (s.is_open and s.has_workers) append_item(out, &n, .{
-            .label = "Dismiss workers",
+            .label = "Dismiss subagents",
             .action = .dismiss_workers,
         });
         if (s.turn_running) append_item(out, &n, .{
@@ -387,9 +387,9 @@ pub const CtxMenu = struct {
         if (p.cleanup_waiting > 0) {
             // wcu_menu_one, wcu_menu (src/i18n/i18n.odin:956-957): the buffer holds any u32.
             const lbl = if (p.cleanup_waiting == 1)
-                "Clean up 1 worker…"
+                "Clean up 1 subagent…"
             else
-                std.mem.print(cleanup_buf, "Clean up {d} workers…", .{
+                std.mem.print(cleanup_buf, "Clean up {d} subagents…", .{
                     p.cleanup_waiting,
                 }) catch unreachable;
             append_item(out, &n, .{ .label = lbl, .action = .worker_cleanup });
@@ -660,7 +660,7 @@ test "ctx menu: session and project rows carry expected labels and tags" {
             try testing.expectEqualStrings("Hide session", row.label);
             saw_hide = true;
         } else if (row.action == .dismiss_workers) {
-            try testing.expectEqualStrings("Dismiss workers", row.label);
+            try testing.expectEqualStrings("Dismiss subagents", row.label);
             try testing.expectEqualStrings("session_dismiss_workers", row.action.tag());
             saw_dismiss = true;
         }
@@ -700,8 +700,8 @@ test "ctx menu: the project row of waiting workers says Clean up N workers…" {
     for (none) |row| try testing.expect(row.action != .worker_cleanup);
     const one = CtxMenu.project_rows(.{ .cleanup_waiting = 1 }, &pbuf, &hbuf, &cbuf);
     try testing.expectEqual(Action.worker_cleanup, one[one.len - 1].action);
-    try testing.expectEqualStrings("Clean up 1 worker…", one[one.len - 1].label);
+    try testing.expectEqualStrings("Clean up 1 subagent…", one[one.len - 1].label);
     const three = CtxMenu.project_rows(.{ .cleanup_waiting = 3 }, &pbuf, &hbuf, &cbuf);
     try testing.expectEqual(Action.worker_cleanup, three[three.len - 1].action);
-    try testing.expectEqualStrings("Clean up 3 workers…", three[three.len - 1].label);
+    try testing.expectEqualStrings("Clean up 3 subagents…", three[three.len - 1].label);
 }

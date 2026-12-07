@@ -1122,7 +1122,7 @@ const Runner = struct {
         if (string_listed(runner.resolved_cleanup.items, info.session)) {
             out.needs_you = false;
             out.phase = "done";
-            switch (ymir_app.worker_activity.HeldBy.parse(out.held_by)) {
+            switch (ymir_app.subagent_activity.HeldBy.parse(out.held_by)) {
                 .user => {
                     out.held_by = "";
                     out.held_reason = "";
@@ -1131,10 +1131,10 @@ const Runner = struct {
             }
         }
         if (string_listed(runner.paused_workers.items, info.session)) {
-            out.state = @tagName(ymir_app.worker_tabs.State.sleeping);
+            out.state = @tagName(ymir_app.subagent_tabs.State.sleeping);
             out.paused = true;
         } else if (string_listed(runner.resumed_workers.items, info.session)) {
-            out.state = @tagName(ymir_app.worker_tabs.State.running);
+            out.state = @tagName(ymir_app.subagent_tabs.State.running);
             out.paused = false;
         }
         for (runner.worker_models.items) |entry| {
@@ -1162,7 +1162,7 @@ const Runner = struct {
 
     fn apply_worker_session_settings(
         runner: *Runner,
-        worker: ymir_app.worker_tabs.Worker,
+        worker: ymir_app.subagent_tabs.Worker,
         ws: gui.headless_fixture.WorkerSession,
     ) void {
         if (ws.title.len > 0) runner.app.workers.set_name(worker, ws.title);
@@ -1182,7 +1182,7 @@ const Runner = struct {
     ) !void {
         const state = if (runner.host_state) |*parsed| &parsed.value else return;
         if (state.workers_list.len == 0) return;
-        var rosters: ymir_app.worker_tabs.Background = .{};
+        var rosters: ymir_app.subagent_tabs.Background = .{};
         for (summaries) |summary| {
             for (state.workers_list) |entry| {
                 if (!std.mem.eql(u8, entry.session, summary.id)) continue;
@@ -1219,7 +1219,7 @@ const Runner = struct {
                 dst.* = runner.apply_worker_overrides(w);
             }
             if (runner.app.load_workers(copy)) {
-                runner.app.composer.set_notice(.info, "Worker list is partial", .{});
+                runner.app.composer.set_notice(.info, "Subagent list is partial", .{});
             }
             for (copy) |w| {
                 if (runner.app.workers.find(w.session)) |worker| {

@@ -591,7 +591,7 @@ test "Settings text controls: save a changed profile in the pinned state folder"
     defer app.deinit();
     try p.restore_workers(io, &app);
     const config = &app.worker_profiles.config;
-    const copy = try @import("ymir_app").workers.profile_copy(config, 0);
+    const copy = try @import("ymir_app").subagents.profile_copy(config, 0);
     app.worker_profiles.changed = true;
     p.save_on_exit(io, gpa, &app, f.root);
     try p.restore_workers(io, &app);

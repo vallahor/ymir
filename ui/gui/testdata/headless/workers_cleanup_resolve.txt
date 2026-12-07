@@ -93,8 +93,8 @@ key esc
 wait-gone "Keep files"
 # the project header: one confirmation for every run of the project that waits
 rclick 70 88
-wait "Clean up 1 worker…"
-click "Clean up 1 worker…"
+wait "Clean up 1 subagent…"
+click "Clean up 1 subagent…"
 wait "Keep all"
 expect "Retry all"
 expect "/nowhere/yr-2 has uncommitted changes"

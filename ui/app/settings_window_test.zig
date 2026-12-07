@@ -531,7 +531,7 @@ test "settings window: search lands on security and worker fields in their actua
         // src/i18n/i18n.odin:1862 and :1864 (set_sandbox, set_sandbox_net)
         .{ "OS sandbox for bash", "Security", "sandbox" },
         .{ "Sandbox network", "Security", "sandbox_net" },
-        .{ "Review risky changes", "Workers", "review_risky" },
+        .{ "Review risky changes", "Subagents", "review_risky" },
     };
     inline for (destinations) |place| {
         try s.query(place[0]);
@@ -2054,7 +2054,7 @@ test "settings workers: reviewer and planner dots use ink tokens, not diff fills
 // quota/cleanup labels, cell_bounds, collect_providers, account_anchor, curve_points).
 test "settings workers: role color, model_short, pill_name, labels, map providers, and curves" {
     const WorkerProfiles = @import("WorkerProfiles.zig");
-    const workers_model = @import("workers.zig");
+    const workers_model = @import("subagents.zig");
 
     // role_color: distinct tokens per role
     try testing.expectEqual(ymui.command.ColorToken.accent, WorkerProfiles.role_color(.main));
@@ -2143,8 +2143,8 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try s.settle();
 
     // Sections, route table, route map, and limits render
-    try testing.expect(s.shows("Worker profiles"));
-    try testing.expect(s.shows("Worker limits"));
+    try testing.expect(s.shows("Subagent profiles"));
+    try testing.expect(s.shows("Subagent limits"));
     try testing.expect(s.has("wk_table"));
     try testing.expect(s.has("wk_map"));
     try testing.expect(s.has("wk_scope_global"));

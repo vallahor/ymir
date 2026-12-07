@@ -1,5 +1,5 @@
 const std = @import("std");
-const workers_file = @import("workers.zig");
+const workers_file = @import("subagents.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;

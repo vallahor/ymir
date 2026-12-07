@@ -959,7 +959,7 @@ pub fn parse_automatic_notice(
                     const tag = head[0..close];
                     const failed = std.mem.find(u8, tag, "FAILED") != null or
                         std.mem.find(u8, tag, "cancelled") != null;
-                    const kind = if (failed) "Worker failed" else "Worker ended";
+                    const kind = if (failed) "Subagent failed" else "Subagent ended";
                     const body = if (first_nl < text.len)
                         std.mem.trim(u8, text[first_nl + 1 ..], " \t\r\n")
                     else

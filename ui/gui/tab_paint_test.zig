@@ -575,7 +575,7 @@ test "sidebar paint: the role icon ink centers on the title's capitals at both d
         _ = try driver.settle(ctx, &app);
         const row = try box(ctx, "child_0_0");
         const tile = gui.paint.pixel_rect(try icon_in(ctx, row, .square), scale);
-        const title = gui.paint.pixel_rect(try caption(ctx, row, "Unnamed worker"), scale);
+        const title = gui.paint.pixel_rect(try caption(ctx, row, "Unnamed subagent"), scale);
         var image = try driver.inner.capture(gpa);
         defer image.deinit(gpa);
         const ground = pixel_at(image, tile.x - 2, gui.paint.pixel_rect(row, scale).y + 1);
@@ -824,7 +824,10 @@ test "sidebar paint: a worker row has equal insets and a gap parts worker rows" 
             // The row's hover and selection fill takes the row's box.
             const row = gui.paint.pixel_rect(row_box, scale);
             const ground = pixel_at(image, row.x + 1, row.y + 1);
-            const title = gui.paint.pixel_rect(try caption(ctx, row_box, "Unnamed worker"), scale);
+            const title = gui.paint.pixel_rect(
+                try caption(ctx, row_box, "Unnamed subagent"),
+                scale,
+            );
             // The "U" of "Unnamed": a capital, the title's first 4 px.
             const capital: gui.paint.PixelRect = .{
                 .x = title.x,

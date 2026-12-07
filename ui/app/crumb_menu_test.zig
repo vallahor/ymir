@@ -110,8 +110,8 @@ test "worker breadcrumb: a session with no workers explains the empty roster and
     try testing.expect(s.ctx.find_tag("crumb_worker") == null);
     try s.click("crumb_session");
     try testing.expect(s.ctx.find_tag("crumb_empty") != null);
-    try s.expect_text("\"No workers\"");
-    try s.expect_text("Start a worker from chat to see it here.");
+    try s.expect_text("\"No subagents\"");
+    try s.expect_text("Start a subagent from chat to see it here.");
     try s.click("crumb_main");
     try s.t.press_key(.down, .{});
     try s.t.press_key(.enter, .{});
@@ -304,14 +304,14 @@ test "worker breadcrumb: loading state shows spinner and hides empty text at nar
         const spin_box = try s.box("crumb_loading_spinner");
         try testing.expect(spin_box.x >= loading_box.x);
         try testing.expect(s.ctx.find_tag("crumb_empty") == null);
-        try s.expect_text("Loading workers…");
-        try testing.expect(std.mem.find(u8, s.t.recorded(), "\"No workers\"") == null);
+        try s.expect_text("Loading subagents…");
+        try testing.expect(std.mem.find(u8, s.t.recorded(), "\"No subagents\"") == null);
 
         try testing.expect(!s.app.workers.load(&.{}, &.{}));
         try s.settle();
         const empty_box = try s.box("crumb_empty");
         try testing.expect(empty_box.width > 0);
         try testing.expect(s.ctx.find_tag("crumb_loading") == null);
-        try s.expect_text("\"No workers\"");
+        try s.expect_text("\"No subagents\"");
     }
 }

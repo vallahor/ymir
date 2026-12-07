@@ -12,7 +12,7 @@ const view_key = @import("view_key.zig");
 const frame_layout = @import("frame_layout.zig");
 
 const crumb_menu = @import("crumb_menu.zig");
-const Tabs = @import("worker_tabs.zig").Tabs;
+const Tabs = @import("subagent_tabs.zig").Tabs;
 const Context = ymui.Context;
 const Sizes = frame_layout.Sizes;
 const Panels = frame_layout.Panels;

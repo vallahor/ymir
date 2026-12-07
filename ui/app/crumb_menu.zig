@@ -3,7 +3,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
-const Tabs = @import("worker_tabs.zig").Tabs;
+const Tabs = @import("subagent_tabs.zig").Tabs;
 const Sizes = @import("frame_layout.zig").Sizes;
 const elements = ymui.elements;
 const div = elements.div;
@@ -317,15 +317,15 @@ pub const Menu = struct {
                     .tag = "crumb_loading_spinner",
                     .size = .compact,
                 });
-                _ = try ymui.label(ctx, @src(), "Loading workers…", .{
+                _ = try ymui.label(ctx, @src(), "Loading subagents…", .{
                     .role = .small,
                     .color = .muted,
                 });
             } else {
-                _ = try ymui.components.EmptyState.new("No workers")
+                _ = try ymui.components.EmptyState.new("No subagents")
                     .variant(.compact)
                     .tag("crumb_empty")
-                    .description("Start a worker from chat to see it here.")
+                    .description("Start a subagent from chat to see it here.")
                     .show(ctx, @src());
             }
         }
