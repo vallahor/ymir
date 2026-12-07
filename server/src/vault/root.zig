@@ -6,6 +6,7 @@ pub const store = @import("store.zig");
 pub const redact = @import("redact.zig");
 pub const handles = @import("handles.zig");
 pub const egress = @import("egress.zig");
+pub const grants = @import("grants.zig");
 
 pub const VaultPurpose = types.VaultPurpose;
 pub const OwnerKind = types.OwnerKind;
@@ -52,6 +53,15 @@ pub const ApprovalCard = egress.ApprovalCard;
 pub const TargetEndpoint = egress.TargetEndpoint;
 pub const InjectionSpec = egress.InjectionSpec;
 pub const PreparedEgress = egress.PreparedEgress;
+pub const CredentialGrant = grants.CredentialGrant;
+pub const OwnedGrant = grants.OwnedGrant;
+pub const RootGrantInput = grants.RootGrantInput;
+pub const DelegateGrantInput = grants.DelegateGrantInput;
+pub const GrantScope = grants.GrantScope;
+pub const EffectiveGrant = grants.EffectiveGrant;
+pub const VaultBaseline = grants.VaultBaseline;
+pub const ParentLookup = grants.ParentLookup;
+pub const RunTableLookup = grants.RunTableLookup;
 
 test {
     _ = types;
@@ -60,4 +70,5 @@ test {
     _ = redact;
     _ = handles;
     _ = egress;
+    _ = grants;
 }
