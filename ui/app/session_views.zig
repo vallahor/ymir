@@ -1,7 +1,7 @@
 //! Session preferences use wire ids, never positions in a project page or worker roster.
 const std = @import("std");
 const ID_MAX = @import("ymir_client").client.SESSION_ID_BYTES_MAX;
-const Tabs = @import("worker_tabs.zig").Tabs;
+const Tabs = @import("subagent_tabs.zig").Tabs;
 const Allocator = std.mem.Allocator;
 
 pub const Id = struct {
@@ -41,7 +41,7 @@ pub const View = struct {
     /// Per-session Full-access warning highlight timer.
     mode_highlight: @import("status.zig").ModeHighlight = .{},
     order: std.ArrayList(Tab) = .empty,
-    dismissed: @import("worker_tabs.zig").Dismissals = .{},
+    dismissed: @import("subagent_tabs.zig").Dismissals = .{},
 
     pub fn deinit(view: *View, gpa: Allocator) void {
         view.order.deinit(gpa);

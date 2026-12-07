@@ -6,19 +6,19 @@ size 1400 900
 wait "Parser refactored." 5000
 wait "=Alpha task" 8000
 window close
-wait "2 workers running"
+wait "2 subagents running"
 # Cancel, Keep running, Stop and save, Cancel (wraps); back: Stop and save, Keep running, Cancel
 key tab tab tab tab
 key shift+tab shift+tab shift+tab
 key enter
-wait-gone "2 workers running"
+wait-gone "2 subagents running"
 # the composer has the focus back: typing goes there
 type "still here"
 wait "still here"
 # again: Shift+Tab enters at the last stop (Stop and save), Tab wraps to Cancel; Space clicks it
 window close
-wait "2 workers running"
+wait "2 subagents running"
 key shift+tab tab space
-wait-gone "2 workers running"
+wait-gone "2 subagents running"
 expect "still here"
 quit

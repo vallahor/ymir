@@ -528,7 +528,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     const title: []const u8 = if (k.confirm)
         "Discard its changes?"
     else if (k.mode == .project)
-        "Clean up workers"
+        "Clean up subagents"
     else
         "Cleanup waits for you";
     if (try DialogHeader.show(ctx, @src(), title, .{

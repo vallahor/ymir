@@ -6,13 +6,13 @@ click "Survey the harness"
 wait "Found 22 features so far"
 click "=Worktree changes"
 click "=Worktree changes"
-wait "Read-only worker Git"
+wait "Read-only subagent Git"
 wait "worker-only.txt"
 expect "worker edit"
 expect "+1"
 expect "yw_911f8c8d9163ce77"
 expect "merge-base(main, HEAD)"
-dump "Read-only worker Git"
+dump "Read-only subagent Git"
 dump "yw_911f8c8d9163ce77"
 dump "merge-base"
 size 1080 760
@@ -23,7 +23,7 @@ move "yw_911f8c8d9163ce77"
 advance 800
 # The path slot keeps the actual worker basename when elided.
 # Hover adds a second copy in the full-path tooltip; ancestor wrapping is not identity.
-expect "Read-only worker Git"
+expect "Read-only subagent Git"
 expect "yw_911f8c8d9163ce77" #2
 move "merge-base(main, HEAD)"
 advance 800
@@ -47,6 +47,6 @@ expect "+1"
 expect "merge-base(main, HEAD)"
 click "=Main"
 wait "=Changes"
-expect-not "Read-only worker Git"
+expect-not "Read-only subagent Git"
 expect-not "worker edit"
 quit

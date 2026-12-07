@@ -8241,7 +8241,7 @@ fn draw_line(
                         &tip_buf,
                         "Open {s}",
                         .{link_who},
-                    ) catch "Open worker";
+                    ) catch "Open subagent";
                     try ymui.Tooltip.new(link_id).text(tip).side(.above).show(ctx);
                     if (link_hit.fired()) {
                         view.open_worker_index = match.index;

@@ -3,7 +3,7 @@
 size 1400 1400
 wait "Main"
 click "<Oct_Gear>"
-click "=Workers"
+click "=Subagents"
 wait "=Weekly quota confirm"
 expect "=off"
 expect-not "=80 %"

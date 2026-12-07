@@ -5,7 +5,7 @@ size 1400 1000
 wait "Main"
 click "<Oct_Gear>"
 def shots
-click "=Workers"
+click "=Subagents"
 wheel 650 500 60
 wheel 650 500 -20
 wait "=Duplicate"

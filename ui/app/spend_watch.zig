@@ -2,7 +2,7 @@
 //! more than the others gets one toast.
 //! reference: src/gui/app_spend_watch.odin (spend_watch_scan) and src/spend/spend.odin:229-243
 const std = @import("std");
-const worker_tabs = @import("worker_tabs.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 const toasts_file = @import("toasts.zig");
 
 /// A worker costing over this many times the median of the current ones...
@@ -10,7 +10,7 @@ pub const OUTLIER_X = 3;
 /// ...when there are at least this many.
 pub const OUTLIER_MIN = 3;
 /// reference: src/i18n/i18n.odin:886 (spend_outlier)
-pub const OUTLIER_TEXT = "{s} has cost {s}, over 3× the median of the current workers ({s})";
+pub const OUTLIER_TEXT = "{s} has cost {s}, over 3× the median of the current subagents ({s})";
 /// reference: src/gui/app_spend_watch.odin:13 (SPEND_TOAST_MS)
 pub const TOAST_MS = 30_000;
 const COSTS_MAX = worker_tabs.WORKERS_MAX;
@@ -147,7 +147,7 @@ test "spend watch: a costly running worker alerts once" {
     var watch: SpendWatch = .{};
     watch.scan(&tabs, &toasts, 1000);
     try std.testing.expectEqual(1, toasts.count);
-    const text = "Costly has cost $9.00, over 3× the median of the current workers ($1.75)";
+    const text = "Costly has cost $9.00, over 3× the median of the current subagents ($1.75)";
     try std.testing.expectEqualStrings(text, toasts.list[0].text());
     try std.testing.expectEqual(.info, toasts.list[0].kind);
     watch.scan(&tabs, &toasts, 2000);

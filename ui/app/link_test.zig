@@ -722,9 +722,9 @@ test "worker objective: a missing name and incomplete plan never show the task o
         .{ .ignore_unknown_fields = true },
     );
     try app.workers.update(worker);
-    try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
+    try testing.expectEqualStrings("Unnamed subagent", app.worker_label(0));
     try app.workers.update(.{ .session = "yw_one", .state = "done", .step = 3 });
-    try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
+    try testing.expectEqualStrings("Unnamed subagent", app.worker_label(0));
 }
 
 test "model tools: the link edits the global map and keeps local state on refusal" {
@@ -912,11 +912,11 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     try testing.expectEqual(0, app.worker_tab_count());
     app.open_worker(1);
     try testing.expectEqualStrings("w_a", app.worker_tab_id(0));
-    try testing.expectEqualStrings("Unnamed worker", app.worker_tab_label(0));
+    try testing.expectEqualStrings("Unnamed subagent", app.worker_tab_label(0));
     try app.set_current("s_2");
     try testing.expectEqual(0, app.worker_tab_count());
     try testing.expectEqual(0, app.worker_count());
-    const capacity = @import("worker_tabs.zig").WORKERS_MAX;
+    const capacity = @import("subagent_tabs.zig").WORKERS_MAX;
     var workers: [capacity + 1]ymir_client.wire.WorkerInfo = undefined;
     var ids: [workers.len][16]u8 = undefined;
     for (&workers, &ids, 0..) |*worker, *bytes, i| {
@@ -1266,7 +1266,7 @@ test "worker timeline: the tab shows its own transcript and its live events" {
     try app.set_current("root");
     try app.workers.update(.{ .session = "w", .state = "running" });
     app.open_worker(0);
-    var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    var buffer: [@import("subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(1, app.worker_timeline.row_count());
@@ -1836,7 +1836,7 @@ test "worker timeline: a finished worker with no session reads its transcript by
     app.open_worker(0);
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
     try testing.expectEqual(1, app.worker_timeline.row_count());
-    var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    var buffer: [@import("subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings("(empty)", app.worker_empty_text(&buffer));
     // The run's own title names it, also after a restart (audit 1202 M9: "Unnamed worker").
     try testing.expectEqualStrings("audit worker", app.worker_label(0));
@@ -2003,7 +2003,7 @@ test "worker objective: subagents/list name shows on tab at once and survives em
     // A worker that first saw an empty name adopts the run name once subagent.updated brings it.
     try app.workers.update(.{ .session = "yw_late", .state = "running" });
     app.workers.set_name(app.workers.find("yw_late").?, "");
-    try testing.expectEqualStrings("Unnamed worker", app.worker_label(1));
+    try testing.expectEqualStrings("Unnamed subagent", app.worker_label(1));
     try app.workers.update(.{ .session = "yw_late", .state = "running", .name = "Late title" });
     try testing.expectEqualStrings("Late title", app.worker_label(1));
 }
@@ -2014,13 +2014,13 @@ test "worker timeline: an empty view names why it has no rows" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current("root");
-    var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    var buffer: [@import("subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings("Transcript unavailable", app.worker_empty_text(&buffer));
     try app.workers.update(.{ .session = "q", .state = "queued" });
     try app.workers.update(.{ .session = "r", .state = "running" });
     try app.workers.update(.{ .session = "d", .state = "done" });
     app.open_worker(0);
-    try testing.expectEqualStrings("Queued: at most 4 workers run at once; " ++
+    try testing.expectEqualStrings("Queued: at most 4 subagents run at once; " ++
         "it starts when one of them ends", app.worker_empty_text(&buffer));
     app.open_worker(1);
     try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
@@ -2192,7 +2192,7 @@ test "link: a worker's model pick calls subagents/set_model and toasts the chang
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    const worker = try @import("worker_tabs.zig").RunId.from("yw_run");
+    const worker = try @import("subagent_tabs.zig").RunId.from("yw_run");
     const typed = "fake/picked";
     @memcpy(app.palette.typed_bytes[0..typed.len], typed);
     app.palette.typed_len = typed.len;

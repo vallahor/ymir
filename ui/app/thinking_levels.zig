@@ -70,8 +70,8 @@ pub const Source = enum(u8) {
     pub fn label(source: Source) []const u8 {
         return switch (source) {
             .session => "Session",
-            .worker_start => "Worker start",
-            .workers => "Workers",
+            .worker_start => "Subagent start",
+            .workers => "Subagents",
             .project => "Project",
             .general => "General",
             .default => "Default",
@@ -427,10 +427,10 @@ pub fn draw_workers_row(
         (if (Level.parse(worker_thinking)) |lvl| lvl.name() else worker_thinking)
     else
         "";
-    const line = try SettingsRow.new("Workers' thinking")
+    const line = try SettingsRow.new("Subagents' thinking")
         .tag("thinking_workers_row")
-        .description("The workers' value, over the project's and General's. " ++
-            "A worker start's effort wins over it.")
+        .description("The subagents' value, over the project's and General's. " ++
+            "A subagent start's effort wins over it.")
         .dirty(worker_thinking.len > 0)
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);

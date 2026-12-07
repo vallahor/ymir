@@ -16,12 +16,12 @@ agent {"type":"message_start","message":{"role":"assistant","content":[],"timest
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"codemode","arguments":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}],"timestamp":1761700001000}}
 agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
 agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
-wait "=Unnamed worker"
+wait "=Unnamed subagent"
 agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate limit: too many requests","timestamp":1761700002000}}
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
 wait "Failed: 429 rate"
-expect "=Unnamed worker"
+expect "=Unnamed subagent"
 move 900 700
 wait 300
 shot build/headless-shots/sidebar_reason_arrow-1x.png 0 80 264 220 scale 1

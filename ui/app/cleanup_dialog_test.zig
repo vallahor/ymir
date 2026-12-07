@@ -240,7 +240,7 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
     defer t.deinit();
 
     _ = try t.settle(ctx, &screen);
-    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Clean up workers") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Clean up subagents") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Worker A") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Worker B") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Reclaimable:") != null);

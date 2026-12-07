@@ -19,7 +19,7 @@ agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"to
 agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
 agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
 # running: its sidebar row
-wait "=Unnamed worker"
+wait "=Unnamed subagent"
 # Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
 click "Work · 1 tool"
 # Keep the complete legacy execution task visible in history, not public chrome.
@@ -31,18 +31,18 @@ drag 480 300 640 300
 # worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
 # docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
 # So the sidebar row is the only "Unnamed worker".
-move "=Unnamed worker"
+move "=Unnamed subagent"
 wait "Click to open its transcript"
 move 700 400
 wait-gone "Click to open its transcript"
 # the menu opened over it: the row under the menu is not hovered
 rclick 90 157
-wait "=Dismiss workers"
+wait "=Dismiss subagents"
 move 150 180
 wait 400
 expect-not "Click to open its transcript"
 # a menu row's tooltip says what it does, beside the menu
-move "=Dismiss workers"
-wait "Remove this session's workers from the sidebar and close their tabs"
+move "=Dismiss subagents"
+wait "Remove this session's subagents from the sidebar and close their tabs"
 shot build/headless-shots/menu_covers-mc.png 0 120 900 250 scale 0.6
 quit

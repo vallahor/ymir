@@ -51,7 +51,7 @@ pub const Page = enum(u8) {
             .providers => "Providers",
             .models => "Models",
             .security => "Security",
-            .workers => "Workers",
+            .workers => "Subagents",
             .code_checks => "Code checks",
             .skills => "Skills",
             .plugins => "Plugins",
@@ -150,7 +150,7 @@ const Section = enum(u8) {
             .isolation => "Shell isolation",
             .invocation => "Tool calls",
             .files => "Search",
-            .reviews => "Worker review",
+            .reviews => "Subagent review",
             .colors => "Colors",
             .host => "Host settings",
         };
@@ -275,9 +275,9 @@ pub const Field = enum {
                 "needs it. Off, nothing downloads or compiles by itself.",
             .grammar_offer => "Whether the client offers the missing tree-sitter grammars of " ++
                 "the project's languages when it opens the project.",
-            .review_risky => "A risky diff in a worker's report gets an independent review.",
-            .review_model => "The model of that review; unset: the next model of the worker's " ++
-                "provider, else the worker's own model.",
+            .review_risky => "A risky diff in a subagent's report gets an independent review.",
+            .review_model => "The model of that review; unset: the next model of the subagent's " ++
+                "provider, else the subagent's own model.",
             .review_timeout => "Minutes before a review counts as failed.",
             .theme => "The color theme of the clients.",
             .other => "",
@@ -430,7 +430,7 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .providers, .title = "Providers", .key = "" },
     .{ .page = .models, .title = "Models", .key = "" },
     .{ .page = .security, .title = "Security", .key = "" },
-    .{ .page = .workers, .title = "Workers", .key = "" },
+    .{ .page = .workers, .title = "Subagents", .key = "" },
     .{ .page = .code_checks, .title = "Code checks", .key = "" },
     .{ .page = .skills, .title = "Skills", .key = "" },
     .{ .page = .plugins, .title = "Plugins", .key = "" },

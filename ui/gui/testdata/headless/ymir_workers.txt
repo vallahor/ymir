@@ -11,7 +11,7 @@ click "Survey the harness"
 wait "Found 22 features so far" 5000
 # a queued run says why it has no transcript yet
 click "Waiting in line"
-wait "Queued: at most 4 workers run at once"
+wait "Queued: at most 4 subagents run at once"
 # Own-run context is now in the centered objective's hover details.
 # Move off the tab tooltip, then onto the centered worker objective.
 move 400 400

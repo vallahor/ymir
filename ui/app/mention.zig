@@ -981,7 +981,7 @@ pub const Menu = struct {
             return null;
         }
         if (menu.worker_query() != null) {
-            return if (row_count == 0) "No matching workers" else null;
+            return if (row_count == 0) "No matching subagents" else null;
         }
         if (menu.in_selector) {
             if (!menu.has_path and menu.query().len == 0) return "Type to search symbols";

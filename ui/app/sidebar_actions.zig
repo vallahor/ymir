@@ -2,8 +2,8 @@
 //! and pick actions (Copy ID, Cite in Main, Ask to send message…) for sidebar rows.
 const std = @import("std");
 const ymui = @import("ymui");
-const worker_activity = @import("worker_activity.zig");
-const worker_tabs = @import("worker_tabs.zig");
+const worker_activity = @import("subagent_activity.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 
 const Point = ymui.metrics.Point;
 const WorkerKind = worker_activity.WorkerKind;

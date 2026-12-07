@@ -2,7 +2,7 @@
 size 1400 1400
 wait "Main"
 click "<Oct_Gear>"
-click "=Workers"
+click "=Subagents"
 expect-not "Automatic budget growth"
 expect-not "Initial turns"
 expect-not "Maximum automatic rounds"

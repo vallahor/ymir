@@ -9,7 +9,7 @@ wheel "Reduce motion" -38
 wait "=Spacing"
 expect "=100%"
 expect "Between tool rows"
-expect "Sidebar worker rows"
+expect "Sidebar subagent rows"
 expect "=24 px"
 shot build/headless-shots/spacing-spacing.png
 # the slider: the knob dragged to the track's left end = the minimum; ↺ brings 100% back

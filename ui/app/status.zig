@@ -22,7 +22,7 @@ const themes = ymui.themes;
 const Context = ymui.Context;
 const Usage = @import("ProviderUsage.zig");
 const usage_view = @import("usage_view.zig");
-const worker_activity = @import("worker_activity.zig");
+const worker_activity = @import("subagent_activity.zig");
 const Error = usage_view.Error;
 const assert = std.debug.assert;
 

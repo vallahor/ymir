@@ -6,7 +6,7 @@ const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
 const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
-const model = @import("workers.zig");
+const model = @import("subagents.zig");
 const state_file = @import("state.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
@@ -266,7 +266,7 @@ fn draw_profiles_section(
     status: *const status_file.Status,
 ) Error!void {
     const narrow = ctx.metrics.size.width < 640 * ctx.metrics.line / 20;
-    try SectionHeader.new("Worker profiles").show(ctx, @src());
+    try SectionHeader.new("Subagent profiles").show(ctx, @src());
     _ = try ymui.label(ctx, @src(), "Which models the agents a session starts use, by role. " ++
         "ymir fills them into delegate calls that name no model. " ++
         "A new or empty session also starts with the Main model.", .{
@@ -815,7 +815,7 @@ fn auto_fallback_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
     const note = std.mem.print(
         &note_buf,
         "When an account passes {d}% of its 5-hour limit, {d}% of its weekly one, " ++
-            "or spends the week {d:.1}\u{00d7} faster than it refills, new workers of that " ++
+            "or spends the week {d:.1}\u{00d7} faster than it refills, new subagents of that " ++
             "account use their fallback until it resets. Running ones are not touched.",
         .{ @as(u32, @intFromFloat(NEAR_5H)), @as(u32, @intFromFloat(NEAR_WK)), NEAR_PACE },
     ) catch "";
@@ -852,7 +852,7 @@ fn draw_route_map(
 
     const canvas = ymui.Canvas.canvas_begin(ctx, @src(), .{
         .tag = "wk_map",
-        .label = "Worker route map",
+        .label = "Subagent route map",
         .width = .grow,
         .height = .{ .fixed = map_h },
     }) catch |err| switch (err) {
@@ -1033,13 +1033,13 @@ fn draw_limits_section(
     ctx: *Context,
     options: *PageOptions,
 ) Error!void {
-    try SectionHeader.new("Worker limits").show(ctx, @src());
+    try SectionHeader.new("Subagent limits").show(ctx, @src());
     const def = PageOptions.DEFAULT;
 
     try limit_row(
         ctx,
         "wk_max",
-        "Workers at once",
+        "Subagents at once",
         "Across every session and project; the others wait queued. " ++
             "An agent may ask you for more until its task ends.",
         &options.workers_max,
@@ -1049,8 +1049,8 @@ fn draw_limits_section(
     try limit_row(
         ctx,
         "wk_max_session",
-        "Workers at once per session",
-        "In one session's tree (its workers and theirs). A run starts only when both " ++
+        "Subagents at once per session",
+        "In one session's tree (its subagents and theirs). A run starts only when both " ++
             "limits have room. An agent may lower it for its task, or ask you for more.",
         &options.workers_max_session,
         def.workers_max_session,
@@ -1060,7 +1060,7 @@ fn draw_limits_section(
         ctx,
         "wk_max_extra",
         "Extra slots for priority work",
-        "Workers started with priority 1 or more may run this many over both limits; " ++
+        "Subagents started with priority 1 or more may run this many over both limits; " ++
             "they also start first.",
         &options.workers_extra,
         def.workers_extra,
@@ -1141,7 +1141,7 @@ fn quota_row(
     def: i32,
 ) Error!void {
     const row = try SettingsRow.new("Weekly quota confirm")
-        .description("A new worker start asks you first when its model's plan has used " ++
+        .description("A new subagent start asks you first when its model's plan has used " ++
             "this much of its weekly quota. Off: never asks.")
         .dirty(value.* != def)
         .control_width(controls.px(ctx, 120, 14))
@@ -1197,8 +1197,8 @@ fn cleanup_row(
     value: *i32,
     def: i32,
 ) Error!void {
-    const row = try SettingsRow.new("Clean up finished workers")
-        .description("Finished and failed workers leave the sidebar and their tabs close " ++
+    const row = try SettingsRow.new("Clean up finished subagents")
+        .description("Finished and failed subagents leave the sidebar and their tabs close " ++
             "this long after each one ends (others may still work) The one on screen stays " ++
             "until you leave it.")
         .dirty(value.* != def)
@@ -1239,7 +1239,7 @@ fn quit_row(
     def: state_file.QuitWorkers,
 ) Error!void {
     const row = try SettingsRow.new("On quit")
-        .description("What quitting Ymir does with the workers of its sessions that still " ++
+        .description("What quitting Ymir does with the subagents of its sessions that still " ++
             "run: ask, stop and save them (Resume later), or keep them running in the background")
         .dirty(value.* != def)
         .control_width(controls.px(ctx, 180, 18))
@@ -1249,7 +1249,7 @@ fn quit_row(
         value.* = def;
         ctx.refresh(@src());
     }
-    const items = [_][]const u8{ "Ask", "Stop workers", "Keep running" };
+    const items = [_][]const u8{ "Ask", "Stop subagents", "Keep running" };
     var current: u32 = switch (value.*) {
         .ask => 0,
         .stop => 1,
@@ -1301,8 +1301,8 @@ fn thinking_workers_row(
 fn prewalk_row(ctx: *Context, value: *bool, def: bool) Error!void {
     const row = try SettingsRow.new("Plan on Main, edit on Worker")
         .description("A new session reads and plans on Main's model; at its first edit it " ++
-            "goes on with the Worker role's model of Settings \u{2192} Workers (cheaper, faster). " ++
-            "Applies to sessions started from now on")
+            "goes on with the Worker role's model of Settings \u{2192} Subagents " ++
+            "(cheaper, faster). Applies to sessions started from now on")
         .dirty(value.* != def)
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);

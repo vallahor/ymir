@@ -6,7 +6,7 @@ const elements = ymui.elements;
 const div = elements.div;
 const kit = ymui.components;
 const client = @import("ymir_client");
-const worker_tabs = @import("worker_tabs.zig");
+const worker_tabs = @import("subagent_tabs.zig");
 const status_file = @import("status.zig");
 const DrawError = @import("usage_view.zig").Error;
 
@@ -264,7 +264,7 @@ pub fn worker_reason_text(reason: Reason) []const u8 {
         .waiting_lock => "Waiting for a lock",
         .waiting_message => "Waiting on a message",
         .waiting_reply => "Waiting on a reply",
-        .waiting_worker => "Waiting on a worker",
+        .waiting_worker => "Waiting on a subagent",
         .waiting_children => "Waiting on children",
         .waiting_timer => "Waiting on a timer",
         .retrying_provider => "Retrying",
@@ -779,7 +779,7 @@ pub const DisplayTitleInput = struct {
 ///   `"review of <TARGET> · <topic>"` where `<TARGET>` is the target's lane code (else its
 ///   short name).
 /// - Empty names fall back to `plan_label`, else a role-specific title (`"Orchestrator"`,
-///   `"Oracle"`, `"Reviewer"`, `"Unnamed worker"`).
+///   `"Oracle"`, `"Reviewer"`, `"Unnamed subagent"`).
 pub fn derived_display_title(
     input: DisplayTitleInput,
     buffer: *[DISPLAY_TITLE_BUF_MAX]u8,
@@ -805,7 +805,7 @@ pub fn derived_display_title(
         .supervisor, .orchestrator => "Orchestrator",
         .reviewer => "Reviewer",
         .specialist => "Specialist",
-        .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed worker",
+        .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed subagent",
     };
 }
 
@@ -1594,7 +1594,7 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
     try testing.expectEqualStrings("P7 step 2", derived_display_title(.{
         .plan_label = "P7 step 2",
     }, &buf));
-    try testing.expectEqualStrings("Unnamed worker", derived_display_title(.{}, &buf));
+    try testing.expectEqualStrings("Unnamed subagent", derived_display_title(.{}, &buf));
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
