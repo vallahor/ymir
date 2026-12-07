@@ -3106,74 +3106,6 @@ fn expect_good(good: Good) !void {
     try expect_args(good.args, built.args);
 }
 
-test "query map: rules 1: defaults: the shown fields, the default order, LIMIT 20 (+1)" {
-    try expect_good(GOOD[0]);
-}
-
-test "query map: rules 2: equality, a JSON path field, order descending, limit" {
-    try expect_good(GOOD[1]);
-}
-
-test "query map: rules 3: select as one name" {
-    try expect_good(GOOD[2]);
-}
-
-test "query map: rules 4: gt, lt, ge, le, each ANDed in name order" {
-    try expect_good(GOOD[3]);
-}
-
-test "query map: rules 5: like and in" {
-    try expect_good(GOOD[4]);
-}
-
-test "query map: rules 6: null true and false" {
-    try expect_good(GOOD[5]);
-}
-
-test "query map: rules 7: a boolean; an integer field takes a whole float" {
-    try expect_good(GOOD[6]);
-}
-
-test "query map: rules 8: a number field takes an integer" {
-    try expect_good(GOOD[7]);
-}
-
-test "query map: rules 9: an integer-coded field: its names in and out" {
-    try expect_good(GOOD[8]);
-}
-
-test "query map: rules 10: an integer-coded field: equality with its name" {
-    try expect_good(GOOD[9]);
-}
-
-test "query map: rules 11: a relation in the same database" {
-    try expect_good(GOOD[10]);
-}
-
-test "query map: rules 12: a relation to another database is attached" {
-    try expect_good(GOOD[11]);
-}
-
-test "query map: rules 13: count" {
-    try expect_good(GOOD[12]);
-}
-
-test "query map: rules 14: group, ordered by count, most first" {
-    try expect_good(GOOD[13]);
-}
-
-test "query map: rules 15: group by two fields, order by a group field, limit" {
-    try expect_good(GOOD[14]);
-}
-
-test "query map: rules 16: a value never goes into the SQL" {
-    try expect_good(GOOD[15]);
-}
-
-test "query map: rules 17: limit at its max" {
-    try expect_good(GOOD[16]);
-}
-
 /// project.db and planner.db files with the run, plan and step columns that `run` reads for the
 /// caller's plan and step; the session database is in memory.
 const TestPlace = struct {
@@ -3423,100 +3355,21 @@ fn expect_case(case: Case) !void {
     }
 }
 
-test "query map: defaults 1: a worker's steps: its plan, not its step" {
-    try expect_case(CASES[0]);
-}
-
-test "query map: defaults 2: a worker's entries: its plan and step" {
-    try expect_case(CASES[1]);
-}
-
-test "query map: defaults 3: a worker's criteria: its plan and step" {
-    try expect_case(CASES[2]);
-}
-
-test "query map: defaults 4: a main's entries: its plan, not its step" {
-    try expect_case(CASES[3]);
-}
-
-test "query map: defaults 5: an explicit plan replaces the defaults" {
-    try expect_case(CASES[4]);
-}
-
-test "query map: defaults 6: an explicit n keeps the plan default" {
-    try expect_case(CASES[5]);
-}
-
-test "query map: defaults 7: a worker's decisions: its plan, not its step" {
-    try expect_case(CASES[6]);
-}
-
-test "query map: defaults 8: a main's plan_runs: its plan" {
-    try expect_case(CASES[7]);
-}
-
-test "query map: defaults 9: plan_runs with run keeps every plan" {
-    try expect_case(CASES[8]);
-}
-
-test "query map: defaults 10: plan_sessions with session keeps every plan" {
-    try expect_case(CASES[9]);
-}
-
-test "query map: defaults 11: a worker's mail: to or from it" {
-    try expect_case(CASES[10]);
-}
-
-test "query map: defaults 12: a main's mail: to or from its address" {
-    try expect_case(CASES[11]);
-}
-
-test "query map: defaults 13: mail with sender me replaces the default" {
-    try expect_case(CASES[12]);
-}
-
-test "query map: defaults 14: a worker's events: its run" {
-    try expect_case(CASES[13]);
-}
-
-test "query map: defaults 15: a main's events: no run default" {
-    try expect_case(CASES[14]);
-}
-
-test "query map: defaults 16: a main's runs: no id default" {
-    try expect_case(CASES[15]);
-}
-
-test "query map: defaults 17: settings are project-wide with no default" {
-    try expect_case(CASES[16]);
-}
-
-test "query map: defaults 18: messages read your session" {
-    try expect_case(CASES[17]);
+test "query map: defaults, me/mine caller values, messages scope, and plan_runs" {
+    for (CASES) |case| try expect_case(case);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var fixture: TestPlace = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try run(
+    const msg_result = try run(
         fixture.place(WORKER_CALLER),
         arena,
         try parse_args(arena, "{\"from\":\"messages\"}"),
     );
-    try testing.expect(!result.failed);
-    try testing.expect(std.mem.startsWith(u8, result.text, "scope: your session\n"));
-}
-
-test "query map: defaults 19: a caller with no plan gets no plan default" {
-    try expect_case(CASES[18]);
-}
-
-test "query map: defaults: each case; me and mine are the caller's values; plan_runs reads project.db" {
-    for (CASES) |case| try expect_case(case);
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    try testing.expect(!msg_result.failed);
+    try testing.expect(std.mem.startsWith(u8, msg_result.text, "scope: your session\n"));
     const mail = try build_text(arena, "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", PLAN_CALLER, 2);
     try expect_args(&.{ .{ .text = "sup:s_m" }, .{ .int = 21 } }, mail.args);
     const runs = try build_text(arena, "{\"from\":\"runs\",\"where\":{\"id\":\"me\"}}", WORKER_CALLER, 2);
