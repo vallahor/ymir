@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const private = @import("../store/private.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const vault_redact = @import("../vault/redact.zig");
 
 /// Days a session's spill folder is kept after its newest file.
 pub const SPILL_DAYS: u32 = 7;
@@ -74,6 +75,9 @@ pub const Spill = struct {
     /// The secret values masked in each file besides the shapes; null: the shapes only. Must
     /// outlive the spill.
     secrets: ?*secret_mask.Known = null,
+    /// Optional compiled Vault Layer 2 redactor applied to every byte before touching disk.
+    /// Must outlive the spill.
+    redactor: ?*const vault_redact.Redactor = null,
 
     /// A new spill file for call `id`: `<dir>/<id name>-<hex>.txt`, the hex the time in ns
     /// plus a counter, so a repeated or missing id, or two ids that clean the same, never share
@@ -93,8 +97,47 @@ pub const Spill = struct {
         );
     }
 
-    /// Writes `bytes`, its secrets masked, as the spill file `file` (mode 0600; its folder
-    /// made). False when it cannot: a partial file is removed.
+    /// Opens a streaming spill writer for `file` (mode 0600; its folder made). Every byte
+    /// passes through Vault Layer 2 streaming redaction (when attached) and `secret_mask` before
+    /// touching disk. Call `finish` before `deinit`; an unfinished or failed stream deletes its
+    /// partial file and zeroizes all working buffers.
+    pub fn open_stream(
+        spill: *Spill,
+        gpa: std.mem.Allocator,
+        file: []const u8,
+    ) error{OutOfMemory}!?StreamWriter {
+        assert(file.len > 0);
+        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| {
+            _ = lost(file, err);
+            return null;
+        };
+        var stream_redactor: ?vault_redact.StreamRedactor = null;
+        if (spill.redactor) |redactor| {
+            if (!redactor.is_empty()) {
+                stream_redactor = try vault_redact.StreamRedactor.init(gpa, redactor);
+            }
+        }
+        errdefer if (stream_redactor) |*sr| sr.deinit(gpa);
+
+        const handle = Io.Dir.cwd().createFile(spill.io, file, .{
+            .permissions = FILE_PERMISSIONS,
+        }) catch |err| {
+            if (stream_redactor) |*sr| sr.deinit(gpa);
+            _ = lost(file, err);
+            return null;
+        };
+        return .{
+            .io = spill.io,
+            .file = handle,
+            .path = file,
+            .secrets = spill.secrets,
+            .redactor = if (stream_redactor != null) spill.redactor else null,
+            .stream_redactor = stream_redactor,
+        };
+    }
+
+    /// Writes `bytes`, its secrets masked and vaulted secrets redacted, as the spill file `file`
+    /// (mode 0600; its folder made). False when it cannot: a partial file is removed.
     pub fn write_at(
         spill: *Spill,
         arena: std.mem.Allocator,
@@ -102,6 +145,14 @@ pub const Spill = struct {
         bytes: []const u8,
     ) error{OutOfMemory}!bool {
         assert(file.len > 0);
+        if (spill.redactor) |redactor| {
+            if (!redactor.is_empty()) {
+                var stream = (try spill.open_stream(arena, file)) orelse return false;
+                defer stream.deinit(arena);
+                if (!try stream.write(arena, bytes)) return false;
+                return try stream.finish(arena);
+            }
+        }
         const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(file, err);
         Io.Dir.cwd().writeFile(spill.io, .{
@@ -129,12 +180,200 @@ pub const Spill = struct {
         return if (try spill.write_at(arena, file, bytes)) file else null;
     }
 
-    const WriteError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+    const WriteError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError || Io.File.OpenError;
 
     fn lost(file: []const u8, err: WriteError) bool {
         std.log.debug("spill: {s}: {t}", .{ file, err });
         return false;
     }
+
+    /// Streaming spill writer that applies Vault Layer 2 redaction and `secret_mask` before any
+    /// byte reaches disk. Zeroizes all working buffers on `finish` and `deinit`.
+    pub const StreamWriter = struct {
+        io: Io,
+        file: ?Io.File,
+        /// Borrowed path valid until `deinit`.
+        path: []const u8,
+        /// Borrowed known secret set; must outlive this stream.
+        secrets: ?*secret_mask.Known,
+        /// Borrowed Vault Layer 2 redactor; must outlive this stream.
+        redactor: ?*const vault_redact.Redactor,
+        stream_redactor: ?vault_redact.StreamRedactor,
+        mask: secret_mask.FileMask = .{},
+        failed: bool = false,
+        finished: bool = false,
+
+        const MaskSink = struct {
+            stream_writer: *StreamWriter,
+            gpa: std.mem.Allocator,
+            oom: bool = false,
+            io_failed: bool = false,
+            writer: Io.Writer,
+
+            const VTABLE: Io.Writer.VTable = .{
+                .drain = drain,
+            };
+
+            fn init(stream_writer: *StreamWriter, gpa: std.mem.Allocator) MaskSink {
+                return .{
+                    .stream_writer = stream_writer,
+                    .gpa = gpa,
+                    .writer = .{
+                        .vtable = &VTABLE,
+                        .buffer = &.{},
+                        .end = 0,
+                    },
+                };
+            }
+
+            fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+                const self: *MaskSink = @fieldParentPtr("writer", w);
+                assert(data.len > 0);
+                if (w.end > 0) {
+                    try self.emit(w.buffer[0..w.end]);
+                    w.end = 0;
+                }
+                var consumed: usize = 0;
+                for (data[0 .. data.len - 1]) |slice| {
+                    try self.emit(slice);
+                    consumed += slice.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    try self.emit(last);
+                    consumed += last.len;
+                }
+                return consumed;
+            }
+
+            fn emit(self: *MaskSink, slice: []const u8) Io.Writer.Error!void {
+                if (slice.len == 0) return;
+                const ok = self.stream_writer.write_masked(
+                    self.gpa,
+                    slice,
+                    false,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        self.oom = true;
+                        return error.WriteFailed;
+                    },
+                };
+                if (!ok) {
+                    self.io_failed = true;
+                    return error.WriteFailed;
+                }
+            }
+        };
+
+        /// Feeds an arbitrary chunk into the streaming spill writer.
+        pub fn write(
+            self: *StreamWriter,
+            gpa: std.mem.Allocator,
+            bytes: []const u8,
+        ) error{OutOfMemory}!bool {
+            assert(!self.finished);
+            if (self.failed or self.file == null) return false;
+            if (bytes.len == 0) return true;
+            if (self.stream_redactor) |*sr| {
+                const redactor = self.redactor.?;
+                var sink = MaskSink.init(self, gpa);
+                sr.feed(redactor, bytes, &sink.writer) catch {
+                    self.abort();
+                    if (sink.oom) return error.OutOfMemory;
+                    return false;
+                };
+                return true;
+            }
+            return self.write_masked(gpa, bytes, false);
+        }
+
+        /// Flushes any held overlap tails on EOF, closes the file, and zeroizes working buffers.
+        pub fn finish(self: *StreamWriter, gpa: std.mem.Allocator) error{OutOfMemory}!bool {
+            if (self.finished) return !self.failed;
+            self.finished = true;
+            defer self.zeroize_buffers();
+            if (self.failed or self.file == null) {
+                self.abort();
+                return false;
+            }
+            if (self.stream_redactor) |*sr| {
+                const redactor = self.redactor.?;
+                var sink = MaskSink.init(self, gpa);
+                sr.finish(redactor, &sink.writer) catch {
+                    self.abort();
+                    if (sink.oom) return error.OutOfMemory;
+                    return false;
+                };
+            }
+            if (!try self.write_masked(gpa, "", true)) return false;
+            if (self.file) |handle| {
+                handle.close(self.io);
+                self.file = null;
+            }
+            return !self.failed;
+        }
+
+        /// Releases buffers and removes any partial file if `finish` did not succeed.
+        pub fn deinit(self: *StreamWriter, gpa: std.mem.Allocator) void {
+            if (!self.finished and self.file != null) {
+                self.abort();
+            } else if (self.file) |handle| {
+                handle.close(self.io);
+                self.file = null;
+            }
+            self.zeroize_buffers();
+            if (self.stream_redactor) |*sr| sr.deinit(gpa);
+            self.mask.deinit(gpa);
+            self.* = undefined;
+        }
+
+        fn write_masked(
+            self: *StreamWriter,
+            gpa: std.mem.Allocator,
+            bytes: []const u8,
+            final: bool,
+        ) error{OutOfMemory}!bool {
+            const handle = self.file orelse return false;
+            var scratch: std.heap.ArenaAllocator = .init(gpa);
+            defer scratch.deinit();
+            const masked = self.mask.feed(
+                gpa,
+                scratch.allocator(),
+                bytes,
+                self.secrets,
+                final,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    self.abort();
+                    return error.OutOfMemory;
+                },
+            };
+            if (masked.len == 0) return true;
+            handle.writeStreamingAll(self.io, masked) catch |err| {
+                std.log.debug("spill: {s}: {t}", .{ self.path, err });
+                self.abort();
+                return false;
+            };
+            return true;
+        }
+
+        fn zeroize_buffers(self: *StreamWriter) void {
+            if (self.stream_redactor) |*sr| sr.zeroize();
+            if (self.mask.kept.items.len > 0) {
+                std.crypto.secureZero(u8, self.mask.kept.items);
+            }
+        }
+
+        fn abort(self: *StreamWriter) void {
+            self.failed = true;
+            if (self.file) |handle| {
+                handle.close(self.io);
+                self.file = null;
+            }
+            Io.Dir.cwd().deleteFile(self.io, self.path) catch |delete_err|
+                std.log.debug("spill: {s}: {t}", .{ self.path, delete_err });
+        }
+    };
 };
 
 /// The path of the spill root, not checked, in `arena`: on POSIX `$TMPDIR/ymir-out`, else
@@ -534,4 +773,198 @@ test "harness spill: a root open to others is refused: nothing spills" {
     defer env.deinit();
     try env.put("TMPDIR", temp);
     try testing.expectEqualStrings("", try root_of(arena, io, &env, temp));
+}
+
+test "V3B spill streaming: split multi-encoding secrets write zero bytes" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const secret = "sk_live_V3B/a+b\"c<d>9876";
+    const url_upper = "sk_live_V3B%2Fa%2Bb%22c%3Cd%3E9876";
+    const url_lower = "sk_live_V3B%2fa%2bb%22c%3cd%3e9876";
+    const json_esc = "sk_live_V3B/a+b\\\"c<d>9876";
+
+    // Build phase-0, phase-1, and phase-2 Base64 (standard and URL-safe) encodings.
+    var b64_buf: [64]u8 = undefined;
+    const b64_p0 = try arena.dupe(u8, std.base64.standard.Encoder.encode(&b64_buf, secret));
+    const b64_p1_full = std.base64.standard.Encoder.encode(&b64_buf, "X" ++ secret ++ "Y");
+    const b64_p1 = try arena.dupe(u8, b64_p1_full);
+    const b64_p2_full = std.base64.standard.Encoder.encode(&b64_buf, "XY" ++ secret ++ "Z");
+    const b64_p2 = try arena.dupe(u8, b64_p2_full);
+    const b64_url_p1 = try arena.dupe(
+        u8,
+        std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, "X" ++ secret ++ "Y"),
+    );
+
+    const inputs = [_]vault_redact.SecretInput{
+        try vault_redact.secret_input(secret),
+    };
+    var redactor = try vault_redact.Redactor.init(testing.allocator, &inputs);
+    defer redactor.deinit(testing.allocator);
+
+    var spill: Spill = .{
+        .io = io,
+        .dir = dir,
+        .redactor = &redactor,
+    };
+
+    // Build an oversized payload (> STREAM_CHUNK_BYTES) with secrets across chunk edges.
+    var payload: std.ArrayList(u8) = .empty;
+    const pad_len = vault_redact.STREAM_CHUNK_BYTES - 5;
+    try payload.appendNTimes(arena, 'A', pad_len);
+    try payload.appendSlice(arena, secret); // straddles STREAM_CHUNK_BYTES
+    try payload.appendSlice(arena, "\nurl_u=");
+    try payload.appendSlice(arena, url_upper);
+    try payload.appendSlice(arena, "\nurl_l=");
+    try payload.appendSlice(arena, url_lower);
+    try payload.appendSlice(arena, "\njson=");
+    try payload.appendSlice(arena, json_esc);
+    try payload.appendSlice(arena, "\nb64_0=");
+    try payload.appendSlice(arena, b64_p0);
+    try payload.appendSlice(arena, "\nb64_1=");
+    try payload.appendSlice(arena, b64_p1);
+    try payload.appendSlice(arena, "\nb64_2=");
+    try payload.appendSlice(arena, b64_p2);
+    try payload.appendSlice(arena, "\nb64_u=");
+    try payload.appendSlice(arena, b64_url_p1);
+    try payload.appendSlice(arena, "\ntail-ok\n");
+
+    // Path 1: one-shot Spill.write on oversized payload (streams across STREAM_CHUNK_BYTES).
+    const one_shot_path = (try spill.write(arena, "v3b_oneshot", payload.items)).?;
+    const one_shot_disk = try Io.Dir.cwd().readFileAlloc(
+        io,
+        one_shot_path,
+        arena,
+        .limited(vault_redact.STREAM_CHUNK_BYTES * 4),
+    );
+
+    // Path 2: explicit open_stream fed in 7-byte chunks so every encoding splits across writes.
+    const stream_path = (try spill.path(arena, "v3b_stream")).?;
+    var sw = (try spill.open_stream(testing.allocator, stream_path)).?;
+    defer sw.deinit(testing.allocator);
+    var pos: usize = 0;
+    while (pos < payload.items.len) {
+        const end = @min(pos + 7, payload.items.len);
+        try testing.expect(try sw.write(testing.allocator, payload.items[pos..end]));
+        pos = end;
+    }
+    try testing.expect(try sw.finish(testing.allocator));
+    const stream_disk = try Io.Dir.cwd().readFileAlloc(
+        io,
+        stream_path,
+        arena,
+        .limited(vault_redact.STREAM_CHUNK_BYTES * 4),
+    );
+
+    for ([_][]const u8{ one_shot_disk, stream_disk }) |disk| {
+        try testing.expect(std.mem.find(u8, disk, secret) == null);
+        try testing.expect(std.mem.find(u8, disk, url_upper) == null);
+        try testing.expect(std.mem.find(u8, disk, url_lower) == null);
+        try testing.expect(std.mem.find(u8, disk, json_esc) == null);
+        try testing.expect(std.mem.find(u8, disk, b64_p0) == null);
+        try testing.expect(std.mem.find(u8, disk, b64_p1[4 .. b64_p1.len - 4]) == null);
+        try testing.expect(std.mem.find(u8, disk, b64_p2[4 .. b64_p2.len - 4]) == null);
+        try testing.expect(std.mem.find(u8, disk, b64_url_p1[4 .. b64_url_p1.len - 4]) == null);
+        try testing.expect(std.mem.count(u8, disk, vault_redact.REDACTED_MARKER) >= 8);
+        try testing.expect(std.mem.endsWith(u8, disk, "\ntail-ok\n"));
+    }
+
+    // Unfinished StreamWriter removes its partial file on deinit.
+    const aborted_path = (try spill.path(arena, "v3b_abort")).?;
+    {
+        var aborted = (try spill.open_stream(testing.allocator, aborted_path)).?;
+        defer aborted.deinit(testing.allocator);
+        try testing.expect(try aborted.write(testing.allocator, "partial"));
+    }
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, aborted_path, .{}));
+}
+
+test "V3B spill weak vs strong secret: guard preserves paths, strong redacts all" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const strong = "V3B_strong_secret_24byte";
+    const inputs = [_]vault_redact.SecretInput{
+        .{ .bytes = "dev", .strength = .weak },
+        try vault_redact.secret_input(strong),
+    };
+    var redactor = try vault_redact.Redactor.init(testing.allocator, &inputs);
+    defer redactor.deinit(testing.allocator);
+
+    var spill: Spill = .{
+        .io = io,
+        .dir = dir,
+        .redactor = &redactor,
+    };
+
+    const sample =
+        "token=dev msg=\"dev\" path=/dev/null role=developer glue=pre" ++ strong ++ "post";
+    const path = (try spill.write(arena, "v3b_weak_strong", sample)).?;
+    const disk = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024));
+
+    try testing.expectEqualStrings(
+        "token=[REDACTED] msg=\"[REDACTED]\" path=/dev/null role=developer glue=pre[REDACTED]post",
+        disk,
+    );
+    try testing.expect(std.mem.find(u8, disk, strong) == null);
+}
+
+test "V3B spill composition: secret_mask and vault Layer 2 compose cleanly" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, "hunter2" ++ "xyz", "my_key");
+    known.sort();
+
+    const vault_secret = "V3B_vault_secret_compose_01";
+    const inputs = [_]vault_redact.SecretInput{
+        try vault_redact.secret_input(vault_secret),
+    };
+    var redactor = try vault_redact.Redactor.init(testing.allocator, &inputs);
+    defer redactor.deinit(testing.allocator);
+
+    var both_spill: Spill = .{
+        .io = io,
+        .dir = dir,
+        .secrets = &known,
+        .redactor = &redactor,
+    };
+    const combined =
+        "a " ++ vault_secret ++ " b hunter2" ++ "xyz c ghp" ++ "_ab12ab12ab12ab12ab12 d";
+    const both_path = (try both_spill.write(arena, "v3b_compose", combined)).?;
+    const both_disk = try Io.Dir.cwd().readFileAlloc(io, both_path, arena, .limited(1024));
+    try testing.expectEqualStrings(
+        "a [REDACTED] b [secret: my_key] c [secret: github_token] d",
+        both_disk,
+    );
+
+    // Empty vault redactor leaves normal text byte-for-byte unchanged.
+    var empty_redactor = try vault_redact.Redactor.init(testing.allocator, &.{});
+    defer empty_redactor.deinit(testing.allocator);
+    var empty_spill: Spill = .{
+        .io = io,
+        .dir = dir,
+        .redactor = &empty_redactor,
+    };
+    const plain = "plain output /dev/null developer 12345";
+    const plain_path = (try empty_spill.write(arena, "v3b_empty", plain)).?;
+    const plain_disk = try Io.Dir.cwd().readFileAlloc(io, plain_path, arena, .limited(1024));
+    try testing.expectEqualStrings(plain, plain_disk);
 }

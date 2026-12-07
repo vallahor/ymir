@@ -102,6 +102,7 @@ pub fn init_with_setting(
             .io = options.io,
             .dir = options.spill_dir,
             .secrets = options.secrets,
+            .redactor = options.redactor,
         },
         .search = .init(options.gpa, options.io, root),
         .changed = .init(options.gpa, options.io),

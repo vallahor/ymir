@@ -11,6 +11,7 @@ const model_text = @import("model_text.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const Spill = @import("spill.zig").Spill;
+const vault_redact = @import("../vault/redact.zig");
 const Procs = @import("procs.zig");
 const guard = @import("../sandbox/guard.zig");
 const bash_facts = @import("bash_facts.zig");
@@ -168,6 +169,19 @@ fn cwd_relative(
     return out.written();
 }
 
+/// Applies Vault Layer 2 redaction to a text slice when an active redactor is attached.
+fn redact_text(
+    arena: std.mem.Allocator,
+    redactor: ?*const vault_redact.Redactor,
+    input: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const active = redactor orelse return input;
+    if (active.is_empty() or input.len == 0) return input;
+    return vault_redact.redact_slice(arena, active, input) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+}
+
 /// The file with the whole output of one stream: the one the process thread wrote, else one
 /// written here when memory kept the whole stream; "" when there is none.
 fn spill_of(
@@ -195,27 +209,35 @@ fn preview_of(
     spill_path: []const u8,
     base: []const u8,
 ) error{OutOfMemory}!Preview {
-    if (!cap.over(parts, cap.CAP, cap.OUT_LINES)) {
-        const cleaned = try model_text.clean(arena, parts.head);
+    var cut_parts = parts;
+    if (spill.redactor != null and parts.head.len == parts.total) {
+        const scrubbed = try redact_text(arena, spill.redactor, parts.head);
+        cut_parts = .of_text(scrubbed);
+    }
+    if (!cap.over(cut_parts, cap.CAP, cap.OUT_LINES)) {
+        const cleaned = try model_text.clean(arena, cut_parts.head);
         if (cleaned.binary) {
             const path = try spill_of(arena, spill, call_id, parts, spill_path);
             const note = try binary_note(arena, parts.total, path);
             return .{ .text = try cwd_relative(arena, note, base), .cut = false, .spill = path };
         }
-        return .{ .text = try cwd_relative(arena, cleaned.text, base), .cut = false };
+        const scrubbed_text = try redact_text(arena, spill.redactor, cleaned.text);
+        return .{ .text = try cwd_relative(arena, scrubbed_text, base), .cut = false };
     }
     const path = try spill_of(arena, spill, call_id, parts, spill_path);
-    const kept = (try cap.cut(arena, parts, cap.CAP, cap.CAP_HEAD, cap.OUT_LINES, path, 0)).?;
+    const kept = (try cap.cut(arena, cut_parts, cap.CAP, cap.CAP_HEAD, cap.OUT_LINES, path, 0)).?;
     const head = try model_text.clean(arena, kept.head);
     const tail = try model_text.clean(arena, kept.tail);
     if (head.binary or tail.binary) {
         const note = try binary_note(arena, parts.total, path);
         return .{ .text = try cwd_relative(arena, note, base), .cut = true, .spill = path };
     }
+    const head_text = try redact_text(arena, spill.redactor, head.text);
+    const tail_text = try redact_text(arena, spill.redactor, tail.text);
     return .{ .text = try std.mem.concat(arena, u8, &.{
-        try cwd_relative(arena, head.text, base),
+        try cwd_relative(arena, head_text, base),
         kept.note,
-        try cwd_relative(arena, tail.text, base),
+        try cwd_relative(arena, tail_text, base),
     }), .cut = true, .spill = path };
 }
 
@@ -312,9 +334,15 @@ const Streams = struct {
         call_id: []const u8,
         finished: Procs.Finished,
     ) error{OutOfMemory}!Streams {
-        var out = try clean_stream(arena, finished.output, finished.cut, finished.clean);
+        var out = try clean_stream(
+            arena,
+            spill.redactor,
+            finished.output,
+            finished.cut,
+            finished.clean,
+        );
         const raw = finished.err;
-        var err = try clean_stream(arena, raw.output, raw.cut, raw.clean);
+        var err = try clean_stream(arena, spill.redactor, raw.output, raw.cut, raw.clean);
         const path = if (out.binary or err.binary)
             try whole_spill(arena, spill, call_id, finished)
         else
@@ -386,13 +414,34 @@ const ScriptOutput = struct { preview: Preview, mark: []const u8 };
 
 fn clean_stream(
     arena: std.mem.Allocator,
+    redactor: ?*const vault_redact.Redactor,
     bytes: []const u8,
     cut: bool,
     captured: ?Procs.CleanText,
 ) error{OutOfMemory}!Procs.CleanText {
-    if (cut) return captured.?;
+    if (cut) {
+        var clean = captured.?;
+        if (redactor) |active| {
+            if (!active.is_empty()) {
+                clean.head = try redact_text(arena, active, clean.head);
+                clean.tail = try redact_text(arena, active, clean.tail);
+                clean.diagnostics = try redact_text(arena, active, clean.diagnostics);
+                if (clean.display) |parts| {
+                    clean.display = .{
+                        .head = try redact_text(arena, active, parts.head),
+                        .tail = try redact_text(arena, active, parts.tail),
+                        .total = parts.total,
+                        .newlines = parts.newlines,
+                    };
+                }
+            }
+        }
+        return clean;
+    }
     const clean = try model_text.clean(arena, bytes);
-    return measured(clean.text, clean.binary);
+    if (clean.binary) return measured(clean.text, true);
+    const scrubbed = try redact_text(arena, redactor, clean.text);
+    return measured(scrubbed, false);
 }
 
 fn measured(text: []const u8, binary: bool) Procs.CleanText {
@@ -1314,7 +1363,15 @@ pub fn run(
         .ended => |s| s,
         .promoted => |number| {
             const peek = try shells.peek(id, arena);
-            return promoted_job_result(arena, shells.io, number, limit, peek, structured);
+            return promoted_job_result(
+                arena,
+                shells.io,
+                spill.redactor orelse shells.redactor,
+                number,
+                limit,
+                peek,
+                structured,
+            );
         },
         .not_watched => return files.fail(arena, outcome.NOT_WATCHED, .{}),
     };
@@ -1549,6 +1606,7 @@ fn run_job(
     var result = try job_result(
         arena,
         shells.io,
+        shells.redactor,
         number,
         peek,
         args.boolean("status_only"),
@@ -1621,13 +1679,14 @@ fn job_line_count(read: ?JobRead, peek: Procs.Peek) u64 {
 fn promoted_job_result(
     arena: std.mem.Allocator,
     io: std.Io,
+    redactor: ?*const vault_redact.Redactor,
     number: u32,
     limit: Limit,
     peek: Procs.Peek,
     structured: bool,
 ) error{OutOfMemory}!Result {
     const end = try read_end(arena, io, peek.spill);
-    const cleaned = (try model_text.clean(arena, end.bytes)).text;
+    const cleaned = try redact_text(arena, redactor, (try model_text.clean(arena, end.bytes)).text);
     const read: JobRead = .{
         .bytes = end.size,
         .tail = bash_facts.text_tail(cleaned, bash_facts.TAIL_LINES, bash_facts.TAIL_BYTES),
@@ -1669,6 +1728,7 @@ fn promoted_job_result(
 fn job_result(
     arena: std.mem.Allocator,
     io: std.Io,
+    redactor: ?*const vault_redact.Redactor,
     number: u32,
     peek: Procs.Peek,
     status_only: bool,
@@ -1693,7 +1753,8 @@ fn job_result(
     var last_line: []const u8 = "";
     if (!status_only) {
         const end = try read_end(arena, io, peek.spill);
-        const text = (try model_text.clean(arena, end.bytes)).text;
+        const cleaned = (try model_text.clean(arena, end.bytes)).text;
+        const text = try redact_text(arena, redactor, cleaned);
         last_line = last_non_empty_line(text);
         read = .{
             .bytes = end.size,
@@ -1709,7 +1770,8 @@ fn job_result(
     {
         const raw_spill = try read_start(arena, io, peek.spill);
         if (raw_spill.len > 0) {
-            const cleaned = (try model_text.clean(arena, raw_spill)).text;
+            const clean_raw = (try model_text.clean(arena, raw_spill)).text;
+            const cleaned = try redact_text(arena, redactor, clean_raw);
             const block = try failure_lines.parse_block(arena, cleaned);
             if (block.lines.len > 0) {
                 used_failure_block = true;
@@ -2505,4 +2567,206 @@ test "harness reference cap: failed spill has no link and saved names are unique
     const long_id: [500]u8 = @splat('z');
     const long = (try spill.path(arena, &long_id)) orelse return error.TestUnexpectedResult;
     try testing.expect(long.len < dir.len + 100);
+}
+
+test "V3B bash preview and spill: multi-encoding and weak guard" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const strong = "sk_live_V3B_bash/a+b\"c987";
+    const url_enc = "sk_live_V3B_bash%2Fa%2Bb%22c987";
+    const json_enc = "sk_live_V3B_bash/a+b\\\"c987";
+    var b64_buf: [64]u8 = undefined;
+    const b64_p1 = try arena.dupe(
+        u8,
+        std.base64.standard.Encoder.encode(&b64_buf, "Z" ++ strong ++ "W"),
+    );
+
+    const inputs = [_]vault_redact.SecretInput{
+        .{ .bytes = "dev", .strength = .weak },
+        try vault_redact.secret_input(strong),
+    };
+    var redactor = try vault_redact.Redactor.init(testing.allocator, &inputs);
+    defer redactor.deinit(testing.allocator);
+
+    var spill: Spill = .{
+        .io = io,
+        .dir = dir,
+        .redactor = &redactor,
+    };
+
+    // Small preview: raw, URL, JSON, Base64, plus weak secret guard.
+    const small_out = try arena.print(
+        "raw={s} url={s} json={s} b64={s} token=dev \"dev\" /dev/null developer\n",
+        .{ strong, url_enc, json_enc, b64_p1 },
+    );
+    var small_fin = split_finished(small_out, "err=" ++ strong ++ "\n", "");
+    small_fin.end = .{ .exited = 0 };
+    const small_res = try cap_test_result(arena, &spill, "v3b_small", small_fin, &.{});
+    try testing.expect(std.mem.find(u8, small_res.text, strong) == null);
+    try testing.expect(std.mem.find(u8, small_res.text, url_enc) == null);
+    try testing.expect(std.mem.find(u8, small_res.text, json_enc) == null);
+    try testing.expect(std.mem.find(u8, small_res.text, b64_p1[4 .. b64_p1.len - 4]) == null);
+    try testing.expect(std.mem.find(u8, small_res.text, "token=[REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, small_res.text, "\"[REDACTED]\"") != null);
+    try testing.expect(std.mem.find(u8, small_res.text, "/dev/null") != null);
+    try testing.expect(std.mem.find(u8, small_res.text, "developer") != null);
+    try testing.expect(std.mem.find(u8, small_res.text, "err=[REDACTED]") != null);
+
+    // Oversized output spills via whole_spill: neither preview nor spill leaks secret.
+    const padding = try cap_test_repeat(arena, "0123456789012345678901234567890123456789\n", 1500);
+    const big_out = try arena.print("head {s}\n{s}tail {s}\n", .{ strong, padding, url_enc });
+    var big_fin = split_finished(big_out, "", "");
+    big_fin.end = .{ .exited = 0 };
+    const big_preview = try preview_split(arena, &spill, "v3b_big", big_fin, "");
+    try testing.expect(big_preview.cut);
+    try testing.expect(big_preview.spill.len > 0);
+    try testing.expect(std.mem.find(u8, big_preview.text, strong) == null);
+    try testing.expect(std.mem.find(u8, big_preview.text, url_enc) == null);
+    try testing.expect(std.mem.find(u8, big_preview.text, "head [REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, big_preview.text, "tail [REDACTED]") != null);
+
+    const spilled = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        big_preview.spill,
+        arena,
+        .limited(256 * 1024),
+    );
+    try testing.expect(std.mem.find(u8, spilled, strong) == null);
+    try testing.expect(std.mem.find(u8, spilled, url_enc) == null);
+    try testing.expect(std.mem.find(u8, spilled, "head [REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, spilled, "tail [REDACTED]") != null);
+}
+
+test "V3B bash preview and spill: live split-chunk pipe redacts" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const spill_dir = try std.fs.path.join(arena, &.{ root, "spill" });
+
+    const secret_a = "V3B_pipe_split_";
+    const secret_b = "secret_9876543210";
+    const secret = secret_a ++ secret_b;
+
+    var known: @import("../agent/secret_mask.zig").Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, "legacy_mask_" ++ "token99", "legacy_key");
+    known.sort();
+
+    const inputs = [_]vault_redact.SecretInput{
+        .{ .bytes = "dev", .strength = .weak },
+        try vault_redact.secret_input(secret),
+    };
+    var redactor = try vault_redact.Redactor.init(testing.allocator, &inputs);
+    defer redactor.deinit(testing.allocator);
+
+    var clock: @import("../clock.zig").SystemClock = .init(io);
+    var shells: Procs = undefined;
+    try shells.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{ "PATH=/bin:/usr/bin", try arena.print("HOME={s}", .{root}) },
+        .spill_dir = spill_dir,
+        .secrets = &known,
+        .redactor = &redactor,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer shells.deinit();
+
+    var spill: Spill = .{
+        .io = io,
+        .dir = spill_dir,
+        .secrets = &known,
+        .redactor = &redactor,
+    };
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var call: status.Call = .{};
+
+    // 1) Small split-chunk output on stdout + stderr + weak guard.
+    const small_cmd =
+        "printf 'start %s' '" ++ secret_a ++ "'; sleep 0.05; " ++
+        "printf '%s token=dev /dev/null developer\\n' '" ++ secret_b ++ "'; " ++
+        "printf 'err %s' '" ++ secret_a ++ "' >&2; sleep 0.05; " ++
+        "printf '%s\\n' '" ++ secret_b ++ "' >&2";
+    const id1 = try shells.submit(.{ .command = small_cmd, .streams = .split });
+    _ = switch (try wait_foreground(
+        arena,
+        &shells,
+        id1,
+        &stop,
+        .{ .seconds = 10 },
+        io,
+        &call,
+        null,
+        false,
+    )) {
+        .ended => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    const fin1 = try shells.take(id1, arena);
+    const res1 = try cap_test_result(arena, &spill, "v3b_live_small", fin1, &.{});
+    try testing.expect(std.mem.find(u8, res1.text, secret) == null);
+    try testing.expect(std.mem.find(u8, res1.text, secret_a) == null);
+    try testing.expect(std.mem.find(u8, res1.text, secret_b) == null);
+    const want_line = "start [REDACTED] token=[REDACTED] /dev/null developer";
+    try testing.expect(std.mem.find(u8, res1.text, want_line) != null);
+    try testing.expect(std.mem.find(u8, res1.text, "err [REDACTED]") != null);
+
+    // 2) Oversized spilled output (> HEAD_MAX) with split-chunk + secret_mask composition.
+    const big_cmd =
+        "printf 'head %s' '" ++ secret_a ++ "'; sleep 0.05; " ++
+        "printf '%s legacy_mask_' '" ++ secret_b ++ "'; " ++
+        "printf 'token99\\n'; seq 1 40000; " ++
+        "printf 'end %s' '" ++ secret_a ++ "'; sleep 0.05; " ++
+        "printf '%s\\n' '" ++ secret_b ++ "'";
+    const id2 = try shells.submit(.{ .command = big_cmd, .streams = .split });
+    _ = switch (try wait_foreground(
+        arena,
+        &shells,
+        id2,
+        &stop,
+        .{ .seconds = 10 },
+        io,
+        &call,
+        null,
+        false,
+    )) {
+        .ended => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    const fin2 = try shells.take(id2, arena);
+    try testing.expect(fin2.cut);
+    try testing.expect(fin2.spill.len > 0);
+    const res2 = try cap_test_result(arena, &spill, "v3b_live_big", fin2, &.{});
+    try testing.expect(std.mem.find(u8, res2.text, secret) == null);
+    try testing.expect(std.mem.find(u8, res2.text, "head [REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, res2.text, "end [REDACTED]") != null);
+
+    const spilled = try std.Io.Dir.cwd().readFileAlloc(io, fin2.spill, arena, .limited(1 << 20));
+    try testing.expect(std.mem.find(u8, spilled, secret) == null);
+    try testing.expect(std.mem.find(u8, spilled, secret_a) == null);
+    try testing.expect(std.mem.find(u8, spilled, secret_b) == null);
+    try testing.expect(std.mem.find(u8, spilled, "legacy_mask_" ++ "token99") == null);
+    const want_head = "head [REDACTED] [secret: legacy_key]\n1\n2\n";
+    try testing.expect(std.mem.startsWith(u8, spilled, want_head));
+    try testing.expect(std.mem.endsWith(u8, spilled, "40000\nend [REDACTED]\n"));
 }

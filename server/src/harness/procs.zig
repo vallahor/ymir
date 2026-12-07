@@ -40,6 +40,7 @@ const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const CleanScanner = @import("model_text.zig").CleanScanner;
 const secret_mask = @import("../agent/secret_mask.zig");
+const vault_redact = @import("../vault/redact.zig");
 const status = @import("status.zig");
 const build_gate_module = @import("build_gate.zig");
 pub const group_records = @import("../process/group_records.zig");
@@ -79,6 +80,7 @@ build_gate: build_gate_module.Config = .{},
 spill_run: u64,
 spill_number: u64 = 0,
 secrets: ?*secret_mask.Known,
+redactor: ?*const vault_redact.Redactor = null,
 worker_output: bool,
 bash: []const u8,
 shell_kind: ShellKind,
@@ -442,9 +444,99 @@ const Output = struct {
     spill_name: SpillName = .of(""),
     /// The spill file gets the output with its secrets masked, also one split between reads.
     mask: secret_mask.FileMask = .{},
+    /// Optional Vault Layer 2 streaming redactor applied to pipe chunks before storing/spilling.
+    vault_stream: ?vault_redact.StreamRedactor = null,
+    /// Fail-closed latch when Vault Layer 2 redaction encounters OOM: never emit unredacted bytes.
+    vault_failed: bool = false,
     machine: outcome.Machine = .none,
 
+    const AppendSink = struct {
+        output: *Output,
+        procs: *Procs,
+        writer: Io.Writer,
+
+        const VTABLE: Io.Writer.VTable = .{
+            .drain = drain,
+        };
+
+        fn init(output: *Output, procs: *Procs) AppendSink {
+            return .{
+                .output = output,
+                .procs = procs,
+                .writer = .{
+                    .vtable = &VTABLE,
+                    .buffer = &.{},
+                    .end = 0,
+                },
+            };
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *AppendSink = @fieldParentPtr("writer", w);
+            assert(data.len > 0);
+            if (w.end > 0) {
+                self.output.append_raw(self.procs, w.buffer[0..w.end]);
+                w.end = 0;
+            }
+            var consumed: usize = 0;
+            for (data[0 .. data.len - 1]) |slice| {
+                self.output.append_raw(self.procs, slice);
+                consumed += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.output.append_raw(self.procs, last);
+                consumed += last.len;
+            }
+            return consumed;
+        }
+    };
+
     fn append(output: *Output, procs: *Procs, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        if (procs.redactor) |redactor| {
+            if (!redactor.is_empty()) {
+                if (output.vault_failed) return;
+                if (output.vault_stream == null) {
+                    output.vault_stream = vault_redact.StreamRedactor.init(
+                        procs.gpa,
+                        redactor,
+                    ) catch {
+                        output.vault_failed = true;
+                        output.spill_incomplete = true;
+                        output.close(procs.io);
+                        return;
+                    };
+                }
+                var sink: AppendSink = .init(output, procs);
+                output.vault_stream.?.feed(redactor, bytes, &sink.writer) catch {
+                    output.vault_failed = true;
+                    output.spill_incomplete = true;
+                    output.close(procs.io);
+                    return;
+                };
+                return;
+            }
+        }
+        output.append_raw(procs, bytes);
+    }
+
+    fn finish_redactor(output: *Output, procs: *Procs) void {
+        if (output.vault_stream) |*sr| {
+            defer sr.zeroize();
+            if (output.vault_failed) return;
+            const redactor = procs.redactor orelse return;
+            var sink: AppendSink = .init(output, procs);
+            sr.finish(redactor, &sink.writer) catch {
+                output.vault_failed = true;
+                output.spill_incomplete = true;
+                output.close(procs.io);
+            };
+        }
+    }
+
+    fn append_raw(output: *Output, procs: *Procs, bytes: []const u8) void {
+        if (bytes.len == 0) return;
         // While raw output fits it can be cleaned whole. At the first overflow feed the
         // saved prefix once, then every read, before either the mask or the disk cap.
         if (output.clean == null and output.total + bytes.len > HEAD_MAX) {
@@ -558,6 +650,7 @@ const Output = struct {
 
     /// The end of the output: the held tail goes to the spill file, then the file closes.
     fn finish(output: *Output, procs: *Procs) void {
+        output.finish_redactor(procs);
         if (output.clean) |*capture| capture.feed(procs, "", true);
         output.spill_masked(procs, "", true);
         output.close(procs.io);
@@ -580,6 +673,8 @@ const Output = struct {
             capture.tail.deinit(gpa);
             capture.diagnostics.deinit(gpa);
         }
+        if (output.vault_stream) |*sr| sr.deinit(gpa);
+        if (output.mask.kept.items.len > 0) std.crypto.secureZero(u8, output.mask.kept.items);
         output.mask.deinit(gpa);
         output.head.deinit(gpa);
         output.tail.deinit(gpa);
@@ -661,6 +756,7 @@ const Output = struct {
             err.deinit(procs.gpa, procs.io);
             err.* = .{};
         }
+        err.finish_redactor(procs);
         if (err.total == 0) return;
         if (output.total > 0 and output.tail.items.len > 0 and
             output.tail.items[output.tail.items.len - 1] != '\n')
@@ -910,6 +1006,7 @@ const Slot = struct {
     /// The bytes of a worker's stdout and stderr so far, before the mask.
     recovery_bytes: u64 = 0,
     recovery_mask: secret_mask.FileMask = .{},
+    recovery_vault: ?vault_redact.StreamRedactor = null,
     recovery_failed: bool = false,
     /// The folder the command ended in, as the shell wrote it; at most CWD_MAX bytes.
     cwd: std.ArrayList(u8) = .empty,
@@ -1139,21 +1236,7 @@ const Slot = struct {
     fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
         if (procs.worker_output and channel != .cwd and !slot.job) slot.recovery_bytes += bytes.len;
         if (procs.worker_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
-            var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
-            defer scratch.deinit();
-            const masked = slot.recovery_mask.feed(
-                procs.gpa,
-                scratch.allocator(),
-                bytes,
-                procs.secrets,
-                false,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => skipped: {
-                    slot.recovery_failed = true;
-                    break :skipped "";
-                },
-            };
-            if (masked.len > 0) keep_tail(&slot.recovery_tail, procs.gpa, masked);
+            slot.keep_recovery(procs, bytes, false);
         }
         switch (channel) {
             .socket => slot.output.append(procs, bytes),
@@ -1172,6 +1255,103 @@ const Slot = struct {
                 };
             },
         }
+    }
+
+    const RecoverySink = struct {
+        slot: *Slot,
+        procs: *Procs,
+        writer: Io.Writer,
+
+        const VTABLE: Io.Writer.VTable = .{
+            .drain = drain,
+        };
+
+        fn init(slot: *Slot, procs: *Procs) RecoverySink {
+            return .{
+                .slot = slot,
+                .procs = procs,
+                .writer = .{
+                    .vtable = &VTABLE,
+                    .buffer = &.{},
+                    .end = 0,
+                },
+            };
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *RecoverySink = @fieldParentPtr("writer", w);
+            assert(data.len > 0);
+            if (w.end > 0) {
+                self.slot.keep_recovery_masked(self.procs, w.buffer[0..w.end], false);
+                w.end = 0;
+            }
+            var consumed: usize = 0;
+            for (data[0 .. data.len - 1]) |slice| {
+                self.slot.keep_recovery_masked(self.procs, slice, false);
+                consumed += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.slot.keep_recovery_masked(self.procs, last, false);
+                consumed += last.len;
+            }
+            return consumed;
+        }
+    };
+
+    fn keep_recovery(slot: *Slot, procs: *Procs, bytes: []const u8, final: bool) void {
+        if (slot.recovery_failed) return;
+        if (procs.redactor) |redactor| {
+            if (!redactor.is_empty()) {
+                if (slot.recovery_vault == null) {
+                    if (final) {
+                        slot.keep_recovery_masked(procs, "", true);
+                        return;
+                    }
+                    slot.recovery_vault = vault_redact.StreamRedactor.init(
+                        procs.gpa,
+                        redactor,
+                    ) catch {
+                        slot.recovery_failed = true;
+                        return;
+                    };
+                }
+                var sink: RecoverySink = .init(slot, procs);
+                if (final) {
+                    defer slot.recovery_vault.?.zeroize();
+                    slot.recovery_vault.?.finish(redactor, &sink.writer) catch {
+                        slot.recovery_failed = true;
+                        return;
+                    };
+                    slot.keep_recovery_masked(procs, "", true);
+                } else {
+                    slot.recovery_vault.?.feed(redactor, bytes, &sink.writer) catch {
+                        slot.recovery_failed = true;
+                    };
+                }
+                return;
+            }
+        }
+        slot.keep_recovery_masked(procs, bytes, final);
+    }
+
+    fn keep_recovery_masked(slot: *Slot, procs: *Procs, bytes: []const u8, final: bool) void {
+        if (slot.recovery_failed) return;
+        var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
+        defer scratch.deinit();
+        const masked = slot.recovery_mask.feed(
+            procs.gpa,
+            scratch.allocator(),
+            bytes,
+            procs.secrets,
+            final,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => skipped: {
+                slot.recovery_failed = true;
+                break :skipped "";
+            },
+        };
+        if (masked.len > 0) keep_tail(&slot.recovery_tail, procs.gpa, masked);
     }
 };
 
@@ -1304,6 +1484,9 @@ pub const Options = struct {
     /// The secret values masked in each spill file besides the shapes; null: the shapes only.
     /// Must outlive the thread.
     secrets: ?*secret_mask.Known = null,
+    /// Optional compiled Vault Layer 2 redactor applied to child stdout/stderr streams and spill
+    /// files. Must outlive the thread.
+    redactor: ?*const vault_redact.Redactor = null,
     /// Keep the masked output of a worker command for recovery after an exit.
     worker_output: bool = false,
     /// The shell executable. Empty keeps the unavailable bash tool.
@@ -1355,6 +1538,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .records_dir = options.records_dir,
         .spill_run = options.spill_run,
         .secrets = options.secrets,
+        .redactor = options.redactor,
         .worker_output = options.worker_output,
         .bash = options.bash,
         .shell_kind = options.shell_kind,
@@ -2859,6 +3043,11 @@ fn finish(procs: *Procs, index: usize) void {
 }
 
 fn finish_streams(procs: *Procs, slot: *Slot) void {
+    if (procs.worker_output and !slot.job and !slot.recovery_failed) {
+        slot.keep_recovery(procs, "", true);
+    }
+    slot.output.finish_redactor(procs);
+    slot.err_output.finish_redactor(procs);
     if (slot.streams == .split or slot.err_output.total > 0) {
         slot.output.join(&slot.err_output, procs);
     }
@@ -2892,6 +3081,11 @@ fn release(procs: *Procs, index: usize) void {
     procs.mutex.lockUncancelable(procs.io);
     slot.recovery_tail.clearAndFree(procs.gpa);
     slot.recovery_bytes = 0;
+    if (slot.recovery_vault) |*rv| rv.deinit(procs.gpa);
+    slot.recovery_vault = null;
+    if (slot.recovery_mask.kept.items.len > 0) {
+        std.crypto.secureZero(u8, slot.recovery_mask.kept.items);
+    }
     slot.recovery_mask.deinit(procs.gpa);
     slot.recovery_mask = .{};
     slot.recovery_failed = false;
@@ -2999,6 +3193,11 @@ fn pool_rest(procs: *Procs, index: usize) void {
     defer procs.mutex.unlock(procs.io);
     slot.recovery_tail.clearRetainingCapacity();
     slot.recovery_bytes = 0;
+    if (slot.recovery_vault) |*rv| rv.deinit(procs.gpa);
+    slot.recovery_vault = null;
+    if (slot.recovery_mask.kept.items.len > 0) {
+        std.crypto.secureZero(u8, slot.recovery_mask.kept.items);
+    }
     slot.recovery_mask.deinit(procs.gpa);
     slot.recovery_mask = .{};
     slot.recovery_failed = false;
