@@ -8,7 +8,7 @@
 //!     engine refuses;
 //!   - `local x = lines(...)` (or string.lines, string.gmatch, re.gmatch), then `#x` or `x[i]`:
 //!     x is an iterator, not a table (jsonl gives a table that reads on, so it passes);
-//!   - `local x = check{...}` (or plan_create), then `x.field`: x is the first value.
+//!   - `local x = check{...}`, then `x.field`: x is the first value.
 //! A script that makes globals at run time (_G, _ENV, load) gets no global-name check. Calls
 //! under pcall and xpcall are skipped, as is a local assigned again.
 const std = @import("std");
@@ -32,27 +32,20 @@ const Maker = enum { lines, @"string.lines", @"string.gmatch", @"re.gmatch" };
 /// The helpers whose first value is a boolean or a number, with the names of their values.
 const Helper = enum {
     check,
-    plan_create,
 
     const ResultField = enum {
         ok,
         report,
         items,
-        plan,
-        text,
 
         fn binding(field: ResultField) []const u8 {
-            return switch (field) {
-                .text => "out",
-                .ok, .report, .items, .plan => @tagName(field),
-            };
+            return @tagName(field);
         }
     };
 
     fn values(helper: Helper) []const ResultField {
         return switch (helper) {
             .check => &.{ .ok, .report, .items },
-            .plan_create => &.{ .plan, .text },
         };
     }
 };
@@ -523,7 +516,6 @@ fn helper_use(
                 "attempt to index a boolean value",
                 &.{},
             ),
-            .plan_create => "",
         };
         if (hint.len == 0) {
             // a value named text would hide the text() function: the fix names it out

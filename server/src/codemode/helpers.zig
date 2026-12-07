@@ -77,8 +77,6 @@ pub const Helper = enum {
     wait,
     subagent,
     plan,
-    close,
-    review,
     msg,
     query,
     changes,
@@ -94,12 +92,9 @@ pub const Helper = enum {
     workers,
     worker_activity,
     brief_of,
-    plan_create,
     decision,
-    step_done,
     wait_workers,
     done,
-    report,
     deliver,
     decide,
     decisions,
@@ -116,8 +111,6 @@ pub const Helper = enum {
 pub const COORDINATION = [_]Helper{
     .wait,
     .plan,
-    .close,
-    .review,
     .msg,
     .query,
     .changes,
@@ -133,12 +126,9 @@ pub const COORDINATION = [_]Helper{
     .workers,
     .worker_activity,
     .brief_of,
-    .plan_create,
     .decision,
-    .step_done,
     .wait_workers,
     .done,
-    .report,
     .deliver,
     .decide,
     .backlog,
@@ -454,17 +444,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "title", "summary", "steps",  "step",  "state",  "brief", "who",
             "needs", "uses",    "accept", "notes", "skills", "plan",
         },
-        .usage = "plan{title, steps} or plan{step=N, state?, brief?} or plan{}",
-        .returns = "{plan, starts, text} on create; {text} on change or show",
-    },
-    .close = .{
-        .fields = &.{ "step", "checks", "eval", "brief", "plan" },
-        .usage = "close{step, checks}",
-        .returns = "{text}",
-    },
-    .review = .{
-        .fields = &.{ "verdict", "text", "step", "plan", "run" },
-        .usage = "review{verdict, text, step?, run=ID} works without a plan.",
+        .usage = "plan{step=N, state?, brief?} or plan{}",
         .returns = "{text}",
     },
     .msg = .{
@@ -514,20 +494,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "rows, text",
     },
 
-    .plan_create = .{
-        .fields = &.{ "title", "steps", "summary" },
-        .usage = "plan_create{title, steps, summary?}",
-        .returns = "plan id, text",
-    },
     .decision = .{
         .fields = &(DECISION_FIELDS ++ [_][]const u8{"id"}),
         .usage = "decision{what, why, evidence, result?, step?, plan?} or decision{id, result, plan?}",
         .returns = "decision id, text",
-    },
-    .step_done = .{
-        .fields = &.{ "step", "plan", "brief", "checks" },
-        .usage = "step_done{step, plan?, brief?, checks?} or step_done(step)",
-        .returns = "{ended, next_step, next_owner, plan}, text",
     },
     .wait_workers = .{
         .fields = &.{ "ids", "mail", "seconds" },
@@ -558,20 +528,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "rework",           "doing",     "done_since",       "next",         "cursor",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
-            "not_checked?}",
-        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green, kind, result}",
-    },
-    // A worker's result: the same call as done{}, under the name the report nudge gives.
-    .report = .{
-        .fields = &.{
-            "status",           "summary",   "text",             "checks",       "issues",
-            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
-            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
-            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
-            "rework",           "doing",     "done_since",       "next",         "cursor",
-        },
-        .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
             "dirty, no_changes, at, line, red_green, kind, result}",
@@ -921,8 +877,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .wait = null,
     .subagent = null,
     .plan = null,
-    .close = null,
-    .review = null,
     .msg = null,
     .query = null,
     .changes = null,
@@ -938,12 +892,9 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .workers = null,
     .worker_activity = null,
     .brief_of = null,
-    .plan_create = null,
     .decision = null,
-    .step_done = null,
     .wait_workers = null,
     .done = null,
-    .report = null,
     .deliver = null,
     .decide = null,
     .decisions = null,
@@ -1152,14 +1103,14 @@ fn lua_workflow_action(
 
 /// The helpers that `tools.NAME` also names when no tool has the name.
 const TOOL_ALIASES = [_][]const u8{
-    "lessons",     "lesson",       "steps",     "gate",        "pick",       "read_lines",
-    "plan_create", "wait_workers", "step_done", "decision",    "wait_mail",  "claim",
-    "check",       "around",       "outline",   "region",      "refs",       "where",
-    "read_all",    "read_json",    "jsonl",     "replace_all", "edit_files", "search",
-    "me",          "parent",       "children",  "siblings",    "workers",    "worker_activity",
-    "brief_of",    "report",       "db",        "query",       "changes",    "handoff",
-    "transcript",  "tests",        "headless",  "git",         "git_data",   "stacks",
-    "tail",        "wait_for",     "procs",     "store",       "load",
+    "lessons",      "lesson",      "steps",      "gate",            "pick",     "read_lines",
+    "wait_workers", "decision",    "wait_mail",  "claim",           "check",    "around",
+    "outline",      "region",      "refs",       "where",           "read_all", "read_json",
+    "jsonl",        "replace_all", "edit_files", "search",          "me",       "parent",
+    "children",     "siblings",    "workers",    "worker_activity", "brief_of", "db",
+    "query",        "changes",     "handoff",    "transcript",      "tests",    "headless",
+    "git",          "git_data",    "stacks",     "tail",            "wait_for", "procs",
+    "store",        "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
@@ -1407,10 +1358,9 @@ const Required = struct { field: []const u8, choice: []const u8 = "" };
 fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
     return switch (helper) {
         .read_lines => &.{ .{ .field = "path" }, .{ .field = "lines" } },
-        .review => &.{.{ .field = "verdict" }},
         .msg => &.{.{ .field = "text" }},
         .query => &.{.{ .field = "from" }},
-        .done, .report => &.{.{ .field = "status" }},
+        .done => &.{.{ .field = "status" }},
         .deliver => &.{.{ .field = "verb" }},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
@@ -1450,11 +1400,9 @@ fn fail_at(
     args: anytype,
 ) LuaFailure {
     const problem = try ev.arena.print(format, args);
-    // done{}'s and report{}'s field errors end with the whole form, as the reference's
-    // report_as gives them.
+    // done{}'s field errors end with the whole form, as the reference's report_as gives them.
     const form: ?[]const u8 = switch (helper) {
         .done => DONE_FORM,
-        .report => REPORT_FORM,
         .deliver => DELIVER_FORM,
         else => null,
     };
@@ -1464,10 +1412,6 @@ fn fail_at(
         problem;
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
-
-const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
-    "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
-    "issues={\"...\"}, not_checked={\"...\"}}";
 
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
@@ -1480,35 +1424,20 @@ const DELIVER_FORM = "deliver{verb=\"code\"|\"fix\"|\"investigate\"|\"design\"|\
 /// The compatibility calls have their own required fields and positional forms.
 fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     if (helper == .brief_of or helper == .worker_activity) return worker_look_fields(ev, helper, given);
-    const by_id = helper == .decision and is_table(ev, given) and
-        get(ev, given.u.t, "id").kind != .nil;
-    const form: NamedForm = switch (helper) {
-        .decision => if (by_id) .{
-            .fields = &.{ "id", "result", "plan" },
-            .field_text = "id, result, plan",
-            .required = &.{ .{ .field = "id" }, .{ .field = "result" } },
-            .custom_fields = true,
-        } else .{
-            .fields = &DECISION_FIELDS,
-            .field_text = "what, why, evidence, result, step, plan",
-            .required = &.{ .{ .field = "what" }, .{ .field = "why" }, .{ .field = "evidence" } },
-            .custom_fields = true,
-        },
-        else => .{
-            .fields = ACCEPTED.get(helper),
-            .field_text = FIELD_TEXT.get(helper),
-            .required = switch (helper) {
-                .plan_create => &.{ .{ .field = "title" }, .{ .field = "steps" } },
-                .step_done => &.{.{ .field = "step" }},
-                else => unreachable,
-            },
-        },
+    assert(helper == .decision);
+    const by_id = is_table(ev, given) and get(ev, given.u.t, "id").kind != .nil;
+    const form: NamedForm = if (by_id) .{
+        .fields = &.{ "id", "result", "plan" },
+        .field_text = "id, result, plan",
+        .required = &.{ .{ .field = "id" }, .{ .field = "result" } },
+        .custom_fields = true,
+    } else .{
+        .fields = &DECISION_FIELDS,
+        .field_text = "what, why, evidence, result, step, plan",
+        .required = &.{ .{ .field = "what" }, .{ .field = "why" }, .{ .field = "evidence" } },
+        .custom_fields = true,
     };
-    const input = if (helper == .step_done) switch (given.kind) {
-        .int, .float, .string => try one_coordination_field(ev, "step", given),
-        else => given,
-    } else given;
-    return value.table_value((try check_named_form(ev, helper, input, false, form)).table);
+    return value.table_value((try check_named_form(ev, helper, given, false, form)).table);
 }
 
 fn one_coordination_field(ev: *Eval, key: []const u8, field: Value) LuaFailure!Value {
@@ -1622,9 +1551,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
     switch (helper) {
         .brief_of,
         .worker_activity,
-        .plan_create,
         .decision,
-        .step_done,
         => return reference_coordination_fields(ev, helper, given),
         else => {},
     }

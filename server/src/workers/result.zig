@@ -427,25 +427,6 @@ pub fn step_done_hint(kind: TaskKind) []const u8 {
     };
 }
 
-/// Short done{} call hint for close{} own-step refusal. Code keeps its existing text.
-pub fn close_done_hint(kind: TaskKind) []const u8 {
-    return switch (kind) {
-        .code, .integrate, .docs => "done{status=\"pass\", summary=\"...\", " ++
-            "checks={{cmd=\"...\", exit=0}}}",
-        .fix => "done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-            "red_green={\"pkg.test\"}, checks={{cmd=\"...\", exit=0}}}",
-        .review => "done{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
-        .investigate => "done{status=\"pass\", summary=\"...\", answer=\"...\"}",
-        .design => "done{status=\"pass\", summary=\"...\", doc_path=\"...\", " ++
-            "slices={{title=\"...\", accept=\"...\"}}}",
-        .eval => "done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
-            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
-        .summarize => "done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
-            "done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, " ++
-            "decisions_needed={}, next={}, cursor=\"...\"}",
-    };
-}
-
 /// Caller verb for shared pass validation and refusal prefixes (`done{}` vs `deliver{}`).
 pub const ReportVerb = enum {
     report,
@@ -1171,11 +1152,6 @@ test "orch-verbs eval: result eval round-trip, line segment, and done hints" {
         "done{status, summary, verdict, criteria}",
         step_done_hint(kind),
     );
-    try testing.expectEqualStrings(
-        "done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
-            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
-        close_done_hint(kind),
-    );
 }
 
 test "orch-flow: pass_schema and validate_pass share rules for report and deliver" {
@@ -1263,16 +1239,10 @@ test "orch-verbs summarize: result summarize round-trip, bounds, line segment, a
     const over_json = try encode(arena, .{ .summarize = .{ .blockers = &over } });
     try testing.expectError(error.LimitExceeded, decode(arena, .summarize, over_json));
 
-    // Pinned step_done_hint and close_done_hint.
+    // Pinned step_done_hint.
     try testing.expectEqualStrings(
         "done{status, summary, doing, done_since, blockers, decisions_needed, next, cursor}",
         step_done_hint(.summarize),
-    );
-    try testing.expectEqualStrings(
-        "done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
-            "done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, " ++
-            "decisions_needed={}, next={}, cursor=\"...\"}",
-        close_done_hint(.summarize),
     );
 }
 

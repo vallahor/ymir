@@ -59,14 +59,10 @@ pub const SCOUT_QUERY_GUIDE =
     "t to a worker without rerun. See docs/design/project-explore.md.";
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "plan", "plan{title:string, steps:(string|{title:string, " ++
-        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "accept?:string[], needs?:integer[], task?:string, scout_skip?:string})[], summary?} -> " ++
-        "{plan:integer, starts:{step, " ++
-        "run?|error?}[], text}: creates the plan and starts a worker on each step with task " ++
-        "(each start has its own result). plan{step:integer, state?, brief?} -> {text}: " ++
-        "changes a step (state=\"done\" is refused: close{}). plan{} -> {text}: shows it. " ++
-        "plan=ID: another plan." },
+    .{ "plan", "plan{step:integer, state?, brief?} -> {text}: changes a step (the host " ++
+        "closes a step from the child's typed done{} result). plan{} -> {text}: shows it. " ++
+        "plan=ID: another plan. Several steps: workflow.start{} (main) or workflow.run{} " ++
+        "(orchestrator)." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
         ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
         "{run:string, role:string, text}: starts a " ++
@@ -84,22 +80,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "starts nothing." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
-        "ends (report{}); it never closes a step." },
+        "ends; the host closes its workflow step when the result validates as pass." },
     .{ "deliver", "deliver{verb:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
         "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
         "-> {..., line}: main, oracle or orchestrator (or a workflow's inline actor) ends an " ++
         "inline stage and records the validated result; for a workflow stage it returns the " ++
         "next stage brief or the end." },
-    .{ "close", "close{step:integer (required), checks?:{n:integer, pass:boolean, note?}[] | " ++
-        "\"claimed\" | {cmd, exit}[] (one open criterion), eval?:string, brief?, plan?} -> " ++
-        "{plan, " ++
-        "ended:boolean, next_step:integer, next_owner:string, text}: the owner closes a " ++
-        "step. Refused: no step=, a worker's own step (done{} ends its work), a {cmd, exit} " ++
-        "for a step with more open criteria (the refusal names them)." },
-    .{ "review", "review{verdict:\"approve\"|\"changes\", text?:string (optional only with " ++
-        "run= and no plan), step?:integer, plan?, run?:string} -> {verdict, text}: the " ++
-        "verdict entry; approve never closes the step. review{verdict, text, step?, " ++
-        "run=ID} works without a plan." },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id)." },
@@ -157,31 +143,17 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "\"no_report\", \"waiting_lock\", \"provider\"), next?:string (what you can do), " ++
         "since:number (ms), report?:string (final text), verdict?:\"approve\"|\"changes\"|\"none\" " ++
         "(a review run's; \"none\": it ended with no verdict entry, its report is no " ++
-        "approval), verdict_by?:string (who recorded it), result?:table (its report{}, ended " ++
+        "approval), verdict_by?:string (who recorded it), result?:table (its done{}, ended " ++
         "only; nil without one), text:string}, notice?:string, " ++
         "woke_by?:\"run\"|\"mail\"|\"timeout\", mail?:string}: notice (e.g. \"A call from " ++
         "w2\"): actionable mail ended the wait; it is data, not an error, the workers may " ++
         "still run, the later ids carry their status without a wait, the mail joins your " ++
         "conversation when the script ends, and a later wait in the same script raises." },
-    .{ "plan_create", "plan_create{title:string, steps:(string|{title:string (required), " ++
-        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "summary?:string, " ++
-        "accept?:string[] (a list even for one criterion; only criteria a check or command " ++
-        "can prove; omit for simple steps), needs?:integer[], uses?:integer[], " ++
-        "who?:string})[], summary?:string} -> 2 values, not a table: local plan_id, out = " ++
-        "plan_create{...}. plan_id:integer (the plan number), out:string (its outline). " ++
-        "Failure raises." },
-
     .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, doc path, " ++
         "bench row or URL), result?:string, step?:integer, plan?:integer} -> 2 values, not a " ++
         "table: local id, out = decision{...}. id:integer, out:string. decision{id=N, " ++
         "result=\"kept\"|\"reverted in <sha>\"} sets the result later; refusal raises. Shown by " ++
         "plan show, found by search{}." },
-    .{ "step_done", "step_done{step:integer, plan?:integer, brief?:string, checks?:{n:integer (the " ++
-        "accept criterion's number, 1-based; not its text), pass:boolean, note?:string}[] " ++
-        "(one per accept criterion of the step; omit when it has none)} -> 2 values: local " ++
-        "r, out = step_done{...}. r:{ended:boolean, next_step?:integer, next_owner?:string, " ++
-        "plan:integer}, out:string. Refusal raises." },
     .{ "me", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of this worker; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
@@ -379,22 +351,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan={id,step,done,total,running,text}, line, text}; no id: {workers={...}, text} " ++
         "(one line per running or sleeping worker of yours). Read only: project.db, " ++
         "transcripts, git, ps." },
-    .{ "report", "report{status:\"pass\"|\"issues\"|\"blocked\" (\"done\" is pass), summary:string (text=), " ++
-        "checks?:{{cmd:string, exit:number}} or {\"./test.sh exit 0\"} or one text split at " ++
-        "\";\" (a pass that changed no files needs none), issues?:string[], " ++
-        "not_checked?:string[], red_green?:string[] (regression tests \"pkg.test_name\" that " ++
-        "fail without your fix and pass with it), red_green_verify?:boolean} -> {status, " ++
-        "summary, checks, issues, not_checked, sha, branch, base, ahead, dirty, at, line, " ++
-        "red_green={{test, " ++
-        "verdict:\"verified\"|\"not_red_at_base\"|\"not_green_at_head\"|\"could_not_run\", " ++
-        "how:\"history\"|\"base_run\", detail}}}: a worker's result, once at its end, next to " ++
-        "its prose answer. The harness adds sha, branch, base, ahead and dirty; it refuses a " ++
-        "pass without checks, with a check whose exit is not 0, or with uncommitted changes; " ++
-        "blocked needs the reason in summary. red_green: the host pairs a failed tests{} run " ++
-        "of each named test with a later pass after an edit; with no such pair (or " ++
-        "red_green_verify=true) it runs that one test at the base with your test files, then " ++
-        "at HEAD. The verdict is information, never a refusal. wait_workers{} gives it as " ++
-        "result." },
     .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|id|path (project), sql:string, args?:any[], " ++
         "limit?:integer (200, max 2000), schema?:boolean} -> {columns, rows={{col=value}}, " ++
         "count, more, text}: one read-only SELECT (or PRAGMA table_info); a session or run " ++
@@ -568,12 +524,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"of"},
         },
     } } },
-    .{ "close", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "step", "checks", "brief", "plan" },
-            .required = &.{"step"},
-        },
-    } } },
     .{ "db", Arguments{ .variants = &.{
         .{
             .fields = &.{ "name", "sql", "args", "limit", "schema" },
@@ -676,12 +626,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "plan_create", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "title", "steps", "summary" },
-            .required = &.{ "title", "steps" },
-        },
-    } } },
     .{ "procs", Arguments{ .variants = &.{
         .{
             .fields = &.{ "match", "regex" },
@@ -712,12 +656,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "review", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "verdict", "text", "step", "plan", "run" },
-            .required = &.{"verdict"},
-        },
-    } } },
     .{ "search", Arguments{ .lenient = true, .variants = &.{
         .{
             .fields = &.{ "query", "q", "text", "in", "limit", "k", "n" },
@@ -731,12 +669,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         },
     } } },
 
-    .{ "step_done", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "step", "plan", "brief", "checks" },
-            .required = &.{"step"},
-        },
-    } } },
     .{ "steps", Arguments{ .variants = &.{
         .{
             .fields = &.{ "seconds", "dir", "env", "keep_going", "wait" },
@@ -916,12 +848,6 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\]
     },
     .{
-        "plan_create",
-        \\[
-        \\    {"mode":"values","shape":"values","values":[{"name":"plan","type":"integer"},{"name":"text","type":"string"}],"when":"always"}
-        \\]
-    },
-    .{
         "read",
         \\[
         \\    {"mode":"text","shape":"string","when":"default"},
@@ -950,12 +876,6 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\    {"mode":"listing","optional":["metadata"],"required":["investigation"],"shape":"table","when":"structured=true with investigation_id and run=json.array{}"},
         \\    {"mode":"stopped","optional":["metadata"],"required":["text"],"shape":"table","when":"structured=true with a watch=false stop (no query execution)"},
         \\    {"mode":"legacy","optional":["scan_partial","counts","depth","mode","focus","coverage","offset","limit","next","stage","next_calls","note","retrieval","admitted_files","relations","lsp","continued","paths","inventories","metadata"],"required":["path","items","text","more"],"shape":"table","when":"structured=true: mode=tree/definitions, external inventory, or legacy depth/offset/limit/watch controls without symbol/pattern"}
-        \\]
-    },
-    .{
-        "step_done",
-        \\[
-        \\    {"mode":"values","shape":"values","values":[{"name":"state","optional":["next_step","next_owner"],"required":["ended","plan"],"type":"table"},{"name":"text","type":"string"}],"when":"always"}
         \\]
     },
     .{
@@ -1004,7 +924,8 @@ pub const PLAN_ACTIONS =
     "continuation{text}; decide{plan?,step?,what?,why?,evidence?,result?,decision?}. A " ++
     "create step is {title (required), summary?, accept?={...} (a list)}, not " ++
     "description/acceptance/check/verify; updates use brief, not summary. No owner field: " ++
-    "use who where supported. Use step_done for completion. Skills metadata does not " ++
+    "use who where supported. The host closes a step from the child's typed done{} " ++
+    "result. Skills metadata does not " ++
     "authorize skill selection.";
 pub const TOOL_RETURNS_JSON =
     "[{\"mode\":\"text\",\"when\":\"default\",\"shape\":\"string\"},{\"mode\":\"data\",\"when\":\"structured=true\",\"shape\":\"table\",\"required\":[\"text\"],\"optional\":[\"metadata\",\"navigation\"]}]";

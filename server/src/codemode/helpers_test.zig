@@ -1010,10 +1010,6 @@ const Desk = struct {
             .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
         };
         if (helper == .brief_of) return .{ .text = "worker: no worker w0", .failed = true };
-        if (helper == .plan_create) return .{
-            .text = "P1 \"parity\" (open, 0/1 done)\n  [>] 1 one",
-            .details_json = "{\"plan\":1}",
-        };
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
@@ -2141,15 +2137,10 @@ test "codemode helpers: fmt, signature and contract" {
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
         .{
             .source = "return signature('plan')",
-            .text = "plan{title:string, steps:(string|{title:string, " ++
-                "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|" ++
-                "\"design\"|\"docs\"|\"integrate\", " ++
-                "accept?:string[], needs?:integer[], task?:string, scout_skip?:string})[], " ++
-                "summary?} -> {plan:integer, starts:{step, run?|error?}[], text}: creates the " ++
-                "plan and starts a worker on each step with task (each start has its own " ++
-                "result). plan{step:integer, state?, brief?} -> {text}: changes a step " ++
-                "(state=\"done\" is refused: close{}). plan{} -> {text}: shows it. " ++
-                "plan=ID: another plan." ++
+            .text = "plan{step:integer, state?, brief?} -> {text}: changes a step " ++
+                "(the host closes a step from the child's typed done{} result). " ++
+                "plan{} -> {text}: shows it. plan=ID: another plan. Several steps: " ++
+                "workflow.start{} (main) or workflow.run{} (orchestrator)." ++
                 "\nAs data (fields, required ones, return modes): contract(\"plan\").",
         },
         .{
@@ -2364,13 +2355,6 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .text =
             \\wait_workers args (helper check): {ids?, mail?, seconds?}
             \\wait_workers returns map (always): {[id]={id, state, status, text, phase?, reason?, next?, since?, verdict?, verdict_by?, report?, result?}}
-            ,
-        },
-        .{
-            .source = "return tostring(contract('step_done'))",
-            .text =
-            \\step_done args (helper check): {step, plan?, brief?, checks?}
-            \\step_done returns values (always): state:table {ended, plan, next_step?, next_owner?}, text:string
             ,
         },
         // A value that is no string shows as tostring gives it.
@@ -2959,8 +2943,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     const names = [_][]const u8{
         "wait",
         "plan",
-        "close",
-        "review",
         "msg",
         "query",
         "changes",
@@ -2976,12 +2958,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "workers",
         "worker_activity",
         "brief_of",
-        "plan_create",
         "decision",
-        "step_done",
         "wait_workers",
         "done",
-        "report",
         "deliver",
         "decide",
         "backlog",
@@ -3003,13 +2982,10 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
             .db => "{schema=true}",
-            .review => "{verdict='approve'}",
             .query => "{from='runs'}",
             .brief_of, .worker => "{id='w0'}",
-            .plan_create => "{title='parity',steps={'one'}}",
             .decision => "{what='x',why='x',evidence='x'}",
-            .step_done => "{step=1}",
-            .done, .report => "{status='pass'}",
+            .done => "{status='pass'}",
             .deliver => "{verb='code',status='pass'}",
             .workflow => "{code='return 1'}",
             else => "{}",
@@ -3180,12 +3156,6 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 = "" }{
-        .{
-            .source = "local id, t = plan_create{title='parity', steps={'one'}}; " ++
-                "assert(id == 1); return t",
-            .text = "P1 \"parity\" (open, 0/1 done)\n  [>] 1 one",
-            .seen = "plan_create {\"steps\":[\"one\"],\"title\":\"parity\"}",
-        },
         .{
             .source = "return select(2, pcall(decision, {result='x'}))",
             .text = "decision: what is required; why is required; evidence is required; " ++
@@ -3374,38 +3344,14 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     }
 }
 
-test "codemode helpers: report, worker and db take the reference forms and refusal texts" {
+test "codemode helpers: worker and db take the reference forms and refusal texts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
-        "red_green, red_green_verify, text_changes, cause, answer, findings, open_questions, " ++
-        "doc_path, slices, decisions_needed, verdict, blockers, notes, criteria, rework, " ++
-        "doing, done_since, next, cursor\n" ++
-        "form: " ++
-        "report{status=\"pass\"|\"issues\"|\"blocked\", " ++
-        "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
-        "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
     const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
         "args, limit, schema";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
-        .{
-            .source = "local ok = pcall(report, {status='pass', red_green_verify=true}) " ++
-                "return tostring(ok)",
-            .text = "true",
-            .seen = "report {\"red_green_verify\":true,\"status\":\"pass\"}",
-        },
-        .{
-            .source = "return select(2, pcall(report, {summary='s'}))",
-            .text = "report: status is required; " ++ report_fields,
-            .seen = "",
-        },
-        .{
-            .source = "return select(2, pcall(report, {status='pass', zz=1}))",
-            .text = "report: unknown field zz; " ++ report_fields,
-            .seen = "",
-        },
         .{
             .source = "return select(2, pcall(worker, {cancel=true}))",
             .text = "worker: id is required; fields: id, cancel, model, effort, brief, name",

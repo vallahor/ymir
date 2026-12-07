@@ -446,8 +446,8 @@ fn intent(
             if (f.present("criteria")) {
                 try problems.append(
                     arena,
-                    "no field criteria: plan_create steps take accept={\"...\"}; step_done " ++
-                        "takes checks={{n=1,pass=true,note=\"...\"}}",
+                    "no field criteria: the host closes a step from the child's typed " ++
+                        "done{} result",
                 );
                 f.remove("criteria");
             }
@@ -533,14 +533,14 @@ fn plan_entry(ev: *Eval, f: *Fields, problems: *std.ArrayList([]const u8)) LuaFa
         const step = first_truthy(f, &.{"step"});
         const plan = first_truthy(f, &.{"plan"});
         const plan_text = if (truth(plan)) try arena.print(
-            ", plan={s}",
+            " of plan {s}",
             .{try val_text(ev, plan)},
         ) else "";
         try problems.append(
             arena,
             try arena.print(
-                "state belongs to a step, not an entry: step_done{{step={s}{s}}} closes it; an " ++
-                    "entry only records text",
+                "state belongs to step {s}{s}, not an entry: the host closes it from the " ++
+                    "child's typed done{{}} result; an entry only records text",
                 .{ if (truth(step)) try val_text(ev, step) else "N", plan_text },
             ),
         );

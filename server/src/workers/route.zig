@@ -6,9 +6,8 @@ const Allocator = std.mem.Allocator;
 const run = @import("run.zig");
 const Role = run.Role;
 
-/// A coordination call, as the route sees it. One tool can give more than one call: `plan{}`
-/// with steps starts their tasks (`plan_start`), and a `msg{}` to an ended own child resumes
-/// it (`child_resume`).
+/// A coordination call, as the route sees it. One tool can give more than one call: a `msg{}`
+/// to an ended own child resumes it (`child_resume`).
 pub const CoordCall = enum {
     /// A `subagent.<verb>{}` that starts a child.
     start,
@@ -16,10 +15,8 @@ pub const CoordCall = enum {
     subagent_inline,
     /// `subagent.list/status/msg/cancel/wait`.
     subagent_manage,
-    /// `plan{}` without steps: show, list, step changes, entries, decisions.
+    /// `plan{}`: show, list, step changes, entries, decisions.
     plan,
-    /// `plan{}` with steps: it starts the step tasks.
-    plan_start,
     /// `msg{}` to an ended own child: it resumes the child.
     child_resume,
     /// `workflow{}` and `workflow.resume/patch`: the owner's control of a workflow.
@@ -38,8 +35,6 @@ pub const CoordCall = enum {
     msg,
     done,
     deliver,
-    close,
-    review,
     approval,
     decision,
     consult,
@@ -50,7 +45,6 @@ pub const CoordCall = enum {
     pub fn starts(call: CoordCall) bool {
         return switch (call) {
             .start,
-            .plan_start,
             .child_resume,
             .workflow,
             .workflow_start,
@@ -65,8 +59,6 @@ pub const CoordCall = enum {
             .msg,
             .done,
             .deliver,
-            .close,
-            .review,
             .approval,
             .decision,
             .consult,
@@ -84,15 +76,36 @@ pub const RemovedCall = enum {
     subagent_worker,
     subagent_reviewer,
     consult,
+    /// `plan{title, steps}`: the plan creation; `plan{}` without them stays.
+    plan,
+    plan_create,
+    close,
+    step_done,
+    review,
+    report,
 
     /// Parse a bare global or `tools.<name>` removed call name.
     pub fn parse_global(name: []const u8) ?RemovedCall {
-        const Global = enum { start, worker_start, consult };
+        const Global = enum {
+            start,
+            worker_start,
+            consult,
+            plan_create,
+            close,
+            step_done,
+            review,
+            report,
+        };
         const matched = std.meta.stringToEnum(Global, name) orelse return null;
         return switch (matched) {
             .start => .start,
             .worker_start => .worker_start,
             .consult => .consult,
+            .plan_create => .plan_create,
+            .close => .close,
+            .step_done => .step_done,
+            .review => .review,
+            .report => .report,
         };
     }
 
@@ -116,9 +129,20 @@ pub const RemovedCall = enum {
                 "(code, fix, investigate, design, docs).",
             .subagent_reviewer => "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
             .consult => "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
+            .plan => "plan{title, steps} is removed. " ++ SEVERAL_STEPS,
+            .plan_create => "plan_create{} is removed. " ++ SEVERAL_STEPS,
+            .close => "close{} is removed. " ++ HOST_CLOSES_STEP,
+            .step_done => "step_done{} is removed. " ++ HOST_CLOSES_STEP,
+            .review => "review{} is removed. A reviewer ends with " ++
+                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
+            .report => "report{} is removed. Use done{...}.",
         };
     }
 };
+
+const SEVERAL_STEPS = "Several steps: workflow.start{...} (main) or workflow.run{...} " ++
+    "(orchestrator).";
+const HOST_CLOSES_STEP = "The host closes a workflow step from the child's typed done{} result.";
 
 /// A refusal of the route. `text` makes its words.
 pub const RouteRefusal = enum {
@@ -130,6 +154,8 @@ pub const RouteRefusal = enum {
     subagent_starts_nothing,
     consultant_starts_nothing,
     oracle_starts_nothing,
+    /// An orchestrator starts its children only inside `workflow.run{}` (C5).
+    orchestrator_needs_workflow,
     /// A workflow form the role does not use (C7): main starts with `workflow.start{}` or runs
     /// inline; the orchestrator runs with `workflow.run{}`.
     wrong_workflow_form,
@@ -156,7 +182,6 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
         .subagent_inline,
         .subagent_manage,
         .plan,
-        .plan_start,
         .child_resume,
         .workflow,
         .agent,
@@ -164,8 +189,6 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
         .msg,
         .done,
         .deliver,
-        .close,
-        .review,
         .approval,
         .decision,
         .consult,
@@ -173,6 +196,11 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
         .handoff,
         => true,
     };
+}
+
+/// C5: a direct child start by an orchestrator; its children start inside `workflow.run{}`.
+fn orchestrator_direct_start(role: Role, call: CoordCall) bool {
+    return role == .orchestrator and call == .start;
 }
 
 /// The start refusal of a role; null: the role starts runs.
@@ -197,7 +225,8 @@ const TABLE: [ROLE_COUNT][CALL_COUNT]bool = table: {
         for (std.enums.values(CoordCall)) |call| {
             table[@backingInt(role)][@backingInt(call)] =
                 (!call.starts() or start_refusal(role) == null) and
-                workflow_form_allowed(role, call);
+                workflow_form_allowed(role, call) and
+                !orchestrator_direct_start(role, call);
         }
     }
     break :table table;
@@ -214,6 +243,7 @@ pub fn check(role: Role, call: CoordCall) ?RouteRefusal {
     if (call.starts()) {
         if (start_refusal(role)) |refusal| return refusal;
     }
+    if (orchestrator_direct_start(role, call)) return .orchestrator_needs_workflow;
     if (!workflow_form_allowed(role, call)) return .wrong_workflow_form;
     return .not_in_role;
 }
@@ -226,6 +256,7 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         .consultant_starts_nothing => "start refused: a consultant starts no workers",
         .oracle_starts_nothing => "start refused: an oracle only answers the workers' calls; " ++
             "the main session starts workers",
+        .orchestrator_needs_workflow => "orchestrator: start subagents inside workflow.run{...}.",
         .removed => @as(RemovedCall, context.removed orelse .start).refusal_text(),
         .wrong_workflow_form => switch (context.role) {
             .main => "workflow.run{} without inline is the orchestrator's form. Use " ++
@@ -269,7 +300,6 @@ test "route: table rows per role" {
     // The calls each role may not make; every other call is allowed.
     const STARTS = [_]CoordCall{
         .start,
-        .plan_start,
         .child_resume,
         .workflow,
         .workflow_start,
@@ -278,7 +308,7 @@ test "route: table rows per role" {
         .agent,
     };
     const MAIN = [_]CoordCall{.workflow_run};
-    const ORCHESTRATOR = [_]CoordCall{.workflow_start};
+    const ORCHESTRATOR = [_]CoordCall{ .start, .workflow_start };
     const WORKFLOW = [_]CoordCall{ .workflow_start, .workflow_run, .workflow_inline };
     const rows = .{
         .{ Role.main, &MAIN },
@@ -324,6 +354,12 @@ test "route: table rows per role" {
     try testing.expectEqual(@as(?RouteRefusal, null), check(.main, .workflow_start));
     try testing.expectEqual(@as(?RouteRefusal, null), check(.main, .workflow_inline));
     try testing.expectEqual(@as(?RouteRefusal, null), check(.orchestrator, .workflow_run));
+    // C5: an orchestrator starts no child directly; a workflow run starts them.
+    try testing.expectEqual(
+        @as(?RouteRefusal, .orchestrator_needs_workflow),
+        check(.orchestrator, .start),
+    );
+    try testing.expectEqual(@as(?RouteRefusal, null), check(.workflow, .start));
     try testing.expectEqual(@as(?RouteRefusal, null), check(.orchestrator, .workflow_inline));
     try testing.expectEqual(
         @as(?RouteRefusal, .subagent_starts_nothing),
@@ -341,10 +377,10 @@ test "route: refusal texts" {
         try text(arena, .subagent_starts_nothing, .{ .role = .worker, .call = .start }),
     );
     try testing.expectEqualStrings(
-        "plan_start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
-            "plan, worker, msg, done, deliver, close, review, approval, decision, consult, " ++
+        "start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
+            "plan, worker, msg, done, deliver, approval, decision, consult, " ++
             "wait, handoff.",
-        try text(arena, .not_in_role, .{ .role = .reviewer, .call = .plan_start }),
+        try text(arena, .not_in_role, .{ .role = .reviewer, .call = .start }),
     );
     try testing.expectEqualStrings(
         "start{} is removed. One lane: subagent.code{task=...}. " ++
@@ -368,6 +404,41 @@ test "route: refusal texts" {
         "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
         try text(arena, .removed, .{ .removed = RemovedCall.parse_global("consult").? }),
     );
+    const removed_texts = .{
+        .{
+            RemovedCall.plan,
+            "plan{title, steps} is removed. Several steps: workflow.start{...} (main) or " ++
+                "workflow.run{...} (orchestrator).",
+        },
+        .{
+            RemovedCall.plan_create,
+            "plan_create{} is removed. Several steps: workflow.start{...} (main) or " ++
+                "workflow.run{...} (orchestrator).",
+        },
+        .{
+            RemovedCall.close,
+            "close{} is removed. The host closes a workflow step from the child's typed " ++
+                "done{} result.",
+        },
+        .{
+            RemovedCall.step_done,
+            "step_done{} is removed. The host closes a workflow step from the child's typed " ++
+                "done{} result.",
+        },
+        .{
+            RemovedCall.review,
+            "review{} is removed. A reviewer ends with " ++
+                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
+        },
+        .{ RemovedCall.report, "report{} is removed. Use done{...}." },
+    };
+    inline for (removed_texts) |row| {
+        try testing.expectEqualStrings(row[1], try text(arena, .removed, .{ .removed = row[0] }));
+    }
+    for ([_][]const u8{ "plan_create", "close", "step_done", "review", "report" }) |name| {
+        try testing.expect(RemovedCall.parse_global(name) != null);
+    }
+    try testing.expectEqual(@as(?RemovedCall, null), RemovedCall.parse_global("plan"));
     try testing.expectEqualStrings(
         "workflow.run{} without inline is the orchestrator's form. Use " ++
             "workflow.start{...} (async; its end comes as mail) or " ++
@@ -378,6 +449,10 @@ test "route: refusal texts" {
         "workflow.start{} is the main session's form. Use " ++
             "workflow.run{...} or workflow.run{..., inline=true}.",
         try text(arena, .wrong_workflow_form, .{ .role = .orchestrator, .call = .workflow_start }),
+    );
+    try testing.expectEqualStrings(
+        "orchestrator: start subagents inside workflow.run{...}.",
+        try text(arena, .orchestrator_needs_workflow, .{ .role = .orchestrator }),
     );
     try testing.expectEqualStrings(
         "workflow: the dry run failed, so nothing started: workflow:2: boom",

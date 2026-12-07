@@ -9,16 +9,15 @@ const Allocator = std.mem.Allocator;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",     "print",     "store",           "load",         "around",
-    "outline",  "region",    "refs",            "where",        "claim",
-    "check",    "tests",     "headless",        "steps",        "gate",
-    "git",      "git_data",  "stacks",          "tail",         "wait_for",
-    "procs",    "search",    "wait_mail",       "wait_workers", "plan_create",
-    "decision", "step_done", "me",              "parent",       "children",
-    "siblings", "workers",   "worker_activity", "brief_of",     "report",
-    "db",       "query",     "transcript",      "read_all",     "read_json",
-    "jsonl",    "lines",     "replace_all",     "edit_files",   "signature",
-    "outcome",  "await",     "fmt",
+    "text",            "print",     "store",     "load",         "around",
+    "outline",         "region",    "refs",      "where",        "claim",
+    "check",           "tests",     "headless",  "steps",        "gate",
+    "git",             "git_data",  "stacks",    "tail",         "wait_for",
+    "procs",           "search",    "wait_mail", "wait_workers", "decision",
+    "me",              "parent",    "children",  "siblings",     "workers",
+    "worker_activity", "brief_of",  "db",        "query",        "transcript",
+    "read_all",        "read_json", "jsonl",     "lines",        "replace_all",
+    "edit_files",      "signature", "outcome",   "await",        "fmt",
 };
 
 /// The longest name the edit distance compares; a longer one is near no name.
@@ -67,14 +66,8 @@ pub fn hint_for(
         return "signature(\"plan\") lists action-specific fields. A create step is " ++
             "{title=\"...\" (required), summary?=\"...\", accept?={\"...\"} (a list)}, not " ++
             "description/acceptance/check/verify; updating step=N uses brief, not summary. No " ++
-            "owner field: use who where supported. Entries do not close steps; use step_done " ++
-            "for completion.";
-    }
-    // step_done without checks on a step with accept criteria: each criterion takes its check
-    if (plan_error and has(msg, " is unchecked")) {
-        return "the step has accept criteria: close it with a check for each, " ++
-            "step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is " ++
-            "the criterion's number).";
+            "owner field: use who where supported. Entries do not close steps; the host " ++
+            "closes a step from the child's typed done{} result.";
     }
     // r.lines on a text result: lines is the string method there, not line data
     if (has(msg, "string.lines: a string is required") and (has(code, ".lines or") or has(
@@ -277,9 +270,7 @@ pub fn hint_for(
             "plan",
             "worker",
             "msg",
-            "plan_create",
             "wait_workers",
-            "step_done",
             "wait_mail",
         },
     ) |t| {
@@ -1032,9 +1023,9 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
     try testing.expectEqualStrings(
         "there is no zzqqxxyyww: the helpers are text, print, store, load, around, outline, " ++
             "region, refs, where, claim, check, tests, headless, steps, gate, git, git_data, " ++
-            "stacks, tail, wait_for, procs, search, wait_mail, wait_workers, plan_create, " ++
-            "decision, step_done, me, parent, children, siblings, workers, " ++
-            "worker_activity, brief_of, report, db, query, transcript, read_all, read_json, " ++
+            "stacks, tail, wait_for, procs, search, wait_mail, wait_workers, decision, me, " ++
+            "parent, children, siblings, workers, worker_activity, brief_of, db, query, " ++
+            "transcript, read_all, read_json, " ++
             "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
             "tools.NAME{...} calls a tool (ALL_TOOLS lists them).",
         try hint(
@@ -1149,20 +1140,12 @@ test "codemode hint: one ref for a range, or show with log" {
 
 test "codemode hint: a plan field that is not supported" {
     try expect_hint("plan{title='a', steps={{description='x'}}}", "plan.steps[1]: description " ++
-        "is not a supported field", &.{},
-        \\signature("plan") lists action-specific fields. A create step is {title="..." (required), summary?="...", accept?={"..."} (a list)}, not description/acceptance/check/verify; updating step=N uses brief, not summary. No owner field: use who where supported. Entries do not close steps; use step_done for completion.
-    );
-}
-
-test "codemode hint: the plan's unchecked criterion" {
-    try expect_hint(
-        "text(step_done{step=1,plan=1})",
-        "plan: criterion 1 is unchecked.",
-        &.{},
-        "the step has accept criteria: close it with a check for each, " ++
-            "step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is " ++
-            "the criterion's number).",
-    );
+        "is not a supported field", &.{}, "signature(\"plan\") lists action-specific fields. " ++
+        "A create step is {title=\"...\" (required), summary?=\"...\", " ++
+        "accept?={\"...\"} (a list)}, not " ++
+        "description/acceptance/check/verify; updating step=N uses brief, not summary. " ++
+        "No owner field: use who where supported. Entries do not close steps; the host " ++
+        "closes a step from the child's typed done{} result.");
 }
 
 test "codemode hint: .lines of a text result" {

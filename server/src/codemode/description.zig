@@ -138,18 +138,16 @@ pub const DELEGATE =
 pub const TAIL =
     "\n" ++
     "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
-    "plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts " ++
-    "the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
+    "plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID: another plan. " ++
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> " ++
     "{run,role,text} (inline=true: stage checklist + schema, starts nothing); " ++
     "subagent.list|status|msg|cancel|wait.\n" ++
     "workflow.start (main: async, its end comes as mail)|run (orchestrator)|resume|patch; " ++
     "inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).\n" ++
     "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
-    "ends (never closes a step). " ++
+    "ends; a pass result closes its workflow step. " ++
     "deliver{verb,status,summary,checks?,result?}: main/oracle/orchestrator ends an inline " ++
     "stage.\n" ++
-    \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also agent.oracle{question,handoff},
     ++ " agent.status{}, decisions, ask_user; checkpoint and rewind act after the script.";
@@ -426,10 +424,8 @@ test "reference: codemode payload failure contract" {
         "expect=N justified by scope, not copied from total",
         "\nHelpers (",
     }) |contract| try reference_contains_text(head, contract);
-    try reference_contains_text(TAIL, "verdict=approve|changes");
     for ([_][]const u8{
-        "plan{title", "subagent.code", "done{status", "close{step", "review{verdict",
-        "msg{to",     "worker{id",     "wait{ids",
+        "plan{step", "subagent.code", "done{status", "msg{to", "worker{id", "wait{ids",
     }) |form| try reference_contains_text(TAIL, form);
     try testing.expect(std.mem.find(u8, TAIL, "tools.ymir_") == null);
     try testing.expect(std.mem.find(u8, head, "a failure raises (a bash exit other than 0 too)") ==

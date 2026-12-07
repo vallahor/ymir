@@ -221,36 +221,33 @@ s and report.\nPass the code you read in the brief to spare a reread.\ntext(suba
 y for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only on explicit 
 user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, revi
 ew and integration before closing a step.\nCoordination (implicit run, plan, step, parent; a ref
-usal names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates 
-and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|f
-ix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=tr
-ue: stage checklist + schema, starts nothing); subagent.list|status|msg|cancel|wait.\nworkflow.s
-tart (main: async, its end comes as mail)|run (orchestrator)|resume|patch; inline=true: you run 
-each stage and deliver{} ends it (signature(\"workflow\")).\ndone{status=pass|issues|blocked,sum
-mary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step). deliver{verb,statu
-s,summary,checks?,result?}: main/oracle/orchestrator ends an inline stage.\nclose{step,checks=\"
-claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdic
-t=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,call?,reply?,urgent?}
- (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.\nR
-eads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also agent.oracle{question,handoff}, agent.st
-atus{}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call a
-nd helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read
- (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run. ex
-pect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true runs
- even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"str
-ing","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets:
- [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":f
-alse},{"type":"function","name":"check","description":"Check edited code before builds/tests: co
-mpiler/type/lint diagnostics, no tests. paths selects files/folders; empty checks changes since 
-the last commit.","parameters":{"type":"object","properties":{"paths":{"type":"array","items":{"
-type":"string"},"description":"files/folders; empty = uncommitted changes"}}},"strict":false},{"
-type":"function","name":"lsp","description":"Navigate before reading or editing: definition (doc
-s, body at path:line), references (callers, uses), hover (types, docs), symbols (outline of path
-, or query search).","parameters":{"type":"object","required":["action"],"properties":{"action":
-{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"ty
-pe":"string"},"line":{"type":"integer","description":"1-based (default: symbol's line)"},"symbol
-":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"},"query":
-{"type":"string","description":"symbols: project search"},"server":{"type":"string","description
-":"when a result asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"incl
-ude":["reasoning.encrypted_content"],"prompt_cache_key":"s_ee1a262a88faa040","reasoning":{"summa
-ry":"auto"}}
+usal names the fix): plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID: another
+ plan. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run
+,role,text} (inline=true: stage checklist + schema, starts nothing); subagent.list|status|msg|ca
+ncel|wait.\nworkflow.start (main: async, its end comes as mail)|run (orchestrator)|resume|patch;
+ inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).\ndone{status=p
+ass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends; a pass result clos
+es its workflow step. deliver{verb,status,summary,checks?,result?}: main/oracle/orchestrator end
+s an inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it
+). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"
+|\"mail\"|...}. Also agent.oracle{question,handoff}, agent.status{}, decisions, ask_user; checkp
+oint and rewind act after the script.\nOutcomes: every call and helper takes expect=\"ok\" (defa
+ult), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops t
+he run before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a ra
+ising call's error as its value. A call with always=true runs even after a stop (a restore).","p
+arameters":{"type":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. W
+rite regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text h
+as ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false},{"type":"function","name":"ch
+eck","description":"Check edited code before builds/tests: compiler/type/lint diagnostics, no te
+sts. paths selects files/folders; empty checks changes since the last commit.","parameters":{"ty
+pe":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"file
+s/folders; empty = uncommitted changes"}}},"strict":false},{"type":"function","name":"lsp","desc
+ription":"Navigate before reading or editing: definition (docs, body at path:line), references (
+callers, uses), hover (types, docs), symbols (outline of path, or query search).","parameters":{
+"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definitio
+n","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integ
+er","description":"1-based (default: symbol's line)"},"symbol":{"type":"string"},"column":{"type
+":"integer","description":"1-based, without symbol"},"query":{"type":"string","description":"sym
+bols: project search"},"server":{"type":"string","description":"when a result asks"}}},"strict":
+false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"
+],"prompt_cache_key":"s_ee1a262a88faa040","reasoning":{"summary":"auto"}}

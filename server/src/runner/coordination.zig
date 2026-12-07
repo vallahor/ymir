@@ -93,8 +93,6 @@ agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
 /// The project's db notes of db{}: the root is set only in a trusted tree.
 db_notes: db_read.Notes = .{},
-/// Latest verdict recorded by this run's review{} call, if any.
-last_review_verdict: ?Verdict = null,
 /// The harness's shells: stacks{} also reads a process in a running job's group. Null: none.
 /// Points into the harness, which is allocated once and outlives every call.
 shells: ?*Procs = null,
@@ -428,11 +426,9 @@ fn owner_helper_call(
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
         .subagent => coordination.subagent(arena, args_json),
-        .plan_create, .decision, .step_done => coordination.plan_action(arena, helper, args_json),
+        .decision => coordination.plan_action(arena, helper, args_json),
         .wait_workers => coordination.wait_workers(arena, args_json, stop),
         .plan => coordination.plan(arena, args_json),
-        .close => coordination.close(arena, args_json),
-        .review => coordination.review(arena, args_json),
         .wait => coordination.wait_helper(arena, args_json, stop),
         .query => coordination.query(arena, args_json),
         .changes => coordination.changes_call(arena, args_json),
@@ -459,7 +455,7 @@ fn owner_helper_call(
         .worker => coordination.worker(arena, args_json),
         .workers => coordination.worker_facts(arena, .workers, .find, args_json),
         .brief_of, .worker_activity => coordination.worker_look(arena, helper, args_json),
-        .done, .report => coordination.done(arena, helper, args_json, stop),
+        .done => coordination.done(arena, helper, args_json, stop),
         .deliver => coordination.deliver(arena, args_json, stop),
         .decide => coordination.decide(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
@@ -580,7 +576,7 @@ fn native_data(
             const word = if (action == .string) action.string else "";
             const look = std.meta.stringToEnum(LookAction, word);
             if (look) |known| switch (known) {
-                .report => break :result try coordination.done(arena, .report, args_json, stop),
+                .report => break :result try coordination.done(arena, .done, args_json, stop),
                 .result => break :result try coordination.look_result(arena, input),
                 .activity, .brief => {},
             };
@@ -614,7 +610,7 @@ fn native_data(
 /// The verbs of the coord tool: each is the helper of the same name.
 const CoordVerb = policy_check.CoordVerb;
 
-/// coord: the data side of plan{}, start{}, close{}, review{}, msg{} and worker{}. The verb
+/// coord: the data side of plan{}, start{}, msg{} and worker{}. The verb
 /// picks the helper; the other fields are its arguments. The answer is JSON with text.
 fn coord_tool(
     context: *anyopaque,
@@ -641,13 +637,11 @@ fn coord_tool(
         else => null,
     };
     const helper: helpers_module.Helper = switch (verb orelse return .{
-        .text = "coord: verb is plan, start, close, review, msg or worker",
+        .text = "coord: verb is plan, start, msg or worker",
         .failed = true,
     }) {
         .plan => .plan,
         .start => .subagent,
-        .close => .close,
-        .review => .review,
         .msg => .msg,
         .worker => .worker,
     };
@@ -1150,7 +1144,6 @@ const ForwardArgs = union(enum) {
         accept: ?std.json.Value = null,
         checks: ?std.json.Value = null,
     },
-    plan_create: struct { title: []const u8, summary: []const u8, steps: []const StepOut },
     plan_step: struct {
         step: u32,
         state: []const u8,
@@ -1163,13 +1156,11 @@ const ForwardArgs = union(enum) {
         skills: ?[]const []const u8,
     },
     plan_show: struct { plan: i64 },
-    close: struct { step: u32, checks: []const CheckOut },
-    review: struct { verdict: Verdict, text: []const u8, step: u32, plan: i64 },
 
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
             .start => .subagent,
-            .plan_create, .plan_step, .plan_show => .plan,
+            .plan_step, .plan_show => .plan,
             inline else => |_, tag| @field(Coordinator.Name, @tagName(tag)),
         };
     }
@@ -1182,7 +1173,7 @@ fn forward(
     args: ForwardArgs,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (args) {
-        inline .start, .plan_create, .plan_step => |payload| try std.json.Stringify.valueAlloc(
+        inline .start, .plan_step => |payload| try std.json.Stringify.valueAlloc(
             arena,
             payload,
             .{ .emit_null_optional_fields = false },
@@ -1198,8 +1189,6 @@ const ForwardDetails = union(enum) {
     plan: struct { plan: i64, starts: []const Coordinator.PlanStart, text: []const u8 },
     text: struct { text: []const u8 },
     status: struct { text: []const u8, result: ?std.json.Value = null },
-    closed: Closed,
-    reviewed: struct { verdict: Verdict, text: []const u8 },
 };
 
 fn with_text(
@@ -1352,7 +1341,7 @@ test "runner coordination: coord refuses a missing or unknown verb before any he
         const result = try coord_tool(&coordination, arena, args, &stop);
         try testing.expect(result.failed);
         try testing.expectEqualStrings(
-            "coord: verb is plan, start, close, review, msg or worker",
+            "coord: verb is plan, start, msg or worker",
             result.text,
         );
         // helper_call marks the caller as in a script first: no helper ran.
@@ -1472,7 +1461,7 @@ fn subagent_start_refusal(
     const role = coordination.coordinator.caller.role;
     const refusal = route.check(role, call) orelse return null;
     switch (refusal) {
-        .subagent_starts_nothing => {},
+        .subagent_starts_nothing, .orchestrator_needs_workflow => {},
         .not_in_role,
         .removed,
         .consultant_starts_nothing,
@@ -1759,7 +1748,7 @@ fn worker_start(
         else
             label, 10) catch return .{ .text = try arena.print(
             "worker: plan {s} names no single plan: pass its number (696 or \"P696\"); " ++
-                "plan_create{{}} returns it",
+                "plan{{}} shows it",
             .{try link_module.quote_alloc(arena, if (label.len <= PLAN_LABEL_SHOWN_MAX)
                 label
             else
@@ -1894,24 +1883,6 @@ const StepIn = struct {
     scout_skip: ?[]const u8 = null,
     skills: ?std.json.Value = null,
 };
-const StepOut =
-    struct {
-        title: []const u8,
-        kind: ?[]const u8 = null,
-        summary: []const u8,
-        who: []const u8,
-        design: bool,
-        accept: []const []const u8,
-        needs: []const u32,
-        uses: []const u32,
-        task: ?[]const u8,
-        name: []const u8,
-        model: []const u8,
-        effort: ?std.json.Value,
-        scout: ?std.json.Value,
-        scout_skip: ?[]const u8,
-        skills: []const []const u8,
-    };
 const PlanArgs = struct {
     title: ?std.json.Value = null,
     summary: []const u8 = "",
@@ -1957,9 +1928,8 @@ fn plan_update_problem(arena: Allocator, args: PlanArgs) Allocator.Error!?[]cons
     return null;
 }
 
-/// plan{title, steps} creates a plan (one accept text is one criterion) and starts its
-/// eligible tasks: details {plan, starts, text}. plan{step=N, state?, brief?}
-/// changes a step (a step closes with close{}); plan{} shows the plan: details {text}.
+/// plan{step=N, state?, brief?} changes a step; plan{} shows the plan: details {text}.
+/// plan{title, steps} is removed (C3): a workflow runs several steps.
 fn plan(
     coordination: *Coordination,
     arena: Allocator,
@@ -1972,125 +1942,16 @@ fn plan(
     }) catch |err| return bad_args(arena, .plan, err);
     const has_step = fields.object.contains("step");
     const step = args.step orelse 0;
-    if (args.title) |title| {
-        if (title != .string) return .{ .text = "plan.title must be string", .failed = true };
-        // Steps that are not a list are no steps, as the reference gives them.
-        const no_steps: []const std.json.Value = &.{};
-        const step_list = if (args.steps) |given| switch (given) {
-            .array => |array| array.items,
-            else => no_steps,
-        } else no_steps;
-        var step_count = step_list.len;
-        for (step_list, 1..) |input, number| {
-            if (input == .object and input.object.get("title") == null) return .{
-                .text = try arena.print("plan.steps[{d}].title is required. {s}", .{
-                    number,
-                    STEP_FORM,
-                }),
-                .failed = true,
-            };
-            if (input != .object) continue;
-            // A design step counts as a step of the plan.
-            if (input.object.get("design")) |design| {
-                step_count += @intFromBool(design == .bool and design.bool);
-            }
-            const skills = input.object.get("skills") orelse continue;
-            if (skills != .array) return refused(
-                arena,
-                "plan.steps[{d}].skills must be an array. {s}",
-                .{ number, STEP_FORM },
-            );
-            for (skills.array.items, 1..) |item, index| {
-                if (item != .string) return refused(
-                    arena,
-                    "plan.steps[{d}].skills[{d}] must be string. {s}",
-                    .{ number, index, STEP_FORM },
-                );
-            }
-        }
-        if (std.mem.trim(u8, title.string, " \t\r\n").len == 0) {
-            return .{ .text = "plan create needs a title.", .failed = true };
-        }
-        if (step_list.len == 0) return .{
-            .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
-            .failed = true,
-        };
-        if (step_count > planner.PLAN_STEPS_MAX) return .{ .text = try arena.print(
-            "plan create: {d} steps (design steps count), the most a plan has is {d}: a " ++
-                "plan is one delivery. Split the work into plans of at most {d} steps, or " ++
-                "merge steps. No plan was made and none was replaced.",
-            .{ step_count, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
-        ), .failed = true };
-        if (try coordination.subagent_start_refusal(arena, .plan_start)) |denied|
-            return denied;
-        const steps = try arena.alloc(StepOut, step_list.len);
-        for (step_list, steps, 1..) |input, *out, number| {
-            const in = (parse_plan_step(arena, input) catch |err|
-                return bad_args(arena, .plan, err)) orelse return invalid_plan_step(arena, number);
-            out.* = .{
-                .title = in.title,
-                .kind = in.kind,
-                .summary = in.summary,
-                .who = in.who,
-                .design = in.design,
-                .accept = &.{},
-                .needs = in.needs,
-                .uses = in.uses,
-                .task = in.task,
-                .name = in.name,
-                .model = in.model,
-                .effort = in.effort,
-                .scout = in.scout,
-                .scout_skip = in.scout_skip,
-                .skills = &.{},
-            };
-            if (try coordination.step_skills(arena, in.skills)) |skills| switch (skills) {
-                .names => |names| out.skills = names,
-                .refused => |refusal| return refusal,
-            };
-            const accept = in.accept orelse continue;
-            out.accept = switch (accept) {
-                .string => |one| try arena.dupe([]const u8, &.{one}),
-                .array => |list| texts: {
-                    const texts = try arena.alloc([]const u8, list.items.len);
-                    for (list.items, texts, 1..) |item, *text, index| text.* = switch (item) {
-                        .string => |s| s,
-                        else => return .{ .text = try arena.print(
-                            "plan.steps[{d}].accept[{d}] must be string. {s}",
-                            .{ number, index, STEP_FORM },
-                        ), .failed = true },
-                    };
-                    break :texts texts;
-                },
-                else => return .{ .text = try arena.print(
-                    "plan.steps[{d}].accept must be an array. {s}",
-                    .{ number, STEP_FORM },
-                ), .failed = true },
-            };
-        }
-        const result = try coordination.forward(arena, .{ .plan_create = .{
-            .title = title.string,
-            .summary = args.summary,
-            .steps = steps,
-        } });
-        if (result.failed) return result;
-        const starts = try read_details(
-            []const Coordinator.PlanStart,
-            arena,
-            result.details_json,
-        );
-        return with_text(arena, result, .{ .plan = .{
-            .starts = starts orelse &.{},
-            .plan = coordination.coordinator.caller.plan,
-            .text = result.text,
-        } });
-    }
+    if (args.title != null or args.steps != null) return .{
+        .text = try route.text(arena, .removed, .{ .removed = .plan }),
+        .failed = true,
+    };
     if (has_step) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
             return .{
                 .text = try arena.print(
-                    "plan: a step closes with close{{step={d}, " ++
-                        "checks={{{{n=1, pass=true}}}}}}, not state=\"done\".",
+                    "plan: the host closes step {d} from the child's typed done{{}} " ++
+                        "result, not state=\"done\".",
                     .{step},
                 ),
                 .failed = true,
@@ -2166,607 +2027,16 @@ fn plan_action(
             .failed = true,
         };
     }
-    if (helper == .plan_create) return coordination.plan_create(arena, args.object);
     const plan_id = if (args.object.get("plan")) |val| val.integer else 0;
     if (try coordination.missing_plan(arena, plan_id)) |refusal| return refusal;
     coordination.use_plan(plan_id) catch |err| return failed(arena, "plan", err);
     if (coordination.coordinator.caller.plan == 0) return NO_OPEN_PLAN;
-    return switch (helper) {
-        .decision => coordination.decide(arena, args_json),
-        .step_done => coordination.step_done(arena, args_json),
-        else => unreachable,
-    };
+    std.debug.assert(helper == .decision);
+    return coordination.decide(arena, args_json);
 }
 
-fn plan_create(
-    coordination: *Coordination,
-    arena: Allocator,
-    args: std.json.ObjectMap,
-) Allocator.Error!catalog_module.Result {
-    const title = args.get("title").?.string;
-    const summary = if (args.get("summary")) |val| val.string else "";
-    const list = args.get("steps").?.array.items;
-    const steps = try arena.alloc(StepIn, list.len);
-    for (list, steps, 1..) |val, *step, number| {
-        step.* = (parse_plan_step(arena, val) catch |err|
-            return bad_args(arena, .plan_create, err)) orelse return invalid_plan_step(arena, number);
-        // A plan outline does not start its steps; each start has its own arguments.
-        step.task = null;
-    }
-    const shaped = try std.json.Stringify.valueAlloc(arena, .{
-        .title = title,
-        .summary = summary,
-        .steps = steps,
-    }, .{ .emit_null_optional_fields = false });
-    const created = try coordination.plan(arena, shaped);
-    if (created.failed) return created;
-    const id = coordination.coordinator.caller.plan;
-    return .{ .text = created.text, .details_json = try arena.print("{{\"plan\":{d}}}", .{id}) };
-}
-
-fn parse_plan_step(arena: Allocator, input: std.json.Value) std.json.ParseFromValueError!?StepIn {
-    return switch (input) {
-        .string => |name| .{ .title = name },
-        .object => try std.json.parseFromValueLeaky(StepIn, arena, input, .{
-            .ignore_unknown_fields = true,
-        }),
-        else => null,
-    };
-}
-
-fn invalid_plan_step(arena: Allocator, number: usize) Allocator.Error!catalog_module.Result {
-    return .{ .text = try arena.print(
-        "plan.steps[{d}] must be a string or step object. A step is a string or " ++
-            "{{title=\"...\" (required), summary?=\"...\", accept?={{\"criterion\", ...}} " ++
-            "(a list), needs?={{1}}, uses?={{1}}, who?=\"...\"}}.",
-        .{number},
-    ), .failed = true };
-}
-
-fn step_done(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-) Allocator.Error!catalog_module.Result {
-    const result = try coordination.close(arena, args_json);
-    if (result.failed) return result;
-    // close's own details: this call wrote them.
-    const closed = std.json.parseFromSliceLeaky(Closed, arena, result.details_json, .{}) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
-        };
-    return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{
-        .ended = closed.ended,
-        .plan = closed.plan,
-        .next_step = if (closed.next_step == 0) null else closed.next_step,
-        .next_owner = if (closed.next_owner.len == 0) null else closed.next_owner,
-    }, .{ .emit_null_optional_fields = false }) };
-}
-
-/// close{}'s details: where the plan goes after the step change. ended: it left the
-/// planner; else its next step (the first active one, or the first todo whose needs ended;
-/// 0: none) and who has it.
-const Closed = struct {
-    plan: i64,
-    ended: bool,
-    next_step: u32,
-    next_owner: []const u8,
-    text: []const u8,
-};
-
-/// Where plan `id` goes after a step change; `text`: the planner's line.
-fn closed_of(
-    coordination: *Coordination,
-    arena: Allocator,
-    id: i64,
-    text: []const u8,
-) planner.Error!Closed {
-    var closed: Closed = .{
-        .plan = id,
-        .ended = true,
-        .next_step = 0,
-        .next_owner = "",
-        .text = text,
-    };
-    const found = (try planner.load(coordination.planner_db, arena, id)) orelse return closed;
-    closed.ended = false;
-    for (found.steps) |step| if (step.state == .active) {
-        closed.next_step = step.n;
-        closed.next_owner = step.who;
-        return closed;
-    };
-    for (found.steps) |step| if (step.state == .todo) {
-        const waiting = for (step.needs) |b| {
-            const need = found.steps[b - 1].state;
-            if (need != .done and need != .skipped) break true;
-        } else false;
-        if (waiting) continue;
-        closed.next_step = step.n;
-        closed.next_owner = step.who;
-        return closed;
-    };
-    return closed;
-}
-
-const CheckIn = struct { n: u32 = 0, pass: bool = false, note: []const u8 = "", cmd: []const u8 =
-    "",
-    exit: ?i64 = null };
-const CheckOut = struct { n: u32, pass: bool, note: []const u8 };
-const StepDoneArgs = struct { step: u32 = 0, checks: ?std.json.Value = null, plan: i64 = 0 };
-const CloseArgs = struct {
-    step: std.json.Value = .null,
-    checks: ?std.json.Value = null,
-    eval: []const u8 = "",
-    plan: i64 = 0,
-};
-
-/// close{step, checks}: the owner closes a step. checks: {n, pass, note?} per criterion,
-/// "claimed" (each criterion passes on the owner's word), or a passing {cmd, exit=0} when
-/// one criterion is open. A worker's own step is its owner's to close. details: {plan,
-/// ended, text}.
-fn close(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-) Allocator.Error!catalog_module.Result {
-    const args = parse_args(CloseArgs, arena, args_json) catch |err|
-        return bad_args(arena, .close, err);
-    const n: u32 = switch (args.step) {
-        .integer => |step| std.math.cast(u32, step) orelse 0,
-        .float => |step| if (step >= 1 and step <= std.math.maxInt(u32))
-            @intFromFloat(step)
-        else
-            0,
-        else => 0,
-    };
-    if (n < 1) return .{ .text = "close: step= is required (close acts on one step): close{step=" ++
-        "N, checks={{n=1, pass=true}}}", .failed = true };
-    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-    coordination.use_plan(args.plan) catch |err| return failed(arena, "close", err);
-    const id = coordination.coordinator.caller.plan;
-    if (id == 0) return NO_OPEN_PLAN;
-    if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err)) {
-        const task_kind = try coordination.caller_task_kind(arena);
-        return .{ .text = try arena.print(
-            "close: step {d} is your own work; its owner closes it. End your work with {s}.",
-            .{ n, result_module.close_done_hint(task_kind) },
-        ), .failed = true };
-    }
-    var checks: std.ArrayList(CheckOut) = .empty;
-    const loaded = planner.load(
-        coordination.planner_db,
-        arena,
-        id,
-    ) catch |err| return failed(arena, "close", err);
-    if (loaded) |found| if (n <= found.steps.len) {
-        const step = found.steps[n - 1];
-        const criteria = step.criteria;
-        var open_count: u32 = 0;
-        var which: u32 = 0;
-        for (criteria, 1..) |criterion, k| if (!(criterion.pass orelse false)) {
-            open_count += 1;
-            which = @intCast(k);
-        };
-        const eval_id = std.mem.trim(u8, args.eval, " \t\r\n");
-        if (eval_id.len > 0) {
-            if (args.checks != null) return .{
-                .text = "close: give either checks= or eval=, not both.",
-                .failed = true,
-            };
-            if (try coordination.close_eval_checks(
-                arena,
-                id,
-                n,
-                step.who,
-                criteria.len,
-                eval_id,
-                &checks,
-            )) |refusal| return refusal;
-        } else if (args.checks) |given| switch (given) {
-            .string => |word| {
-                if (!std.mem.eql(u8, word, "claimed"))
-                    return .{ .text = "close: checks is a list or \"claimed\".", .failed = true };
-                for (1..criteria.len + 1) |k| try checks.append(
-                    arena,
-                    .{ .n = @intCast(k), .pass = true, .note = "claimed by the owner" },
-                );
-            },
-            .array => |list| for (list.items) |item| {
-                const check = std.json.parseFromValueLeaky(
-                    CheckIn,
-                    arena,
-                    item,
-                    .{ .ignore_unknown_fields = true },
-                ) catch |err| return bad_args(arena, .close, err);
-                if (check.n != 0) {
-                    try checks.append(
-                        arena,
-                        .{ .n = check.n, .pass = check.pass, .note = check.note },
-                    );
-                    continue;
-                }
-                if (open_count != 1 or (check.exit orelse 1) != 0 or
-                    check.cmd.len == 0) return criteria_refusal(arena, n, criteria);
-                try checks.append(arena, .{
-                    .n = which,
-                    .pass = true,
-                    .note = try arena.print("{s} exit 0", .{check.cmd}),
-                });
-            },
-            else => {},
-        };
-    };
-    const result = try coordination.forward(arena, .{ .close = .{
-        .step = n,
-        .checks = checks.items,
-    } });
-    if (result.failed) return result;
-    const closed = coordination.closed_of(arena, id, result.text) catch |err|
-        return failed(arena, "close", err);
-    return with_text(arena, result, .{ .closed = closed });
-}
-
-/// The refusal that names the step's criteria: what checks= has to give.
-fn criteria_refusal(
-    arena: Allocator,
-    n: u32,
-    criteria: []const planner.Criterion,
-) Allocator.Error!catalog_module.Result {
-    var text: std.Io.Writer.Allocating = .init(arena);
-    text.writer.print("close: step {d} has {d} open criteria; give one check per criterion, " ++
-        "checks={{{{n=1, pass=true, note=\"...\"}}}} (n: the number), or checks=\"claimed\":", .{
-        n,
-        criteria.len,
-    }) catch return error.OutOfMemory;
-    for (criteria, 1..) |criterion, k| if (!(criterion.pass orelse false)) {
-        text.writer.print(" {d} \"{s}\";", .{ k, criterion.text }) catch return error.OutOfMemory;
-    };
-    return .{ .text = text.written(), .failed = true };
-}
-
-fn close_eval_checks(
-    coordination: *Coordination,
-    arena: Allocator,
-    plan_id: i64,
-    step_n: u32,
-    step_who: []const u8,
-    accept_count: usize,
-    eval_id: []const u8,
-    checks: *std.ArrayList(CheckOut),
-) Allocator.Error!?catalog_module.Result {
-    const eval_run = (db_module.run_get(coordination.db, arena, eval_id) catch |err|
-        return try failed(arena, "close", err)) orelse
-        return try refused(arena, "close: eval run {s} was not found.", .{eval_id});
-    if (eval_run.kind != .eval) return try refused(
-        arena,
-        "close: run {s} is not an eval run (kind is {t}).",
-        .{ eval_id, eval_run.kind },
-    );
-    if (eval_run.of.len == 0) return try refused(
-        arena,
-        "close: eval run {s} is not an eval of a run for step {d}.",
-        .{ eval_id, step_n },
-    );
-    const target = (db_module.run_get(coordination.db, arena, eval_run.of) catch |err|
-        return try failed(arena, "close", err)) orelse return try refused(
-        arena,
-        "close: eval run {s} is not an eval of a run for step {d}.",
-        .{ eval_id, step_n },
-    );
-    const matches_step = (target.plan == plan_id and target.step == step_n) or
-        (step_who.len > 0 and std.mem.eql(u8, step_who, eval_run.of));
-    if (!matches_step) return try refused(
-        arena,
-        "close: eval run {s} is not an eval of a run for step {d}.",
-        .{ eval_id, step_n },
-    );
-    if (!std.mem.eql(u8, step_who, eval_run.of)) return try refused(
-        arena,
-        "close: eval run {s} is stale (evaluated {s}, but step {d} owner is {s}).",
-        .{ eval_id, eval_run.of, step_n, if (step_who.len > 0) step_who else "none" },
-    );
-    const current_tip = if (target.wt_tip.len > 0)
-        target.wt_tip
-    else if (target.cwd.len > 0)
-        if (try git_facts.read(arena, coordination.io, target.cwd)) |f| f.head else ""
-    else
-        "";
-    if (!std.mem.eql(u8, eval_run.of_tip, current_tip)) return try refused(
-        arena,
-        "close: eval run {s} is stale (evaluated tip {s}, but {s} is now at {s}).",
-        .{
-            eval_id,
-            if (eval_run.of_tip.len > 0) eval_run.of_tip else "none",
-            eval_run.of,
-            if (current_tip.len > 0) current_tip else "none",
-        },
-    );
-    // No git tip on either side (a project without git): the target must have ended before
-    // the eval started, so a later rework or resume makes the eval stale.
-    const ended_before_eval = target.ended_ms > 0 and eval_run.created_ms > 0 and
-        target.ended_ms <= eval_run.created_ms;
-    if (current_tip.len == 0 and !ended_before_eval) return try refused(
-        arena,
-        "close: eval run {s} is stale (no git tip; {s} did not end before the eval started).",
-        .{ eval_id, eval_run.of },
-    );
-    const raw = (db_module.result_get(coordination.db, arena, &eval_run) catch |err|
-        return try refused(
-            arena,
-            "close: eval run {s} result could not be read ({t}).",
-            .{ eval_id, err },
-        )) orelse
-        return try refused(arena, "close: eval run {s} has no recorded result.", .{eval_id});
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch
-        return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
-    if (parsed != .object) {
-        return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
-    }
-    const status_word = json_string(parsed.object.get("status"));
-    const done_status = std.meta.stringToEnum(run_module.Report, status_word) orelse .none;
-    if (done_status != .pass) return try refused(
-        arena,
-        "close: eval run {s} done status is {s}; cannot close step {d}.",
-        .{ eval_id, if (status_word.len > 0) status_word else "none", step_n },
-    );
-    const member = parsed.object.get("result") orelse
-        return try refused(arena, "close: eval run {s} has no typed eval result.", .{eval_id});
-    const member_json = try std.json.Stringify.valueAlloc(arena, member, .{});
-    const decoded = result_module.decode(arena, .eval, member_json) catch
-        return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
-    const ev = decoded.eval;
-    if (ev.verdict == null) return try refused(
-        arena,
-        "close: eval run {s} has no pass verdict; cannot close step {d}.",
-        .{ eval_id, step_n },
-    );
-    if (ev.verdict.? != .pass) return try refused(
-        arena,
-        "close: eval run {s} verdict is fail; cannot close step {d}.",
-        .{ eval_id, step_n },
-    );
-    if (ev.criteria.len != accept_count) return try refused(
-        arena,
-        "close: eval run {s} has {d} criteria, but step {d} has {d} acceptance criteria.",
-        .{ eval_id, ev.criteria.len, step_n, accept_count },
-    );
-    for (ev.criteria, 1..) |crit, k| {
-        const note = if (crit.evidence) |e| switch (e) {
-            .cmd => |c| try arena.print("eval {s}: {s} exit {d}", .{ eval_id, c.cmd, c.exit }),
-            .file => |f| try arena.print("eval {s}: {s}:{d}", .{ eval_id, f.path, f.line }),
-        } else try arena.print("eval {s}: {t}", .{ eval_id, crit.verdict });
-        try checks.append(arena, .{
-            .n = @intCast(k),
-            .pass = crit.verdict == .pass,
-            .note = note,
-        });
-    }
-    return null;
-}
-
-const ReviewArgs = struct {
-    verdict: []const u8 = "",
-    text: []const u8 = "",
-    step: u32 = 0,
-    plan: i64 = 0,
-    run: []const u8 = "",
-};
-/// The verdicts review{} takes. The word stays a text in ReviewArgs: an unknown word gets
-/// the review refusal, not the refusal of bad arguments.
+/// The verdicts of a branch row's review.
 const Verdict = branch_ledger.Verdict;
-
-/// review{verdict, text?, step?, plan?, run?}: a verdict on a plan step and/or branch row.
-/// With `run=ID`, works without a plan. Approve does not close a step.
-fn review(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-) Allocator.Error!catalog_module.Result {
-    const fields = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .review, err);
-    if (fields != .object) return bad_args(arena, .review, error.UnexpectedToken);
-    // The verdict is checked before the field types, as the reference does.
-    const word: []const u8 = if (fields.object.get("verdict")) |field| switch (field) {
-        .string => |text| text,
-        else => "",
-    } else "";
-    const verdict = Verdict.parse(word) catch return .{
-        .text = "review: verdict is \"approve\" or \"changes\": " ++
-            "review{verdict=\"approve\", text=\"...\", step=N}",
-        .failed = true,
-    };
-    const args = std.json.parseFromValueLeaky(ReviewArgs, arena, fields, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch |err| return bad_args(arena, .review, err);
-    const run_id = std.mem.trim(u8, args.run, " \t\r\n");
-    const caller_id = coordination.coordinator.caller.id;
-    if (std.mem.trim(u8, args.text, " \t\r\n").len > branch_ledger.VERDICT_TEXT_BYTES_MAX) {
-        return branch_review_failed(arena, run_id, error.VerdictTextTooLong);
-    }
-    if (run_id.len > 0 and std.mem.eql(u8, run_id, caller_id)) {
-        return .{
-            .text = try arena.print(
-                "review: run {s} cannot file a verdict on itself",
-                .{run_id},
-            ),
-            .failed = true,
-        };
-    }
-    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-    coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
-    const has_plan = coordination.coordinator.caller.plan != 0;
-    const is_reviewer = coordination.coordinator.caller.role == .reviewer;
-    const effective_step: u32 = if (args.step > 0)
-        args.step
-    else if (has_plan and run_id.len > 0)
-        coordination.resolve_review_step(
-            coordination.coordinator.caller.plan,
-            run_id,
-        ) catch |err| return failed(arena, "review", err)
-    else
-        0;
-    const now_ms = coordination.clock.wall_ms();
-    const write_plan = run_id.len == 0 or effective_step > 0 or (!has_plan and is_reviewer);
-    if (!write_plan) {
-        const updated = branch_ledger.set_verdict_at(
-            coordination.db,
-            run_id,
-            verdict,
-            caller_id,
-            args.text,
-            now_ms,
-        ) catch |err| return branch_review_failed(arena, run_id, err);
-        if (!updated) {
-            return .{
-                .text = try arena.print("review: no branch row for run {s}", .{run_id}),
-                .failed = true,
-            };
-        }
-        coordination.last_review_verdict = verdict;
-        const summary = try arena.print("review {t} recorded on branch {s}", .{ verdict, run_id });
-        return with_text(arena, .{ .text = summary }, .{ .reviewed = .{
-            .verdict = verdict,
-            .text = summary,
-        } });
-    }
-    if (run_id.len > 0) {
-        const has_run = coordination.run_exists(run_id) catch |err|
-            return failed(arena, "review", err);
-        const has_branch = if (has_run)
-            true
-        else
-            (branch_ledger.get(coordination.db, arena, run_id) catch |err|
-                return branch_review_failed(arena, run_id, err)) != null;
-        if (!has_branch) {
-            return .{
-                .text = try arena.print("review: no branch row for run {s}", .{run_id}),
-                .failed = true,
-            };
-        }
-    }
-    if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
-        return .{ .text = "plan: entry text is empty", .failed = true };
-    }
-    var result = try coordination.forward(arena, .{ .review = .{
-        .verdict = verdict,
-        .text = args.text,
-        .step = effective_step,
-        .plan = args.plan,
-    } });
-    if (result.failed) return result;
-    coordination.last_review_verdict = verdict;
-    const review_lane: ?[]const u8 = if (run_id.len > 0)
-        run_id
-    else
-        coordination.resolve_review_of(arena, caller_id) catch null;
-    if (review_lane) |lane| {
-        const updated = branch_ledger.set_verdict_at(
-            coordination.db,
-            lane,
-            verdict,
-            caller_id,
-            args.text,
-            now_ms,
-        ) catch |err| return branch_review_failed(arena, lane, err);
-        if (!updated) {
-            _ = branch_ledger.record_review(
-                coordination.db,
-                lane,
-                caller_id,
-                verdict,
-                args.text,
-                now_ms,
-            ) catch |err| return branch_review_failed(arena, lane, err);
-        }
-    }
-    switch (verdict) {
-        .approve => {
-            var step_buffer: [16]u8 = undefined;
-            const step = if (effective_step > 0)
-                std.mem.print(&step_buffer, "{d}", .{effective_step}) catch unreachable
-            else
-                "N";
-            result.text = try arena.print("{s}\nApprove records the verdict; it does " ++
-                "not close the step: its owner closes it with close{{step={s}}}.", .{
-                result.text,
-                step,
-            });
-        },
-        .changes => {},
-    }
-    return with_text(arena, result, .{ .reviewed = .{
-        .verdict = verdict,
-        .text = result.text,
-    } });
-}
-
-fn run_exists(coordination: *Coordination, run_id: []const u8) !bool {
-    var stmt = try coordination.db.prepare("SELECT 1 FROM run WHERE id = ?1");
-    defer stmt.finalize();
-    try stmt.bind_text(1, run_id);
-    return try stmt.step();
-}
-
-/// Resolves the plan step for `review{run=ID}` when a plan is open and `step=` was omitted:
-/// uses `run_id`'s own step on `plan_id`, else 0 (no plan entry).
-fn resolve_review_step(
-    coordination: *Coordination,
-    plan_id: i64,
-    run_id: []const u8,
-) !u32 {
-    if (run_id.len == 0 or plan_id == 0) return 0;
-    var stmt = try coordination.db.prepare("SELECT plan, step FROM run WHERE id = ?1");
-    defer stmt.finalize();
-    try stmt.bind_text(1, run_id);
-    if (try stmt.step()) {
-        const run_plan = std.fmt.parseInt(i64, stmt.column_text(0), 10) catch 0;
-        const run_step = stmt.column_int(1);
-        if (run_plan == plan_id and run_step > 0) return @intCast(run_step);
-    }
-    return 0;
-}
-
-fn resolve_review_of(
-    coordination: *Coordination,
-    arena: Allocator,
-    caller_id: []const u8,
-) !?[]const u8 {
-    if (caller_id.len == 0) return null;
-    var stmt = try coordination.db.prepare(
-        "SELECT coalesce(json_extract(data, '$.of'), '') FROM run WHERE id = ?1 LIMIT 1",
-    );
-    defer stmt.finalize();
-    try stmt.bind_text(1, caller_id);
-    if (!try stmt.step()) return null;
-    const lane = std.mem.trim(u8, stmt.column_text(0), " \t\r\n");
-    if (lane.len == 0 or std.mem.eql(u8, lane, caller_id)) return null;
-    return try arena.dupe(u8, lane);
-}
-
-fn branch_review_failed(
-    arena: Allocator,
-    run_id: []const u8,
-    err: branch_ledger.Error,
-) Allocator.Error!catalog_module.Result {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.SelfVerdict => .{
-            .text = try arena.print("review: run {s} cannot file a verdict on itself", .{run_id}),
-            .failed = true,
-        },
-        error.VerdictTextTooLong => .{
-            .text = "review: verdict text exceeds the 64 KiB limit",
-            .failed = true,
-        },
-        else => .{
-            .text = try arena.print("review: database error ({t})", .{err}),
-            .failed = true,
-        },
-    };
-}
-
 const STEER_NOTE = "A steer message came during this wait. End this script now: " ++
     "the message joins your conversation at your next step.";
 
@@ -5015,11 +4285,49 @@ fn done(
             );
         }
     } else |err| std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
+    if (built.status == .pass) if (caller_run) |row| {
+        coordination.close_own_step(arena, row) catch |err| std.log.warn(
+            "workers: step {d} of {s} did not close: {t}",
+            .{ row.step, me, err },
+        );
+    };
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
     else
         built.line;
     return .{ .text = reply_text, .details_json = built.data };
+}
+
+/// The host closes the plan step of a run whose typed done{} result validated as pass: each
+/// criterion passes on that result, and the step and its plan rows stay in the planner.
+fn close_own_step(
+    coordination: *Coordination,
+    arena: Allocator,
+    row: run_module.Run,
+) planner.Error!void {
+    const plan_id = if (row.plan != 0) row.plan else coordination.coordinator.caller.plan;
+    if (plan_id == 0 or row.step == 0) return;
+    const found = (try planner.load(coordination.planner_db, arena, plan_id)) orelse return;
+    if (row.step > found.steps.len) return;
+    const step = found.steps[row.step - 1];
+    if (step.state == .done) return;
+    const checks = try arena.alloc(planner.Check, step.criteria.len);
+    const note = try arena.print("done{{}} pass of {s}", .{row.id});
+    for (checks, 1..) |*check, k| check.* = .{ .k = @intCast(k), .pass = true, .note = note };
+    const now_ms = coordination.coordinator.clock.wall_ms();
+    switch (try planner.set_step(coordination.planner_db, arena, plan_id, row.step, .{
+        .state = .done,
+        .checks = checks,
+        .checker = row.id,
+        .owner = true,
+        .keep_on_end = true,
+    }, now_ms)) {
+        .ok => {},
+        .refused => |why| std.log.warn(
+            "workers: step {d} of plan {d} stays open: {t}",
+            .{ row.step, plan_id, why },
+        ),
+    }
 }
 
 /// deliver{verb, result?, status, summary?, checks?}: a main or oracle session ends an inline
@@ -5693,7 +5001,6 @@ fn build_typed_result(
                     .none => null,
                 };
             }
-            if (verdict == null) verdict = coordination.last_review_verdict;
             const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
             if (given_word.len > 0) {
                 const parsed = result_module.Verdict.parse(given_word) catch return .{
@@ -7073,46 +6380,10 @@ fn expect_coordination_refusal(
     try testing.expectEqualStrings(expected, result.text);
 }
 
-test "runner coordination: plan create keeps design, uses and who of a step" {
-    const gpa = testing.allocator;
-    var memory: std.heap.ArenaAllocator = .init(gpa);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, testing.io, clock.clock(), .{
-        .project_db = ":memory:",
-        .planner_db = ":memory:",
-        .root = "/p",
-        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
-    });
-    defer coordination.deinit();
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[{\"title\":\"a\"," ++
-        "\"design\":true,\"who\":\"main\"},{\"title\":\"b\",\"uses\":[1]}]}");
-    try testing.expect(!created.failed);
-    try testing.expectEqualStrings("P1 \"t\" (open, 0/3 done)\n" ++
-        "  [>] 1 Design: a · main · 0/4 criteria passed\n" ++
-        "  [ ] 2 a · main · needs 1\n" ++
-        "  [ ] 3 b · uses 2 (ask main)", created.text);
-}
-
-test "runner coordination: reference plan_create takes a string step" {
-    try expect_coordination_refusal(.main,
-        \\return select(2, pcall(plan_create, {title = "parity", steps = {"one"}}))
-    , "1");
-}
-
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(subagent.code, {task = {}}))
     , "subagent refused: bad arguments (UnexpectedToken)");
-}
-
-test "runner coordination: reference review checks the verdict before its type" {
-    try expect_coordination_refusal(.main,
-        \\return select(2, pcall(review, {verdict = {}}))
-    , "review: verdict is \"approve\" or \"changes\": " ++
-        "review{verdict=\"approve\", text=\"...\", step=N}");
 }
 
 test "runner coordination: reference worker type refusal quotes a text token kind" {
@@ -7168,16 +6439,16 @@ test "runner coordination: an empty task takes precedence over start skills" {
     , "worker start: the task is empty");
 }
 
-test "runner coordination: a supplied zero step closes with checks" {
+test "runner coordination: a supplied zero step refuses state done" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan, {plan=99, step=0, state='done'}))
-    , "plan: a step closes with close{step=0, checks={{n=1, pass=true}}}, not state=\"done\".");
+    , "plan: the host closes step 0 from the child's typed done{} result, not state=\"done\".");
 }
 
 test "runner coordination: done takes precedence over a missing plan" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan, {plan=99, step=1, state='done'}))
-    , "plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state=\"done\".");
+    , "plan: the host closes step 1 from the child's typed done{} result, not state=\"done\".");
 }
 
 test "runner coordination: effort alone does not select a model change" {
@@ -12129,48 +11400,11 @@ test "runner coordination: plan create, the family and worker give the reference
         .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
     });
     defer coordination.deinit();
-    const step_form = " A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
-        "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
-    const no_steps = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).";
-    const creates = [_]struct { args: []const u8, text: []const u8 }{
-        .{ .args = "{\"title\":\"t\"}", .text = no_steps },
-        // An empty script table is an object, not a list: no steps.
-        .{ .args = "{\"title\":\"t\",\"steps\":{}}", .text = no_steps },
-        .{
-            .args = "{\"title\":\" \",\"steps\":[{\"title\":\"a\"}]}",
-            .text = "plan create needs a title.",
-        },
-        .{
-            .args = "{\"title\":\"t\",\"steps\":[{\"accept\":[\"a\"]}]}",
-            .text = "plan.steps[1].title is required." ++ step_form,
-        },
-        .{
-            .args = "{\"title\":\"t\",\"steps\":" ++
-                "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}",
-            .text = "plan create: 9 steps (design steps count), the most a plan has is 8: " ++
-                "a plan is one delivery. Split the work into plans of at most 8 steps, or " ++
-                "merge steps. No plan was made and none was replaced.",
-        },
-    };
-    for (creates) |case| {
-        const result = try coordination.plan(arena, case.args);
-        try testing.expect(result.failed);
-        try testing.expectEqualStrings(case.text, result.text);
-    }
-    // A design step counts: eight steps and one design step are nine.
-    const designed = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[{\"title\":\"1\"," ++
-        "\"design\":true},\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}");
-    try testing.expect(designed.failed);
-    try testing.expectEqualStrings(creates[creates.len - 1].text, designed.text);
-    // plan_create{} gives the same texts as plan{}.
-    const empty_list = "{\"title\":\"t\",\"steps\":[]}";
-    const empty = try coordination.plan_action(arena, .plan_create, empty_list);
-    try testing.expect(empty.failed);
-    try testing.expectEqualStrings(no_steps, empty.text);
-    const nine = try coordination.plan_action(arena, .plan_create, "{\"title\":\"t\",\"steps\":" ++
-        "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}");
-    try testing.expect(nine.failed);
-    try testing.expectEqualStrings(creates[creates.len - 1].text, nine.text);
+    // plan{title, steps} creates nothing: the removed text names its replacement.
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"a\"]}");
+    try testing.expect(created.failed);
+    try testing.expectEqualStrings("plan{title, steps} is removed. Several steps: " ++
+        "workflow.start{...} (main) or workflow.run{...} (orchestrator).", created.text);
     // A start without a run or an error omits the key.
     const starts = try with_text(arena, .{ .text = "x" }, .{ .plan = .{
         .plan = 1,
@@ -12460,56 +11694,7 @@ test "runner coordination: mail wake: a codemode sleep bash ends on mail; no bel
 
 /// A stand-in host: a scheduler on its own thread and connection that serves the request
 /// rows and rings the caller's bell, as the host's loop does.
-const TestHost = struct {
-    db: db_module.Db,
-    bell: Bell,
-    scheduler: Scheduler = undefined,
-    context: u8 = 0,
-    stop: std.atomic.Value(bool) = .init(false),
-    /// Non-empty: each running consultant ends its turn with this answer.
-    answer: []const u8 = "",
-
-    fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
-    fn kill(_: *anyopaque, _: *const run_module.Run) void {}
-    fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
-
-    /// Its runs have no checkout: no head read is ever submitted.
-    fn no_reads(
-        _: *anyopaque,
-        _: @import("../loop/pool.zig").Job,
-    ) error{ QueueFull, Stopping }!void {
-        return error.Stopping;
-    }
-
-    fn ring(context: *anyopaque, who: []const u8) void {
-        const host: *TestHost = @ptrCast(@alignCast(context));
-        var ports_buffer: [4]u16 = undefined;
-        const ports = db_module.bell_ports(host.db, who, &ports_buffer) catch return;
-        for (ports) |port| host.bell.ring(testing.io, port);
-    }
-
-    fn serve(host: *TestHost) void {
-        var round: u32 = 0;
-        while (round < 20_000 and !host.stop.load(.acquire)) : (round += 1) {
-            if (requests.serve(&host.scheduler)) |_| {} else |err| std.log.debug(
-                "test host: serve: {t}",
-                .{err},
-            );
-            if (host.answer.len > 0) {
-                for (host.scheduler.actor.entries.items, 0..) |entry, index| {
-                    if (entry.run.role != .consultant or entry.run.state != .running) continue;
-                    host.scheduler.send(.{ .turn_ended = .{
-                        .run = @intCast(index),
-                        .end = .{ .done = host.answer },
-                    } }) catch |err| std.log.debug("test host: send: {t}", .{err});
-                }
-            }
-            // std rounds the time left down to whole ms: a 1 ms wait polls 0 ms and returns
-            // at once, so 20_000 rounds could end in under a second. 2 ms waits at least 1 ms.
-            _ = host.bell.wait(testing.io, 2);
-        }
-    }
-};
+const TestHost = @import("TestHost.zig");
 
 /// Keep real jobs between phases so the test can inspect the committed row from the
 /// separate receiver connection and change ordinary Git, file or DB state.
@@ -13102,15 +12287,23 @@ test "runner coordination: worker start and plan steps name only selected skills
         host.stop.store(true, .release);
         thread.join();
     };
+    coordination.coordinator.caller.plan = (try planner.create(
+        coordination.planner_db,
+        coordination.coordinator.caller.cwd,
+        coordination.coordinator.caller.session,
+        "t",
+        "",
+        &.{.{ .title = "s" }},
+        1,
+    )).ok;
     const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
         \\local function e(s) local _, err = pcall(tools.worker, {action='start', task='t',
         \\  scout_skip='p', skills=s}) return tostring(err) end
         \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
         \\local r = {e({'simple'}), e({'other'}), e({'a', 'b', 'c', 'd', 'e'}), e({1}), e('x')}
-        \\r[6] = p({title='t', steps={{title='s', skills={'other'}}}})
-        \\plan{title='t', steps={{title='s', skills={' sample', 'sample'}}}}
-        \\r[7] = p({step=1, skills={'other'}})
-        \\r[8] = tools.worker{action='start', task='t', name='w', scout_skip='p',
+        \\plan{step=1, skills={' sample', 'sample'}}
+        \\r[6] = p({step=1, skills={'other'}})
+        \\r[7] = tools.worker{action='start', task='t', name='w', scout_skip='p',
         \\  skills={' sample', 'sample'}, worktree=true, policy={rules={{deny='exec git push *'}}}}
         \\return table.concat(r, '\n')
     , .{ .stop = &stop });
@@ -13126,12 +12319,10 @@ test "runner coordination: worker start and plan steps name only selected skills
             "worker start: skills must be an array of skill names\n" ++
             "worker start: skills must be an array of skill names\n" ++
             "plan: skill other is not selected by the user; plan and worker " ++
-            "metadata cannot select it\n" ++
-            "plan: skill other is not selected by the user; plan and worker " ++
             "metadata cannot select it\n",
         result.text[0 .. std.mem.findLast(u8, result.text, "\n").? + 1],
     );
-    // The refused create made no plan; the one plan's step keeps the selected name once.
+    // The plan's step keeps the selected name once.
     try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
     const loaded = (try planner.load(coordination.planner_db, arena.allocator(), 1)) orelse
         return error.TestUnexpectedResult;
@@ -13144,10 +12335,8 @@ test "runner coordination: worker start and plan steps name only selected skills
     , .{ .stop = &stop, .coordination = coordination.helpers() });
     try testing.expectEqualStrings(
         "plan: skill other is not selected by the user; plan and worker metadata cannot " ++
-            "select it\nplan.steps[1].skills[1] must be string. A step is a string or " ++
-            "{title=\"...\" (required), summary?=\"...\", " ++
-            "accept?={\"criterion\", ...} (a list), " ++
-            "needs?={1}, uses?={1}, who?=\"...\"}.\n" ++
+            "select it\nplan{title, steps} is removed. Several steps: workflow.start{...} " ++
+            "(main) or workflow.run{...} (orchestrator).\n" ++
             "plan: skills: at most 4 names",
         helper.text[0 .. std.mem.findLast(u8, helper.text, "names").? + "names".len],
     );
@@ -13651,7 +12840,8 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         }
         // report{}'s table reads as its line; it has the git facts and no git table.
         break :filed try call_codemode(provider_tool, arena, &stop,
-            \\local r = report{status="issues", red_green={"pkg.regression", {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
+            \\local r = done{status="issues", red_green={"pkg.regression",
+            \\  {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
             \\return tostring(r) .. '|' .. tostring(r.git) .. '|' .. tostring(r.line:find(r.sha:sub(1, 8), 1, true) ~= nil)
         );
     };
@@ -13771,7 +12961,7 @@ test "reference: worker report checks red and green evidence" {
     try testing.expectEqualStrings("true", try evidence_script(tool, arena, &stop, run_test));
     try testing.expectEqual(2, (try red_green.read(coordination.db, arena, "w1")).len);
     const history = try evidence_script(tool, arena, &stop,
-        \\local x = report{status="pass", summary="fixed", checks={"tests pk exit 0"},
+        \\local x = done{status="pass", summary="fixed", checks={"tests pk exit 0"},
         \\  red_green={"pk.red"}}
         \\local e = x.red_green[1]
         \\text(e.test .. "|" .. e.verdict .. "|" .. e.how .. "|" .. e.detail .. "|" .. tostring(x))
@@ -13784,7 +12974,7 @@ test "reference: worker report checks red and green evidence" {
     try evidence_replay(tool, arena, &stop);
     try evidence_gone(arena, tree, shell.spill.dir, trees);
     const broken = try evidence_script(tool, arena, &stop,
-        \\local x = report{status="issues", summary="s", red_green="pk.broken"}
+        \\local x = done{status="issues", summary="s", red_green="pk.broken"}
         \\text(x.red_green[1].verdict .. "|" .. x.red_green[1].detail)
     );
     try testing.expect(std.mem.startsWith(u8, broken, "not_green_at_head|no red r" ++
@@ -13798,13 +12988,13 @@ test "reference: worker report checks red and green evidence" {
         .task = "Fix value.",
     }, "s_c", null);
     const without_base = try evidence_script(tool, arena, &stop,
-        \\local x = report{status="issues", summary="s", red_green={"pk.always"}}
+        \\local x = done{status="issues", summary="s", red_green={"pk.always"}}
         \\text(x.red_green[1].verdict .. "|" .. x.red_green[1].detail)
     );
     try testing.expect(std.mem.startsWith(u8, without_base, "could_not_run|no red run r" ++
         "ecorded; no base commit known (not a worktree run)\n" ++
         "report filed: issues · "));
-    const invalid = try call_codemode(tool, arena, &stop, "report{status='issues', s" ++
+    const invalid = try call_codemode(tool, arena, &stop, "done{status='issues', s" ++
         "ummary='s', red_green={1}}");
     try testing.expect(invalid.is_error);
     try testing.expect(std.mem.find(u8, invalid.text, "red_green holds test names") != null);
@@ -13857,7 +13047,7 @@ fn evidence_repo(arena: Allocator, tmp: *testing.TmpDir) ![]const u8 {
 
 fn evidence_replay(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.Value(bool)) !void {
     const output = try evidence_script(tool, arena, stop,
-        \\local x = report{status="issues", summary="s", red_green_verify=true,
+        \\local x = done{status="issues", summary="s", red_green_verify=true,
         \\  red_green={"pk.always", "pk.newapi", "pk.red"}}
         \\for _, e in ipairs(x.red_green) do
         \\  text(e.test .. "|" .. e.verdict .. "|" .. e.how .. "|" .. e.detail)
@@ -18198,509 +17388,6 @@ test "peer: S1 wait refuses a run of a locked session and allows an open session
     try testing.expect(std.mem.find(u8, unlocked_wait.text, "secret-locked-answer") != null);
 }
 
-test "KEEP-S6: review{verdict, text, run=ID} without a plan writes branch verdict" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6", .session = "s_s6", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_target",
-        "ymir/yw_target",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        2,
-        1_700_000_000_000,
-    );
-
-    const changes = try coordination.review(
-        arena,
-        "{\"verdict\":\"changes\",\"text\":\"fix null check\",\"run\":\"yw_target\"}",
-    );
-    try testing.expect(!changes.failed);
-    const row1 = (try branch_ledger.get(coordination.db, arena, "yw_target")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row1.verdict);
-    try testing.expectEqualStrings("fix null check", row1.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6", row1.verdict_run);
-
-    const approved = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"run\":\"yw_target\"}",
-    );
-    try testing.expect(!approved.failed);
-    const row2 = (try branch_ledger.get(coordination.db, arena, "yw_target")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row2.verdict);
-    try testing.expectEqualStrings("", row2.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6", row2.verdict_run);
-}
-
-test "KEEP-S6: review{} with a plan writes both plan entry and branch row" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6", .session = "s_s6", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_step1",
-        "ymir/yw_step1",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        1,
-        1_700_000_000_000,
-    );
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"looks right\",\"step\":1,\"run\":\"yw_step1\"}",
-    );
-    try testing.expect(!res.failed);
-    try testing.expect(std.mem.find(u8, res.text, "Approve records the verdict") != null);
-
-    // Plan entry exists in planner.db.
-    var stmt = try coordination.planner_db.prepare(
-        "SELECT verdict, body FROM entry WHERE plan = 1 AND n = 1 AND kind = 2 LIMIT 1",
-    );
-    defer stmt.finalize();
-    try testing.expect(try stmt.step());
-    try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
-    try testing.expectEqualStrings("looks right", stmt.column_text(1));
-
-    // Branch row is written too.
-    const row = (try branch_ledger.get(coordination.db, arena, "yw_step1")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
-    try testing.expectEqualStrings("looks right", row.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6", row.verdict_run);
-}
-
-test "KEEP-S6: review{} refuses self-verdict, unknown run, and missing branch row" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "yw_self", .session = "s_s6", .cwd = root, .role = .worker },
-    });
-    defer coordination.deinit();
-
-    // Seed a branch row for the caller itself, and a run row with no branch row.
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_self",
-        "ymir/yw_self",
-        "cccccccccccccccccccccccccccccccccccccccc",
-        1,
-        1_700_000_000_000,
-    );
-    var no_branch_run: run_module.Run = .{};
-    try no_branch_run.set(gpa, "id", "yw_no_branch");
-    defer no_branch_run.deinit(gpa);
-    try db_module.run_put(coordination.db, gpa, &no_branch_run, "s_s6", null);
-
-    // 1. Self-verdict refused.
-    const self_res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"lgtm\",\"run\":\"yw_self\"}",
-    );
-    try testing.expect(self_res.failed);
-    try testing.expect(std.mem.find(u8, self_res.text, "itself") != null);
-    const self_row = (try branch_ledger.get(coordination.db, arena, "yw_self")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, null), self_row.verdict);
-
-    // 2. Unknown run id refused.
-    const unknown_res = try coordination.review(
-        arena,
-        "{\"verdict\":\"changes\",\"text\":\"bad\",\"run\":\"yw_unknown\"}",
-    );
-    try testing.expect(unknown_res.failed);
-    try testing.expect(std.mem.find(u8, unknown_res.text, "no branch row") != null);
-
-    // 3. Existing run with no branch row refused.
-    const nobranch_res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"run\":\"yw_no_branch\"}",
-    );
-    try testing.expect(nobranch_res.failed);
-    try testing.expect(std.mem.find(u8, nobranch_res.text, "no branch row") != null);
-}
-
-test "KEEP-S6: review{run=ID} with open plan and no step= writes plan entry and branch" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6_b1", .session = "s_s6_b1", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_nostep",
-        .parent = "sup:s_s6_b1",
-        .plan = 1,
-        .step = 1,
-        .state = .done,
-    }, "s_s6_b1", null);
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_nostep",
-        "ymir/yw_nostep",
-        "cccccccccccccccccccccccccccccccccccccccc",
-        1,
-        1_700_000_000_000,
-    );
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"looks good\",\"run\":\"yw_nostep\"}",
-    );
-    try testing.expect(!res.failed);
-    try testing.expect(std.mem.find(u8, res.text, "Approve records the verdict") != null);
-
-    // Plan entry on P1.1 exists in planner.db.
-    var stmt = try coordination.planner_db.prepare(
-        "SELECT verdict, body FROM entry WHERE plan = 1 AND n = 1 AND kind = 2 LIMIT 1",
-    );
-    defer stmt.finalize();
-    try testing.expect(try stmt.step());
-    try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
-    try testing.expectEqualStrings("looks good", stmt.column_text(1));
-
-    // Branch row is written too.
-    const row = (try branch_ledger.get(coordination.db, arena, "yw_nostep")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
-    try testing.expectEqualStrings("looks good", row.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6_b1", row.verdict_run);
-}
-
-test "KEEP-S6: review{run=ID} on another plan with open plan writes branch only" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6_n1", .session = "s_s6_n1", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_other_plan",
-        .parent = "sup:s_other",
-        .plan = 2,
-        .step = 1,
-        .state = .done,
-    }, "s_other", null);
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_other_plan",
-        "ymir/yw_other_plan",
-        "dddddddddddddddddddddddddddddddddddddddd",
-        1,
-        1_700_000_000_000,
-    );
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"other plan ok\",\"run\":\"yw_other_plan\"}",
-    );
-    try testing.expect(!res.failed);
-
-    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
-    defer stmt.finalize();
-    try testing.expect(try stmt.step());
-    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
-
-    const row = (try branch_ledger.get(coordination.db, arena, "yw_other_plan")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
-    try testing.expectEqualStrings("other plan ok", row.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6_n1", row.verdict_run);
-}
-
-test "KEEP-S6: review{run=ID} with empty plan and open plan writes branch only" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6_n2", .session = "s_s6_n2", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_empty_plan",
-        .parent = "sup:s_s6_n2",
-        .plan = 0,
-        .step = 0,
-        .state = .done,
-    }, "s_s6_n2", null);
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_empty_plan",
-        "ymir/yw_empty_plan",
-        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        1,
-        1_700_000_000_000,
-    );
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"changes\",\"text\":\"fix lint\",\"run\":\"yw_empty_plan\"}",
-    );
-    try testing.expect(!res.failed);
-
-    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
-    defer stmt.finalize();
-    try testing.expect(try stmt.step());
-    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
-
-    const row = (try branch_ledger.get(coordination.db, arena, "yw_empty_plan")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row.verdict);
-    try testing.expectEqualStrings("fix lint", row.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6_n2", row.verdict_run);
-}
-
-test "KEEP-S6: review{run=ID} with no run row and open plan writes branch only or refuses" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6_n3", .session = "s_s6_n3", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_norow",
-        "ymir/yw_norow",
-        "ffffffffffffffffffffffffffffffffffffffff",
-        1,
-        1_700_000_000_000,
-    );
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"branch only\",\"run\":\"yw_norow\"}",
-    );
-    try testing.expect(!res.failed);
-
-    const missing = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"missing\",\"run\":\"yw_missing\"}",
-    );
-    try testing.expect(missing.failed);
-    try testing.expect(std.mem.find(u8, missing.text, "no branch row") != null);
-
-    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
-    defer stmt.finalize();
-    try testing.expect(try stmt.step());
-    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
-
-    const row = (try branch_ledger.get(coordination.db, arena, "yw_norow")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
-    try testing.expectEqualStrings("branch only", row.verdict_text);
-    try testing.expectEqualStrings("sup:s_s6_n3", row.verdict_run);
-}
-
-test "KEEP-S6: review run calling review{run=ID} records verdict in wait and status" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-
-    // Reviewer run (role = .reviewer, no plan) calls review{verdict, text, run=ID}.
-    var rev_coord: Coordination = undefined;
-    try rev_coord.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "yw_rev_caller", .session = "s_s6_rev", .cwd = root, .role = .reviewer },
-    });
-    defer rev_coord.deinit();
-
-    try branch_ledger.record_run_end(
-        rev_coord.db,
-        "yw_lane_rev",
-        "ymir/yw_lane_rev",
-        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        1,
-        1_700_000_000_000,
-    );
-
-    const res = try rev_coord.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"verified\",\"run\":\"yw_lane_rev\"}",
-    );
-    try testing.expect(!res.failed);
-
-    // Both run_verdict in planner.db and branch row in project.db exist.
-    try testing.expectEqual(
-        planner.Verdict.approve,
-        try planner.review_verdict(rev_coord.planner_db, "yw_rev_caller"),
-    );
-    const row = (try branch_ledger.get(rev_coord.db, arena, "yw_lane_rev")) orelse
-        return error.MissingRow;
-    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
-    try testing.expectEqualStrings("verified", row.verdict_text);
-    try testing.expectEqualStrings("yw_rev_caller", row.verdict_run);
-
-    // Save the ended reviewer run and check parent wait{}/status sees the verdict without warning.
-    var rev_run: run_module.Run = .{
-        .kind = .review,
-        .role = .reviewer,
-        .state = .done,
-        .report = .pass,
-        .created_ms = 1_700_000_000_000,
-        .ended_ms = 1_700_000_005_000,
-    };
-    defer rev_run.deinit(gpa);
-    try rev_run.set(gpa, "id", "yw_rev_caller");
-    try rev_run.set(gpa, "parent", "sup:s_s6_rev");
-    try rev_run.set(gpa, "of", "yw_lane_rev");
-    try db_module.run_put(rev_coord.db, gpa, &rev_run, "s_s6_rev", null);
-
-    var parent_coord: Coordination = undefined;
-    try parent_coord.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_s6_rev", .session = "s_s6_rev", .cwd = root, .role = .main },
-    });
-    defer parent_coord.deinit();
-
-    const status = try parent_coord.worker(arena, "{\"id\":\"yw_rev_caller\"}");
-    try testing.expect(!status.failed);
-    try testing.expect(std.mem.find(u8, status.text, "No verdict recorded") == null);
-
-    var stop = std.atomic.Value(bool).init(false);
-    const waited = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_caller\"]}", &stop);
-    try testing.expect(!waited.failed);
-    try testing.expect(std.mem.find(u8, waited.text, "No verdict recorded") == null);
-    try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
-}
-
 test "KEEP-S6: review run done{pass} without review{} drops warning in notice and wait" {
     const NullRunners = struct {
         fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
@@ -18796,36 +17483,6 @@ test "KEEP-S6: review run done{pass} without review{} drops warning in notice an
     try testing.expect(!waited.failed);
     try testing.expect(std.mem.find(u8, waited.text, "No verdict recorded") == null);
     try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
-}
-
-test "KEEP-S6: review{} usage text says it works without a plan" {
-    const spec = helpers_module.SPECS.get(.review);
-    try testing.expect(
-        std.mem.find(
-            u8,
-            spec.usage,
-            "review{verdict, text, step?, run=ID} works without a plan.",
-        ) != null,
-    );
-    var has_run = false;
-    if (spec.fields) |fields| {
-        for (fields) |field| {
-            if (std.mem.eql(u8, field, "run")) has_run = true;
-        }
-    }
-    try testing.expect(has_run);
-    const help_mod = @import("../codemode/help.zig");
-    const help_text = help_mod.SIGNATURES.get("review") orelse return error.MissingHelp;
-    try testing.expect(
-        std.mem.find(
-            u8,
-            help_text,
-            "review{verdict, text, step?, run=ID} works without a plan.",
-        ) != null,
-    );
-    try testing.expect(
-        std.mem.find(u8, help_text, "optional only with run= and no plan") != null,
-    );
 }
 
 test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
@@ -19509,194 +18166,6 @@ test "runner coordination: KEEP-SPOOF model backlog/request kind=said refused" {
         &stop,
     );
     try testing.expect(!triage.failed);
-}
-
-test "runner coordination: KEEP-A1 review keeps every round and refuses text over 64 KiB" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "yw_rev1", .session = "s_a1", .cwd = root, .role = .reviewer },
-    });
-    defer coordination.deinit();
-
-    try branch_ledger.record_run_end(
-        coordination.db,
-        "yw_lane_a1",
-        "ymir/yw_lane_a1",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        1,
-        1_700_000_000_000,
-    );
-
-    // Round 1: 5000-byte changes verdict (> 4000 cell cap and > 2022 answer cap).
-    const r1_body = try arena.alloc(u8, 5000);
-    @memset(r1_body, 'a');
-    @memcpy(r1_body[0..8], "ROUND1::");
-    @memcpy(r1_body[4992..5000], "::R1END!");
-    const r1_json = try std.json.Stringify.valueAlloc(arena, .{
-        .verdict = "changes",
-        .text = r1_body,
-        .run = "yw_lane_a1",
-    }, .{});
-    const r1 = try coordination.review(arena, r1_json);
-    try testing.expect(!r1.failed);
-
-    // Round 2: 5000-byte approve verdict from a second review round.
-    clock.wall += 5_000;
-    const r2_body = try arena.alloc(u8, 5000);
-    @memset(r2_body, 'b');
-    @memcpy(r2_body[0..8], "ROUND2::");
-    @memcpy(r2_body[4992..5000], "::R2END!");
-    const r2_json = try std.json.Stringify.valueAlloc(arena, .{
-        .verdict = "approve",
-        .text = r2_body,
-        .run = "yw_lane_a1",
-    }, .{});
-    const r2 = try coordination.review(arena, r2_json);
-    try testing.expect(!r2.failed);
-
-    // Over 64 KiB: must be refused, never cut silently.
-    const too_big = try arena.alloc(u8, branch_ledger.VERDICT_TEXT_BYTES_MAX + 1);
-    @memset(too_big, 'x');
-    const r3_json = try std.json.Stringify.valueAlloc(arena, .{
-        .verdict = "approve",
-        .text = too_big,
-        .run = "yw_lane_a1",
-    }, .{});
-    const r3 = try coordination.review(arena, r3_json);
-    try testing.expect(r3.failed);
-    try testing.expect(std.mem.find(u8, r3.text, "64 KiB") != null);
-
-    // Both round 1 and round 2 are kept in full via query{from="reviews"}.
-    const parsed_args = try std.json.parseFromSliceLeaky(
-        worker_query.Args,
-        arena,
-        "{\"from\":\"reviews\",\"where\":{\"lane\":\"yw_lane_a1\"}}",
-        .{},
-    );
-    const q = try worker_query.run(.{
-        .project = coordination.db,
-        .planner = coordination.planner_db,
-        .session = "",
-        .caller = .{ .id = "sup:s_a1", .session = "s_a1", .cwd = root },
-        .io = io,
-        .root = root,
-    }, arena, parsed_args);
-    try testing.expect(!q.failed);
-    try testing.expect(std.mem.find(u8, q.text, r1_body) != null);
-    try testing.expect(std.mem.find(u8, q.text, r2_body) != null);
-}
-
-test "runner coordination: KEEP-A1 plan-path review{run=lane} with no branch row" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_a1p", .session = "s_a1p", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_lane_nobranch",
-        .parent = "sup:s_a1p",
-        .plan = 1,
-        .step = 1,
-        .state = .running,
-    }, "s_a1p", null);
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"plan-path verdict\",\"run\":\"yw_lane_nobranch\"}",
-    );
-    try testing.expect(!res.failed);
-
-    const parsed_args = try std.json.parseFromSliceLeaky(
-        worker_query.Args,
-        arena,
-        "{\"from\":\"reviews\",\"where\":{\"lane\":\"yw_lane_nobranch\"}}",
-        .{},
-    );
-    const q = try worker_query.run(.{
-        .project = coordination.db,
-        .planner = coordination.planner_db,
-        .session = "",
-        .caller = .{ .id = "sup:s_a1p", .session = "s_a1p", .cwd = root },
-        .io = io,
-        .root = root,
-    }, arena, parsed_args);
-    try testing.expect(!q.failed);
-    try testing.expect(std.mem.find(u8, q.text, "plan-path verdict") != null);
-}
-
-test "runner coordination: KEEP-A1 plan-path review{run=unknown} refused" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_a1u", .session = "s_a1u", .cwd = root, .role = .main },
-    });
-    defer coordination.deinit();
-
-    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
-    try testing.expect(!created.failed);
-
-    const res = try coordination.review(
-        arena,
-        "{\"verdict\":\"approve\",\"text\":\"typo\",\"run\":\"yw_nope\",\"plan\":1,\"step\":1}",
-    );
-    try testing.expect(res.failed);
-    try testing.expectEqualStrings("review: no branch row for run yw_nope", res.text);
-
-    const reviews = try branch_ledger.list_reviews(coordination.db, arena, "yw_nope");
-    try testing.expectEqual(@as(usize, 0), reviews.len);
-
-    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
-    defer stmt.finalize();
-    try testing.expect(try stmt.step());
-    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
 }
 
 test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route when cut" {
@@ -21680,6 +20149,10 @@ test "runner coordination: seed_context records created run_folder and skips exi
     try testing.expectEqual(@as(usize, 0), pre_rows.len);
 }
 
+test {
+    _ = @import("coordination_test.zig");
+}
+
 test "orch-result: done validates by task kind, stores typed result, and wait/status surface it" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -22045,66 +20518,6 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
     );
     const st_result = st_details.object.get("result") orelse return error.MissingStatusResult;
     try testing.expectEqualStrings("fix", json_string(st_result.object.get("kind")));
-}
-
-test "orch-result: close own-step refusal names required done fields per kind" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var project_buffer: [256]u8 = undefined;
-    const project_db = try std.mem.printSentinel(
-        &project_buffer,
-        ".zig-cache/tmp/{s}/project.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.mem.printSentinel(
-        &planner_buffer,
-        ".zig-cache/tmp/{s}/planner.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
-    var coord: Coordination = undefined;
-    try coord.open(gpa, io, fake_clock.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "yw_fix_step", .session = "s_1", .cwd = "/p", .role = .worker },
-    });
-    defer coord.deinit();
-
-    const plan_id = (try planner.create(coord.planner_db, "/p", "s_1", "p", "", &.{
-        .{ .title = "fix bug", .kind = .fix, .who = "yw_fix_step" },
-    }, 1000)).ok;
-    coord.coordinator.caller.plan = plan_id;
-
-    var run: run_module.Run = .{ .kind = .fix, .role = .worker, .plan = plan_id, .step = 1 };
-    defer run.deinit(gpa);
-    try run.set(gpa, "id", "yw_fix_step");
-    try run.set(gpa, "parent", "sup:s_1");
-    try db_module.run_put(coord.db, arena, &run, "s_1", null);
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    const res = try Coordination.helper_call(
-        &coord,
-        arena,
-        .close,
-        "{\"step\":1,\"checks\":\"claimed\"}",
-        &stop,
-    );
-    try testing.expect(res.failed);
-    try testing.expectEqualStrings(
-        "close: step 1 is your own work; its owner closes it. End your work with " ++
-            "done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-            "red_green={\"pkg.test\"}, checks={{cmd=\"...\", exit=0}}}.",
-        res.text,
-    );
 }
 
 test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink outside checkout" {
@@ -22535,91 +20948,6 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             " (note: done verdict \"approve\" ignored; recorded review{} verdict is \"changes\")",
         ));
     }
-
-    // 5. close{} own-step hints for fix, review, investigate, design.
-    {
-        const close_cases = [_]struct {
-            id: []const u8,
-            kind: run_module.TaskKind,
-            step: u32,
-            want: []const u8,
-        }{
-            .{
-                .id = "yw_b2_fix",
-                .kind = .fix,
-                .step = 1,
-                .want = "close: step 1 is your own work; its owner closes it. End your work " ++
-                    "with done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-                    "red_green={\"pkg.test\"}, checks={{cmd=\"...\", exit=0}}}.",
-            },
-            .{
-                .id = "yw_b2_rev",
-                .kind = .review,
-                .step = 2,
-                .want = "close: step 2 is your own work; its owner closes it. End your work " ++
-                    "with done{status=\"pass\", summary=\"...\", " ++
-                    "verdict=\"approve\"|\"changes\"}.",
-            },
-            .{
-                .id = "yw_b2_inv",
-                .kind = .investigate,
-                .step = 3,
-                .want = "close: step 3 is your own work; its owner closes it. End your work " ++
-                    "with done{status=\"pass\", summary=\"...\", answer=\"...\"}.",
-            },
-            .{
-                .id = "yw_b2_des",
-                .kind = .design,
-                .step = 4,
-                .want = "close: step 4 is your own work; its owner closes it. End your work " ++
-                    "with done{status=\"pass\", summary=\"...\", doc_path=\"...\", " ++
-                    "slices={{title=\"...\", accept=\"...\"}}}.",
-            },
-        };
-        var p_coord: Coordination = undefined;
-        try p_coord.open(gpa, io, clock.clock(), .{
-            .project_db = project_db,
-            .planner_db = planner_db,
-            .caller = .{ .id = "sup:s_b2", .session = "s_b2", .cwd = tree, .role = .main },
-        });
-        defer p_coord.deinit();
-        const plan_id = (try planner.create(p_coord.planner_db, tree, "s_b2", "p", "", &.{
-            .{ .title = "s1", .kind = .fix, .who = "yw_b2_fix" },
-            .{ .title = "s2", .kind = .review, .who = "yw_b2_rev" },
-            .{ .title = "s3", .kind = .investigate, .who = "yw_b2_inv" },
-            .{ .title = "s4", .kind = .design, .who = "yw_b2_des" },
-        }, 1000)).ok;
-        for (close_cases) |c| {
-            var step_run: run_module.Run = .{
-                .kind = c.kind,
-                .role = .worker,
-                .plan = plan_id,
-                .step = c.step,
-            };
-            defer step_run.deinit(gpa);
-            try step_run.set(gpa, "id", c.id);
-            try step_run.set(gpa, "parent", "sup:s_b2");
-            try db_module.run_put(p_coord.db, arena, &step_run, "s_b2", null);
-
-            var coord: Coordination = undefined;
-            try coord.open(gpa, io, clock.clock(), .{
-                .project_db = project_db,
-                .planner_db = planner_db,
-                .caller = .{
-                    .id = c.id,
-                    .session = "s_b2",
-                    .cwd = tree,
-                    .role = .worker,
-                    .plan = plan_id,
-                },
-            });
-            defer coord.deinit();
-            const args = try arena.print("{{\"step\":{d},\"checks\":\"claimed\"}}", .{c.step});
-            const res = try Coordination.helper_call(&coord, arena, .close, args, &stop);
-            try testing.expect(res.failed);
-            try testing.expectEqualStrings(c.want, res.text);
-        }
-    }
 }
 
 test "orch-result-b3: fix pass requires verified red_green evidence" {
@@ -22736,55 +21064,6 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     );
     try testing.expect(!verified.failed);
     try testing.expect(std.mem.find(u8, verified.text, " · fix: off by one") != null);
-}
-
-test "orch-verbs eval: close with eval refuses unknown eval run" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project_buffer: [256]u8 = undefined;
-    const project_db = try std.mem.printSentinel(
-        &project_buffer,
-        ".zig-cache/tmp/{s}/project.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.mem.printSentinel(
-        &planner_buffer,
-        ".zig-cache/tmp/{s}/planner.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
-    var coord: Coordination = undefined;
-    try coord.open(gpa, io, fake_clock.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
-    });
-    defer coord.deinit();
-
-    const plan_id = (try planner.create(coord.planner_db, "/p", "s_1", "p", "", &.{
-        .{ .title = "step 1", .accept = &.{"builds"} },
-    }, 1000)).ok;
-    coord.coordinator.caller.plan = plan_id;
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    const res = try Coordination.helper_call(
-        &coord,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_missing\"}",
-        &stop,
-    );
-    try testing.expect(res.failed);
-    try testing.expectEqualStrings("close: eval run yw_missing was not found.", res.text);
 }
 
 test "orch-verbs eval: done validates eval result, derives evidence, and close uses eval" {
@@ -23006,285 +21285,6 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(!ok_eval.failed);
     try testing.expect(std.mem.find(u8, ok_eval.text, " · eval: pass, 2/2 criteria") != null);
-
-    // Owner close{step=1, eval=...} tests.
-    var owner: Coordination = undefined;
-    try owner.open(gpa, io, system_clock.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
-    });
-    defer owner.deinit();
-    owner.coordinator.caller.plan = plan_id;
-
-    // 8. Non-eval run -> refused.
-    const non_eval = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_w1\"}",
-        &stop,
-    );
-    try testing.expect(non_eval.failed);
-    try testing.expectEqualStrings(
-        "close: run yw_w1 is not an eval run (kind is code).",
-        non_eval.text,
-    );
-
-    // 9. Eval of a different step's run -> refused.
-    var ev_other: run_module.Run = .{ .kind = .eval, .role = .reviewer };
-    defer ev_other.deinit(gpa);
-    try ev_other.set(gpa, "id", "yw_eval_other");
-    try ev_other.set(gpa, "parent", "sup:s_1");
-    try ev_other.set(gpa, "of", "yw_w2");
-    try db_module.run_put(owner.db, arena, &ev_other, "s_1", null);
-    const wrong_step = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_eval_other\"}",
-        &stop,
-    );
-    try testing.expect(wrong_step.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_eval_other is not an eval of a run for step 1.",
-        wrong_step.text,
-    );
-
-    // 10. Eval verdict fail -> refused.
-    var ev_fail: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
-    defer ev_fail.deinit(gpa);
-    try ev_fail.set(gpa, "id", "yw_eval_fail");
-    try ev_fail.set(gpa, "parent", "sup:s_1");
-    try ev_fail.set(gpa, "of", "yw_w1");
-    try db_module.run_put(owner.db, arena, &ev_fail, "s_1", null);
-    try db_module.result_put(
-        owner.db,
-        "yw_eval_fail",
-        1002,
-        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"fail\",\"criteria\":[" ++
-            "{\"text\":\"builds\",\"verdict\":\"pass\"," ++
-            "\"evidence\":{\"path\":\"a\",\"line\":1}}," ++
-            "{\"text\":\"tests pass\",\"verdict\":\"fail\"}]," ++
-            "\"rework\":[{\"criterion\":\"2\",\"hint\":\"fix test\"}]}}",
-    );
-    const fail_close = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_eval_fail\"}",
-        &stop,
-    );
-    try testing.expect(fail_close.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_eval_fail verdict is fail; cannot close step 1.",
-        fail_close.text,
-    );
-
-    // 11. Eval criteria count mismatch -> refused.
-    var ev_cnt: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
-    defer ev_cnt.deinit(gpa);
-    try ev_cnt.set(gpa, "id", "yw_eval_cnt");
-    try ev_cnt.set(gpa, "parent", "sup:s_1");
-    try ev_cnt.set(gpa, "of", "yw_w1");
-    try db_module.run_put(owner.db, arena, &ev_cnt, "s_1", null);
-    try db_module.result_put(
-        owner.db,
-        "yw_eval_cnt",
-        1003,
-        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\",\"criteria\":[" ++
-            "{\"text\":\"builds\",\"verdict\":\"pass\",\"evidence\":{\"path\":\"a\",\"line\":1}}" ++
-            "],\"rework\":[]}}",
-    );
-    const cnt_close = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_eval_cnt\"}",
-        &stop,
-    );
-    try testing.expect(cnt_close.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_eval_cnt has 1 criteria, but step 1 has 2 acceptance criteria.",
-        cnt_close.text,
-    );
-
-    // 11b. No git tip and the target has not ended before the eval started -> refused.
-    var ev_nogit: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
-    defer ev_nogit.deinit(gpa);
-    try ev_nogit.set(gpa, "id", "yw_eval_nogit");
-    try ev_nogit.set(gpa, "parent", "sup:s_1");
-    try ev_nogit.set(gpa, "of", "yw_w2");
-    try db_module.run_put(owner.db, arena, &ev_nogit, "s_1", null);
-    const nogit_close = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":2,\"eval\":\"yw_eval_nogit\"}",
-        &stop,
-    );
-    try testing.expect(nogit_close.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_eval_nogit is stale (no git tip; yw_w2 did not end before " ++
-            "the eval started).",
-        nogit_close.text,
-    );
-
-    // 12. Valid pass eval closes step 1 with per-criterion checks!
-    const ok_close = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_eval_1\"}",
-        &stop,
-    );
-    try testing.expect(!ok_close.failed);
-    const after_plan = (try planner.load(owner.planner_db, arena, plan_id)).?;
-    try testing.expectEqual(planner.StepState.done, after_plan.steps[0].state);
-    try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[0].pass);
-    try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[1].pass);
-}
-
-test "orch-verbs eval: close refuses stale owner, stale tip, and non-pass status" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project_buffer: [256]u8 = undefined;
-    const project_db = try std.mem.printSentinel(
-        &project_buffer,
-        ".zig-cache/tmp/{s}/project.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.mem.printSentinel(
-        &planner_buffer,
-        ".zig-cache/tmp/{s}/planner.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
-    var owner: Coordination = undefined;
-    try owner.open(gpa, io, fake_clock.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
-    });
-    defer owner.deinit();
-
-    const plan_id = (try planner.create(owner.planner_db, "/p", "s_1", "p", "", &.{
-        .{ .title = "step 1", .accept = &.{"builds"}, .who = "yw_w2" },
-    }, 1000)).ok;
-    owner.coordinator.caller.plan = plan_id;
-
-    // Seed old worker yw_w1 (same plan/step, no longer step.who) and current worker yw_w2.
-    var w1: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
-    defer w1.deinit(gpa);
-    try w1.set(gpa, "id", "yw_w1");
-    try w1.set(gpa, "parent", "sup:s_1");
-    try w1.set(gpa, "wt_tip", "aaa1111");
-    try db_module.run_put(owner.db, arena, &w1, "s_1", null);
-
-    var w2: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
-    defer w2.deinit(gpa);
-    try w2.set(gpa, "id", "yw_w2");
-    try w2.set(gpa, "parent", "sup:s_1");
-    try w2.set(gpa, "wt_tip", "bbb2222");
-    try db_module.run_put(owner.db, arena, &w2, "s_1", null);
-
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    // N1a: eval of yw_w1 refused when step.who is yw_w2.
-    var ev_old: run_module.Run = .{ .kind = .eval, .role = .reviewer };
-    defer ev_old.deinit(gpa);
-    try ev_old.set(gpa, "id", "yw_ev_old");
-    try ev_old.set(gpa, "parent", "sup:s_1");
-    try ev_old.set(gpa, "of", "yw_w1");
-    try ev_old.set(gpa, "of_tip", "aaa1111");
-    try db_module.run_put(owner.db, arena, &ev_old, "s_1", null);
-    try db_module.result_put(
-        owner.db,
-        "yw_ev_old",
-        1001,
-        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\"," ++
-            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
-            "\"evidence\":{\"path\":\"a\",\"line\":1}}]}}",
-    );
-    const stale_who = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_ev_old\"}",
-        &stop,
-    );
-    try testing.expect(stale_who.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_ev_old is stale (evaluated yw_w1, but step 1 owner is yw_w2).",
-        stale_who.text,
-    );
-
-    // N1b: eval of yw_w2 with recorded tip aaa1111 refused when yw_w2 tip is bbb2222.
-    var ev_tip: run_module.Run = .{ .kind = .eval, .role = .reviewer };
-    defer ev_tip.deinit(gpa);
-    try ev_tip.set(gpa, "id", "yw_ev_tip");
-    try ev_tip.set(gpa, "parent", "sup:s_1");
-    try ev_tip.set(gpa, "of", "yw_w2");
-    try ev_tip.set(gpa, "of_tip", "aaa1111");
-    try db_module.run_put(owner.db, arena, &ev_tip, "s_1", null);
-    try db_module.result_put(
-        owner.db,
-        "yw_ev_tip",
-        1002,
-        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\"," ++
-            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
-            "\"evidence\":{\"path\":\"a\",\"line\":1}}]}}",
-    );
-    const stale_tip = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_ev_tip\"}",
-        &stop,
-    );
-    try testing.expect(stale_tip.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_ev_tip is stale (evaluated tip aaa1111, but yw_w2 is now at bbb2222).",
-        stale_tip.text,
-    );
-
-    // N2: eval with done status "issues" (even with verdict "pass") is refused.
-    var ev_issues: run_module.Run = .{ .kind = .eval, .role = .reviewer };
-    defer ev_issues.deinit(gpa);
-    try ev_issues.set(gpa, "id", "yw_ev_issues");
-    try ev_issues.set(gpa, "parent", "sup:s_1");
-    try ev_issues.set(gpa, "of", "yw_w2");
-    try ev_issues.set(gpa, "of_tip", "bbb2222");
-    try db_module.run_put(owner.db, arena, &ev_issues, "s_1", null);
-    try db_module.result_put(
-        owner.db,
-        "yw_ev_issues",
-        1003,
-        "{\"status\":\"issues\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\"," ++
-            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
-            "\"evidence\":{\"path\":\"a\",\"line\":1}}]}}",
-    );
-    const bad_status = try Coordination.helper_call(
-        &owner,
-        arena,
-        .close,
-        "{\"step\":1,\"eval\":\"yw_ev_issues\"}",
-        &stop,
-    );
-    try testing.expect(bad_status.failed);
-    try testing.expectEqualStrings(
-        "close: eval run yw_ev_issues done status is issues; cannot close step 1.",
-        bad_status.text,
-    );
 }
 
 test "orch-verbs eval: done refuses pass criterion with nonzero cmd exit" {
