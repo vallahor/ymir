@@ -195,6 +195,15 @@ pub fn check_private_file_stat(stat: Io.File.Stat) PermissionError!void {
     assert(platform_secrets.private(stat));
 }
 
+/// Verifies that an opened handle matches its pre-open `lstat` kind and POSIX inode so a
+/// symlink or path swap between `lstat` and `open` is rejected deterministically.
+pub fn check_same_entry(expected: Io.File.Stat, actual: Io.File.Stat) PermissionError!void {
+    if (expected.kind != actual.kind) return error.InvalidFileKind;
+    if (!IS_WINDOWS) {
+        if (expected.inode != actual.inode) return error.InvalidFileKind;
+    }
+}
+
 /// Opens or creates `sub_path` under `parent` enforcing POSIX `0o700` permissions and failing
 /// closed if an existing directory has group/other bits or is not a real directory.
 pub fn ensure_private_dir(io: Io, parent: Io.Dir, sub_path: []const u8) DirError!Io.Dir {
@@ -202,46 +211,61 @@ pub fn ensure_private_dir(io: Io, parent: Io.Dir, sub_path: []const u8) DirError
         return error.BadPathName;
     }
 
-    var created = false;
-    if (parent.statFile(io, sub_path, .{ .follow_symlinks = false })) |stat| {
-        try check_private_dir_stat(stat);
-    } else |err| switch (err) {
-        error.FileNotFound => {
-            parent.createDir(io, sub_path, DIR_PERMISSIONS) catch |create_err| switch (create_err) {
-                error.PathAlreadyExists => {},
-                error.AccessDenied, error.PermissionDenied => return error.AccessDenied,
-                error.FileNotFound => return error.FileNotFound,
-                error.NotDir => return error.NotDir,
-                error.BadPathName, error.NameTooLong => return error.BadPathName,
-                else => return error.IoFailed,
+    // [review:policy] Never treat PathAlreadyExists as newly created so pre-existing loose dirs
+    // are never silently chmodded; fail closed on permissions and symlink/inode mismatches.
+    const created = if (parent.createDir(io, sub_path, DIR_PERMISSIONS)) |_|
+        true
+    else |create_err| switch (create_err) {
+        error.PathAlreadyExists => false,
+        error.AccessDenied, error.PermissionDenied => blk: {
+            _ = parent.statFile(io, sub_path, .{ .follow_symlinks = false }) catch {
+                return error.AccessDenied;
             };
-            created = true;
-            const post_stat = parent.statFile(
-                io,
-                sub_path,
-                .{ .follow_symlinks = false },
-            ) catch return error.IoFailed;
-            if (post_stat.kind != .directory) return error.NotDir;
+            break :blk false;
         },
-        error.AccessDenied, error.PermissionDenied => return error.AccessDenied,
+        error.FileNotFound => return error.FileNotFound,
         error.NotDir => return error.NotDir,
         error.BadPathName, error.NameTooLong => return error.BadPathName,
         else => return error.IoFailed,
-    }
+    };
 
-    var dir = parent.openDir(io, sub_path, .{}) catch |err| switch (err) {
+    const expected_stat = parent.statFile(
+        io,
+        sub_path,
+        .{ .follow_symlinks = false },
+    ) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied => return error.AccessDenied,
         error.FileNotFound => return error.FileNotFound,
         error.NotDir => return error.NotDir,
         error.BadPathName, error.NameTooLong => return error.BadPathName,
         else => return error.IoFailed,
     };
+    if (created) {
+        if (expected_stat.kind != .directory) return error.NotDir;
+    } else {
+        try check_private_dir_stat(expected_stat);
+    }
+
+    var dir = parent.openDir(io, sub_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.AccessDenied,
+        error.FileNotFound => return error.FileNotFound,
+        error.NotDir, error.SymLinkLoop => return error.NotDir,
+        error.BadPathName, error.NameTooLong => return error.BadPathName,
+        else => return error.IoFailed,
+    };
     errdefer dir.close(io);
+
+    const pre_chmod_stat = dir.stat(io) catch return error.IoFailed;
+    try check_same_entry(expected_stat, pre_chmod_stat);
 
     if (created and !IS_WINDOWS) {
         dir.setPermissions(io, DIR_PERMISSIONS) catch return error.IoFailed;
     }
-    const fd_stat = dir.stat(io) catch return error.IoFailed;
+    const fd_stat = if (created and !IS_WINDOWS)
+        dir.stat(io) catch return error.IoFailed
+    else
+        pre_chmod_stat;
+    try check_same_entry(expected_stat, fd_stat);
     try check_private_dir_stat(fd_stat);
     return dir;
 }
@@ -315,12 +339,17 @@ pub fn load_or_create_master_key(io: Io, vault_dir: Io.Dir) KeyError!MasterKey {
 
     if (vault_dir.statFile(io, MASTER_KEY_FILE, .{ .follow_symlinks = false })) |stat| {
         try check_private_file_stat(stat);
-        const file = vault_dir.openFile(io, MASTER_KEY_FILE, .{ .mode = .read_only }) catch {
-            return error.IoFailed;
+        const file = vault_dir.openFile(io, MASTER_KEY_FILE, .{
+            .mode = .read_only,
+            .follow_symlinks = false,
+        }) catch |open_err| switch (open_err) {
+            error.SymLinkLoop => return error.InvalidFileKind,
+            else => return error.IoFailed,
         };
         defer file.close(io);
 
         const fd_stat = file.stat(io) catch return error.IoFailed;
+        try check_same_entry(stat, fd_stat);
         try check_private_file_stat(fd_stat);
         if (fd_stat.size != KEY_LEN) return error.InvalidKeyFile;
 
@@ -504,4 +533,58 @@ test "vault crypto: dir and key file enforce 0700/0600 and reject group/other bi
     try dir.setPermissions(io, .fromMode(0o755));
     try testing.expectError(error.InsecurePermissions, load_or_create_master_key(io, dir));
     try testing.expectError(error.InsecurePermissions, ensure_private_dir(io, tmp.dir, "vault"));
+}
+
+test "vault crypto: PathAlreadyExists loose dir fails closed without chmod" {
+    if (IS_WINDOWS) return;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "loose_vault", .fromMode(0o755));
+    var loose_dir = try tmp.dir.openDir(io, "loose_vault", .{ .follow_symlinks = false });
+    defer loose_dir.close(io);
+    try loose_dir.setPermissions(io, .fromMode(0o755));
+
+    try testing.expectError(
+        error.InsecurePermissions,
+        ensure_private_dir(io, tmp.dir, "loose_vault"),
+    );
+
+    // Permissions on disk must remain untouched (0o755), proving no silent chmod occurred.
+    const after_stat = try tmp.dir.statFile(io, "loose_vault", .{ .follow_symlinks = false });
+    const after_mode: u32 = @intCast(@backingInt(after_stat.permissions));
+    try testing.expectEqual(@as(u32, 0o755), after_mode & 0o777);
+}
+
+test "vault crypto: symlink and inode mismatch fail closed" {
+    if (IS_WINDOWS) return;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Symlink vault directory fails closed.
+    var real_dir = try ensure_private_dir(io, tmp.dir, "real_vault");
+    defer real_dir.close(io);
+    try tmp.dir.symLink(io, "real_vault", "link_vault", .{ .is_directory = true });
+    try testing.expectError(error.NotDir, ensure_private_dir(io, tmp.dir, "link_vault"));
+
+    // Symlink master.key fails closed.
+    var key = try load_or_create_master_key(io, real_dir);
+    defer key.deinit();
+    var link_key_dir = try ensure_private_dir(io, tmp.dir, "link_key_vault");
+    defer link_key_dir.close(io);
+    try link_key_dir.symLink(io, "../real_vault/master.key", MASTER_KEY_FILE, .{});
+    try testing.expectError(error.InvalidFileKind, load_or_create_master_key(io, link_key_dir));
+
+    // Inode mismatch between lstat and fstat fails closed deterministically.
+    const stat_a = try real_dir.statFile(io, MASTER_KEY_FILE, .{ .follow_symlinks = false });
+    var stat_b = stat_a;
+    stat_b.inode +%= 1;
+    try check_same_entry(stat_a, stat_a);
+    try testing.expectError(error.InvalidFileKind, check_same_entry(stat_a, stat_b));
+
+    var stat_wrong_kind = stat_a;
+    stat_wrong_kind.kind = .sym_link;
+    try testing.expectError(error.InvalidFileKind, check_same_entry(stat_a, stat_wrong_kind));
 }

@@ -194,6 +194,7 @@ pub fn classify_strength(secret: []const u8) SecretError!SecretStrength {
     var has_digit = false;
     var has_other = false;
     var counts: [256]u32 = @splat(0);
+    defer std.crypto.secureZero(u32, &counts);
 
     for (secret) |byte| {
         counts[byte] += 1;

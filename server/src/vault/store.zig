@@ -447,12 +447,17 @@ fn load_records(store: *const VaultStore, gpa: Allocator) LoadError!std.ArrayLis
     };
     try crypto.check_private_file_stat(file_stat);
 
-    const file = store.vault_dir.openFile(store.io, VAULT_FILE, .{ .mode = .read_only }) catch {
-        return error.IoFailed;
+    const file = store.vault_dir.openFile(store.io, VAULT_FILE, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+    }) catch |open_err| switch (open_err) {
+        error.SymLinkLoop => return error.InvalidFileKind,
+        else => return error.IoFailed,
     };
     defer file.close(store.io);
 
     const fd_stat = file.stat(store.io) catch return error.IoFailed;
+    try crypto.check_same_entry(file_stat, fd_stat);
     try crypto.check_private_file_stat(fd_stat);
     if (fd_stat.size > types.VAULT_FILE_BYTES_MAX) return error.VaultCorrupt;
 
@@ -882,6 +887,14 @@ test "vault store: vault file enforces 0600 on POSIX and fails closed on loose m
     try testing.expectError(error.InsecurePermissions, store.get_secret(gpa, "perm_cred"));
     try testing.expectError(error.InsecurePermissions, store.list_meta(gpa));
     try testing.expectError(error.InsecurePermissions, VaultStore.open(gpa, io, vault_path));
+
+    // Symlink vault.json fails closed on read, list, and open.
+    try store.vault_dir.rename(VAULT_FILE, store.vault_dir, "vault.real.json", io);
+    try store.vault_dir.setFilePermissions(io, "vault.real.json", .fromMode(0o600), .{});
+    try store.vault_dir.symLink(io, "vault.real.json", VAULT_FILE, .{});
+    try testing.expectError(error.InvalidFileKind, store.get_secret(gpa, "perm_cred"));
+    try testing.expectError(error.InvalidFileKind, store.list_meta(gpa));
+    try testing.expectError(error.InvalidFileKind, VaultStore.open(gpa, io, vault_path));
 }
 
 test "vault store: unknown enum string in vault storage returns parse error" {
