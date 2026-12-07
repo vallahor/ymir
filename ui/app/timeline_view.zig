@@ -441,6 +441,7 @@ pub const Choices = struct {
     query: @FieldType(Find, "query") = undefined,
     len: u32 = 0,
     shown: bool = false,
+    has_vbar: bool = false,
     away: bool = false,
     last_first: u32 = 0,
     cursor: ?u32 = null,
@@ -595,6 +596,8 @@ pub const View = struct {
     /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
     retry_seen: u32 = 0,
     restore_top: bool = false,
+    /// Next frame ignores stale wheel state left in the shared list scroll slot by another tab.
+    scroll_reset: bool = false,
     /// Rows `prepend_rows` put before the first row since the last frame: the next frame
     /// keeps the line at the top of the view on its row.
     prepended: u32 = 0,
@@ -1160,7 +1163,18 @@ pub const View = struct {
         choices.exchange(view);
         view.reset();
         choices.exchange(view);
-        view.restore_top = view.away;
+        view.restore_scroll_anchor();
+    }
+
+    /// Re-anchors the shared scroll list after restoring a tab's `Choices`.
+    pub fn restore_scroll_anchor(view: *View) void {
+        const keep_pos = view.away or view.find.shown or
+            (view.cursor != null and view.cursor_pointed);
+        view.restore_top = keep_pos;
+        view.scroll_reset = true;
+        if (!keep_pos and view.cursor == null) {
+            view.follow_requested = true;
+        }
     }
 
     pub fn reset(view: *View) void {
@@ -1203,6 +1217,7 @@ pub const View = struct {
         view.working_turn_hash = 0;
         view.retry_until_ms = null;
         view.follow_requested = false;
+        view.scroll_reset = true;
         view.away = false;
         view.at_top = false;
         view.older_wanted = false;
@@ -4687,7 +4702,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     const needs_vbar = !cells and last_first > 0;
-    if (needs_vbar != view.has_vbar) {
+    const vbar_changed = needs_vbar != view.has_vbar;
+    if (vbar_changed) {
         view.has_vbar = needs_vbar;
         view.vbar_redo_pending = true;
         ctx.redo_frame(@src());
@@ -4780,7 +4796,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .rows = row_budget,
             .row_height = height / @as(f32, @floatFromInt(row_budget)),
             .width = .{ .fixed = list_width },
-            .force_reveal = view.follow_requested or force,
+            .force_reveal = view.follow_requested or view.scroll_reset or force,
             .reveal = reveal,
             // reference: src/gui/app_layout.odin:932 (the scroll region is the whole pane)
             .wheel_area = outer,
@@ -4957,7 +4973,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             content);
     }
-    view.follow_requested = false;
+    if (!vbar_changed) {
+        view.follow_requested = false;
+        if (rows_now != 0) view.scroll_reset = false;
+    }
     var below: f32 = 0;
     if (measured_rows) {
         window.end = window.first;
@@ -5022,7 +5041,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else
         "";
     // Scrolled to near the end, the view follows the end again; farther up it stays.
-    if (view.cursor == null and !(view.restore_top and rows_now == 0))
+    if (!vbar_changed and view.cursor == null and !(view.restore_top and rows_now == 0))
         view.away = window.end < count and
             (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
     const end = @min(window.end, message_count);
@@ -5383,7 +5402,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
         } else view.rail.reset();
     } else view.rail.reset();
-    if (!view.restore_top or rows_now != 0) {
+    if (!vbar_changed and (!view.restore_top or rows_now != 0)) {
         view.last_first = window.first;
         view.restore_top = false;
     }

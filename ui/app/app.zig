@@ -2464,7 +2464,7 @@ pub const App = struct {
         if (app.find_session_panel_keep(id)) |i| {
             app.session_panel_keeps.items[i].choices.exchange(view);
         }
-        view.restore_top = view.away;
+        view.restore_scroll_anchor();
     }
 
     pub fn right_item(app: *const App) ?dock_file.Item {

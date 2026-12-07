@@ -351,6 +351,105 @@ test "view keep: working timer survives tab switches and resets on a new turn" {
     try T.expectEqual(@as(?u64, null), app.view.working_since_ms);
 }
 
+test "view keep: main and worker scroll positions do not leak across tab switches" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Build a long Main transcript (60 messages -> vertical scrollbar active).
+    var main_items: [60]client.wire.Item = undefined;
+    for (&main_items, 0..) |*it, i| {
+        const id = try std.fmt.allocPrint(alloc, "m_{d}", .{i});
+        const text = try std.fmt.allocPrint(
+            alloc,
+            "Main message {d} with enough text to wrap onto multiple lines in the chat.",
+            .{i},
+        );
+        it.* = .{
+            .id = id,
+            .kind = if (i % 2 == 0) .user_message else .agent_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                alloc,
+                try std.fmt.allocPrint(alloc, "{{\"text\":\"{s}\"}}", .{text}),
+                .{},
+            ),
+        };
+    }
+    const worker_items = [_]client.wire.Item{.{
+        .id = "w_m0",
+        .kind = .agent_message,
+        .status = .completed,
+        .data = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            alloc,
+            "{\"text\":\"Short worker output.\"}",
+            .{},
+        ),
+    }};
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
+        .items = &main_items,
+    });
+    try app.update_worker(.{ .session = "w_1", .state = "done", .name = "sub" });
+
+    // 1. Main starts at the bottom with a vertical scrollbar.
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.has_vbar);
+    try T.expect(app.view.last_first > 20);
+    const bottom_first = app.view.last_first;
+
+    // Clicking a message in Main sets cursor_pointed=true while still at the bottom (away=false).
+    app.view.cursor = 58;
+    app.view.cursor_pointed = true;
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(bottom_first, app.view.last_first);
+
+    // Switch to a short worker tab (scroll clamps to 0), then return to Main.
+    app.open_worker(0);
+    try app.worker_timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "w_1", .status = .idle, .last_seq = 1 },
+        .items = &worker_items,
+    });
+    app.set_worker_load("w_1", .ready);
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(@as(u32, 0), app.worker_view.last_first);
+
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(bottom_first, app.view.last_first);
+
+    // 2. Main scrolled to a mid-chat position (away=true) keeps that exact line after round-trip.
+    app.view.cursor = null;
+    app.view.cursor_pointed = false;
+    const mid_first = bottom_first / 2;
+    app.view.away = true;
+    app.view.last_first = mid_first;
+    app.view.restore_top = true;
+    _ = try t.settle(ctx, &app);
+    const settled_mid = app.view.last_first;
+    try T.expectEqual(mid_first, settled_mid);
+
+    app.open_worker(0);
+    _ = try t.settle(ctx, &app);
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(settled_mid, app.view.last_first);
+}
+
 test "view keep: worker terminal" {
     var app: App = .init(gpa);
     defer app.deinit();
