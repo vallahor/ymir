@@ -4,6 +4,8 @@ pub const types = @import("types.zig");
 pub const crypto = @import("crypto.zig");
 pub const store = @import("store.zig");
 pub const redact = @import("redact.zig");
+pub const handles = @import("handles.zig");
+pub const egress = @import("egress.zig");
 
 pub const VaultPurpose = types.VaultPurpose;
 pub const OwnerKind = types.OwnerKind;
@@ -34,9 +36,28 @@ pub const redact_decoded_slice = redact.redact_decoded_slice;
 pub const unfold_http_headers = redact.unfold_http_headers;
 pub const redact_http_headers = redact.redact_http_headers;
 
+pub const HANDLE_PREFIX = handles.HANDLE_PREFIX;
+pub const HANDLE_TEXT_BYTES = handles.HANDLE_TEXT_BYTES;
+pub const AccessDecision = handles.AccessDecision;
+pub const HandleText = handles.HandleText;
+pub const OpaqueHandle = handles.OpaqueHandle;
+pub const HandleTable = handles.HandleTable;
+pub const Scheme = egress.Scheme;
+pub const RedirectBehavior = egress.RedirectBehavior;
+pub const AnsweredBy = egress.AnsweredBy;
+pub const ApprovalChoice = egress.ApprovalChoice;
+pub const ApprovalVerdict = egress.ApprovalVerdict;
+pub const ApprovalAnswer = egress.ApprovalAnswer;
+pub const ApprovalCard = egress.ApprovalCard;
+pub const TargetEndpoint = egress.TargetEndpoint;
+pub const InjectionSpec = egress.InjectionSpec;
+pub const PreparedEgress = egress.PreparedEgress;
+
 test {
     _ = types;
     _ = crypto;
     _ = store;
     _ = redact;
+    _ = handles;
+    _ = egress;
 }
