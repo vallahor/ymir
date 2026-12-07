@@ -63,6 +63,7 @@ test {
     _ = handoff;
     _ = requests;
     _ = Scheduler;
+    _ = @import("scheduler_test.zig");
     _ = planner;
     _ = backlog;
     _ = commitments;
