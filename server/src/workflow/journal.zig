@@ -115,29 +115,36 @@ pub fn journal_begin(
     var hash_buf: [16]u8 = undefined;
     const args_hash = hash_args(input_json, &hash_buf);
 
-    var next_stmt = try db.prepare(
-        "SELECT coalesce(MAX(n), 0) + 1 FROM workflow_step WHERE run = ?1",
-    );
-    defer next_stmt.finalize();
-    try next_stmt.bind_text(1, owner);
-    if (!try next_stmt.step()) return error.BadRow;
-    const next_n_i64 = next_stmt.column_int(0);
-    const next_n = std.math.cast(u32, next_n_i64) orelse return error.BadRow;
+    // BEGIN IMMEDIATE takes the write lock first, so the busy timeout applies. A read
+    // that a write upgrades gets SQLITE_BUSY at once when another connection writes.
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const next_n = next: {
+        var next_stmt = try db.prepare(
+            "SELECT coalesce(MAX(n), 0) + 1 FROM workflow_step WHERE run = ?1",
+        );
+        defer next_stmt.finalize();
+        try next_stmt.bind_text(1, owner);
+        if (!try next_stmt.step()) return error.BadRow;
+        break :next std.math.cast(u32, next_stmt.column_int(0)) orelse return error.BadRow;
+    };
     assert(next_n >= 1);
-
-    var ins = try db.prepare(
-        "INSERT INTO workflow_step (run, n, verb, args_hash, input, state, child, result, " ++
-            "cause, log, attempt, created, ended) " ++
-            "VALUES (?1, ?2, ?3, ?4, ?5, 'running', '', NULL, '', '', 1, ?6, 0)",
-    );
-    defer ins.finalize();
-    try ins.bind_text(1, owner);
-    try ins.bind_int(2, next_n);
-    try ins.bind_text(3, @tagName(verb));
-    try ins.bind_text(4, args_hash);
-    try ins.bind_text(5, input_json);
-    try ins.bind_int(6, now_ms);
-    _ = try ins.step();
+    {
+        var ins = try db.prepare(
+            "INSERT INTO workflow_step (run, n, verb, args_hash, input, state, child, result, " ++
+                "cause, log, attempt, created, ended) " ++
+                "VALUES (?1, ?2, ?3, ?4, ?5, 'running', '', NULL, '', '', 1, ?6, 0)",
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, owner);
+        try ins.bind_int(2, next_n);
+        try ins.bind_text(3, @tagName(verb));
+        try ins.bind_text(4, args_hash);
+        try ins.bind_text(5, input_json);
+        try ins.bind_int(6, now_ms);
+        _ = try ins.step();
+    }
+    try db.commit();
     return .{ .run = owner, .n = next_n };
 }
 
@@ -184,22 +191,30 @@ pub fn journal_end(db: Db, ref: StepRef, outcome: Outcome, now_ms: i64) Error!vo
 pub fn journal_retry(db: Db, ref: StepRef, now_ms: i64) Error!u32 {
     assert(ref.run.len > 0 and ref.n >= 1);
     try ensure(db);
-    var upd = try db.prepare(
-        "UPDATE workflow_step SET attempt = attempt + 1, state = 'running', cause = '', " ++
-            "result = NULL, ended = 0, created = ?3 WHERE run = ?1 AND n = ?2",
-    );
-    defer upd.finalize();
-    try upd.bind_text(1, ref.run);
-    try upd.bind_int(2, ref.n);
-    try upd.bind_int(3, now_ms);
-    _ = try upd.step();
-
-    var sel = try db.prepare("SELECT attempt FROM workflow_step WHERE run = ?1 AND n = ?2");
-    defer sel.finalize();
-    try sel.bind_text(1, ref.run);
-    try sel.bind_int(2, ref.n);
-    if (!try sel.step()) return error.BadRow;
-    return std.math.cast(u32, sel.column_int(0)) orelse error.BadRow;
+    // One write transaction: the read of the new attempt sees this update only.
+    try db.begin_immediate();
+    errdefer db.rollback();
+    {
+        var upd = try db.prepare(
+            "UPDATE workflow_step SET attempt = attempt + 1, state = 'running', cause = '', " ++
+                "result = NULL, ended = 0, created = ?3 WHERE run = ?1 AND n = ?2",
+        );
+        defer upd.finalize();
+        try upd.bind_text(1, ref.run);
+        try upd.bind_int(2, ref.n);
+        try upd.bind_int(3, now_ms);
+        _ = try upd.step();
+    }
+    const attempt = attempt: {
+        var sel = try db.prepare("SELECT attempt FROM workflow_step WHERE run = ?1 AND n = ?2");
+        defer sel.finalize();
+        try sel.bind_text(1, ref.run);
+        try sel.bind_int(2, ref.n);
+        if (!try sel.step()) return error.BadRow;
+        break :attempt std.math.cast(u32, sel.column_int(0)) orelse return error.BadRow;
+    };
+    try db.commit();
+    return attempt;
 }
 
 pub fn journal_state(db: Db, ref: StepRef) Error!?State {

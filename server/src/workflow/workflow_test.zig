@@ -11,6 +11,7 @@ const Scheduler = @import("../workers/scheduler.zig");
 const lifetime = @import("../workers/lifetime.zig");
 const requests = @import("../workers/requests.zig");
 const Coordinator = @import("../workers/tools.zig");
+const store = @import("../store/store.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
 
@@ -116,6 +117,75 @@ test "workflow run: Run encodes and decodes role=.workflow and workflow fields" 
     try testing.expectEqualStrings("workflows/deploy.lua", back.workflow_path);
     try testing.expectEqualStrings("deploy", back.workflow_name);
     try testing.expectEqualStrings("{\"env\":\"prod\"}", back.workflow_args);
+}
+
+const LockHolder = struct {
+    db: journal.Db,
+    locked: std.atomic.Value(bool) = .init(false),
+    fails: std.atomic.Value(u32) = .init(0),
+
+    /// The holder's wait for its own write lock, at 1 ms each.
+    const LOCK_WAITS_MAX: u32 = 3000;
+
+    fn hold(holder: *LockHolder) void {
+        holder.write() catch |err| {
+            std.log.warn("workflow journal lock holder: {t}", .{err});
+            _ = holder.fails.fetchAdd(1, .monotonic);
+        };
+        holder.locked.store(true, .release);
+    }
+
+    /// Holds a write transaction for 15 ms, far below the 3000 ms busy timeout.
+    fn write(holder: *LockHolder) !void {
+        try holder.db.begin_immediate();
+        errdefer holder.db.rollback();
+        try holder.db.exec("INSERT INTO lock_probe (key) VALUES ('k')");
+        holder.locked.store(true, .release);
+        try testing.io.sleep(.fromMilliseconds(15), .awake);
+        try holder.db.commit();
+    }
+
+    fn begin_after_lock(holder: *LockHolder, db: journal.Db) !journal.StepRef {
+        var waits: u32 = 0;
+        while (!holder.locked.load(.acquire)) : (waits += 1) {
+            if (waits >= LOCK_WAITS_MAX) return error.LockNotTaken;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return journal.journal_begin(db, "yw_00000000000000bb", .start, "{}", 10_000);
+    }
+};
+
+test "workflow journal: journal_begin waits out a write lock of another connection" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var db1 = try store.open(.project, path, .read_write, &refusal);
+    defer db1.close();
+    var db2 = try store.open(.project, path, .read_write, &refusal);
+    defer db2.close();
+    try journal.ensure(db1);
+    try db1.exec("CREATE TABLE lock_probe (key TEXT PRIMARY KEY)");
+
+    var holder: LockHolder = .{ .db = db2 };
+    const thread = try std.Thread.spawn(.{}, LockHolder.hold, .{&holder});
+    const begun = holder.begin_after_lock(db1);
+    thread.join();
+    try testing.expectEqual(0, holder.fails.load(.monotonic));
+    const step = try begun;
+    try testing.expectEqual(1, step.n);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const steps = try journal.journal_load(db1, arena_state.allocator(), "yw_00000000000000bb");
+    try testing.expectEqual(1, steps.len);
+    try testing.expectEqual(journal.State.running, steps[0].state);
 }
 
 test "workflow W1.1: replay after restart skips done steps and retries cut step" {
