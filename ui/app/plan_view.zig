@@ -1150,12 +1150,13 @@ pub fn draw(
     const root_h = if (ctx.box_of(root)) |rect| rect.height else ctx.metrics.size.height;
     const hdr_h = if (ctx.box_of(header_id)) |rect| rect.height else ctx.metrics.line * 3;
     const scroll_h = @max(1, root_h - hdr_h - 1);
+    const bar_w = if (content_h > scroll_h) ymui.ScrollArea.bar_thickness(ctx) else 0;
     _ = try ymui.ScrollArea.begin(ctx, @src(), .{
         .tag = "plan_scroll",
         .key = .{ .text = cwd },
         .width = .{ .fixed = pane_w },
         .height = .{ .fixed = scroll_h },
-        .content_size = .{ .width = @max(1, pane_w - 2), .height = content_h },
+        .content_size = .{ .width = @max(1, pane_w - bar_w), .height = content_h },
     });
     defer ymui.ScrollArea.end(ctx);
 

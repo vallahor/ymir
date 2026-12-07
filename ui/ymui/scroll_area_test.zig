@@ -277,3 +277,85 @@ test "ymui scroll_area: a popup anchored inside the viewport takes presses outsi
     try probe.mouse(point, .release);
     try expect(probe.screen.fired);
 }
+
+test "ymui scroll_area: nested wheel chains to outer at top and bottom boundaries" {
+    const Chained = struct {
+        outer_y: f32 = 0,
+        inner_y: f32 = 0,
+
+        pub fn run(self: *@This(), ctx: *context.Context) context.Error!void {
+            const outer = try area.begin(ctx, @src(), .{
+                .tag = "outer_area",
+                .width = .{ .fixed = 200 },
+                .height = .{ .fixed = 160 },
+                .content_size = .{ .width = 180, .height = 500 },
+            });
+            self.outer_y = outer.offset.y;
+            _ = try element.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 180 },
+                .height = .{ .fixed = 40 },
+            });
+            ctx.close();
+            const inner = try area.begin(ctx, @src(), .{
+                .tag = "inner_area",
+                .width = .{ .fixed = 180 },
+                .height = .{ .fixed = 80 },
+                .content_size = .{ .width = 160, .height = 200 },
+            });
+            self.inner_y = inner.offset.y;
+            _ = try element.label(ctx, @src(), "Inner", .{ .tag = "inner_text" });
+            area.end(ctx);
+            area.end(ctx);
+        }
+    };
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var recorder: Testing = .init(gpa, PIXELS);
+    defer recorder.deinit();
+    var screen: Chained = .{};
+    _ = try recorder.settle(ctx, &screen);
+
+    // Move outer into the middle using a point outside inner.
+    const outer_box = ctx.box_of(ctx.find_tag("outer_area").?).?;
+    const outer_only: metrics.Point = .{ .x = outer_box.x + 10, .y = outer_box.y + 10 };
+    try recorder.push(.{ .wheel = .{ .position = outer_only, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try recorder.settle(ctx, &screen);
+    try expect(screen.outer_y > 0);
+    try equal(@as(f32, 0), screen.inner_y);
+
+    // Inner is at top (0): wheel UP over inner must propagate to outer.
+    const inner_center = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
+    const outer_before_up = screen.outer_y;
+    try recorder.push(.{ .wheel = .{ .position = inner_center, .delta = .{ .x = 0, .y = -1 } } });
+    _ = try recorder.settle(ctx, &screen);
+    try equal(@as(f32, 0), screen.inner_y);
+    try expect(screen.outer_y < outer_before_up);
+
+    // Inner can scroll down: wheel DOWN over inner scrolls inner only, outer stays fixed.
+    const outer_fixed = screen.outer_y;
+    try recorder.push(.{ .wheel = .{ .position = inner_center, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try recorder.settle(ctx, &screen);
+    try expect(screen.inner_y > 0);
+    try equal(outer_fixed, screen.outer_y);
+
+    // Scroll inner to its bottom limit; while scrolling inner, outer stays fixed.
+    try recorder.push(.{ .wheel = .{ .position = inner_center, .delta = .{ .x = 0, .y = 20 } } });
+    _ = try recorder.settle(ctx, &screen);
+    const inner_bottom = screen.inner_y;
+    try expect(inner_bottom > 0);
+    try equal(outer_fixed, screen.outer_y);
+
+    // Inner is now at bottom: wheel DOWN over inner must propagate to outer.
+    try recorder.push(.{ .wheel = .{ .position = inner_center, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try recorder.settle(ctx, &screen);
+    try equal(inner_bottom, screen.inner_y);
+    try expect(screen.outer_y > outer_fixed);
+
+    // Inner can scroll up from bottom: wheel UP scrolls inner only, outer stays fixed.
+    const outer_after_down = screen.outer_y;
+    const inner_now = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
+    try recorder.push(.{ .wheel = .{ .position = inner_now, .delta = .{ .x = 0, .y = -1 } } });
+    _ = try recorder.settle(ctx, &screen);
+    try expect(screen.inner_y < inner_bottom);
+    try equal(outer_after_down, screen.outer_y);
+}

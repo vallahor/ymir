@@ -100,7 +100,10 @@ pub fn table_begin(
     const edges: f32 = 2 * @as(f32, @floatFromInt(ctx.metrics.border(border)));
     const box = ctx.box_of(id);
     const width = options.width orelse if (box) |known| known.width else ctx.metrics.size.width;
-    const inner_width = @max(0, width - edges);
+    const has_vbar = ctx.metrics.unit == .pixel and
+        row_count > options.visible_rows and !options.disabled;
+    const vbar_gutter: f32 = if (has_vbar) scroll.VerticalBar.gutter_width(ctx) else 0;
+    const inner_width = @max(0, width - edges - vbar_gutter);
     const row_height = options.row_height orelse ctx.metrics.control_height(.default);
     assert(std.math.isFinite(width) and width >= 0);
     assert(std.math.isFinite(row_height) and row_height > 0);

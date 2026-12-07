@@ -224,3 +224,22 @@ test "ymui table: the maximum column and window counts fit in one frame" {
     _ = try probe.testing.settle(probe.ctx, Maximum{});
     try equal(Table.ROWS_VISIBLE_MAX + 2, (try probe.box("max")).height);
 }
+
+test "ymui table: virtual pixel table reserves right gutter clear of vertical scrollbar" {
+    var probe: Probe = try .init(.pixels(.{ .width = 360, .height = 240 }, 1));
+    defer probe.deinit();
+    var screen: Screen = .{
+        .count = 40,
+        .options = .{ .visible_rows = 4, .variant = .borderless },
+    };
+    try probe.settle(&screen);
+    const tbl = try probe.box("table");
+    const thumb = try probe.box("vbar_thumb");
+    const last_col = try probe.box("pct");
+    const last_text = try probe.box("last");
+    // Grab hit box starts 3 logical px left of the thumb (VBAR_W=12, thumb=6, inset=3).
+    const grab_left = thumb.x - 3;
+    try expect(thumb.x + thumb.width <= tbl.x + tbl.width);
+    try expect(last_col.x + last_col.width <= grab_left);
+    try expect(last_text.x + last_text.width <= grab_left);
+}

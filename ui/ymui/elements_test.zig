@@ -1581,3 +1581,66 @@ test "elements: overflow_y_scroll draws a vertical thumb when content overflows"
     const full_row = ctx.box_of(ctx.find_tag("scroll_row_0").?).?;
     try expect_equal(full_area.width, full_row.width);
 }
+
+test "elements: nested overflow_y_scroll chains wheel at top and bottom boundaries" {
+    const NestedScrollView = struct {
+        pub fn render(_: *@This(), _: *elements.Window, _: *elements.Cx(@This())) Element {
+            const inner = div().tag("inner_scroll").flex_col().w(.{ .fixed = 160 })
+                .h(.{ .fixed = 60 }).overflow_y_scroll();
+            for (0..10) |i| {
+                _ = inner.child(div().key(i).tag(if (i == 0) "inner_r0" else "")
+                    .w(.grow).h(.{ .fixed = 20 }));
+            }
+            const outer = div().tag("outer_scroll").flex_col().w(.{ .fixed = 200 })
+                .h(.{ .fixed = 120 }).overflow_y_scroll()
+                .child(div().tag("outer_top").w(.grow).h(.{ .fixed = 40 }))
+                .child(inner);
+            for (0..10) |i| {
+                _ = outer.child(div().key(100 + i).w(.grow).h(.{ .fixed = 20 }));
+            }
+            return outer;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 160 }, 1));
+    defer t.deinit();
+    var view: NestedScrollView = .{};
+    const root: elements.Root(NestedScrollView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    // Move outer down by 1 line using outer_top (outside inner_scroll).
+    const top_pt = ctx.box_of(ctx.find_tag("outer_top").?).?.center();
+    const top_y0 = ctx.box_of(ctx.find_tag("outer_top").?).?.y;
+    try t.push(.{ .wheel = .{ .position = top_pt, .delta = .{ .x = 0, .y = 1 } } });
+    _ = try t.settle(ctx, root);
+    const top_y1 = ctx.box_of(ctx.find_tag("outer_top").?).?.y;
+    try expect(top_y1 < top_y0);
+
+    // Inner is at top: wheel UP over inner must propagate to outer.
+    const inner_pt = ctx.box_of(ctx.find_tag("inner_scroll").?).?.center();
+    const inner_r0_y0 = ctx.box_of(ctx.find_tag("inner_r0").?).?.y;
+    try t.push(.{ .wheel = .{ .position = inner_pt, .delta = .{ .x = 0, .y = -1 } } });
+    _ = try t.settle(ctx, root);
+    const top_y2 = ctx.box_of(ctx.find_tag("outer_top").?).?.y;
+    try expect(top_y2 > top_y1);
+
+    // Wheel DOWN over inner scrolls inner only; outer_top stays fixed.
+    const inner_pt2 = ctx.box_of(ctx.find_tag("inner_scroll").?).?.center();
+    const inner_r0_before = ctx.box_of(ctx.find_tag("inner_r0").?).?.y;
+    try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try t.settle(ctx, root);
+    try expect(ctx.box_of(ctx.find_tag("inner_r0").?).?.y < inner_r0_before);
+    try expect_equal(top_y2, ctx.box_of(ctx.find_tag("outer_top").?).?.y);
+
+    // Scroll inner to bottom, then wheel DOWN again: must propagate to outer.
+    try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 20 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top_y2, ctx.box_of(ctx.find_tag("outer_top").?).?.y);
+    const inner_r0_bottom = ctx.box_of(ctx.find_tag("inner_r0").?).?.y;
+    try expect(inner_r0_bottom < inner_r0_y0);
+
+    try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try t.settle(ctx, root);
+    try expect(ctx.box_of(ctx.find_tag("outer_top").?).?.y < top_y2);
+}

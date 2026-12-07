@@ -344,6 +344,11 @@ pub const Context = struct {
     layer_ids: std.ArrayList(LayerEntry),
     /// From the last layout.
     occluders: std.ArrayList(Occluder),
+    /// Scroll containers of this frame; resolved to `scroll_claims` at `end`.
+    scroll_entries: [SCROLL_CLAIMS_MAX]ScrollEntry = undefined,
+    scroll_entry_count: u8 = 0,
+    scroll_claims: [SCROLL_CLAIMS_MAX]ScrollClaim = undefined,
+    scroll_claim_count: u8 = 0,
     /// True while a menu layer (Select, Menu, popover) was open on the previous or current frame.
     menu_open_prev: bool = false,
     menu_open_now: bool = false,
@@ -369,6 +374,30 @@ pub const Context = struct {
     window: elements.Window,
 
     pub const SETTINGS_ROWS_MAX: u8 = 16;
+    pub const SCROLL_CLAIMS_MAX: usize = 64;
+
+    pub const ScrollEntry = struct {
+        id: Id,
+        wheel_id: Id,
+        depth: u16 = 0,
+        layer: Layer = .page,
+        can_up: bool = false,
+        can_down: bool = false,
+        can_left: bool = false,
+        can_right: bool = false,
+    };
+
+    pub const ScrollClaim = struct {
+        id: Id,
+        depth: u16,
+        layer: Layer,
+        box: Rect,
+        clip: ?Rect,
+        can_up: bool,
+        can_down: bool,
+        can_left: bool,
+        can_right: bool,
+    };
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
         assert(options.elements_max <= 8192);
@@ -869,6 +898,47 @@ pub const Context = struct {
         return .yes;
     }
 
+    /// Record an open scroll container so outer containers defer wheel events while it
+    /// can still scroll in the wheel direction, and chain once it reaches a boundary.
+    pub fn record_scroll(ctx: *Context, entry: ScrollEntry) void {
+        assert(ctx.in_frame);
+        if (ctx.scroll_entry_count >= SCROLL_CLAIMS_MAX) return;
+        var stored = entry;
+        stored.depth = @intCast(@min(ctx.scope.items.len, std.math.maxInt(u16)));
+        stored.layer = ctx.layer;
+        ctx.scroll_entries[ctx.scroll_entry_count] = stored;
+        ctx.scroll_entry_count += 1;
+    }
+
+    /// True when a deeper scroll container from the last frame contains `event`'s pointer
+    /// and can still scroll in the requested wheel direction.
+    pub fn wheel_claimed_by_child(
+        ctx: *const Context,
+        event: *const Event,
+        outer_id: Id,
+        down: f32,
+        right: f32,
+    ) bool {
+        const wheel = switch (event.data) {
+            .wheel => |w| w,
+            else => return false,
+        };
+        const outer_depth: u16 = @intCast(@min(ctx.scope.items.len + 1, std.math.maxInt(u16)));
+        for (ctx.scroll_claims[0..ctx.scroll_claim_count]) |claim| {
+            if (claim.id == outer_id) continue;
+            if (claim.layer != ctx.layer) continue;
+            if (claim.depth <= outer_depth) continue;
+            if (!claim.box.contains(wheel.position)) continue;
+            if (claim.clip) |clip| {
+                if (!clip.contains(wheel.position)) continue;
+            }
+            const vertical = (down < 0 and claim.can_up) or (down > 0 and claim.can_down);
+            const horizontal = (right < 0 and claim.can_left) or (right > 0 and claim.can_right);
+            if (vertical or horizontal) return true;
+        }
+        return false;
+    }
+
     /// The pointer is over `target`, and no other element holds the capture.
     pub fn hovered(ctx: *const Context, target: Target) bool {
         if (ctx.capture != .none and ctx.capture != target.id) return false;
@@ -1213,6 +1283,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
     ctx.drag_id_count = 0;
+    ctx.scroll_entry_count = 0;
     ctx.scroll_viewport = null;
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
@@ -1381,6 +1452,22 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
     }
     try view.finish_frame(ctx);
+    ctx.scroll_claim_count = 0;
+    for (ctx.scroll_entries[0..ctx.scroll_entry_count]) |entry| {
+        const target = ctx.target_of(entry.wheel_id) orelse continue;
+        ctx.scroll_claims[ctx.scroll_claim_count] = .{
+            .id = entry.id,
+            .depth = entry.depth,
+            .layer = entry.layer,
+            .box = target.box,
+            .clip = target.clip,
+            .can_up = entry.can_up,
+            .can_down = entry.can_down,
+            .can_left = entry.can_left,
+            .can_right = entry.can_right,
+        };
+        ctx.scroll_claim_count += 1;
+    }
     for (ctx.drag_ids[0..ctx.drag_id_count]) |id| {
         if (ctx.box_of(id)) |box| ctx.extras.drag.add(box);
     }

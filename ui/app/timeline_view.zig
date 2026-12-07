@@ -1457,14 +1457,24 @@ pub const View = struct {
             for (ctx.frame_events()) |*event| {
                 const back: u32 = if (event.data == .wheel) wheel: {
                     const wheel = event.data.wheel;
-                    if (wheel.delta.y == 0 or !wheel.mods.is_none()) continue;
+                    if (!std.math.isFinite(wheel.delta.y) or wheel.delta.y == 0 or
+                        !wheel.mods.is_none()) continue;
+                    if (scroll.hidden == 0) continue;
                     if (ctx.match(event, card, @src()) != .yes) continue;
+                    if ((wheel.delta.y < 0 and scroll.back >= scroll.hidden) or
+                        (wheel.delta.y > 0 and scroll.back == 0))
+                    {
+                        view.output_wheel_remainder = 0;
+                        continue;
+                    }
                     const rows = ymui.scroll.wheel_rows(
                         &view.output_wheel_remainder,
                         wheel.delta.y,
                     );
                     const next = @as(i64, scroll.back) - rows;
-                    break :wheel @intCast(std.math.clamp(next, 0, scroll.hidden));
+                    const clamped: u32 = @intCast(std.math.clamp(next, 0, scroll.hidden));
+                    if (clamped != next) view.output_wheel_remainder = 0;
+                    break :wheel clamped;
                 } else drag: {
                     const thumb = ctx.target_of(box.thumb) orelse continue;
                     if (ctx.match(event, thumb, @src()) != .yes) continue;
@@ -4431,8 +4441,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const column = options.column_width - 32.0;
     const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
     const vbar_gutter: f32 = if (view.has_vbar) ymui.scroll.VerticalBar.gutter_width(ctx) else 0;
-    const list_width = @min(@max(1, options.width - 2 * inset), max_column);
-    const width = @max(1, list_width - vbar_gutter);
+    const edge_inset = @max(inset, vbar_gutter);
+    const list_width = @min(@max(1, options.width - 2 * edge_inset), max_column);
+    const width = list_width;
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
     const outer_height = options.height orelse @as(f32, @floatFromInt(options.lines)) *
@@ -4801,6 +4812,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .reveal = reveal,
             // reference: src/gui/app_layout.odin:932 (the scroll region is the whole pane)
             .wheel_area = outer,
+            .vbar_area = outer,
             .nudge = edge_rows(ctx, view.selection.edge),
             .measured = if (!measured_rows) null else .{
                 .last_first = last_first,
@@ -5385,6 +5397,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.refresh(@src());
     }
     ymui.scroll.scroll_list_end(ctx);
+    try ymui.scroll.scroll_list_draw_vbar(ctx, window, outer);
     if (!cells) {
         const area = if (ctx.target_of(outer)) |target| target.box else null;
         const list = if (ctx.target_of(window.id)) |target| target.box else null;
