@@ -6544,3 +6544,218 @@ test "scroll-nest: tool output scrollbar excludes footer and clears content and 
         }
     }
 }
+
+test "timeline scroll: tool output wheel chains to outer timeline at top and bottom" {
+    var out_lines: std.ArrayList(u8) = .empty;
+    defer out_lines.deinit(gpa);
+    for (1..25) |n| {
+        if (n > 1) try out_lines.append(gpa, '\n');
+        try out_lines.print(gpa, "out_line_{d:0>2}", .{n});
+    }
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1000, .height = 460 }, 1));
+    f.lines = 23;
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    for (0..12) |m| {
+        if (m > 0) try items.append(arena, ',');
+        try items.print(
+            arena,
+            "{{\"id\":\"pre{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"before {d}\"}}}}",
+            .{ m, m },
+        );
+    }
+    try items.print(
+        arena,
+        ",{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"text(1)\"}}," ++
+            "\"output\":{f},\"x-ymir/call_id\":\"c1\"}}}}",
+        .{std.json.fmt(out_lines.items, .{})},
+    );
+    for (0..16) |m| {
+        try items.print(
+            arena,
+            ",{{\"id\":\"post{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"after {d}\"}}}}",
+            .{ m, m },
+        );
+    }
+    const json = try arena.print("{{\"snapshot_seq\":1," ++
+        "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+        "\"items\":[{s}]}}", .{items.items});
+    try f.load(json);
+    _ = try f.frame();
+    _ = try f.frame();
+    const list_box = try tag_box(&f, "timeline");
+    const margin: ymui.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
+
+    // Scroll timeline to top, open tool group and output, then position output in mid-timeline.
+    try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -80 } } });
+    _ = try f.frame();
+    _ = try f.frame();
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        const cur = try f.frame();
+        var found_group = false;
+        for (cur.commands) |cmd| {
+            if (cmd.kind == .text and
+                std.mem.startsWith(u8, cur.bytes(cmd.kind.text.text), "Show Work"))
+            {
+                found_group = true;
+                break;
+            }
+        }
+        if (found_group) break;
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 3 } } });
+        _ = try f.frame();
+    }
+    try open_group(&f);
+    f.view.set_open(12, true);
+    _ = try f.frame();
+    _ = try f.frame();
+    step = 0;
+    while (step < 40) : (step += 1) {
+        if (f.ctx.find_tag("tool_output") != null and
+            f.ctx.find_tag("output_wrap") != null) break;
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } } });
+        _ = try f.frame();
+        _ = try f.frame();
+    }
+    try testing.expect(f.view.last_first > 0);
+    const out_pt = (try tag_box(&f, "tool_output")).center();
+
+    // 1. Output starts at bottom (back=0): wheel DOWN over output must chain to outer timeline.
+    const first_before_down = f.view.last_first;
+    try f.renderer.push(.{ .wheel = .{ .position = out_pt, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.view.last_first > first_before_down);
+
+    // 2. Wheel UP over output scrolls output up only; outer timeline stays fixed.
+    const out_pt2 = (try tag_box(&f, "tool_output")).center();
+    const first_fixed = f.view.last_first;
+    try f.renderer.push(.{ .wheel = .{ .position = out_pt2, .delta = .{ .x = 0, .y = -3 } } });
+    _ = try f.frame();
+    const mid = try f.record();
+    try testing.expectEqual(first_fixed, f.view.last_first);
+    _ = try text_at(mid, "\"out_line_21\"");
+
+    // 3. Scroll output to its top (out_line_01); outer timeline still stays fixed.
+    try f.renderer.push(.{ .wheel = .{ .position = out_pt2, .delta = .{ .x = 0, .y = -20 } } });
+    _ = try f.frame();
+    const at_top = try f.record();
+    try testing.expectEqual(first_fixed, f.view.last_first);
+    _ = try text_at(at_top, "\"out_line_01\"");
+
+    // 4. Output is now at top: wheel UP over output must chain to outer timeline.
+    try f.renderer.push(.{ .wheel = .{ .position = out_pt2, .delta = .{ .x = 0, .y = -2 } } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.view.last_first < first_fixed);
+
+    // 5. Wheel DOWN over output scrolls output down only; outer timeline stays fixed.
+    const out_pt3 = (try tag_box(&f, "tool_output")).center();
+    const first_after_up = f.view.last_first;
+    try f.renderer.push(.{ .wheel = .{ .position = out_pt3, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try f.frame();
+    const after_down = try f.record();
+    try testing.expectEqual(first_after_up, f.view.last_first);
+    try testing.expect(std.mem.find(u8, after_down, "\"out_line_01\"") == null);
+}
+
+test "timeline vbar: outer scrollbar sits at pane right edge clear of content and output" {
+    var out_lines: std.ArrayList(u8) = .empty;
+    defer out_lines.deinit(gpa);
+    for (1..31) |n| {
+        if (n > 1) try out_lines.append(gpa, '\n');
+        try out_lines.print(gpa, "line {d:0>2}: ", .{n});
+        for (0..40) |_| try out_lines.appendSlice(gpa, "xy ");
+    }
+    for ([_][2]f32{ .{ 1280, 1 }, .{ 420, 1 }, .{ 1280, 2 } }) |cfg| {
+        const width_px = cfg[0];
+        const scale = cfg[1];
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer f.deinit();
+        f.renderer.deinit();
+        f.renderer = .init(
+            gpa,
+            .pixels(.{ .width = width_px * scale, .height = 460 * scale }, scale),
+        );
+        f.lines = 23;
+        const arena = f.arena.allocator();
+        var items: std.ArrayList(u8) = .empty;
+        try items.print(
+            arena,
+            "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"text(1)\"}}," ++
+                "\"output\":{f},\"x-ymir/call_id\":\"c1\"}}}}",
+            .{std.json.fmt(out_lines.items, .{})},
+        );
+        for (0..18) |m| {
+            try items.print(
+                arena,
+                ",{{\"id\":\"m{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                    "\"data\":{{\"text\":\"msg {d}\"}}}}",
+                .{ m, m },
+            );
+        }
+        const json = try arena.print("{{\"snapshot_seq\":1," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[{s}]}}", .{items.items});
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+        const list_box = try tag_box(&f, "timeline");
+        const margin: ymui.metrics.Point = .{
+            .x = 4 * scale,
+            .y = list_box.y + list_box.height / 2,
+        };
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -80 } } });
+        _ = try f.frame();
+        _ = try f.frame();
+        try open_group(&f);
+        f.view.set_open(0, true);
+        _ = try f.frame();
+        _ = try f.frame();
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const out_box = try tag_box(&f, "tool_output");
+        const vbar_box = try tag_box(&f, "vbar_thumb");
+        const out_vbar = try tag_box(&f, "output_vbar");
+        const vbar_grab_left = vbar_box.x - 3 * scale;
+        const pane_right = width_px * scale;
+
+        // Outer timeline scrollbar sits at the pane right edge (not hugging the column).
+        try testing.expect(vbar_box.x + vbar_box.width <= pane_right);
+        try testing.expect(pane_right - (vbar_box.x + vbar_box.width) <= 4 * scale);
+        try testing.expect(out_box.x + out_box.width <= vbar_grab_left);
+        try testing.expect(out_vbar.x + out_vbar.width < vbar_grab_left);
+        if (width_px >= 1200) {
+            try testing.expect(vbar_grab_left > out_box.x + out_box.width + 100 * scale);
+        }
+
+        // Dragging the pane-edge scrollbar thumb moves the timeline.
+        const before_drag = f.view.last_first;
+        const start = vbar_box.center();
+        const drag_to: ymui.metrics.Point = .{ .x = start.x, .y = start.y + 120 * scale };
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = start,
+        } });
+        try f.renderer.push(.{ .motion = .{ .position = drag_to, .button = .left } });
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = drag_to,
+        } });
+        _ = try f.frame();
+        _ = try f.frame();
+        try testing.expect(f.view.last_first > before_drag);
+    }
+}

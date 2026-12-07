@@ -94,6 +94,11 @@ fn lower(ctx: *Context, window: *elements.Window, id: Id, node: Element) Error!v
 /// Opens a clipped column with a caller-sized content plane. Wheel, Shift + wheel,
 /// scrollbars, arrows, PageUp/PageDown and Home/End scroll in the frame unit.
 /// Call `end` after drawing the contents.
+/// Width of the vertical scrollbar track (and height of the horizontal track) in frame units.
+pub fn bar_thickness(ctx: *const Context) f32 {
+    return if (ctx.metrics.unit == .cell) 1 else @round(6 * ctx.metrics.line / 20);
+}
+
 pub fn begin(ctx: *Context, src: SourceLocation, options: Options) Error!Viewport {
     const id = try ctx.make_id(src, options.key);
     return open(ctx, src, id, options);
@@ -108,7 +113,7 @@ fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!View
     const width = span(options.width, old, .horizontal, ctx.metrics.size.width, size.width);
     const height = span(options.height, old, .vertical, ctx.metrics.size.height, size.height);
     const cell = ctx.metrics.unit == .cell;
-    const thickness = if (cell) 1 else @round(6 * ctx.metrics.line / 20);
+    const thickness = bar_thickness(ctx);
     const need_horizontal = size.width > width;
     const need_vertical = size.height > height;
     const horizontal = need_horizontal or (need_vertical and size.width > width - thickness);
@@ -129,7 +134,7 @@ fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!View
     const before: metrics.Point = .{ .x = state.horizontal.offset, .y = state.vertical.offset };
     clamp_axis(&state.horizontal, bars[0].limit, cell);
     clamp_axis(&state.vertical, bars[1].limit, cell);
-    if (hit.target) |target| read_events(ctx, src, state, bars, target, hit.focused);
+    if (hit.target) |target| read_events(ctx, src, id, state, bars, target, hit.focused);
     try element.box_open(ctx, id, .{
         .tag = options.tag,
         .semantic = .group,
@@ -142,6 +147,16 @@ fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!View
         .border_color = .focus,
         .overlay_border = true,
     });
+    if (!options.disabled) {
+        ctx.record_scroll(.{
+            .id = id,
+            .wheel_id = id,
+            .can_up = state.vertical.offset > 0,
+            .can_down = state.vertical.offset < bars[1].limit,
+            .can_left = state.horizontal.offset > 0,
+            .can_right = state.horizontal.offset < bars[0].limit,
+        });
+    }
 
     // Make the track targets in the outer id scope, and consume drag input before the content.
     const horizontal_id = try ctx.make_id(@src(), .none);
@@ -226,6 +241,7 @@ fn clamp_axis(state: *AxisState, limit: f32, cell: bool) void {
 fn read_events(
     ctx: *Context,
     src: SourceLocation,
+    id: Id,
     state: *State,
     bars: Bars,
     target: context.Target,
@@ -241,8 +257,10 @@ fn read_events(
             .wheel => |wheel| {
                 if (ctx.match(event, target, src) != .yes) continue;
                 const down, const right = scroll.wheel_axes(wheel);
-                const x = wheel_axis(&state.horizontal, bars[0].limit, right, line, cell);
-                const y = wheel_axis(&state.vertical, bars[1].limit, down, line, cell);
+                const x = !ctx.wheel_claimed_by_child(event, id, 0, right) and
+                    wheel_axis(&state.horizontal, bars[0].limit, right, line, cell);
+                const y = !ctx.wheel_claimed_by_child(event, id, down, 0) and
+                    wheel_axis(&state.vertical, bars[1].limit, down, line, cell);
                 if (x or y) ctx.handle(event, src);
             },
             .key => |key| {

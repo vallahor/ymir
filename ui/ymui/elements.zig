@@ -2540,6 +2540,7 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
             state.remainder = 0;
         }
     }
+    state.offset = std.math.clamp(state.offset, 0, limit);
     if (ctx.target_of(id)) |target| {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
@@ -2550,8 +2551,17 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
             if (ctx.match(event, target, @src()) != .yes) continue;
             const down, _ = scroll.wheel_axes(wheel);
             if (down == 0 or !std.math.isFinite(down)) continue;
+            if (ctx.wheel_claimed_by_child(event, id, down, 0)) continue;
+            if (limit <= 0 or (down < 0 and state.offset <= 0) or
+                (down > 0 and state.offset >= limit))
+            {
+                state.remainder = 0;
+                continue;
+            }
             const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.remainder, down));
-            state.offset += rows * ctx.metrics.line;
+            const next = state.offset + rows * ctx.metrics.line;
+            state.offset = std.math.clamp(next, 0, limit);
+            if (state.offset != next) state.remainder = 0;
             ctx.handle(event, @src());
         }
     }
@@ -2575,6 +2585,12 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
         .border = outer.border,
         .radius = outer.radius,
         .tag = try ctx.add_tag(id, options.tag),
+    });
+    ctx.record_scroll(.{
+        .id = id,
+        .wheel_id = id,
+        .can_up = state.offset > 0,
+        .can_down = state.offset < limit,
     });
     if (outer_box) |box| {
         try scroll.VerticalBar.draw(ctx, try ctx.make_id(SCROLL_VBAR_SRC, .none), "", box, vbar);

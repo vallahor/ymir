@@ -126,6 +126,11 @@ pub const WheelRouter = struct {
                 switch (item.kind) {
                     .table => {
                         if (!event.data.wheel.mods.is_none()) continue;
+                        const down, _ = ymui.scroll.wheel_axes(event.data.wheel);
+                        if (!std.math.isFinite(down) or down == 0) continue;
+                        const can_move = (down < 0 and item.can_up) or
+                            (down > 0 and item.can_down);
+                        if (!can_move) continue;
                         target.box.y += ctx.metrics.line;
                         target.box.height = TABLE_VISIBLE_MAX * ctx.metrics.line;
                     },
@@ -147,7 +152,12 @@ pub const WheelRouter = struct {
     }
 };
 
-const WheelTarget = struct { id: ymui.Id, kind: enum { table, chart } };
+const WheelTarget = struct {
+    id: ymui.Id,
+    kind: enum { table, chart },
+    can_up: bool = false,
+    can_down: bool = false,
+};
 
 pub const DrawResult = struct {
     card: ymui.Id,
@@ -1120,5 +1130,10 @@ fn draw_table(
         table.row_end(ctx);
     }
     try table.table_end(ctx);
-    return if (table.virtual) .{ .id = table.id, .kind = .table } else null;
+    return if (table.virtual) .{
+        .id = table.id,
+        .kind = .table,
+        .can_up = table.first > 0,
+        .can_down = table.end < spec.row_count,
+    } else null;
 }

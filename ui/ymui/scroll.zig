@@ -161,15 +161,34 @@ pub const VerticalBar = struct {
         box: metrics.Rect,
         bar: VerticalBar,
     ) Error!void {
+        return draw_in(ctx, id, tag, box, 0, box.height, bar);
+    }
+
+    /// Draw the vertical thumb at the right edge of `parent_box`, aligned to `track_top..+height`.
+    pub fn draw_in(
+        ctx: *Context,
+        id: Id,
+        tag: []const u8,
+        parent_box: metrics.Rect,
+        track_top: f32,
+        track_height: f32,
+        bar: VerticalBar,
+    ) Error!void {
         if (ctx.metrics.unit != .pixel or !bar.needs_scrollbar()) return;
-        if (box.width <= 0 or box.height <= 0) return;
+        if (parent_box.width <= 0 or track_height <= 0) return;
         const held = ctx.capture == id;
         const over = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
         const lit = held or over;
         const scale = ctx.metrics.line / 20;
-        const track = Track.of(ctx, box, bar);
+        const track_box: metrics.Rect = .{
+            .x = parent_box.x,
+            .y = parent_box.y + track_top,
+            .width = parent_box.width,
+            .height = track_height,
+        };
+        const track = Track.of(ctx, track_box, bar);
         if (track.thumb <= 0) return;
-        const y = track.thumb_y(bar);
+        const y = track_top + track.thumb_y(bar);
         var grab_decl = element.box_declaration(ctx, .{
             .width = .{ .fixed = VBAR_W * scale },
             .height = .{ .fixed = track.thumb },
@@ -177,7 +196,7 @@ pub const VerticalBar = struct {
         grab_decl.floating = .{
             .attach_to = .parent,
             .clip_to = .attached_parent,
-            .offset = .{ .x = box.width - VBAR_W * scale, .y = y },
+            .offset = .{ .x = parent_box.width - VBAR_W * scale, .y = y },
         };
         try ctx.open(id, grab_decl, .{ .tag = try ctx.add_tag(id, tag) });
         ctx.close();
@@ -193,7 +212,7 @@ pub const VerticalBar = struct {
         decl.floating = .{
             .attach_to = .parent,
             .clip_to = .attached_parent,
-            .offset = .{ .x = box.width - (VBAR_THUMB + VBAR_RIGHT_INSET) * scale, .y = y },
+            .offset = .{ .x = parent_box.width - (VBAR_THUMB + VBAR_RIGHT_INSET) * scale, .y = y },
             .pointer_capture_mode = .passthrough,
         };
         var fill = ctx.options.theme.rgba(color);
@@ -252,6 +271,9 @@ pub const ScrollListOptions = struct {
     /// The element whose box takes the wheel for the list, when the list sits in a wider pane
     /// (side margins, a top pad); none: the list's own box.
     wheel_area: Id = .none,
+    /// Outer pane box whose right edge hosts the scrollbar via `scroll_list_draw_vbar`;
+    /// none: draw the scrollbar inside the list box itself.
+    vbar_area: Id = .none,
     /// Rows to move this frame beside the wheel (a selection dragged past an edge).
     nudge: f32 = 0,
 };
@@ -263,6 +285,7 @@ pub const Window = struct {
     end: u32,
     /// The sideways wheel over the list in this frame, in wheel units, positive to the right.
     sideways: f32 = 0,
+    vbar: VerticalBar = .{},
 };
 
 /// The vertical and the sideways part of a wheel event: with Shift the vertical wheel goes
@@ -290,7 +313,11 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     assert(options.rows > 0);
     const id = try ctx.make_id(src, options.key);
     const scroll = try ctx.state(ScrollState, id, 0, .{});
-    var moved: i64 = scroll.offset;
+    const max_offset: u32 = if (options.measured) |bounds|
+        bounds.last_first
+    else
+        count -| options.rows;
+    var moved: i64 = @min(scroll.offset, max_offset);
     const changed = options.reveal != scroll.revealed or options.rows != scroll.rows;
     if (options.force_reveal or changed) scroll.wheeled = false;
     scroll.revealed = options.reveal;
@@ -306,11 +333,22 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
                 else => continue,
             };
             if (ctx.match(event, target, @src()) != .yes) continue;
-            ctx.handle(event, src);
             const down, const right = wheel_axes(wheel);
+            const has_right = std.math.isFinite(right) and right != 0;
+            const has_down = std.math.isFinite(down) and down != 0;
+            if (ctx.wheel_claimed_by_child(
+                event,
+                id,
+                if (has_down) down else 0,
+                if (has_right) right else 0,
+            )) continue;
+            const can_down = has_down and
+                ((down < 0 and moved > 0) or (down > 0 and moved < max_offset));
+            if (!can_down and !has_right) continue;
+            ctx.handle(event, src);
             // A NaN or an infinite delta moves nothing sideways; `wheel_rows` clamps it.
-            if (std.math.isFinite(right)) sideways += right;
-            if (down == 0) continue;
+            if (has_right) sideways += right;
+            if (!can_down) continue;
             // At most maxInt(u32) events of WHEEL_ROWS_MAX + 1 rows each: far inside i64.
             moved += wheel_rows(&scroll.remainder, down);
             scroll.wheeled = true;
@@ -320,16 +358,17 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         moved += wheel_rows(&scroll.remainder, options.nudge);
         scroll.wheeled = true;
     }
-    const max_offset: u32 = if (options.measured) |bounds|
-        bounds.last_first
-    else
-        count -| options.rows;
     const vbar_id = id_file.make(id, VBAR_SRC, .none);
     const list_box = ctx.box_of(id);
+    const drag_box: ?metrics.Rect = if (options.vbar_area != .none) blk: {
+        const area = ctx.box_of(options.vbar_area) orelse break :blk null;
+        const lbox = list_box orelse break :blk null;
+        break :blk .{ .x = area.x, .y = lbox.y, .width = area.width, .height = lbox.height };
+    } else list_box;
     const view_rows_f: f32 = @floatFromInt(options.rows);
     const content_rows_f: f32 = view_rows_f + @as(f32, @floatFromInt(max_offset));
     if (ctx.metrics.unit == .pixel and max_offset > 0) {
-        if (list_box) |box| {
+        if (drag_box) |box| {
             var vbar: VerticalBar = .{
                 .offset = @floatFromInt(scroll.offset),
                 .view_height = view_rows_f,
@@ -362,6 +401,12 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     const rows: f32 = @floatFromInt(options.rows);
     const gap: f32 = @floatFromInt(ctx.metrics.space(options.gap));
     const has_vbar = ctx.metrics.unit == .pixel and max_offset > 0;
+    const inline_vbar = has_vbar and options.vbar_area == .none;
+    const vbar_state: VerticalBar = .{
+        .offset = @floatFromInt(scroll.offset),
+        .view_height = view_rows_f,
+        .content_height = content_rows_f,
+    };
     try element.box_open_exact(ctx, id, .{
         .tag = options.tag,
         .direction = .column,
@@ -371,15 +416,17 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .clip_x = true,
         .clip_y = true,
     }, .{
-        .right = if (has_vbar) VerticalBar.gutter_px(ctx) else null,
+        .right = if (inline_vbar) VerticalBar.gutter_px(ctx) else null,
     });
-    if (has_vbar) {
+    ctx.record_scroll(.{
+        .id = id,
+        .wheel_id = wheel_id,
+        .can_up = scroll.offset > 0,
+        .can_down = scroll.offset < max_offset,
+    });
+    if (inline_vbar) {
         if (list_box) |box| {
-            try VerticalBar.draw(ctx, try ctx.make_id(VBAR_SRC, .none), "", box, .{
-                .offset = @floatFromInt(scroll.offset),
-                .view_height = view_rows_f,
-                .content_height = content_rows_f,
-            });
+            try VerticalBar.draw(ctx, try ctx.make_id(VBAR_SRC, .none), "", box, vbar_state);
         } else ctx.refresh(src);
     }
     return .{
@@ -387,11 +434,36 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .first = scroll.offset,
         .end = @min(count, scroll.offset + options.rows),
         .sideways = sideways,
+        .vbar = if (has_vbar) vbar_state else .{},
     };
 }
 
 pub fn scroll_list_end(ctx: *Context) void {
     ctx.close();
+}
+
+/// Draw the vertical scrollbar of a list opened with `.vbar_area = area_id` on `area_id`'s right
+/// edge. Call inside `area_id` after `scroll_list_end`.
+pub fn scroll_list_draw_vbar(ctx: *Context, window: Window, area_id: Id) Error!void {
+    if (ctx.metrics.unit != .pixel or !window.vbar.needs_scrollbar()) return;
+    const area_box = ctx.box_of(area_id) orelse {
+        ctx.refresh(@src());
+        return;
+    };
+    const list_box = ctx.box_of(window.id) orelse {
+        ctx.refresh(@src());
+        return;
+    };
+    const vbar_id = id_file.make(window.id, VBAR_SRC, .none);
+    try VerticalBar.draw_in(
+        ctx,
+        vbar_id,
+        "",
+        area_box,
+        list_box.y - area_box.y,
+        list_box.height,
+        window.vbar,
+    );
 }
 
 test "ymui scroll: fractional wheel deltas add up to rows and a huge delta clamps" {

@@ -896,7 +896,10 @@ pub const AskCard = struct {
                 .tag = "ask_q",
                 .width = .{ .fixed = width },
                 .height = .{ .fixed = q_h },
-                .content_size = .{ .width = width, .height = q_full },
+                .content_size = .{
+                    .width = @max(1, width - ymui.ScrollArea.bar_thickness(ctx)),
+                    .height = q_full,
+                },
             });
             _ = try ymui.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",

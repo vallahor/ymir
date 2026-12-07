@@ -123,18 +123,30 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
             state.remainder = 0;
         }
     };
+    const max_offset: f32 = @max(0, content_height - view_height);
+    state.offset = std.math.clamp(state.offset, 0, max_offset);
     if (options.scrolls) if (ctx.target_of(viewport)) |target| for (ctx.frame_events()) |*event| {
         const wheel = switch (event.data) {
             .wheel => |wheel| wheel,
             else => continue,
         };
         if (event.handled or ctx.match(event, target, @src()) != .yes) continue;
-        ctx.handle(event, src);
         const down, _ = scroll.wheel_axes(wheel);
+        if (down == 0 or !std.math.isFinite(down)) continue;
+        if (ctx.wheel_claimed_by_child(event, viewport, down, 0)) continue;
+        if (max_offset <= 0 or (down < 0 and state.offset <= 0) or
+            (down > 0 and state.offset >= max_offset))
+        {
+            state.remainder = 0;
+            continue;
+        }
+        ctx.handle(event, src);
         const rows = scroll.wheel_rows(&state.remainder, down);
         // Settings has a continuous page in the GUI. Keep the row step for cell layouts.
         const lines = if (m.unit == .pixel) 1 else WHEEL_LINES;
-        state.offset += @as(f32, @floatFromInt(rows)) * lines * m.line;
+        const next = state.offset + @as(f32, @floatFromInt(rows)) * lines * m.line;
+        state.offset = std.math.clamp(next, 0, max_offset);
+        if (state.offset != next) state.remainder = 0;
     };
     if (options.reveal) |row_id| {
         if (ctx.box_of(row_id)) |row| if (content_box) |page| {
@@ -145,7 +157,7 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         };
     }
     const margin = m.px_u16(24, 1);
-    state.offset = std.math.clamp(state.offset, 0, @max(0, content_height - view_height));
+    state.offset = std.math.clamp(state.offset, 0, max_offset);
     const vbar: scroll.VerticalBar = .{
         .offset = state.offset,
         .view_height = view_height,
@@ -164,6 +176,14 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         // No clip on x: Clay would size the grow column to the unwrapped text.
         .clip_y = options.scrolls,
     }, .{ .left = margin, .right = right_margin, .offset_y = -state.offset });
+    if (options.scrolls) {
+        ctx.record_scroll(.{
+            .id = viewport,
+            .wheel_id = viewport,
+            .can_up = state.offset > 0,
+            .can_down = state.offset < max_offset,
+        });
+    }
     errdefer ctx.close();
     if (options.scrolls) if (view) |box| {
         try scroll.VerticalBar.draw(ctx, try ctx.make_id(bar_src(), .none), "page_vbar", box, vbar);
