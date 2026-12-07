@@ -61,16 +61,20 @@ pub fn literal_calls_from(
         const node = ast.full(@intCast(index));
         const callee = callee_name(ast, node.a) orelse continue;
         const args = ast.span_ids(node.list);
-        if (args.len != 1) continue;
-        if (ast.nodes.items(.kind)[args[0]] != .table) continue;
-        var json: std.Io.Writer.Allocating = .init(arena);
-        const literal = write_literal(ast, arena, &json.writer, args[0], 0) catch |err|
-            switch (err) {
-                error.LiteralDepthLimit => continue,
-                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-            };
-        if (!literal) continue;
-        var args_json = json.written();
+        const literal_json: ?[]const u8 = blk: {
+            if (args.len != 1 or ast.nodes.items(.kind)[args[0]] != .table) break :blk null;
+            var json: std.Io.Writer.Allocating = .init(arena);
+            const literal = write_literal(ast, arena, &json.writer, args[0], 0) catch |err|
+                switch (err) {
+                    error.LiteralDepthLimit => break :blk null,
+                    error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+                };
+            if (!literal) break :blk null;
+            break :blk json.written();
+        };
+        // Non-literal args on fail-closed helpers (subagent.cleanup) emit "{}" so
+        // destructive actions are still checked before the script runs.
+        var args_json = literal_json orelse if (callee.fail_closed_args) "{}" else continue;
         if (callee.injected_role) |role| {
             var parsed = std.json.parseFromSliceLeaky(
                 std.json.Value,
@@ -118,6 +122,8 @@ pub const Callee = struct {
     injected_role: ?[]const u8 = null,
     /// `workflow.<verb>`: the action the helper sends in its arguments.
     injected_action: ?WorkflowVerb = null,
+    /// Emit `{}` when arguments are non-literal so destructive defaults fail closed.
+    fail_closed_args: bool = false,
 };
 
 const TableKind = enum { tools, subagent, agent, workflow };
@@ -154,7 +160,11 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     break :blk switch (verb) {
                         .cancel => .{ .name = "subagent_cancel", .native = false },
                         .handoff => .{ .name = "subagent_handoff", .native = false },
-                        .cleanup => .{ .name = "subagent_cleanup", .native = false },
+                        .cleanup => .{
+                            .name = "subagent_cleanup",
+                            .native = false,
+                            .fail_closed_args = true,
+                        },
                         else => return null,
                     };
                 },
@@ -294,9 +304,11 @@ fn concat_text(
 /// Helpers that make no policy action of their own; the rest map to a tool.
 const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent", "subagent" },
+    .{ "subagent_cancel", "subagent_cancel" },
+    .{ "subagent_handoff", "subagent_handoff" },
+    .{ "subagent_cleanup", "subagent_cleanup" },
     .{ "plan", "plan" },
     .{ "msg", "msg" },
-    .{ "worker", "worker" },
     .{ "consult", "consult" },
     .{ "done", "done" },
     .{ "decision", "decision" },
@@ -953,4 +965,157 @@ test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write an
     for (result.refused) |refused| try testing.expectEqualStrings("workflow", refused.call.tool);
     try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
     try testing.expect(std.mem.find(u8, result.text, "deny spawn workflow *") != null);
+}
+
+test "policy_prerun: subagent cancel, handoff and cleanup refuse before write" {
+    const StubRuns = struct {
+        fn caller_model(_: ?*anyopaque, _: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+            return "p/caller";
+        }
+        fn worktree_default(_: ?*anyopaque, _: std.mem.Allocator) error{OutOfMemory}!bool {
+            return false;
+        }
+        fn run(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            name: []const u8,
+        ) error{OutOfMemory}!?check_module.RunFacts {
+            if (std.mem.eql(u8, name, "yw_ended")) return .{
+                .id = "yw_ended",
+                .role = .reviewer,
+                .model = "p/claude-opus-4",
+                .worktree = true,
+                .state = .done,
+                .child = true,
+            };
+            return null;
+        }
+        const vtable: check_module.Runs.VTable = .{
+            .caller_model = caller_model,
+            .worktree_default = worktree_default,
+            .run = run,
+        };
+        fn runs() check_module.Runs {
+            return .{ .vtable = &vtable };
+        }
+    };
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\tools.write{path="a.txt", content="b"}
+        \\subagent.cancel{id="yw_1"}
+        \\subagent.handoff{id="yw_ended", restart=true}
+        \\subagent.handoff{id="yw_ended", model="p/claude-opus-4"}
+        \\subagent.cleanup{ids={"yw_ended"}}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 5), calls.len);
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"signal *\"}," ++
+            "{\"deny\":\"spawn * model=*opus*\"}," ++
+            "{\"deny\":\"git worktree.remove\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result = try prerun(
+        arena.allocator(),
+        testing.io,
+        &policy,
+        calls,
+        .main,
+        .{},
+        .{},
+        StubRuns.runs(),
+        "c1",
+        null,
+    );
+    try testing.expectEqual(@as(usize, 4), result.refused.len);
+    try testing.expectEqualStrings("subagent_cancel", result.refused[0].call.tool);
+    try testing.expectEqualStrings("subagent_handoff", result.refused[1].call.tool);
+    try testing.expectEqualStrings("subagent_handoff", result.refused[2].call.tool);
+    try testing.expectEqualStrings("subagent_cleanup", result.refused[3].call.tool);
+    try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
+    try testing.expect(std.mem.find(u8, result.text, "deny signal *") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn * model=*opus*") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny git worktree.remove") != null);
+}
+
+test "policy_prerun: subagent.cleanup allows literal dry=true and fails closed on non-literal dry" {
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"git worktree.remove\"},{\"deny\":\"git branch.delete\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+
+    // Literal dry=true previews and emits no destructive actions.
+    {
+        var parser: Parser = undefined;
+        parser.init(testing.allocator);
+        defer parser.deinit();
+        const source =
+            \\tools.write{path="a.txt", content="b"}
+            \\subagent.cleanup{ids={"yw_a"}, dry=true}
+        ;
+        try testing.expect(try parser.parse(source, .{}));
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const calls = try literal_calls(arena.allocator(), &parser.ast);
+        const result = try prerun(
+            arena.allocator(),
+            testing.io,
+            &policy,
+            calls,
+            .main,
+            .{},
+            .{},
+            .{},
+            "c1",
+            null,
+        );
+        try testing.expectEqual(@as(usize, 0), result.refused.len);
+        try testing.expectEqualStrings("", result.text);
+    }
+
+    // Non-literal dry=flag or non-table argument fails closed in prerun before earlier write.
+    const non_literal_sources = [_][]const u8{
+        \\tools.write{path="a.txt", content="b"}
+        \\subagent.cleanup{ids={"yw_a"}, dry=flag}
+        ,
+        \\tools.write{path="a.txt", content="b"}
+        \\local opts = {ids={"yw_a"}, dry=true}
+        \\subagent.cleanup(opts)
+        ,
+    };
+    for (non_literal_sources) |source| {
+        var parser: Parser = undefined;
+        parser.init(testing.allocator);
+        defer parser.deinit();
+        try testing.expect(try parser.parse(source, .{}));
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const calls = try literal_calls(arena.allocator(), &parser.ast);
+        const result = try prerun(
+            arena.allocator(),
+            testing.io,
+            &policy,
+            calls,
+            .main,
+            .{},
+            .{},
+            .{},
+            "c1",
+            null,
+        );
+        try testing.expectEqual(@as(usize, 1), result.refused.len);
+        try testing.expectEqualStrings("subagent_cleanup", result.refused[0].call.tool);
+        try testing.expectEqualStrings("{}", result.refused[0].call.args);
+        try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
+        try testing.expect(std.mem.find(u8, result.text, "deny git worktree.remove") != null);
+    }
 }

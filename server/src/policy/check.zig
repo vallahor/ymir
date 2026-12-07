@@ -435,7 +435,7 @@ fn coordination_actions(
             try out.append(arena, .{ .kind = .signal, .target = id });
         },
         .subagent_handoff => {
-            const id = string_member(document, "id") orelse "";
+            const id = trimmed(string_member(document, "id")) orelse "";
             const restart = if (document.find(ROOT, "restart")) |node| switch (document.tag(node)) {
                 .true => true,
                 .string => document.string(node).len > 0,
@@ -4254,6 +4254,17 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             .args = "{\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
             .deny = false,
         },
+        // Whitespace-padded id trims identically to coordination.zig before DB lookup.
+        .{
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\" yw_r \",\"restart\":true,\"text\":\"go\"}",
+            .deny = true,
+        },
+        .{
+            .tool = "subagent_handoff",
+            .args = "{\"id\":\"\\tyw_s\\n\",\"model\":\"p/claude-opus-4\"}",
+            .deny = true,
+        },
     };
     for (refused) |case| {
         const call: Call = .{ .tool = case.tool, .args = case.args, .runs = runs };
@@ -4263,6 +4274,27 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             try testing.expect(std.mem.find(u8, outcome.text, "spawn * model=*opus*") != null);
         }
     }
+    // Whitespace-padded id on restart also enforces role and worktree deny rules.
+    var deny_role_wt = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn reviewer *\"},{\"deny\":\"spawn * worktree=yes\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer deny_role_wt.deinit();
+    const padded_actions = try actions_text(
+        arena,
+        &open,
+        runs,
+        "subagent_handoff",
+        "{\"id\":\" yw_r \",\"restart\":true}",
+    );
+    try testing.expectEqualStrings(reviewer, padded_actions);
+    const padded_outcome = try check(arena, &deny_role_wt, .{
+        .tool = "subagent_handoff",
+        .args = "{\"id\":\" yw_r \",\"restart\":true}",
+        .runs = runs,
+    }, .main, .{}, .{});
+    try testing.expectEqual(action.Decision.deny, padded_outcome.decision);
 }
 
 test "worker confinement: refuse an unresolved dangling chain" {

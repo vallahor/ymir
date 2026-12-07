@@ -3177,6 +3177,30 @@ fn subagent_handoff(
     if (args.give) |target| {
         return coordination.give_worker(arena, id, target);
     }
+    // Enforce restart route and direct-parent ownership before any .model mutation.
+    var restart_target: ?[]const u8 = null;
+    if (restart_on) {
+        coordination.coordinator.may_call(arena, .child_resume) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused => return .{
+                .text = coordination.coordinator.last_refusal,
+                .failed = true,
+            },
+        };
+        const found = coordination.run_state(arena, id) catch |err|
+            return failed(arena, "subagent.handoff", err);
+        if (found.state == null) return refused(
+            arena,
+            "no worker {s}",
+            .{try link_module.quote_alloc(arena, id)},
+        );
+        if (!(coordination.is_child(found.id) catch |err|
+            return failed(arena, "subagent.handoff", err)))
+        {
+            return refused(arena, "subagent.handoff: {s} is not a run you started", .{found.id});
+        }
+        restart_target = found.id;
+    }
     if (args.model != null or args.effort != null) {
         const Thinking = @import("../agent/thinking.zig").Level;
         switch (coordination.coordinator.caller.role) {
@@ -3203,12 +3227,19 @@ fn subagent_handoff(
             .text = "subagent.handoff: give model, effort or both",
             .failed = true,
         };
-        const found = coordination.run_state(arena, id) catch |err|
-            return failed(arena, "subagent.handoff", err);
-        if (found.state == null) return refused(arena, "subagent.handoff: no subagent {s}", .{id});
+        const target_id = restart_target orelse blk: {
+            const found = coordination.run_state(arena, id) catch |err|
+                return failed(arena, "subagent.handoff", err);
+            if (found.state == null) return refused(
+                arena,
+                "subagent.handoff: no subagent {s}",
+                .{id},
+            );
+            break :blk found.id;
+        };
         const reply = request(coordination, arena, .{
             .kind = .model,
-            .id = found.id,
+            .id = target_id,
             .model = model,
             .thinking = level,
         }) catch |err| switch (err) {
@@ -3235,26 +3266,7 @@ fn subagent_handoff(
             return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
         }
     }
-    if (restart_on) {
-        coordination.coordinator.may_call(arena, .child_resume) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Refused => return .{
-                .text = coordination.coordinator.last_refusal,
-                .failed = true,
-            },
-        };
-        const found = coordination.run_state(arena, id) catch |err|
-            return failed(arena, "subagent.handoff", err);
-        if (found.state == null) return refused(
-            arena,
-            "no worker {s}",
-            .{try link_module.quote_alloc(arena, id)},
-        );
-        if (!(coordination.is_child(found.id) catch |err|
-            return failed(arena, "subagent.handoff", err)))
-        {
-            return refused(arena, "subagent.handoff: {s} is not a run you started", .{found.id});
-        }
+    if (restart_target) |target_id| {
         const resume_text = if (args.text.len > 0)
             args.text
         else if (args.restart == .string)
@@ -3263,7 +3275,7 @@ fn subagent_handoff(
             "";
         const reply = request(coordination, arena, .{
             .kind = .@"resume",
-            .id = found.id,
+            .id = target_id,
             .text = resume_text,
         }) catch |err| switch (err) {
             error.NoReply => return .{
@@ -3273,7 +3285,7 @@ fn subagent_handoff(
             else => return failed(arena, "subagent.handoff", err),
         };
         if (!reply.ok) return refused(arena, "subagent.handoff: {s}", .{reply.@"error"});
-        const text = try arena.print("Done: resume {s}.", .{found.id});
+        const text = try arena.print("Done: resume {s}.", .{target_id});
         return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (args.name) |given| {
@@ -3364,36 +3376,6 @@ fn subagent_cleanup(
         .failed = !reply.ok,
     };
     return .{ .text = reply.@"error", .failed = true };
-}
-
-/// worker{action="cleanup", id}: the parent approves the removal of an ended run's tree; the
-/// host's scheduler checks that the run waits for its cleanup and removes the tree.
-fn cleanup_worker(
-    coordination: *Coordination,
-    arena: Allocator,
-    id: []const u8,
-) Allocator.Error!catalog_module.Result {
-    if (id.len == 0) return refused(arena, "worker cleanup: id is required", .{});
-    const found = coordination.run_state(arena, id) catch |err|
-        return failed(arena, "worker cleanup", err);
-    if (found.state == null) return refused(
-        arena,
-        "no worker {s}",
-        .{try link_module.quote_alloc(arena, id)},
-    );
-    const reply = request(coordination, arena, .{
-        .kind = .cleanup,
-        .id = found.id,
-        .how = .approve,
-    }) catch |err| switch (err) {
-        error.NoReply => return .{
-            .text = "worker: the session host's worker scheduler did not answer",
-            .failed = true,
-        },
-        else => return failed(arena, "worker cleanup", err),
-    };
-    if (!reply.ok) return refused(arena, "worker cleanup: {s}", .{reply.@"error"});
-    return .{ .text = try arena.print("Done: cleanup {s}.", .{found.id}) };
 }
 
 /// worker{action="purge", dry?}: the maintenance of ended runs; the host's scheduler counts
@@ -23088,6 +23070,7 @@ test "runner coordination: S6 subagent.handoff reads packet and enforces C14 lim
         .specialist,
         .consultant,
         .oracle,
+        .workflow,
     };
     for (non_main_roles) |role| {
         var clock: clock_module.FakeClock = .{ .wall = 5_000 };
@@ -23193,4 +23176,114 @@ test "runner coordination: S6 subagent.cleanup dry=true lists and expect mismatc
         "expect=2, but 1 would go: nothing deleted.\n",
     ));
     try std.Io.Dir.cwd().access(io, tree, .{});
+}
+
+test "runner coordination: refused subagent.handoff restart+model does not mutate model" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // Case 1: main targets a grandchild with restart=true and model=... -> refused before .model.
+    {
+        var clock: clock_module.FakeClock = .{ .wall = 5_000 };
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "sup:s_refuse", .session = "s_refuse", .cwd = "/p", .role = .main },
+        });
+        defer coordination.deinit();
+
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_orch",
+            .parent = "sup:s_refuse",
+            .role = .orchestrator,
+            .model = "p/sonnet",
+            .state = .running,
+            .created_ms = 1_000,
+        }, "s_refuse", null);
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_grand",
+            .parent = "yw_orch",
+            .role = .worker,
+            .model = "p/sonnet",
+            .state = .done,
+            .created_ms = 2_000,
+            .ended_ms = 3_000,
+        }, "s_refuse", null);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const res = try Coordination.helper_call(
+            &coordination,
+            arena,
+            .subagent_handoff,
+            "{\"id\":\"yw_grand\",\"model\":\"p/opus\",\"restart\":true}",
+            &stop,
+        );
+        try testing.expect(res.failed);
+        try testing.expectEqualStrings(
+            "subagent.handoff: yw_grand is not a run you started",
+            res.text,
+        );
+
+        var req_st = try coordination.db.prepare("SELECT count(*) FROM request");
+        defer req_st.finalize();
+        try testing.expect(try req_st.step());
+        try testing.expectEqual(@as(i64, 0), req_st.column_int(0));
+
+        var run_st = try coordination.db.prepare("SELECT data FROM run WHERE id = 'yw_grand'");
+        defer run_st.finalize();
+        try testing.expect(try run_st.step());
+        const stored = try run_module.Run.decode(arena, run_st.column_text(0));
+        try testing.expectEqualStrings("p/sonnet", stored.model);
+    }
+
+    // Case 2: role refused by .child_resume route (reviewer) refuses before .model.
+    {
+        var clock: clock_module.FakeClock = .{ .wall = 5_000 };
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "yw_rev", .session = "s_rev", .cwd = "/p", .role = .reviewer },
+        });
+        defer coordination.deinit();
+
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_child",
+            .parent = "yw_rev",
+            .role = .worker,
+            .model = "p/sonnet",
+            .state = .done,
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        }, "s_rev", null);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const res = try Coordination.helper_call(
+            &coordination,
+            arena,
+            .subagent_handoff,
+            "{\"id\":\"yw_child\",\"model\":\"p/opus\",\"restart\":true}",
+            &stop,
+        );
+        try testing.expect(res.failed);
+
+        var req_st = try coordination.db.prepare("SELECT count(*) FROM request");
+        defer req_st.finalize();
+        try testing.expect(try req_st.step());
+        try testing.expectEqual(@as(i64, 0), req_st.column_int(0));
+
+        var run_st = try coordination.db.prepare("SELECT data FROM run WHERE id = 'yw_child'");
+        defer run_st.finalize();
+        try testing.expect(try run_st.step());
+        const stored = try run_module.Run.decode(arena, run_st.column_text(0));
+        try testing.expectEqualStrings("p/sonnet", stored.model);
+    }
 }

@@ -1160,9 +1160,9 @@ test "policy_prerun: a helper call is checked by the helper it is, whatever its 
             .with_action = "{\"action\":\"show\",\"step\":2}",
         },
         .{
-            .name = "worker",
-            .plain = "{\"id\":\"yw_a\",\"cancel\":true}",
-            .with_action = "{\"action\":\"status\",\"id\":\"yw_a\",\"cancel\":true}",
+            .name = "subagent_cancel",
+            .plain = "{\"id\":\"yw_a\"}",
+            .with_action = "{\"action\":\"status\",\"id\":\"yw_a\"}",
         },
     };
     for (pairs) |pair| {
