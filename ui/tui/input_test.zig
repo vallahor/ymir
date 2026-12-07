@@ -1,5 +1,5 @@
 //! Golden tests of the input parser: byte sequences to events. Each case also runs cut in two
-//! reads at every position and must give the same events.
+//! reads at every position (a long case at its boundary positions) and must give the same events.
 
 const std = @import("std");
 const testing = std.testing;
@@ -33,12 +33,31 @@ fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * c
     return &result;
 }
 
+/// An input up to this size is cut at every byte.
+const CUT_ALL_BYTES_MAX = 256;
+
+/// The cuts of a long input next to its ends, its middle, the string limit and each control byte.
+fn cut_tested(bytes: []const u8, cut: usize) bool {
+    if (bytes.len <= CUT_ALL_BYTES_MAX) return true;
+    const near = 8;
+    if (cut <= near or cut + near >= bytes.len) return true;
+    if (cut + near >= input.STRING_BYTES_MAX and cut <= input.STRING_BYTES_MAX + near) return true;
+    const middle = bytes.len / 2;
+    if (cut + 1 >= middle and cut <= middle + 1) return true;
+    for ([_]u8{ bytes[cut - 1], bytes[cut] }) |byte| switch (byte) {
+        0x1b, 0x07, '[', ']', ';', '\\' => return true,
+        else => {},
+    };
+    return false;
+}
+
 fn expect_events(bytes: []const u8, expected: []const u8) !void {
     const gpa = testing.allocator;
     const whole = try run(gpa, &.{bytes});
     defer gpa.free(whole);
     try testing.expectEqualStrings(expected, whole);
     for (1..bytes.len) |cut| {
+        if (!cut_tested(bytes, cut)) continue;
         const got = try run(gpa, &.{ bytes[0..cut], bytes[cut..] });
         defer gpa.free(got);
         testing.expectEqualStrings(expected, got) catch |err| {

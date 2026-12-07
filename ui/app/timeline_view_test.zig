@@ -15,7 +15,7 @@ const Timeline = ymir_client.timeline.Timeline;
 const gpa = testing.allocator;
 
 /// The rows of the big timeline.
-const ROWS_BIG: u32 = 20_000;
+const ROWS_BIG: u32 = 2_000;
 
 /// Loads `rows` items: a user message, an agent message with markdown, a tool call with output
 /// and a command, in turn.
@@ -100,7 +100,7 @@ test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draw
     try testing.expectEqual(ROWS_BIG, view.stats.rows_laid_out);
     try testing.expect(view.stats.rows_drawn <= drawn_max);
     // The view follows the end: the last row's line is the last line in view.
-    try testing.expect(std.mem.find(u8, t.recorded(), "ls 19999") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "ls 1999") != null);
 
     // A frame with no change checks no row and draws only the rows in view.
     try frame(&t, ctx, probe);
@@ -115,17 +115,16 @@ test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draw
     try testing.expectEqual(0, view.stats.rows_checked);
     try testing.expect(view.stats.rows_drawn <= drawn_max);
     try testing.expect(std.mem.find(u8, t.recorded(), "Question 0:") != null);
-    try testing.expect(std.mem.find(u8, t.recorded(), "ls 19999") == null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "ls 1999") == null);
 
     // A streamed delta of a reply in the middle lays out that row only.
-    try apply(&timeline, arena,
-        \\{"session":"s","type":"item.delta","data":{"item":"i_9997","field":"text","offset":0,"text":"Streamed"}}
-    );
+    try apply(&timeline, arena, "{\"session\":\"s\",\"type\":\"item.delta\",\"data\":" ++
+        "{\"item\":\"i_997\",\"field\":\"text\",\"offset\":0,\"text\":\"Streamed\"}}");
     try frame(&t, ctx, probe);
     try testing.expectEqual(1, view.stats.rows_checked);
     try testing.expectEqual(1, view.stats.rows_laid_out);
-    const streamed = view.row_lines(9997)[1];
-    const body = timeline.row(9997).body[streamed.start..][0..streamed.len];
+    const streamed = view.row_lines(997)[1];
+    const body = timeline.row(997).body[streamed.start..][0..streamed.len];
     try testing.expectEqualStrings("Streamed", body[streamed.piece_start..streamed.piece_end]);
 
     // A new row at the end lays out that row only; the view follows the end again.

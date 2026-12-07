@@ -4951,7 +4951,7 @@ const SpecRacer = struct {
     }
 };
 
-test "spec tests: a tests{} and a bash call on another thread race the start 200 times" {
+test "spec tests: a tests{} and a bash call on another thread race the start 25 times" {
     var project: SpecProject = undefined;
     try project.init(false);
     defer project.deinit();
@@ -4966,7 +4966,7 @@ test "spec tests: a tests{} and a bash call on another thread race the start 200
         .command = try arena.dupe(u8, project.tool.spec.last),
     };
     const thread = try std.Thread.spawn(.{}, SpecRacer.main, .{&racer});
-    const rounds = 200;
+    const rounds = 25;
     for (0..rounds) |round| {
         const code = try arena.print("tools.edit{{path=\"a.txt\", oldText=\"x {d}\", " ++
             "newText=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });

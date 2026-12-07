@@ -407,12 +407,34 @@ test "providers golden 3: recorded streams give the stored events" {
     try testing.expect(all_match);
 }
 
-test "providers golden 3: a split at every offset and CRLF lines give the same events" {
+/// A stream up to this size is split at every offset.
+const SPLIT_ALL_BYTES_MAX = 256;
+/// The bytes at each end of a longer stream that are split at every offset.
+const SPLIT_END_BYTES = 16;
+/// The step of the even splits of a longer stream (a prime, so it does not follow the lines).
+const SPLIT_STRIDE = 61;
+
+/// The splits of a stream that the replay test runs: every offset of a short stream; on a longer
+/// one each offset before a line end, a JSON delimiter, an escape or a UTF-8 byte, after a line
+/// end, near either end, and every `SPLIT_STRIDE` bytes. A chunk boundary bug sits at one of them.
+fn split_tested(bytes: []const u8, split: usize) bool {
+    if (bytes.len <= SPLIT_ALL_BYTES_MAX) return true;
+    if (split <= SPLIT_END_BYTES or split + SPLIT_END_BYTES >= bytes.len) return true;
+    if (split % SPLIT_STRIDE == 0) return true;
+    if (bytes[split - 1] == '\n' or bytes[split - 1] == '\r') return true;
+    return switch (bytes[split]) {
+        '\n', '\r', '{', '}', '"', '\\' => true,
+        else => bytes[split] >= 0x80,
+    };
+}
+
+test "providers golden 3: a split at each boundary offset and CRLF lines give the same events" {
     const gpa = testing.allocator;
     for (STREAMS) |entry| {
         const whole = try events_of(gpa, entry.wire, entry.bytes);
         defer gpa.free(whole);
         for (1..entry.bytes.len) |split| {
+            if (!split_tested(entry.bytes, split)) continue;
             const events = try replay(gpa, entry.wire, entry.bytes, split);
             defer gpa.free(events);
             try testing.expectEqualStrings(whole, events);

@@ -29,6 +29,12 @@ const Rule = enum {
     text_compare,
     /// T3: `orelse unreachable` in a `_test.zig` file.
     orelse_unreachable,
+    /// docs/testing.md: `builtin.is_test` or a test-only name (`_for_test`, `_test_only`,
+    /// `ForTest`, `TestOnly`) outside `_test.zig` files.
+    test_only_seam,
+    /// docs/testing.md: a `test "..."` declaration in a source file over `FILE_LINES_MAX` lines;
+    /// new tests go in a sibling `_test.zig` file.
+    inline_test_large_file,
 
     fn level(rule: Rule) Level {
         return switch (rule) {
@@ -38,6 +44,8 @@ const Rule = enum {
             .error_set_inferred,
             .text_compare,
             .orelse_unreachable,
+            .test_only_seam,
+            .inline_test_large_file,
             => .review,
         };
     }
@@ -47,6 +55,8 @@ const Hits = std.EnumSet(Rule);
 const Counts = std.enums.EnumArray(Rule, u32);
 
 const LINE_BYTES_MAX = 100;
+/// The lines of a source file above which a new inline test is a review hit.
+const FILE_LINES_MAX = 2000;
 /// The bytes of one line that the token scan reads; a longer line is cut there.
 const SCAN_BYTES_MAX = 4096;
 const DIFF_BYTES_MAX = 64 * 1024 * 1024;
@@ -76,8 +86,11 @@ fn scan_line(line: []const u8) Hits {
         switch (token.tag) {
             .eof => break,
             .keyword_anytype => hits.insert(.any_type),
-            // `anyerror` is a primitive type name, not a keyword.
-            .identifier => if (std.mem.eql(u8, text, "anyerror")) hits.insert(.any_error),
+            .identifier => {
+                // `anyerror` is a primitive type name, not a keyword.
+                if (std.mem.eql(u8, text, "anyerror")) hits.insert(.any_error);
+                if (is_test_only_name(text, before[1])) hits.insert(.test_only_seam);
+            },
             .keyword_pub => public = true,
             .keyword_fn => public_function = public,
             .bang => if (public_function and before[1] == .r_paren) {
@@ -97,13 +110,25 @@ fn scan_line(line: []const u8) Hits {
                 depth -|= 1;
                 if (compare_depth == depth) compare_depth = null;
             },
-            .string_literal => if (compare_depth != null) hits.insert(.text_compare),
+            .string_literal => {
+                if (compare_depth != null) hits.insert(.text_compare);
+                if (before[1] == .keyword_test) hits.insert(.inline_test_large_file);
+            },
             else => {},
         }
         before_is_eql = token.tag == .identifier and std.mem.eql(u8, text, "eql");
         before = .{ before[1], token.tag };
     }
     return hits;
+}
+
+/// `builtin.is_test` (read as `.is_test`) or a name that marks a test-only seam.
+fn is_test_only_name(text: []const u8, before: Tag) bool {
+    if (before == .period and std.mem.eql(u8, text, "is_test")) return true;
+    if (std.mem.endsWith(u8, text, "_for_test")) return true;
+    if (std.mem.endsWith(u8, text, "_test_only")) return true;
+    if (std.mem.find(u8, text, "ForTest") != null) return true;
+    return std.mem.find(u8, text, "TestOnly") != null;
 }
 
 const Report = struct {
@@ -114,6 +139,8 @@ const Report = struct {
         report: *Report,
         out: ?*std.Io.Writer,
         path: []const u8,
+        /// The lines of the whole file; 0 when unknown.
+        file_lines: u32,
         number: u32,
         line: []const u8,
     ) std.Io.Writer.Error!void {
@@ -122,6 +149,9 @@ const Report = struct {
         // A test compares fixture text, and T3 is a rule for test code only.
         const in_test = std.mem.endsWith(u8, path, "_test.zig");
         found.remove(if (in_test) .text_compare else .orelse_unreachable);
+        // A test file is the place of test seams and tests.
+        if (in_test) found.remove(.test_only_seam);
+        if (in_test or file_lines <= FILE_LINES_MAX) found.remove(.inline_test_large_file);
         var hits = found.iterator();
         while (hits.next()) |rule| {
             report.counts.getPtr(rule).* += 1;
@@ -159,13 +189,40 @@ fn hunk_start(line: []const u8) error{BadDiff}!u32 {
     return std.fmt.parseUnsigned(u32, rest[0..end], 10) catch return error.BadDiff;
 }
 
+/// The lines of a file: its newlines, plus one for a last line with no newline.
+fn line_count(source: []const u8) u32 {
+    const newlines: u32 = @intCast(std.mem.countScalar(u8, source, '\n'));
+    const open_end = source.len != 0 and source[source.len - 1] != '\n';
+    return newlines + @intFromBool(open_end);
+}
+
+/// The lines of the file at `path` under the current folder; 0 for a missing file.
+fn file_line_count(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u32 {
+    const source = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        gpa,
+        .limited(SOURCE_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => |rest| return rest,
+    };
+    defer gpa.free(source);
+    return line_count(source);
+}
+
+/// Where `scan_diff` reads the line counts of the changed files; null gives 0 lines.
+const Files = struct { gpa: std.mem.Allocator, io: std.Io };
+
 /// Reads a `git diff -U0` text: each added line of a Zig file goes to the report.
 fn scan_diff(
     report: *Report,
     out: *std.Io.Writer,
     diff: []const u8,
-) (error{BadDiff} || std.Io.Writer.Error)!void {
+    files: ?Files,
+) !void {
     var path: ?[]const u8 = null;
+    var file_lines: u32 = 0;
     var number: u32 = 0;
     var old_header = false;
     var lines = std.mem.splitScalar(u8, diff, '\n');
@@ -177,12 +234,16 @@ fn scan_diff(
             const prefix = "+++ b/";
             path = if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else null;
             number = 0;
+            file_lines = 0;
+            if (files) |source| if (path) |name| if (is_zig(name)) {
+                file_lines = try file_line_count(source.gpa, source.io, name);
+            };
         } else if (std.mem.startsWith(u8, line, "@@ ")) {
             number = try hunk_start(line);
         } else if (line.len != 0 and line[0] == '+') {
             if (number == 0) return error.BadDiff;
             if (path) |name| {
-                if (is_zig(name)) try report.add(out, name, number, line[1..]);
+                if (is_zig(name)) try report.add(out, name, file_lines, number, line[1..]);
             }
             number += 1;
         }
@@ -229,10 +290,12 @@ fn scan_tree(report: *Report, init: std.process.Init, root: []const u8) !void {
             .limited(SOURCE_BYTES_MAX),
         );
         defer init.gpa.free(source);
+        const file_lines = line_count(source);
         var number: u32 = 1;
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |line| : (number += 1) {
-            try report.add(null, entry.path, number, std.mem.trimEnd(u8, line, "\r"));
+            const text = std.mem.trimEnd(u8, line, "\r");
+            try report.add(null, entry.path, file_lines, number, text);
         }
     } else return error.TooManyEntries;
 }
@@ -257,7 +320,7 @@ fn run(init: std.process.Init) !u8 {
     } else if (args.len == 2 and args[1].len != 0 and args[1][0] != '-') {
         const diff = try git_diff(init, args[1]);
         defer init.gpa.free(diff);
-        try scan_diff(&report, out, diff);
+        try scan_diff(&report, out, diff, .{ .gpa = init.gpa, .io = init.io });
         const texts = try text_detect.detect_text_changes(
             init.arena.allocator(),
             init.gpa,
@@ -349,7 +412,7 @@ test "diff lint: a diff reports added Zig lines with their new line numbers" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var report: Report = .{};
-    try scan_diff(&report, &out.writer, DIFF_SAMPLE);
+    try scan_diff(&report, &out.writer, DIFF_SAMPLE, null);
     try std.testing.expectEqualStrings(
         \\tools/a.zig:13: catch_empty (fail): close() catch {};
         \\tools/a.zig:32: text_compare (review): if (std.mem.eql(u8, kind, "worker")) return;
@@ -369,8 +432,8 @@ test "diff lint: a test file keeps its text compares and source code keeps its u
     var in_test: Report = .{};
     var in_source: Report = .{};
     for (lines) |line| {
-        try in_test.add(null, "ui/app/a_test.zig", 1, line);
-        try in_source.add(null, "ui/app/a.zig", 1, line);
+        try in_test.add(null, "ui/app/a_test.zig", 0, 1, line);
+        try in_source.add(null, "ui/app/a.zig", 0, 1, line);
     }
     try std.testing.expectEqual(0, in_test.counts.get(.text_compare));
     try std.testing.expectEqual(1, in_test.counts.get(.orelse_unreachable));
@@ -388,7 +451,7 @@ test "diff lint: a diff with review hits only does not fail" {
         \\@@ -1,0 +2 @@
         \\+fn show(value: anytype) void {}
         \\
-    );
+    , null);
     try std.testing.expect(!try report.summary(&out.writer));
 }
 
@@ -401,8 +464,48 @@ test "diff lint: an added line with no hunk header is a bad diff" {
         \\+++ b/tools/a.zig
         \\+const a = 1;
         \\
-    ));
+    , null));
     try std.testing.expectError(error.BadDiff, hunk_start("@@ -1 @@"));
+}
+
+test "diff lint: test seams and inline tests in large source files are review hits" {
+    const big = FILE_LINES_MAX + 1;
+    const seams = [_][]const u8{
+        "    if (builtin.is_test) return;",
+        "pub fn reset_for_test(a: *A) void {",
+        "    hook_test_only: u32 = 0,",
+        "const HooksForTest = struct {};",
+        "const TestOnlyClock = struct {};",
+    };
+    for (seams) |line| {
+        try expect_count("a.zig", 10, line, .test_only_seam, 1);
+        try expect_count("a_test.zig", 10, line, .test_only_seam, 0);
+    }
+    try expect_count("a.zig", 10, "    const is_test = true;", .test_only_seam, 0);
+    try expect_count("a.zig", 10, "    run(a); // builtin.is_test", .test_only_seam, 0);
+    const inline_test = "test \"a: one\" {";
+    try expect_count("a.zig", big, inline_test, .inline_test_large_file, 1);
+    try expect_count("a.zig", FILE_LINES_MAX, inline_test, .inline_test_large_file, 0);
+    try expect_count("a_test.zig", big, inline_test, .inline_test_large_file, 0);
+    try expect_count("a.zig", big, "    const name = \"test\";", .inline_test_large_file, 0);
+    try std.testing.expectEqual(.review, Rule.test_only_seam.level());
+    try std.testing.expectEqual(.review, Rule.inline_test_large_file.level());
+}
+
+fn expect_count(path: []const u8, file_lines: u32, line: []const u8, rule: Rule, count: u32) !void {
+    var report: Report = .{};
+    try report.add(null, path, file_lines, 1, line);
+    std.testing.expectEqual(count, report.counts.get(rule)) catch |err| {
+        std.debug.print("{s} ({d} lines): {s}\n", .{ path, file_lines, line });
+        return err;
+    };
+}
+
+test "diff lint: line_count counts a last line with no newline" {
+    try std.testing.expectEqual(0, line_count(""));
+    try std.testing.expectEqual(1, line_count("a"));
+    try std.testing.expectEqual(2, line_count("a\nb\n"));
+    try std.testing.expectEqual(2, line_count("a\nb"));
 }
 
 fn fixture_git(
