@@ -29,9 +29,21 @@ pub const SettingLayer = enum { default, global, project_shared, project, sessio
 pub const WriteScope = enum { session, project, global };
 pub const NoticeLevel = enum { info, warning, @"error" };
 pub const SettingType = enum { string, integer, number, boolean, array, object };
-/// What a server request asks: tool, command and file_change go with `request/approval`, the
-/// others are the dialogs of `request/dialog`.
-pub const RequestKind = enum { tool, command, file_change, select, confirm, input, editor };
+/// What a server request asks: tool, command, file_change and credential_egress go with
+/// `request/approval`, the others are the dialogs of `request/dialog`.
+pub const RequestKind = enum {
+    tool,
+    command,
+    file_change,
+    credential_egress,
+    select,
+    confirm,
+    input,
+    editor,
+};
+/// Where an injected credential may appear on an outbound HTTP request.
+/// Closed set matching `vault.types.FillPlacement`; unknown wire strings fail decoding.
+pub const CredentialPlacement = enum { headers_only, query, body_json, basic_auth };
 /// The answer to an approval request on the wire (request/respond, request.resolved). Session
 /// and project grants go to that settings layer.
 pub const ApprovalDecision = enum { once, session, project, deny, cancel };
@@ -487,6 +499,19 @@ pub fn ItemData(comptime kind: ItemKind) type {
     };
 }
 
+/// Safe, secret-free metadata for a credential egress approval card (`request/approval`
+/// with `kind == .credential_egress`). NEVER carries raw secret bytes.
+pub const CredentialEgressCard = struct {
+    credential_id: []const u8,
+    host: []const u8,
+    port: u16,
+    allow_http: bool = false,
+    placement: CredentialPlacement = .headers_only,
+    handle_id: ?[]const u8 = null,
+    reason: []const u8 = "",
+    pub const omit_empty = .{"reason"};
+};
+
 /// An approval or a dialog: the params of `request/approval` and `request/dialog`, and an
 /// entry of a snapshot.
 pub const Request = struct {
@@ -506,6 +531,8 @@ pub const Request = struct {
     default: Raw = .{},
     /// Approvals.
     available_decisions: []const ApprovalDecision = &.{},
+    /// Safe metadata for `kind == .credential_egress` approvals (never carries secret bytes).
+    credential_egress: ?CredentialEgressCard = null,
     /// The agent answers the request itself after this time (0: never).
     @"x-ymir/timeout_ms": i64 = 0,
     pub const omit_empty = .{

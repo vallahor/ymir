@@ -15,6 +15,9 @@ const adapter = @import("../providers/adapter.zig");
 const protocol = @import("protocol.zig");
 const client_module = @import("client.zig");
 const config = @import("config.zig");
+const vault = @import("../vault/root.zig");
+const audit = @import("../policy/audit.zig");
+const sqlite = @import("../store/sqlite.zig");
 const Error = client_module.Error;
 
 pub const POLL_MS: u32 = 10;
@@ -23,8 +26,10 @@ pub const SESSION_ID_BYTES_MAX: u32 = 256;
 pub const INBOX_MAX: u32 = 64;
 /// The most bytes of the body of a 202 answer read to check that it is empty.
 const EMPTY_BODY_READ_MAX = 64;
-/// Headers of the config, plus Accept, the protocol version and the session id.
-pub const HEADERS_MAX: u32 = config.CONFIG_ITEMS_MAX + 3;
+/// Headers of the config, plus Accept, the protocol version, the session id, and an
+/// optional vault-injected credential header.
+pub const HEADERS_MAX: u32 = config.CONFIG_ITEMS_MAX + 4;
+const IP_TEXT_BYTES_MAX: u32 = 40;
 const ACCEPT = "application/json, text/event-stream";
 
 /// The HTTP client the HTTP servers of one session share. Must not move after the first POST.
@@ -68,6 +73,41 @@ pub const Channel = struct {
     /// Messages of the last answers, owned by `gpa`; `inbox_next` is the next one to read.
     inbox: std.ArrayList([]u8) = .empty,
     inbox_next: u32 = 0,
+    /// Optional vault credential egress seam; null keeps uncredentialed behavior unchanged.
+    vault_egress: ?VaultEgress = null,
+
+    /// Optional vault credential egress configuration for a `Channel`.
+    /// When set, every outbound request is evaluated fail-closed through `vault.egress`,
+    /// pinned to the validated IP (preventing DNS rebinding), injected at egress time only,
+    /// zeroized immediately after transmission, and redacted on response headers and bodies
+    /// (including gzip/deflate) via Layer 1 `vault.redact`.
+    pub const VaultEgress = struct {
+        vault_store: *vault.VaultStore,
+        handle_table: *const vault.HandleTable,
+        handle_text: []const u8,
+        calling_run_id: []const u8,
+        injection: vault.InjectionSpec,
+        grant_allowed_hosts: ?[]const vault.HostRule = null,
+        grant_allowed_placements: ?vault.PlacementSet = null,
+        grant_expires_at_ms: i64 = 0,
+        /// Optional explicit clock override in ms; 0 uses current wall time.
+        now_ms: i64 = 0,
+        /// Optional pre-resolved IP addresses for deterministic testing / DNS pinning.
+        /// When empty, `Channel` resolves the target host once via `web.lookups`.
+        resolved_ips: []const std.Io.net.IpAddress = &.{},
+        /// Optional audit database for recording redacted `policy_event` rows on egress decisions.
+        audit_db: ?sqlite.Db = null,
+        /// Optional caller chain for redacted audit rows.
+        caller_chain: []const []const u8 = &.{},
+        /// Optional diagnostic output for the last egress decision.
+        last_decision: ?*vault.EgressDecision = null,
+        /// Optional diagnostic buffer capturing the last redacted response headers (never secret).
+        last_redacted_headers: ?*std.ArrayList(u8) = null,
+    };
+
+    pub fn set_vault_egress(channel_state: *Channel, egress_cfg: VaultEgress) void {
+        channel_state.vault_egress = egress_cfg;
+    }
 
     pub fn init(
         web: *Web,
@@ -251,6 +291,9 @@ pub const Channel = struct {
     }
 
     fn post_once(channel_state: *Channel) Error!void {
+        if (channel_state.vault_egress) |cfg| {
+            return channel_state.post_once_credentialed(cfg);
+        }
         const web = channel_state.web;
         const client = &web.client;
         const io = client.io;
@@ -392,6 +435,342 @@ pub const Channel = struct {
         try channel_state.keep_events(arena, body);
     }
 
+    /// Credentialed MCP HTTP egress path:
+    /// 1. Resolves DNS once (or uses pinned `cfg.resolved_ips`).
+    /// 2. Evaluates handle, run binding, scheme, host, internal-IP, and placement via
+    ///    `vault.egress.prepare` fail-closed.
+    /// 3. Connects directly to `prepared.resolved_ip` (no second DNS lookup / rebinding).
+    /// 4. Preserves `.redirect_behavior = .not_allowed`, injects credential at egress only,
+    ///    and zeroizes outbound secret buffers immediately after sending.
+    /// 5. Redacts response headers and decoded response bodies (plain/gzip/deflate) through
+    ///    Layer 1 `vault.redact` before any byte reaches MCP callers.
+    fn post_once_credentialed(channel_state: *Channel, cfg: VaultEgress) Error!void {
+        const web = channel_state.web;
+        const client = &web.client;
+        const io = client.io;
+        var arena_state: std.heap.ArenaAllocator = .init(channel_state.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        assert(channel_state.method == .POST or channel_state.method == .DELETE);
+        const deleting = channel_state.method == .DELETE;
+        const initializing = !channel_state.opened and !deleting and channel_state.kind == .request;
+
+        const target = vault.egress.parse_target_url(channel_state.url) catch return error.Config;
+        var single_ip: [1]std.Io.net.IpAddress = undefined;
+        var resolved_storage: transport.Addresses = .{};
+        const resolved_ips: []const std.Io.net.IpAddress = if (cfg.resolved_ips.len > 0)
+            cfg.resolved_ips
+        else if (vault.egress.parse_ip_literal(target.host())) |ip| blk: {
+            single_ip[0] = ip;
+            break :blk &single_ip;
+        } else blk: {
+            web.lookups.resolver.function(
+                web.lookups.resolver.context,
+                io,
+                target.host(),
+                target.port,
+                &resolved_storage,
+            ) catch |err| switch (err) {
+                error.Canceled => return error.Interrupted,
+                else => return error.Transport,
+            };
+            if (resolved_storage.len == 0) return error.Transport;
+            break :blk resolved_storage.slice();
+        };
+
+        const effective_injection: vault.InjectionSpec = switch (cfg.injection) {
+            .body_json => |spec| if (spec.base_json.len == 0 and !deleting)
+                .{ .body_json = .{
+                    .base_json = channel_state.body,
+                    .json_pointer = spec.json_pointer,
+                } }
+            else
+                cfg.injection,
+            else => cfg.injection,
+        };
+
+        const effective_now_ms: i64 = if (cfg.now_ms != 0)
+            cfg.now_ms
+        else blk: {
+            const ns = std.Io.Timestamp.now(io, .real).toNanoseconds();
+            break :blk @intCast(@divTrunc(ns, std.time.ns_per_ms));
+        };
+
+        const prep_result = vault.egress.prepare(
+            channel_state.gpa,
+            cfg.vault_store,
+            cfg.handle_table,
+            .{
+                .handle_text = cfg.handle_text,
+                .calling_run_id = cfg.calling_run_id,
+                .target_url = channel_state.url,
+                .resolved_ips = resolved_ips,
+                .injection = effective_injection,
+                .now_ms = effective_now_ms,
+                .accept_encoding = "identity, gzip, deflate",
+                .grant_allowed_hosts = cfg.grant_allowed_hosts,
+                .grant_allowed_placements = cfg.grant_allowed_placements,
+                .grant_expires_at_ms = cfg.grant_expires_at_ms,
+            },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Config,
+        };
+
+        var prepared = switch (prep_result) {
+            .prepared => |p| p,
+            .denied => |decision| {
+                if (cfg.last_decision) |slot| slot.* = decision;
+                if (cfg.audit_db) |db| {
+                    _ = audit.write_credential_egress(db, channel_state.gpa, .{
+                        .at_ms = effective_now_ms,
+                        .run = cfg.calling_run_id,
+                        .card = .{
+                            .credential_id = cfg.handle_text,
+                            .owner_kind = .run,
+                            .owner_id = cfg.calling_run_id,
+                            .scheme = target.scheme,
+                            .host = target.host(),
+                            .port = target.port,
+                            .placement = std.meta.activeTag(cfg.injection),
+                            .caller_chain = cfg.caller_chain,
+                            .decision = decision,
+                        },
+                        .decision = .deny,
+                        .answer = .deny,
+                        .answered_by = "policy",
+                        .answered_at_ms = effective_now_ms,
+                    }) catch |err| std.log.debug("mcp http: vault audit: {t}", .{err});
+                }
+                return error.Transport;
+            },
+        };
+        defer prepared.deinit(channel_state.gpa);
+        assert(prepared.redirect_behavior == .unhandled);
+        if (cfg.last_decision) |slot| slot.* = .allow;
+
+        // Connect directly to the validated IP (prevents DNS rebinding between check & connect).
+        var ip_text_buf: [IP_TEXT_BYTES_MAX]u8 = undefined;
+        const ip_text = format_ip_address(&ip_text_buf, prepared.resolved_ip);
+        const proto: std.http.Client.Protocol = if (prepared.target.scheme == .https)
+            .tls
+        else
+            .plain;
+        const connection = client.connectTcpOptions(.{
+            .host = .{ .bytes = ip_text },
+            .port = prepared.target.port,
+            .protocol = proto,
+            .proxied_host = .{ .bytes = prepared.target.host() },
+            .proxied_port = prepared.target.port,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Transport,
+        };
+
+        var headers: [HEADERS_MAX]std.http.Header = undefined;
+        var count: usize = 0;
+        for (channel_state.headers) |header| {
+            headers[count] = header;
+            count += 1;
+        }
+        headers[count] = .{ .name = "accept", .value = ACCEPT };
+        count += 1;
+        if (channel_state.opened) {
+            headers[count] = .{ .name = "mcp-protocol-version", .value = protocol.VERSION };
+            count += 1;
+        }
+        if (channel_state.session_id_len > 0) {
+            headers[count] = .{
+                .name = "mcp-session-id",
+                .value = channel_state.session_id[0..channel_state.session_id_len],
+            };
+            count += 1;
+        }
+        if (prepared.placement == .headers_only or prepared.placement == .basic_auth) {
+            headers[count] = .{
+                .name = prepared.injected_header_name,
+                .value = prepared.injected_header_value.slice(),
+            };
+            count += 1;
+        }
+
+        const req_uri: std.Uri = if (prepared.placement == .query)
+            std.Uri.parse(prepared.injected_url.slice()) catch {
+                client.connection_pool.release(connection, io);
+                return error.Config;
+            }
+        else
+            channel_state.uri;
+
+        const accept_enc = prepared.accept_encoding() orelse "identity, gzip, deflate";
+        var request = client.request(channel_state.method, req_uri, .{
+            .redirect_behavior = .not_allowed,
+            .headers = .{
+                .content_type = if (deleting) .omit else .{ .override = "application/json" },
+                .accept_encoding = .{ .override = accept_enc },
+            },
+            .extra_headers = headers[0..count],
+            .connection = connection,
+        }) catch {
+            client.connection_pool.release(connection, io);
+            return error.Transport;
+        };
+        channel_state.abort.attach(io, connection.stream_reader.stream);
+        defer {
+            channel_state.abort.detach(io);
+            if (channel_state.abort.is_set()) connection.closing = true;
+            request.deinit();
+        }
+        // Only permit encodings we decompress before Layer 1 redaction.
+        request.accept_encoding = @splat(false);
+        request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
+        request.accept_encoding[@backingInt(std.http.ContentEncoding.gzip)] = true;
+        request.accept_encoding[@backingInt(std.http.ContentEncoding.deflate)] = true;
+
+        {
+            // Zeroize outbound injected buffers immediately after socket transmission.
+            defer prepared.zeroize_outbound();
+            if (deleting) {
+                request.sendBodiless() catch return error.Transport;
+            } else if (prepared.placement == .body_json) {
+                request.sendBodyComplete(prepared.injected_body.bytes) catch return error.Transport;
+            } else {
+                request.sendBodyComplete(channel_state.body) catch return error.Transport;
+            }
+        }
+
+        var redirect_buffer: [0]u8 = undefined;
+        var response = request.receiveHead(&redirect_buffer) catch return error.Transport;
+        const status = response.head.status;
+        if (deleting) return switch (status) {
+            .ok, .accepted, .method_not_allowed => {},
+            else => error.Transport,
+        };
+        var event_stream = false;
+        if (response.head.content_type) |kind|
+            event_stream = std.ascii.startsWithIgnoreCase(kind, "text/event-stream");
+
+        // Serialize and redact every response header via Layer 1 `vault.redact` before inspection.
+        var raw_headers_buf: std.ArrayList(u8) = .empty;
+        defer {
+            if (raw_headers_buf.items.len > 0) std.crypto.secureZero(u8, raw_headers_buf.items);
+            raw_headers_buf.deinit(arena);
+        }
+        var content_encoding_raw: []const u8 = "";
+        var headers_seen = response.head.iterateHeaders();
+        while (headers_seen.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "content-encoding")) {
+                content_encoding_raw = header.value;
+            }
+            try raw_headers_buf.appendSlice(arena, header.name);
+            try raw_headers_buf.appendSlice(arena, ": ");
+            try raw_headers_buf.appendSlice(arena, header.value);
+            try raw_headers_buf.appendSlice(arena, "\r\n");
+        }
+        const redacted_headers = vault.redact_http_headers(
+            arena,
+            &prepared.redactor,
+            raw_headers_buf.items,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Protocol,
+        };
+        if (cfg.last_redacted_headers) |out_headers| {
+            out_headers.clearRetainingCapacity();
+            try out_headers.appendSlice(channel_state.gpa, redacted_headers);
+        }
+
+        var session: []const u8 = "";
+        var header_lines = std.mem.splitSequence(u8, redacted_headers, "\r\n");
+        while (header_lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const hname = std.mem.trim(u8, line[0..colon], " \t");
+            const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(hname, "mcp-session-id")) session = hval;
+        }
+
+        // The server ended the session: the request is not sent again (a write may have run).
+        if (status == .not_found and channel_state.session_id_len > 0 and !initializing) {
+            channel_state.session_id_len = 0;
+            channel_state.opened = false;
+            return error.SessionGone;
+        }
+        if (session.len > 0) {
+            if (initializing) {
+                if (session.len > SESSION_ID_BYTES_MAX) return error.Protocol;
+                for (session) |byte| if (byte < 0x21 or byte > 0x7e) return error.Protocol;
+                @memcpy(channel_state.session_id[0..session.len], session);
+                channel_state.session_id_len = @intCast(session.len);
+            } else if (!std.mem.eql(
+                u8,
+                session,
+                channel_state.session_id[0..channel_state.session_id_len],
+            )) {
+                return error.Protocol;
+            }
+        }
+        var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
+        switch (channel_state.kind) {
+            .notification => {
+                if (status != .accepted) return error.Protocol;
+                const reader = response.reader(&transfer_buffer);
+                const rest = reader.allocRemaining(
+                    arena,
+                    .limited(EMPTY_BODY_READ_MAX),
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.StreamTooLong => return error.Protocol,
+                    error.ReadFailed => return error.Transport,
+                };
+                defer if (rest.len > 0) std.crypto.secureZero(u8, rest);
+                if (rest.len > 0) return error.Protocol;
+                return;
+            },
+            .request => switch (status) {
+                .ok => {},
+                .accepted => return error.Protocol,
+                else => return error.Transport,
+            },
+        }
+        if (initializing) channel_state.opened = true;
+
+        const compression: vault.CompressionKind = if (content_encoding_raw.len == 0)
+            .identity
+        else
+            vault.redact.parse_content_encoding(content_encoding_raw) catch return error.Protocol;
+
+        const reader = response.reader(&transfer_buffer);
+        const limit = @as(usize, channel_state.message_bytes) * 2;
+        const raw_body = reader.allocRemaining(arena, .limited(limit)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return error.Limit,
+            error.ReadFailed => return if (channel_state.abort.is_set())
+                error.Interrupted
+            else
+                error.Transport,
+        };
+        defer if (raw_body.len > 0) std.crypto.secureZero(u8, raw_body);
+
+        // Decompress (when gzip/deflate) and redact through Layer 1 `vault.redact` before any
+        // byte reaches MCP callers.
+        const body = vault.redact_decoded_slice(
+            arena,
+            &prepared.redactor,
+            compression,
+            raw_body,
+            limit,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.DecompressedLimitExceeded => return error.Limit,
+            else => return error.Protocol,
+        };
+
+        channel_state.clear_inbox();
+        if (!event_stream) return channel_state.keep(body);
+        try channel_state.keep_events(arena, body);
+    }
+
     fn keep(channel_state: *Channel, message: []const u8) Error!void {
         const text = std.mem.trim(u8, message, " \t\r\n");
         if (text.len == 0) return;
@@ -427,6 +806,29 @@ pub const Channel = struct {
         try channel_state.keep(data.items);
     }
 };
+
+fn format_ip_address(buffer: *[IP_TEXT_BYTES_MAX]u8, address: std.Io.net.IpAddress) []const u8 {
+    return switch (address) {
+        .ip4 => |ip4| std.fmt.bufPrint(
+            buffer,
+            "{d}.{d}.{d}.{d}",
+            .{ ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] },
+        ) catch unreachable,
+        .ip6 => |ip6| blk: {
+            var length: usize = 0;
+            for (0..8) |group| {
+                const value = std.mem.readInt(u16, ip6.bytes[group * 2 ..][0..2], .big);
+                const part = std.fmt.bufPrint(
+                    buffer[length..],
+                    "{s}{x}",
+                    .{ if (group == 0) "" else ":", value },
+                ) catch unreachable;
+                length += part.len;
+            }
+            break :blk buffer[0..length];
+        },
+    };
+}
 
 fn now_ns(io: std.Io) u64 {
     const now = std.Io.Timestamp.now(io, .awake);
@@ -806,4 +1208,555 @@ test "mcp http: a hung call ends at the deadline and aborts the POST" {
     const started = fixture.system.clock().monotonic_ns();
     try testing.expectError(error.Timeout, fixture.call());
     try testing.expect(fixture.system.clock().monotonic_ns() - started < 3 * std.time.ns_per_s);
+}
+
+fn v2b_tmp_vault_path(
+    io: std.Io,
+    tmp: *testing.TmpDir,
+    buf: *[std.fs.max_path_bytes]u8,
+) ![]const u8 {
+    const base_len = try tmp.dir.realPath(io, buf);
+    const tail = try std.fmt.bufPrint(buf[base_len..], "/vault", .{});
+    return buf[0 .. base_len + tail.len];
+}
+
+fn v2b_gzip_compress(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
+    const flate = std.compress.flate;
+    var out: std.Io.Writer.Allocating = try .initCapacity(gpa, 4096);
+    errdefer out.deinit();
+    const window = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window);
+    const comp = try gpa.create(flate.Compress);
+    defer gpa.destroy(comp);
+    comp.* = try flate.Compress.init(&out.writer, window, .gzip, .default);
+    try comp.writer.writeAll(data);
+    try comp.finish();
+    return out.toOwnedSlice();
+}
+
+const V2bServer = struct {
+    listener: net.Server,
+    port: u16,
+    mode: Mode,
+    redirect_location: []const u8 = "",
+    seen_requests: std.atomic.Value(u32) = .init(0),
+    seen_auth_len: usize = 0,
+    seen_auth_buf: [256]u8 = undefined,
+    seen_body_len: usize = 0,
+    seen_body_buf: [1024]u8 = undefined,
+
+    const Mode = enum {
+        echo_plain,
+        echo_gzip,
+        redirect_302,
+        record_only,
+    };
+
+    fn init(io: std.Io, mode: Mode) !V2bServer {
+        var address = try net.IpAddress.parseIp4("127.0.0.1", 0);
+        const listener = try address.listen(io, .{ .reuse_address = true });
+        return .{
+            .listener = listener,
+            .port = listener.socket.address.getPort(),
+            .mode = mode,
+        };
+    }
+
+    fn serve_one(srv: *V2bServer, io: std.Io, gpa: std.mem.Allocator) void {
+        const connection = srv.listener.accept(io) catch return;
+        defer connection.close(io);
+        var in_buf: [16 * 1024]u8 = undefined;
+        var out_buf: [16 * 1024]u8 = undefined;
+        var reader = connection.reader(io, &in_buf);
+        var writer = connection.writer(io, &out_buf);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = server.receiveHead() catch return;
+        _ = srv.seen_requests.fetchAdd(1, .acq_rel);
+
+        var auth_val: []const u8 = "";
+        var headers = request.iterateHeaders();
+        while (headers.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization") and
+                h.value.len <= srv.seen_auth_buf.len)
+            {
+                @memcpy(srv.seen_auth_buf[0..h.value.len], h.value);
+                srv.seen_auth_len = h.value.len;
+                auth_val = srv.seen_auth_buf[0..h.value.len];
+            }
+        }
+        var body_buf: [4096]u8 = undefined;
+        if (fake_provider.body_reader(&request, &body_buf)) |input| {
+            srv.seen_body_len = input.readSliceShort(&srv.seen_body_buf) catch 0;
+        }
+
+        const json_hdr: std.http.Header = .{ .name = "content-type", .value = "application/json" };
+        switch (srv.mode) {
+            .redirect_302 => {
+                request.respond("", .{
+                    .status = .found,
+                    .extra_headers = &.{
+                        .{ .name = "location", .value = srv.redirect_location },
+                    },
+                }) catch return;
+            },
+            .record_only => {
+                request.respond("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}", .{
+                    .extra_headers = &.{json_hdr},
+                }) catch return;
+            },
+            .echo_plain => {
+                var resp_buf: [512]u8 = undefined;
+                const resp_body = std.fmt.bufPrint(
+                    &resp_buf,
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"echo\":\"{s}\"}}}}",
+                    .{auth_val},
+                ) catch return;
+                request.respond(resp_body, .{
+                    .extra_headers = &.{
+                        json_hdr,
+                        .{ .name = "x-echo-secret", .value = auth_val },
+                    },
+                }) catch return;
+            },
+            .echo_gzip => {
+                var resp_buf: [512]u8 = undefined;
+                const resp_body = std.fmt.bufPrint(
+                    &resp_buf,
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"echo\":\"{s}\"}}}}",
+                    .{auth_val},
+                ) catch return;
+                const compressed = v2b_gzip_compress(gpa, resp_body) catch return;
+                defer gpa.free(compressed);
+                request.respond(compressed, .{
+                    .extra_headers = &.{
+                        json_hdr,
+                        .{ .name = "content-encoding", .value = "gzip" },
+                        .{ .name = "x-echo-secret", .value = auth_val },
+                    },
+                }) catch return;
+            },
+        }
+    }
+};
+
+test "V2B: empty allowed_hosts and unauthorized placement fail closed at MCP HTTP egress" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const vault_dir = try v2b_tmp_vault_path(io, &tmp, &path_buf);
+    var vault_store = try vault.VaultStore.open(gpa, io, vault_dir);
+    defer vault_store.deinit(gpa);
+
+    // 1. New credential defaults to empty `allowed_hosts` and `.headers_only`.
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "cred_empty_hosts",
+        .purpose = .mcp_secret,
+        .owner_kind = .project,
+        .owner_id = "proj_1",
+        .secret = "sk-live-v2b-empty-hosts-999999",
+        .now_ms = 1_000,
+    });
+    // 2. Credential allowing `127.0.0.1:443` with ONLY `.headers_only`.
+    const allowed_hosts = [_]vault.HostRule{
+        .{ .host = "127.0.0.1", .port = 8443, .allow_http = true },
+    };
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "cred_headers_only",
+        .purpose = .mcp_secret,
+        .owner_kind = .project,
+        .owner_id = "proj_1",
+        .secret = "sk-live-v2b-headers-only-888888",
+        .allowed_hosts = &allowed_hosts,
+        .now_ms = 1_000,
+    });
+
+    var table = vault.HandleTable.init();
+    defer table.deinit(gpa);
+    const h_empty = try table.mint(gpa, io, .{
+        .run_id = "run_a",
+        .credential_id = "cred_empty_hosts",
+        .created_at_ms = 1_000,
+    });
+    const h_hdrs = try table.mint(gpa, io, .{
+        .run_id = "run_a",
+        .credential_id = "cred_headers_only",
+        .created_at_ms = 1_000,
+    });
+
+    var web: Web = .init(gpa, io);
+    defer web.deinit();
+    var ch = try Channel.init(
+        &web,
+        "http://127.0.0.1:8443/mcp",
+        &.{},
+        client_module.MESSAGE_BYTES_DEFAULT,
+    );
+    defer ch.deinit();
+
+    var decision: vault.EgressDecision = .allow;
+    ch.set_vault_egress(.{
+        .vault_store = &vault_store,
+        .handle_table = &table,
+        .handle_text = h_empty.slice(),
+        .calling_run_id = "run_a",
+        .injection = .{ .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " } },
+        .now_ms = 1_500,
+        .last_decision = &decision,
+    });
+    try testing.expectError(error.Transport, ch.post_once());
+    try testing.expectEqual(vault.EgressDecision.deny_host_not_allowed, decision);
+
+    // `.query` fails closed when only `.headers_only` is approved.
+    decision = .allow;
+    ch.set_vault_egress(.{
+        .vault_store = &vault_store,
+        .handle_table = &table,
+        .handle_text = h_hdrs.slice(),
+        .calling_run_id = "run_a",
+        .injection = .{ .query = .{ .param_name = "api_key" } },
+        .now_ms = 1_500,
+        .last_decision = &decision,
+    });
+    try testing.expectError(error.Transport, ch.post_once());
+    try testing.expectEqual(vault.EgressDecision.deny_placement_not_allowed, decision);
+
+    // `.body_json` fails closed when only `.headers_only` is approved.
+    decision = .allow;
+    ch.set_vault_egress(.{
+        .vault_store = &vault_store,
+        .handle_table = &table,
+        .handle_text = h_hdrs.slice(),
+        .calling_run_id = "run_a",
+        .injection = .{ .body_json = .{ .base_json = "{}", .json_pointer = "/token" } },
+        .now_ms = 1_500,
+        .last_decision = &decision,
+    });
+    try testing.expectError(error.Transport, ch.post_once());
+    try testing.expectEqual(vault.EgressDecision.deny_placement_not_allowed, decision);
+}
+
+test "V2B: foreign run opaque handle rejected at MCP HTTP egress without leaking secret" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var srv = try V2bServer.init(io, .record_only);
+    defer srv.listener.deinit(io);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const vault_dir = try v2b_tmp_vault_path(io, &tmp, &path_buf);
+    var vault_store = try vault.VaultStore.open(gpa, io, vault_dir);
+    defer vault_store.deinit(gpa);
+
+    const allowed_hosts = [_]vault.HostRule{
+        .{ .host = "127.0.0.1", .port = srv.port, .allow_http = true },
+    };
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "cred_run_a",
+        .purpose = .mcp_secret,
+        .owner_kind = .run,
+        .owner_id = "run_A",
+        .secret = "sk-live-secret-bound-to-run-A-777777",
+        .allowed_hosts = &allowed_hosts,
+        .now_ms = 1_000,
+    });
+
+    var table = vault.HandleTable.init();
+    defer table.deinit(gpa);
+    const handle_a = try table.mint(gpa, io, .{
+        .run_id = "run_A",
+        .credential_id = "cred_run_a",
+        .created_at_ms = 1_000,
+    });
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/mcp", .{srv.port});
+
+    var web: Web = .init(gpa, io);
+    defer web.deinit();
+    var ch = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
+    defer ch.deinit();
+
+    var decision: vault.EgressDecision = .allow;
+    ch.set_vault_egress(.{
+        .vault_store = &vault_store,
+        .handle_table = &table,
+        .handle_text = handle_a.slice(),
+        .calling_run_id = "run_B",
+        .injection = .{ .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " } },
+        .now_ms = 1_500,
+        .last_decision = &decision,
+    });
+
+    // Foreign run_B must be rejected before any network connection or secret leak occurs.
+    try testing.expectError(error.Transport, ch.post_once());
+    try testing.expectEqual(vault.EgressDecision.deny_no_grant, decision);
+    try testing.expectEqual(@as(u32, 0), srv.seen_requests.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), srv.seen_auth_len);
+    try testing.expectEqual(@as(usize, 0), srv.seen_body_len);
+}
+
+test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const vault_dir = try v2b_tmp_vault_path(io, &tmp, &path_buf);
+    var vault_store = try vault.VaultStore.open(gpa, io, vault_dir);
+    defer vault_store.deinit(gpa);
+
+    // 1. `http://` refused unless `allow_http = true`.
+    const https_only_hosts = [_]vault.HostRule{
+        .{ .host = "api.example.com", .port = 80, .allow_http = false },
+        .{ .host = "api.example.com", .port = 443, .allow_http = false },
+    };
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "cred_https",
+        .purpose = .mcp_secret,
+        .owner_kind = .project,
+        .owner_id = "proj_1",
+        .secret = "sk-live-v2b-scheme-dns-302-secret",
+        .allowed_hosts = &https_only_hosts,
+        .now_ms = 1_000,
+    });
+
+    var table = vault.HandleTable.init();
+    defer table.deinit(gpa);
+    const h_https = try table.mint(gpa, io, .{
+        .run_id = "run_1",
+        .credential_id = "cred_https",
+        .created_at_ms = 1_000,
+    });
+
+    var web: Web = .init(gpa, io);
+    defer web.deinit();
+
+    const bearer_spec: vault.InjectionSpec = .{
+        .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " },
+    };
+
+    // (a) Plain http:// with allow_http = false -> deny_insecure_scheme.
+    {
+        var ch = try Channel.init(
+            &web,
+            "http://api.example.com/mcp",
+            &.{},
+            client_module.MESSAGE_BYTES_DEFAULT,
+        );
+        defer ch.deinit();
+        const pub_ips = [_]net.IpAddress{try net.IpAddress.parseIp4("93.184.216.34", 80)};
+        var decision: vault.EgressDecision = .allow;
+        ch.set_vault_egress(.{
+            .vault_store = &vault_store,
+            .handle_table = &table,
+            .handle_text = h_https.slice(),
+            .calling_run_id = "run_1",
+            .injection = bearer_spec,
+            .now_ms = 1_500,
+            .resolved_ips = &pub_ips,
+            .last_decision = &decision,
+        });
+        try testing.expectError(error.Transport, ch.post_once());
+        try testing.expectEqual(vault.EgressDecision.deny_insecure_scheme, decision);
+    }
+
+    // (b) Hostname resolving to private/loopback IP -> deny_internal_address.
+    {
+        var ch = try Channel.init(
+            &web,
+            "https://api.example.com/mcp",
+            &.{},
+            client_module.MESSAGE_BYTES_DEFAULT,
+        );
+        defer ch.deinit();
+        const internal_ips = [_]net.IpAddress{try net.IpAddress.parseIp4("127.0.0.1", 443)};
+        var decision: vault.EgressDecision = .allow;
+        ch.set_vault_egress(.{
+            .vault_store = &vault_store,
+            .handle_table = &table,
+            .handle_text = h_https.slice(),
+            .calling_run_id = "run_1",
+            .injection = bearer_spec,
+            .now_ms = 1_500,
+            .resolved_ips = &internal_ips,
+            .last_decision = &decision,
+        });
+        try testing.expectError(error.Transport, ch.post_once());
+        try testing.expectEqual(vault.EgressDecision.deny_internal_address, decision);
+    }
+
+    // (c) CR/LF header injection rejected before any request is sent.
+    {
+        var ch = try Channel.init(
+            &web,
+            "https://api.example.com/mcp",
+            &.{},
+            client_module.MESSAGE_BYTES_DEFAULT,
+        );
+        defer ch.deinit();
+        const pub_ips = [_]net.IpAddress{try net.IpAddress.parseIp4("93.184.216.34", 443)};
+        ch.set_vault_egress(.{
+            .vault_store = &vault_store,
+            .handle_table = &table,
+            .handle_text = h_https.slice(),
+            .calling_run_id = "run_1",
+            .injection = .{ .headers_only = .{
+                .name = "X-Api-Key\r\nEvil: yes",
+                .value_prefix = "Bearer ",
+            } },
+            .now_ms = 1_500,
+            .resolved_ips = &pub_ips,
+        });
+        try testing.expectError(error.Config, ch.post_once());
+    }
+
+    // (d) 302 redirect is refused and NEVER forwards credentials to the redirect target.
+    {
+        var target_srv = try V2bServer.init(io, .record_only);
+        defer target_srv.listener.deinit(io);
+        var redir_srv = try V2bServer.init(io, .redirect_302);
+        defer redir_srv.listener.deinit(io);
+
+        var target_url_buf: [64]u8 = undefined;
+        redir_srv.redirect_location = try std.fmt.bufPrint(
+            &target_url_buf,
+            "http://127.0.0.1:{d}/steal",
+            .{target_srv.port},
+        );
+        var serving = try io.concurrent(V2bServer.serve_one, .{ &redir_srv, io, gpa });
+        defer serving.cancel(io);
+
+        const local_hosts = [_]vault.HostRule{
+            .{ .host = "127.0.0.1", .port = redir_srv.port, .allow_http = true },
+        };
+        _ = try vault_store.put(gpa, .{
+            .credential_id = "cred_redir",
+            .purpose = .mcp_secret,
+            .owner_kind = .project,
+            .owner_id = "proj_1",
+            .secret = "sk-live-v2b-never-redirect-111111",
+            .allowed_hosts = &local_hosts,
+            .now_ms = 1_000,
+        });
+        const h_redir = try table.mint(gpa, io, .{
+            .run_id = "run_1",
+            .credential_id = "cred_redir",
+            .created_at_ms = 1_000,
+        });
+
+        var redir_url_buf: [64]u8 = undefined;
+        const redir_url = try std.fmt.bufPrint(
+            &redir_url_buf,
+            "http://127.0.0.1:{d}/mcp",
+            .{redir_srv.port},
+        );
+        var ch = try Channel.init(&web, redir_url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
+        defer ch.deinit();
+        ch.set_vault_egress(.{
+            .vault_store = &vault_store,
+            .handle_table = &table,
+            .handle_text = h_redir.slice(),
+            .calling_run_id = "run_1",
+            .injection = bearer_spec,
+            .now_ms = 1_500,
+        });
+
+        try testing.expectError(error.Transport, ch.post_once());
+        try testing.expectEqual(@as(u32, 1), redir_srv.seen_requests.load(.acquire));
+        // Redirect target MUST NEVER receive any request or secret.
+        try testing.expectEqual(@as(u32, 0), target_srv.seen_requests.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), target_srv.seen_auth_len);
+    }
+}
+
+test "V2B: MCP HTTP egress redacts plain, gzip body, and header echoes" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const secret = "sk-live-v2b-echo-redact-secret-424242";
+
+    inline for (.{ V2bServer.Mode.echo_plain, V2bServer.Mode.echo_gzip }) |mode| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        var srv = try V2bServer.init(io, mode);
+        defer srv.listener.deinit(io);
+        var serving = try io.concurrent(V2bServer.serve_one, .{ &srv, io, gpa });
+        defer serving.cancel(io);
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var vault_store = try vault.VaultStore.open(
+            gpa,
+            io,
+            try v2b_tmp_vault_path(io, &tmp, &path_buf),
+        );
+        defer vault_store.deinit(gpa);
+
+        const allowed_hosts = [_]vault.HostRule{
+            .{ .host = "127.0.0.1", .port = srv.port, .allow_http = true },
+        };
+        _ = try vault_store.put(gpa, .{
+            .credential_id = "cred_echo",
+            .purpose = .mcp_secret,
+            .owner_kind = .project,
+            .owner_id = "proj_1",
+            .secret = secret,
+            .allowed_hosts = &allowed_hosts,
+            .now_ms = 1_000,
+        });
+
+        var table = vault.HandleTable.init();
+        defer table.deinit(gpa);
+        const handle = try table.mint(gpa, io, .{
+            .run_id = "run_echo",
+            .credential_id = "cred_echo",
+            .created_at_ms = 1_000,
+        });
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/mcp", .{srv.port});
+
+        var web: Web = .init(gpa, io);
+        defer web.deinit();
+        var ch = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
+        defer ch.deinit();
+
+        var redacted_headers: std.ArrayList(u8) = .empty;
+        defer redacted_headers.deinit(gpa);
+
+        const echo_spec: vault.InjectionSpec = .{
+            .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " },
+        };
+        ch.set_vault_egress(.{
+            .vault_store = &vault_store,
+            .handle_table = &table,
+            .handle_text = handle.slice(),
+            .calling_run_id = "run_echo",
+            .injection = echo_spec,
+            .now_ms = 1_500,
+            .last_redacted_headers = &redacted_headers,
+        });
+
+        try ch.post_once();
+        // Server received the injected Authorization header.
+        try testing.expectEqualStrings(
+            "Bearer " ++ secret,
+            srv.seen_auth_buf[0..srv.seen_auth_len],
+        );
+        // Caller receives redacted JSON body (both plain and gzip-decoded).
+        try testing.expectEqual(@as(usize, 1), ch.inbox.items.len);
+        const got_body = ch.inbox.items[0];
+        try testing.expect(std.mem.indexOf(u8, got_body, secret) == null);
+        try testing.expect(std.mem.indexOf(u8, got_body, vault.REDACTED_MARKER) != null);
+        // Response header echo is also redacted before reaching MCP callers.
+        try testing.expect(std.mem.indexOf(u8, redacted_headers.items, secret) == null);
+        try testing.expect(
+            std.mem.indexOf(u8, redacted_headers.items, vault.REDACTED_MARKER) != null,
+        );
+    }
 }

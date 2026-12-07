@@ -691,6 +691,32 @@ fn sandbox_call(context: ?*anyopaque, call: agent_module.ToolCall) void {
     };
 }
 
+/// Fail-closed human-only credential egress approval settlement through `PolicyGate`.
+/// Even when `gate.mode_override == .full`, ONLY `answered_by == "user"` may approve.
+/// Writes one redacted `policy_event` row to `gate.db` (if present).
+pub fn settle_credential_egress(
+    gate: *PolicyGate,
+    gpa: std.mem.Allocator,
+    req: approval.CredentialEgressRequest,
+    reply_in: approval.Reply,
+) approval.CredentialApprovalError!approval.CredentialApprovalOutcome {
+    const mode_full = blk: {
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
+        break :blk gate.mode_override == .full;
+    };
+    var effective = req;
+    if (effective.run_id.len == 0) effective.run_id = gate.run;
+    return approval.settle_credential_egress(
+        gate.db,
+        gpa,
+        gate.clock.wall_ms(),
+        effective,
+        reply_in,
+        mode_full,
+    );
+}
+
 /// The `sandbox_deny` row of a bash call that the OS sandbox refused: its first exec action,
 /// else its first action, else the tool and its command. Best effort, as every audit row.
 fn write_sandbox_deny(

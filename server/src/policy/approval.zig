@@ -27,6 +27,8 @@ const sqlite = @import("../store/sqlite.zig");
 const db_module = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
 const Clock = @import("../clock.zig").Clock;
+const vault = @import("../vault/root.zig");
+const wire_protocol = @import("../wire/protocol.zig");
 
 pub const Db = sqlite.Db;
 pub const Error = store.OpenError || db_module.Error;
@@ -79,6 +81,9 @@ pub const Body = struct {
     /// A holder's `escalate` entry sent the row on (null: none), with the entry's `why`.
     escalate: ?layers.EscalateTo = null,
     why: []const u8 = "",
+    /// When true (credential egress), ONLY a human user on the top session card may approve:
+    /// `mode: full`, grants, `parent_model`, `hand_to_model`, timeout, and unattended fail closed.
+    human_only: bool = false,
 
     pub fn encode(body: Body, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
         return std.json.Stringify.valueAlloc(arena, body, .{});
@@ -282,6 +287,19 @@ fn hand_to_model(
     body: Body,
     holder: []const u8,
 ) Error!void {
+    // Security invariant: human-only rows (credential egress) must NEVER be handed to a model.
+    if (body.human_only) {
+        _ = try answer(
+            db,
+            now_ms,
+            row.id,
+            holder,
+            .deny,
+            "credential egress requires human approval",
+            .policy,
+        );
+        return;
+    }
     var statement = try db.prepare(
         "UPDATE approval SET taken = 2, body = ?1 WHERE id = ?2 AND holder = ?3 AND answer = ''",
     );
@@ -326,6 +344,21 @@ pub fn answer_held(
     note: []const u8,
 ) Error!bool {
     if (!try exists(db)) return false;
+    if (given == .allow) {
+        // Fail closed: a model can NEVER approve a `human_only` (credential egress) row.
+        var check_stmt = try db.prepare(
+            "SELECT body FROM approval WHERE id = ?1 AND holder = ?2 AND taken = 2 AND answer = ''",
+        );
+        defer check_stmt.finalize();
+        try check_stmt.bind_int(1, id);
+        try check_stmt.bind_text(2, holder);
+        if (!try check_stmt.step()) return false;
+        const raw_body = check_stmt.column_text(0);
+        var scratch: [8192]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+        const parsed = Body.decode(fba.allocator(), raw_body) catch return false;
+        if (parsed == null or parsed.?.human_only) return false;
+    }
     var statement = try db.prepare(
         \\UPDATE approval SET answer = ?1, answered_by = holder, note = ?2, answered_at = ?3
         \\ WHERE id = ?4 AND holder = ?5 AND taken = 2 AND answer = ''
@@ -722,6 +755,61 @@ pub fn serve(db: Db, arena: std.mem.Allocator, now_ms: i64, holder: Holder) Erro
             continue;
         };
         const verdict = try decide(arena, holder.policy, holder.grants, body.actions);
+        // Security invariant: human-only rows (credential egress) NEVER auto-allow from
+        // `mode: full` or grants and NEVER hand off to `parent_model`; they escalate directly
+        // to the top session's human user card, failing closed when unattended.
+        if (body.human_only) {
+            if (verdict == .deny) {
+                _ = try answer(db, now_ms, row.id, holder.id, .deny, verdict.deny, .holder);
+                continue;
+            }
+            if (holder.parent.len == 0) {
+                try for_user.append(arena, .{ .row = row, .body = body, .rule = null });
+                continue;
+            }
+            var top_buffer: [ID_BYTES_MAX]u8 = undefined;
+            const top = (try top_of(db, &top_buffer, holder.parent)) orelse {
+                _ = try answer(
+                    db,
+                    now_ms,
+                    row.id,
+                    holder.id,
+                    .deny,
+                    "no top session to ask",
+                    .policy,
+                );
+                continue;
+            };
+            if (body.chain.len >= CHAIN_MAX) {
+                _ = try answer(
+                    db,
+                    now_ms,
+                    row.id,
+                    holder.id,
+                    .deny,
+                    "the approval chain is too long",
+                    .policy,
+                );
+                continue;
+            }
+            if (!try listening(db, top)) {
+                _ = try answer(
+                    db,
+                    now_ms,
+                    row.id,
+                    holder.id,
+                    .unattended,
+                    "credential egress requires a human user",
+                    .policy,
+                );
+                continue;
+            }
+            var next = body;
+            next.escalate = .user;
+            next.chain = try std.mem.concat(arena, []const u8, &.{ body.chain, &.{holder.id} });
+            _ = try pass(db, now_ms, row.id, holder.id, top, try next.encode(arena));
+            continue;
+        }
         // A row sent to the user: the top's own deny still holds, else the card.
         if (body.escalate == .user and holder.parent.len == 0) {
             switch (verdict) {
@@ -978,6 +1066,196 @@ pub fn card_text(
         why,
         try std.mem.join(arena, CHAIN_SEPARATOR, body.chain),
     });
+}
+
+// ---- vault credential egress human-only approval bridge ---------------------------------
+
+/// Maps a vault `FillPlacement` to its wire `CredentialPlacement` closed enum.
+pub fn wire_placement(placement: vault.FillPlacement) wire_protocol.CredentialPlacement {
+    return switch (placement) {
+        .headers_only => .headers_only,
+        .query => .query,
+        .body_json => .body_json,
+        .basic_auth => .basic_auth,
+    };
+}
+
+/// Maps a wire `CredentialPlacement` back to a vault `FillPlacement` closed enum.
+pub fn vault_placement(placement: wire_protocol.CredentialPlacement) vault.FillPlacement {
+    return switch (placement) {
+        .headers_only => .headers_only,
+        .query => .query,
+        .body_json => .body_json,
+        .basic_auth => .basic_auth,
+    };
+}
+
+/// Safe metadata for a credential egress approval request. NEVER holds raw secret bytes.
+pub const CredentialEgressRequest = struct {
+    credential_id: []const u8,
+    owner_kind: vault.OwnerKind = .project,
+    owner_id: []const u8 = "",
+    scheme: vault.Scheme = .https,
+    host: []const u8,
+    port: u16,
+    placement: vault.FillPlacement = .headers_only,
+    handle_id: ?[]const u8 = null,
+    caller_chain: []const []const u8 = &.{},
+    run_id: []const u8 = "",
+    call_id: []const u8 = "",
+    reason: []const u8 = "",
+    /// Initial policy evaluation decision that triggered approval (e.g., `.ask_user`,
+    /// `.deny_host_not_allowed`, `.deny_placement_not_allowed`).
+    decision: vault.EgressDecision = .ask_user,
+    /// Optional Layer 1/2 redactor to scrub any free-text note before persisting audit rows.
+    redactor: ?*const vault.Redactor = null,
+};
+
+/// Result of settling a credential egress approval through the human-only gate.
+pub const CredentialApprovalOutcome = struct {
+    verdict: vault.ApprovalVerdict,
+    decision: vault.EgressDecision,
+    audit_id: i64,
+};
+
+pub const CredentialApprovalError = audit.CredentialAuditError;
+
+const CREDENTIAL_APPROVAL_DECISIONS = [_]wire_protocol.ApprovalDecision{
+    .once,
+    .session,
+    .project,
+    .deny,
+};
+
+/// Builds a wire `request/approval` card for a credential egress prompt.
+/// Carries ONLY safe metadata; `timeout_ms` is always 0 so the agent never auto-answers.
+pub fn credential_wire_request(
+    request_id: []const u8,
+    session_id: []const u8,
+    req: CredentialEgressRequest,
+) wire_protocol.Request {
+    return .{
+        .request = request_id,
+        .session = session_id,
+        .kind = .credential_egress,
+        .reason = req.reason,
+        .available_decisions = &CREDENTIAL_APPROVAL_DECISIONS,
+        .credential_egress = .{
+            .credential_id = req.credential_id,
+            .host = req.host,
+            .port = req.port,
+            .allow_http = req.scheme == .http,
+            .placement = wire_placement(req.placement),
+            .handle_id = req.handle_id,
+            .reason = req.reason,
+        },
+        .@"x-ymir/timeout_ms" = 0,
+    };
+}
+
+fn answered_by_of(reply_in: Reply) vault.AnsweredBy {
+    return switch (reply_in.answer) {
+        .timeout => .timeout,
+        .unattended => .unattended,
+        .none => .cancelled,
+        .allow_once, .allow_session, .allow_project, .deny => blk: {
+            if (vault.egress.parse_answered_by(reply_in.by)) |parsed| {
+                break :blk parsed;
+            } else |_| {
+                if (std.mem.eql(u8, reply_in.by, BY_POLICY)) break :blk .unattended;
+                break :blk .parent_model;
+            }
+        },
+    };
+}
+
+fn choice_of(ans: Answer) vault.ApprovalChoice {
+    return switch (ans) {
+        .allow_once => .once,
+        .allow_session => .session,
+        .allow_project => .project,
+        .deny, .timeout, .unattended, .none => .deny,
+    };
+}
+
+/// Fail-closed human-only settlement for credential egress approval.
+///
+/// Security invariants:
+/// - ONLY `reply_in.by == "user"` with `.allow_once` / `.allow_session` / `.allow_project`
+///   produces an approved verdict and `.allow` decision.
+/// - `policy_mode_full` (`mode: full`), `parent_model`, `hand_to_model`, worker run ids,
+///   `BY_POLICY`, `.timeout`, `.unattended`, and `.deny` ALWAYS fail closed.
+/// - Writes one redacted `policy_event` audit row via `audit.write_credential_egress` when
+///   `audit_db` is present, with zero plaintext or encoded secret bytes.
+pub fn settle_credential_egress(
+    audit_db: ?sqlite.Db,
+    gpa: std.mem.Allocator,
+    now_ms: i64,
+    req: CredentialEgressRequest,
+    reply_in: Reply,
+    policy_mode_full: bool,
+) CredentialApprovalError!CredentialApprovalOutcome {
+    // Explicitly ignore `mode: full`: credential egress can NEVER be auto-approved by mode.
+    _ = policy_mode_full;
+
+    const actor = answered_by_of(reply_in);
+    const choice = choice_of(reply_in.answer);
+    const verdict = vault.egress.evaluate_approval(.{
+        .answered_by = actor,
+        .choice = choice,
+    });
+
+    const approved = switch (verdict) {
+        .approved_once, .approved_session, .approved_project => true,
+        .denied => false,
+    };
+
+    const final_decision: vault.EgressDecision = if (approved)
+        .allow
+    else switch (req.decision) {
+        .allow, .ask_user => .deny_host_not_allowed,
+        else => req.decision,
+    };
+
+    const recorded_answer: audit.Answer = if (approved)
+        reply_in.answer
+    else switch (reply_in.answer) {
+        .timeout => .timeout,
+        .unattended => .unattended,
+        else => .deny,
+    };
+
+    const audit_id: i64 = if (audit_db) |db|
+        try audit.write_credential_egress(db, gpa, .{
+            .at_ms = now_ms,
+            .run = req.run_id,
+            .call_id = req.call_id,
+            .card = .{
+                .credential_id = req.credential_id,
+                .owner_kind = req.owner_kind,
+                .owner_id = req.owner_id,
+                .scheme = req.scheme,
+                .host = req.host,
+                .port = req.port,
+                .placement = req.placement,
+                .caller_chain = req.caller_chain,
+                .decision = final_decision,
+            },
+            .decision = if (approved) .ask else .deny,
+            .answer = recorded_answer,
+            .answered_by = if (reply_in.by.len > 0) reply_in.by else BY_POLICY,
+            .answered_at_ms = now_ms,
+            .note = reply_in.note,
+            .redactor = req.redactor,
+        })
+    else
+        0;
+
+    return .{
+        .verdict = verdict,
+        .decision = final_decision,
+        .audit_id = audit_id,
+    };
 }
 
 // ---- tests ------------------------------------------------------------------------------
@@ -1479,4 +1757,203 @@ test "approval: settle returns the holder's answer" {
     try testing.expectEqual(Answer.deny, got.answer);
     try testing.expectEqualStrings("not now", got.note);
     try testing.expectEqualStrings("mid", got.by);
+}
+
+test "V2B: wire credential card, human-only approval, and redacted audit" {
+    const gpa = testing.allocator;
+    const wire_codec = @import("../wire/codec.zig");
+    const secret = "sk-live-v2b-never-in-wire-or-audit-555555";
+
+    // 1. Wire `request/approval` card round-trips metadata without plaintext secret.
+    const req_meta: CredentialEgressRequest = .{
+        .credential_id = "github_api_token",
+        .owner_kind = .project,
+        .owner_id = "proj_1",
+        .scheme = .https,
+        .host = "api.github.com",
+        .port = 443,
+        .placement = .query,
+        .handle_id = "ymir_cred_0123456789abcdef0123456789abcdef",
+        .caller_chain = &.{ "main", "worker_1" },
+        .run_id = "worker_1",
+        .call_id = "call_42",
+        .reason = "MCP tool requires query placement",
+        .decision = .deny_placement_not_allowed,
+    };
+    const wire_req = credential_wire_request("rq-1", "s-1", req_meta);
+    try testing.expectEqual(wire_protocol.RequestKind.credential_egress, wire_req.kind);
+    try testing.expectEqual(@as(i64, 0), wire_req.@"x-ymir/timeout_ms");
+
+    var encoded_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer encoded_buf.deinit();
+    try wire_codec.encode(&encoded_buf.writer, wire_req);
+    const wire_json = encoded_buf.written();
+    try testing.expect(std.mem.indexOf(u8, wire_json, secret) == null);
+    try testing.expect(std.mem.indexOf(u8, wire_json, "\"credential_egress\"") != null);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var diag: wire_codec.Diagnostic = .{};
+    const decoded = try wire_codec.decode(wire_protocol.Request, arena, wire_json, &diag);
+    try testing.expectEqual(wire_protocol.RequestKind.credential_egress, decoded.kind);
+    const card = decoded.credential_egress.?;
+    try testing.expectEqualStrings("github_api_token", card.credential_id);
+    try testing.expectEqualStrings("api.github.com", card.host);
+    try testing.expectEqual(@as(u16, 443), card.port);
+    try testing.expect(!card.allow_http);
+    try testing.expectEqual(wire_protocol.CredentialPlacement.query, card.placement);
+    try testing.expectEqualStrings("ymir_cred_0123456789abcdef0123456789abcdef", card.handle_id.?);
+
+    // Unknown enum values at the wire/JSON boundary MUST fail closed with an error.
+    const bad_placement_json =
+        "{\"request\":\"rq-2\",\"session\":\"s-1\",\"kind\":\"credential_egress\"," ++
+        "\"credential_egress\":{\"credential_id\":\"c1\",\"host\":\"api.github.com\"," ++
+        "\"port\":443,\"placement\":\"raw_env\"}}";
+    try testing.expectError(
+        error.UnknownName,
+        wire_codec.decode(wire_protocol.Request, arena, bad_placement_json, &diag),
+    );
+    const bad_kind_json =
+        \\{"request":"rq-3","session":"s-1","kind":"unknown_kind"}
+    ;
+    try testing.expectError(
+        error.UnknownName,
+        wire_codec.decode(wire_protocol.Request, arena, bad_kind_json, &diag),
+    );
+
+    // 2. `serve` with `human_only = true` NEVER auto-allows under `mode: full` or hands to model.
+    {
+        var tree: Tree = try .init(true);
+        defer tree.deinit();
+        const db = tree.t.db;
+        const body: Body = .{
+            .call = "c-cred",
+            .tool = "vault_egress",
+            .what = "credential_id=github_api_token host=api.github.com:443",
+            .actions = &.{"exec true"},
+            .human_only = true,
+        };
+        const begun = try begin(db, tree.arena(), 10, "builder", "n-cred", body, .deny);
+        const posted_id = switch (begun) {
+            .posted => |id| id,
+            .answered => return error.TestUnexpectedResult,
+        };
+        // Even with a permissive policy (`mode: full` / allow all + escalate to parent_model),
+        // `mid` MUST NOT auto-allow or hand to model; it forwards straight to `sup:s1`.
+        const full_policy_json =
+            "{\"mode\":\"full\",\"rules\":[{\"allow\":\"exec *\"}]," ++
+            "\"escalate\":[{\"match\":\"exec *\",\"to\":\"parent_model\"}]}";
+        var full_policy = try layers.Policy.load(
+            testing.allocator,
+            &.{full_policy_json},
+            .{ .workspace = "/p", .project = "/p" },
+        );
+        defer full_policy.deinit();
+        const mid_holder: Holder = .{
+            .id = "mid",
+            .parent = "sup:s1",
+            .policy = &full_policy,
+            .grants = .{},
+        };
+        const mid_cards = try serve(db, tree.arena(), 20, mid_holder);
+        try testing.expectEqual(@as(usize, 0), mid_cards.len);
+        const forwarded = (try get(db, tree.arena(), posted_id)).?;
+        try testing.expectEqualStrings("sup:s1", forwarded.holder);
+        try testing.expectEqual(Answer.none, forwarded.answer);
+        try testing.expectEqual(Taken.open, forwarded.taken);
+
+        // `hand_to_model` directly on a `human_only` row fails closed (denies).
+        try hand_to_model(db, tree.arena(), 25, forwarded, body, "sup:s1");
+        const after_hand = (try get(db, tree.arena(), posted_id)).?;
+        try testing.expectEqual(Answer.deny, after_hand.answer);
+        try testing.expectEqualStrings(BY_POLICY, after_hand.answered_by);
+    }
+
+    // 3. `settle_credential_egress` rejects parent_model, mode: full, unattended, and timeout;
+    //    accepts ONLY `answered_by == "user"`, writing redacted `policy_event` rows.
+    var audit_db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer audit_db.close();
+    for (schema.of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try audit_db.exec(object.sql);
+    }
+
+    const secret_inputs = [_]vault.SecretInput{try vault.redact.secret_input(secret)};
+    var redactor = try vault.Redactor.init(gpa, &secret_inputs);
+    defer redactor.deinit(gpa);
+
+    var req_with_redactor = req_meta;
+    req_with_redactor.redactor = &redactor;
+
+    const denied_cases = [_]struct {
+        reply: Reply,
+        mode_full: bool,
+    }{
+        .{
+            .reply = .{ .answer = .allow_once, .by = "parent_model", .note = secret },
+            .mode_full = false,
+        },
+        .{
+            .reply = .{ .answer = .allow_once, .by = "auto_full", .note = secret },
+            .mode_full = true,
+        },
+        .{
+            .reply = .{ .answer = .allow_once, .by = "worker_parent", .note = secret },
+            .mode_full = true,
+        },
+        .{
+            .reply = .{ .answer = .unattended, .by = BY_POLICY, .note = "no user" },
+            .mode_full = true,
+        },
+        .{
+            .reply = .{ .answer = .timeout, .by = BY_POLICY, .note = "timed out" },
+            .mode_full = true,
+        },
+        .{
+            .reply = .{ .answer = .deny, .by = BY_USER, .note = "rejected by user" },
+            .mode_full = true,
+        },
+    };
+    for (denied_cases, 0..) |tc, idx| {
+        const out = try settle_credential_egress(
+            audit_db,
+            gpa,
+            1_000 + @as(i64, @intCast(idx)),
+            req_with_redactor,
+            tc.reply,
+            tc.mode_full,
+        );
+        try testing.expectEqual(vault.ApprovalVerdict.denied, out.verdict);
+        try testing.expectEqual(vault.EgressDecision.deny_placement_not_allowed, out.decision);
+        try testing.expect(out.audit_id > 0);
+    }
+
+    // ONLY `answered_by == "user"` approves.
+    const approved = try settle_credential_egress(
+        audit_db,
+        gpa,
+        2_000,
+        req_with_redactor,
+        .{ .answer = .allow_session, .by = BY_USER, .note = "approved with note " ++ secret },
+        true,
+    );
+    try testing.expectEqual(vault.ApprovalVerdict.approved_session, approved.verdict);
+    try testing.expectEqual(vault.EgressDecision.allow, approved.decision);
+    try testing.expect(approved.audit_id > 0);
+
+    // Inspect every written `policy_event` row: exact count (7) and ZERO secret bytes anywhere.
+    const rows = try audit.read_log(arena, audit_db, 20);
+    try testing.expectEqual(@as(usize, denied_cases.len + 1), rows.len);
+    for (rows) |row| {
+        try testing.expectEqualStrings("vault_egress", row.tool);
+        try testing.expectEqualStrings("vault", row.layer);
+        try testing.expect(std.mem.indexOf(u8, row.action, secret) == null);
+        try testing.expect(std.mem.indexOf(u8, row.rule, secret) == null);
+        try testing.expect(std.mem.indexOf(u8, row.note, secret) == null);
+    }
+    // Newest row is the human approval.
+    try testing.expectEqualStrings("user", rows[0].answered_by);
+    try testing.expectEqualStrings("allow_session", rows[0].answer);
+    try testing.expect(std.mem.indexOf(u8, rows[0].note, vault.REDACTED_MARKER) != null);
 }

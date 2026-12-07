@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
+const vault = @import("../vault/root.zig");
 
 /// The longest text of one column; a longer one is cut.
 pub const TEXT_BYTES_MAX: u32 = 2048;
@@ -88,6 +89,66 @@ pub fn write_answer(
     try statement.bind_int(3, at_ms);
     try statement.bind_int(4, id);
     _ = try statement.step();
+}
+
+/// Input for writing one redacted `policy_event` row for a vault credential egress evaluation
+/// or human-approval settlement. Never carries or persists raw secret bytes.
+pub const CredentialEgressAudit = struct {
+    at_ms: i64,
+    run: []const u8 = "",
+    call_id: []const u8 = "",
+    card: vault.ApprovalCard,
+    /// `.ask` for an approval settlement row, `.deny` for a fail-closed egress denial.
+    decision: Decision = .deny,
+    answer: Answer = .none,
+    answered_by: []const u8 = "",
+    answered_at_ms: i64 = 0,
+    note: []const u8 = "",
+    /// Optional active Layer 1/2 redactor to scrub any free-text note before persisting.
+    redactor: ?*const vault.Redactor = null,
+};
+
+pub const CredentialAuditError = sqlite.Error || std.mem.Allocator.Error || std.Io.Writer.Error;
+
+/// Writes one redacted `policy_event` row for a credential egress evaluation or settlement.
+/// Formats the action exclusively from `vault.egress.format_audit_summary` and scrubs the note
+/// with both `audit.redact` and any supplied `vault.Redactor`.
+pub fn write_credential_egress(
+    db: sqlite.Db,
+    gpa: std.mem.Allocator,
+    input: CredentialEgressAudit,
+) CredentialAuditError!i64 {
+    const summary = try vault.egress.audit_summary_alloc(gpa, input.card);
+    defer gpa.free(summary);
+
+    var note_owned: ?[]u8 = null;
+    defer if (note_owned) |buf| {
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
+    };
+    const note_pre = if (input.redactor) |red| blk: {
+        const scrubbed = try vault.redact_slice(gpa, red, input.note);
+        note_owned = scrubbed;
+        break :blk scrubbed;
+    } else input.note;
+
+    var note_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const note_clean = redact(note_pre, &note_buf);
+
+    return write(db, .{
+        .at_ms = input.at_ms,
+        .run = input.run,
+        .call_id = input.call_id,
+        .tool = "vault_egress",
+        .action = summary,
+        .decision = input.decision,
+        .rule = @tagName(input.card.decision),
+        .layer = "vault",
+        .answer = input.answer,
+        .answered_by = input.answered_by,
+        .answered_at_ms = input.answered_at_ms,
+        .note = note_clean,
+    });
 }
 
 /// One `!!` shell line of the user, written before it starts: it runs with no policy check,
