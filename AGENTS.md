@@ -8,6 +8,8 @@
   that move to Zig; do not add new ones.
 - `docs/architecture/primitives.zon`: system primitives, ownership roots, invariants, doc links, and review/skill
   traits (validated by `zig build doc_check`; classify paths with `zig build primitives_classify -- <path>...`).
+- `docs/testing.md`: testing policy (when a change needs a test, capability-based placement, workflow tests with
+  independent oracles, no copy pins or tautological absence tests, and no invasive test-only code in production).
 
 ## Rules
 
@@ -58,11 +60,15 @@
 - The port from the Odin reference is done (user decision 2026-12-03, `port-parity-checks-end.md`). The Zig
   tests are the baseline: no parity runs, no reference ledger, no probes against the reference binary, and no
   `reference:` marker is needed on a new test. The tests that came from the reference stay as regression tests.
-- Model-visible text: the expected strings in the tests are the contract. A change to a model-visible text or a
-  refusal is a deliberate change: the same commit updates its test, and the report names it.
-- A new behavior or a fix gets a test that fails before the change. A lane is accepted when that test went red,
-  then green. A measurement is needed only for a speed claim. Only policy, sandbox and trust changes get an
-  independent review.
+- Model-visible contracts vs copy: keep tests on active refusal contracts, wire schemas, and observable behavior.
+  A change to an active refusal or wire contract is deliberate: update its test in the same commit and name it in
+  the report. Do not add byte-for-byte pins of instructional prompts/descriptions or tautological absence tests for
+  vanished copy (see `docs/testing.md`).
+- Testing bar (`docs/testing.md`): "No new tests needed" is normal when existing tests already run the changed path
+  or for copy, layout, docs, config, or behavior-preserving refactors. Add a test for critical denials/invariants,
+  bug fixes (one red-then-green regression test), or new observable behavior not yet covered; extend the capability's
+  existing test instead of creating a new slice-numbered block, and never add invasive test-only code to production.
+  A measurement is needed only for a speed claim. Only policy, sandbox and trust changes get an independent review.
 - Before a speed lane: measure the route, then change it.
 - A review blocks only on: an acceptance criterion of the brief that fails; a model-visible text that changed
   without a reason (with the input and both outputs); a policy failure (a denied read, write or run takes effect, or its data shows in a

@@ -82,6 +82,17 @@ const DOCS = [_]Doc{
         },
     },
     .{
+        .path = "docs/testing.md",
+        .headings = &.{
+            "Decide whether the change needs a test",
+            "Put it where the capability is already tested",
+            "Test the workflow",
+            "Contracts, copy pins, and absence assertions",
+            "No invasive test-only code in production",
+            "Handoff reporting",
+        },
+    },
+    .{
         .path = "docs/mcp.md",
         .headings = &.{ "Configuration", "Stdio servers", "HTTP servers", "Start and failures" },
     },

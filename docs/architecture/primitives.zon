@@ -271,7 +271,7 @@
             .skill = .zig_lang,
             .test_filter = "gate",
             .code = .{ "build.zig", "tools/gate/" },
-            .docs = .{ "docs/gate.md", "docs/release.md" },
+            .docs = .{ "docs/gate.md", "docs/testing.md", "docs/release.md" },
         },
         .{
             .id = "tools_benches",
