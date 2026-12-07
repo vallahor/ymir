@@ -21,6 +21,7 @@ test {
     _ = catalog;
     _ = model_text;
     _ = files;
+    _ = @import("files_test.zig");
     _ = read_defs;
     _ = @import("defs_cache.zig");
     _ = @import("file_cache.zig");
