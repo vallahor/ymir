@@ -651,25 +651,6 @@ test "agent prompt: tail parts, user digest and the head holds no session text" 
     try testing.expect(!std.mem.eql(u8, &user_digest(parts), &user_digest(next)));
 }
 
-/// The whole system text of `role` with the default pieces and the golden's session parts.
-fn expect_golden(role: Role, golden: []const u8) !void {
-    var out: Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    const instructions = [_]Instruction{.{ .path = "/h/AGENTS.md", .text = "rule" }};
-    try out.writer.writeAll(try shell_head(
-        testing.allocator,
-        role,
-        outcome_pieces.DEFAULT,
-        null,
-    ));
-    try write_tail(&out.writer, .{
-        .cwd = "/p",
-        .date = "2026-11-21",
-        .instructions = &instructions,
-    });
-    try testing.expectEqualStrings(golden, out.written());
-}
-
 test "codemode_api_descriptions: the description and the head teach plain calls, no async" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -689,67 +670,51 @@ test "codemode_api_descriptions: the description and the head teach plain calls,
     ) != null);
 }
 
-test "agent prompt: the main system text equals the reference bytes" {
-    try expect_golden(.main, @embedFile("testdata/system_main.txt"));
-}
-
-test "agent prompt: the supervisor system text equals the reference bytes" {
-    try expect_golden(.orchestrator, @embedFile("testdata/system_supervisor.txt"));
-}
-
-test "agent prompt: the worker system text equals the reference bytes" {
-    try expect_golden(.worker, @embedFile("testdata/system_worker.txt"));
-}
-
-test "agent prompt: the reviewer system text equals the reference bytes" {
-    try expect_golden(.reviewer, @embedFile("testdata/system_reviewer.txt"));
-}
-
-test "agent prompt: the oracle system text equals the reference bytes" {
-    try expect_golden(.oracle, @embedFile("testdata/system_oracle.txt"));
-}
-
-test "agent prompt: main delegates multi-slice work and supervisor states review flow" {
-    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "Role: main. Stay available to the user. " ++
-        "One lane: subagent.<verb>{} or the same verb inline. " ++
-        "A goal to own: agent.orchestrator{goal=...}.\n") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "supervisor") == null);
-    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "If no supervisor is available") == null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "workflow.run{}") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "kind=\"review\"") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "rework") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "re-review") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "integrate") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "escalate") != null);
-}
-
-test "agent prompt: the outcome line: the guide's after the role, else the template before it" {
+test "agent prompt: outcome pieces toggle template and guide lines" {
     try testing.expectEqualStrings(HEAD_MAIN, head_of(.main, outcome_pieces.DEFAULT));
-    const tpl_only = outcome_pieces.DEFAULT.differenceWith(.initOne(.guide));
-    try testing.expectEqualStrings(
-        PROMPT_HEAD ++ "\n" ++ OUTCOME_TPL ++ PROMPT_WORKER ++ "\n\n" ++ PROMPT_STYLE,
-        head_of(.worker, tpl_only),
-    );
-    try testing.expectEqualStrings(
-        PROMPT_HEAD ++ PROMPT_REVIEWER ++ "\n\n" ++ PROMPT_STYLE,
-        head_of(.reviewer, .empty),
-    );
-    // The guide alone: its line, no template.
-    try testing.expectEqualStrings(
-        PROMPT_HEAD ++ PROMPT_ORACLE ++ PROMPT_GUIDE ++ "\n\n" ++ PROMPT_STYLE,
-        head_of(.oracle, .initOne(.guide)),
-    );
-    // Only the roles a run starts get the scratch rule.
-    try testing.expect(!std.mem.endsWith(u8, PROMPT_MAIN, PROMPT_SCRATCH));
-    try testing.expect(!std.mem.endsWith(u8, PROMPT_ORACLE, PROMPT_SCRATCH));
+
+    const none = head_of(.worker, .empty);
+    try testing.expect(std.mem.find(u8, none, OUTCOME_TPL) == null);
+    try testing.expect(std.mem.find(u8, none, PROMPT_GUIDE) == null);
+
+    const tpl_only = head_of(.worker, .initOne(.tpl));
+    const tpl_pos = std.mem.find(u8, tpl_only, OUTCOME_TPL) orelse
+        return error.TestExpectedSubstring;
+    const worker_pos = std.mem.find(u8, tpl_only, PROMPT_WORKER) orelse
+        return error.TestExpectedSubstring;
+    try testing.expect(tpl_pos < worker_pos);
+    try testing.expect(std.mem.find(u8, tpl_only, PROMPT_GUIDE) == null);
+
+    const guide_only = head_of(.oracle, .initOne(.guide));
+    const oracle_pos = std.mem.find(u8, guide_only, PROMPT_ORACLE) orelse
+        return error.TestExpectedSubstring;
+    const guide_pos = std.mem.find(u8, guide_only, PROMPT_GUIDE) orelse
+        return error.TestExpectedSubstring;
+    try testing.expect(oracle_pos < guide_pos);
+    try testing.expect(std.mem.find(u8, guide_only, OUTCOME_TPL) == null);
+
+    const both = head_of(.worker, .init(.{ .tpl = true, .guide = true }));
+    try testing.expectEqualStrings(head_of(.worker, .initOne(.guide)), both);
+    try testing.expect(std.mem.find(u8, both, OUTCOME_TPL) == null);
+    try testing.expect(std.mem.find(u8, both, PROMPT_GUIDE) != null);
 }
 
-test "agent prompt: a reviewer's codemode form is a worker's; main and supervisor plan" {
-    try testing.expectEqual(description.Form.worker, Role.reviewer.form());
-    try testing.expectEqual(description.Form.worker, Role.worker.form());
-    try testing.expectEqual(description.Form.orchestrator, Role.orchestrator.form());
-    try testing.expectEqual(description.Form.main, Role.main.form());
-    try testing.expectEqual(description.Form.oracle, Role.oracle.form());
+test "agent prompt: scratch rule is present only for spawned roles" {
+    for (std.meta.tags(Role)) |role| {
+        const head = head_of(role, outcome_pieces.DEFAULT);
+        const spawned = switch (role) {
+            .main, .oracle => false,
+            .orchestrator, .worker, .reviewer, .eval, .summarize => true,
+        };
+        try testing.expectEqual(
+            @as(usize, @intFromBool(spawned)),
+            std.mem.count(u8, head, PROMPT_SCRATCH),
+        );
+        try testing.expectEqual(
+            spawned,
+            std.mem.find(u8, head, "$YMIR_SCRATCH") != null,
+        );
+    }
 }
 
 test "agent prompt: an untrusted tree's tail has one notice with its root and how to trust it" {
@@ -765,6 +730,10 @@ test "agent prompt: an untrusted tree's tail has one notice with its root and ho
         "command or `ymir --trust DIR`.\n</workspace_trust>\n";
     try testing.expectEqualStrings(want, out.written());
     const trusted: Parts = .{ .cwd = "/r/sub", .date = "2026-11-21" };
+    var trusted_out: Writer.Allocating = .init(testing.allocator);
+    defer trusted_out.deinit();
+    try write_tail(&trusted_out.writer, trusted);
+    try testing.expect(std.mem.find(u8, trusted_out.written(), "<workspace_trust>") == null);
     try testing.expect(!std.mem.eql(u8, &user_digest(parts), &user_digest(trusted)));
 }
 

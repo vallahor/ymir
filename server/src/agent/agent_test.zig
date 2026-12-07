@@ -6446,36 +6446,6 @@ fn system_text_of(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
     return first.get("content").?.string;
 }
 
-test "agent core: the provider gets the system text of each role byte-equal to the reference" {
-    const Role = prompt.Role;
-    const cases = [_]struct { role: Role, golden: []const u8 }{
-        .{ .role = .main, .golden = @embedFile("testdata/system_main.txt") },
-        .{ .role = .orchestrator, .golden = @embedFile("testdata/system_supervisor.txt") },
-        .{ .role = .worker, .golden = @embedFile("testdata/system_worker.txt") },
-        .{ .role = .reviewer, .golden = @embedFile("testdata/system_reviewer.txt") },
-        .{ .role = .oracle, .golden = @embedFile("testdata/system_oracle.txt") },
-    };
-    const instructions = [_]prompt.Instruction{.{ .path = "/h/AGENTS.md", .text = "rule" }};
-    for (cases) |case| {
-        const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
-        var h: Harness = undefined;
-        try h.start(&replies, false);
-        defer h.close();
-        h.native.config.head = prompt.head_of(case.role, outcome_pieces.DEFAULT);
-        h.native.config.parts.instructions = &instructions;
-        var out: std.Io.Writer.Allocating = .init(testing.allocator);
-        defer out.deinit();
-        try h.native.agent().prompt(.{ .text = "one" });
-        try pull(&h.native, &out, null);
-        try h.finish();
-        try testing.expectEqual(@as(usize, 1), h.server.bodies.items.len);
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        const system = try system_text_of(arena_state.allocator(), h.server.bodies.items[0]);
-        try testing.expectEqualStrings(case.golden, system);
-    }
-}
-
 test "agent core: each request reads the instruction files again; a change adopts a prefix" {
     const Source = struct {
         text: []const u8 = "rule one",

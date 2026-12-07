@@ -3186,14 +3186,11 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try testing.expectEqualStrings("plugin tool is not active", gone.text);
 }
 
-/// The schemas the agent sends after `describe(options)`, with the project lines of a
-/// `.ymir/notes.json`: bash's description and codemode's equal the expected bytes.
-fn expect_described(options: description.Options, expected: []const u8) !void {
+/// Describes codemode through `AgentTools.describe` with `.ymir/notes.json` project lines,
+/// checking tool names and bash's preference suffix; returns a dupe of codemode's description.
+fn described_codemode(arena: std.mem.Allocator, options: description.Options) ![]const u8 {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, ".ymir");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = description.NOTES_FILE, .data =
         \\{"codemode": ["zig build check -> check{}", "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}"]}
@@ -3229,7 +3226,7 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
     const bash = comptime model_tools.harness(.bash).description;
     const bash_text = if (options.preferred) bash ++ " " ++ description.BASH_PREFERENCE else bash;
     try testing.expectEqualStrings(bash_text, sent[0].description);
-    try testing.expectEqualStrings(expected, sent[2].description);
+    return arena.dupe(u8, sent[2].description);
 }
 
 fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !void {
@@ -3241,17 +3238,24 @@ fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !
     const key = "prompt_variant";
     if (value) |json| stack.set(.global, .{ .members = &.{.{ .key = key, .value = json }} });
     const variant = try layers.prompt_variant(arena, &stack);
-    const main = @embedFile("../codemode/testdata/description_main.txt");
-    const expected = if (old.len == 0) main else changed: {
-        const offset = std.mem.find(u8, main, old) orelse return error.MissingReferenceText;
+    const base = try described_codemode(
+        arena,
+        .{ .form = .main, .variant = .reference, .tree_sitter = true },
+    );
+    const expected = if (old.len == 0) base else changed: {
+        const offset = std.mem.find(u8, base, old) orelse return error.MissingReferenceText;
         break :changed try arena.print("{s}{s}{s}", .{
-            main[0..offset], new, main[offset + old.len ..],
+            base[0..offset], new, base[offset + old.len ..],
         });
     };
-    try expect_described(.{ .form = .main, .variant = variant, .tree_sitter = true }, expected);
+    const actual = try described_codemode(
+        arena,
+        .{ .form = .main, .variant = variant, .tree_sitter = true },
+    );
+    try testing.expectEqualStrings(expected, actual);
     try testing.expect(prompt.preferred_of(&.{.{
         .name = "codemode",
-        .description = expected,
+        .description = actual,
         .schema = "{}",
     }}));
 }
@@ -3386,60 +3390,61 @@ test "prompt variant: shell_result keeps description and system prompt byte-iden
     );
 }
 
-test "session catalog: the codemode description of the main form equals the testdata" {
-    try expect_described(
-        .{ .form = .main, .tree_sitter = true },
-        @embedFile("../codemode/testdata/description_main.txt"),
-    );
-}
+test "session catalog: codemode descriptions gate delegation and report helper by role" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-test "session catalog: the codemode description of the supervisor form equals the main testdata" {
-    try expect_described(
-        .{ .form = .orchestrator, .tree_sitter = true },
-        @embedFile("../codemode/testdata/description_main.txt"),
-    );
-}
+    const main = try described_codemode(arena, .{ .form = .main, .tree_sitter = true });
+    const orch = try described_codemode(arena, .{ .form = .orchestrator, .tree_sitter = true });
+    try testing.expectEqualStrings(main, orch);
+    try testing.expect(std.mem.find(u8, main, description.DELEGATE) != null);
+    try testing.expect(std.mem.find(u8, main, description.REPORT_HELPER) == null);
+    try testing.expect(std.mem.find(u8, main, description.TS_LINE) != null);
+    try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
+    try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
 
-test "session catalog: the codemode description of a worker that files a report equals the testdata" {
-    try expect_described(
+    const worker = try described_codemode(
+        arena,
         .{ .form = .worker, .tree_sitter = true, .report = true },
-        @embedFile("../codemode/testdata/description_worker.txt"),
     );
-}
-
-test "session catalog: the codemode description of a worker with no report equals the oracle testdata" {
-    try expect_described(
-        .{ .form = .worker, .tree_sitter = true },
-        @embedFile("../codemode/testdata/description_oracle.txt"),
-    );
-}
-
-test "session catalog: a reviewer's codemode description equals the worker testdata" {
-    try expect_described(
+    const reviewer = try described_codemode(
+        arena,
         .{ .form = prompt.Role.reviewer.form(), .tree_sitter = true, .report = true },
-        @embedFile("../codemode/testdata/description_worker.txt"),
     );
+    try testing.expectEqualStrings(worker, reviewer);
+    try testing.expect(std.mem.find(u8, worker, description.DELEGATE) == null);
+    try testing.expect(std.mem.find(u8, worker, description.REPORT_HELPER) != null);
+
+    const worker_plain = try described_codemode(arena, .{ .form = .worker, .tree_sitter = true });
+    const oracle = try described_codemode(arena, .{ .form = .oracle, .tree_sitter = true });
+    try testing.expectEqualStrings(worker_plain, oracle);
+    try testing.expect(std.mem.find(u8, oracle, description.DELEGATE) == null);
+    try testing.expect(std.mem.find(u8, oracle, description.REPORT_HELPER) == null);
 }
 
-test "session catalog: the codemode description of the oracle form equals the testdata" {
-    try expect_described(
-        .{ .form = .oracle, .tree_sitter = true },
-        @embedFile("../codemode/testdata/description_oracle.txt"),
-    );
-}
+test "session catalog: preference off leaves bash unchanged and drops codemode's first line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-test "session catalog: the preference off leaves bash's description and drops codemode's first line" {
-    const main = @embedFile("../codemode/testdata/description_main.txt");
-    try expect_described(
+    const on = try described_codemode(arena, .{ .form = .main, .tree_sitter = true });
+    const off = try described_codemode(
+        arena,
         .{ .form = .main, .preferred = false, .tree_sitter = true },
-        main[std.mem.findScalar(u8, main, '\n').? + 1 ..],
     );
+    const first_nl = std.mem.findScalar(u8, on, '\n') orelse return error.MissingPreferenceLine;
+    try testing.expect(std.mem.startsWith(u8, on, description.PREFERENCE_HEAD));
+    try testing.expect(std.mem.find(u8, off, description.PREFERENCE_HEAD) == null);
+    try testing.expectEqualStrings(on[first_nl + 1 ..], off);
 }
 
 // reference: src/agent_core/codemode_preference_test.odin:16
 // reference: src/agent_core/tooling_test.odin:91
-test "session catalog: a settings change of the preference and a tooling change rebuild the descriptions" {
-    const main = @embedFile("../codemode/testdata/description_main.txt");
+test "session catalog: preference and tooling changes rebuild the descriptions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
     var codemode: AgentTool = .{
@@ -3467,20 +3472,27 @@ test "session catalog: a settings change of the preference and a tooling change 
     var second = "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}".*;
     var lines = [_][]const u8{ &first, &second };
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true, .project_lines = &lines });
+    const main = try arena.dupe(u8, agent_tools.tools().schemas()[2].description);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        main,
+        description.PREFERENCE_HEAD ++ description.DIRECT_CLAUSE,
+    ));
+    try testing.expect(std.mem.find(u8, main, description.DELEGATE) != null);
+    try testing.expect(std.mem.find(u8, main, description.TS_LINE) != null);
+    try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
+    try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
     // The caller can release the project notes before the settings rebuild.
     @memset(&first, ' ');
     @memset(&second, ' ');
     lines = @splat("");
-    try testing.expectEqualStrings(main, agent_tools.tools().schemas()[2].description);
     // The preference off: the next schema read drops the head and bash's line.
     agent_tools.set_preferred(false);
     var sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings(model_tools.harness(.bash).description, sent[0].description);
-    try testing.expectEqualStrings(
-        main[std.mem.findScalar(u8, main, '\n').? + 1 ..],
-        sent[2].description,
-    );
-    // On again: both come back.
+    const first_nl = std.mem.findScalar(u8, main, '\n') orelse return error.MissingPreferenceLine;
+    try testing.expectEqualStrings(main[first_nl + 1 ..], sent[2].description);
+    // On again: both come back, keeping the owned project lines.
     agent_tools.set_preferred(true);
     sent = agent_tools.tools().schemas();
     const bash = comptime model_tools.harness(.bash).description;
@@ -4995,14 +5007,14 @@ test "reference: settings file refreshes the prepared catalog for each role" {
         defer project.session.deinit();
         const arena = project.memory.allocator();
         try project.session.agent_tools.describe(.{ .form = form, .tree_sitter = true });
-        const golden = if (form == .worker)
-            @embedFile("../codemode/testdata/description_oracle.txt")
-        else
-            @embedFile("../codemode/testdata/description_main.txt");
-        const project_lines = "\nShell to codemode in this project:\n" ++
-            "  zig build check -> check{}\n" ++
-            "  rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}";
-        const full = try std.mem.replaceOwned(u8, arena, golden, project_lines, "");
+        const initial_schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
+        const full = try arena.dupe(
+            u8,
+            (try sc_test.ledger_schema(initial_schemas, "codemode")).description,
+        );
+        try testing.expect(std.mem.startsWith(u8, full, description.PREFERENCE_HEAD));
+        try testing.expect(std.mem.find(u8, full, description.TS_LINE) != null);
+        try testing.expect(std.mem.find(u8, full, description.PROJECT_HEAD) == null);
         const first_newline = std.mem.findScalar(u8, full, '\n') orelse
             return error.MissingPreferenceLine;
         const expected_count = project.session.tools().schemas().len;

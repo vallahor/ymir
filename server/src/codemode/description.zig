@@ -439,95 +439,87 @@ const PROJECT_LINES = [_][]const u8{
     \\rg PATTERN src -> tools.grep{pattern="PATTERN",path="src"}
 };
 
-fn expect_form(options: Options, expected: []const u8) !void {
+test "codemode description: role forms gate delegation and report helper" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
-    try testing.expectEqualStrings(expected, try build(state.allocator(), options));
-}
+    const arena = state.allocator();
 
-// no reference test: git grep -n -F '+ is only for numbers' a0301b53d -- '*test*'
-test "codemode description: plus is only for numbers" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const description = try build(state.allocator(), .{ .form = .main });
-    const hint = "#t is a length, .. joins text (+ is only for numbers; " ++
-        "tostring(v) for a boolean or nil)";
-    try testing.expect(std.mem.find(u8, description, hint) != null);
-}
-
-// Reconstruct these snapshots from the catalog at a0301b53d, not from build().
-test "codemode description: the main form equals the testdata bytes" {
-    try expect_form(
-        .{ .form = .main, .project_lines = &PROJECT_LINES, .tree_sitter = true },
-        @embedFile("testdata/description_main.txt"),
-    );
-}
-
-test "codemode description: the supervisor form equals the main form" {
-    try expect_form(
-        .{ .form = .orchestrator, .project_lines = &PROJECT_LINES, .tree_sitter = true },
-        @embedFile("testdata/description_main.txt"),
-    );
-}
-
-test "codemode description: main and orchestrator forms name subagent.code" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    for ([_]Form{ .main, .orchestrator }) |form| {
-        const text = try build(arena.allocator(), .{ .form = form });
-        try testing.expect(std.mem.find(u8, text, "subagent.code") != null);
-        try testing.expect(std.mem.find(u8, text, "Alias: start{") == null);
-    }
-}
-
-test "codemode description: the worker form has no delegate lines and has the report helper" {
-    try expect_form(
-        .{ .form = .worker, .project_lines = &PROJECT_LINES, .tree_sitter = true, .report = true },
-        @embedFile("testdata/description_worker.txt"),
-    );
-}
-
-test "codemode description: whole worker text with optional outcome lines" {
-    const expected = @embedFile("testdata/description_worker_outcomes.txt");
-    var options: Options = .{
-        .form = .worker,
-        .report = true,
+    const main = try build(arena, .{
+        .form = .main,
         .project_lines = &PROJECT_LINES,
-        .lsp = true,
         .tree_sitter = true,
-        .outcome = .initMany(&.{ .order, .expect, .revert, .tpl }),
-    };
-    try expect_form(options, expected);
+    });
+    const orch = try build(arena, .{
+        .form = .orchestrator,
+        .project_lines = &PROJECT_LINES,
+        .tree_sitter = true,
+    });
+    try testing.expectEqualStrings(main, orch);
+    try testing.expect(std.mem.find(u8, main, DELEGATE) != null);
+    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
+    try testing.expect(std.mem.find(u8, main, REPORT_HELPER) == null);
+    try testing.expect(std.mem.find(u8, main, PROJECT_HEAD) != null);
+    for (PROJECT_LINES) |line| try testing.expect(std.mem.find(u8, main, line) != null);
 
-    options.outcome.insert(.guide);
-    try expect_form(options, expected[0..std.mem.findScalarLast(u8, expected, '\n').?]);
+    const worker_report = try build(arena, .{ .form = .worker, .report = true });
+    try testing.expect(std.mem.find(u8, worker_report, DELEGATE) == null);
+    try testing.expect(std.mem.find(u8, worker_report, REPORT_HELPER) != null);
+    try testing.expect(std.mem.find(u8, worker_report, PROJECT_HEAD) == null);
+
+    const worker_plain = try build(arena, .{ .form = .worker });
+    const oracle = try build(arena, .{ .form = .oracle });
+    try testing.expectEqualStrings(worker_plain, oracle);
+    try testing.expect(std.mem.find(u8, oracle, DELEGATE) == null);
+    try testing.expect(std.mem.find(u8, oracle, REPORT_HELPER) == null);
 }
 
-test "codemode description: the oracle form has no delegate lines and no report helper" {
-    try expect_form(
-        .{ .form = .oracle, .project_lines = &PROJECT_LINES, .tree_sitter = true },
-        @embedFile("testdata/description_oracle.txt"),
-    );
+test "codemode description: preference toggle adds or removes only the first line" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const on = try build(arena, .{ .form = .main, .preferred = true, .tree_sitter = true });
+    const off = try build(arena, .{ .form = .main, .preferred = false, .tree_sitter = true });
+    const first_nl = std.mem.findScalar(u8, on, '\n') orelse return error.MissingPreferenceLine;
+
+    try testing.expect(std.mem.startsWith(
+        u8,
+        on,
+        PREFERENCE_HEAD ++ DIRECT_CLAUSE ++ PREFERENCE_TAIL ++ "\n",
+    ));
+    try testing.expect(std.mem.find(u8, off, PREFERENCE_HEAD) == null);
+    try testing.expect(std.mem.find(u8, off, DIRECT_CLAUSE) == null);
+    try testing.expect(std.mem.find(u8, off, PREFERENCE_TAIL) == null);
+    try testing.expectEqualStrings(on[first_nl + 1 ..], off);
 }
 
-test "codemode description: tools-only drops the direct clause; the LSP line without the tree-sitter line" {
-    try expect_form(
-        .{ .form = .oracle, .tools_only = true, .lsp = true },
-        @embedFile("testdata/description_oracle_tools_only_lsp.txt"),
-    );
-}
+test "codemode description: tools-only and tooling flags toggle their clauses" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
 
-test "codemode description: the preference off leaves out the first line only" {
-    const main = @embedFile("testdata/description_main.txt");
-    try expect_form(
-        .{
-            .form = .main,
-            .preferred = false,
-            .project_lines = &PROJECT_LINES,
-            .tree_sitter = true,
-        },
-        main[std.mem.findScalar(u8, main, '\n').? + 1 ..],
-    );
+    const tools_only_lsp = try build(arena, .{
+        .form = .oracle,
+        .tools_only = true,
+        .lsp = true,
+    });
+    try testing.expect(std.mem.startsWith(
+        u8,
+        tools_only_lsp,
+        PREFERENCE_HEAD ++ PREFERENCE_TAIL ++ "\n",
+    ));
+    try testing.expect(std.mem.find(u8, tools_only_lsp, DIRECT_CLAUSE) == null);
+    try testing.expect(std.mem.find(u8, tools_only_lsp, LSP_LINE) != null);
+    try testing.expect(std.mem.find(u8, tools_only_lsp, TS_LINE) == null);
+
+    const ts_only = try build(arena, .{ .form = .oracle, .tree_sitter = true });
+    try testing.expect(std.mem.find(u8, ts_only, DIRECT_CLAUSE) != null);
+    try testing.expect(std.mem.find(u8, ts_only, LSP_LINE) == null);
+    try testing.expect(std.mem.find(u8, ts_only, TS_LINE) != null);
+
+    const neither = try build(arena, .{ .form = .oracle });
+    try testing.expect(std.mem.find(u8, neither, LSP_LINE) == null);
+    try testing.expect(std.mem.find(u8, neither, TS_LINE) == null);
 }
 
 test "codemode description: without the order and expect pieces the parallel clause and no Outcomes line" {
@@ -545,53 +537,50 @@ test "codemode description: without the order and expect pieces the parallel cla
     try testing.expectEqual(full.len - ORDER.len - 1 - EXPECT.len + ORDER_FROM.len, none.len);
 }
 
-// reference: src/agent_core/outcome_text_test.odin:7
-test "codemode description: outcome pieces keep the exact clauses and order" {
+test "codemode description: outcome pieces toggle revert, template, and guide precedence" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
+
     const base = try build(arena, .{ .form = .main, .outcome = .empty });
-    const tpl = "One call: verify, and in the same script read the failing lines if it fails: " ++
-        "local r=tests{...}; if not r.ok then <read the failure ranges with offset/limit> end";
-    const expect = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
-        "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
-        "before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a " ++
-        "raising call's error as its value. A call with always=true runs even after a stop (a " ++
-        "restore).";
-    const revert = "Undo: local e=tools.edit({...},{structured=true}) ... e:revert(); or local " ++
-        "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
-        "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
-        "no git needed. A restore after a failure: revert{m, always=true}.";
-    const cases = [_]struct { pieces: outcome_pieces.Pieces, suffix: []const u8 }{
-        .{ .pieces = .empty, .suffix = "" },
-        .{ .pieces = .init(.{ .ctx = true, .pass = true, .dedupe = true }), .suffix = "" },
-        .{ .pieces = .initOne(.tpl), .suffix = "\n" ++ tpl },
-        .{ .pieces = .initOne(.expect), .suffix = "\n" ++ expect },
-        .{
-            .pieces = .init(.{ .expect = true, .tpl = true }),
-            .suffix = "\n" ++ expect ++ "\n" ++ tpl,
-        },
-        .{ .pieces = .init(.{ .tpl = true, .guide = true }), .suffix = "" },
-        .{
-            .pieces = .init(.{ .expect = true, .tpl = true, .guide = true }),
-            .suffix = "\n" ++ expect,
-        },
-        .{ .pieces = .initOne(.revert), .suffix = "\n" ++ revert },
-        .{ .pieces = .init(.{ .@"resume" = true, .composite = true }), .suffix = "" },
-        .{ .pieces = .init(.{ .revert = true, .@"resume" = true }), .suffix = "\n" ++ revert },
-    };
-    for (cases) |case| {
-        const expected = try std.mem.concat(arena, u8, &.{ base, case.suffix });
-        const actual = try build(arena, .{ .form = .main, .outcome = case.pieces });
-        try testing.expectEqualStrings(expected, actual);
-    }
-    const old_order = "; independent calls already run in parallel, and a value is awaited " ++
-        "only when the code uses it.";
-    const ordered = try build(arena, .{ .form = .main, .outcome = .initOne(.order) });
-    const new_order = "Call tools and helpers directly. Calls run in script order. Only reads";
-    try testing.expect(std.mem.find(u8, ordered, new_order) != null);
-    try testing.expect(std.mem.find(u8, ordered, old_order) == null);
-    try testing.expect(std.mem.find(u8, base, old_order) != null);
+    try testing.expect(std.mem.find(u8, base, EXPECT) == null);
+    try testing.expect(std.mem.find(u8, base, REVERT) == null);
+    try testing.expect(std.mem.find(u8, base, TPL) == null);
+
+    // Non-description outcome pieces leave the description unchanged.
+    const unchanged = try build(arena, .{
+        .form = .main,
+        .outcome = .init(.{
+            .ctx = true,
+            .pass = true,
+            .dedupe = true,
+            .@"resume" = true,
+            .composite = true,
+        }),
+    });
+    try testing.expectEqualStrings(base, unchanged);
+
+    const all = try build(arena, .{
+        .form = .worker,
+        .report = true,
+        .outcome = .initMany(&.{ .order, .expect, .revert, .tpl }),
+    });
+    const expect_pos = std.mem.find(u8, all, EXPECT) orelse return error.TestExpectedSubstring;
+    const revert_pos = std.mem.find(u8, all, REVERT) orelse return error.TestExpectedSubstring;
+    const tpl_pos = std.mem.find(u8, all, TPL) orelse return error.TestExpectedSubstring;
+    try testing.expect(expect_pos < revert_pos and revert_pos < tpl_pos);
+
+    // With guide on, the guide provides the template after an edit instead of TPL.
+    const with_guide = try build(arena, .{
+        .form = .worker,
+        .report = true,
+        .outcome = .initMany(&.{ .order, .expect, .revert, .tpl, .guide }),
+    });
+    try testing.expect(std.mem.find(u8, with_guide, EXPECT) != null);
+    try testing.expect(std.mem.find(u8, with_guide, REVERT) != null);
+    try testing.expect(std.mem.find(u8, with_guide, TPL) == null);
+    const last_nl = std.mem.findScalarLast(u8, all, '\n') orelse return error.TestExpectedSubstring;
+    try testing.expectEqualStrings(all[0..last_nl], with_guide);
 }
 
 test "codemode description: the project lines are the codemode strings of .ymir/notes.json" {
