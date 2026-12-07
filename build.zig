@@ -333,6 +333,10 @@ pub fn build(b: *std.Build) void {
     doc_check.addArg(b.graph.zig_exe);
     doc_check.addArtifactArg(tool_exe(b, "plugin_check"));
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    const prim_run = gate_run(b, "primitives");
+    prim_run.addPassthruArgs();
+    b.step("primitives_classify", "Validate or classify paths via docs/architecture/primitives.zon")
+        .dependOn(&prim_run.step);
     // `zig build plugin_check -- DIR [--call OPERATION ...]`: the plugin check on a package.
     const plugin_check = b.addRunArtifact(tool_exe(b, "plugin_check"));
     plugin_check.addArtifactArg(exe);
@@ -1732,6 +1736,7 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "common",
     "conformance",
     "doc_check",
+    "primitives",
     "smoke",
     "headless_check",
     "gate",

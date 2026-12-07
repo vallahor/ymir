@@ -6,6 +6,8 @@
 - `ui/gui/` and `ui/tui/`: clients. They talk to the server only through the wire.
 - `tools/`: project programs in Zig that `build.zig` builds and runs. The `tools/*.lua` files there are old scripts
   that move to Zig; do not add new ones.
+- `docs/architecture/primitives.zon`: system primitives, ownership roots, invariants, doc links, and review/skill
+  traits (validated by `zig build doc_check`; classify paths with `zig build primitives_classify -- <path>...`).
 
 ## Rules
 

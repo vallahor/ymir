@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
+const primitives = @import("primitives.zig");
 const Io = std.Io;
 
 const Doc = struct {
@@ -818,6 +819,7 @@ pub fn main(init: std.process.Init) !u8 {
     for (DOCS) |d| try c.check_doc(d);
     try c.check_schema();
     try c.check_plugin_example();
+    c.failures += try primitives.check_file(arena, io, output, primitives.DEFAULT_MAP_PATH);
     try Io.Dir.cwd().deleteTree(io, SCRATCH);
     try output.print("doc_check: {d} docs, {d} Lua blocks, {d} failures, {d} warnings\n", .{
         DOCS.len,
