@@ -87,7 +87,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "ends (report{}); it never closes a step." },
     .{ "deliver", "deliver{verb:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
         "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
-        "-> {..., line}: main or oracle ends an inline stage and records the validated result." },
+        "-> {..., line}: main, oracle or orchestrator (or a workflow's inline actor) ends an " ++
+        "inline stage and records the validated result; for a workflow stage it returns the " ++
+        "next stage brief or the end." },
     .{ "close", "close{step:integer (required), checks?:{n:integer, pass:boolean, note?}[] | " ++
         "\"claimed\" | {cmd, exit}[] (one open criterion), eval?:string, brief?, plan?} -> " ++
         "{plan, " ++
@@ -456,13 +458,22 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "kind:\"steer\"|\"resume\"|\"mail\"|\"call\", text}}, report, branch, base, ahead, " ++
         "commits={{hash,subject}}, note (the resume note the host wrote at its last stop), " ++
         "text}: what a fresh worker needs instead of another resume." },
-    .{ "workflow", "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
-        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
+    .{ "workflow", "workflow.start{code:string | path:string, name?:string, args?:any, " ++
+        "inline?:boolean} -> {run:string, text:string}; workflow.run{code:string | path:string, " ++
+        "name?:string, args?:any, inline?:boolean} -> {run:string, text:string}; " ++
+        "workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." },
-    .{ "workflow.run", "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
-        "{run:string, text:string}: starts a durable workflow from inline Lua (code) or a " ++
-        "workspace file (path inside the workspace after symlink resolution, read with the " ++
-        "caller's read policy, 64 KiB cap)." },
+    .{ "workflow.start", "workflow.start{code:string | path:string, name?:string, args?:any, " ++
+        "inline?:boolean} -> {run:string, text:string}: main only; starts a durable workflow " ++
+        "(code and path as in workflow.run) that runs on its own; its end comes as mail. " ++
+        "inline=true: one background actor runs its stages and ends each with deliver{}." },
+    .{ "workflow.run", "workflow.run{code:string | path:string, name?:string, args?:any, " ++
+        "inline?:boolean} -> {run:string, text:string}: starts a durable workflow from inline " ++
+        "Lua (code) or a workspace file (path inside the workspace after symlink resolution, " ++
+        "read with the caller's read policy, 64 KiB cap). Without inline it is the " ++
+        "orchestrator's form. inline=true or a first line `--- inline=true` (main and " ++
+        "orchestrator): text is the first stage brief; you do the stage and end it with " ++
+        "deliver{}, which returns the next brief or the end." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
     .{ "text", "text(v) -> nothing: adds v to the script's output (a string as it is; a table as " ++
@@ -807,11 +818,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "workflow", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "code", "name", "args" },
+            .fields = &.{ "code", "name", "args", "inline" },
             .required = &.{"code"},
         },
         .{
-            .fields = &.{ "path", "name", "args" },
+            .fields = &.{ "path", "name", "args", "inline" },
             .required = &.{"path"},
         },
         .{
@@ -819,13 +830,23 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"ref"},
         },
     } } },
-    .{ "workflow.run", Arguments{ .variants = &.{
+    .{ "workflow.start", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "code", "name", "args" },
+            .fields = &.{ "code", "name", "args", "inline" },
             .required = &.{"code"},
         },
         .{
-            .fields = &.{ "path", "name", "args" },
+            .fields = &.{ "path", "name", "args", "inline" },
+            .required = &.{"path"},
+        },
+    } } },
+    .{ "workflow.run", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "code", "name", "args", "inline" },
+            .required = &.{"code"},
+        },
+        .{
+            .fields = &.{ "path", "name", "args", "inline" },
             .required = &.{"path"},
         },
     } } },
@@ -956,6 +977,11 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
+        "workflow.start",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
         "workflow.run",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
@@ -1014,9 +1040,12 @@ pub const WORKFLOW_GUIDE =
     "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
     "worktree=false to edit the current checkout; pass scout={{paths={...}}} when " ++
     "tasks name checkout source (caller scout ids do not cross into a workflow; " ++
-    "scout_skip is refused for source tasks); start and wait in one script with " ++
-    "local w = workflow.run{...}; " ++
-    "text(wait{ids={w.run}})." ++
+    "scout_skip is refused for source tasks); an orchestrator starts and waits in one " ++
+    "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
+    "workflow.start{...}, and its end comes as mail." ++
+    "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
+    "subagent.start is a stage brief that you run; deliver{verb=KIND, status, summary, " ++
+    "result} ends it and returns the next one." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
     \\local c = subagent.start{

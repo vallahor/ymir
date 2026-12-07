@@ -88,6 +88,20 @@ pub fn literal_calls_from(
             try parsed.object.put(arena, "role", .{ .string = role });
             args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
         }
+        if (callee.injected_action) |verb| {
+            var parsed = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                args_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (parsed != .object) continue;
+            try parsed.object.put(arena, "action", .{ .string = @tagName(verb) });
+            args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+        }
         try out.append(arena, .{
             .name = callee.name,
             .native = callee.native,
@@ -102,12 +116,16 @@ pub const Callee = struct {
     name: []const u8,
     native: bool,
     injected_role: ?[]const u8 = null,
+    /// `workflow.<verb>`: the action the helper sends in its arguments.
+    injected_action: ?WorkflowVerb = null,
 };
 
-const TableKind = enum { tools, subagent, agent };
+const TableKind = enum { tools, subagent, agent, workflow };
+const WorkflowVerb = @import("../workflow/root.zig").WorkflowAction;
 const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
-/// `tools.NAME`, `subagent.<start-verb>`, `agent.<verb>`, or a global helper `NAME`.
+/// `tools.NAME`, `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, or a global helper
+/// `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.full(id);
     switch (node.kind) {
@@ -151,6 +169,13 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                         // agent.status reads; it starts nothing.
                         .status => return null,
                     };
+                },
+                // C18: every workflow verb spawns a workflow run, an inline one too.
+                .workflow => .{
+                    .name = "workflow",
+                    .native = false,
+                    .injected_action = std.meta.stringToEnum(WorkflowVerb, field) orelse
+                        return null,
                 },
             };
         },
@@ -278,6 +303,7 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "git_data", "git_state" },
     .{ "replace_all", "replace_all" },
     .{ "lsp", "lsp" },
+    .{ "workflow", "workflow" },
 });
 
 /// The tool a literal call makes; null: a helper with no policy action.
@@ -888,4 +914,41 @@ test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier w
     try testing.expectEqual(@as(usize, 2), result.refused.len);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn supervisor *") != null);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn consultant *") != null);
+}
+
+test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write and start" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\tools.write{path="a.txt", content="b"}
+        \\subagent.code{task="x", scout_skip="none"}
+        \\workflow.start{code="return 1"}
+        \\workflow.run{code="return 1", inline=true}
+        \\workflow.resume{ref="w"}
+        \\workflow.patch{run="w", code="return 2"}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 6), calls.len);
+    try testing.expectEqualStrings(
+        "{\"code\":\"return 1\",\"inline\":true,\"action\":\"run\"}",
+        calls[3].args,
+    );
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn workflow *\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    // The four workflow calls refuse; the script runs nothing, so the write and the start
+    // before them never happen.
+    try testing.expectEqual(@as(usize, 4), result.refused.len);
+    for (result.refused) |refused| try testing.expectEqualStrings("workflow", refused.call.tool);
+    try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn workflow *") != null);
 }

@@ -1473,7 +1473,13 @@ fn subagent_start_refusal(
     const refusal = route.check(role, call) orelse return null;
     switch (refusal) {
         .subagent_starts_nothing => {},
-        .not_in_role, .removed, .consultant_starts_nothing, .oracle_starts_nothing => return null,
+        .not_in_role,
+        .removed,
+        .consultant_starts_nothing,
+        .oracle_starts_nothing,
+        .wrong_workflow_form,
+        .workflow_dry_run,
+        => return null,
     }
     const words = try route.text(arena, refusal, .{ .role = role, .call = call });
     return .{ .text = words, .failed = true };
@@ -5024,6 +5030,9 @@ fn deliver(
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
+    if (try coordination.open_workflow_stage(arena)) |workflow_id| {
+        return coordination.deliver_workflow_stage(arena, workflow_id, args_json, stop);
+    }
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => {},
         .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
@@ -10729,6 +10738,8 @@ fn native_workflow(
 }
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
+const workflow_runtime = @import("../workflow/runtime.zig");
+const subagent_module = @import("../workers/subagent.zig");
 
 const PathResolveError = std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError;
 
@@ -10952,7 +10963,7 @@ pub fn workflow_call(
     };
     const obj = parsed.object;
     const action_val = obj.get("action") orelse return .{
-        .text = "workflow: action is required (run, resume, or patch)",
+        .text = "workflow: action is required (start, run, resume, or patch)",
         .failed = true,
     };
     if (action_val != .string) return .{
@@ -10960,33 +10971,41 @@ pub fn workflow_call(
         .failed = true,
     };
     const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
-        .text = "workflow: action must be run, resume, or patch",
+        .text = "workflow: action must be start, run, resume, or patch",
         .failed = true,
     };
 
     switch (action) {
-        .run => {
+        .run, .start => {
+            const fn_name = if (action == .start) "workflow.start" else "workflow.run";
+            const inline_flag: ?bool = if (obj.get("inline")) |v| switch (v) {
+                .bool => |b| b,
+                else => return .{
+                    .text = try arena.print("{s}: inline must be a boolean", .{fn_name}),
+                    .failed = true,
+                },
+            } else null;
             const code_opt = obj.get("code");
             const path_opt = obj.get("path");
             if ((code_opt != null) == (path_opt != null)) return .{
-                .text = "workflow.run: give exactly one of code or path",
+                .text = try arena.print("{s}: give exactly one of code or path", .{fn_name}),
                 .failed = true,
             };
             var wf_code: []const u8 = "";
             var wf_path: []const u8 = "";
             if (code_opt) |code_val| {
                 if (code_val != .string or code_val.string.len == 0) return .{
-                    .text = "workflow.run: code must be a non-empty string",
+                    .text = try arena.print("{s}: code must be a non-empty string", .{fn_name}),
                     .failed = true,
                 };
                 if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
-                    .text = "workflow.run: code exceeds 64 KiB cap",
+                    .text = try arena.print("{s}: code exceeds 64 KiB cap", .{fn_name}),
                     .failed = true,
                 };
                 wf_code = code_val.string;
             } else if (path_opt) |path_val| {
                 if (path_val != .string or path_val.string.len == 0) return .{
-                    .text = "workflow.run: path must be a non-empty string",
+                    .text = try arena.print("{s}: path must be a non-empty string", .{fn_name}),
                     .failed = true,
                 };
                 switch (try read_workflow_file(coordination, arena, path_val.string)) {
@@ -10997,9 +11016,30 @@ pub fn workflow_call(
                     .err => |refusal| return .{ .text = try refusal.format(arena), .failed = true },
                 }
             }
+            // C7: main starts with workflow.start{} or runs inline; an orchestrator runs.
+            // A leading `--- inline=true` runs the stages inline unless inline=false says no.
+            const inline_stages = inline_flag orelse workflow_runtime.parse_inline_pragma(wf_code);
+            const form: route.CoordCall, const exec_mode: run_module.ExecMode = switch (action) {
+                .start => .{
+                    .workflow_start,
+                    if (inline_stages) .inline_background else .subagents,
+                },
+                .run => if (inline_stages)
+                    .{ .workflow_inline, .inline_local }
+                else
+                    .{ .workflow_run, .subagents },
+                .@"resume", .patch => unreachable,
+            };
+            coordination.coordinator.may_call(arena, form) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Refused => return .{
+                    .text = coordination.coordinator.last_refusal,
+                    .failed = true,
+                },
+            };
             const name: []const u8 = if (obj.get("name")) |nv| blk: {
                 if (nv != .string) return .{
-                    .text = "workflow.run: name must be a string",
+                    .text = try arena.print("{s}: name must be a string", .{fn_name}),
                     .failed = true,
                 };
                 break :blk nv.string;
@@ -11018,8 +11058,8 @@ pub fn workflow_call(
                 error.OutOfMemory => return error.OutOfMemory,
                 error.OwnPolicy => return .{
                     .text = try arena.print(
-                        "workflow.run: policy: {s}",
-                        .{chain_diagnostics.why},
+                        "{s}: policy: {s}",
+                        .{ fn_name, chain_diagnostics.why },
                     ),
                     .failed = true,
                 },
@@ -11049,6 +11089,7 @@ pub fn workflow_call(
                 .workflow_path = wf_path,
                 .workflow_name = name,
                 .workflow_args = wf_args_json,
+                .exec_mode = exec_mode,
             };
             const reply = request(
                 coordination,
@@ -11056,17 +11097,21 @@ pub fn workflow_call(
                 .{ .kind = .start, .run = wf_run },
             ) catch |err| {
                 return .{
-                    .text = try arena.print("workflow.run failed: {t}", .{err}),
+                    .text = try arena.print("{s} failed: {t}", .{ fn_name, err }),
                     .failed = true,
                 };
             };
             if (!reply.ok) {
                 return .{
-                    .text = if (reply.@"error".len > 0) reply.@"error" else "workflow.run refused",
+                    .text = if (reply.@"error".len > 0)
+                        reply.@"error"
+                    else
+                        try arena.print("{s} refused", .{fn_name}),
                     .failed = true,
                 };
             }
             const run_id = if (reply.id.len > 0) reply.id else id;
+            if (reply.inline_state) |state| return workflow_inline_result(arena, run_id, state);
             const receipt = if (name.len > 0)
                 try arena.print(
                     "Started {s} (workflow {s}); its end comes as mail. " ++
@@ -11175,6 +11220,166 @@ pub fn workflow_call(
             return .{ .text = receipt, .details_json = details };
         },
     }
+}
+
+/// The text of an inline workflow after a start or a `deliver{}`: the next stage brief (its
+/// checklist, result schema and deliver form) or the end.
+fn workflow_inline_result(
+    arena: Allocator,
+    run_id: []const u8,
+    state: requests.InlineReply,
+) Allocator.Error!catalog_module.Result {
+    var buffer: std.Io.Writer.Allocating = .init(arena);
+    const w = &buffer.writer;
+    var ended_failed = false;
+    write: {
+        switch (state) {
+            .stage => |stage| {
+                w.print("Workflow {s} stage {d} ({t}): {s}\nChecklist:\n", .{
+                    run_id,
+                    stage.seq,
+                    stage.kind,
+                    stage.task,
+                }) catch break :write;
+                for (subagent_module.stage_checklist(stage.kind)) |item| {
+                    w.print("- {s}\n", .{item}) catch break :write;
+                }
+                w.writeAll("Required at pass: ") catch break :write;
+                const pass = result_module.pass_schema(stage.kind);
+                for (pass.required_at_pass, 0..) |field, i| {
+                    if (i > 0) w.writeAll(", ") catch break :write;
+                    w.writeAll(field) catch break :write;
+                }
+                w.print("\nEnd with: {s}", .{result_module.deliver_hint(stage.kind)}) catch
+                    break :write;
+            },
+            .done => |result| w.print("Workflow {s} done: {s}", .{ run_id, result }) catch
+                break :write,
+            .failed => |why| {
+                ended_failed = true;
+                w.print("Workflow {s} failed: {s}", .{ run_id, why }) catch break :write;
+            },
+            .waiting => w.print(
+                "Workflow {s} waits; its end comes as mail. wait{{ids={{\"{s}\"}}}}: wait.",
+                .{ run_id, run_id },
+            ) catch break :write,
+        }
+        const text = buffer.written();
+        const details = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .run = run_id, .text = text, .state = state },
+            .{},
+        );
+        return .{ .text = text, .details_json = details, .failed = ended_failed };
+    }
+    return error.OutOfMemory;
+}
+
+/// The live workflow whose open inline stage the caller ends with `deliver{}`: a child
+/// workflow of main, an oracle or an orchestrator, or the parent workflow of the solo actor
+/// of an `inline_background` workflow. Null when there is none.
+fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.Error!?[]const u8 {
+    const caller = coordination.coordinator.caller;
+    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return null;
+    switch (caller.role) {
+        .main, .oracle, .orchestrator => {
+            const children = db_module.run_load_children(
+                coordination.db,
+                arena,
+                caller.id,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            for (children) |child| {
+                if (child.role != .workflow or !child.state.live()) continue;
+                if (child.inline_stage_seq != null) return child.id;
+            }
+            return null;
+        },
+        .worker => {
+            const own = (db_module.run_get(coordination.db, arena, caller.id) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return null,
+                }) orelse return null;
+            const parent = (db_module.run_get(coordination.db, arena, own.parent) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return null,
+                }) orelse return null;
+            if (parent.role != .workflow or !parent.state.live()) return null;
+            if (parent.exec_mode != .inline_background) return null;
+            if (parent.inline_stage_seq == null) return null;
+            return parent.id;
+        },
+        .reviewer, .specialist, .consultant, .workflow => return null,
+    }
+}
+
+/// `deliver{}` for the open stage of workflow `workflow_id`: validates the result as a report
+/// of the stage verb, then the scheduler journals it and advances the workflow.
+fn deliver_workflow_stage(
+    coordination: *Coordination,
+    arena: Allocator,
+    workflow_id: []const u8,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const args = parse_args(DeliverArgs, arena, args_json) catch |err|
+        return bad_args(arena, .deliver, err);
+    const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
+    const task_kind = run_module.TaskKind.parse(verb_word) catch return refused(
+        arena,
+        "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+        .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
+    );
+    const merged = switch (merge_deliver_args(args)) {
+        .ok => |v| v,
+        .refused => |why| return .{ .text = why, .failed = true },
+    };
+    switch (try coordination.validate_and_build_report(
+        arena,
+        .deliver,
+        task_kind,
+        merged,
+        "",
+        "",
+        null,
+        stop,
+    )) {
+        .ok => {},
+        .refused => |r| return r,
+    }
+    // The stage result that the workflow reads: the result table with status and summary.
+    var result: std.json.ObjectMap = .empty;
+    if (args.result) |value| if (value == .object) {
+        var it = value.object.iterator();
+        while (it.next()) |entry| try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    };
+    if (!result.contains("status")) try result.put(arena, "status", .{ .string = merged.status });
+    if (!result.contains("summary")) {
+        try result.put(arena, "summary", .{ .string = merged.summary });
+    }
+    const outcome = try std.json.Stringify.valueAlloc(
+        arena,
+        std.json.Value{ .object = result },
+        .{},
+    );
+    const reply = request(coordination, arena, .{
+        .kind = .workflow_deliver,
+        .id = workflow_id,
+        .verb = task_kind,
+        .text = outcome,
+    }) catch |err| return refused(arena, "deliver{{}} failed: {t}", .{err});
+    if (!reply.ok) return .{
+        .text = if (reply.@"error".len > 0) reply.@"error" else "deliver{} refused",
+        .failed = true,
+    };
+    const state = reply.inline_state orelse return .{
+        .text = try arena.print("Delivered the stage of {s}.", .{workflow_id}),
+    };
+    return workflow_inline_result(arena, workflow_id, state);
 }
 
 /// Writes the request row, rings the host and waits for the reply row.
@@ -19609,7 +19814,7 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
 
     const res = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"name\":\"pol-chain\"," ++
+        "{\"action\":\"start\",\"name\":\"pol-chain\"," ++
             "\"code\":\"local a = subagent.start{task=\\\"c1\\\", " ++
             "scout_skip=\\\"test\\\"}; return a.run\"}",
     );
@@ -19676,14 +19881,14 @@ test "runner coordination: workflow_call patch route and action texts" {
     const no_action = try coordination.workflow_call(arena, "{}");
     try testing.expect(no_action.failed);
     try testing.expectEqualStrings(
-        "workflow: action is required (run, resume, or patch)",
+        "workflow: action is required (start, run, resume, or patch)",
         no_action.text,
     );
 
     const bad_action = try coordination.workflow_call(arena, "{\"action\":\"bogus\"}");
     try testing.expect(bad_action.failed);
     try testing.expectEqualStrings(
-        "workflow: action must be run, resume, or patch",
+        "workflow: action must be start, run, resume, or patch",
         bad_action.text,
     );
 
@@ -19763,7 +19968,9 @@ test "runner coordination: workflow_call patch route and action texts" {
 
     const started = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"name\":\"patch-msg\",\"code\":\"error(\\\"boom\\\")\"}",
+        // The first step passes the dry run (C21); the error comes after it.
+        "{\"action\":\"start\",\"name\":\"patch-msg\"," ++
+            "\"code\":\"sleep{ms=1} error(\\\"boom\\\")\"}",
     );
     try testing.expect(!started.failed);
     const start_obj = try std.json.parseFromSliceLeaky(
@@ -19778,7 +19985,7 @@ test "runner coordination: workflow_call patch route and action texts" {
     const patch_args = try std.json.Stringify.valueAlloc(arena, .{
         .action = "patch",
         .run = wf_id,
-        .code = "return \"v2\"",
+        .code = "sleep{ms=1} return \"v2\"",
     }, .{});
     const patched = try coordination.workflow_call(arena, patch_args);
     try testing.expect(!patched.failed);
@@ -19787,7 +19994,7 @@ test "runner coordination: workflow_call patch route and action texts" {
     const native_args = try std.json.Stringify.valueAlloc(arena, .{
         .action = "patch",
         .run = "patch-msg",
-        .code = "return \"v3\"",
+        .code = "sleep{ms=1} return \"v3\"",
     }, .{});
     const native_res = try coordination.coordinator.call(arena, .workflow, native_args);
     try testing.expect(!native_res.failed);
@@ -19848,7 +20055,7 @@ test "runner coordination: workflow.run receipt names wait and worker controls" 
 
     const named = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"name\":\"three-slices\",\"code\":\"return 1\"}",
+        "{\"action\":\"start\",\"name\":\"three-slices\",\"code\":\"return 1\"}",
     );
     try testing.expect(!named.failed);
     const named_obj = try std.json.parseFromSliceLeaky(
@@ -19867,7 +20074,7 @@ test "runner coordination: workflow.run receipt names wait and worker controls" 
 
     const unnamed = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"code\":\"return 2\"}",
+        "{\"action\":\"start\",\"code\":\"return 2\"}",
     );
     try testing.expect(!unnamed.failed);
     const unnamed_obj = try std.json.parseFromSliceLeaky(
@@ -19883,6 +20090,207 @@ test "runner coordination: workflow.run receipt names wait and worker controls" 
         .{ unnamed_id, unnamed_id, unnamed_id },
     );
     try testing.expectEqualStrings(want_unnamed, unnamed.text);
+}
+
+fn s4_run_of(
+    arena: Allocator,
+    db: @FieldType(TestHost, "db"),
+    result: catalog_module.Result,
+) !run_module.Run {
+    const details = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        result.details_json,
+        .{},
+    );
+    if (details != .object) return error.TestUnexpectedResult;
+    const id = details.object.get("run") orelse return error.TestUnexpectedResult;
+    if (id != .string) return error.TestUnexpectedResult;
+    return (try db_module.run_get(db, arena, id.string)) orelse error.TestUnexpectedResult;
+}
+
+test "runner coordination: S4 workflow.start, inline workflow.run, deliver and dry run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 30_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var main: Coordination = undefined;
+    try main.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_s4", .session = "s_s4", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main.deinit();
+    var orchestrator: Coordination = undefined;
+    try orchestrator.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{
+            .id = "yw_00000000000000a4",
+            .session = "s_s4",
+            .cwd = root,
+            .role = .orchestrator,
+        },
+        .reply_timeout_ms = 2_000,
+    });
+    defer orchestrator.deinit();
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. C7: main has no plain workflow.run; the refusal names both of main's forms.
+    const main_run = try main.workflow_call(arena, "{\"action\":\"run\",\"code\":\"return 1\"}");
+    try testing.expect(main_run.failed);
+    try testing.expectEqualStrings(
+        "workflow.run{} without inline is the orchestrator's form. Use " ++
+            "workflow.start{...} (async; its end comes as mail) or " ++
+            "workflow.run{..., inline=true} (you run each stage and end it with deliver{}).",
+        main_run.text,
+    );
+
+    // 2. An orchestrator has no workflow.start.
+    const orch_start = try orchestrator.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"return 1\"}",
+    );
+    try testing.expect(orch_start.failed);
+    try testing.expectEqualStrings(
+        "workflow.start{} is the main session's form. Use " ++
+            "workflow.run{...} or workflow.run{..., inline=true}.",
+        orch_start.text,
+    );
+
+    // 3. main's workflow.start runs subagents; inline=true binds one background actor.
+    const started = try main.workflow_call(arena, "{\"action\":\"start\",\"code\":\"return 1\"}");
+    try testing.expect(!started.failed);
+    try testing.expect(std.mem.find(u8, started.text, "its end comes as mail") != null);
+    const started_row = try s4_run_of(arena, host.db, started);
+    try testing.expectEqual(run_module.ExecMode.subagents, started_row.exec_mode);
+    const background = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"inline\":true,\"code\":\"return 1\"}",
+    );
+    try testing.expect(!background.failed);
+    const background_row = try s4_run_of(arena, host.db, background);
+    try testing.expectEqual(run_module.ExecMode.inline_background, background_row.exec_mode);
+
+    // 4. C21: a failing dry run refuses with the line and the reason; no run is created.
+    const runs_before = (try db_module.run_load_children(host.db, arena, "sup:s_s4")).len;
+    const dry = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"local x = 1\\nerror('boom')\"}",
+    );
+    try testing.expect(dry.failed);
+    try testing.expectEqualStrings(
+        "workflow: the dry run failed, so nothing started: workflow:2: boom",
+        dry.text,
+    );
+    const runs_after = (try db_module.run_load_children(host.db, arena, "sup:s_s4")).len;
+    try testing.expectEqual(runs_before, runs_after);
+
+    // 5. main's workflow.run{inline=true} yields stage 1; deliver{} advances to stage 2, then ends.
+    const inline_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "run",
+        .@"inline" = true,
+        .code = "local s1 = subagent.start{kind=\"investigate\", task=\"find the cause\"}\n" ++
+            "local s2 = subagent.start{kind=\"review\", task=\"review \" .. s1.answer}\n" ++
+            "return s1.answer .. \":\" .. s2.verdict",
+    }, .{});
+    const stage1 = try main.workflow_call(arena, inline_args);
+    try testing.expect(!stage1.failed);
+    try testing.expect(
+        std.mem.find(u8, stage1.text, "stage 1 (investigate): find the cause") != null,
+    );
+    try testing.expect(std.mem.find(u8, stage1.text, "Checklist:") != null);
+    try testing.expect(std.mem.find(u8, stage1.text, "End with: deliver{") != null);
+    const inline_row = try s4_run_of(arena, host.db, stage1);
+    try testing.expectEqual(run_module.ExecMode.inline_local, inline_row.exec_mode);
+    const stage2 = try main.deliver(
+        arena,
+        "{\"verb\":\"investigate\",\"status\":\"issues\",\"not_checked\":[\"tests\"]," ++
+            "\"summary\":\"found\"," ++
+            "\"result\":{\"answer\":\"a1\"}}",
+        &stop,
+    );
+    try testing.expect(!stage2.failed);
+    try testing.expect(std.mem.find(u8, stage2.text, "stage 2 (review): review a1") != null);
+    const wrong_verb = try main.deliver(
+        arena,
+        "{\"verb\":\"investigate\",\"status\":\"issues\",\"not_checked\":[\"tests\"]," ++
+            "\"summary\":\"again\"," ++
+            "\"result\":{\"answer\":\"a2\"}}",
+        &stop,
+    );
+    try testing.expect(wrong_verb.failed);
+    const finished = try main.deliver(
+        arena,
+        "{\"verb\":\"review\",\"status\":\"issues\",\"not_checked\":[\"tests\"]," ++
+            "\"summary\":\"seen\"," ++
+            "\"result\":{\"verdict\":\"approve\"}}",
+        &stop,
+    );
+    try testing.expect(!finished.failed);
+    try testing.expect(std.mem.find(u8, finished.text, "done: a1:approve") != null);
+
+    // 6. The orchestrator's leading `--- inline=true` makes workflow.run inline as well.
+    const pragma_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "run",
+        .code = "--- inline=true\n" ++
+            "local s = subagent.start{kind=\"investigate\", task=\"orch stage\"}\n" ++
+            "return s.answer",
+    }, .{});
+    const orch_stage = try orchestrator.workflow_call(arena, pragma_args);
+    try testing.expect(!orch_stage.failed);
+    try testing.expect(
+        std.mem.find(u8, orch_stage.text, "stage 1 (investigate): orch stage") != null,
+    );
+    const pragma_row = try s4_run_of(arena, host.db, orch_stage);
+    try testing.expectEqual(run_module.ExecMode.inline_local, pragma_row.exec_mode);
+    const orch_done = try orchestrator.deliver(
+        arena,
+        "{\"verb\":\"investigate\",\"status\":\"issues\",\"not_checked\":[\"tests\"]," ++
+            "\"summary\":\"ok\"," ++
+            "\"result\":{\"answer\":\"o1\"}}",
+        &stop,
+    );
+    try testing.expect(!orch_done.failed);
+    try testing.expect(std.mem.find(u8, orch_done.text, "done: o1") != null);
 }
 
 test "runner coordination: workflow.run W2 path= runs file and keeps code on edit" {
@@ -19953,7 +20361,7 @@ test "runner coordination: workflow.run W2 path= runs file and keeps code on edi
 
     const res = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"path\":\"wf.lua\",\"name\":\"file-wf\"}",
+        "{\"action\":\"start\",\"path\":\"wf.lua\",\"name\":\"file-wf\"}",
     );
     try testing.expect(!res.failed);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});
@@ -19967,7 +20375,6 @@ test "runner coordination: workflow.run W2 path= runs file and keeps code on edi
 
     // Edit the file on disk; replaying the stored workflow must still run v1.
     try tmp.dir.writeFile(io, .{ .sub_path = "wf.lua", .data = "return 'from-file-v2'" });
-    const workflow_runtime = @import("../workflow/runtime.zig");
     const NoopCb = struct {
         fn start_child(
             _: *anyopaque,
@@ -20259,7 +20666,7 @@ test "runner coordination: workflow.run confines path= to workspace" {
     // 6. Positive: direct file inside workspace runs.
     const r_in = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"path\":\"in.lua\",\"name\":\"in-direct\"}",
+        "{\"action\":\"start\",\"path\":\"in.lua\",\"name\":\"in-direct\"}",
     );
     try testing.expect(!r_in.failed);
     const p_in = try std.json.parseFromSliceLeaky(std.json.Value, arena, r_in.details_json, .{});
@@ -20270,7 +20677,7 @@ test "runner coordination: workflow.run confines path= to workspace" {
     // 7. Positive: symlink inside workspace that stays inside runs.
     const r_sym_in = try coordination.workflow_call(
         arena,
-        "{\"action\":\"run\",\"path\":\"in_link.lua\",\"name\":\"in-link\"}",
+        "{\"action\":\"start\",\"path\":\"in_link.lua\",\"name\":\"in-link\"}",
     );
     try testing.expect(!r_sym_in.failed);
     const p_sym = try std.json.parseFromSliceLeaky(

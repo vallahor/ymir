@@ -631,8 +631,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .workflow = .{
-        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
-        .usage = "workflow.run{code=LUA | path=PATH, name?, args?}, " ++
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run", "inline" },
+        .usage = "workflow.start{code=LUA | path=PATH, name?, args?, inline?}, " ++
+            "workflow.run{code=LUA | path=PATH, name?, args?, inline?}, " ++
             "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         .returns = "{run, text}",
     },
@@ -1016,9 +1017,12 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    // Bind workflow namespace table (`workflow.run`, `workflow.resume`, `workflow.patch`).
+    // Bind the workflow namespace table: `workflow.run`, `.start`, `.resume`, `.patch`.
     {
         const wf_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+        const wf_start = try lib.builtin(ev, "workflow.start", lua_workflow_start);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_start.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "start", wf_start);
         const wf_run = try lib.builtin(ev, "workflow.run", lua_workflow_run);
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_run.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "run", wf_run);
@@ -1077,8 +1081,8 @@ pub fn rebind(
 }
 
 fn is_helper_native(builtin: value.Builtin) bool {
-    if (builtin == lua_workflow_run or builtin == lua_workflow_resume or
-        builtin == lua_workflow_patch) return true;
+    if (builtin == lua_workflow_run or builtin == lua_workflow_start or
+        builtin == lua_workflow_resume or builtin == lua_workflow_patch) return true;
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
         if (native == builtin) return true;
@@ -1090,6 +1094,10 @@ const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
 fn lua_workflow_run(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     return lua_workflow_action(ev, args, f, .run);
+}
+
+fn lua_workflow_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .start);
 }
 
 fn lua_workflow_resume(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -1115,6 +1123,7 @@ fn lua_workflow_action(
     );
     const fn_name = switch (action) {
         .run => "workflow.run",
+        .start => "workflow.start",
         .@"resume" => "workflow.resume",
         .patch => "workflow.patch",
     };
@@ -1130,6 +1139,8 @@ fn lua_workflow_action(
         u8,
         try json.encode(ev, &.{value.table_value(req_tbl)}),
     );
+    // C18: a computed argument meets the gate here; a literal one met it before the script ran.
+    if (try codemode.gate_check(ev, "workflow", args_json)) |why| return eval.throw(ev, why);
     const r = try link.call(link.context, ev.arena, .workflow, args_json, context.stop, null);
     if (r.failed) return eval.throw(ev, r.text);
     if (r.details_json.len == 0) {
@@ -3181,6 +3192,7 @@ pub fn signature(
     if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
     const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
         .{ "workflow", {} },
+        .{ "workflow.start", {} },
         .{ "workflow.run", {} },
         .{ "workflow.resume", {} },
     });
