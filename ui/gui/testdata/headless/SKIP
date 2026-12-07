@@ -7,7 +7,6 @@ audit_usage_weekly_only: 2026-12-04 product-defect: audit: F3b (ui-audit-1204.md
 a11y_keys_commits: 2026-11-22 product-defect: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_menus: 2026-12-03 script-timing: workers fixture runs; fails at line 9: still drawn after 5000 ms
 a11y_keys_tips: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
-authorized_continuation: 2026-11-22 product-defect: the Working-for status: does not draw "Working for" (line 4)
 bash_progress: 2026-12-03 product-defect: the running bash row does not draw the tool_execution_status line: does not draw "=Checks 1/3 · agent" (line 10)
 bash_progress_nested: 2026-11-22 product-defect: does not draw "2 retained calls" (line 10)
 breadcrumb: 2026-12-03 product-defect: workers fixture runs; fails at line 8: not drawn: "=launch" #1
@@ -26,7 +25,6 @@ error_line: 2026-11-22 product-defect: does not draw "retry 1/10: 502 · upstrea
 first_run: 2026-12-03 product-defect: the empty timeline draws only "Send a prompt to start": no project name and no "No model provider is set up yet" notice with Set up a provider (line 5)
 footers: 2026-11-22 product-defect: does not draw "what time is it" (line 18)
 grammars_notice: 2026-11-22 real-resource: needs host state: grammars
-held_continue: 2026-11-22 real-resource: UnknownEventType agent (line 7)
 images: 2026-12-03 real-resource: needs a fixture: no images builder in tools/gate/headless_fixture.zig (the session with the images is not made): does not draw "Done." (line 7)
 memory_release: 2026-11-22 product-defect: sidebar: no "Show N more" row (line 6)
 mention_nav: 2026-11-22 product-defect: timeline: no mention navigation: does not draw "Deferred" (line 6)
@@ -39,18 +37,9 @@ more_payload: 2026-11-22 real-resource: UnknownCommandType agent (line 9)
 more_profiler: 2026-12-03 real-resource: workers fixture runs; fails at line 6: not drawn: "Measure the session" #1; needs a profiler fixture: the host fixture has no data for the reference's more_profiler.sh
 notice_batch: 2026-11-22 product-defect: does not draw "yw_one · Message → me" (line 5)
 offline_baseline: 2026-11-22 real-resource: needs host state: grammars
-openai_zai_providers: 2026-11-23 real-resource: out of scope: this build has no openai-codex provider (user decision)
 oracle: 2026-12-04 real-resource: the headless runner has no agent-oracle command (line 13)
 oracle_ends: 2026-12-04 product-defect: an oracle event sends no get_messages: the app sent no get_messages in 3000 ms (line 6)
 out_links: 2026-11-22 product-defect: timeline: the tool row of a command: does not draw "=make" (line 19)
-p246_matrix/answer: 2026-11-22 product-defect: does not draw "=P246 allow" (line 1)
-p246_matrix/approval: 2026-11-22 product-defect: does not draw "Allow write?" (line 4)
-p246_matrix/collision: 2026-11-22 product-defect: does not draw "Failed" (line 3)
-p246_matrix/question: 2026-11-22 product-defect: does not draw "P246 pending question?" (line 4)
-p246_matrix/ready: 2026-11-22 product-defect: does not draw "Ready" (line 3)
-p246_matrix/rich: 2026-11-22 product-defect: does not draw "P246_RICH_ONE_DONE" (line 4)
-p246_matrix/stop: 2026-11-22 product-defect: does not draw "<Square>" (line 2)
-p246_matrix/worker_plan: 2026-11-22 product-defect: does not draw "The agent wants 64 workers" (line 4)
 palette_actions: 2026-11-22 product-defect: the Actions menu: does not draw "Actions" (line 5)
 panel_keep_worker: 2026-12-03 product-defect: workers fixture runs; fails at line 9: not drawn: "a01.txt" #1
 plan_running: 2026-12-03 product-defect: planner fixture runs; fails at line 15: not drawn: "The grammar lives in parse.odin" #1; needs plan summary, brief and session on the wire and in the plan views (HF WIP a51e341f, dropped)

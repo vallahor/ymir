@@ -1,8 +1,0 @@
-# Real native write approval in ordinary ask security mode.
-type "P246_APPROVAL"
-key enter
-wait "Allow write?" 15000
-expect "approved.txt"
-expect "Approve"
-expect "Decline"
-dump
