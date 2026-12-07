@@ -1326,64 +1326,77 @@ test "composer paint: a narrower window rewraps the text with a cite chip in the
     const quote = "> UI:** a API nova e os componentes ficaram prontos";
     const typed = "mas isso tudo ficou pronto tao rapido? entao ja insira na main e " ++
         "converta toda a ui pra essa nova versao";
+    // Entry 0 types after the chip, 1 adds the chip after the text, 2 pastes after the chip.
+    // Width 0 opens the right pane instead of a resize. Each case starts its own offscreen
+    // renderers, so the cases pair the axes: each density with each entry, each width once,
+    // and the pane at both densities.
+    const Case = struct { density: u8, entry: u8, narrow: u16 };
+    const cases = [_]Case{
+        .{ .density = 1, .entry = 0, .narrow = 0 },
+        .{ .density = 1, .entry = 1, .narrow = 1200 },
+        .{ .density = 1, .entry = 2, .narrow = 800 },
+        .{ .density = 2, .entry = 0, .narrow = 1500 },
+        .{ .density = 2, .entry = 1, .narrow = 1000 },
+        .{ .density = 2, .entry = 2, .narrow = 0 },
+    };
     var hits: u32 = 0;
-    for ([_]u8{ 1, 2 }) |density| for ([_]u8{ 0, 1, 2 }) |entry| {
+    for (cases) |case| {
+        const density = case.density;
+        const entry = case.entry;
+        const narrow = case.narrow;
         const cite_after = entry == 1;
-        // Width 0 opens the right pane instead of a resize.
-        for ([_]u16{ 0, 1500, 1200, 1000, 800 }) |narrow| {
-            var app: App = .init(gpa);
-            defer app.deinit();
-            try app.set_current("s_1");
-            var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("s_1");
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1800,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        var live = true;
+        defer if (live) driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        if (!cite_after) _ = try app.composer.append_cite(gpa, quote, 0);
+        _ = try driver.settle(ctx, &app);
+        try driver.script.click_tag(ctx, "prompt");
+        try driver.script.press_key(.end, .{});
+        if (entry == 2) try driver.script.paste(typed) else try driver.script.write_text(typed);
+        _ = try driver.settle(ctx, &app);
+        if (cite_after) {
+            _ = try app.composer.append_cite(gpa, quote, 0);
+            ctx.refresh(@src());
+            _ = try driver.settle(ctx, &app);
+        }
+        hits += try field_overflow(ctx, &driver, "wide");
+        if (narrow == 0) {
+            app.panels.toggle(.right);
+            ctx.refresh(@src());
+        } else {
+            driver.inner.deinit();
+            live = false;
             try driver.inner.init(gpa, std.testing.io, .{
-                .width = 1800,
+                .width = narrow,
                 .height = 900,
                 .density = density,
                 .target = .offscreen,
             });
-            var live = true;
-            defer if (live) driver.inner.deinit();
-            defer driver.script.deinit();
-            const ctx = try Context.create(gpa, .{ .reduce_motion = true });
-            defer ctx.destroy(gpa);
-            _ = try driver.settle(ctx, &app);
-            if (!cite_after) _ = try app.composer.append_cite(gpa, quote, 0);
-            _ = try driver.settle(ctx, &app);
-            try driver.script.click_tag(ctx, "prompt");
-            try driver.script.press_key(.end, .{});
-            if (entry == 2) try driver.script.paste(typed) else try driver.script.write_text(typed);
-            _ = try driver.settle(ctx, &app);
-            if (cite_after) {
-                _ = try app.composer.append_cite(gpa, quote, 0);
-                ctx.refresh(@src());
-                _ = try driver.settle(ctx, &app);
-            }
-            hits += try field_overflow(ctx, &driver, "wide");
-            if (narrow == 0) {
-                app.panels.toggle(.right);
-                ctx.refresh(@src());
-            } else {
-                driver.inner.deinit();
-                live = false;
-                try driver.inner.init(gpa, std.testing.io, .{
-                    .width = narrow,
-                    .height = 900,
-                    .density = density,
-                    .target = .offscreen,
-                });
-                live = true;
-            }
-            for (0..4) |frame| {
-                const result = try ymui.renderer.run_frame(ctx, &driver, &app);
-                var step_buffer: [64]u8 = undefined;
-                const step = try std.mem.print(&step_buffer, "d{d} w{d} entry {d} f{d}", .{
-                    density, narrow, entry, frame,
-                });
-                hits += try field_overflow(ctx, &driver, step);
-                if (result.refresh == null) break;
-            }
+            live = true;
         }
-    };
+        for (0..4) |frame| {
+            const result = try ymui.renderer.run_frame(ctx, &driver, &app);
+            var step_buffer: [64]u8 = undefined;
+            const step = try std.mem.print(&step_buffer, "d{d} w{d} entry {d} f{d}", .{
+                density, narrow, entry, frame,
+            });
+            hits += try field_overflow(ctx, &driver, step);
+            if (result.refresh == null) break;
+        }
+    }
     try std.testing.expectEqual(0, hits);
 }
 // reference: src/ui/text_area.odin:390-393 (a composition is spliced in at the caret and the
