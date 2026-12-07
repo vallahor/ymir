@@ -700,11 +700,6 @@ pub fn settle_credential_egress(
     req: approval.CredentialEgressRequest,
     reply_in: approval.Reply,
 ) approval.CredentialApprovalError!approval.CredentialApprovalOutcome {
-    const mode_full = blk: {
-        gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
-        break :blk gate.mode_override == .full;
-    };
     var effective = req;
     if (effective.run_id.len == 0) effective.run_id = gate.run;
     return approval.settle_credential_egress(
@@ -713,7 +708,6 @@ pub fn settle_credential_egress(
         gate.clock.wall_ms(),
         effective,
         reply_in,
-        mode_full,
     );
 }
 

@@ -18,6 +18,8 @@ const config = @import("config.zig");
 const vault = @import("../vault/root.zig");
 const audit = @import("../policy/audit.zig");
 const sqlite = @import("../store/sqlite.zig");
+const clock_module = @import("../clock.zig");
+const Clock = clock_module.Clock;
 const Error = client_module.Error;
 
 pub const POLL_MS: u32 = 10;
@@ -90,19 +92,12 @@ pub const Channel = struct {
         grant_allowed_hosts: ?[]const vault.HostRule = null,
         grant_allowed_placements: ?vault.PlacementSet = null,
         grant_expires_at_ms: i64 = 0,
-        /// Optional explicit clock override in ms; 0 uses current wall time.
-        now_ms: i64 = 0,
-        /// Optional pre-resolved IP addresses for deterministic testing / DNS pinning.
-        /// When empty, `Channel` resolves the target host once via `web.lookups`.
-        resolved_ips: []const std.Io.net.IpAddress = &.{},
+        /// Optional clock source for grant/handle expiry checks; null reads wall time from `io`.
+        clock: ?Clock = null,
         /// Optional audit database for recording redacted `policy_event` rows on egress decisions.
         audit_db: ?sqlite.Db = null,
         /// Optional caller chain for redacted audit rows.
         caller_chain: []const []const u8 = &.{},
-        /// Optional diagnostic output for the last egress decision.
-        last_decision: ?*vault.EgressDecision = null,
-        /// Optional diagnostic buffer capturing the last redacted response headers (never secret).
-        last_redacted_headers: ?*std.ArrayList(u8) = null,
     };
 
     pub fn set_vault_egress(channel_state: *Channel, egress_cfg: VaultEgress) void {
@@ -459,9 +454,7 @@ pub const Channel = struct {
         const target = vault.egress.parse_target_url(channel_state.url) catch return error.Config;
         var single_ip: [1]std.Io.net.IpAddress = undefined;
         var resolved_storage: transport.Addresses = .{};
-        const resolved_ips: []const std.Io.net.IpAddress = if (cfg.resolved_ips.len > 0)
-            cfg.resolved_ips
-        else if (vault.egress.parse_ip_literal(target.host())) |ip| blk: {
+        const resolved_ips: []const std.Io.net.IpAddress = if (vault.egress.parse_ip_literal(target.host())) |ip| blk: {
             single_ip[0] = ip;
             break :blk &single_ip;
         } else blk: {
@@ -490,8 +483,8 @@ pub const Channel = struct {
             else => cfg.injection,
         };
 
-        const effective_now_ms: i64 = if (cfg.now_ms != 0)
-            cfg.now_ms
+        const effective_now_ms: i64 = if (cfg.clock) |clk|
+            clk.wall_ms()
         else blk: {
             const ns = std.Io.Timestamp.now(io, .real).toNanoseconds();
             break :blk @intCast(@divTrunc(ns, std.time.ns_per_ms));
@@ -521,7 +514,6 @@ pub const Channel = struct {
         var prepared = switch (prep_result) {
             .prepared => |p| p,
             .denied => |decision| {
-                if (cfg.last_decision) |slot| slot.* = decision;
                 if (cfg.audit_db) |db| {
                     _ = audit.write_credential_egress(db, channel_state.gpa, .{
                         .at_ms = effective_now_ms,
@@ -548,16 +540,32 @@ pub const Channel = struct {
         };
         defer prepared.deinit(channel_state.gpa);
         assert(prepared.redirect_behavior == .unhandled);
-        if (cfg.last_decision) |slot| slot.* = .allow;
 
-        // Connect directly to the validated IP (prevents DNS rebinding between check & connect).
+        // Open a fresh, dedicated TCP/TLS connection directly to `prepared.resolved_ip` using
+        // an ephemeral single-use `std.http.Client` so we NEVER reuse or return to the shared
+        // `web.client.connection_pool`. This prevents DNS-pin bypass via idle pooled sockets
+        // and prevents secret header bytes from surviving in pooled write buffers.
+        var egress_client: std.http.Client = .{
+            .allocator = channel_state.gpa,
+            .io = io,
+        };
+        defer egress_client.deinit();
+
         var ip_text_buf: [IP_TEXT_BYTES_MAX]u8 = undefined;
         const ip_text = format_ip_address(&ip_text_buf, prepared.resolved_ip);
         const proto: std.http.Client.Protocol = if (prepared.target.scheme == .https)
             .tls
         else
             .plain;
-        const connection = client.connectTcpOptions(.{
+        if (proto == .tls) {
+            const now = std.Io.Clock.real.now(io);
+            egress_client.ca_bundle.rescan(channel_state.gpa, io, now) catch |err| switch (err) {
+                error.Canceled => return error.Interrupted,
+                else => return error.Transport,
+            };
+            egress_client.now = now;
+        }
+        const connection = egress_client.connectTcpOptions(.{
             .host = .{ .bytes = ip_text },
             .port = prepared.target.port,
             .protocol = proto,
@@ -567,6 +575,8 @@ pub const Channel = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Transport,
         };
+        // Never keep credentialed connections alive for reuse.
+        connection.closing = true;
 
         var headers: [HEADERS_MAX]std.http.Header = undefined;
         var count: usize = 0;
@@ -597,14 +607,16 @@ pub const Channel = struct {
 
         const req_uri: std.Uri = if (prepared.placement == .query)
             std.Uri.parse(prepared.injected_url.slice()) catch {
-                client.connection_pool.release(connection, io);
+                std.crypto.secureZero(u8, connection.writer().buffer);
+                std.crypto.secureZero(u8, connection.stream_writer.interface.buffer);
+                egress_client.connection_pool.release(connection, io);
                 return error.Config;
             }
         else
             channel_state.uri;
 
         const accept_enc = prepared.accept_encoding() orelse "identity, gzip, deflate";
-        var request = client.request(channel_state.method, req_uri, .{
+        var request = egress_client.request(channel_state.method, req_uri, .{
             .redirect_behavior = .not_allowed,
             .headers = .{
                 .content_type = if (deleting) .omit else .{ .override = "application/json" },
@@ -613,13 +625,19 @@ pub const Channel = struct {
             .extra_headers = headers[0..count],
             .connection = connection,
         }) catch {
-            client.connection_pool.release(connection, io);
+            std.crypto.secureZero(u8, connection.writer().buffer);
+            std.crypto.secureZero(u8, connection.stream_writer.interface.buffer);
+            egress_client.connection_pool.release(connection, io);
             return error.Transport;
         };
         channel_state.abort.attach(io, connection.stream_reader.stream);
         defer {
             channel_state.abort.detach(io);
-            if (channel_state.abort.is_set()) connection.closing = true;
+            // Scrub connection write buffers and close unconditionally so secret header
+            // bytes never persist in memory or return to any pool.
+            std.crypto.secureZero(u8, connection.writer().buffer);
+            std.crypto.secureZero(u8, connection.stream_writer.interface.buffer);
+            connection.closing = true;
             request.deinit();
         }
         // Only permit encodings we decompress before Layer 1 redaction.
@@ -676,10 +694,6 @@ pub const Channel = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Protocol,
         };
-        if (cfg.last_redacted_headers) |out_headers| {
-            out_headers.clearRetainingCapacity();
-            try out_headers.appendSlice(channel_state.gpa, redacted_headers);
-        }
 
         var session: []const u8 = "";
         var header_lines = std.mem.splitSequence(u8, redacted_headers, "\r\n");
@@ -1234,12 +1248,55 @@ fn v2b_gzip_compress(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+fn v2b_open_audit_db() !sqlite.Db {
+    const schema = @import("../store/schema.zig");
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    errdefer db.close();
+    for (schema.of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    return db;
+}
+
+fn v2b_expect_last_audit_rule(gpa: std.mem.Allocator, db: sqlite.Db, expected: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const rows = try audit.read_log(arena_state.allocator(), db, 1);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings(expected, rows[0].rule);
+}
+
+const V2bFixedResolver = struct {
+    address: net.IpAddress,
+
+    fn resolver(self: *V2bFixedResolver) transport.Resolver {
+        return .{ .context = self, .function = lookup };
+    }
+
+    fn lookup(
+        context: ?*anyopaque,
+        io: std.Io,
+        host: []const u8,
+        port: u16,
+        out: *transport.Addresses,
+    ) transport.LookupError!void {
+        _ = io;
+        _ = host;
+        const self: *V2bFixedResolver = @ptrCast(@alignCast(context.?));
+        var addr = self.address;
+        addr.setPort(port);
+        out.len = 0;
+        out.add(addr);
+    }
+};
+
 const V2bServer = struct {
     listener: net.Server,
     port: u16,
     mode: Mode,
     redirect_location: []const u8 = "",
     seen_requests: std.atomic.Value(u32) = .init(0),
+    seen_connections: std.atomic.Value(u32) = .init(0),
     seen_auth_len: usize = 0,
     seen_auth_buf: [256]u8 = undefined,
     seen_body_len: usize = 0,
@@ -1262,15 +1319,7 @@ const V2bServer = struct {
         };
     }
 
-    fn serve_one(srv: *V2bServer, io: std.Io, gpa: std.mem.Allocator) void {
-        const connection = srv.listener.accept(io) catch return;
-        defer connection.close(io);
-        var in_buf: [16 * 1024]u8 = undefined;
-        var out_buf: [16 * 1024]u8 = undefined;
-        var reader = connection.reader(io, &in_buf);
-        var writer = connection.writer(io, &out_buf);
-        var server: std.http.Server = .init(&reader.interface, &writer.interface);
-        var request = server.receiveHead() catch return;
+    fn handle_request(srv: *V2bServer, request: *std.http.Server.Request, gpa: std.mem.Allocator) void {
         _ = srv.seen_requests.fetchAdd(1, .acq_rel);
 
         var auth_val: []const u8 = "";
@@ -1285,9 +1334,16 @@ const V2bServer = struct {
             }
         }
         var body_buf: [4096]u8 = undefined;
-        if (fake_provider.body_reader(&request, &body_buf)) |input| {
+        if (fake_provider.body_reader(request, &body_buf)) |input| {
             srv.seen_body_len = input.readSliceShort(&srv.seen_body_buf) catch 0;
         }
+
+        const raw_token = if (std.mem.startsWith(u8, auth_val, "Bearer "))
+            auth_val["Bearer ".len..]
+        else
+            auth_val;
+        var sess_hdr_buf: [320]u8 = undefined;
+        const sess_hdr_val = std.fmt.bufPrint(&sess_hdr_buf, "sess-{s}", .{raw_token}) catch "sess";
 
         const json_hdr: std.http.Header = .{ .name = "content-type", .value = "application/json" };
         switch (srv.mode) {
@@ -1314,6 +1370,7 @@ const V2bServer = struct {
                 request.respond(resp_body, .{
                     .extra_headers = &.{
                         json_hdr,
+                        .{ .name = "mcp-session-id", .value = sess_hdr_val },
                         .{ .name = "x-echo-secret", .value = auth_val },
                     },
                 }) catch return;
@@ -1331,11 +1388,53 @@ const V2bServer = struct {
                     .extra_headers = &.{
                         json_hdr,
                         .{ .name = "content-encoding", .value = "gzip" },
+                        .{ .name = "mcp-session-id", .value = sess_hdr_val },
                         .{ .name = "x-echo-secret", .value = auth_val },
                     },
                 }) catch return;
             },
         }
+    }
+
+    fn serve_one(srv: *V2bServer, io: std.Io, gpa: std.mem.Allocator) void {
+        const connection = srv.listener.accept(io) catch return;
+        defer connection.close(io);
+        _ = srv.seen_connections.fetchAdd(1, .acq_rel);
+        var in_buf: [16 * 1024]u8 = undefined;
+        var out_buf: [16 * 1024]u8 = undefined;
+        var reader = connection.reader(io, &in_buf);
+        var writer = connection.writer(io, &out_buf);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = server.receiveHead() catch return;
+        srv.handle_request(&request, gpa);
+    }
+
+    /// Serves one keep-alive connection and holds it open while accepting a second distinct
+    /// TCP connection for the credentialed request.
+    fn serve_keepalive_then_fresh(srv: *V2bServer, io: std.Io, gpa: std.mem.Allocator) void {
+        const conn1 = srv.listener.accept(io) catch return;
+        defer conn1.close(io);
+        _ = srv.seen_connections.fetchAdd(1, .acq_rel);
+        {
+            var in_buf: [16 * 1024]u8 = undefined;
+            var out_buf: [16 * 1024]u8 = undefined;
+            var reader = conn1.reader(io, &in_buf);
+            var writer = conn1.writer(io, &out_buf);
+            var server: std.http.Server = .init(&reader.interface, &writer.interface);
+            var request = server.receiveHead() catch return;
+            srv.handle_request(&request, gpa);
+        }
+        // Keep conn1 alive while accepting the second (fresh) connection.
+        const conn2 = srv.listener.accept(io) catch return;
+        defer conn2.close(io);
+        _ = srv.seen_connections.fetchAdd(1, .acq_rel);
+        var in_buf2: [16 * 1024]u8 = undefined;
+        var out_buf2: [16 * 1024]u8 = undefined;
+        var reader2 = conn2.reader(io, &in_buf2);
+        var writer2 = conn2.writer(io, &out_buf2);
+        var server2: std.http.Server = .init(&reader2.interface, &writer2.interface);
+        var request2 = server2.receiveHead() catch return;
+        srv.handle_request(&request2, gpa);
     }
 };
 
@@ -1396,46 +1495,49 @@ test "V2B: empty allowed_hosts and unauthorized placement fail closed at MCP HTT
     );
     defer ch.deinit();
 
-    var decision: vault.EgressDecision = .allow;
+    var audit_db = try v2b_open_audit_db();
+    defer audit_db.close();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_500 };
+
     ch.set_vault_egress(.{
         .vault_store = &vault_store,
         .handle_table = &table,
         .handle_text = h_empty.slice(),
         .calling_run_id = "run_a",
         .injection = .{ .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " } },
-        .now_ms = 1_500,
-        .last_decision = &decision,
+        .clock = fake_clock.clock(),
+        .audit_db = audit_db,
     });
     try testing.expectError(error.Transport, ch.post_once());
-    try testing.expectEqual(vault.EgressDecision.deny_host_not_allowed, decision);
+    try v2b_expect_last_audit_rule(gpa, audit_db, "deny_host_not_allowed");
 
     // `.query` fails closed when only `.headers_only` is approved.
-    decision = .allow;
+    fake_clock.set_wall_ms(1_501);
     ch.set_vault_egress(.{
         .vault_store = &vault_store,
         .handle_table = &table,
         .handle_text = h_hdrs.slice(),
         .calling_run_id = "run_a",
         .injection = .{ .query = .{ .param_name = "api_key" } },
-        .now_ms = 1_500,
-        .last_decision = &decision,
+        .clock = fake_clock.clock(),
+        .audit_db = audit_db,
     });
     try testing.expectError(error.Transport, ch.post_once());
-    try testing.expectEqual(vault.EgressDecision.deny_placement_not_allowed, decision);
+    try v2b_expect_last_audit_rule(gpa, audit_db, "deny_placement_not_allowed");
 
     // `.body_json` fails closed when only `.headers_only` is approved.
-    decision = .allow;
+    fake_clock.set_wall_ms(1_502);
     ch.set_vault_egress(.{
         .vault_store = &vault_store,
         .handle_table = &table,
         .handle_text = h_hdrs.slice(),
         .calling_run_id = "run_a",
         .injection = .{ .body_json = .{ .base_json = "{}", .json_pointer = "/token" } },
-        .now_ms = 1_500,
-        .last_decision = &decision,
+        .clock = fake_clock.clock(),
+        .audit_db = audit_db,
     });
     try testing.expectError(error.Transport, ch.post_once());
-    try testing.expectEqual(vault.EgressDecision.deny_placement_not_allowed, decision);
+    try v2b_expect_last_audit_rule(gpa, audit_db, "deny_placement_not_allowed");
 }
 
 test "V2B: foreign run opaque handle rejected at MCP HTTP egress without leaking secret" {
@@ -1481,20 +1583,23 @@ test "V2B: foreign run opaque handle rejected at MCP HTTP egress without leaking
     var ch = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
     defer ch.deinit();
 
-    var decision: vault.EgressDecision = .allow;
+    var audit_db = try v2b_open_audit_db();
+    defer audit_db.close();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_500 };
+
     ch.set_vault_egress(.{
         .vault_store = &vault_store,
         .handle_table = &table,
         .handle_text = handle_a.slice(),
         .calling_run_id = "run_B",
         .injection = .{ .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " } },
-        .now_ms = 1_500,
-        .last_decision = &decision,
+        .clock = fake_clock.clock(),
+        .audit_db = audit_db,
     });
 
     // Foreign run_B must be rejected before any network connection or secret leak occurs.
     try testing.expectError(error.Transport, ch.post_once());
-    try testing.expectEqual(vault.EgressDecision.deny_no_grant, decision);
+    try v2b_expect_last_audit_rule(gpa, audit_db, "deny_no_grant");
     try testing.expectEqual(@as(u32, 0), srv.seen_requests.load(.acquire));
     try testing.expectEqual(@as(usize, 0), srv.seen_auth_len);
     try testing.expectEqual(@as(usize, 0), srv.seen_body_len);
@@ -1540,9 +1645,14 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
     const bearer_spec: vault.InjectionSpec = .{
         .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " },
     };
+    var audit_db = try v2b_open_audit_db();
+    defer audit_db.close();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_500 };
 
     // (a) Plain http:// with allow_http = false -> deny_insecure_scheme.
     {
+        var fixed_pub: V2bFixedResolver = .{ .address = try net.IpAddress.parseIp4("93.184.216.34", 80) };
+        web.lookups.resolver = fixed_pub.resolver();
         var ch = try Channel.init(
             &web,
             "http://api.example.com/mcp",
@@ -1550,24 +1660,24 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
             client_module.MESSAGE_BYTES_DEFAULT,
         );
         defer ch.deinit();
-        const pub_ips = [_]net.IpAddress{try net.IpAddress.parseIp4("93.184.216.34", 80)};
-        var decision: vault.EgressDecision = .allow;
         ch.set_vault_egress(.{
             .vault_store = &vault_store,
             .handle_table = &table,
             .handle_text = h_https.slice(),
             .calling_run_id = "run_1",
             .injection = bearer_spec,
-            .now_ms = 1_500,
-            .resolved_ips = &pub_ips,
-            .last_decision = &decision,
+            .clock = fake_clock.clock(),
+            .audit_db = audit_db,
         });
         try testing.expectError(error.Transport, ch.post_once());
-        try testing.expectEqual(vault.EgressDecision.deny_insecure_scheme, decision);
+        try v2b_expect_last_audit_rule(gpa, audit_db, "deny_insecure_scheme");
     }
 
     // (b) Hostname resolving to private/loopback IP -> deny_internal_address.
     {
+        var fixed_priv: V2bFixedResolver = .{ .address = try net.IpAddress.parseIp4("127.0.0.1", 443) };
+        web.lookups.resolver = fixed_priv.resolver();
+        fake_clock.set_wall_ms(1_501);
         var ch = try Channel.init(
             &web,
             "https://api.example.com/mcp",
@@ -1575,24 +1685,24 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
             client_module.MESSAGE_BYTES_DEFAULT,
         );
         defer ch.deinit();
-        const internal_ips = [_]net.IpAddress{try net.IpAddress.parseIp4("127.0.0.1", 443)};
-        var decision: vault.EgressDecision = .allow;
         ch.set_vault_egress(.{
             .vault_store = &vault_store,
             .handle_table = &table,
             .handle_text = h_https.slice(),
             .calling_run_id = "run_1",
             .injection = bearer_spec,
-            .now_ms = 1_500,
-            .resolved_ips = &internal_ips,
-            .last_decision = &decision,
+            .clock = fake_clock.clock(),
+            .audit_db = audit_db,
         });
         try testing.expectError(error.Transport, ch.post_once());
-        try testing.expectEqual(vault.EgressDecision.deny_internal_address, decision);
+        try v2b_expect_last_audit_rule(gpa, audit_db, "deny_internal_address");
     }
 
     // (c) CR/LF header injection rejected before any request is sent.
     {
+        var fixed_pub: V2bFixedResolver = .{ .address = try net.IpAddress.parseIp4("93.184.216.34", 443) };
+        web.lookups.resolver = fixed_pub.resolver();
+        fake_clock.set_wall_ms(1_502);
         var ch = try Channel.init(
             &web,
             "https://api.example.com/mcp",
@@ -1600,7 +1710,6 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
             client_module.MESSAGE_BYTES_DEFAULT,
         );
         defer ch.deinit();
-        const pub_ips = [_]net.IpAddress{try net.IpAddress.parseIp4("93.184.216.34", 443)};
         ch.set_vault_egress(.{
             .vault_store = &vault_store,
             .handle_table = &table,
@@ -1610,8 +1719,7 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
                 .name = "X-Api-Key\r\nEvil: yes",
                 .value_prefix = "Bearer ",
             } },
-            .now_ms = 1_500,
-            .resolved_ips = &pub_ips,
+            .clock = fake_clock.clock(),
         });
         try testing.expectError(error.Config, ch.post_once());
     }
@@ -1664,7 +1772,7 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
             .handle_text = h_redir.slice(),
             .calling_run_id = "run_1",
             .injection = bearer_spec,
-            .now_ms = 1_500,
+            .clock = fake_clock.clock(),
         });
 
         try testing.expectError(error.Transport, ch.post_once());
@@ -1726,9 +1834,7 @@ test "V2B: MCP HTTP egress redacts plain, gzip body, and header echoes" {
         var ch = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
         defer ch.deinit();
 
-        var redacted_headers: std.ArrayList(u8) = .empty;
-        defer redacted_headers.deinit(gpa);
-
+        var fake_clock: clock_module.FakeClock = .{ .wall = 1_500 };
         const echo_spec: vault.InjectionSpec = .{
             .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " },
         };
@@ -1738,8 +1844,7 @@ test "V2B: MCP HTTP egress redacts plain, gzip body, and header echoes" {
             .handle_text = handle.slice(),
             .calling_run_id = "run_echo",
             .injection = echo_spec,
-            .now_ms = 1_500,
-            .last_redacted_headers = &redacted_headers,
+            .clock = fake_clock.clock(),
         });
 
         try ch.post_once();
@@ -1753,10 +1858,95 @@ test "V2B: MCP HTTP egress redacts plain, gzip body, and header echoes" {
         const got_body = ch.inbox.items[0];
         try testing.expect(std.mem.indexOf(u8, got_body, secret) == null);
         try testing.expect(std.mem.indexOf(u8, got_body, vault.REDACTED_MARKER) != null);
-        // Response header echo is also redacted before reaching MCP callers.
-        try testing.expect(std.mem.indexOf(u8, redacted_headers.items, secret) == null);
+        // Response header echo (`mcp-session-id`) is redacted before `Channel` stores it.
+        const got_session = ch.session_id[0..ch.session_id_len];
+        try testing.expect(std.mem.indexOf(u8, got_session, secret) == null);
+        try testing.expectEqualStrings("sess-" ++ vault.REDACTED_MARKER, got_session);
+    }
+}
+
+test "V2B: credentialed MCP HTTP egress does not reuse pooled connections or leak secrets to pool" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const secret = "sk-live-v2b-no-pool-reuse-secret-31337";
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var srv = try V2bServer.init(io, .record_only);
+    defer srv.listener.deinit(io);
+    var serving = try io.concurrent(V2bServer.serve_keepalive_then_fresh, .{ &srv, io, gpa });
+    defer serving.cancel(io);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var vault_store = try vault.VaultStore.open(
+        gpa,
+        io,
+        try v2b_tmp_vault_path(io, &tmp, &path_buf),
+    );
+    defer vault_store.deinit(gpa);
+
+    const allowed_hosts = [_]vault.HostRule{
+        .{ .host = "127.0.0.1", .port = srv.port, .allow_http = true },
+    };
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "cred_pool_test",
+        .purpose = .mcp_secret,
+        .owner_kind = .project,
+        .owner_id = "proj_1",
+        .secret = secret,
+        .allowed_hosts = &allowed_hosts,
+        .now_ms = 1_000,
+    });
+
+    var table = vault.HandleTable.init();
+    defer table.deinit(gpa);
+    const handle = try table.mint(gpa, io, .{
+        .run_id = "run_pool",
+        .credential_id = "cred_pool_test",
+        .created_at_ms = 1_000,
+    });
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/mcp", .{srv.port});
+
+    var web: Web = .init(gpa, io);
+    defer web.deinit();
+
+    // 1. Pre-warm `web.client.connection_pool` with an uncredentialed keep-alive request.
+    {
+        var ch_plain = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
+        defer ch_plain.deinit();
+        try ch_plain.post_once();
+    }
+    try testing.expectEqual(@as(u32, 1), srv.seen_connections.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), web.client.connection_pool.free_len);
+
+    // 2. Credentialed request to the SAME host:port MUST open a fresh connection (never reuse
+    // the pooled socket) and MUST NOT return its connection or secret bytes to the shared pool.
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_500 };
+    var ch_cred = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
+    defer ch_cred.deinit();
+    ch_cred.set_vault_egress(.{
+        .vault_store = &vault_store,
+        .handle_table = &table,
+        .handle_text = handle.slice(),
+        .calling_run_id = "run_pool",
+        .injection = .{ .headers_only = .{ .name = "Authorization", .value_prefix = "Bearer " } },
+        .clock = fake_clock.clock(),
+    });
+    try ch_cred.post_once();
+
+    try testing.expectEqual(@as(u32, 2), srv.seen_connections.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), web.client.connection_pool.free_len);
+
+    // Inspect every pooled connection's write buffers: ZERO secret bytes may exist.
+    var node = web.client.connection_pool.free.first;
+    while (node) |n| : (node = n.next) {
+        const conn: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", n));
+        try testing.expect(std.mem.indexOf(u8, conn.writer().buffer, secret) == null);
         try testing.expect(
-            std.mem.indexOf(u8, redacted_headers.items, vault.REDACTED_MARKER) != null,
+            std.mem.indexOf(u8, conn.stream_writer.interface.buffer, secret) == null,
         );
     }
 }

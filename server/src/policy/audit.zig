@@ -111,15 +111,40 @@ pub const CredentialEgressAudit = struct {
 pub const CredentialAuditError = sqlite.Error || std.mem.Allocator.Error || std.Io.Writer.Error;
 
 /// Writes one redacted `policy_event` row for a credential egress evaluation or settlement.
-/// Formats the action exclusively from `vault.egress.format_audit_summary` and scrubs the note
-/// with both `audit.redact` and any supplied `vault.Redactor`.
+/// Formats the action from `vault.egress.audit_summary_alloc` and scrubs `summary`, `answered_by`,
+/// and `note` with both any supplied `vault.Redactor` and `audit.redact`.
 pub fn write_credential_egress(
     db: sqlite.Db,
     gpa: std.mem.Allocator,
     input: CredentialEgressAudit,
 ) CredentialAuditError!i64 {
     const summary = try vault.egress.audit_summary_alloc(gpa, input.card);
-    defer gpa.free(summary);
+    defer {
+        std.crypto.secureZero(u8, summary);
+        gpa.free(summary);
+    }
+
+    var summary_owned: ?[]u8 = null;
+    defer if (summary_owned) |buf| {
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
+    };
+    const summary_pre = if (input.redactor) |red| blk: {
+        const scrubbed = try vault.redact_slice(gpa, red, summary);
+        summary_owned = scrubbed;
+        break :blk scrubbed;
+    } else summary;
+
+    var answered_by_owned: ?[]u8 = null;
+    defer if (answered_by_owned) |buf| {
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
+    };
+    const answered_by_pre = if (input.redactor) |red| blk: {
+        const scrubbed = try vault.redact_slice(gpa, red, input.answered_by);
+        answered_by_owned = scrubbed;
+        break :blk scrubbed;
+    } else input.answered_by;
 
     var note_owned: ?[]u8 = null;
     defer if (note_owned) |buf| {
@@ -132,6 +157,12 @@ pub fn write_credential_egress(
         break :blk scrubbed;
     } else input.note;
 
+    var summary_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const summary_clean = redact(summary_pre, &summary_buf);
+
+    var answered_by_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const answered_by_clean = redact(answered_by_pre, &answered_by_buf);
+
     var note_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const note_clean = redact(note_pre, &note_buf);
 
@@ -140,12 +171,12 @@ pub fn write_credential_egress(
         .run = input.run,
         .call_id = input.call_id,
         .tool = "vault_egress",
-        .action = summary,
+        .action = summary_clean,
         .decision = input.decision,
         .rule = @tagName(input.card.decision),
         .layer = "vault",
         .answer = input.answer,
-        .answered_by = input.answered_by,
+        .answered_by = answered_by_clean,
         .answered_at_ms = input.answered_at_ms,
         .note = note_clean,
     });
@@ -531,4 +562,53 @@ test "policy_audit_redact: a key and a Bearer token lose their secret; a name st
         "aBearer [redacted]",
         redact("aBearer " ++ KEY_RUN, &buffer),
     );
+}
+
+test "V2B: write_credential_egress scrubs secrets from summary, answered_by, and note" {
+    const gpa = testing.allocator;
+    const secret = "tok-v2b-audit-metadata-secret-987654";
+
+    var db = try open_memory();
+    defer db.close();
+
+    const secret_inputs = [_]vault.SecretInput{try vault.redact.secret_input(secret)};
+    var redactor = try vault.Redactor.init(gpa, &secret_inputs);
+    defer redactor.deinit(gpa);
+
+    const id = try write_credential_egress(db, gpa, .{
+        .at_ms = 5_000,
+        .run = "run_audit",
+        .call_id = "call_1",
+        .card = .{
+            .credential_id = "cred_" ++ secret,
+            .owner_kind = .run,
+            .owner_id = "owner_" ++ secret,
+            .scheme = .https,
+            .host = secret ++ ".example.com",
+            .port = 443,
+            .placement = .headers_only,
+            .caller_chain = &.{ "main", "caller_" ++ secret },
+            .decision = .deny_host_not_allowed,
+        },
+        .decision = .deny,
+        .answer = .deny,
+        .answered_by = "actor_" ++ secret,
+        .answered_at_ms = 5_001,
+        .note = "note_" ++ secret,
+        .redactor = &redactor,
+    });
+    try testing.expect(id > 0);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const rows = try read_log(arena_state.allocator(), db, 10);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+
+    const row = rows[0];
+    try testing.expect(std.mem.indexOf(u8, row.action, secret) == null);
+    try testing.expect(std.mem.indexOf(u8, row.answered_by, secret) == null);
+    try testing.expect(std.mem.indexOf(u8, row.note, secret) == null);
+    try testing.expect(std.mem.indexOf(u8, row.action, vault.REDACTED_MARKER) != null);
+    try testing.expect(std.mem.indexOf(u8, row.answered_by, vault.REDACTED_MARKER) != null);
+    try testing.expect(std.mem.indexOf(u8, row.note, vault.REDACTED_MARKER) != null);
 }

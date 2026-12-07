@@ -345,19 +345,20 @@ pub fn answer_held(
 ) Error!bool {
     if (!try exists(db)) return false;
     if (given == .allow) {
-        // Fail closed: a model can NEVER approve a `human_only` (credential egress) row.
+        // Fail closed: a model can NEVER approve a `human_only` (credential egress) row,
+        // or a row whose JSON body is malformed. Checked in SQL so bodies up to
+        // `BODY_BYTES_MAX` (64 KiB) never hit a fixed stack buffer limit.
         var check_stmt = try db.prepare(
-            "SELECT body FROM approval WHERE id = ?1 AND holder = ?2 AND taken = 2 AND answer = ''",
+            \\SELECT CASE WHEN json_valid(body)
+            \\  THEN COALESCE(json_extract(body, '$.human_only'), 0)
+            \\  ELSE 1 END
+            \\ FROM approval WHERE id = ?1 AND holder = ?2 AND taken = 2 AND answer = ''
         );
         defer check_stmt.finalize();
         try check_stmt.bind_int(1, id);
         try check_stmt.bind_text(2, holder);
         if (!try check_stmt.step()) return false;
-        const raw_body = check_stmt.column_text(0);
-        var scratch: [8192]u8 = undefined;
-        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
-        const parsed = Body.decode(fba.allocator(), raw_body) catch return false;
-        if (parsed == null or parsed.?.human_only) return false;
+        if (check_stmt.column_int(0) != 0) return false;
     }
     var statement = try db.prepare(
         \\UPDATE approval SET answer = ?1, answered_by = holder, note = ?2, answered_at = ?3
@@ -1080,16 +1081,6 @@ pub fn wire_placement(placement: vault.FillPlacement) wire_protocol.CredentialPl
     };
 }
 
-/// Maps a wire `CredentialPlacement` back to a vault `FillPlacement` closed enum.
-pub fn vault_placement(placement: wire_protocol.CredentialPlacement) vault.FillPlacement {
-    return switch (placement) {
-        .headers_only => .headers_only,
-        .query => .query,
-        .body_json => .body_json,
-        .basic_auth => .basic_auth,
-    };
-}
-
 /// Safe metadata for a credential egress approval request. NEVER holds raw secret bytes.
 pub const CredentialEgressRequest = struct {
     credential_id: []const u8,
@@ -1183,8 +1174,8 @@ fn choice_of(ans: Answer) vault.ApprovalChoice {
 /// Security invariants:
 /// - ONLY `reply_in.by == "user"` with `.allow_once` / `.allow_session` / `.allow_project`
 ///   produces an approved verdict and `.allow` decision.
-/// - `policy_mode_full` (`mode: full`), `parent_model`, `hand_to_model`, worker run ids,
-///   `BY_POLICY`, `.timeout`, `.unattended`, and `.deny` ALWAYS fail closed.
+/// - `parent_model`, `hand_to_model`, worker run ids, `BY_POLICY`, `.timeout`,
+///   `.unattended`, and `.deny` ALWAYS fail closed regardless of policy mode.
 /// - Writes one redacted `policy_event` audit row via `audit.write_credential_egress` when
 ///   `audit_db` is present, with zero plaintext or encoded secret bytes.
 pub fn settle_credential_egress(
@@ -1193,11 +1184,7 @@ pub fn settle_credential_egress(
     now_ms: i64,
     req: CredentialEgressRequest,
     reply_in: Reply,
-    policy_mode_full: bool,
 ) CredentialApprovalError!CredentialApprovalOutcome {
-    // Explicitly ignore `mode: full`: credential egress can NEVER be auto-approved by mode.
-    _ = policy_mode_full;
-
     const actor = answered_by_of(reply_in);
     const choice = choice_of(reply_in.answer);
     const verdict = vault.egress.evaluate_approval(.{
@@ -1886,43 +1873,21 @@ test "V2B: wire credential card, human-only approval, and redacted audit" {
     var req_with_redactor = req_meta;
     req_with_redactor.redactor = &redactor;
 
-    const denied_cases = [_]struct {
-        reply: Reply,
-        mode_full: bool,
-    }{
-        .{
-            .reply = .{ .answer = .allow_once, .by = "parent_model", .note = secret },
-            .mode_full = false,
-        },
-        .{
-            .reply = .{ .answer = .allow_once, .by = "auto_full", .note = secret },
-            .mode_full = true,
-        },
-        .{
-            .reply = .{ .answer = .allow_once, .by = "worker_parent", .note = secret },
-            .mode_full = true,
-        },
-        .{
-            .reply = .{ .answer = .unattended, .by = BY_POLICY, .note = "no user" },
-            .mode_full = true,
-        },
-        .{
-            .reply = .{ .answer = .timeout, .by = BY_POLICY, .note = "timed out" },
-            .mode_full = true,
-        },
-        .{
-            .reply = .{ .answer = .deny, .by = BY_USER, .note = "rejected by user" },
-            .mode_full = true,
-        },
+    const denied_cases = [_]Reply{
+        .{ .answer = .allow_once, .by = "parent_model", .note = secret },
+        .{ .answer = .allow_once, .by = "auto_full", .note = secret },
+        .{ .answer = .allow_once, .by = "worker_parent", .note = secret },
+        .{ .answer = .unattended, .by = BY_POLICY, .note = "no user" },
+        .{ .answer = .timeout, .by = BY_POLICY, .note = "timed out" },
+        .{ .answer = .deny, .by = BY_USER, .note = "rejected by user" },
     };
-    for (denied_cases, 0..) |tc, idx| {
+    for (denied_cases, 0..) |reply_case, idx| {
         const out = try settle_credential_egress(
             audit_db,
             gpa,
             1_000 + @as(i64, @intCast(idx)),
             req_with_redactor,
-            tc.reply,
-            tc.mode_full,
+            reply_case,
         );
         try testing.expectEqual(vault.ApprovalVerdict.denied, out.verdict);
         try testing.expectEqual(vault.EgressDecision.deny_placement_not_allowed, out.decision);
@@ -1936,7 +1901,6 @@ test "V2B: wire credential card, human-only approval, and redacted audit" {
         2_000,
         req_with_redactor,
         .{ .answer = .allow_session, .by = BY_USER, .note = "approved with note " ++ secret },
-        true,
     );
     try testing.expectEqual(vault.ApprovalVerdict.approved_session, approved.verdict);
     try testing.expectEqual(vault.EgressDecision.allow, approved.decision);
@@ -1956,4 +1920,58 @@ test "V2B: wire credential card, human-only approval, and redacted audit" {
     try testing.expectEqualStrings("user", rows[0].answered_by);
     try testing.expectEqualStrings("allow_session", rows[0].answer);
     try testing.expect(std.mem.indexOf(u8, rows[0].note, vault.REDACTED_MARKER) != null);
+}
+
+test "V2B: answer_held supports >8 KiB normal bodies and refuses >8 KiB human_only bodies" {
+    const gpa = testing.allocator;
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    try ensure(db);
+
+    // Build a legitimate 16 KiB summary (well above 8 KiB, below BODY_BYTES_MAX 64 KiB).
+    const large_summary = try gpa.alloc(u8, 16 * 1024);
+    defer gpa.free(large_summary);
+    @memset(large_summary, 'a');
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Normal (non-human_only) > 8 KiB approval body: model allow MUST succeed.
+    const normal_json = try (Body{
+        .tool = "bash",
+        .what = large_summary,
+        .actions = &.{"exec ls"},
+        .human_only = false,
+    }).encode(arena);
+    try testing.expect(normal_json.len > 8192);
+    {
+        var ins = try db.prepare(
+            "INSERT INTO approval (at, origin, holder, nonce, body, taken) VALUES (1000, 'child_1', 'parent_1', 'n1', ?1, 2)",
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, normal_json);
+        _ = try ins.step();
+    }
+    const normal_id = db.last_insert_rowid();
+    try testing.expect(try answer_held(db, 1_001, normal_id, "parent_1", .allow, "ok"));
+
+    // 2. human_only > 8 KiB approval body: model allow MUST fail closed.
+    const cred_json = try (Body{
+        .tool = "vault_egress",
+        .what = large_summary,
+        .actions = &.{"vault:egress"},
+        .human_only = true,
+    }).encode(arena);
+    try testing.expect(cred_json.len > 8192);
+    {
+        var ins = try db.prepare(
+            "INSERT INTO approval (at, origin, holder, nonce, body, taken) VALUES (2000, 'child_1', 'parent_1', 'n2', ?1, 2)",
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, cred_json);
+        _ = try ins.step();
+    }
+    const cred_id = db.last_insert_rowid();
+    try testing.expect(!try answer_held(db, 2_001, cred_id, "parent_1", .allow, "model try"));
 }
