@@ -60,16 +60,19 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 
 ## The preview build
 
-`zig build preview -Dpreview_out=DIR` builds HEAD with ReleaseFast and the GUI, for a test of the app before a
-release. The program is `tools/gate/preview.zig`.
+`zig build preview [-Dpreview_out=DIR] [-Dpreview_restart] [-- REV]` builds REV (default `HEAD`) with ReleaseFast
+and the GUI, for a test of the app before a release. The program is `tools/gate/preview.zig`.
 
-1. It makes a shared clone of HEAD in a new folder in DIR, runs `zig build --fetch` there, then
+1. It makes a shared clone of REV in a new folder in DIR, runs `zig build --fetch` there, then
    `zig build install gui -Doptimize=ReleaseFast -Dgui -p DIR/release-SHA -j2`.
 2. Each file of `DIR/release-SHA/bin` (`ymir`, `ymir-server`, the other binaries and the fff library of the release
    package) gets a hard link in `DIR/release-SHA`, or a copy when the file system has no hard links.
 3. `DIR/current` names `DIR/release-SHA`: a symbolic link that one rename replaces, or on Windows a folder with
    copies of the files.
-4. It removes the clone.
+4. On POSIX, it atomically writes an executable `DIR/restart.command` pointing at `DIR/current`, so restarts use
+   one permanent launcher without manual edits. With `-Dpreview_restart` on macOS, it opens `DIR/restart.command`
+   in Terminal after updating `DIR/current`.
+5. It removes the clone.
 
 Default DIR: `ymir-gate` in the user cache folder, where the gate takes its fff library. `-Dpreview_jobs=N` sets
 `-jN` (default 2).

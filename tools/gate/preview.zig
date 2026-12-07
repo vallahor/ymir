@@ -1,16 +1,18 @@
-//! The preview build of HEAD, on macOS, Linux and Windows: `zig build preview
-//! -Dpreview_out=DIR` (docs/gate.md).
+//! The preview build of REV (default HEAD), on macOS, Linux and Windows: `zig build preview
+//! [-Dpreview_out=DIR] [-Dpreview_restart] [-- REV]` (docs/gate.md).
 //!
-//!   preview --zig ZIG [--out DIR] [--jobs N]
+//!   preview --zig ZIG [--out DIR] [--jobs N] [--restart] [REV]
 //!
-//! Run it from a checkout. It makes a shared clone of the repository at HEAD under DIR and builds
+//! Run it from a checkout. It makes a shared clone of the repository at REV under DIR and builds
 //! it there with ReleaseFast and -Dgui into DIR/release-SHA (the install and gui steps). Each file
 //! of DIR/release-SHA/bin (the binaries and the fff library of the release package) gets a hard
 //! link (a copy when the file system has none) in DIR/release-SHA, so the binaries and the
 //! library are side by side.
 //! DIR/current then names DIR/release-SHA: a symbolic link, or on Windows a folder with copies
-//! of the files. The clone is removed at the end. Default DIR: ymir-gate in the user cache
-//! folder, where the gate takes its fff library (current/libfff_c.*).
+//! of the files. On POSIX it also writes an executable DIR/restart.command that restarts ymir on
+//! DIR/current; with --restart on macOS it opens DIR/restart.command in Terminal. The clone is
+//! removed at the end. Default DIR: ymir-gate in the user cache folder, where the gate takes its
+//! fff library (current/libfff_c.*).
 //! Exit 0 when the release folder and current are made, 1 otherwise, 2 on a usage error.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,29 +20,76 @@ const common = @import("common.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const USAGE = "usage: preview --zig ZIG [--out DIR] [--jobs N]\n";
+const USAGE = "usage: preview --zig ZIG [--out DIR] [--jobs N] [--restart] [REV]\n";
 const GIT_SECONDS_MAX = 600;
 /// The name of the link (or folder on Windows) to the last preview.
 const CURRENT = "current";
+/// The POSIX launcher written next to `current` on every preview build.
+const RESTART_NAME = "restart.command";
+const RESTART_SCRIPT =
+    \\#!/bin/sh
+    \\# Restart ymir on the preview in DIR/current.
+    \\# Runs in its own Terminal window so it survives stopping the old server.
+    \\DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    \\B="$DIR/current"
+    \\echo "preview: $(readlink "$B" 2>/dev/null || echo "$B")"
+    \\[ -x "$B/ymir-server" ] || { echo "no $B/ymir-server"; exit 1; }
+    \\[ -x "$B/ymir" ] || { echo "no $B/ymir"; exit 1; }
+    \\pkill -x ymir 2>/dev/null || true
+    \\pkill -f 'ymir-server --host' 2>/dev/null || true
+    \\i=0
+    \\while pgrep -x ymir-server >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+    \\if pgrep -xl ymir-server >/dev/null 2>&1; then
+    \\    echo "the old server still runs: stop it by hand"
+    \\    exit 1
+    \\fi
+    \\(sleep 2; SDL_MOUSE_FOCUS_CLICKTHROUGH=1 "$B/ymir" >/tmp/ymir-gui.log 2>&1) &
+    \\exec "$B/ymir-server" --host --state "${YMIR_STATE:-$HOME/.ymir}"
+    \\
+;
 
 const Options = struct {
     zig: []const u8 = "",
     out: []const u8 = "",
     jobs: u16 = 2,
+    restart: bool = false,
+    rev: []const u8 = "HEAD",
 };
 
 fn parse_options(args: []const []const u8) error{Usage}!Options {
     var o: Options = .{};
-    const Flag = enum { @"--zig", @"--out", @"--jobs" };
+    const Flag = enum { @"--zig", @"--out", @"--jobs", @"--restart" };
+    var has_rev = false;
     var i: usize = 1;
-    while (i < args.len) : (i += 2) {
-        const flag = std.meta.stringToEnum(Flag, args[i]) orelse return error.Usage;
-        if (i + 1 >= args.len) return error.Usage;
-        const value = args[i + 1];
+    while (i < args.len) {
+        const arg = args[i];
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            if (has_rev or arg.len == 0) return error.Usage;
+            o.rev = arg;
+            has_rev = true;
+            i += 1;
+            continue;
+        }
+        const flag = std.meta.stringToEnum(Flag, arg) orelse return error.Usage;
         switch (flag) {
-            .@"--zig" => o.zig = value,
-            .@"--out" => o.out = value,
-            .@"--jobs" => o.jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage,
+            .@"--restart" => {
+                o.restart = true;
+                i += 1;
+            },
+            .@"--zig", .@"--out", .@"--jobs" => {
+                if (i + 1 >= args.len) return error.Usage;
+                const value = args[i + 1];
+                switch (flag) {
+                    .@"--zig" => o.zig = value,
+                    .@"--out" => o.out = value,
+                    .@"--jobs" => {
+                        o.jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage;
+                        if (o.jobs == 0) return error.Usage;
+                    },
+                    .@"--restart" => unreachable,
+                }
+                i += 2;
+            },
         }
     }
     if (o.zig.len == 0) return error.Usage;
@@ -97,10 +146,11 @@ fn preview(
 ) PreviewError!u8 {
     const cwd = Io.Dir.cwd();
     const repo = try git_text(arena, io, output, &.{ "git", "rev-parse", "--show-toplevel" });
+    const rev_spec = try arena.print("{s}^{{commit}}", .{options.rev});
     const commit = try git_text(arena, io, output, &.{
-        "git", "-C", repo, "rev-parse", "--verify", "HEAD^{commit}",
+        "git", "-C", repo, "rev-parse", "--verify", rev_spec,
     });
-    if (commit.len < 8) return fatal(output, "HEAD: not a commit", .{});
+    if (commit.len < 8) return fatal(output, "{s}: not a commit", .{options.rev});
     const sha = commit[0..8];
     const out = if (options.out.len > 0) options.out else blk: {
         const cache = try common.user_cache_dir(arena, environ) orelse
@@ -203,6 +253,14 @@ fn build_release(
         places.out,
         CURRENT,
     });
+    if (builtin.os.tag != .windows) {
+        try write_restart_script(arena, io, output, places.out);
+        const restart_path = try common.join(arena, &.{ places.out, RESTART_NAME });
+        try output.print("preview: restart script: {s}\n", .{restart_path});
+        if (options.restart) try launch_restart(io, output, restart_path);
+    } else if (options.restart) {
+        try output.print("preview: --restart is supported on macOS only\n", .{});
+    }
     return 0;
 }
 
@@ -270,4 +328,112 @@ fn point_current(
         return fatal(output, "{s}/{s}: {t}", .{ out, next, err });
     out_dir.rename(next, out_dir, CURRENT, io) catch |err|
         return fatal(output, "{s}/{s}: {t}", .{ out, CURRENT, err });
+}
+
+/// Atomically writes an executable `OUT/restart.command` that restarts ymir on `OUT/current`.
+fn write_restart_script(
+    arena: Allocator,
+    io: Io,
+    output: common.Output,
+    out: []const u8,
+) PreviewError!void {
+    var out_dir = Io.Dir.cwd().openDir(io, out, .{}) catch |err|
+        return fatal(output, "{s}: {t}", .{ out, err });
+    defer out_dir.close(io);
+    const next = try arena.print("{s}.next", .{RESTART_NAME});
+    var file = out_dir.createFile(io, next, .{
+        .truncate = true,
+        .permissions = .fromMode(0o755),
+    }) catch |err| return fatal(output, "{s}/{s}: {t}", .{ out, next, err });
+    var closed = false;
+    errdefer {
+        if (!closed) file.close(io);
+        out_dir.deleteFile(io, next) catch |del_err|
+            std.log.warn("preview: {s}/{s} not removed: {t}", .{ out, next, del_err });
+    }
+    file.writeStreamingAll(io, RESTART_SCRIPT) catch |err|
+        return fatal(output, "{s}/{s}: {t}", .{ out, next, err });
+    file.setPermissions(io, .fromMode(0o755)) catch |err|
+        return fatal(output, "{s}/{s}: {t}", .{ out, next, err });
+    file.close(io);
+    closed = true;
+    out_dir.rename(next, out_dir, RESTART_NAME, io) catch |err| {
+        return fatal(output, "{s}/{s}: {t}", .{ out, RESTART_NAME, err });
+    };
+}
+
+/// Opens `restart_path` in Terminal on macOS so it outlives the old server process.
+fn launch_restart(io: Io, output: common.Output, restart_path: []const u8) PreviewError!void {
+    if (builtin.os.tag != .macos) {
+        try output.print("preview: run {s} in a separate terminal to restart\n", .{restart_path});
+        return;
+    }
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "open", restart_path },
+        .stdin = .ignore,
+    }) catch |err| return fatal(output, "open {s}: {t}", .{ restart_path, err });
+    const term = child.wait(io) catch |err| {
+        child.kill(io);
+        return fatal(output, "open {s}: {t}", .{ restart_path, err });
+    };
+    const exited_ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exited_ok) return fatal(output, "open {s} failed: {any}", .{ restart_path, term });
+}
+
+test "preview: parse_options handles flags, --restart and optional REV" {
+    const testing = std.testing;
+    const base = try parse_options(&.{ "preview", "--zig", "/usr/bin/zig" });
+    try testing.expectEqualStrings("/usr/bin/zig", base.zig);
+    try testing.expectEqualStrings("HEAD", base.rev);
+    try testing.expectEqual(@as(u16, 2), base.jobs);
+    try testing.expect(!base.restart);
+
+    const full = try parse_options(&.{
+        "preview", "--zig",     "/usr/bin/zig",
+        "--out",   "/tmp/out",  "--jobs",
+        "4",       "--restart", "green/9b1a1af6b",
+    });
+    try testing.expectEqualStrings("/tmp/out", full.out);
+    try testing.expectEqual(@as(u16, 4), full.jobs);
+    try testing.expect(full.restart);
+    try testing.expectEqualStrings("green/9b1a1af6b", full.rev);
+
+    try testing.expectError(error.Usage, parse_options(&.{"preview"}));
+    try testing.expectError(error.Usage, parse_options(&.{
+        "preview", "--zig", "zig", "--jobs", "0",
+    }));
+    try testing.expectError(error.Usage, parse_options(&.{
+        "preview", "--zig", "zig", "HEAD", "main",
+    }));
+    try testing.expectError(error.Usage, parse_options(&.{
+        "preview", "--zig", "zig", "--bogus",
+    }));
+}
+
+test "preview: write_restart_script writes executable restart.command for current" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var out_w = Io.Writer.fixed(&out_buf);
+    var err_w = Io.Writer.fixed(&err_buf);
+    const output: common.Output = .{ .out = &out_w, .err = &err_w };
+
+    try write_restart_script(arena, io, output, root);
+    const content = try tmp.dir.readFileAlloc(io, RESTART_NAME, arena, .limited(8192));
+    try testing.expectEqualStrings(RESTART_SCRIPT, content);
+    try testing.expect(std.mem.find(u8, content, "B=\"$DIR/current\"") != null);
+    const stat = try tmp.dir.statFile(io, RESTART_NAME, .{});
+    try testing.expectEqual(@as(u32, 0o755), stat.permissions.toMode() & 0o777);
 }

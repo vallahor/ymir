@@ -429,8 +429,9 @@ pub fn build(b: *std.Build) void {
     const triage_desc = "Triage a failed gate folder into triage.txt and triage.json " ++
         "(DIR after --)";
     b.step("gate_triage", triage_desc).dependOn(&gate_triage.step);
-    // `zig build preview -Dpreview_out=DIR`: a ReleaseFast GUI build of HEAD in DIR/release-SHA
-    // and DIR/current (docs/gate.md, tools/gate/preview.zig).
+    // `zig build preview [-Dpreview_out=DIR] [-Dpreview_restart] [-- REV]`: a ReleaseFast GUI
+    // build of REV (default HEAD) in DIR/release-SHA and DIR/current (docs/gate.md,
+    // tools/gate/preview.zig).
     const preview = gate_run(b, "preview");
     preview.addArgs(&.{ "--zig", b.graph.zig_exe });
     const preview_out = b.option([]const u8, "preview_out", "Preview: the output folder " ++
@@ -438,7 +439,14 @@ pub fn build(b: *std.Build) void {
     if (preview_out) |out| preview.addArgs(&.{ "--out", out });
     const preview_jobs = b.option(u16, "preview_jobs", "Preview: -jN of the build (default 2)");
     preview.addArgs(&.{ "--jobs", b.fmt("{d}", .{preview_jobs orelse 2}) });
-    b.step("preview", "Build HEAD with ReleaseFast and the GUI into DIR/release-SHA")
+    const preview_restart = b.option(
+        bool,
+        "preview_restart",
+        "Preview: open DIR/restart.command after updating DIR/current",
+    ) orelse false;
+    if (preview_restart) preview.addArg("--restart");
+    preview.addPassthruArgs();
+    b.step("preview", "Build REV (default HEAD) with ReleaseFast and the GUI into DIR/release-SHA")
         .dependOn(&preview.step);
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
