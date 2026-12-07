@@ -4728,11 +4728,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         break :blk null;
     } else null;
     const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
-        view.unseen_reveal = false;
+        if (!vbar_changed) view.unseen_reveal = false;
         if (view.unseen_at) |unseen_idx| {
             const u_row = unseen_idx - 1;
             if (u_row < view.line_starts.items.len) {
                 view.away = true;
+                view.follow_requested = false;
                 break :blk @min(view.line_starts.items[u_row], count - 1);
             }
         }
@@ -5028,7 +5029,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // Clear the unseen divider once the user scrolls past its row.
     if (view.unseen_at) |unseen_idx| {
         const u_row = unseen_idx - 1;
-        if (u_row < view.line_starts.items.len and window.first > view.line_starts.items[u_row]) {
+        if (!vbar_changed and u_row < view.line_starts.items.len and
+            window.first > view.line_starts.items[u_row])
+        {
             view.unseen_at = null;
             if (options.session) |sid| {
                 if (sid.len > 0) try view.record_session_seen(gpa, timeline, sid, rows_now);

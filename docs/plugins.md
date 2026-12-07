@@ -152,8 +152,8 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
 - Native code in a plugin is not confined by the policy or the sandbox: it can read process memory, do I/O, crash or
   block the runner. Trust in a native plugin is the user's choice.
 
-The tests in `server/src/policy/gate.zig` cover the plugin tool cases, for example
-`server/src/policy/gate.zig` "policy gate: a plugin tool denied by its rule gets the rule's reason".
+The tests in `server/src/policy/gate_test.zig` cover the plugin tool cases, for example
+`server/src/policy/gate_test.zig` "policy gate: a plugin tool denied by its rule gets the rule's reason".
 
 ## Operations
 

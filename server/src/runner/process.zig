@@ -12330,14 +12330,17 @@ test "runner process: a worker records a plan decision, reads prior answers and 
         "why='one file', evidence='docs/a.md:3'}) return none");
     try testing.expectEqualStrings("plan: this project has no open plan (create one).", none.text);
     // The plan is its parent's: a subagent starts nothing.
-    rig.coordination.coordinator.caller.role = .orchestrator;
-    const planned = try rig.coordination.coordinator.call(
-        arena,
-        .plan,
-        "{\"title\":\"ship\",\"steps\":[{\"title\":\"build\"}]}",
+    const steps = [_]planner.StepIn{.{ .title = "build" }};
+    const made = try planner.create(
+        rig.coordination.planner_db,
+        rig.root,
+        rig.coordination.coordinator.caller.session,
+        "ship",
+        "",
+        &steps,
+        now,
     );
-    try testing.expect(!planned.failed);
-    rig.coordination.coordinator.caller.role = .worker;
+    try testing.expectEqual(@as(i64, 1), made.ok);
     const SCRIPT =
         \\-- line 1: the decision before the plan, in the first run
         \\-- line 2: the plan of the parent, in the second run

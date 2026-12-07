@@ -124,7 +124,7 @@ The six groups run with no network: `zig build test -Dfilter=providers`. They ar
    `server/src/providers/testdata/bodies/`.
 2. Prefix stability: `server/src/providers/golden.zig` "providers golden 2: body N+1 starts with body N up to its last cache mark".
 3. Stream replays: `server/src/providers/golden.zig` "providers golden 3: recorded streams give the stored events", and
-   `server/src/providers/golden.zig` "providers golden 3: a split at every offset and CRLF lines give the same events".
+   `server/src/providers/golden.zig` "providers golden 3: a split at each boundary offset and CRLF lines give the same events".
 4. Usage mapping: one test per dialect (Anthropic, OpenAI, DeepSeek, Moonshot, Responses).
 5. Error mapping: HTTP status, error events and a missing terminal event on every wire.
 6. Quirks: one test per quirk and per flag.
