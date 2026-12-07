@@ -15,7 +15,8 @@
 //!   examples/plugins/hello_c, does not build, or fails tools/plugin_check.zig;
 //! - the wire schema has a method, an event or an error kind that docs/wire.md does not list;
 //! - a doc uses a forbidden word (the list below);
-//! - a cited test (`path` and the test name in quotes) does not exist.
+//! - a cited test (`path` and the test name in quotes) does not exist;
+//! - root AGENTS.md exceeds AGENTS_MD_MAX_LINES lines.
 //! It warns, and does not fail, on a TODO outside code blocks: a placeholder a maintainer must
 //! fill before a release (the report channel of SECURITY.md).
 //! Exit 0 when every check holds, 1 when one fails, 2 on a usage error.
@@ -79,6 +80,15 @@ const DOCS = [_]Doc{
             "Modes",                       "Asks",             "Scripts",
             "The audit log",               "The policy block", "OS sandbox",
             "Network allowlist and proxy", "Workspace trust",
+        },
+    },
+    .{
+        .path = "docs/development.md",
+        .headings = &.{
+            "Coding rules",
+            "Handoff and review",
+            "Build, test, and gate",
+            "Worktrees and the Zig cache",
         },
     },
     .{
@@ -205,6 +215,9 @@ const BUILD_SECONDS_MAX = 300;
 const SCRATCH = ".zig-cache/doc_check";
 /// The most lines of one doc.
 const LINES_MAX = 1_000_000;
+/// Root AGENTS.md loads on every agent turn; keep it a concise pointer index.
+const AGENTS_MD_PATH = "AGENTS.md";
+const AGENTS_MD_MAX_LINES: usize = 55;
 
 const PluginLanguage = enum { c, json };
 
@@ -310,10 +323,38 @@ const Checker = struct {
         if (anchor.len < 2 or anchor[0] != 'L') return false;
         const line = std.fmt.parseInt(u32, anchor[1..], 10) catch return false;
         if (line == 0) return false;
-        const newlines = std.mem.countScalar(u8, text, '\n');
-        const last_open = text.len > 0 and text[text.len - 1] != '\n';
-        const lines = newlines + @intFromBool(last_open);
-        return line <= lines;
+        return line <= count_lines(text);
+    }
+
+    fn check_line_cap(
+        c: *Checker,
+        path: []const u8,
+        text: []const u8,
+        max_lines: usize,
+    ) !void {
+        const line_count = count_lines(text);
+        if (line_count > max_lines) {
+            const line_no: u32 = @intCast(@min(line_count, std.math.maxInt(u32)));
+            try c.fail(path, line_no, try c.arena.print(
+                "{s} has {d} lines (max {d}); " ++
+                    "move operational detail to docs/development.md",
+                .{ path, line_count, max_lines },
+            ));
+        }
+    }
+
+    fn check_agents_md_cap(c: *Checker) !void {
+        const text = switch (try c.read(AGENTS_MD_PATH)) {
+            .ok => |data| data,
+            .failed => |why| {
+                return c.fail(
+                    AGENTS_MD_PATH,
+                    0,
+                    try c.arena.print("the doc is missing: {s}", .{why}),
+                );
+            },
+        };
+        try c.check_line_cap(AGENTS_MD_PATH, text, AGENTS_MD_MAX_LINES);
     }
 
     fn check_pointer(c: *Checker, doc: []const u8, n: u32, token: []const u8) !void {
@@ -614,6 +655,13 @@ const Line = struct {
     fenced: bool,
 };
 
+/// Line count matching `wc -l` for newline-terminated text, plus a trailing partial line.
+fn count_lines(text: []const u8) usize {
+    const newlines = std.mem.countScalar(u8, text, '\n');
+    const last_open = text.len > 0 and text[text.len - 1] != '\n';
+    return newlines + @intFromBool(last_open);
+}
+
 /// The lines of text (each "\n" ends one; the part after the last is a line too), with a flag
 /// for the lines inside fenced code blocks.
 fn split(arena: std.mem.Allocator, text: []const u8) !std.MultiArrayList(Line) {
@@ -828,6 +876,7 @@ pub fn main(init: std.process.Init) !u8 {
         .plugin_check = if (args.len == 4) args[3] else null,
     };
     for (DOCS) |d| try c.check_doc(d);
+    try c.check_agents_md_cap();
     try c.check_schema();
     try c.check_plugin_example();
     c.failures += try primitives.check_file(arena, io, output, primitives.DEFAULT_MAP_PATH);
@@ -848,4 +897,51 @@ test "doc_check: a #L anchor into a code file names an existing line" {
     try std.testing.expect(!Checker.line_anchor_exists("a\n", "L0"));
     try std.testing.expect(!Checker.line_anchor_exists("a\n", "Lx"));
     try std.testing.expect(!Checker.line_anchor_exists("a\n", "intro"));
+}
+
+test "doc_check: AGENTS.md line cap passes at cap and fails above cap" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(@as(usize, 0), count_lines(""));
+    try std.testing.expectEqual(@as(usize, 1), count_lines("one"));
+    try std.testing.expectEqual(@as(usize, 1), count_lines("one\n"));
+    try std.testing.expectEqual(@as(usize, 2), count_lines("one\ntwo"));
+
+    const at_cap = try arena.alloc(u8, AGENTS_MD_MAX_LINES * 2);
+    for (0..AGENTS_MD_MAX_LINES) |i| {
+        at_cap[i * 2] = 'x';
+        at_cap[i * 2 + 1] = '\n';
+    }
+    const below_cap = at_cap[0 .. (AGENTS_MD_MAX_LINES - 1) * 2];
+    const above_cap = try std.mem.concat(arena, u8, &.{ at_cap, "extra\n" });
+
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+    var err_buf: Io.Writer.Allocating = .init(gpa);
+    defer err_buf.deinit();
+    var c: Checker = .{
+        .arena = arena,
+        .io = std.testing.io,
+        .output = .{ .out = &out_buf.writer, .err = &err_buf.writer },
+        .bin = "",
+        .zig = null,
+        .plugin_check = null,
+    };
+
+    try c.check_line_cap(AGENTS_MD_PATH, below_cap, AGENTS_MD_MAX_LINES);
+    try std.testing.expectEqual(@as(u32, 0), c.failures);
+    try std.testing.expectEqualStrings("", out_buf.written());
+
+    try c.check_line_cap(AGENTS_MD_PATH, at_cap, AGENTS_MD_MAX_LINES);
+    try std.testing.expectEqual(@as(u32, 0), c.failures);
+    try std.testing.expectEqualStrings("", out_buf.written());
+
+    try c.check_line_cap(AGENTS_MD_PATH, above_cap, AGENTS_MD_MAX_LINES);
+    try std.testing.expectEqual(@as(u32, 1), c.failures);
+    const written = out_buf.written();
+    try std.testing.expect(std.mem.find(u8, written, "AGENTS.md") != null);
+    try std.testing.expect(std.mem.find(u8, written, "56 lines (max 55)") != null);
 }
