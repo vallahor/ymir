@@ -344,6 +344,7 @@ test {
     _ = runner.coordination;
     _ = runner.message_log;
     _ = runner.session_catalog;
+    _ = @import("runner/session_catalog_test.zig");
     _ = runner.oracle_seed;
     _ = runner.skills;
     _ = runner.note_sources;
