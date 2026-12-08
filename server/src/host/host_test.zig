@@ -1445,12 +1445,13 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const fake = @import("../providers/fake.zig");
     const script =
         \\local worker = subagent.code{task='Check the receiver', name='Receiver check',
-        \\    scout_skip='No files are needed', worktree=false}
+        \\    accept={'receiver checked'}, scout_skip='No files are needed', worktree=false}
         \\return wait{ids={worker.run}, seconds=15}
     ;
     const direct_script =
         \\local started = tools.subagent{role='worker', task='Check the receiver',
-        \\    name='Receiver check', scout_skip='No files are needed', worktree=true}
+        \\    name='Receiver check', accept={'receiver checked'},
+        \\    scout_skip='No files are needed', worktree=true}
         \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
     ;
     const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
@@ -1478,7 +1479,11 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
             .tool_name = "codemode",
             .tool_arg = "code",
         } },
-        .{ .script = .{ .text = "Worker finished" } },
+        .{ .script = .{
+            .tool = "done{status='pass', summary='Worker finished', checks={{cmd='true', exit=0}}}",
+            .tool_name = "codemode",
+            .tool_arg = "code",
+        } },
         .{ .script = .{ .text = "Parent finished" } },
     };
     const pick_replies = [_]fake.Reply{

@@ -674,6 +674,19 @@ pub fn validate_pass_refusal(
     return validate_pass_with_guards(arena, verb, typed, design_doc, .{});
 }
 
+fn make_pass_refusal(
+    arena: Allocator,
+    kind: ResultRefusal,
+    detail: []const u8,
+    task_kind: TaskKind,
+) Allocator.Error!PassRefusal {
+    return .{
+        .kind = kind,
+        .text = try refusal_text(arena, kind, detail, task_kind),
+        .hint = deliver_hint(task_kind),
+    };
+}
+
 /// Structured pass-time validator with optional host-side pass guards.
 pub fn validate_pass_with_guards(
     arena: Allocator,
@@ -682,43 +695,29 @@ pub fn validate_pass_with_guards(
     design_doc: DesignDocStatus,
     guards: PassGuards,
 ) Allocator.Error!?PassRefusal {
+    _ = verb;
     const task_kind = std.meta.activeTag(typed);
-    const hint = deliver_hint(task_kind);
     if (guards.live_children.len > 0) {
-        return .{
-            .kind = .live_children,
-            .text = try refusal_text(arena, .live_children, guards.live_children, task_kind),
-            .hint = hint,
-        };
+        return try make_pass_refusal(arena, .live_children, guards.live_children, task_kind);
     }
     if (guards.unaccounted_request.len > 0) {
-        return .{
-            .kind = .request_unaccounted,
-            .text = try refusal_text(
-                arena,
-                .request_unaccounted,
-                guards.unaccounted_request,
-                task_kind,
-            ),
-            .hint = hint,
-        };
+        return try make_pass_refusal(
+            arena,
+            .request_unaccounted,
+            guards.unaccounted_request,
+            task_kind,
+        );
     }
     if (guards.failed_host_check.len > 0) {
-        return .{
-            .kind = .host_check_failed,
-            .text = try refusal_text(
-                arena,
-                .host_check_failed,
-                guards.failed_host_check,
-                task_kind,
-            ),
-            .hint = hint,
-        };
+        return try make_pass_refusal(
+            arena,
+            .host_check_failed,
+            guards.failed_host_check,
+            task_kind,
+        );
     }
 
-    const pfx = verb.prefix();
-    const call = verb.call_name();
-    if (try validate_typed_fields(arena, pfx, call, typed, design_doc, hint)) |refusal| {
+    if (try validate_typed_fields(arena, typed, design_doc)) |refusal| {
         return refusal;
     }
 
@@ -731,11 +730,7 @@ pub fn validate_pass_with_guards(
         };
         if (checks_opt) |checks| {
             if (!has_passing_check(checks)) {
-                return .{
-                    .kind = .no_checks,
-                    .text = try refusal_text(arena, .no_checks, "", task_kind),
-                    .hint = hint,
-                };
+                return try make_pass_refusal(arena, .no_checks, "", task_kind);
             }
         }
     }
@@ -744,25 +739,20 @@ pub fn validate_pass_with_guards(
 
 fn validate_typed_fields(
     arena: Allocator,
-    pfx: []const u8,
-    call: []const u8,
     typed: Result,
     design_doc: DesignDocStatus,
-    hint: []const u8,
 ) Allocator.Error!?PassRefusal {
     return switch (typed) {
         .code, .integrate, .docs, .summarize => null,
         .fix => |v| blk: {
-            if (v.cause.len == 0) break :blk .{
-                .kind = .missing_field,
-                .text = try arena.print(
-                    "{s}: a fix pass needs cause=\"...\" explaining the root cause. " ++
-                        "Form: {s}{{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-                        "red_green={{\"pkg.test\"}}, checks=...}}",
-                    .{ pfx, call },
-                ),
-                .hint = hint,
-            };
+            if (v.cause.len == 0) {
+                break :blk try make_pass_refusal(
+                    arena,
+                    .missing_field,
+                    "cause (explain the root cause)",
+                    .fix,
+                );
+            }
             var has_verified = false;
             for (v.tests) |t| {
                 if (t.green) {
@@ -770,141 +760,110 @@ fn validate_typed_fields(
                     break;
                 }
             }
-            if (!has_verified) break :blk .{
-                .kind = .no_red_green,
-                .text = try arena.print(
-                    "{s}: a fix pass needs at least one verified red_green test " ++
-                        "(red before the fix, green at HEAD; run it red then green or pass " ++
-                        "red_green_verify=true). Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                        "cause=\"...\", red_green={{\"pkg.test\"}}, checks=...}}",
-                    .{ pfx, call },
-                ),
-                .hint = hint,
-            };
+            if (!has_verified) {
+                break :blk try make_pass_refusal(
+                    arena,
+                    .no_red_green,
+                    "red before the fix, green at HEAD; run it red then green or pass " ++
+                        "red_green_verify=true",
+                    .fix,
+                );
+            }
             break :blk null;
         },
         .investigate => |v| if (v.answer.len == 0)
-            .{
-                .kind = .missing_field,
-                .text = try arena.print(
-                    "{s}: an investigate pass needs answer=\"...\". Form: " ++
-                        "{s}{{status=\"pass\", summary=\"...\", answer=\"...\", " ++
-                        "findings={{{{path=\"...\", line=1, claim=\"...\", " ++
-                        "evidence=\"...\"}}}}, open_questions={{\"...\"}}}}",
-                    .{ pfx, call },
-                ),
-                .hint = hint,
-            }
+            try make_pass_refusal(arena, .missing_field, "answer", .investigate)
         else
             null,
         .design => |v| blk: {
-            const form = try arena.print(
-                "{s}{{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
-                    "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}}}",
-                .{call},
-            );
-            if (v.doc_path.len == 0) break :blk .{
-                .kind = .missing_field,
-                .text = try arena.print(
-                    "{s}: a design pass needs doc_path=\"...\" (a file that exists in the " ++
-                        "checkout). Form: {s}",
-                    .{ pfx, form },
-                ),
-                .hint = hint,
-            };
+            if (v.doc_path.len == 0) {
+                break :blk try make_pass_refusal(
+                    arena,
+                    .missing_field,
+                    "doc_path (a file that exists in the checkout)",
+                    .design,
+                );
+            }
             switch (design_doc) {
                 .ok => {},
-                .outside => break :blk .{
-                    .kind = .bad_value,
-                    .text = try arena.print(
-                        "{s}: design doc_path must be a relative path inside the checkout. " ++
-                            "Form: {s}",
-                        .{ pfx, form },
-                    ),
-                    .hint = hint,
-                },
-                .missing => break :blk .{
-                    .kind = .bad_value,
-                    .text = try arena.print(
-                        "{s}: design doc_path {s} does not exist in the checkout. Form: {s}",
-                        .{ pfx, try link_module.quote_alloc(arena, v.doc_path), form },
-                    ),
-                    .hint = hint,
-                },
-            }
-            if (v.slices.len == 0) break :blk .{
-                .kind = .missing_field,
-                .text = try arena.print(
-                    "{s}: a design pass needs at least one slice in " ++
-                        "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}. " ++
-                        "Form: {s}",
-                    .{ pfx, form },
+                .outside => break :blk try make_pass_refusal(
+                    arena,
+                    .bad_value,
+                    "design doc_path must be a relative path inside the checkout",
+                    .design,
                 ),
-                .hint = hint,
-            };
+                .missing => break :blk try make_pass_refusal(
+                    arena,
+                    .bad_value,
+                    try arena.print(
+                        "design doc_path {s} does not exist in the checkout",
+                        .{try link_module.quote_alloc(arena, v.doc_path)},
+                    ),
+                    .design,
+                ),
+            }
+            if (v.slices.len == 0) {
+                break :blk try make_pass_refusal(
+                    arena,
+                    .missing_field,
+                    "slices (at least one slice)",
+                    .design,
+                );
+            }
             break :blk null;
         },
         .review => |v| if (v.verdict == null)
-            .{
-                .kind = .missing_field,
-                .text = try arena.print(
-                    "{s}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
-                        "review{{}} or verdict=\"approve\"|\"changes\". Form: " ++
-                        "{s}{{status=\"pass\", summary=\"...\", " ++
-                        "verdict=\"approve\"|\"changes\", " ++
-                        "blockers={{{{path=\"...\", line=1, why=\"...\"}}}}, " ++
-                        "notes={{{{text=\"...\", owner=\"...\"}}}}}}",
-                    .{ pfx, call },
-                ),
-                .hint = hint,
-            }
+            try make_pass_refusal(
+                arena,
+                .missing_field,
+                "verdict (\"approve\" or \"changes\")",
+                .review,
+            )
         else
             null,
         .eval => |v| blk: {
-            const verdict = v.verdict orelse break :blk .{
-                .kind = .missing_field,
-                .text = try arena.print(
-                    "{s}: an eval pass needs verdict=\"pass\" or \"fail\". Form: " ++
-                        "{s}{{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
-                        "criteria={{{{text=\"...\", verdict=\"pass\", " ++
-                        "evidence={{cmd=\"...\"}}}}}}}}",
-                    .{ pfx, call },
-                ),
-                .hint = hint,
-            };
+            const verdict = v.verdict orelse break :blk try make_pass_refusal(
+                arena,
+                .missing_field,
+                "verdict (\"pass\" or \"fail\")",
+                .eval,
+            );
             for (v.criteria, 1..) |c, k| {
                 if (c.verdict == .pass and c.evidence == null) {
-                    break :blk .{
-                        .kind = .missing_field,
-                        .text = try arena.print(
-                            "{s}: eval criterion {d} has verdict \"pass\" without evidence; " ++
-                                "give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}}.",
-                            .{ pfx, k },
+                    break :blk try make_pass_refusal(
+                        arena,
+                        .missing_field,
+                        try arena.print(
+                            "eval criterion {d} has verdict \"pass\" without evidence " ++
+                                "(give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}})",
+                            .{k},
                         ),
-                        .hint = hint,
-                    };
+                        .eval,
+                    );
                 }
                 if (verdict == .pass and c.verdict != .pass) {
-                    break :blk .{
-                        .kind = .bad_value,
-                        .text = try arena.print(
-                            "{s}: eval verdict \"pass\" requires every criterion to pass " ++
-                                "(criterion {d} is \"{t}\").",
-                            .{ pfx, k, c.verdict },
+                    break :blk try make_pass_refusal(
+                        arena,
+                        .bad_value,
+                        try arena.print(
+                            "eval verdict \"pass\" requires every criterion to pass " ++
+                                "(criterion {d} is \"{t}\")",
+                            .{ k, c.verdict },
                         ),
-                        .hint = hint,
-                    };
+                        .eval,
+                    );
                 }
                 if (c.verdict == .fail and !has_rework_for(v.rework, k, c.text)) {
-                    break :blk .{
-                        .kind = .missing_field,
-                        .text = try arena.print(
-                            "{s}: eval criterion {d} failed without a rework entry; " ++
-                                "add rework={{{{criterion=..., hint=\"...\"}}}}.",
-                            .{ pfx, k },
+                    break :blk try make_pass_refusal(
+                        arena,
+                        .missing_field,
+                        try arena.print(
+                            "eval criterion {d} failed without a rework entry " ++
+                                "(add rework={{{{criterion=..., hint=\"...\"}}}})",
+                            .{k},
                         ),
-                        .hint = hint,
-                    };
+                        .eval,
+                    );
                 }
             }
             break :blk null;
@@ -1169,35 +1128,39 @@ test "orch-flow: pass_schema and validate_pass share rules for report and delive
     try testing.expectEqualStrings("verdict", pass_schema(.review).required_at_pass[0]);
     try testing.expectEqualStrings("criteria", pass_schema(.eval).required_at_pass[1]);
 
-    // Shared validator pins both report{} and deliver{} refusal prefixes.
+    // Shared validator formats every refusal via refusal_text with deliver_hint.
     const fix_no_red: Result = .{ .fix = .{ .cause = "off by one" } };
+    const want_fix = try refusal_text(
+        arena,
+        .no_red_green,
+        "red before the fix, green at HEAD; run it red then green or pass " ++
+            "red_green_verify=true",
+        .fix,
+    );
     try testing.expectEqualStrings(
-        "report{}: a fix pass needs at least one verified red_green test " ++
-            "(red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
-            "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+        want_fix,
         (try validate_pass(arena, .report, fix_no_red, .ok)).?,
     );
     try testing.expectEqualStrings(
-        "deliver{}: a fix pass needs at least one verified red_green test " ++
-            "(red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true). Form: deliver{status=\"pass\", summary=\"...\", " ++
-            "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+        want_fix,
         (try validate_pass(arena, .deliver, fix_no_red, .ok)).?,
     );
 
     const inv_empty: Result = .{ .investigate = .{} };
-    try testing.expect(std.mem.startsWith(
-        u8,
+    try testing.expectEqualStrings(
+        try refusal_text(arena, .missing_field, "answer", .investigate),
         (try validate_pass(arena, .deliver, inv_empty, .ok)).?,
-        "deliver{}: an investigate pass needs answer=",
-    ));
+    );
     const des_out: Result = .{ .design = .{ .doc_path = "../x.md" } };
-    try testing.expect(std.mem.startsWith(
-        u8,
+    try testing.expectEqualStrings(
+        try refusal_text(
+            arena,
+            .bad_value,
+            "design doc_path must be a relative path inside the checkout",
+            .design,
+        ),
         (try validate_pass(arena, .deliver, des_out, .outside)).?,
-        "deliver{}: design doc_path must be a relative path",
-    ));
+    );
 }
 
 test "orch-verbs summarize: result summarize round-trip, bounds, line segment, and done hints" {

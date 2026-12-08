@@ -735,6 +735,7 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
+    s.actor.config.enforce_done = false;
     var run = try new_run("yw_w", "sup:s1", false);
     run.report = .none;
     try run.set(testing.allocator, "name", "wa");
@@ -2248,4 +2249,106 @@ test "workers scheduler: patch_workflow refuses diverging journaled cleanup step
 
     const steps = try workflow_journal.journal_load(rig.t.db, arena.allocator(), "yw_wf_div");
     try testing.expectEqual(@as(usize, 2), steps.len);
+}
+
+test "S8 C11: default config nudges once with deliver_hint then fails EndCause.no_report" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    // Default Actor.Config has enforce_done = true.
+    try testing.expect(s.actor.config.enforce_done);
+
+    var run = try new_run("yw_c11", "sup:s1", false);
+    run.report = .none;
+    run.kind = .fix;
+    const w = try s.start(run);
+
+    // First turn end without done{}: nudged once with deliver_hint(.fix).
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "finished without done" } } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
+    try testing.expect(s.actor.get(w).no_done_nudged);
+    try testing.expect(std.mem.find(
+        u8,
+        s.actor.get(w).resume_text,
+        @import("result.zig").deliver_hint(.fix),
+    ) != null);
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+    }
+
+    // Second turn end without done{}: fails with EndCause.no_report and surfaces in status/mail.
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "still no done" } } });
+    const ended = s.actor.get(w);
+    try testing.expectEqual(run_module.State.failed, ended.state);
+    try testing.expectEqual(run_module.EndCause.no_report, ended.cause);
+    const st = Status.status_of(ended, .{});
+    try testing.expectEqual(Status.Phase.failed, st.phase);
+    try testing.expectEqual(Status.Reason.no_report, st.reason);
+
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(std.mem.find(u8, mails[0].text, "[ymir_worker FAILED]") != null);
+    try testing.expect(std.mem.find(u8, mails[0].text, "cause no_report") != null);
+    try testing.expect(
+        std.mem.find(u8, mails[0].text, "Status: failed: no_report (nudged once)") != null,
+    );
+    try testing.expect(std.mem.find(u8, mails[0].text, "ask it to end with done{}") != null);
+}
+
+test "S8 C13: parent auto-sleeps with live children and wakes per child" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Start parent orchestrator (no done{} yet) and two child workers.
+    var p_run = try new_run("yw_orch", "sup:s1", false);
+    p_run.role = .orchestrator;
+    p_run.report = .none;
+    const parent = try s.start(p_run);
+    const c1 = try s.start(try new_run("yw_c1", "yw_orch", false));
+    const c2 = try s.start(try new_run("yw_c2", "yw_orch", false));
+
+    // Parent ends turn without done{} and without explicit wait{} while 2 children are live:
+    // enters .sleeping (WaitKind.children, wait_any_child = true), NOT nudged/failed.
+    try s.send(.{ .turn_ended = .{ .run = parent, .end = .{ .done = "dispatched both" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(parent).state);
+    try testing.expectEqual(run_module.WaitKind.children, s.actor.get(parent).wait_kind);
+    try testing.expect(s.actor.get(parent).wait_any_child);
+    try testing.expect(!s.actor.get(parent).no_done_nudged);
+
+    // Child 1 finishes -> parent automatically wakes (running).
+    try s.send(.{ .turn_ended = .{ .run = c1, .end = .{ .done = "child 1 done" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(c1).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(parent).state);
+
+    // Child 2 is still live in DB, so C12 live-child check still sees yw_c2.
+    const live_after_c1 = try db_module.run_live_child_ids(rig.t.db, arena, "yw_orch");
+    try testing.expectEqual(@as(usize, 1), live_after_c1.len);
+    try testing.expectEqualStrings("yw_c2", live_after_c1[0]);
+
+    // Parent ends turn again while child 2 still runs -> auto-sleeps again.
+    try s.send(.{ .turn_ended = .{ .run = parent, .end = .{ .done = "waiting for c2" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(parent).state);
+    try testing.expectEqual(run_module.WaitKind.children, s.actor.get(parent).wait_kind);
+
+    // Child 2 finishes -> parent wakes again, and now 0 live children remain.
+    try s.send(.{ .turn_ended = .{ .run = c2, .end = .{ .done = "child 2 done" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(c2).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(parent).state);
+    const live_after_c2 = try db_module.run_live_child_ids(rig.t.db, arena, "yw_orch");
+    try testing.expectEqual(@as(usize, 0), live_after_c2.len);
+
+    // Parent now calls done{} (report = .pass) and completes cleanly.
+    s.actor.get(parent).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = parent, .end = .{ .done = "all done" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(parent).state);
+    try testing.expectEqual(run_module.EndCause.done, s.actor.get(parent).cause);
 }

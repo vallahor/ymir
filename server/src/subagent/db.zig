@@ -113,6 +113,20 @@ pub fn run_load_children(db: Db, gpa: std.mem.Allocator, parent: []const u8) Err
     return runs_read(&statement, gpa);
 }
 
+/// Non-terminal child run IDs of `parent` in creation order, allocated from `arena`.
+pub fn run_live_child_ids(
+    db: Db,
+    arena: std.mem.Allocator,
+    parent: []const u8,
+) Error![]const []const u8 {
+    const children = try run_load_children(db, arena, parent);
+    var live: std.ArrayList([]const u8) = .empty;
+    for (children) |child| {
+        if (!child.state.terminal()) try live.append(arena, child.id);
+    }
+    return live.items;
+}
+
 /// All runs of the project in creation order, up to `RUNS_ALL_MAX` plus one sentinel row so
 /// callers that need the complete set can detect truncation. Owned by `gpa`, as `run_load`.
 pub fn run_load_all(db: Db, gpa: std.mem.Allocator) Error![]Run {

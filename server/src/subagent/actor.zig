@@ -140,7 +140,7 @@ pub const Config = struct {
     nudge_report: bool = true,
     /// C11: runs that must end with `done{}` get one host nudge with `deliver_hint`, then fail
     /// with `EndCause.no_report`.
-    enforce_done: bool = false,
+    enforce_done: bool = true,
     idle_alarm_min: u32 = @import("../settings/table.zig").IDLE_ALARM_DEFAULT_MIN,
     /// The tree limits that hold; the slice belongs to the caller and lives until the next
     /// change.
@@ -1781,7 +1781,7 @@ test "workers actor: a tree limit replaces the global and session limits for its
 }
 
 test "workers actor: a turn without report is sent back once" {
-    var f = Fixture.init(.{});
+    var f = Fixture.init(.{ .enforce_done = false });
     defer f.deinit();
     // A task that does not ask for report{} ends with its turn.
     const plain = try f.admit("yw_p", "sup:s1", .{});
@@ -2202,6 +2202,7 @@ test "workers actor: a resume with no text runs a failed run on; a done run stay
     try testing.expect(!f.actor.get(a).resume_task);
 
     const d = try f.admit("yw_d", "sup:s1", .{});
+    f.actor.get(d).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = d, .end = .{ .done = "ok" } } });
     try testing.expectEqual(State.done, f.state(d));
     try f.send(.{ .@"resume" = .{ .run = d, .text = "" } });

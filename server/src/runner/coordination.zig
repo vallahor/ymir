@@ -4139,6 +4139,18 @@ const ValidatedReport = union(enum) {
 
 /// Shared validator and payload builder for both subagent `done{}`/`report{}` and inline
 /// `deliver{}`. Refusals share the same text with `verb.prefix()` (`report{}` or `deliver{}`).
+fn pass_refusal(
+    arena: Allocator,
+    kind: result_module.ResultRefusal,
+    detail: []const u8,
+    task_kind: run_module.TaskKind,
+) Allocator.Error!catalog_module.Result {
+    return .{
+        .text = try result_module.refusal_text(arena, kind, detail, task_kind),
+        .failed = true,
+    };
+}
+
 fn validate_and_build_report(
     coordination: *Coordination,
     arena: Allocator,
@@ -4198,12 +4210,21 @@ fn validate_and_build_report(
         const steps_field = if (given == .object) given.object.get("steps") else null;
         if (keyword == .from_run) {
             checks_mode = .from_run;
-            if (recorded.ran.len == 0) return .{ .refused = try refused(
-                arena,
-                "{s}: checks=\"from_run\" has no recorded checks in this run; " ++
-                    "run steps{{}} or tests{{}} first.",
-                .{pfx},
-            ) };
+            if (recorded.ran.len == 0) {
+                if (status == .pass) return .{ .refused = try pass_refusal(
+                    arena,
+                    .no_checks,
+                    "checks=\"from_run\" has no recorded checks in this run; " ++
+                        "run steps{} or tests{} first",
+                    task_kind,
+                ) };
+                return .{ .refused = try refused(
+                    arena,
+                    "{s}: checks=\"from_run\" has no recorded checks in this run; " ++
+                        "run steps{{}} or tests{{}} first.",
+                    .{pfx},
+                ) };
+            }
             for (recorded.ran) |item| {
                 try checks.append(arena, .{ .cmd = try clip(arena, item.cmd), .exit = item.exit });
             }
@@ -4211,11 +4232,16 @@ fn validate_and_build_report(
             checks_mode = .steps_table;
             result_checks(arena, steps_val, &checks, &notes, &problem) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => |refusal| return .{ .refused = try refused(
-                    arena,
-                    "{s} Form: {s}",
-                    .{ try problem.describe(arena, refusal), form },
-                ) },
+                else => |refusal| {
+                    const desc = try problem.describe(arena, refusal);
+                    if (status == .pass) return .{ .refused = try pass_refusal(
+                        arena,
+                        .bad_value,
+                        desc,
+                        task_kind,
+                    ) };
+                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
+                },
             };
             if (status == .pass) {
                 if (given.object.get("not_run")) |nr| if (nr == .array and nr.array.items.len > 0) {
@@ -4223,11 +4249,14 @@ fn validate_and_build_report(
                         nr.array.items[0].string
                     else
                         "step";
-                    return .{ .refused = try refused(
+                    return .{ .refused = try pass_refusal(
                         arena,
-                        "{s}: step {s} did not run; " ++
-                            "fix the earlier failure and run steps{{}} again.",
-                        .{ pfx, try link_module.quote_alloc(arena, first) },
+                        .no_checks,
+                        try arena.print(
+                            "step {s} did not run; fix the earlier failure and run steps{{}} again",
+                            .{try link_module.quote_alloc(arena, first)},
+                        ),
+                        task_kind,
                     ) };
                 };
             }
@@ -4241,20 +4270,28 @@ fn validate_and_build_report(
                 &problem,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => |refusal| return .{ .refused = try refused(
-                    arena,
-                    "{s} Form: {s}",
-                    .{ try problem.describe(arena, refusal), form },
-                ) },
+                else => |refusal| {
+                    const desc = try problem.describe(arena, refusal);
+                    if (status == .pass) return .{ .refused = try pass_refusal(
+                        arena,
+                        .bad_value,
+                        desc,
+                        task_kind,
+                    ) };
+                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
+                },
             };
         }
     }
     if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
-        return .{ .refused = try refused(
+        return .{ .refused = try pass_refusal(
             arena,
-            "{s}: step {s} did not run; " ++
-                "fix the earlier failure and run steps{{}} again.",
-            .{ pfx, try link_module.quote_alloc(arena, recorded.not_run[0].cmd) },
+            .no_checks,
+            try arena.print(
+                "step {s} did not run; fix the earlier failure and run steps{{}} again",
+                .{try link_module.quote_alloc(arena, recorded.not_run[0].cmd)},
+            ),
+            task_kind,
         ) };
     }
     const verify_recorded = verb == .deliver or
@@ -4264,25 +4301,36 @@ fn validate_and_build_report(
         for (checks.items) |check| {
             if (recorded.matches_ran(check.cmd, check.exit)) continue;
             if (recorded.find_ran(check.cmd)) |actual| {
-                return .{ .refused = try refused(
-                    arena,
-                    "{s}: check {s} exited {d} in this run, not {d}; " ++
-                        "pass checks=\"from_run\" or run it again.",
+                const detail = try arena.print(
+                    "check {s} exited {d} in this run, not {d}; " ++
+                        "pass checks=\"from_run\" or run it again",
                     .{
-                        pfx,
                         try link_module.quote_alloc(arena, check.cmd),
                         actual.exit,
                         check.exit,
                     },
+                );
+                if (status == .pass) return .{ .refused = try pass_refusal(
+                    arena,
+                    .bad_value,
+                    detail,
+                    task_kind,
                 ) };
+                return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
             }
-            return .{ .refused = try refused(
-                arena,
-                "{s}: check {s} did not run in this run " ++
+            const detail = try arena.print(
+                "check {s} did not run in this run " ++
                     "(no hand-typed exit for a step that never ran); " ++
-                    "run steps{{}} or tests{{}} and pass checks=\"from_run\" or its result.",
-                .{ pfx, try link_module.quote_alloc(arena, check.cmd) },
+                    "run steps{{}} or tests{{}} and pass checks=\"from_run\" or its result",
+                .{try link_module.quote_alloc(arena, check.cmd)},
+            );
+            if (status == .pass) return .{ .refused = try pass_refusal(
+                arena,
+                .bad_value,
+                detail,
+                task_kind,
             ) };
+            return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
         }
     }
     if (notes.items.len > 0) summary = try arena.print(
@@ -4304,16 +4352,28 @@ fn validate_and_build_report(
     }, [_][]const u8{ "issues", "not_checked" }, 0..) |given, name, k| {
         switch (try result_texts(arena, given, name)) {
             .items => |items| lists[k] = items,
-            .why => |why| return .{ .refused = try refused(
-                arena,
-                "{s} Form: {s}",
-                .{ why, form },
-            ) },
+            .why => |why| {
+                if (status == .pass) return .{ .refused = try pass_refusal(
+                    arena,
+                    .bad_value,
+                    why,
+                    task_kind,
+                ) };
+                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
+            },
         }
     }
     const named = switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
         .tests => |tests| tests,
-        .why => |why| return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) },
+        .why => |why| {
+            if (status == .pass) return .{ .refused = try pass_refusal(
+                arena,
+                .bad_value,
+                why,
+                task_kind,
+            ) };
+            return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
+        },
     };
     const git = if (stage) |s|
         try coordination.git_read_inline(arena, s.base_head)
@@ -4322,22 +4382,26 @@ fn validate_and_build_report(
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and
-            task_kind != .eval and task_kind != .summarize) return .{
-            .refused = try refused(
+            task_kind != .eval and task_kind != .summarize)
+        {
+            return .{ .refused = try pass_refusal(
                 arena,
-                "{s}: this run changed files, so a pass needs its checks: " ++
-                    "checks={{{{cmd=\"./test.sh\", exit=0}}, ...}}, one per command you ran, " ++
-                    "with the exit you read (\"./test.sh exit 0\" works too). Without checks, " ++
-                    "report status=\"issues\" and list what you did not check in not_checked.",
-                .{pfx},
-            ),
-        };
+                .no_checks,
+                "this run changed files; pass checks={{cmd=\"./test.sh\", exit=0}} " ++
+                    "or report status=\"issues\" with not_checked",
+                task_kind,
+            ) };
+        }
         for (checks.items) |check| if (check.exit != 0)
-            return .{ .refused = try refused(
+            return .{ .refused = try pass_refusal(
                 arena,
-                "{s}: check {s} exited {d}, so this is not a pass: fix " ++
-                    "it and run it again, or report status=\"issues\" with the failure in issues.",
-                .{ pfx, try link_module.quote_alloc(arena, check.cmd), check.exit },
+                .no_checks,
+                try arena.print(
+                    "check {s} exited {d}; fix it and run it again, or report status=\"issues\" " ++
+                        "with the failure in issues",
+                    .{ try link_module.quote_alloc(arena, check.cmd), check.exit },
+                ),
+                task_kind,
             ) };
     }
     const evidence = try coordination.report_evidence(
@@ -4442,6 +4506,19 @@ fn done(
     const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
     const review_of: []const u8 = if (caller_run) |row| row.of else "";
     const summarize_facts_json: []const u8 = if (caller_run) |row| row.summarize_facts else "";
+    // C12: a run with live children cannot done{} for any status.
+    const live_children = db_module.run_live_child_ids(
+        coordination.db,
+        arena,
+        caller_id,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &.{},
+    };
+    if (live_children.len > 0) {
+        const joined = try std.mem.join(arena, ", ", live_children);
+        return try pass_refusal(arena, .live_children, joined, task_kind);
+    }
     const built = switch (try coordination.validate_and_build_report(
         arena,
         .report,
@@ -5112,7 +5189,12 @@ fn build_typed_result(
     const tests = try derive_tests(arena, evidence);
     const text_changes = switch (try result_text_changes(arena, args.text_changes)) {
         .ok => |items| items,
-        .why => |why| return .{ .why = why },
+        .why => |why| return .{
+            .why = if (status == .pass)
+                try result_module.refusal_text(arena, .bad_value, why, kind)
+            else
+                why,
+        },
     };
     var note: []const u8 = "";
     const typed: result_module.Result = switch (kind) {
@@ -5147,14 +5229,21 @@ fn build_typed_result(
         .investigate => blk: {
             const findings = switch (try result_findings(arena, args.findings)) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const open_q = switch (try result_texts(arena, args.open_questions, "open_questions")) {
                 .items => |items| items,
-                .why => |why| return .{ .why = try arena.print(
-                    "{s} Form: {s}",
-                    .{ why, form },
-                ) },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        try arena.print("{s} Form: {s}", .{ why, form }),
+                },
             };
             break :blk .{ .investigate = .{
                 .findings = findings,
@@ -5165,7 +5254,12 @@ fn build_typed_result(
         .design => blk: {
             const slices = switch (try result_slices(arena, args.slices)) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const decisions_needed = switch (try result_texts(
                 arena,
@@ -5173,10 +5267,12 @@ fn build_typed_result(
                 "decisions_needed",
             )) {
                 .items => |items| items,
-                .why => |why| return .{ .why = try arena.print(
-                    "{s} Form: {s}",
-                    .{ why, form },
-                ) },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        try arena.print("{s} Form: {s}", .{ why, form }),
+                },
             };
             break :blk .{ .design = .{
                 .doc_path = try clip(arena, std.mem.trim(u8, args.doc_path, " \t\r\n")),
@@ -5192,11 +5288,21 @@ fn build_typed_result(
         .review => blk: {
             const blockers = switch (try result_blockers(arena, args.blockers)) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const review_notes = switch (try result_notes(arena, args.notes)) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             var verdict: ?result_module.Verdict = null;
             if (coordination.verdict_of(arena, coordination.coordinator.caller.id, review_of)) |v| {
@@ -5208,13 +5314,21 @@ fn build_typed_result(
             }
             const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
             if (given_word.len > 0) {
-                const parsed = result_module.Verdict.parse(given_word) catch return .{
-                    .why = try arena.print(
-                        "{s}: verdict {s} is not \"approve\" or \"changes\". " ++
-                            "Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                            "verdict=\"approve\"|\"changes\"}}",
-                        .{ pfx, try link_module.quote_alloc(arena, args.verdict), call_name },
-                    ),
+                const parsed = result_module.Verdict.parse(given_word) catch {
+                    const detail = try arena.print(
+                        "verdict {s} is not \"approve\" or \"changes\"",
+                        .{try link_module.quote_alloc(arena, args.verdict)},
+                    );
+                    return .{
+                        .why = if (status == .pass)
+                            try result_module.refusal_text(arena, .bad_value, detail, kind)
+                        else
+                            try arena.print(
+                                "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
+                                    "verdict=\"approve\"|\"changes\"}}",
+                                .{ pfx, detail, call_name },
+                            ),
+                    };
                 };
                 if (verdict) |recorded| {
                     if (recorded != parsed) {
@@ -5242,22 +5356,40 @@ fn build_typed_result(
                 recorded_checks,
             )) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const rework_items = switch (try result_eval_rework(arena, args.rework)) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             var verdict: ?result_module.EvalVerdict = null;
             const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
             if (given_word.len > 0) {
-                verdict = result_module.EvalVerdict.parse(given_word) catch return .{
-                    .why = try arena.print(
-                        "{s}: eval verdict {s} is not \"pass\" or \"fail\". " ++
-                            "Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                            "verdict=\"pass\"|\"fail\", criteria={{...}}}}",
-                        .{ pfx, try link_module.quote_alloc(arena, args.verdict), call_name },
-                    ),
+                verdict = result_module.EvalVerdict.parse(given_word) catch {
+                    const detail = try arena.print(
+                        "eval verdict {s} is not \"pass\" or \"fail\"",
+                        .{try link_module.quote_alloc(arena, args.verdict)},
+                    );
+                    return .{
+                        .why = if (status == .pass)
+                            try result_module.refusal_text(arena, .bad_value, detail, kind)
+                        else
+                            try arena.print(
+                                "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
+                                    "verdict=\"pass\"|\"fail\", criteria={{...}}}}",
+                                .{ pfx, detail, call_name },
+                            ),
+                    };
                 };
             }
             break :blk .{ .eval = .{
@@ -5273,11 +5405,21 @@ fn build_typed_result(
                 args.done_since,
             )) {
                 .ok => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const blockers = switch (try result_texts(arena, args.blockers, "blockers")) {
                 .items => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const decisions_needed = switch (try result_texts(
                 arena,
@@ -5285,11 +5427,21 @@ fn build_typed_result(
                 "decisions_needed",
             )) {
                 .items => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const next_items = switch (try result_texts(arena, args.next, "next")) {
                 .items => |items| items,
-                .why => |why| return .{ .why = why },
+                .why => |why| return .{
+                    .why = if (status == .pass)
+                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                    else
+                        why,
+                },
             };
             const sum_facts = parse_summarize_facts(arena, summarize_facts_json);
             const given_cursor = std.mem.trim(u8, args.cursor, " \t\r\n");
@@ -5313,7 +5465,6 @@ fn build_typed_result(
         if (typed == .summarize) {
             if (try validate_summarize_pass(
                 arena,
-                pfx,
                 typed.summarize,
                 summarize_facts_json,
             )) |why| {
@@ -5400,20 +5551,25 @@ fn result_summarize_done_since(
 
 fn validate_summarize_pass(
     arena: Allocator,
-    pfx: []const u8,
     summary: result_module.Summarize,
     facts_json: []const u8,
 ) Allocator.Error!?[]const u8 {
     const facts = parse_summarize_facts(arena, facts_json) orelse {
-        if (summary.done_since.len > 0) return try arena.print(
-            "{s}: summarize done_since item 1 cites unknown evidence {s}; " ++
-                "no host facts were recorded for this run.",
-            .{ pfx, try link_module.quote_alloc(arena, summary.done_since[0].evidence) },
-        );
-        if (summary.cursor.len > 0) return try arena.print(
-            "{s}: summarize cursor {s} does not match the facts cursor \"\".",
-            .{ pfx, try link_module.quote_alloc(arena, summary.cursor) },
-        );
+        if (summary.done_since.len > 0) {
+            const detail = try arena.print(
+                "summarize done_since item 1 cites unknown evidence {s}; " ++
+                    "no host facts were recorded for this run",
+                .{try link_module.quote_alloc(arena, summary.done_since[0].evidence)},
+            );
+            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+        }
+        if (summary.cursor.len > 0) {
+            const detail = try arena.print(
+                "summarize cursor {s} does not match the facts cursor \"\"",
+                .{try link_module.quote_alloc(arena, summary.cursor)},
+            );
+            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+        }
         return null;
     };
     for (summary.done_since, 1..) |entry, idx| {
@@ -5424,21 +5580,24 @@ fn validate_summarize_pass(
                 break;
             }
         }
-        if (!found) return try arena.print(
-            "{s}: summarize done_since item {d} cites unknown evidence {s}; " ++
-                "cite an item id from the provided facts.",
-            .{ pfx, idx, try link_module.quote_alloc(arena, entry.evidence) },
-        );
+        if (!found) {
+            const detail = try arena.print(
+                "summarize done_since item {d} cites unknown evidence {s}; " ++
+                    "cite an item id from the provided facts",
+                .{ idx, try link_module.quote_alloc(arena, entry.evidence) },
+            );
+            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+        }
     }
     if (summary.cursor.len > 0 and !std.mem.eql(u8, summary.cursor, facts.cursor)) {
-        return try arena.print(
-            "{s}: summarize cursor {s} does not match the facts cursor {s}.",
+        const detail = try arena.print(
+            "summarize cursor {s} does not match the facts cursor {s}",
             .{
-                pfx,
                 try link_module.quote_alloc(arena, summary.cursor),
                 try link_module.quote_alloc(arena, facts.cursor),
             },
         );
+        return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
     }
     return null;
 }
@@ -14998,6 +15157,7 @@ fn review_later_steps(host: *TestHost, run: u32) !void {
         host.scheduler.actor.get(run).risk_review,
     );
     const reviewer = host.scheduler.actor.find(worker_review.run) orelse return error.NoReviewer;
+    host.scheduler.actor.get(reviewer).report = .pass;
     try host.scheduler.send(.{ .turn_ended = .{
         .run = reviewer,
         .end = .{ .done = "no findings\nVerdict: approve" },
@@ -17653,6 +17813,7 @@ test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
         .parent = "sup:s_1",
         .cwd = "/p",
         .task = "ended orch",
+        .report = .pass,
     }).clone(gpa));
     _ = try host.scheduler.start(try (run_module.Run{
         .id = "yw_other_sess",
@@ -20671,9 +20832,12 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     });
     defer coord.deinit();
 
-    const want = "report{}: design doc_path must be a relative path inside the checkout. " ++
-        "Form: done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
-        "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
+    const want = try result_module.refusal_text(
+        arena,
+        .bad_value,
+        "design doc_path must be a relative path inside the checkout",
+        .design,
+    );
     var stop: std.atomic.Value(bool) = .init(false);
     const bad_paths = [_][]const u8{
         "/abs/outside", outside_abs, "../outside.md", "escape.md",
@@ -20786,9 +20950,12 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_cause.failed);
         try testing.expectEqualStrings(
-            "report{}: a fix pass needs cause=\"...\" explaining the root cause. " ++
-                "Form: done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-                "red_green={\"pkg.test\"}, checks=...}",
+            try result_module.refusal_text(
+                arena,
+                .missing_field,
+                "cause (explain the root cause)",
+                .fix,
+            ),
             no_cause.text,
         );
 
@@ -20801,10 +20968,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_rg.failed);
         try testing.expectEqualStrings(
-            "report{}: a fix pass needs at least one verified red_green test " ++
-                "(red before the fix, green at HEAD; run it red then green or pass " ++
-                "red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
-                "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+            try result_module.refusal_text(
+                arena,
+                .no_red_green,
+                "red before the fix, green at HEAD; run it red then green or pass " ++
+                    "red_green_verify=true",
+                .fix,
+            ),
             no_rg.text,
         );
 
@@ -20841,9 +21011,7 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_ans.failed);
         try testing.expectEqualStrings(
-            "report{}: an investigate pass needs answer=\"...\". Form: done{status=\"pass\", " ++
-                "summary=\"...\", answer=\"...\", findings={{path=\"...\", line=1, " ++
-                "claim=\"...\", evidence=\"...\"}}, open_questions={\"...\"}}",
+            try result_module.refusal_text(arena, .missing_field, "answer", .investigate),
             no_ans.text,
         );
 
@@ -20898,8 +21066,6 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
-        const form = "done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
-            "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
         const no_doc = try Coordination.helper_call(
             &coord,
             arena,
@@ -20910,8 +21076,12 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_doc.failed);
         try testing.expectEqualStrings(
-            "report{}: a design pass needs doc_path=\"...\" (a file that exists in the " ++
-                "checkout). Form: " ++ form,
+            try result_module.refusal_text(
+                arena,
+                .missing_field,
+                "doc_path (a file that exists in the checkout)",
+                .design,
+            ),
             no_doc.text,
         );
 
@@ -20926,8 +21096,12 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(missing_doc.failed);
         try testing.expectEqualStrings(
-            "report{}: design doc_path \"missing.md\" does not exist in the checkout. Form: " ++
-                form,
+            try result_module.refusal_text(
+                arena,
+                .bad_value,
+                "design doc_path \"missing.md\" does not exist in the checkout",
+                .design,
+            ),
             missing_doc.text,
         );
 
@@ -20940,8 +21114,12 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_slices.failed);
         try testing.expectEqualStrings(
-            "report{}: a design pass needs at least one slice in " ++
-                "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}. Form: " ++ form,
+            try result_module.refusal_text(
+                arena,
+                .missing_field,
+                "slices (at least one slice)",
+                .design,
+            ),
             no_slices.text,
         );
 
@@ -20978,11 +21156,12 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_v.failed);
         try testing.expectEqualStrings(
-            "report{}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
-                "review{} or verdict=\"approve\"|\"changes\". Form: done{status=\"pass\", " ++
-                "summary=\"...\", verdict=\"approve\"|\"changes\", " ++
-                "blockers={{path=\"...\", line=1, why=\"...\"}}, " ++
-                "notes={{text=\"...\", owner=\"...\"}}}",
+            try result_module.refusal_text(
+                arena,
+                .missing_field,
+                "verdict (\"approve\" or \"changes\")",
+                .review,
+            ),
             no_v.text,
         );
 
@@ -20995,8 +21174,12 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(bad_v.failed);
         try testing.expectEqualStrings(
-            "report{}: verdict \"maybe\" is not \"approve\" or \"changes\". " ++
-                "Form: done{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
+            try result_module.refusal_text(
+                arena,
+                .bad_value,
+                "verdict \"maybe\" is not \"approve\" or \"changes\"",
+                .review,
+            ),
             bad_v.text,
         );
 
@@ -21114,10 +21297,13 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     });
     defer coord.deinit();
 
-    const want = "report{}: a fix pass needs at least one verified red_green test " ++
-        "(red before the fix, green at HEAD; run it red then green or pass " ++
-        "red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
-        "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
+    const want = try result_module.refusal_text(
+        arena,
+        .no_red_green,
+        "red before the fix, green at HEAD; run it red then green or pass " ++
+            "red_green_verify=true",
+        .fix,
+    );
     var stop: std.atomic.Value(bool) = .init(false);
 
     // Negative 1: named test with no record and no runtime -> could_not_run -> refused.
@@ -21272,9 +21458,12 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_verdict.failed);
     try testing.expectEqualStrings(
-        "report{}: an eval pass needs verdict=\"pass\" or \"fail\". " ++
-            "Form: done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
-            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+        try result_module.refusal_text(
+            arena,
+            .missing_field,
+            "verdict (\"pass\" or \"fail\")",
+            .eval,
+        ),
         no_verdict.text,
     );
 
@@ -21289,8 +21478,13 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_ev.failed);
     try testing.expectEqualStrings(
-        "report{}: eval criterion 1 has verdict \"pass\" without evidence; " ++
-            "give evidence={cmd=\"...\"} or {path=\"...\", line=N}.",
+        try result_module.refusal_text(
+            arena,
+            .missing_field,
+            "eval criterion 1 has verdict \"pass\" without evidence " ++
+                "(give evidence={cmd=\"...\"} or {path=\"...\", line=N})",
+            .eval,
+        ),
         no_ev.text,
     );
 
@@ -21305,8 +21499,13 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(unv.failed);
     try testing.expectEqualStrings(
-        "report{}: eval verdict \"pass\" requires every criterion to pass " ++
-            "(criterion 1 is \"unverified\").",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "eval verdict \"pass\" requires every criterion to pass " ++
+                "(criterion 1 is \"unverified\")",
+            .eval,
+        ),
         unv.text,
     );
 
@@ -21321,8 +21520,13 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_rw.failed);
     try testing.expectEqualStrings(
-        "report{}: eval criterion 1 failed without a rework entry; " ++
-            "add rework={{criterion=..., hint=\"...\"}}.",
+        try result_module.refusal_text(
+            arena,
+            .missing_field,
+            "eval criterion 1 failed without a rework entry " ++
+                "(add rework={{criterion=..., hint=\"...\"}})",
+            .eval,
+        ),
         no_rw.text,
     );
 
@@ -21338,9 +21542,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(fake_cmd.failed);
     try testing.expectEqualStrings(
-        "report{}: eval evidence \"zig build test\" did not run in this run " ++
-            "(no hand-typed exit for a command that never ran); " ++
-            "run steps{} or tests{} first.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "report{}: eval evidence \"zig build test\" did not run in this run " ++
+                "(no hand-typed exit for a command that never ran); " ++
+                "run steps{} or tests{} first.",
+            .eval,
+        ),
         fake_cmd.text,
     );
 
@@ -21366,8 +21575,13 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(bad_exit.failed);
     try testing.expectEqualStrings(
-        "report{}: eval evidence \"zig build test\" exited 0 in this run, not 1; " ++
-            "omit exit or run it again.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "report{}: eval evidence \"zig build test\" exited 0 in this run, not 1; " ++
+                "omit exit or run it again.",
+            .eval,
+        ),
         bad_exit.text,
     );
 
@@ -21448,8 +21662,13 @@ test "orch-verbs eval: done refuses pass criterion with nonzero cmd exit" {
     );
     try testing.expect(res.failed);
     try testing.expectEqualStrings(
-        "report{}: eval criterion 1 has verdict \"pass\" with failed command " ++
-            "\"zig build test\" (exit 2); mark it \"fail\" or \"unverified\".",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "report{}: eval criterion 1 has verdict \"pass\" with failed command " ++
+                "\"zig build test\" (exit 2); mark it \"fail\" or \"unverified\".",
+            .eval,
+        ),
         res.text,
     );
 }
@@ -21641,10 +21860,13 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
     try testing.expect(no_checks.failed);
     try testing.expectEqualStrings(
-        "deliver{}: this run changed files, so a pass needs its checks: " ++
-            "checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, " ++
-            "with the exit you read (\"./test.sh exit 0\" works too). Without checks, " ++
-            "report status=\"issues\" and list what you did not check in not_checked.",
+        try result_module.refusal_text(
+            arena,
+            .no_checks,
+            "this run changed files; pass checks={{cmd=\"./test.sh\", exit=0}} " ++
+                "or report status=\"issues\" with not_checked",
+            .code,
+        ),
         no_checks.text,
     );
 
@@ -21667,10 +21889,13 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
     try testing.expect(fix_no_red.failed);
     try testing.expectEqualStrings(
-        "deliver{}: a fix pass needs at least one verified red_green test " ++
-            "(red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true). Form: deliver{status=\"pass\", summary=\"...\", " ++
-            "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+        try result_module.refusal_text(
+            arena,
+            .no_red_green,
+            "red before the fix, green at HEAD; run it red then green or pass " ++
+                "red_green_verify=true",
+            .fix,
+        ),
         fix_no_red.text,
     );
 
@@ -21931,9 +22156,14 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
     );
     try testing.expect(res.failed);
     try testing.expectEqualStrings(
-        "deliver{}: check \"make\" did not run in this run " ++
-            "(no hand-typed exit for a step that never ran); " ++
-            "run steps{} or tests{} and pass checks=\"from_run\" or its result.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "check \"make\" did not run in this run " ++
+                "(no hand-typed exit for a step that never ran); " ++
+                "run steps{} or tests{} and pass checks=\"from_run\" or its result",
+            .code,
+        ),
         res.text,
     );
 
@@ -21955,8 +22185,13 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
     );
     try testing.expect(wrong_exit.failed);
     try testing.expectEqualStrings(
-        "deliver{}: check \"make\" exited 1 in this run, not 0; " ++
-            "pass checks=\"from_run\" or run it again.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "check \"make\" exited 1 in this run, not 0; " ++
+                "pass checks=\"from_run\" or run it again",
+            .code,
+        ),
         wrong_exit.text,
     );
 }
@@ -22016,7 +22251,7 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
     try testing.expect(std.mem.startsWith(
         u8,
         no_red.text,
-        "deliver{}: a fix pass needs at least one verified red_green test",
+        "done{}: pass needs a verified red_green test:",
     ));
 
     // Red run before fix.
@@ -22097,10 +22332,13 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
     );
     try testing.expect(ng_res.failed);
     try testing.expectEqualStrings(
-        "deliver{}: a fix pass needs at least one verified red_green test (red before the " ++
-            "fix, green at HEAD; run it red then green or pass red_green_verify=true). " ++
-            "Form: deliver{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-            "red_green={\"pkg.test\"}, checks=...}",
+        try result_module.refusal_text(
+            arena,
+            .no_red_green,
+            "red before the fix, green at HEAD; run it red then green or pass " ++
+                "red_green_verify=true",
+            .fix,
+        ),
         ng_res.text,
     );
 }
@@ -22231,8 +22469,13 @@ test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and move
     );
     try testing.expect(bad_ev.failed);
     try testing.expectEqualStrings(
-        "report{}: summarize done_since item 1 cites unknown evidence \"invented_99\"; " ++
-            "cite an item id from the provided facts.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "summarize done_since item 1 cites unknown evidence \"invented_99\"; " ++
+                "cite an item id from the provided facts",
+            .summarize,
+        ),
         bad_ev.text,
     );
     try testing.expectEqual(
@@ -22251,7 +22494,12 @@ test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and move
     const over_res = try Coordination.helper_call(&coord, arena, .done, over_buf.written(), &stop);
     try testing.expect(over_res.failed);
     try testing.expectEqualStrings(
-        "report{}: done_since has 65 items; at most 64.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "report{}: done_since has 65 items; at most 64.",
+            .summarize,
+        ),
         over_res.text,
     );
 
@@ -22456,8 +22704,13 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(mis_res.failed);
     try testing.expectEqualStrings(
-        "report{}: summarize cursor \"9999:run:wrong\" does not match the facts cursor " ++
-            "\"4000:run:yw_ok\".",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "summarize cursor \"9999:run:wrong\" does not match the facts cursor " ++
+                "\"4000:run:yw_ok\"",
+            .summarize,
+        ),
         mis_res.text,
     );
 
@@ -22490,7 +22743,12 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(empty_res.failed);
     try testing.expectEqualStrings(
-        "report{}: summarize cursor \"9999:run:fake\" does not match the facts cursor \"\".",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "summarize cursor \"9999:run:fake\" does not match the facts cursor \"\"",
+            .summarize,
+        ),
         empty_res.text,
     );
 
@@ -22556,8 +22814,13 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(out_of_win.failed);
     try testing.expectEqualStrings(
-        "report{}: summarize done_since item 1 cites unknown evidence \"yw_win_old\"; " ++
-            "cite an item id from the provided facts.",
+        try result_module.refusal_text(
+            arena,
+            .bad_value,
+            "summarize done_since item 1 cites unknown evidence \"yw_win_old\"; " ++
+                "cite an item id from the provided facts",
+            .summarize,
+        ),
         out_of_win.text,
     );
 }
@@ -23295,4 +23558,318 @@ test "runner coordination: refused subagent.handoff restart+model does not mutat
         const stored = try run_module.Run.decode(arena, run_st.column_text(0));
         try testing.expectEqualStrings("p/sonnet", stored.model);
     }
+}
+
+test "S8 C10: done and deliver pass refusals return ResultRefusal text ending with Form" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    _ = try evidence_git(arena, tree, &.{ "add", "a.txt" });
+    _ = try evidence_git(arena, tree, &.{ "commit", "-q", "-m", "init" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v2\n" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 9000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Worker done{}: missing_field (fix cause), bad_value (review verdict), no_checks (code).
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_s8_fix", .session = "s_s8", .cwd = tree, .role = .worker },
+        });
+        defer coord.deinit();
+        try db_module.run_put(coord.db, gpa, &.{
+            .id = "yw_s8_fix",
+            .parent = "sup:s_s8",
+            .role = .worker,
+            .kind = .fix,
+            .state = .running,
+            .created_ms = 100,
+        }, "s_s8", null);
+        const r_miss = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"zig build check exit 0\"]}",
+            &stop,
+        );
+        try testing.expect(r_miss.failed);
+        try testing.expect(std.mem.startsWith(u8, r_miss.text, "done{}: missing required field: "));
+        try testing.expect(std.mem.endsWith(u8, r_miss.text, result_module.deliver_hint(.fix)));
+    }
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_s8_rev", .session = "s_s8", .cwd = tree, .role = .reviewer },
+        });
+        defer coord.deinit();
+        try db_module.run_put(coord.db, gpa, &.{
+            .id = "yw_s8_rev",
+            .parent = "sup:s_s8",
+            .role = .reviewer,
+            .kind = .review,
+            .state = .running,
+            .created_ms = 101,
+        }, "s_s8", null);
+        const r_bad = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"zig build check exit 0\"],\"verdict\":\"dunno\"}",
+            &stop,
+        );
+        try testing.expect(r_bad.failed);
+        try testing.expect(std.mem.startsWith(u8, r_bad.text, "done{}: invalid result value: "));
+        try testing.expect(std.mem.endsWith(u8, r_bad.text, result_module.deliver_hint(.review)));
+    }
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_s8_code", .session = "s_s8", .cwd = tree, .role = .worker },
+        });
+        defer coord.deinit();
+        try db_module.run_put(coord.db, gpa, &.{
+            .id = "yw_s8_code",
+            .parent = "sup:s_s8",
+            .role = .worker,
+            .kind = .code,
+            .state = .running,
+            .created_ms = 102,
+        }, "s_s8", null);
+        const r_nc = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"summary\":\"edited\"}",
+            &stop,
+        );
+        try testing.expect(r_nc.failed);
+        try testing.expect(
+            std.mem.startsWith(u8, r_nc.text, "done{}: pass needs at least one passing check: "),
+        );
+        try testing.expect(std.mem.endsWith(u8, r_nc.text, result_module.deliver_hint(.code)));
+    }
+    // 2. Summarize pass refusal ends with Form: deliver_hint(.summarize).
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_s8_sum", .session = "s_s8", .cwd = tree, .role = .reviewer },
+        });
+        defer coord.deinit();
+        try db_module.run_put(coord.db, gpa, &.{
+            .id = "yw_s8_sum",
+            .parent = "sup:s_s8",
+            .role = .reviewer,
+            .kind = .summarize,
+            .state = .running,
+            .created_ms = 103,
+            .summarize_facts = "{\"reader\":\"r\",\"cursor\":\"1:run:a\",\"advance\":false," ++
+                "\"item_ids\":[\"yw_known\"],\"commits\":[]}",
+        }, "s_s8", null);
+        const r_sum = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"summary\":\"ok\",\"doing\":\"x\"," ++
+                "\"done_since\":[{\"item\":\"did\",\"evidence\":\"yw_fake\"}]}",
+            &stop,
+        );
+        try testing.expect(r_sum.failed);
+        try testing.expect(std.mem.startsWith(u8, r_sum.text, "done{}: invalid result value: "));
+        try testing.expect(
+            std.mem.endsWith(u8, r_sum.text, result_module.deliver_hint(.summarize)),
+        );
+    }
+    // 3. Inline deliver{} pass refusal returns ResultRefusal text ending with Form.
+    {
+        var main_coord: Coordination = undefined;
+        try main_coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "sup:s_s8", .session = "s_s8", .cwd = tree, .role = .main },
+        });
+        defer main_coord.deinit();
+        const h = main_coord.helpers();
+        try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
+        try h.test_record.?(h.context, arena, .{
+            .kind = .step,
+            .cmd = "zig build check",
+            .ok = true,
+            .exit = 0,
+            .from_steps = true,
+        });
+        const r_del = try Coordination.helper_call(
+            &main_coord,
+            arena,
+            .deliver,
+            "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"done\"," ++
+                "\"checks\":\"from_run\"}",
+            &stop,
+        );
+        try testing.expect(r_del.failed);
+        try testing.expect(std.mem.startsWith(u8, r_del.text, "done{}: missing required field: "));
+        try testing.expect(
+            std.mem.endsWith(u8, r_del.text, result_module.deliver_hint(.investigate)),
+        );
+    }
+}
+
+test "S8 C12: done with live children refuses all statuses and succeeds once terminal" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_parent",
+        .parent = "sup:s_c12",
+        .role = .orchestrator,
+        .kind = .code,
+        .cwd = tree,
+        .task = "orchestrate",
+    }).clone(gpa));
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        host_thread.join();
+    };
+
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_parent", .session = "s_c12", .cwd = tree, .role = .orchestrator },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord.deinit();
+
+    // Seed two live children (one running, one sleeping).
+    try db_module.run_put(coord.db, gpa, &.{
+        .id = "yw_ch1",
+        .parent = "yw_parent",
+        .role = .worker,
+        .kind = .code,
+        .state = .running,
+        .created_ms = 101,
+    }, "s_c12", null);
+    try db_module.run_put(coord.db, gpa, &.{
+        .id = "yw_ch2",
+        .parent = "yw_parent",
+        .role = .worker,
+        .kind = .code,
+        .state = .sleeping,
+        .created_ms = 102,
+    }, "s_c12", null);
+
+    // 1. All statuses (pass, issues, blocked) refused while 2 children live, naming both IDs.
+    const want_two = try result_module.refusal_text(arena, .live_children, "yw_ch1, yw_ch2", .code);
+    for ([_][]const u8{
+        "{\"status\":\"pass\",\"summary\":\"all good\"}",
+        "{\"status\":\"issues\",\"summary\":\"partial\"}",
+        "{\"status\":\"blocked\",\"summary\":\"stuck\"}",
+    }) |args| {
+        const res = try Coordination.helper_call(&coord, arena, .done, args, &stop);
+        try testing.expect(res.failed);
+        try testing.expectEqualStrings(want_two, res.text);
+    }
+    // No report request was sent to the host.
+    {
+        var st = try coord.db.prepare("SELECT count(*) FROM request WHERE sender = 'yw_parent'");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        try testing.expectEqual(@as(i64, 0), st.column_int(0));
+    }
+
+    // 2. Child 1 becomes terminal (.done); child 2 still live -> refused naming only yw_ch2.
+    try db_module.run_put(coord.db, gpa, &.{
+        .id = "yw_ch1",
+        .parent = "yw_parent",
+        .role = .worker,
+        .kind = .code,
+        .state = .done,
+        .created_ms = 101,
+        .ended_ms = 200,
+    }, "s_c12", null);
+    const want_one = try result_module.refusal_text(arena, .live_children, "yw_ch2", .code);
+    const res_one = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"all good\"}",
+        &stop,
+    );
+    try testing.expect(res_one.failed);
+    try testing.expectEqualStrings(want_one, res_one.text);
+
+    // 3. Child 2 becomes terminal (.cancelled); now done{} succeeds.
+    try db_module.run_put(coord.db, gpa, &.{
+        .id = "yw_ch2",
+        .parent = "yw_parent",
+        .role = .worker,
+        .kind = .code,
+        .state = .cancelled,
+        .created_ms = 102,
+        .ended_ms = 201,
+    }, "s_c12", null);
+    const res_ok = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"all children done\"," ++
+            "\"checks\":[\"zig build check exit 0\"]}",
+        &stop,
+    );
+    try testing.expect(!res_ok.failed);
+    host.stop.store(true, .release);
+    host_thread.join();
+    joined = true;
 }

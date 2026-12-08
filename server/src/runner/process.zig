@@ -11721,14 +11721,15 @@ test "runner process: done{} in a worker's codemode call checks the result as re
         "issues={\"...\"}, not_checked={\"...\"}}";
     // A status word agents write (OK) is a pass; a text check with an exit is a check, one that
     // did not run is a note. The pass goes to the host as a report request.
+    const CODE_HINT = comptime @import("../subagent/result.zig").deliver_hint(.code);
     try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is " ++
         "not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
-        "|report{}: this run changed files, so a pass needs its checks: " ++
-        "checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit " ++
-        "you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issu" ++
-        "es\" and list what you did not check in not_checked." ++
-        "|report{}: check \"make test\" exited 2, so this is not a pass: fix it and run it " ++
-        "again, or report status=\"issues\" with the failure in issues." ++
+        "|[string \"codemode\"]:2: done{}: pass needs at least one passing check: this run " ++
+        "changed files; pass checks={{cmd=\"./test.sh\", exit=0}} or report " ++
+        "status=\"issues\" with not_checked. Form: " ++ CODE_HINT ++
+        "|[string \"codemode\"]:3: done{}: pass needs at least one passing check: check " ++
+        "\"make test\" exited 2; fix it and run it again, or report status=\"issues\" " ++
+        "with the failure in issues. Form: " ++ CODE_HINT ++
         "|report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and " ++
         "what you need." ++
         "|[string \"codemode\"]:5: report{}: check \"make\" has no exit: give the exit status " ++
