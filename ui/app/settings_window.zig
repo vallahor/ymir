@@ -216,6 +216,8 @@ pub const Window = struct {
     schema_page: ?Page = .general,
     /// About's build and folder facts, set once by the GUI loop.
     about: settings_about.AboutInfo = .{},
+    /// About's collapsed disclosure states.
+    about_state: settings_about.State = .{},
     /// About's Show in Finder, asked by a click; the GUI loop reveals the state folder.
     reveal_state: bool = false,
     /// The catalog item that a search jumped to.
@@ -1099,7 +1101,12 @@ pub const Window = struct {
             // `set_executable` kept (already shortened).
             var about = window.about;
             if (about.exe_path.len == 0) about.exe_path = window.about_exe();
-            const reveal_clicked = try settings_about.draw_full(ctx, about, &window.about_grammars);
+            const reveal_clicked = try settings_about.draw_full(
+                ctx,
+                about,
+                &window.about_grammars,
+                &window.about_state,
+            );
             if (reveal_clicked) window.reveal_state = true;
             return null;
         };

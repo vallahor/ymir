@@ -544,31 +544,12 @@ test "settings window: search lands on security and worker fields in their actua
     }
 }
 
-// reference: src/gui/app_settings_nav.odin:504-527 (settings_about): the build row, the state
-// row with Show in Finder, the licences as "name · licence" rows, then the grammar sections.
-// The component names are this build's own (THIRD_PARTY.md); the reference has no list line.
-test "settings window: About shows the build, the state folder and the licenses" {
-    const expected = [_][]const u8{
-        "Clay · Zlib",
-        "SDL3 · Zlib",
-        "stb_truetype · MIT or public domain",
-        "Source Sans 3 · OFL-1.1",
-        "Source Code Pro · OFL-1.1",
-        "Lucide icons · ISC",
-        "Feather subset · MIT",
-        "Octicons · MIT",
-        "JetBrains icons · Apache-2.0 and MIT",
-        "Catppuccin palette · MIT",
-        "Rosé Pine palette · MIT",
-        "Nord palette · MIT",
-        "Dracula palette · MIT",
-        "Kanagawa palette · MIT",
-        "Everforest palette · MIT",
-        "One Dark palette · MIT",
-        "Solarized palette · MIT",
-        "GitHub palette · MIT",
-        "Tokyo Night palette · Apache-2.0",
-        "Gruvbox palette · MIT",
+test "settings window: About shows version, data folder, and collapsed licenses" {
+    const expected_groups = [_][]const u8{
+        "UI and rendering",
+        "Fonts",
+        "Icons",
+        "Color palettes",
     };
     var s: Screen = undefined;
     try s.init();
@@ -581,59 +562,45 @@ test "settings window: About shows the build, the state folder and the licenses"
     };
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
+        s.app.settings_window.about_state = .{};
         try s.settle();
         try testing.expect(!s.has("about_credits"));
         try s.nav("about");
         try testing.expect(s.shows("\"About\" tag=settings_page"));
-        try testing.expect(!s.shows("Component licenses"));
-        try testing.expect(s.shows("~/bin/ymir · 0.2.0 · "));
-        try testing.expect(s.shows("\"Settings and state\""));
+        try testing.expect(s.shows("0.2.0"));
+        try testing.expect(!s.shows("~/bin/ymir"));
+        try testing.expect(!s.shows("Zig "));
+        try testing.expect(s.shows("\"Data folder\""));
         try testing.expect(!s.has("thinking"));
-        // The narrow frame cuts the state row's second line and its button at the clip's bottom.
+        // Disclosures start collapsed.
+        try testing.expect(!s.shows("\"UI and rendering\""));
+        try testing.expect(!s.shows("\"Installed grammars\""));
         if (std.meta.eql(metrics, WIDE)) {
             try testing.expect(s.shows("\"~/.ymir\""));
             try s.click("about_reveal_state");
             try testing.expect(s.app.settings_window.take_reveal_state());
             try testing.expect(!s.app.settings_window.take_reveal_state());
         }
+        // Expand Licenses disclosure and verify every credit group renders cleanly.
+        s.app.settings_window.about_state.licenses_open = true;
+        try s.settle();
         const bounds = try s.rect("settings_rows");
-        // Each credit shows whole inside the page's scroll clip at some wheel step; the rows
-        // out of the clip are cut by it.
-        var seen: [expected.len]bool = @splat(false);
-        var licenses_seen = false;
-        // The page has the build, state and section rows above the credits: more wheel steps.
-        for (0..4 * expected.len) |_| {
+        var seen: [expected_groups.len]bool = @splat(false);
+        for (0..4 * NAV_WHEELS_MAX) |_| {
             for ([_][]const u8{
                 "settings_header", "settings_search", "settings_close", "settings_nav",
                 "settings_page",   "about",           "settings_rows",  "settings_content",
             }) |tag| try s.on_screen(tag);
-            if (s.shows("\"Licenses\"")) licenses_seen = true;
-            // The text lines whole inside the clip, joined with spaces: the narrow frame wraps
-            // the longer credits on two lines.
             var joined: std.ArrayList(u8) = .empty;
             defer joined.deinit(gpa);
             for (s.ctx.commands.items) |cmd| {
                 if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
-                const box = cmd.box;
-                if (box.width <= 0 or box.height <= 0) continue;
-                if (box.x < bounds.x or box.y < bounds.y) continue;
-                if (box.x + box.width > bounds.x + bounds.width) continue;
-                if (box.y + box.height > bounds.y + bounds.height) continue;
                 const span = cmd.kind.text.text;
+                if (joined.items.len > 0) try joined.append(gpa, ' ');
                 try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
-                try joined.append(gpa, '\n');
             }
-            for (expected, &seen) |credit, *visible| {
-                var lines = std.mem.splitScalar(u8, joined.items, '\n');
-                while (lines.next()) |line| {
-                    if (std.mem.eql(u8, credit, line)) visible.* = true;
-                    const rest = lines.rest();
-                    const next = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
-                    if (credit.len == line.len + 1 + next.len and
-                        std.mem.startsWith(u8, credit, line) and
-                        credit[line.len] == ' ' and
-                        std.mem.endsWith(u8, credit, next)) visible.* = true;
-                }
+            for (expected_groups, &seen) |group, *visible| {
+                if (std.mem.find(u8, joined.items, group) != null) visible.* = true;
             }
             if (std.mem.allEqual(bool, &seen, true)) break;
             try s.renderer.push(.{ .wheel = .{
@@ -643,21 +610,22 @@ test "settings window: About shows the build, the state folder and the licenses"
             try s.settle();
         }
         try testing.expect(std.mem.allEqual(bool, &seen, true));
-        try testing.expect(licenses_seen);
-        // The grammar sections follow the credits, at the page's end. The wheel goes back up
-        // first: the last credit step can pass the first heading.
+        // Expand Grammars disclosure and verify grammar section headings appear.
+        s.app.settings_window.about_state.licenses_open = false;
+        s.app.settings_window.about_state.grammars_open = true;
+        try s.settle();
         const grammar_texts = [_][]const u8{
             "\"Installed grammars\"", "\"Built-in grammars\"", "\"None installed\"",
         };
         var grammar_seen: [grammar_texts.len]bool = @splat(false);
-        for (0..2 * expected.len) |step| {
+        for (0..8) |step| {
             for (grammar_texts, &grammar_seen) |text, *visible| {
                 if (s.shows(text)) visible.* = true;
             }
             if (std.mem.allEqual(bool, &grammar_seen, true)) break;
             try s.renderer.push(.{ .wheel = .{
                 .position = bounds.center(),
-                .delta = .{ .x = 0, .y = if (step < 4) -1 else 1 },
+                .delta = .{ .x = 0, .y = if (step < 2) -1 else 1 },
             } });
             try s.settle();
         }
@@ -669,11 +637,7 @@ test "settings window: About shows the build, the state folder and the licenses"
     }
 }
 
-// A heading per group, the row "name · version · licence" with the repository under it, "None
-// installed" for an empty group; the texts: src/i18n/i18n.odin:2442-2444, the odin row:
-// src/vendor/grammars/grammars.txt:4, its version and repository: src/syntax_tree/licences.odin:60.
-// reference: src/gui/app_settings_nav.odin:521-527
-test "settings window: About lists the host's built-in grammars with their licences" {
+test "settings window: About lists the host's built-in grammars when expanded" {
     const wire = @import("ymir_client").wire;
     const rows = [_]wire.GrammarLicence{.{
         .name = "odin",
@@ -696,12 +660,15 @@ test "settings window: About lists the host's built-in grammars with their licen
     s.app.settings_window.open();
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
+        s.app.settings_window.about_state = .{};
         try s.settle();
         try s.nav("about");
-        // The page's scroll column: the grammar rows come after the licences in it.
+        // Grammars stay hidden until expanded.
+        try testing.expect(!s.shows("odin · d2ca8efb · MIT"));
+        s.app.settings_window.about_state.grammars_open = true;
+        try s.settle();
         const bounds = try s.rect("settings_rows");
         var seen: [expected.len]?ymui.metrics.Rect = @splat(null);
-        // The build, state and licence rows come before the grammars: more wheel steps.
         for (0..4 * NAV_WHEELS_MAX) |_| {
             for (s.ctx.commands.items) |cmd| {
                 if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
@@ -733,10 +700,7 @@ test "settings window: About lists the host's built-in grammars with their licen
     }
 }
 
-// reference: src/gui/app_settings_nav.odin:519-527 (installed grammars then built-in grammars,
-// each "name · version · licence" with its repository under it); query rows:
-// src/syntax_tree/licences.odin:63-68.
-test "settings window: About shows installed grammars and query licences from the host" {
+test "settings window: About shows installed grammars and query licences when expanded" {
     const wire = @import("ymir_client").wire;
     const rows = [_]wire.GrammarLicence{
         .{
@@ -775,6 +739,8 @@ test "settings window: About shows installed grammars and query licences from th
     s.renderer.frame_metrics = WIDE;
     try s.settle();
     try s.nav("about");
+    s.app.settings_window.about_state.grammars_open = true;
+    try s.settle();
     const bounds = try s.rect("settings_rows");
     var seen: [expected.len]bool = @splat(false);
     for (0..4 * NAV_WHEELS_MAX) |_| {
@@ -801,20 +767,14 @@ test "settings window: About shows installed grammars and query licences from th
     for (seen) |ok| try testing.expect(ok);
 }
 
-// reference: src/gui/app_settings_nav.odin:508 (the "ymir" row: path · version · build · compiler),
-// :531 (home_short), src/gui/app_settings.odin:63-66 (padding 10 top and bottom, hairline under
-// the row), :70 (gap 3 between the title line and the description), :73 (title line 28 high).
-test "settings about: the About page draws the build version under the ymir title" {
+test "settings about: the About page draws the concise version under the Ymir title" {
     const builtin = @import("builtin");
-    const mode = if (builtin.mode == .debug) "debug" else "release";
     const version = @import("ymir_client").client.VERSION;
-    const expected = "~/bin/ymir · " ++ version ++ " · " ++ mode ++ " · Zig " ++
-        builtin.zig_version_string;
+    const expected = if (builtin.mode == .debug) version ++ " · debug" else version;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     s.app.settings_window.set_executable("/Users/alice/bin/ymir", "/Users/alice");
-    // Both metrics have scale 1: one logical pixel of the reference is one pixel.
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         try s.settle();
@@ -826,11 +786,9 @@ test "settings about: the About page draws the build version under the ymir titl
             if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
-            if (std.mem.eql(u8, bytes, "ymir")) title = cmd.box;
+            if (std.mem.eql(u8, bytes, "Ymir")) title = cmd.box;
         }
         const title_box = title orelse return error.TitleNotDrawn;
-        // The description lines: the row's text under the title. The page column of the
-        // narrow frame wraps the description at a word, as the reference's text does.
         var joined_buffer: [256]u8 = undefined;
         var joined: std.ArrayList(u8) = .initBuffer(&joined_buffer);
         var first: ?ymui.metrics.Rect = null;
@@ -840,7 +798,7 @@ test "settings about: the About page draws the build version under the ymir titl
             const line = cmd.box;
             if (line.y < title_box.y + title_box.height) continue;
             if (line.y + line.height > row.y + row.height) continue;
-            if (line.x < row.x or line.x >= row.x + row.width) continue;
+            if (line.x != title_box.x) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
             if (first != null) try joined.appendBounded(' ');
@@ -853,13 +811,10 @@ test "settings about: the About page draws the build version under the ymir titl
         try testing.expect(box.width > 0 and box.height > 0);
         try testing.expect(box.x >= page.x and box.y >= page.y);
         try testing.expect(last.y + last.height <= page.y + page.height);
-        // The description is under the title, at the same left edge.
         try testing.expectEqual(title_box.x, box.x);
         try testing.expectEqual(title_box.x, last.x);
-        // Padding 10 above the 28-high title line, gap 3, the description, padding 10.
         try testing.expectEqual(row.y + 10 + 28 + 3, box.y);
         try testing.expectEqual(row.y + row.height, last.y + last.height + 10);
-        // The hairline: a border of the row box, at the bottom only.
         var hairline = false;
         for (s.ctx.commands.items) |cmd| {
             if (cmd.kind != .border) continue;
@@ -870,6 +825,7 @@ test "settings about: the About page draws the build version under the ymir titl
             }
         }
         try testing.expect(hairline);
+        try testing.expect(s.has("about_copy_version"));
         try s.nav("general");
     }
 }

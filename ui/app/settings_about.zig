@@ -3,7 +3,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
-const controls = @import("settings_controls.zig");
+const Clipboard = ymui.components.Clipboard;
+const Collapsible = ymui.components.Collapsible;
 const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
 const wire = @import("ymir_client").wire;
@@ -91,33 +92,39 @@ pub const AboutInfo = struct {
     grammars: []const GrammarLicense = &.{},
 };
 
-/// The licences as "name · licence" rows (src/gui/app_settings_nav.odin:513); the names are this
-/// build's own components (THIRD_PARTY.md).
-const CREDITS = [_][]const u8{
-    "Clay · Zlib",
-    "SDL3 · Zlib",
-    "stb_truetype · MIT or public domain",
-    "Source Sans 3 · OFL-1.1",
-    "Source Code Pro · OFL-1.1",
-    "Lucide icons · ISC",
-    "Feather subset · MIT",
-    "Octicons · MIT",
-    "JetBrains icons · Apache-2.0 and MIT",
-    "Catppuccin palette · MIT",
-    "Rosé Pine palette · MIT",
-    "Nord palette · MIT",
-    "Dracula palette · MIT",
-    "Kanagawa palette · MIT",
-    "Everforest palette · MIT",
-    "One Dark palette · MIT",
-    "Solarized palette · MIT",
-    "GitHub palette · MIT",
-    "Tokyo Night palette · Apache-2.0",
-    "Gruvbox palette · MIT",
+/// Disclosure state for the About page. Both start collapsed so the page stays compact.
+pub const State = struct {
+    licenses_open: bool = false,
+    grammars_open: bool = false,
+};
+
+const CreditGroup = struct {
+    title: []const u8,
+    summary: []const u8,
+};
+
+/// Grouped third-party component notices from THIRD_PARTY.md and licenses/.
+const CREDIT_GROUPS = [_]CreditGroup{
+    .{
+        .title = "UI and rendering",
+        .summary = "Clay (Zlib) · SDL3 (Zlib) · stb_truetype (MIT or public domain)",
+    },
+    .{
+        .title = "Fonts",
+        .summary = "Source Sans 3 (OFL-1.1) · Source Code Pro (OFL-1.1)",
+    },
+    .{
+        .title = "Icons",
+        .summary = "Lucide (ISC) · Feather (MIT) · Octicons (MIT) · JetBrains (Apache-2.0, MIT)",
+    },
+    .{
+        .title = "Color palettes",
+        .summary = "Catppuccin, Rosé Pine, Nord, Dracula, Kanagawa, Everforest, One Dark, " ++
+            "Solarized, GitHub, Gruvbox (MIT) · Tokyo Night (Apache-2.0)",
+    },
 };
 
 /// Shortens `path` under `home` to `~/...`, writing into `buf`.
-/// reference: src/gui/app_settings_nav.odin:531 (home_short).
 pub fn home_short(buf: []u8, path: []const u8, home: []const u8) []const u8 {
     if (home.len > 0 and std.mem.startsWith(u8, path, home)) {
         const tail = path[home.len..];
@@ -128,38 +135,54 @@ pub fn home_short(buf: []u8, path: []const u8, home: []const u8) []const u8 {
     return path;
 }
 
-/// The description of the "ymir" row: path · version · build · compiler.
-/// reference: src/gui/app_settings_nav.odin:508.
-fn build_description(buf: []u8, info: AboutInfo) []const u8 {
-    const build_mode = switch (builtin.mode) {
-        .debug => "debug",
-        .safe, .fast, .small => "release",
+/// Concise version text shown under the Ymir row.
+pub fn version_label(buf: []u8, info: AboutInfo) []const u8 {
+    return switch (builtin.mode) {
+        .debug => std.mem.print(buf, "{s} · debug", .{info.version}) catch info.version,
+        .safe, .fast, .small => info.version,
     };
-    var exe_buf: [256]u8 = undefined;
-    const exe_shown = if (info.exe_path.len > 0)
-        home_short(&exe_buf, info.exe_path, info.home_dir)
-    else
-        "ymir";
-    return std.mem.print(buf, "{s} · {s} · {s} · Zig {s}", .{
-        exe_shown, info.version, build_mode, builtin.zig_version_string,
-    }) catch info.version;
 }
 
-/// Draws the full About page: build details, state folder with Show in Finder, component
-/// licenses, and installed / built-in grammar licenses. Returns true when Show in Finder clicked.
-/// `host_grammars`: the host's built-in grammars (`server_info.grammars`), after `info.grammars`.
-/// reference: src/gui/app_settings_nav.odin:504 (settings_about).
+/// Compact build summary copied to the clipboard on demand.
+pub fn copy_summary(buf: []u8, info: AboutInfo) []const u8 {
+    const os_name = @tagName(builtin.os.tag);
+    const arch_name = @tagName(builtin.cpu.arch);
+    return switch (builtin.mode) {
+        .debug => std.mem.print(buf, "Ymir {s} (debug, {s} {s})", .{
+            info.version, os_name, arch_name,
+        }) catch info.version,
+        .safe, .fast, .small => std.mem.print(buf, "Ymir {s} ({s} {s})", .{
+            info.version, os_name, arch_name,
+        }) catch info.version,
+    };
+}
+
+/// Draws the About page: version with Copy, data folder with Show in Finder, and collapsed
+/// disclosures for third-party licenses and tree-sitter grammars.
+/// Returns true when Show in Finder was clicked.
 pub fn draw_full(
     ctx: *ymui.Context,
     info: AboutInfo,
     host_grammars: *const Grammars,
+    state: *State,
 ) ymui.context.Error!bool {
     var reveal_clicked = false;
     try SectionHeader.new("About").tag("settings_page").show(ctx, @src());
 
-    var build_buf: [384]u8 = undefined;
-    const build_desc = build_description(&build_buf, info);
-    _ = try SettingsRow.new("ymir").tag("about_version").description(build_desc).begin(ctx, @src());
+    var version_buf: [64]u8 = undefined;
+    const version_desc = version_label(&version_buf, info);
+    var copy_buf: [128]u8 = undefined;
+    const copy_text = copy_summary(&copy_buf, info);
+    _ = try SettingsRow.new("Ymir")
+        .tag("about_version")
+        .description(version_desc)
+        .begin(ctx, @src());
+    _ = try Clipboard.draw(ctx, @src(), copy_text, .{
+        .tag = "about_copy_version",
+        .show_label = true,
+        .label = "Copy",
+        .copied_label = "Copied",
+    });
     SettingsRow.end(ctx);
 
     var state_buf: [256]u8 = undefined;
@@ -167,38 +190,56 @@ pub fn draw_full(
         home_short(&state_buf, info.state_dir, info.home_dir)
     else
         "~/.ymir";
-    _ = try SettingsRow.new("Settings and state").description(state_shown).begin(ctx, @src());
+    _ = try SettingsRow.new("Data folder").description(state_shown).begin(ctx, @src());
     if (try ymui.Button.wide(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
         reveal_clicked = true;
     }
     SettingsRow.end(ctx);
 
-    try SectionHeader.new("Licenses").tag("about_credits").show(ctx, @src());
-    for (CREDITS, 0..) |credit, at| {
-        _ = try SettingsRow.new(credit).key(.{ .number = @intCast(at) }).begin(ctx, @src());
-        SettingsRow.end(ctx);
-    }
-
-    for ([_]bool{ true, false }, 0..) |installed, group_i| {
-        const heading = if (installed) "Installed grammars" else "Built-in grammars";
-        try SectionHeader.new(heading).key(.{ .number = @intCast(group_i) }).show(ctx, @src());
-        var count: u32 = 0;
-        for (info.grammars, 0..) |g, gi| {
-            if (g.installed != installed) continue;
-            try grammar_row(ctx, @intCast(group_i * 1000 + gi), g);
-            count += 1;
-        }
-        for (0..host_grammars.count) |gi| {
-            const g = host_grammars.get(@intCast(gi));
-            if (g.installed != installed) continue;
-            try grammar_row(ctx, @intCast(0x4000 + group_i * 1000 + gi), g);
-            count += 1;
-        }
-        if (count == 0) {
-            _ = try SettingsRow.new("None installed")
-                .key(.{ .number = @as(u32, @intCast(0x8000 + group_i)) })
+    if ((try Collapsible.new("Licenses", &state.licenses_open)
+        .key(.{ .number = 0 })
+        .tag("about_credits")
+        .begin(ctx, @src())).open)
+    {
+        defer Collapsible.end(ctx);
+        for (CREDIT_GROUPS, 0..) |group, at| {
+            _ = try SettingsRow.new(group.title)
+                .key(.{ .number = @intCast(at) })
+                .description(group.summary)
                 .begin(ctx, @src());
             SettingsRow.end(ctx);
+        }
+    }
+
+    if ((try Collapsible.new("Grammars", &state.grammars_open)
+        .key(.{ .number = 1 })
+        .tag("about_grammars")
+        .begin(ctx, @src())).open)
+    {
+        defer Collapsible.end(ctx);
+        for ([_]bool{ true, false }, 0..) |installed, group_i| {
+            const heading = if (installed) "Installed grammars" else "Built-in grammars";
+            try SectionHeader.new(heading)
+                .key(.{ .number = @intCast(group_i) })
+                .show(ctx, @src());
+            var count: u32 = 0;
+            for (info.grammars, 0..) |g, gi| {
+                if (g.installed != installed) continue;
+                try grammar_row(ctx, @intCast(group_i * 1000 + gi), g);
+                count += 1;
+            }
+            for (0..host_grammars.count) |gi| {
+                const g = host_grammars.get(@intCast(gi));
+                if (g.installed != installed) continue;
+                try grammar_row(ctx, @intCast(0x4000 + group_i * 1000 + gi), g);
+                count += 1;
+            }
+            if (count == 0) {
+                _ = try SettingsRow.new("None installed")
+                    .key(.{ .number = @as(u32, @intCast(0x8000 + group_i)) })
+                    .begin(ctx, @src());
+                SettingsRow.end(ctx);
+            }
         }
     }
     return reveal_clicked;
@@ -233,8 +274,7 @@ test "settings about: home_short shortens paths under home directory" {
     );
 }
 
-// reference: src/gui/app_settings_nav.odin:504
-test "settings about: draw_full renders build details, state reveal, and grammar licenses" {
+test "settings about: draw_full starts compact and expands licenses and grammars on demand" {
     const gpa = std.testing.allocator;
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1400 }, 1));
     defer t.deinit();
@@ -251,12 +291,13 @@ test "settings about: draw_full renders build details, state reveal, and grammar
     };
     const Harness = struct {
         info: AboutInfo,
+        state: State = .{},
         revealed: bool = false,
         pub fn run(h: *@This(), c: *ymui.Context) ymui.context.Error!void {
             const column = try ymui.elements.open(c).begin_and_close(c, ymui.elements.div()
                 .at(@src()).flex_col().w(.grow).h(.grow));
             defer column.end(c);
-            if (try draw_full(c, h.info, &.{})) h.revealed = true;
+            if (try draw_full(c, h.info, &.{}, &h.state)) h.revealed = true;
         }
     };
     var h: Harness = .{ .info = .{
@@ -267,11 +308,27 @@ test "settings about: draw_full renders build details, state reveal, and grammar
         .grammars = &grammars,
     } };
     _ = try t.settle(ctx, &h);
-    const rec = t.recorded();
-    try std.testing.expect(std.mem.find(u8, rec, "~/bin/ymir · 0.2.0") != null);
-    try std.testing.expect(std.mem.find(u8, rec, "~/.ymir") != null);
-    try std.testing.expect(std.mem.find(u8, rec, "Show in Finder") != null);
-    try std.testing.expect(std.mem.find(u8, rec, "Installed grammars") != null);
-    try std.testing.expect(std.mem.find(u8, rec, "None installed") != null);
-    try std.testing.expect(std.mem.find(u8, rec, "zig · 1.1.2 · MIT") != null);
+    const compact = t.recorded();
+    try std.testing.expect(std.mem.find(u8, compact, "0.2.0") != null);
+    try std.testing.expect(std.mem.find(u8, compact, "~/bin/ymir") == null);
+    try std.testing.expect(std.mem.find(u8, compact, "Zig ") == null);
+    try std.testing.expect(std.mem.find(u8, compact, "Data folder") != null);
+    try std.testing.expect(std.mem.find(u8, compact, "~/.ymir") != null);
+    try std.testing.expect(std.mem.find(u8, compact, "Show in Finder") != null);
+    try std.testing.expect(std.mem.find(u8, compact, "Licenses") != null);
+    try std.testing.expect(std.mem.find(u8, compact, "Grammars") != null);
+    // Disclosures start collapsed.
+    try std.testing.expect(std.mem.find(u8, compact, "UI and rendering") == null);
+    try std.testing.expect(std.mem.find(u8, compact, "Installed grammars") == null);
+    try std.testing.expect(std.mem.find(u8, compact, "zig · 1.1.2 · MIT") == null);
+
+    h.state.licenses_open = true;
+    h.state.grammars_open = true;
+    _ = try t.settle(ctx, &h);
+    const expanded = t.recorded();
+    try std.testing.expect(std.mem.find(u8, expanded, "UI and rendering") != null);
+    try std.testing.expect(std.mem.find(u8, expanded, "Color palettes") != null);
+    try std.testing.expect(std.mem.find(u8, expanded, "Installed grammars") != null);
+    try std.testing.expect(std.mem.find(u8, expanded, "None installed") != null);
+    try std.testing.expect(std.mem.find(u8, expanded, "zig · 1.1.2 · MIT") != null);
 }
