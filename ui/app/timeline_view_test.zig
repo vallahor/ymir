@@ -7233,3 +7233,351 @@ test "timeline vbar: has_vbar flip settles without oscillation and syncs across 
         try testing.expect(1280 - (vbar.x + vbar.width) <= 4);
     }
 }
+
+test "timeline_view: P2 idle settle warms 2 viewport heights below and above before distant rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const rows_total: u32 = 600;
+    try load_big(&timeline, arena, rows_total);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 900, .height = 1000 }, 1));
+    defer t.deinit();
+    var laid_out_total: u64 = 0;
+    const probe: ResizeProbe = .{
+        .view = &view,
+        .timeline = &timeline,
+        .lines = 50,
+        .laid_out_total = &laid_out_total,
+    };
+
+    // Initial layout at wide width, then anchor near the middle (row 300).
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = 300;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = null;
+    view.away = true;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    const anchor_row = view.line_at(view.last_first).row;
+    try testing.expect(anchor_row >= 260 and anchor_row <= 320);
+
+    // Resize: visible rows + overscan are laid out; distant rows near 0 remain stale.
+    t.frame_metrics.size.width = 480;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    const cur_gen = view.width_gen;
+    try testing.expect(view.has_stale_width());
+    try testing.expect(view.rows.items[0].width_gen != cur_gen);
+    try testing.expect(view.rows.items[rows_total - 1].width_gen != cur_gen);
+
+    // Find the first stale row below the overscan and the first stale row above the overscan.
+    var first_stale_below: ?u32 = null;
+    for (anchor_row + 1..rows_total) |r| {
+        if (view.rows.items[r].width_gen != cur_gen) {
+            first_stale_below = @intCast(r);
+            break;
+        }
+    }
+    var first_stale_above: ?u32 = null;
+    var up: u32 = anchor_row;
+    while (up > 0) {
+        up -= 1;
+        if (view.rows.items[up].width_gen != cur_gen) {
+            first_stale_above = up;
+            break;
+        }
+    }
+    const below_row = first_stale_below orelse return error.ExpectedStaleBelow;
+    const above_row = first_stale_above orelse return error.ExpectedStaleAbove;
+
+    // First idle settle frame prioritizes rows immediately below the viewport (`TL_WARM_VIEWS`).
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expectEqual(cur_gen, view.rows.items[below_row].width_gen);
+    try testing.expect(view.rows.items[0].width_gen != cur_gen);
+
+    // A few more idle frames finish the below warm band and warm immediately above the viewport
+    // BEFORE sweeping distant row 0.
+    var above_warmed_before_zero = false;
+    for (0..10) |_| {
+        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        if (view.rows.items[above_row].width_gen == cur_gen) {
+            above_warmed_before_zero = view.rows.items[0].width_gen != cur_gen;
+            break;
+        }
+    }
+    try testing.expect(above_warmed_before_zero);
+
+    // Continuing idle frames eventually settles all remaining distant rows.
+    for (0..80) |_| {
+        if (!view.has_stale_width()) break;
+        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    }
+    try testing.expect(!view.has_stale_width());
+    try testing.expectEqual(cur_gen, view.rows.items[0].width_gen);
+    try testing.expectEqual(cur_gen, view.rows.items[rows_total - 1].width_gen);
+}
+
+test "timeline_view: P2 cache eviction preserves on-screen markdown grids and script displays" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1) Markdown table grids: exceed GRIDS_CACHE_MAX and confirm on-screen table survives eviction
+    //    while evicted distant tables still render cleanly when scrolled back into view.
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const table_rows: u32 = timeline_view.GRIDS_CACHE_MAX + 40;
+    var json_buf: std.Io.Writer.Allocating = .init(arena);
+    try json_buf.writer.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+    );
+    for (0..table_rows) |i| {
+        if (i > 0) try json_buf.writer.writeByte(',');
+        try json_buf.writer.print(
+            "{{\"id\":\"t{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Row {d}\\n\\n| ColA | ColB |\\n|---|---|\\n" ++
+                "| alpha{d} | beta{d} |\"}}}}",
+            .{ i, i, i, i },
+        );
+    }
+    try json_buf.writer.writeAll("]}");
+    const snap_opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const table_snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        json_buf.written(),
+        snap_opts,
+    );
+    try timeline.load(arena, table_snap);
+
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
+    defer t.deinit();
+    var laid_out_total: u64 = 0;
+    const probe: ResizeProbe = .{
+        .view = &view,
+        .timeline = &timeline,
+        .lines = 20,
+        .laid_out_total = &laid_out_total,
+    };
+
+    // Initial layout builds all rows; grids map stays strictly bounded by GRIDS_CACHE_MAX.
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(view.grids.count() <= timeline_view.GRIDS_CACHE_MAX);
+    try testing.expect(view.grids.count() >= timeline_view.GRIDS_CACHE_MAX / 2);
+
+    // Scroll back to row 0 (whose grid was evicted during the initial 552-table build):
+    // draw_grid rebuilds it on demand and touches it on screen.
+    view.cursor = 0;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(std.mem.find(u8, t.recorded(), "alpha0") != null);
+    var row0_key: ?usize = null;
+    {
+        var it = view.grids.keyIterator();
+        while (it.next()) |k| {
+            if (k.row == 0) {
+                row0_key = k.start;
+                break;
+            }
+        }
+    }
+    try testing.expect(row0_key != null);
+
+    // Keep row 0 on screen across a resize and idle settle sweep across all 552 rows:
+    // row 0's grid stays warm and is never wiped during eviction.
+    view.cursor = null;
+    view.away = true;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    t.frame_metrics.size.width = 520;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    for (0..80) |_| {
+        if (!view.has_stale_width()) break;
+        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    }
+    try testing.expect(!view.has_stale_width());
+    try testing.expect(view.grids.count() <= timeline_view.GRIDS_CACHE_MAX);
+    var row0_survived = false;
+    {
+        var it = view.grids.keyIterator();
+        while (it.next()) |k| {
+            if (k.row == 0) {
+                row0_survived = true;
+                break;
+            }
+        }
+    }
+    try testing.expect(row0_survived);
+
+    // 2) Script display cache (`lua_displays`): evicts older half rather than wiping all entries.
+    var script_tl: Timeline = .init(gpa);
+    defer script_tl.deinit();
+    const script_rows: u32 = timeline_view.LUA_DISPLAYS_MAX + 12;
+    var sbuf: std.Io.Writer.Allocating = .init(arena);
+    try sbuf.writer.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+    );
+    for (0..script_rows) |i| {
+        if (i > 0) try sbuf.writer.writeByte(',');
+        try sbuf.writer.print(
+            "{{\"id\":\"c{d}\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"x=1\"}}," ++
+                "\"x-ymir/lua_display\":{{\"version\":1,\"source\":\"x=1\",\"text\":\"x = 1\"," ++
+                "\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}},\"output\":\"done\"}}}}",
+            .{i},
+        );
+    }
+    try sbuf.writer.writeAll("]}");
+    const script_snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        sbuf.written(),
+        snap_opts,
+    );
+    try script_tl.load(arena, script_snap);
+
+    var sview: timeline_view.View = .{};
+    defer sview.deinit(gpa);
+    for (0..script_rows) |i| sview.set_open(@intCast(i), true);
+    const sprobe: ResizeProbe = .{
+        .view = &sview,
+        .timeline = &script_tl,
+        .lines = 20,
+        .laid_out_total = &laid_out_total,
+    };
+    _ = try ymui.renderer.run_frame(ctx, &t, sprobe);
+    // Older half was evicted instead of wiping the whole cache to a tiny remainder.
+    try testing.expect(sview.lua_displays.count() <= timeline_view.LUA_DISPLAYS_MAX);
+    try testing.expect(sview.lua_displays.count() >= timeline_view.LUA_DISPLAYS_MAX / 2);
+    // The newest (on-screen tail) script row survived eviction.
+    try testing.expect(sview.lua_displays.contains(script_rows - 1));
+    // The oldest entry (row 0) was evicted.
+    try testing.expect(!sview.lua_displays.contains(0));
+}
+
+const TimedTesting = struct {
+    inner: Testing,
+    clock_ns: u64 = 0,
+    step_ns: u64 = 0,
+
+    pub fn metrics(t: *TimedTesting) ymui.Metrics {
+        return t.inner.metrics();
+    }
+    pub fn measure_text(
+        t: *TimedTesting,
+        role: ymui.metrics.TextRole,
+        text: []const u8,
+    ) ymui.metrics.Size {
+        t.clock_ns += t.step_ns;
+        return t.inner.measure_text(role, text);
+    }
+    pub fn now_ns(t: *const TimedTesting) u64 {
+        return t.clock_ns;
+    }
+    pub fn begin_frame(t: *TimedTesting) error{}!void {
+        return t.inner.begin_frame();
+    }
+    const EndError = error{
+        OutOfMemory,
+        WriteFailed,
+        DuplicateId,
+        NestedSettingsRow,
+        UnnamedToggle,
+    };
+    pub fn end_frame(t: *TimedTesting, built_frame: *const ymui.Frame) EndError!void {
+        return t.inner.end_frame(built_frame);
+    }
+    pub fn events(t: *TimedTesting) *const ymui.EventList {
+        return t.inner.events();
+    }
+    pub fn wait(
+        t: *TimedTesting,
+        handles: []const std.posix.fd_t,
+        timeout_ms: ?u32,
+    ) error{}!ymui.renderer.Wake {
+        return t.inner.wait(handles, timeout_ms);
+    }
+    pub fn clipboard_set(t: *TimedTesting, bytes: []const u8) void {
+        t.inner.clipboard_set(bytes);
+    }
+    pub fn title_set(t: *TimedTesting, title: []const u8) void {
+        t.inner.title_set(title);
+    }
+};
+
+test "timeline_view: P3 offscreen settle respects 4ms budget while visible rows render" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const rows_total: u32 = 120;
+    try load_big(&timeline, arena, rows_total);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: TimedTesting = .{
+        .inner = .init(gpa, .pixels(.{ .width = 900, .height = 400 }, 1)),
+    };
+    defer t.inner.deinit();
+    var laid_out_total: u64 = 0;
+    const probe: ResizeProbe = .{
+        .view = &view,
+        .timeline = &timeline,
+        .lines = 20,
+        .laid_out_total = &laid_out_total,
+    };
+
+    // Initial layout with 0 clock cost, then anchor at middle row 60.
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = 60;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = null;
+    view.away = true;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    const anchor_row = view.line_at(view.last_first).row;
+
+    // Enable simulated shaping cost: 1.2 ms per measure call so visible viewport exceeds 4 ms.
+    t.step_ns = 1_200_000;
+    laid_out_total = 0;
+    t.inner.frame_metrics.size.width = 480;
+    const resize_frame = try ymui.renderer.run_frame(ctx, &t, probe);
+    const cur_gen = view.width_gen;
+
+    // Every visible row rendered at the new width_gen despite exceeding the 4ms budget,
+    // while offscreen overscan rows stopped once the 4ms budget elapsed.
+    try testing.expectEqual(cur_gen, view.rows.items[anchor_row].width_gen);
+    try testing.expect(view.stats.rows_drawn > 0);
+    try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 2);
+    try testing.expect(view.has_stale_width());
+    try testing.expect(resize_frame.refresh != null);
+
+    // Subsequent idle frames respect the 4ms budget and settle incrementally until done.
+    // With 1.2 ms per measure call (~2-4 measure calls per row), each idle frame settles only
+    // 1-2 offscreen rows instead of the whole timeline or full 16-row batch.
+    var idle_frames: u32 = 0;
+    var max_idle_laid: u64 = 0;
+    for (0..300) |_| {
+        if (!view.has_stale_width()) break;
+        laid_out_total = 0;
+        const f = try ymui.renderer.run_frame(ctx, &t, probe);
+        idle_frames += 1;
+        max_idle_laid = @max(max_idle_laid, laid_out_total);
+        try testing.expect(laid_out_total <= 4);
+        if (view.has_stale_width()) {
+            try testing.expect(f.refresh != null);
+        }
+    }
+    try testing.expect(!view.has_stale_width());
+    try testing.expect(idle_frames >= 20);
+    try testing.expect(max_idle_laid <= 4);
+    try testing.expectEqual(cur_gen, view.rows.items[0].width_gen);
+    try testing.expectEqual(cur_gen, view.rows.items[rows_total - 1].width_gen);
+}

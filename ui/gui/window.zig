@@ -137,6 +137,7 @@ pub const Renderer = struct {
     /// text.
     measure_state: paint.MeasureState,
     measure_cache: measure_cache.Cache = .{},
+    para_cache: measure_cache.ParaCache,
     placed_runs: paint.PlacedRunCache,
     theme: ymui.command.Theme = .default,
     display: settings.Display = .{},
@@ -253,6 +254,8 @@ pub const Renderer = struct {
         atlas.request_full_upload();
         var placed_runs: paint.PlacedRunCache = try .init(gpa);
         errdefer placed_runs.deinit(gpa);
+        var para_cache: measure_cache.ParaCache = try .init(gpa);
+        errdefer para_cache.deinit(gpa);
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
         var cells: scroll.Cache = undefined;
@@ -268,6 +271,7 @@ pub const Renderer = struct {
             .grid = grid,
             .cells = cells,
             .primitives = primitives,
+            .para_cache = para_cache,
             .placed_runs = placed_runs,
             .gpa = gpa,
             .io = io,
@@ -356,6 +360,7 @@ pub const Renderer = struct {
             r.cells.deinit(r.gpa);
         }
         r.placed_runs.deinit(r.gpa);
+        r.para_cache.deinit(r.gpa);
         r.images.deinit(r.gpa);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
@@ -509,6 +514,10 @@ pub const Renderer = struct {
         return @intCast(@max(std.Io.Timestamp.now(r.io, .awake).toMilliseconds(), 0));
     }
 
+    pub fn now_ns(r: *const Renderer) u64 {
+        return @intCast(@max(std.Io.Timestamp.now(r.io, .awake).toNanoseconds(), 0));
+    }
+
     pub fn metrics(r: *const Renderer) ymui.Metrics {
         return ymui.Metrics.pixels(r.scale.logical, r.scale.ui).with_density(r.scale.density);
     }
@@ -543,6 +552,33 @@ pub const Renderer = struct {
         return r.measure_cache.measure(&r.measure_state, &r.fonts, kind, text, r.scale).size;
     }
 
+    pub fn fit_from(
+        r: *Renderer,
+        kind: ymui.metrics.LabelType,
+        text: []const u8,
+        from_byte: usize,
+        max_width: f32,
+    ) ymui.context.FitResult {
+        const start = r.zone_start();
+        if (start != null) {
+            r.sample.measure_calls += 1;
+        }
+        defer r.zone_end(.measure, start);
+        const result = r.para_cache.fit_from(
+            &r.measure_state,
+            &r.fonts,
+            kind,
+            text,
+            from_byte,
+            max_width,
+            r.scale,
+        );
+        if (start != null and result.outcome != .hit) {
+            r.sample.measure_bytes += text.len;
+        }
+        return result.fit;
+    }
+
     /// A change of the density, the ui scale or the fonts since the last frame starts a new
     /// measure generation.
     pub fn measure_generation(r: *const Renderer) u32 {
@@ -552,7 +588,10 @@ pub const Renderer = struct {
     pub fn begin_frame(r: *Renderer) error{}!void {
         const before = r.measure_state.generation;
         r.measure_state.update(&r.fonts, r.scale);
-        if (r.measure_state.generation != before) r.placed_runs.clear();
+        if (r.measure_state.generation != before) {
+            r.placed_runs.clear();
+            r.para_cache.clear();
+        }
     }
 
     /// Keep the id in the view model and pass it to ymui; the encoded data stays here.

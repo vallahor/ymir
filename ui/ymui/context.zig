@@ -79,12 +79,26 @@ pub const Options = struct {
 /// Cap band in logical pixels relative to the top of the supplied line slot.
 pub const InkBand = struct { top: f32, bottom: f32 };
 
+/// The longest whole-codepoint prefix from a byte offset that fits within a width budget.
+pub const FitResult = struct {
+    len: usize,
+    width: f32,
+};
+
 /// The renderer's text measure in the frame's unit. It is the Clay measure callback, so the
 /// context holds it from `begin` to `end` only.
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
     cap_function: ?*const fn (*anyopaque, metrics_file.LabelType, Rect) ?InkBand = null,
     label_function: ?*const fn (*anyopaque, metrics_file.LabelType, []const u8) Size = null,
+    fit_from_function: ?*const fn (
+        *anyopaque,
+        metrics_file.LabelType,
+        []const u8,
+        usize,
+        f32,
+    ) FitResult = null,
+    now_ns_function: ?*const fn (*anyopaque) u64 = null,
     renderer: *anyopaque,
     /// Changes when the measure of a text changes (a new density, ui scale or font): a cache
     /// of measured text keys on it with the width.
@@ -93,6 +107,22 @@ pub const MeasureText = struct {
     pub fn label(measure: MeasureText, kind: metrics_file.LabelType, bytes: []const u8) Size {
         if (measure.label_function) |call| return call(measure.renderer, kind, bytes);
         return measure.function(measure.renderer, kind.role, bytes);
+    }
+
+    pub fn fit_from(
+        measure: MeasureText,
+        kind: metrics_file.LabelType,
+        bytes: []const u8,
+        from_byte: usize,
+        max_width: f32,
+    ) ?FitResult {
+        const call = measure.fit_from_function orelse return null;
+        return call(measure.renderer, kind, bytes, from_byte, max_width);
+    }
+
+    pub fn now_ns(measure: MeasureText) ?u64 {
+        const call = measure.now_ns_function orelse return null;
+        return call(measure.renderer);
     }
 
     /// The measure of a renderer type with `fn measure_text(*R, TextRole, []const u8) Size`,
@@ -112,6 +142,20 @@ pub const MeasureText = struct {
                 const typed: *R = @ptrCast(@alignCast(opaque_renderer));
                 return typed.measure_label(kind, bytes);
             }
+            fn fit_from_call(
+                opaque_renderer: *anyopaque,
+                kind: metrics_file.LabelType,
+                bytes: []const u8,
+                from_byte: usize,
+                max_width: f32,
+            ) FitResult {
+                const typed: *R = @ptrCast(@alignCast(opaque_renderer));
+                return typed.fit_from(kind, bytes, from_byte, max_width);
+            }
+            fn now_ns_call(opaque_renderer: *anyopaque) u64 {
+                const typed: *R = @ptrCast(@alignCast(opaque_renderer));
+                return typed.now_ns();
+            }
             fn measure(opaque_renderer: *anyopaque, role: TextRole, text: []const u8) Size {
                 const typed: *R = @ptrCast(@alignCast(opaque_renderer));
                 return typed.measure_text(role, text);
@@ -123,6 +167,8 @@ pub const MeasureText = struct {
             .function = Adapter.measure,
             .cap_function = if (@hasDecl(R, "cap_ink")) Adapter.cap else null,
             .label_function = if (@hasDecl(R, "measure_label")) Adapter.label else null,
+            .fit_from_function = if (@hasDecl(R, "fit_from")) Adapter.fit_from_call else null,
+            .now_ns_function = if (@hasDecl(R, "now_ns")) Adapter.now_ns_call else null,
             .renderer = renderer,
             .generation = generation,
         };
@@ -1158,6 +1204,13 @@ pub const Context = struct {
     pub fn redo_frame(ctx: *Context, src: SourceLocation) void {
         ctx.redo = true;
         ctx.refresh(src);
+    }
+
+    /// The renderer's monotonic clock in nanoseconds when available; null in deterministic test
+    /// renderers that supply no sub-millisecond clock.
+    pub fn now_ns(ctx: *const Context) ?u64 {
+        const measure = ctx.measure orelse return null;
+        return measure.now_ns();
     }
 
     /// Asks for a frame at `time_ms` on the renderer's clock (G5).

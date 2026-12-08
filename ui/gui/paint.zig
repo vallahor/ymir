@@ -185,6 +185,81 @@ pub fn measure_label(
     };
 }
 
+/// Shapes `text` once for `kind` at `scale`, filling `xs_out[i]` with the cumulative logical width
+/// after byte `i` (`xs_out.len == text.len`). Invisible codepoints hold the prior pen; multi-byte
+/// UTF-8 scalars and joined emoji sequences advance to the post-glyph pen across their span so
+/// callers never split inside a grapheme.
+pub fn shape_advances(
+    fonts: *const font.Fonts,
+    kind: ymui.metrics.LabelType,
+    text: []const u8,
+    scale: Scale,
+    xs_out: []f32,
+) void {
+    assert(xs_out.len == text.len);
+    if (text.len == 0) return;
+    const sized = fonts.label_font(kind, scale.ui, scale.density);
+    var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
+    var filled: usize = 0;
+    var prev_w: f32 = 0;
+    while (run.index < text.len) {
+        while (run.index < text.len) {
+            const cp, const step = font.decode(text[run.index..]);
+            if (!font.is_invisible(cp)) break;
+            const inv_end = run.index + step;
+            @memset(xs_out[filled..inv_end], prev_w);
+            filled = inv_end;
+            run.index = inv_end;
+            run.previous_scalar = null;
+        }
+        if (run.index >= text.len) break;
+        run.count = 0;
+        if (run.next() == null) break;
+        const next_w = run.pen / scale.density;
+        @memset(xs_out[filled..run.index], next_w);
+        filled = run.index;
+        prev_w = next_w;
+    }
+    if (filled < text.len) {
+        @memset(xs_out[filled..text.len], prev_w);
+    }
+}
+
+/// Longest whole-codepoint prefix of `text[from_byte..]` whose logical width is at most
+/// `max_width`, shaped directly without touching the paragraph cache.
+pub fn fit_from_uncached(
+    fonts: *const font.Fonts,
+    kind: ymui.metrics.LabelType,
+    text: []const u8,
+    from_byte: usize,
+    max_width: f32,
+    scale: Scale,
+) ymui.context.FitResult {
+    if (from_byte >= text.len or max_width < 0) return .{ .len = 0, .width = 0 };
+    const slice = text[from_byte..];
+    const sized = fonts.label_font(kind, scale.ui, scale.density);
+    var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = slice };
+    var best_len: usize = 0;
+    var best_w: f32 = 0;
+    while (run.index < slice.len) {
+        while (run.index < slice.len) {
+            const cp, const step = font.decode(slice[run.index..]);
+            if (!font.is_invisible(cp)) break;
+            run.index += step;
+            run.previous_scalar = null;
+            best_len = run.index;
+        }
+        if (run.index >= slice.len) break;
+        run.count = 0;
+        if (run.next() == null) break;
+        const next_w = run.pen / scale.density;
+        if (next_w > max_width) break;
+        best_len = run.index;
+        best_w = next_w;
+    }
+    return .{ .len = best_len, .width = best_w };
+}
+
 /// What the text measure depends on besides the text and its role: the font of each role, the
 /// font families and the scales. `generation` changes when one of them changes, so a cache of
 /// measured text (the timeline's wrapped lines) lays out again at the same width, and the placed
