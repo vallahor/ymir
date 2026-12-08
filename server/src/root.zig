@@ -344,6 +344,7 @@ test {
     _ = runner.agent;
     _ = runner.folders;
     _ = runner.process;
+    _ = @import("runner/process_test.zig");
     _ = runner.coordination;
     _ = runner.message_log;
     _ = runner.session_catalog;
