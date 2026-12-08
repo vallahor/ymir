@@ -5,6 +5,7 @@ const Tree = @import("tree.zig").Tree;
 const Entry = @import("tree.zig").Entry;
 const Options = @import("inventory_controls.zig").Options;
 const pages = @import("inventory_page.zig");
+const missing_hint = @import("missing_hint.zig");
 const Rules = @import("inventory_rules.zig");
 const confine = @import("../search/confine.zig");
 const EXTERNAL_BYTES = 2048;
@@ -19,11 +20,9 @@ pub fn page(
     entries_max: u32,
     budget: u32,
 ) Allocator.Error!Outcome {
-    const kind = tree.kind(root) orelse return .{ .failure = try arena.print(
-        "scout needs an existing non-symlink file or " ++
-            "directory: {s}",
-        .{entered},
-    ) };
+    const kind = tree.kind(root) orelse return .{
+        .failure = try missing_hint.message(arena, tree, root, entered),
+    };
     var rows: std.ArrayList(pages.Item) = .empty;
     var rules: Rules = .{ .source_left = Rules.FILE_MAX };
     var cut = false;

@@ -15,6 +15,8 @@ const Finder = @import("finder.zig");
 const line_finder = @import("line_finder.zig");
 const Store = @import("store.zig");
 const Ignore = @import("../search/ignore.zig");
+const context_budget = @import("../codemode/context_budget.zig");
+const missing_hint = @import("missing_hint.zig");
 
 const Op = packet_module.Op;
 const Packet = packet_module.Packet;
@@ -48,6 +50,12 @@ const EXCERPT_BYTES_MAX: u32 = 480;
 const BINARY_PROBE_BYTES: u32 = 8000;
 /// The rendered bytes of one packet at most.
 pub const PACKET_BYTES_MAX: u32 = 24 * 1024;
+/// Default per-file syntax parse cap for unscaled directory scans (scales via `ContextBudget`).
+pub const FILE_BYTES_MAX: u32 = 256 * 1024;
+/// Default per-file syntax parse cap when a query explicitly targets a single file path.
+pub const EXPLICIT_FILE_BYTES_MAX: u32 = 1024 * 1024;
+/// Default byte budget for scanning size-skipped files during occurrences queries.
+pub const SCAN_BYTES_MAX: u32 = 64 * 1024 * 1024;
 
 pub const Bounds = struct {
     /// Directory entries a call lists at most.
@@ -55,12 +63,42 @@ pub const Bounds = struct {
     /// Source bytes a call loads at most.
     source_bytes_max: u32 = 16 * 1024 * 1024,
     /// A larger file is listed; syntax queries skip it, occurrences scans under `scan_bytes_max`.
-    file_bytes_max: u32 = 256 * 1024,
+    file_bytes_max: u32 = FILE_BYTES_MAX,
+    /// Per-file syntax cap for explicit single-file targets (`0` = auto: `EXPLICIT_FILE_BYTES_MAX`
+    /// unless file/scan bounds were explicitly tightened below defaults).
+    explicit_file_bytes_max: u32 = 0,
     /// Bytes an occurrences query scans across size-skipped files at most.
-    scan_bytes_max: u32 = 64 * 1024 * 1024,
+    scan_bytes_max: u32 = SCAN_BYTES_MAX,
     /// Files a call parses for definitions at most.
     parses_max: u32 = 64,
     packet_bytes_max: u32 = PACKET_BYTES_MAX,
+
+    /// Builds context-window-scaled scout bounds from `budget`.
+    pub fn for_budget(budget: context_budget.ContextBudget) Bounds {
+        return .{
+            .source_bytes_max = budget.scout_source_bytes_max,
+            .file_bytes_max = budget.scout_file_bytes_max,
+            .explicit_file_bytes_max = budget.scout_explicit_file_bytes_max,
+            .packet_bytes_max = budget.scout_packet_bytes_max,
+        };
+    }
+
+    /// Builds context-window-scaled scout bounds for `context_window` tokens.
+    pub fn for_window(context_window: u64) Bounds {
+        return for_budget(context_budget.ContextBudget.for_window(context_window));
+    }
+
+    /// Effective per-file read/parse cap for either a directory scan or an explicit file target.
+    pub fn file_limit(self: Bounds, explicit_file: bool) u32 {
+        if (!explicit_file) return self.file_bytes_max;
+        if (self.explicit_file_bytes_max > 0) {
+            return @max(self.file_bytes_max, self.explicit_file_bytes_max);
+        }
+        if (self.file_bytes_max < FILE_BYTES_MAX or self.scan_bytes_max < SCAN_BYTES_MAX) {
+            return self.file_bytes_max;
+        }
+        return @max(self.file_bytes_max, EXPLICIT_FILE_BYTES_MAX);
+    }
 };
 
 /// The semantic seam of scout: the definition or the references a language server resolves for
@@ -907,12 +945,20 @@ fn needed(queries: []const Query, path: []const u8) bool {
 
 const Loaded = enum { retain, generated };
 
-fn load(scan: *Scan, source: *Source) Allocator.Error!Loaded {
+fn is_explicit_target(queries: []const Query, path: []const u8) bool {
+    for (queries) |q| {
+        if (q.path.len > 0 and std.mem.eql(u8, q.path, path)) return true;
+    }
+    return false;
+}
+
+fn load(scan: *Scan, source: *Source, explicit_file: bool) Allocator.Error!Loaded {
     if (scan.stopped()) {
         scan.mark_partial();
         return .retain;
     }
-    const bytes_max = @min(scan.bounds.file_bytes_max, scan.source_left);
+    const per_file_cap = scan.bounds.file_limit(source.alone or explicit_file);
+    const bytes_max = @min(per_file_cap, scan.source_left);
     const read = try scan.tree.read(scan.arena, source.path, bytes_max);
     if (read.too_big) {
         source.source_limit = true;
@@ -959,7 +1005,7 @@ fn collect(
                 .alone = true,
             };
             if (needed(queries, root)) {
-                if (try load(scan, &source) == .generated) continue;
+                if (try load(scan, &source, true) == .generated) continue;
             }
             try sources.append(scan.arena, source);
             continue;
@@ -977,7 +1023,8 @@ fn collect(
                     .alone = false,
                 };
                 if (node.kind == .file and needed(queries, node.path)) {
-                    if (try load(scan, &source) == .generated) continue;
+                    const explicit = is_explicit_target(queries, node.path);
+                    if (try load(scan, &source, explicit) == .generated) continue;
                 }
                 try sources.append(scan.arena, source);
             }
@@ -2146,7 +2193,7 @@ pub fn run(
     for (request.roots) |root| {
         if ((try tree.denied(arena, root)).len != 0) continue;
         if (tree.kind(root) == null) return .{
-            .failure = "scout needs an existing non-symlink file or directory",
+            .failure = try missing_hint.message(arena, tree, root, ""),
         };
     }
     // When every independent query names a path, unrelated parts of the roots are not walked.
@@ -2274,7 +2321,7 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
         .packet = packet,
         .sources = sources,
         .tree = scan.tree,
-        .file_bytes_max = scan.bounds.file_bytes_max,
+        .file_bytes_max = scan.bounds.file_limit(true),
     };
 }
 
@@ -2890,7 +2937,7 @@ test "reference scout query load: growth after stat" {
                 .root = ".",
                 .alone = false,
             };
-            try testing.expectEqual(.retain, try load(&scan, &source));
+            try testing.expectEqual(.retain, try load(&scan, &source, false));
             const fits = index < @divExact(files, 2);
             try testing.expectEqual(fits, source.measured);
             try testing.expectEqual(!fits, source.source_limit);
@@ -2975,7 +3022,7 @@ test "reference scout query load: stopped reads do not open files" {
                 .root = ".",
                 .alone = false,
             };
-            try testing.expectEqual(.retain, try load(&scan, &source));
+            try testing.expectEqual(.retain, try load(&scan, &source, false));
             try testing.expect(!source.measured);
             try testing.expect(!source.source_limit);
             try testing.expectEqualStrings("", source.data);

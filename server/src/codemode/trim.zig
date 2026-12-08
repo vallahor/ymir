@@ -7,6 +7,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+pub const context_budget = @import("context_budget.zig");
+pub const ContextBudget = context_budget.ContextBudget;
+pub const PayloadKind = context_budget.PayloadKind;
 
 /// What the cut value was.
 pub const TruncatedKind = enum { array, object, string, text };
@@ -42,6 +45,96 @@ pub const Budget = struct {
     /// The lines (a line feed starts the next); compact JSON is one line.
     lines: usize = std.math.maxInt(usize),
 };
+
+/// Returns the context-window-scaled inline budget for `kind` (`.raw` is tighter than `.code`).
+pub fn budget_for_window(context_window: u64, kind: PayloadKind) Budget {
+    return .{ .bytes = ContextBudget.for_window(context_window).inline_bytes(kind) };
+}
+
+/// Fits `input` to the context-window-scaled budget for `kind`.
+/// Structured/JSON payloads keep whole items in a valid envelope; plain text / raw shell logs
+/// keep a UTF-8 prefix (preferring a line break) with explicit remaining-byte guidance.
+pub fn fit_for_window(
+    arena: Allocator,
+    input: []const u8,
+    context_window: u64,
+    kind: PayloadKind,
+    spill_path: []const u8,
+) Allocator.Error!Trimmed {
+    const budget = budget_for_window(context_window, kind);
+    if (input.len <= budget.bytes and line_count(input) <= budget.lines) return .{ .whole = input };
+    if (kind == .code and maybe_json(input)) {
+        if (try fit_json(arena, input, budget, spill_path)) |trimmed| return trimmed;
+    }
+    return fit_plain(arena, input, budget.bytes, kind, spill_path);
+}
+
+fn fit_plain(
+    arena: Allocator,
+    input: []const u8,
+    max_bytes: usize,
+    kind: PayloadKind,
+    spill_path: []const u8,
+) Allocator.Error!Trimmed {
+    if (input.len <= max_bytes) return .{ .whole = input };
+    const clean = try valid_utf8(arena, input);
+    const label = switch (kind) {
+        .code => "output",
+        .raw => "raw output",
+    };
+    const tail = if (spill_path.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
+                "full output saved to {s}]\n",
+            .{ label, max_bytes, input.len, input.len -| max_bytes, spill_path },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining)]\n",
+            .{ label, max_bytes, input.len, input.len -| max_bytes },
+        );
+    const room = max_bytes -| tail.len;
+    var end = char_floor(clean, room);
+    // Prefer cutting on a newline when it preserves most of the allowed slice.
+    if (end > 0 and end < clean.len) {
+        if (std.mem.findScalarLast(u8, clean[0..end], '\n')) |nl| {
+            if (nl >= end / 2) end = nl;
+        }
+    }
+    const kept = clean[0..end];
+    const remaining = input.len -| kept.len;
+    const notice = if (spill_path.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
+                "full output saved to {s}]\n",
+            .{ label, kept.len, input.len, remaining, spill_path },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining)]\n",
+            .{ label, kept.len, input.len, remaining },
+        );
+    const final_keep = if (kept.len + notice.len <= max_bytes)
+        kept
+    else
+        clean[0..char_floor(clean, max_bytes -| notice.len)];
+    const rendered = try std.fmt.allocPrint(arena, "{s}{s}", .{ final_keep, notice });
+    return .{ .cut = .{
+        .envelope = .{
+            .kind = .text,
+            .returned_bytes = final_keep.len,
+            .total_bytes = input.len,
+            .returned_items = final_keep.len,
+            .total_items = input.len,
+            .note = notice,
+        },
+        .json = rendered,
+    } };
+}
 
 pub const Trimmed = union(enum) {
     /// The input fits: the input itself, or its compact JSON form when only that fits.
@@ -370,4 +463,8 @@ fn valid_utf8(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
         }
     }
     return out.items;
+}
+
+comptime {
+    _ = context_budget;
 }

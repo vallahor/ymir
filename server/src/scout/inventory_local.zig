@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const pages = @import("inventory_page.zig");
 const external = @import("inventory_external.zig");
+const missing_hint = @import("missing_hint.zig");
 const Rules = @import("inventory_rules.zig");
 const Context = @import("followup.zig").Context;
 const Entry = @import("tree.zig").Entry;
@@ -67,11 +68,9 @@ pub fn page(
     sources: *Sources,
     enrich: bool,
 ) Allocator.Error!external.Outcome {
-    const kind = ctx.tree.kind(path) orelse return .{ .failure = try arena.print(
-        "scout needs an existing non-symlink file or " ++
-            "directory: {s}",
-        .{entered},
-    ) };
+    const kind = ctx.tree.kind(path) orelse return .{
+        .failure = try missing_hint.message(arena, ctx.tree, path, entered),
+    };
     const reserved: u32 = 2 * (256 * 1024 + 1) + 3 * (64 * 1024 + 1);
     const budget = ctx.bounds.source_bytes_max;
     const initial = if (enrich) budget -| reserved else budget;
@@ -319,7 +318,11 @@ fn file(
     }
     const size = external.size(ctx.tree, path);
     row.bytes = size orelse 0;
-    const max = @min(ctx.bounds.file_bytes_max, s.rules.source_left -| 1);
+    const file_cap = if (ctx.bounds.explicit_file_bytes_max > 0)
+        ctx.bounds.file_limit(true)
+    else
+        ctx.bounds.file_bytes_max;
+    const max = @min(file_cap, s.rules.source_left -| 1);
     const body = if (s.rules.source_left > 0 and row.bytes <= max)
         try ctx.tree.read(arena, path, max)
     else

@@ -18,7 +18,10 @@ serial: u32 = 0,
 slots: [RESULTS_MAX]Slot,
 
 /// The results a store keeps; a new one takes a free slot, else the oldest.
-pub const RESULTS_MAX: u32 = 16;
+pub const RESULTS_MAX: u32 = 64;
+/// Minimum slots kept available for plain recallable evidence so retained target records cannot
+/// starve newly printed `Evidence sN-xx` ids down to a single slot.
+pub const EVIDENCE_RESERVE: u32 = 16;
 /// How long a stored result can be recalled.
 pub const TTL_MS: i64 = 2 * 60 * 60 * 1000;
 pub const REGISTRY_TTL_MS: i64 = 15 * 60 * 1000;
@@ -148,7 +151,7 @@ pub fn put(
         }
     }
     store.expire(now_ms);
-    const slot = store.victim();
+    const slot = store.victim(now_ms);
     _ = slot.memory.reset(.retain_capacity);
     const memory = slot.memory.allocator();
     store.serial += 1;
@@ -391,6 +394,8 @@ pub fn put_evidence(
     record: Record,
     now_ms: i64,
 ) Allocator.Error!?[]const u8 {
+    // Never emit a recall id when there is no recallable text (Store.get skips text.len == 0).
+    if (record.text.len == 0) return null;
     if (!valid_citations(record.files)) return null;
     if (record.result_id.len > 0) {
         if (store.by_handle(record.result_id, now_ms)) |slot| {
@@ -412,6 +417,7 @@ pub fn put_evidence(
                 slot.record.request_json = request_json;
                 slot.record.scope = scope;
                 slot.record.text = text;
+                slot.record.at_ms = now_ms;
                 return short;
             }
         }
@@ -507,21 +513,36 @@ fn expire(store: *Store, now_ms: i64) void {
     }
 }
 
-/// A free slot, else the oldest.
-fn victim(store: *Store) *Slot {
-    var oldest: *Slot = &store.slots[0];
+/// A free slot, else the oldest of the lowest evictable rank.
+/// Once retained targets/investigations pass `REGISTRY_TTL_MS`, their priority drops to plain
+/// evidence (rank 1). Live target records (rank 2) also yield to oldest rank 2 when plain
+/// evidence slots are at or below `EVIDENCE_RESERVE`, preventing freshly printed `Evidence`
+/// ids from being evicted on the very next call.
+fn victim(store: *Store, now_ms: i64) *Slot {
+    var rank1_count: u32 = 0;
+    var oldest_by_rank: [3]?*Slot = .{ null, null, null };
     for (&store.slots) |*slot| {
         if (!slot.used) return slot;
-        const rank = victim_rank(&slot.record);
-        const old_rank = victim_rank(&oldest.record);
-        if (rank < old_rank or (rank == old_rank and slot.serial < oldest.serial)) oldest = slot;
+        const rank = victim_rank(&slot.record, now_ms);
+        if (rank == 1) rank1_count += 1;
+        const idx: usize = rank - 1;
+        if (oldest_by_rank[idx] == null or slot.serial < oldest_by_rank[idx].?.serial) {
+            oldest_by_rank[idx] = slot;
+        }
     }
-    return oldest;
+    if (rank1_count <= EVIDENCE_RESERVE) {
+        if (oldest_by_rank[1]) |slot| return slot;
+    }
+    for (oldest_by_rank) |maybe| {
+        if (maybe) |slot| return slot;
+    }
+    return &store.slots[0];
 }
 
-fn victim_rank(record: *const Record) u8 {
-    if (record.investigation != null) return 3;
-    if (record.targets.len > 0) return 2;
+fn victim_rank(record: *const Record, now_ms: i64) u8 {
+    const registry_live = now_ms - record.at_ms < REGISTRY_TTL_MS;
+    if (registry_live and record.investigation != null) return 3;
+    if (registry_live and record.targets.len > 0) return 2;
     return 1;
 }
 
@@ -690,7 +711,9 @@ test "scout store: a full store evicts the oldest retained result and refuses to
     }
     const old = try test_select(&store, arena, "s", "scout:f:1", "scout:f:1:t1", 60_000);
     try std.testing.expect(old == .expired);
-    const newest = try test_select(&store, arena, "s", "scout:n:15", "scout:n:15:t1", 60_000);
+    const newest_id = try arena.print("scout:n:{d}", .{RESULTS_MAX - 1});
+    const newest_target = try arena.print("{s}:t1", .{newest_id});
+    const newest = try test_select(&store, arena, "s", newest_id, newest_target, 60_000);
     try std.testing.expect(newest == .targets);
     var many: [TARGETS_MAX + 1]Target = undefined;
     for (&many) |*target| target.* = test_target("t", "a");

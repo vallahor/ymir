@@ -1304,7 +1304,8 @@ test "scout query: explicit file roots apply ignores and a missing root fails th
     , false);
     try testing.expect(missing.failed);
     try testing.expectEqualStrings(
-        "scout needs an existing non-symlink file or directory",
+        "scout needs an existing non-symlink file or directory\n" ++
+            "Nearest folder that exists: src. It has: omit.py.",
         missing.text,
     );
 }
@@ -4924,4 +4925,222 @@ test "scout render: semantic root seed and page" {
         }
         try testing.expect(found);
     }
+}
+
+test "scout query: explicit large zig file definition/body succeeds without source size bound" {
+    const context_budget = @import("../codemode/context_budget.zig");
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Build a ~620 KiB .zig file (exceeds old 256 KiB cap and default 512 KiB directory cap,
+    // verifying explicit single-file targets parse cleanly up to 1 MiB+ without source_size stop).
+    var buf: std.ArrayList(u8) = .empty;
+    const filler = "// padding line for large zig file syntax parse test 0123456789abcdef\n";
+    while (buf.items.len < 620 * 1024) {
+        try buf.appendSlice(arena, filler);
+    }
+    try buf.appendSlice(arena,
+        \\pub const filler_end: u32 = 0;
+        \\
+        \\pub fn handle_large_target(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\
+    );
+    const files = [_]File{
+        .{ .path = "server/src/runner/runner.zig", .data = buf.items },
+    };
+
+    const out = try run(
+        arena,
+        &files,
+        "{\"path\":\"server/src/runner/runner.zig\",\"view\":\"full\",\"queries\":[" ++
+            "{\"id\":\"d\",\"op\":\"definition\",\"symbol\":\"handle_large_target\"}," ++
+            "{\"id\":\"b\",\"op\":\"body\",\"from\":\"d\"}]}",
+        .{},
+    );
+    try testing.expect(!out.result.packet.partial);
+    const def_q = out.result.packet.queries.items[0];
+    const body_q = out.result.packet.queries.items[1];
+    try testing.expect(!def_q.stop.source_size);
+    try testing.expect(!body_q.stop.source_size);
+    try testing.expectEqual(packet_module.Status.ok, def_q.status);
+    try testing.expectEqual(packet_module.Status.ok, body_q.status);
+    try expect_contains(out.text, "handle_large_target");
+    try expect_contains(out.text, "return x + 1;");
+
+    // Verify WindowGuard scales scout bounds dynamically (e.g. 1M context -> 1 MiB dir cap).
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const guard = context_budget.WindowGuard.enter(1_048_576);
+    defer guard.exit();
+    const dir_res = try fixture.scout.call(
+        arena,
+        "{\"path\":\"server/src/runner\",\"view\":\"full\",\"queries\":[" ++
+            "{\"id\":\"d\",\"op\":\"definition\",\"symbol\":\"handle_large_target\"}]}",
+        false,
+    );
+    try testing.expect(!dir_res.failed);
+    try expect_contains(dir_res.text, "handle_large_target");
+    try expect_absent(dir_res.text, "source size bound");
+}
+
+test "scout store: keeps up to 64 results and emitted Evidence ids recall and clone" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // (a) Store retains > 16 results (up to RESULTS_MAX = 64).
+    try testing.expectEqual(@as(u32, 64), Store.RESULTS_MAX);
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+
+    var ids: std.ArrayList([]const u8) = .empty;
+    for (0..32) |_| {
+        const res = try fixture.scout.call(
+            arena,
+            \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"twice"}]}
+        ,
+            false,
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.startsWith(u8, res.text, "Evidence "));
+        const rest = res.text["Evidence ".len..];
+        const end = std.mem.findScalar(u8, rest, ' ').?;
+        try ids.append(arena, try arena.dupe(u8, rest[0..end]));
+    }
+    // The earliest result (> 16 turns ago) is still recallable and cloneable.
+    for ([_]usize{ 0, 15, 31 }) |idx| {
+        const id = ids.items[idx];
+        const recalled = try fixture.scout.call(
+            arena,
+            try arena.print("{{\"recall\":\"{s}\"}}", .{id}),
+            false,
+        );
+        try testing.expect(!recalled.failed);
+        try expect_contains(recalled.text, "recalled, not rerun");
+
+        const got = try fixture.store.get(arena, fixture.scout.session, id, fixture.scout.now_ms());
+        try testing.expectEqual(Store.Why.found, got.why);
+        var cloned: std.Io.Writer.Allocating = .init(arena);
+        try fixture.scout.receive_clone(&cloned.writer, arena, got.record, null);
+        try expect_contains(cloned.written(), "clone of parent");
+    }
+
+    // (b) Heavy symbol/target traffic cannot evict freshly printed plain Evidence ids.
+    var heavy: Fixture = undefined;
+    heavy.init(&FILES);
+    defer heavy.deinit();
+    for (0..55) |_| {
+        const sym = try heavy.scout.call(
+            arena,
+            \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"twice"}]}
+        ,
+            false,
+        );
+        try testing.expect(!sym.failed);
+    }
+    var plain_ids: [8][]const u8 = undefined;
+    for (&plain_ids) |*slot| {
+        const occ = try heavy.scout.call(
+            arena,
+            \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"twice"}]}
+        ,
+            false,
+        );
+        try testing.expect(!occ.failed);
+        try testing.expect(std.mem.startsWith(u8, occ.text, "Evidence "));
+        const rest = occ.text["Evidence ".len..];
+        const end = std.mem.findScalar(u8, rest, ' ').?;
+        slot.* = try arena.dupe(u8, rest[0..end]);
+    }
+    for (plain_ids) |id| {
+        const got = try heavy.store.get(arena, heavy.scout.session, id, heavy.scout.now_ms());
+        try testing.expectEqual(Store.Why.found, got.why);
+    }
+
+    // (c) Oversized output that cannot fit recall framing never emits a bogus Evidence/recall id.
+    var tight: Fixture = undefined;
+    tight.init(&FILES);
+    defer tight.deinit();
+    const baseline = try tight.scout.call(
+        arena,
+        \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"twice"}]}
+    ,
+        false,
+    );
+    try testing.expect(!baseline.failed);
+    const nl = std.mem.findScalar(u8, baseline.text, '\n').?;
+    const rows_len = baseline.text.len - (nl + 1);
+    tight.scout.bounds.packet_bytes_max = @intCast(rows_len + 200);
+    const tight_res = try tight.scout.call(
+        arena,
+        \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"twice"}]}
+    ,
+        false,
+    );
+    try testing.expect(!tight_res.failed);
+    try expect_absent(tight_res.text, "Evidence ");
+    try expect_absent(tight_res.text, "recall:");
+}
+
+test "scout tool: missing path error suggests close names from nearest existing folder" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{ .path = "ui/app/diff_bar.zig", .data = "pub const a = 1;\n" },
+        .{ .path = "ui/app/diff_view.zig", .data = "pub const b = 2;\n" },
+        .{ .path = "ui/app/toolbar.zig", .data = "pub const c = 3;\n" },
+        .{ .path = "ui/app/unrelated.zig", .data = "pub const d = 4;\n" },
+        .{ .path = "ui/app/.hidden_diff.zig", .data = "pub const e = 5;\n" },
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+
+    // Query route missing file suggests close names in ui/app and hides dot-files.
+    const missing_query = try fixture.scout.call(
+        arena,
+        \\{"path":"ui/app/diff_toolbar.zig","queries":[{"id":"s","op":"symbols"}]}
+    ,
+        false,
+    );
+    try testing.expect(missing_query.failed);
+    try expect_contains(
+        missing_query.text,
+        "scout needs an existing non-symlink file or directory",
+    );
+    try expect_contains(
+        missing_query.text,
+        "Nearest folder that exists: ui/app. Close names there:",
+    );
+    try expect_contains(missing_query.text, "diff_bar.zig");
+    try expect_contains(missing_query.text, "diff_view.zig");
+    try expect_contains(missing_query.text, "toolbar.zig");
+    try expect_absent(missing_query.text, ".hidden_diff.zig");
+
+    // Inventory route missing file also includes close names.
+    const missing_inv = try fixture.scout.call(
+        arena,
+        \\{"path":"ui/app/diff_toolbar.zig"}
+    ,
+        false,
+    );
+    try testing.expect(missing_inv.failed);
+    try expect_contains(missing_inv.text, "Nearest folder that exists: ui/app. Close names there:");
+    try expect_contains(missing_inv.text, "diff_bar.zig");
+
+    // Deeply nested non-existent path climbs to nearest existing parent directory.
+    const missing_deep = try fixture.scout.call(
+        arena,
+        \\{"path":"ui/app/ghost/sub/file.zig","queries":[{"id":"s","op":"symbols"}]}
+    ,
+        false,
+    );
+    try testing.expect(missing_deep.failed);
+    try expect_contains(missing_deep.text, "Nearest folder that exists: ui/app.");
 }

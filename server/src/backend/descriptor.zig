@@ -250,7 +250,9 @@ pub const Descriptor = struct {
     levers: Levers = .{},
     /// Maximum duration in ms for one MCP `tools/call` before clamping waits (`0` = unlimited).
     mcp_call_budget_ms: u32 = 0,
-    /// Maximum MCP tool result bytes before spilling full output to a file (`0` = unlimited).
+    /// Transport hard ceiling for MCP tool result bytes before spilling (`0` = spill disabled).
+    /// When `> 0`, the dynamic `ContextBudget` cap for the active model's `context_window` is
+    /// clamped to `@min(dynamic_cap, mcp_max_response_bytes)`.
     mcp_max_response_bytes: u32 = 0,
 };
 

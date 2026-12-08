@@ -1,0 +1,301 @@
+//! Dynamic tool output, MCP spill, and scout budgets scaled from the active model's
+//! `context_window`. Small-context models stay lean; large-context models receive substantially
+//! more inline code/structured output while keeping raw shell/log output tighter, subject to
+//! proven transport ceilings.
+
+const std = @import("std");
+const NestedOp = @import("NestedOp.zig");
+
+/// Closed context-window tier used to scale inline output, spill, and scout budgets.
+pub const ContextTier = enum(u8) {
+    /// Small context windows (`<= 64K` tokens).
+    compact,
+    /// Standard context windows (`65K..200K` tokens, also the fallback when window is unknown).
+    standard,
+    /// Large context windows (`201K..500K` tokens, e.g. 272K or 400K).
+    large,
+    /// Huge context windows (`> 500K` tokens, e.g. 1M).
+    huge,
+};
+
+/// Closed payload classification for inline output caps.
+pub const PayloadKind = enum(u8) {
+    /// Structured or code output (`read`, `scout`, `diff`, `grep`, JSON).
+    code,
+    /// Raw shell/log output (`bash`, `powershell`, command output) — capped tighter than `.code`.
+    raw,
+};
+
+/// Upper token bounds (inclusive) for each context tier.
+pub const COMPACT_WINDOW_MAX: u64 = 64 * 1024;
+pub const STANDARD_WINDOW_MAX: u64 = 200 * 1024;
+pub const LARGE_WINDOW_MAX: u64 = 500 * 1024;
+
+/// Context-window-scaled budgets for inline output, MCP spill thresholds, and scout bounds.
+pub const ContextBudget = struct {
+    tier: ContextTier,
+    /// Inline byte cap for structured/code output (`read`, `scout`, `diff`).
+    inline_code_bytes: u32,
+    /// Inline byte cap for raw bash/log output (strictly tighter than `inline_code_bytes`).
+    inline_raw_bytes: u32,
+    /// Dynamic MCP response spill threshold before clamping against any transport ceiling.
+    mcp_response_bytes: u32,
+    /// Rendered packet byte cap for `scout`.
+    scout_packet_bytes_max: u32,
+    /// Per-file syntax parse cap for directory scans in `scout`.
+    scout_file_bytes_max: u32,
+    /// Per-file syntax parse cap when `scout` targets an explicit file path.
+    scout_explicit_file_bytes_max: u32,
+    /// Total source bytes loaded in one `scout` call.
+    scout_source_bytes_max: u32,
+
+    /// Classifies `context_window` into a closed `ContextTier`. Unknown (`0`) uses `.standard`.
+    pub fn tier_for_window(context_window: u64) ContextTier {
+        if (context_window == 0) return .standard;
+        if (context_window <= COMPACT_WINDOW_MAX) return .compact;
+        if (context_window <= STANDARD_WINDOW_MAX) return .standard;
+        if (context_window <= LARGE_WINDOW_MAX) return .large;
+        return .huge;
+    }
+
+    /// Returns the monotonic budget table entry for `tier`.
+    pub fn for_tier(tier: ContextTier) ContextBudget {
+        return switch (tier) {
+            .compact => .{
+                .tier = .compact,
+                .inline_raw_bytes = 8 * 1024,
+                .inline_code_bytes = 12 * 1024,
+                .mcp_response_bytes = 12 * 1024,
+                .scout_packet_bytes_max = 16 * 1024,
+                .scout_file_bytes_max = 256 * 1024,
+                .scout_explicit_file_bytes_max = 512 * 1024,
+                .scout_source_bytes_max = 8 * 1024 * 1024,
+            },
+            .standard => .{
+                .tier = .standard,
+                .inline_raw_bytes = 12 * 1024,
+                .inline_code_bytes = 24 * 1024,
+                .mcp_response_bytes = 24 * 1024,
+                .scout_packet_bytes_max = 24 * 1024,
+                .scout_file_bytes_max = 512 * 1024,
+                .scout_explicit_file_bytes_max = 1024 * 1024,
+                .scout_source_bytes_max = 16 * 1024 * 1024,
+            },
+            .large => .{
+                .tier = .large,
+                .inline_raw_bytes = 16 * 1024,
+                .inline_code_bytes = 32 * 1024,
+                .mcp_response_bytes = 32 * 1024,
+                .scout_packet_bytes_max = 32 * 1024,
+                .scout_file_bytes_max = 768 * 1024,
+                .scout_explicit_file_bytes_max = 1536 * 1024,
+                .scout_source_bytes_max = 24 * 1024 * 1024,
+            },
+            .huge => .{
+                .tier = .huge,
+                .inline_raw_bytes = 16 * 1024,
+                .inline_code_bytes = 40 * 1024,
+                .mcp_response_bytes = 40 * 1024,
+                .scout_packet_bytes_max = 40 * 1024,
+                .scout_file_bytes_max = 1024 * 1024,
+                .scout_explicit_file_bytes_max = 2 * 1024 * 1024,
+                .scout_source_bytes_max = 32 * 1024 * 1024,
+            },
+        };
+    }
+
+    /// Computes the context-scaled budget for `context_window` tokens.
+    pub fn for_window(context_window: u64) ContextBudget {
+        return for_tier(tier_for_window(context_window));
+    }
+
+    /// Inline byte cap for `kind` (`.raw` is strictly tighter than `.code`).
+    pub fn inline_bytes(self: ContextBudget, kind: PayloadKind) u32 {
+        return switch (kind) {
+            .code => self.inline_code_bytes,
+            .raw => self.inline_raw_bytes,
+        };
+    }
+
+    /// MCP response spill cap for `kind`, clamped to `transport_max` when `transport_max > 0`.
+    pub fn clamped_mcp_response_bytes(
+        self: ContextBudget,
+        kind: PayloadKind,
+        transport_max: u32,
+    ) u32 {
+        const dynamic_cap = switch (kind) {
+            .code => self.mcp_response_bytes,
+            .raw => @min(self.inline_raw_bytes, self.mcp_response_bytes),
+        };
+        if (transport_max == 0) return dynamic_cap;
+        return @min(dynamic_cap, transport_max);
+    }
+};
+
+/// Classifies a codemode run's output using its closed `NestedOp.Tool` union.
+/// Returns `.raw` only when the run executed shell/test-runner commands without structured
+/// code/file/search/scout tools.
+pub fn classify_ops(ops: []const NestedOp) PayloadKind {
+    var saw_raw = false;
+    for (ops) |op| {
+        switch (op.tool) {
+            .builtin => |kind| switch (kind) {
+                .bash, .powershell => saw_raw = true,
+                .read, .grep, .find, .ls, .edit, .write => return .code,
+            },
+            .scout, .mcp => return .code,
+            .native => |kind| switch (kind) {
+                .test_run => saw_raw = true,
+                .lsp, .git_state, .skill, .checkpoint, .rewind => return .code,
+            },
+            .helper, .worker, .other => return .code,
+        }
+    }
+    return if (saw_raw) .raw else .code;
+}
+
+threadlocal var thread_context_window: u64 = 0;
+
+/// Scoped thread-local active model `context_window` propagated from backend drivers into
+/// codemode and scout without changing native call signatures.
+pub const WindowGuard = struct {
+    prev: u64,
+
+    pub fn enter(window: u64) WindowGuard {
+        const prev = thread_context_window;
+        thread_context_window = window;
+        return .{ .prev = prev };
+    }
+
+    pub fn exit(self: WindowGuard) void {
+        thread_context_window = self.prev;
+    }
+};
+
+/// Returns the thread-local active model `context_window` (`0` when none is scoped).
+pub fn active_window() u64 {
+    return thread_context_window;
+}
+
+/// Returns the active thread-local `ContextBudget`, or `null` when no window is scoped.
+pub fn active() ?ContextBudget {
+    const window = thread_context_window;
+    if (window == 0) return null;
+    return ContextBudget.for_window(window);
+}
+
+const testing = std.testing;
+
+test "codemode context_budget: tiers, monotonicity, raw < code, and transport clamping" {
+    const compact = ContextBudget.for_window(32_768);
+    const compact_edge = ContextBudget.for_window(65_536);
+    const standard_default = ContextBudget.for_window(0);
+    const standard_128k = ContextBudget.for_window(128_000);
+    const standard_200k = ContextBudget.for_window(200_000);
+    const large_400k = ContextBudget.for_window(400_000);
+    const huge_1m = ContextBudget.for_window(1_048_576);
+
+    try testing.expectEqual(ContextTier.compact, compact.tier);
+    try testing.expectEqual(ContextTier.compact, compact_edge.tier);
+    try testing.expectEqual(ContextTier.standard, standard_default.tier);
+    try testing.expectEqual(ContextTier.standard, standard_128k.tier);
+    try testing.expectEqual(ContextTier.standard, standard_200k.tier);
+    try testing.expectEqual(ContextTier.large, large_400k.tier);
+    try testing.expectEqual(ContextTier.huge, huge_1m.tier);
+
+    const ordered = [_]ContextBudget{ compact, standard_200k, large_400k, huge_1m };
+    for (ordered) |b| {
+        // Raw bash/log output is always strictly tighter than code/structured output.
+        try testing.expect(b.inline_raw_bytes < b.inline_code_bytes);
+        try testing.expectEqual(b.inline_code_bytes, b.inline_bytes(.code));
+        try testing.expectEqual(b.inline_raw_bytes, b.inline_bytes(.raw));
+        try testing.expect(b.scout_explicit_file_bytes_max >= b.scout_file_bytes_max);
+    }
+
+    // Every budget field is monotonic across compact -> standard -> large -> huge.
+    for (ordered[0 .. ordered.len - 1], ordered[1..]) |lo, hi| {
+        try testing.expect(lo.inline_raw_bytes <= hi.inline_raw_bytes);
+        try testing.expect(lo.inline_code_bytes < hi.inline_code_bytes);
+        try testing.expect(lo.mcp_response_bytes < hi.mcp_response_bytes);
+        try testing.expect(lo.scout_packet_bytes_max < hi.scout_packet_bytes_max);
+        try testing.expect(lo.scout_file_bytes_max < hi.scout_file_bytes_max);
+        try testing.expect(lo.scout_explicit_file_bytes_max < hi.scout_explicit_file_bytes_max);
+        try testing.expect(lo.scout_source_bytes_max < hi.scout_source_bytes_max);
+    }
+
+    // Transport ceiling clamping respects proven hard limits and leaves smaller caps intact.
+    try testing.expectEqual(
+        @as(u32, 40 * 1024),
+        huge_1m.clamped_mcp_response_bytes(.code, 64 * 1024),
+    );
+    try testing.expectEqual(
+        @as(u32, 16 * 1024),
+        huge_1m.clamped_mcp_response_bytes(.raw, 64 * 1024),
+    );
+    try testing.expectEqual(
+        @as(u32, 20 * 1024),
+        huge_1m.clamped_mcp_response_bytes(.code, 20 * 1024),
+    );
+    try testing.expectEqual(
+        @as(u32, 16 * 1024),
+        huge_1m.clamped_mcp_response_bytes(.raw, 20 * 1024),
+    );
+    try testing.expectEqual(
+        @as(u32, 10 * 1024),
+        compact.clamped_mcp_response_bytes(.code, 10 * 1024),
+    );
+    try testing.expectEqual(
+        @as(u32, 8 * 1024),
+        compact.clamped_mcp_response_bytes(.raw, 10 * 1024),
+    );
+    try testing.expectEqual(
+        @as(u32, 40 * 1024),
+        huge_1m.clamped_mcp_response_bytes(.code, 0),
+    );
+}
+
+test "codemode context_budget: WindowGuard nests cleanly and classify_ops separates raw bash" {
+    try testing.expectEqual(@as(u64, 0), active_window());
+    try testing.expectEqual(@as(?ContextBudget, null), active());
+    {
+        const outer = WindowGuard.enter(1_048_576);
+        defer outer.exit();
+        try testing.expectEqual(@as(u64, 1_048_576), active_window());
+        try testing.expectEqual(ContextTier.huge, active().?.tier);
+        {
+            const inner = WindowGuard.enter(32_768);
+            defer inner.exit();
+            try testing.expectEqual(ContextTier.compact, active().?.tier);
+        }
+        try testing.expectEqual(ContextTier.huge, active().?.tier);
+    }
+    try testing.expectEqual(@as(u64, 0), active_window());
+
+    const bash_only = [_]NestedOp{.{
+        .tool = .{ .builtin = .bash },
+        .outcome = .ok,
+        .duration_ms = 1,
+        .bytes_in = 10,
+        .bytes_out = 200,
+    }};
+    try testing.expectEqual(PayloadKind.raw, classify_ops(&bash_only));
+
+    const mixed = [_]NestedOp{
+        .{
+            .tool = .{ .builtin = .bash },
+            .outcome = .ok,
+            .duration_ms = 1,
+            .bytes_in = 10,
+            .bytes_out = 200,
+        },
+        .{
+            .tool = .scout,
+            .outcome = .ok,
+            .duration_ms = 1,
+            .bytes_in = 10,
+            .bytes_out = 200,
+        },
+    };
+    try testing.expectEqual(PayloadKind.code, classify_ops(&mixed));
+    try testing.expectEqual(PayloadKind.code, classify_ops(&.{}));
+}

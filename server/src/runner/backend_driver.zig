@@ -2258,6 +2258,25 @@ fn notify_wake(self: *BackendDriver) void {
 // L2 McpServer integration & Ymir Policy ApprovalWait
 // ---------------------------------------------------------------------------
 
+fn effective_context_window(self: *BackendDriver) u64 {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (self.stats_snapshot.context_window > 0) {
+        return @intCast(self.stats_snapshot.context_window);
+    }
+    return self.desc.window_default;
+}
+
+fn resolve_max_response_bytes_cb(
+    ctx: ?*anyopaque,
+    kind: codemode_module.PayloadKind,
+) u32 {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    if (self.desc.mcp_max_response_bytes == 0) return 0;
+    const budget = codemode_module.ContextBudget.for_window(self.effective_context_window());
+    return budget.clamped_mcp_response_bytes(kind, self.desc.mcp_max_response_bytes);
+}
+
 fn mcp_config(self: *BackendDriver) McpServer.Config {
     return .{
         .codemode_description = self.config.codemode_description,
@@ -2268,7 +2287,10 @@ fn mcp_config(self: *BackendDriver) McpServer.Config {
         .run_codemode = run_codemode_cb,
         .on_result = on_mcp_result_cb,
         .post_call_envelope = post_call_envelope_cb,
-        .max_response_bytes = self.desc.mcp_max_response_bytes,
+        .resolve_max_response_bytes = if (self.desc.mcp_max_response_bytes > 0)
+            resolve_max_response_bytes_cb
+        else
+            null,
         .spill_dir = self.spill_dir_buf.items,
     };
 }
@@ -2393,6 +2415,8 @@ fn run_codemode_cb(
     defer arena_state.deinit();
     const budget_guard = codemode_module.CallBudgetGuard.enter(self.desc.mcp_call_budget_ms);
     defer budget_guard.exit();
+    const window_guard = codemode_module.WindowGuard.enter(self.effective_context_window());
+    defer window_guard.exit();
     const res = tool.tools().run(arena_state.allocator(), .{
         .id = if (parent_call_id.len > 0) parent_call_id else "codemode",
         .name = codemode_tool_module.NAME,
@@ -2419,6 +2443,7 @@ fn run_codemode_cb(
     return .{
         .text = try gpa.dupe(u8, res.text),
         .is_error = res.is_error,
+        .payload_kind = codemode_module.context_budget.classify_ops(res.ops),
     };
 }
 

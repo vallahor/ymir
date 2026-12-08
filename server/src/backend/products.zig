@@ -212,7 +212,9 @@ pub const ANTIGRAVITY: Descriptor = .{
     .call_filters = &.{ .inline_python, .lua_hint },
     .max_children = descriptor.DEFAULT_MAX_CHILDREN,
     .mcp_call_budget_ms = 140_000,
-    .mcp_max_response_bytes = 7_500,
+    // Transport ceiling for ACP JSON-RPC framing (matches McpServer.IO_CHUNK_BYTES).
+    // Actual spill cap scales dynamically from active context_window via ContextBudget.
+    .mcp_max_response_bytes = 64 * 1024,
     .sandbox_trees = &.{
         "~/.config/antigravity-cli",
         "~/.local/share/antigravity-cli",

@@ -1408,7 +1408,8 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     };
 
     const HookCtx = struct {
-        big_output: bool = false,
+        output_bytes: usize = 0,
+        payload_kind: @import("../codemode/context_budget.zig").PayloadKind = .code,
 
         fn run(
             ctx: ?*anyopaque,
@@ -1419,10 +1420,14 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
             _: *const std.atomic.Value(bool),
         ) Allocator.Error!McpServer.CallResult {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.big_output) {
-                const buf = try alloc.alloc(u8, 12_000);
+            if (self.output_bytes > 0) {
+                const buf = try alloc.alloc(u8, self.output_bytes);
                 @memset(buf, 'x');
-                return .{ .text = buf, .is_error = false };
+                return .{
+                    .text = buf,
+                    .is_error = false,
+                    .payload_kind = self.payload_kind,
+                };
             }
             return .{ .text = try alloc.dupe(u8, "ok-result"), .is_error = false };
         }
@@ -1513,22 +1518,96 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     const flushed = fake_child.written.items[fake_child.written.items.len - 1];
     try testing.expect(std.mem.find(u8, flushed, "after last tool call") != null);
 
-    // P0.4: Oversized 12 KB ACP response spills to file and stays <= 7,500 B.
-    hook.big_output = true;
-    const big_resp = try send_mcp_request(
+    const ContextBudget = @import("../codemode/context_budget.zig").ContextBudget;
+    const huge_budget = ContextBudget.for_window(products.ANTIGRAVITY.window_default);
+    const huge_code_cap = huge_budget.clamped_mcp_response_bytes(
+        .code,
+        products.ANTIGRAVITY.mcp_max_response_bytes,
+    );
+    const huge_raw_cap = huge_budget.clamped_mcp_response_bytes(
+        .raw,
+        products.ANTIGRAVITY.mcp_max_response_bytes,
+    );
+
+    // 1M-context ANTIGRAVITY keeps 20 KB structured/code output inline without spilling.
+    hook.output_bytes = 20 * 1024;
+    hook.payload_kind = .code;
+    const inline_resp = try send_mcp_request(
         sock_path,
         "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"," ++
             "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 2\"}}}",
         gpa,
     );
+    defer gpa.free(inline_resp);
+    try testing.expect(std.mem.find(u8, inline_resp, "truncated for ACP") == null);
+    try testing.expect(std.mem.find(u8, inline_resp, "mcp-spill-") == null);
+
+    // Same 20 KB as raw bash/log output spills at the tighter inline_raw_bytes cap (16 KiB).
+    hook.payload_kind = .raw;
+    const raw_resp = try send_mcp_request(
+        sock_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 3\"}}}",
+        gpa,
+    );
+    defer gpa.free(raw_resp);
+    try testing.expect(std.mem.find(u8, raw_resp, "truncated for ACP") != null);
+    try testing.expect(std.mem.find(u8, raw_resp, "mcp-spill-") != null);
+    {
+        var parsed_raw = try std.json.parseFromSlice(std.json.Value, gpa, raw_resp, .{});
+        defer parsed_raw.deinit();
+        const raw_res = parsed_raw.value.object.get("result").?.object;
+        const raw_content = raw_res.get("content").?.array.items[0];
+        const raw_text = raw_content.object.get("text").?.string;
+        try testing.expect(raw_text.len <= huge_raw_cap);
+    }
+
+    // Oversized 48 KB code output spills to file and stays <= huge dynamic cap (40 KiB <= 64 KiB).
+    hook.output_bytes = 48 * 1024;
+    hook.payload_kind = .code;
+    const big_resp = try send_mcp_request(
+        sock_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 4\"}}}",
+        gpa,
+    );
     defer gpa.free(big_resp);
     try testing.expect(std.mem.find(u8, big_resp, "truncated for ACP") != null);
     try testing.expect(std.mem.find(u8, big_resp, "mcp-spill-") != null);
+    try testing.expect(std.mem.find(u8, big_resp, "remaining)") != null);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, big_resp, .{});
     defer parsed.deinit();
     const content = parsed.value.object.get("result").?.object.get("content").?.array.items[0];
     const text_val = content.object.get("text").?.string;
+    try testing.expect(text_val.len <= huge_code_cap);
     try testing.expect(text_val.len <= products.ANTIGRAVITY.mcp_max_response_bytes);
+
+    // Dynamic context window shrink (32K compact tier) tightens the spill cap to 12 KiB live.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":" ++
+            "{\"sessionId\":\"agy-piggy\",\"update\":" ++
+            "{\"sessionUpdate\":\"usage_update\",\"used\":4096,\"size\":32768}}}",
+    );
+    hook.output_bytes = 16 * 1024;
+    hook.payload_kind = .code;
+    const compact_resp = try send_mcp_request(
+        sock_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 5\"}}}",
+        gpa,
+    );
+    defer gpa.free(compact_resp);
+    try testing.expect(std.mem.find(u8, compact_resp, "truncated for ACP") != null);
+    var parsed_compact = try std.json.parseFromSlice(std.json.Value, gpa, compact_resp, .{});
+    defer parsed_compact.deinit();
+    const compact_res = parsed_compact.value.object.get("result").?.object;
+    const compact_content = compact_res.get("content").?.array.items[0];
+    const compact_text = compact_content.object.get("text").?.string;
+    const compact_cap = ContextBudget.for_window(32_768).clamped_mcp_response_bytes(
+        .code,
+        products.ANTIGRAVITY.mcp_max_response_bytes,
+    );
+    try testing.expect(compact_text.len <= compact_cap);
 }
 
 const UnifiedNativeFake = struct {

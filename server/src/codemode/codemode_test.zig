@@ -6364,3 +6364,49 @@ test "prerun: denied agent.summarize refuses before earlier tools.write executes
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.result.text, "deny spawn reviewer *") != null);
 }
+
+test "codemode trim: context_window scales inline budgets and separates raw bash from code" {
+    const trim = @import("trim.zig");
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // 20 KiB payload fits inline as `.code` on 1M context (40 KiB cap),
+    // but truncates on 32K compact (12 KiB) and as `.raw` bash on 1M context (16 KiB).
+    var lines: std.ArrayList(u8) = .empty;
+    while (lines.items.len < 20 * 1024) {
+        try lines.appendSlice(arena, "build step output line 0123456789abcdef0123456789abcdef\n");
+    }
+
+    const huge_budget = trim.ContextBudget.for_window(1_048_576);
+    const compact_budget = trim.ContextBudget.for_window(32_768);
+
+    const huge_code = try trim.fit_for_window(arena, lines.items, 1_048_576, .code, "");
+    try testing.expect(huge_code == .whole);
+
+    const huge_raw = try trim.fit_for_window(arena, lines.items, 1_048_576, .raw, "/spill/raw.txt");
+    try testing.expect(huge_raw == .cut);
+    try testing.expect(huge_raw.cut.json.len <= huge_budget.inline_raw_bytes);
+    try testing.expect(std.mem.find(u8, huge_raw.cut.json, "raw output truncated") != null);
+    try testing.expect(std.mem.find(u8, huge_raw.cut.json, "remaining)") != null);
+    try testing.expect(std.mem.find(u8, huge_raw.cut.json, "/spill/raw.txt") != null);
+
+    const compact_code = try trim.fit_for_window(arena, lines.items, 32_768, .code, "");
+    try testing.expect(compact_code == .cut);
+    try testing.expect(compact_code.cut.json.len <= compact_budget.inline_code_bytes);
+
+    // JSON array over compact `.code` budget keeps whole items in valid JSON.
+    var arr: std.ArrayList(u8) = .empty;
+    try arr.append(arena, '[');
+    for (0..400) |i| {
+        if (i > 0) try arr.append(arena, ',');
+        try arr.print(arena, "{{\"id\":{d},\"path\":\"src/file_{d}.zig\"}}", .{ i, i });
+    }
+    try arr.append(arena, ']');
+    const json_cut = try trim.fit_for_window(arena, arr.items, 32_768, .code, "");
+    try testing.expect(json_cut == .cut);
+    try testing.expect(json_cut.cut.json.len <= compact_budget.inline_code_bytes);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_cut.cut.json, .{});
+    try testing.expect(parsed.object.get("truncated").?.bool);
+    try testing.expect(parsed.object.get("returned_items").?.integer > 0);
+}

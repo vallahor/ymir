@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const secret_mask = @import("../agent/secret_mask.zig");
 const JsonValue = std.json.Value;
 const catalog_module = @import("../codemode/catalog.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const tree_module = @import("tree.zig");
 const Finder = @import("finder.zig");
 const Store = @import("store.zig");
@@ -99,6 +100,19 @@ pub const Scout = struct {
 
     pub fn now_ms(scout: *const Scout) i64 {
         return std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
+    }
+
+    /// Resolves effective bounds: when `scout.bounds` is at defaults and an active model
+    /// `context_window` is scoped via `WindowGuard`, scales bounds dynamically from it.
+    /// Explicit caller/test customizations to `scout.bounds` are preserved untouched.
+    fn effective_bounds(scout: *const Scout) query.Bounds {
+        const default_bounds: query.Bounds = .{};
+        if (std.meta.eql(scout.bounds, default_bounds)) {
+            if (context_budget.active()) |budget| {
+                return query.Bounds.for_budget(budget);
+            }
+        }
+        return scout.bounds;
     }
 
     /// One call: `args_json` as the model wrote it. `structured`: details hold the packet.
@@ -231,7 +245,8 @@ pub const Scout = struct {
             const encoded = packet.encoded;
             const rows = if (opts.json) encoded else packet.text;
             var shown = rows;
-            const fits = rows.len + RECALL_FRAME_BYTES <= scout.bounds.packet_bytes_max;
+            const bounds = scout.effective_bounds();
+            const fits = rows.len + RECALL_FRAME_BYTES <= bounds.packet_bytes_max;
             const retain = !opts.json and !opts.watch and scout.session.len != 0 and fits;
             if (retain) if (scout.store) |store| {
                 const scope = try request_scope(arena, &dispatch, context.tree.checkout, cleaned);
@@ -371,7 +386,7 @@ pub const Scout = struct {
             .io = scout.io,
             .tree = tree,
             .finder = scout.finder,
-            .bounds = scout.bounds,
+            .bounds = scout.effective_bounds(),
             // A language server opens by pathname, outside the operation's pinned handles.
             .semantic = if (full_policy) null else scout.semantic,
             .library_roots = library_roots,
@@ -420,7 +435,7 @@ pub const Scout = struct {
             tree,
             scout.finder,
             parsed,
-            scout.bounds,
+            scout.effective_bounds(),
             context.semantic,
         )) {
             .packet => |made| made,
@@ -469,7 +484,8 @@ pub const Scout = struct {
                 .absolute = true,
             });
             const encoded = try packet_module.details(arena, &json_packet, null);
-            const bound = scout.bounds.packet_bytes_max *| @as(u32, if (ready.json or listing) 1 else 4);
+            const bounds = scout.effective_bounds();
+            const bound = bounds.packet_bytes_max *| @as(u32, if (ready.json or listing) 1 else 4);
             if (encoded.len > bound) {
                 const reason = if (listing)
                     "investigation listing exceeds output bound"
@@ -491,7 +507,8 @@ pub const Scout = struct {
                 // An allocating writer fails only when it cannot grow.
                 error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
             };
-        if (rows.len > scout.bounds.packet_bytes_max) return dispatch_failure(
+        const bounds = scout.effective_bounds();
+        if (rows.len > bounds.packet_bytes_max) return dispatch_failure(
             arena,
             dispatch,
             "scout packet exceeds output bound; narrow queries",
@@ -528,7 +545,7 @@ pub const Scout = struct {
     ) Allocator.Error![]const u8 {
         const store = scout.store orelse return "";
         if (scout.session.len == 0) return "";
-        if (rows.len + RECALL_FRAME_BYTES > scout.bounds.packet_bytes_max) return "";
+        if (rows.len + RECALL_FRAME_BYTES > scout.effective_bounds().packet_bytes_max) return "";
         const result = &ready.result;
         const citations = try result.citations(arena) orelse return "";
         const result_id = if (result.packet.retention == .available)
@@ -621,7 +638,7 @@ pub const Scout = struct {
         const w = &out.writer;
         scout.write_recall(w, arena, r, tree, got.age_ms) catch return error.OutOfMemory;
         const text = out.written();
-        if (text.len > scout.bounds.packet_bytes_max) return failure(
+        if (text.len > scout.effective_bounds().packet_bytes_max) return failure(
             "recalled evidence exceeds output bound",
         );
         return .{ .text = text };
@@ -709,7 +726,7 @@ pub const Scout = struct {
         for (r.files) |file| {
             const version = file.version orelse continue;
             checked += 1;
-            const read = try tree.read(arena, file.path, scout.bounds.file_bytes_max);
+            const read = try tree.read(arena, file.path, scout.effective_bounds().file_limit(true));
             const fresh = !read.too_big and !read.missing and std.hash.Fnv1a_64.hash(
                 read.data,
             ) == version;

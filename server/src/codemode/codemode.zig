@@ -74,6 +74,12 @@ const FuncId = value.FuncId;
 const LuaFailure = value.Error;
 const NIL = value.NIL;
 
+pub const context_budget = @import("context_budget.zig");
+pub const ContextBudget = context_budget.ContextBudget;
+pub const ContextTier = context_budget.ContextTier;
+pub const PayloadKind = context_budget.PayloadKind;
+pub const WindowGuard = context_budget.WindowGuard;
+
 pub const Catalog = catalog_module.Catalog;
 pub const Tool = catalog_module.Tool;
 pub const Result = catalog_module.Result;
@@ -307,6 +313,8 @@ pub const Options = struct {
     test_reuse: ?*@import("../harness/TestReuse.zig") = null,
     /// External MCP call budget in ms (`0` = unlimited, native mode untouched).
     mcp_call_budget_ms: u32 = 0,
+    /// Active model context window in tokens (`0` inherits `WindowGuard` or default behavior).
+    context_window: u64 = 0,
     /// JSON text of the call's `params`: the script's global `params`, decoded before the
     /// script runs. "": no global.
     params: []const u8 = "",
@@ -1021,6 +1029,9 @@ fn run_parsed(
     var run_opts = options;
     if (run_opts.mcp_call_budget_ms == 0) {
         run_opts.mcp_call_budget_ms = thread_mcp_call_budget_ms;
+    }
+    if (run_opts.context_window == 0) {
+        run_opts.context_window = context_budget.active_window();
     }
     var runner: Runner = .{
         .arena = arena,

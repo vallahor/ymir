@@ -14,6 +14,7 @@ const c = std.c;
 const descriptor = @import("descriptor.zig");
 const CallFilter = descriptor.CallFilter;
 const AgentTool = @import("../codemode/agent_tool.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const lua_ast = @import("../lua/ast.zig");
 const LuaParser = @import("../lua/parser.zig");
 const fd_module = @import("../loop/fd.zig");
@@ -68,10 +69,12 @@ const ToolName = enum {
 pub const CallResult = struct {
     text: []u8,
     is_error: bool = false,
+    /// Payload classification for dynamic response capping (`.raw` bash/log vs `.code`).
+    payload_kind: context_budget.PayloadKind = .code,
 
     pub fn deinit(self: *CallResult, gpa: Allocator) void {
         if (self.text.len > 0) gpa.free(self.text);
-        self.* = .{ .text = &.{}, .is_error = false };
+        self.* = .{ .text = &.{}, .is_error = false, .payload_kind = .code };
     }
 };
 
@@ -109,9 +112,14 @@ pub const Config = struct {
         ctx: ?*anyopaque,
         arena: Allocator,
     ) Allocator.Error![]const u8 = null,
-    /// Maximum response bytes returned to the backend before spilling full output (`0` = off).
+    /// Explicit response byte cap override (`> 0` takes precedence over dynamic resolver).
     max_response_bytes: u32 = 0,
-    /// Directory for spilled oversized responses when `max_response_bytes > 0`.
+    /// Dynamic response byte cap resolver (used when `max_response_bytes == 0`).
+    resolve_max_response_bytes: ?*const fn (
+        ctx: ?*anyopaque,
+        kind: context_budget.PayloadKind,
+    ) u32 = null,
+    /// Directory for spilled oversized responses when capping is active.
     spill_dir: []const u8 = "",
 };
 
@@ -717,7 +725,12 @@ fn handle_tools_call(
         try cb(self.config.ctx, arena)
     else
         "";
-    final_text = try self.apply_response_cap_and_envelope(arena, final_text, envelope);
+    final_text = try self.apply_response_cap_and_envelope(
+        arena,
+        final_text,
+        envelope,
+        result.payload_kind,
+    );
 
     if (self.config.on_result) |cb| {
         cb(self.config.ctx, parent_call_id, final_text, result.is_error);
@@ -728,17 +741,47 @@ fn handle_tools_call(
 
 const MAX_PIGGYBACK_ENVELOPE_BYTES: usize = 1_500;
 
+fn effective_max_response_bytes(self: *McpServer, kind: context_budget.PayloadKind) u32 {
+    if (self.config.max_response_bytes > 0) return self.config.max_response_bytes;
+    if (self.config.resolve_max_response_bytes) |cb| return cb(self.config.ctx, kind);
+    return 0;
+}
+
+fn format_spill_notice(
+    arena: Allocator,
+    kept_bytes: usize,
+    total_bytes: usize,
+    spill_path: []const u8,
+) Allocator.Error![]const u8 {
+    const remaining = total_bytes -| kept_bytes;
+    return if (spill_path.len > 0)
+        std.fmt.allocPrint(
+            arena,
+            "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining); " ++
+                "full output saved to {s}]\n",
+            .{ kept_bytes, total_bytes, remaining, spill_path },
+        )
+    else
+        std.fmt.allocPrint(
+            arena,
+            "\n... [truncated for ACP: kept {d} of {d} B ({d} B remaining)]\n",
+            .{ kept_bytes, total_bytes, remaining },
+        );
+}
+
 fn apply_response_cap_and_envelope(
     self: *McpServer,
     arena: Allocator,
     body: []const u8,
     envelope: []const u8,
+    payload_kind: context_budget.PayloadKind,
 ) Allocator.Error![]const u8 {
-    if (self.config.max_response_bytes == 0) {
+    const cap_u32 = self.effective_max_response_bytes(payload_kind);
+    if (cap_u32 == 0) {
         if (envelope.len == 0) return body;
         return std.fmt.allocPrint(arena, "{s}{s}", .{ body, envelope });
     }
-    const cap: usize = self.config.max_response_bytes;
+    const cap: usize = cap_u32;
     if (body.len + envelope.len <= cap) {
         if (envelope.len == 0) return body;
         return std.fmt.allocPrint(arena, "{s}{s}", .{ body, envelope });
@@ -747,22 +790,23 @@ fn apply_response_cap_and_envelope(
     const env_limit = @min(cap / 2, MAX_PIGGYBACK_ENVELOPE_BYTES);
     const env_slice = utf8_prefix(envelope, env_limit);
     const spill_path = self.write_spill_file(arena, body);
-    const notice = if (spill_path.len > 0)
-        try std.fmt.allocPrint(
-            arena,
-            "\n... [truncated for ACP; full output ({d} B) saved to {s}]\n",
-            .{ body.len, spill_path },
-        )
-    else
-        try std.fmt.allocPrint(
-            arena,
-            "\n... [truncated for ACP; full output was {d} B]\n",
-            .{body.len},
-        );
 
-    const overhead = notice.len + env_slice.len;
-    const keep = if (cap > overhead) cap - overhead else 0;
-    const prefix = utf8_prefix(body, keep);
+    // Measure worst-case notice length first (using body.len digits for kept and remaining).
+    const max_notice = try format_spill_notice(arena, body.len, body.len, spill_path);
+    const max_overhead = max_notice.len + env_slice.len;
+    const room = if (cap > max_overhead) cap - max_overhead else 0;
+    var prefix = utf8_prefix(body, room);
+    // Prefer breaking on a newline when it retains at least half of the allowed prefix.
+    if (prefix.len > 0 and prefix.len < body.len) {
+        if (std.mem.findScalarLast(u8, prefix, '\n')) |nl| {
+            if (nl >= prefix.len / 2) prefix = prefix[0..nl];
+        }
+    }
+    const notice = try format_spill_notice(arena, prefix.len, body.len, spill_path);
+    if (prefix.len + notice.len + env_slice.len > cap) {
+        const safe_keep = cap -| (notice.len + env_slice.len);
+        prefix = utf8_prefix(body, safe_keep);
+    }
     return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, notice, env_slice });
 }
 
@@ -1894,4 +1938,62 @@ test "backend_mcp: end-to-end --mcp-stdio relay, exit codes, and no-op call over
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", ping_resp);
     const term2 = try child_dir.wait(io);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term2);
+}
+
+test "backend_mcp: explicit max_response_bytes override takes precedence over dynamic resolver" {
+    const Resolver = struct {
+        fn resolve(_: ?*anyopaque, kind: context_budget.PayloadKind) u32 {
+            return switch (kind) {
+                .code => 40 * 1024,
+                .raw => 16 * 1024,
+            };
+        }
+    };
+    const Stub = struct {
+        fn run(
+            _: ?*anyopaque,
+            gpa: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+        ) Allocator.Error!CallResult {
+            return .{ .text = try gpa.dupe(u8, ""), .is_error = false };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Dynamic resolver active when max_response_bytes == 0.
+    var dynamic_srv: McpServer = .{};
+    dynamic_srv.config = .{
+        .run_codemode = Stub.run,
+        .resolve_max_response_bytes = Resolver.resolve,
+    };
+    try std.testing.expectEqual(
+        @as(u32, 40 * 1024),
+        dynamic_srv.effective_max_response_bytes(.code),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 16 * 1024),
+        dynamic_srv.effective_max_response_bytes(.raw),
+    );
+
+    // Explicit max_response_bytes > 0 overrides the dynamic resolver cleanly.
+    var override_srv: McpServer = .{};
+    override_srv.config = .{
+        .run_codemode = Stub.run,
+        .max_response_bytes = 512,
+        .resolve_max_response_bytes = Resolver.resolve,
+    };
+    try std.testing.expectEqual(@as(u32, 512), override_srv.effective_max_response_bytes(.code));
+    try std.testing.expectEqual(@as(u32, 512), override_srv.effective_max_response_bytes(.raw));
+
+    const body = try arena.alloc(u8, 2048);
+    @memset(body, 'a');
+    const capped = try override_srv.apply_response_cap_and_envelope(arena, body, "", .code);
+    try std.testing.expect(capped.len <= 512);
+    try std.testing.expect(std.mem.find(u8, capped, "truncated for ACP") != null);
+    try std.testing.expect(std.mem.find(u8, capped, "remaining)") != null);
 }
