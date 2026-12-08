@@ -151,6 +151,17 @@ pub const Writer = struct {
             else => return error.Session,
         };
         errdefer db.close();
+        // The snapshot reads by kind and by type; a file made before these indexes gets them
+        // once here. A missing index makes the reads slow, not wrong.
+        for ([_]store.schema.Object{
+            store.schema.in_place.item_kind_seq,
+            store.schema.in_place.event_type_seq,
+        }) |index| {
+            store.ensure(db, index, &refusal) catch |err| std.log.warn(
+                "session: the index {s} was not made: {t}",
+                .{ index.name, err },
+            );
+        }
         var writer: Writer = .{
             .gpa = gpa,
             .db = db,
@@ -814,29 +825,7 @@ fn write_workers(
 /// name. Null when the baseline is over its limits: an incomplete baseline would replace
 /// real state. Empty text when there is no mark.
 fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
-    var statement = try db.prepare(
-        \\WITH custom AS (
-        \\ SELECT seq, json_extract(data, '$.data.details.name') AS name,
-        \\  json_extract(data, '$.data.custom_type') AS type,
-        \\  json_quote(json_extract(data, '$.data.details.names')) AS names
-        \\ FROM item WHERE seq < ? AND kind = 'x-ymir/custom' AND json_valid(data) LIMIT -1
-        \\), marks AS (
-        \\ SELECT seq, name, type FROM custom WHERE type IN ('ymir-skill', 'ymir-skill-off')
-        \\ UNION ALL
-        \\ SELECT seq, substr(body, 1, instr(body, '"') - 1), 'ymir-skill'
-        \\ FROM (SELECT seq, substr(json_extract(data, '$.data.text'), 14) AS body
-        \\  FROM item WHERE seq < ? AND kind = 'user_message' AND json_valid(data)
-        \\   AND substr(json_extract(data, '$.data.text'), 1, 13) = '<skill name="')
-        \\ WHERE instr(body, '"') > 1
-        \\ UNION ALL
-        \\ SELECT custom.seq, names.value, 'ymir-skill-drop'
-        \\ FROM custom, json_each(custom.names) AS names
-        \\ WHERE custom.type = 'ymir-skill-drop'
-        \\), ranked AS (
-        \\ SELECT name, type, ROW_NUMBER() OVER (PARTITION BY name ORDER BY seq DESC) AS n
-        \\ FROM marks WHERE typeof(name) = 'text' AND name != ''
-        \\) SELECT name, type, length(CAST(json_quote(name) AS BLOB)) FROM ranked WHERE n = 1 ORDER BY name LIMIT ?
-    );
+    var statement = try db.prepare(SKILL_BASELINE_SQL);
     defer statement.finalize();
     try statement.bind_int(1, before);
     try statement.bind_int(2, before);
@@ -864,6 +853,34 @@ fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
     return out.written();
 }
 
+/// The skill marks before `?1` (= `?2`), the last per name, at most `?3` rows. Each item read
+/// is one of two kinds at a seq below the cut: with `item_kind_seq` the read takes only those
+/// rows, not every item of the session.
+const SKILL_BASELINE_SQL =
+    \\WITH custom AS (
+    \\ SELECT seq, json_extract(data, '$.data.details.name') AS name,
+    \\  json_extract(data, '$.data.custom_type') AS type,
+    \\  json_quote(json_extract(data, '$.data.details.names')) AS names
+    \\ FROM item WHERE seq < ? AND kind = 'x-ymir/custom' AND json_valid(data) LIMIT -1
+    \\), marks AS (
+    \\ SELECT seq, name, type FROM custom WHERE type IN ('ymir-skill', 'ymir-skill-off')
+    \\ UNION ALL
+    \\ SELECT seq, substr(body, 1, instr(body, '"') - 1), 'ymir-skill'
+    \\ FROM (SELECT seq, substr(json_extract(data, '$.data.text'), 14) AS body
+    \\  FROM item WHERE seq < ? AND kind = 'user_message' AND json_valid(data)
+    \\   AND substr(json_extract(data, '$.data.text'), 1, 13) = '<skill name="')
+    \\ WHERE instr(body, '"') > 1
+    \\ UNION ALL
+    \\ SELECT custom.seq, names.value, 'ymir-skill-drop'
+    \\ FROM custom, json_each(custom.names) AS names
+    \\ WHERE custom.type = 'ymir-skill-drop'
+    \\), ranked AS (
+    \\ SELECT name, type, ROW_NUMBER() OVER (PARTITION BY name ORDER BY seq DESC) AS n
+    \\ FROM marks WHERE typeof(name) = 'text' AND name != ''
+    \\) SELECT name, type, length(CAST(json_quote(name) AS BLOB)) FROM ranked
+    \\ WHERE n = 1 ORDER BY name LIMIT ?
+;
+
 /// True when the last turn event of the session is `turn.started` (a turn runs, or the
 /// runner stopped in it). One read-only connection.
 pub fn last_turn_running(db_file: [:0]const u8) error{ Read, OutOfMemory }!bool {
@@ -887,3 +904,19 @@ fn turn_event(text: []const u8) ?protocol.EventType {
 
 /// The skill mark types of `skill_baseline`: on, off, dropped.
 const SkillMark = enum { @"ymir-skill", @"ymir-skill-off", @"ymir-skill-drop" };
+
+test "session: the skill baseline reads its two item kinds through item_kind_seq" {
+    var db = try Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (store.schema.of(.session).objects) |object| try db.exec(object.sql);
+    try db.exec(store.schema.in_place.item_kind_seq.sql);
+    var statement = try db.prepare("EXPLAIN QUERY PLAN " ++ SKILL_BASELINE_SQL);
+    defer statement.finalize();
+    var searches: u32 = 0;
+    while (try statement.step()) {
+        const detail = statement.column_text(3);
+        try std.testing.expect(std.mem.find(u8, detail, "SCAN item") == null);
+        if (std.mem.find(u8, detail, "item_kind_seq") != null) searches += 1;
+    }
+    try std.testing.expectEqual(2, searches);
+}

@@ -162,6 +162,13 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try testing.expectEqual(1, app.session_count());
     try testing.expect(app.is_current(0));
     const session = app.current().?;
+    // A new session opens in the background; the frame after the catalog reply finishes it.
+    while (client.catalog_wait_ms()) |wait| {
+        if (wait == 0) break;
+        if (try client.poll_message(arena)) |message| _ = try link.apply(&app, arena, message);
+    }
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqual(null, app.open_details);
 
     // This test checks a direct tool row, not the default tool mode or OS sandbox.
     _ = try client.call(arena, .@"settings/write", .{

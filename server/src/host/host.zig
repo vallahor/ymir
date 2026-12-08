@@ -336,6 +336,8 @@ pub const Host = struct {
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
     catalog_job: ?model_catalog.Job = null,
+    /// The last `model/list` of each project (`model_catalog.CACHE_TTL_NS`).
+    catalog_cache: std.ArrayList(model_catalog.Cached) = .empty,
     provider_job: ?provider_settings.Job = null,
     pool_job: ?pool_settings.Job = null,
     plugin_job: ?plugin_settings.Job = null,
@@ -801,6 +803,7 @@ fn host_free(h: *Host) void {
         h.gpa.free(entry.root);
     }
     h.projects.deinit(h.gpa);
+    model_catalog.deinit_cache(h);
 }
 
 pub fn call_free(h: *Host, call: Call) void {
@@ -1250,6 +1253,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             reply_unsupported(h, ref, id, method);
             return;
         }
+        if (model_catalog.changes_models(known_index)) model_catalog.forget(h);
     }
     if (index == .@"fs/read") {
         // File contents must not go into the mutation retry cache.
@@ -1321,20 +1325,34 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         return;
     };
     if (runners.launching(h, session)) |slot| {
-        // Full snapshots need the admitted project's DB, not the runner's pipe.
-        if (index == .@"session/subscribe" and !h.runners[slot].creates_db) {
-            const mode = string_member(h, params, "snapshot") orelse "";
-            if (std.meta.stringToEnum(protocol.SnapshotMode, mode) == .full) {
-                return work.subscribe(h, ref, session, id, params, h.runners[slot].project);
-            }
+        // A snapshot is a read of the admitted project's DB, not of the runner's pipe: the
+        // client sees the session while its runner starts.
+        if (index == .@"session/subscribe" and !h.runners[slot].creates_db and
+            work.snapshot_now(h, params))
+        {
+            return work.subscribe(h, ref, session, id, params, h.runners[slot].project);
         }
+        // A kept list answers at once; the runner's own list waits for its start.
+        if (index == .@"model/list" and
+            model_catalog.serve_cached(h, ref, id, h.runners[slot].project)) return;
         return runners.backlog_add(h, slot, ref, line);
     }
     if (index) |known_index| switch (known_index) {
         .@"model/list" => if (session.len == 0) {
             const project_index = project_settings.project_index(h, params, known) orelse
                 return reply_error(h, ref, id, .not_found, "no such project");
-            return model_catalog.submit(h, ref, id, project_index);
+            return switch (model_catalog.submit(h, ref, id, project_index)) {
+                .taken => {},
+                .busy => reply_overloaded(h, ref, id, "a model catalog read is in progress"),
+            };
+        } else if (launch != .failed and runners.runner_of(h, session) == null) {
+            // No live runner: the project's list answers without a cold runner start.
+            if (session_project(h, session, params, known)) |project_index| {
+                switch (model_catalog.submit(h, ref, id, project_index)) {
+                    .taken => return,
+                    .busy => {},
+                }
+            }
         },
         .@"x-ymir/providers/list",
         .@"x-ymir/providers/key",

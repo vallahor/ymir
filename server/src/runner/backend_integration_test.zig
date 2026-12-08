@@ -295,6 +295,56 @@ test "backend_integration: claude-code lists Fable 5.2 and starts it at effort h
     try testing.expectEqualStrings("high", argv[effort_at + 1]);
 }
 
+test "backend_integration: a prewarm starts the child once; a refusal or a close starts none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    var child: StartCapture = .{};
+    var driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .session_id = "s_warm",
+        .test_child_ops = child.ops(),
+    });
+    defer driver.deinit();
+    try driver.prewarm();
+    // A second prewarm and the first prompt's open take the same start.
+    try driver.prewarm();
+    try driver.open();
+    try testing.expectEqual(1, child.start_count);
+    driver.close();
+    try testing.expect(driver.prewarm_thread == null);
+
+    var refused_child: StartCapture = .{};
+    var refused = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .session_id = "s_refused",
+        .start_refusal = "no account",
+        .test_child_ops = refused_child.ops(),
+    });
+    defer refused.deinit();
+    try refused.prewarm();
+    try testing.expect(refused.prewarm_thread == null);
+    try testing.expectEqual(0, refused_child.start_count);
+
+    // A close that comes before the background open runs ends it with no start.
+    var closed_child: StartCapture = .{};
+    var closed = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .session_id = "s_closed",
+        .test_child_ops = closed_child.ops(),
+    });
+    defer closed.deinit();
+    closed.stop_flag.store(true, .release);
+    try closed.prewarm();
+    closed.close();
+    try testing.expectEqual(0, closed_child.start_count);
+}
+
 // no reference test: the Antigravity rows come from `agy models` (agy 1.5.24): one row per model,
 // with the effort suffix (-low, -medium, -high, -xhigh) left to the effort selector.
 test "backend_integration: antigravity model rows come from agy models, read once" {

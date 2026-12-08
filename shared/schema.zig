@@ -515,6 +515,15 @@ pub const in_place = struct {
         \\ request_start_ms INTEGER NOT NULL, request_end_ms INTEGER NOT NULL,
         \\ first_token_ms INTEGER)
     };
+    /// session.db: the items of one kind in seq order: the snapshot's skill baseline reads
+    /// only its two kinds. A file made before it gets it when its writer opens.
+    pub const item_kind_seq: Object = .{ .name = "item_kind_seq", .sql =
+        \\CREATE INDEX item_kind_seq ON item (kind, seq)
+    };
+    /// session.db: the events of one type in seq order: the snapshot's turn and queue reads.
+    pub const event_type_seq: Object = .{ .name = "event_type_seq", .sql =
+        \\CREATE INDEX event_type_seq ON event (type, seq)
+    };
     /// session.db: the audit of the user's `!!` shell lines, which bypass the policy check.
     /// Made at the first `!!` line of a session; a file without it is valid.
     pub const user_bypass: Object = .{ .name = "user_bypass", .sql =

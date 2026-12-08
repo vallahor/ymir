@@ -1573,6 +1573,7 @@ pub fn run(
 
     const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
     models.catalogs_dir = catalogs_dir;
+    backend_discovery.store_dir = catalogs_dir;
     const backend_ledger: ?@import("../backend/fold.zig").LedgerSource = if (coordinated)
         note_sources.ledger_source()
     else
@@ -1626,6 +1627,7 @@ pub fn run(
         .notes = note_sources.sources(),
     });
     defer antigravity_driver.deinit();
+    antigravity_driver.discovery.store_dir = catalogs_dir;
 
     var codex_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .codex,
@@ -1650,6 +1652,7 @@ pub fn run(
         .notes = note_sources.sources(),
     });
     defer codex_driver.deinit();
+    codex_driver.discovery.store_dir = catalogs_dir;
 
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .start_refusal = claude_refusal,
@@ -2022,6 +2025,17 @@ pub fn run(
         claude_driver.close();
         antigravity_driver.close();
         codex_driver.close();
+    }
+    // After runner/ready: the session's external backend starts while the user types. A test
+    // build starts no real product.
+    if (!builtin.is_test) {
+        const warm: ?*BackendDriver = switch (runner.backend) {
+            .@"claude-code" => &claude_driver,
+            .antigravity => &antigravity_driver,
+            .codex => &codex_driver,
+            .ymir, .fake => null,
+        };
+        if (warm) |driver| try driver.prewarm();
     }
     const waits = if (coordinated) &coordination else null;
     if (waits) |service| service.serve_script_waits(false);
@@ -2992,6 +3006,7 @@ pub fn project_models(
         settings_stack.set(.global, read.values);
     } else |_| {}
     models.catalogs_dir = try catalogs_dir_of(arena, &keys.env, options.state);
+    backend_cache.store_dir = models.catalogs_dir;
     models.backend_discovery = &backend_cache;
     models.backend_overrides = try BackendDriver.BackendOverrides.from_stack(arena, &settings_stack);
     return model_info(arena, try models.model_rows(arena, .project));

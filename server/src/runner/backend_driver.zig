@@ -117,15 +117,20 @@ const AntigravityEffort = enum { low, medium, high, xhigh };
 const ANTIGRAVITY_MODELS_MAX = 64;
 pub const ANTIGRAVITY_MODELS_TIMEOUT_MS: u32 = 5_000;
 
-/// The `agy models` rows, read once per cache; the fixed table when the read gives no row.
+/// The `agy models` rows, read once per cache (or from its store); the fixed table when the
+/// read gives no row.
 fn antigravity_models(
     arena: Allocator,
     io: std.Io,
+    clock: Clock,
     cache: *descriptor.DiscoveryCache,
     exe: []const u8,
     environ: *const std.process.Environ.Map,
     timeout_ms: u32,
 ) Allocator.Error![]const agent_module.Model {
+    if (cache.antigravity_models == null) {
+        cache.antigravity_models = try cache.stored_models(io, clock, exe);
+    }
     if (cache.antigravity_models == null) {
         if (timeout_ms == 0) return &ANTIGRAVITY_MODELS;
         var memory: std.heap.ArenaAllocator = .init(cache.gpa);
@@ -138,6 +143,7 @@ fn antigravity_models(
             timeout_ms,
         ) catch "";
         cache.antigravity_models = try cache.gpa.dupe(u8, text);
+        if (text.len > 0) cache.store_models(io, clock, exe, text);
     }
     const rows = try antigravity_rows(arena, cache.antigravity_models.?);
     if (rows.len == 0) return &ANTIGRAVITY_MODELS;
@@ -291,6 +297,7 @@ pub fn discovered_models_with_timeout(
                     try antigravity_models(
                         arena,
                         io,
+                        clock,
                         cache,
                         ready.exe_path,
                         environ,
@@ -541,6 +548,11 @@ mcp: ?McpServer = null,
 limiter: child_module.Limiter = .{},
 discovery: descriptor.DiscoveryCache = undefined,
 
+/// Serializes `open` between the `prewarm` thread and the first prompt.
+open_mu: std.Io.Mutex = .init,
+/// The background `open` of `prewarm`; `close` joins it.
+prewarm_thread: ?std.Thread = null,
+
 /// Background thread driving L1 `BackendChild` + `Loop` when running a real product child.
 child_thread: ?std.Thread = null,
 child_loop: ?*Loop = null,
@@ -613,7 +625,8 @@ pub fn init(
         .clock = clock,
         .desc = desc,
         .config = config,
-        .discovery = .init(gpa),
+        // The probe results go with the model catalogs: the next runner does not run them.
+        .discovery = .{ .gpa = gpa, .store_dir = config.catalogs_dir },
         .stats_snapshot = .{
             .provider = desc.id,
             .context_window = desc.window_default,
@@ -687,6 +700,8 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
 /// Starts the MCP server and background child loop (in real-child mode) and opens the L4 session.
 pub fn open(self: *BackendDriver) Allocator.Error!void {
     try self.prepare();
+    self.open_mu.lockUncancelable(self.io);
+    defer self.open_mu.unlock(self.io);
     if (self.opened) return;
     self.opened = true;
 
@@ -695,6 +710,8 @@ pub fn open(self: *BackendDriver) Allocator.Error!void {
         _ = self.ensure_mcp() catch |err| {
             std.log.warn("backend_driver: mcp start failed: {t}", .{err});
         };
+        // The version probe runs here, not under `mu`: the child start then finds it cached.
+        try self.warm_discovery();
         try self.start_child_thread();
     }
 
@@ -704,6 +721,45 @@ pub fn open(self: *BackendDriver) Allocator.Error!void {
         error.OutOfMemory => return error.OutOfMemory,
     };
     _ = try self.drain_session_events_locked();
+}
+
+/// Opens the backend on a background thread (MCP server, discovery, child start and
+/// handshake), so the first prompt does not wait for them. A failure only logs: the prompt
+/// starts the child again. A start refusal does nothing.
+pub fn prewarm(self: *BackendDriver) Allocator.Error!void {
+    if (self.config.start_refusal != null or self.prewarm_thread != null) return;
+    // On the caller's thread: the other entry points prepare there too.
+    try self.prepare();
+    self.prewarm_thread = std.Thread.spawn(.{}, prewarm_main, .{self}) catch |err| {
+        std.log.warn("backend_driver: prewarm did not start: {t}", .{err});
+        return;
+    };
+}
+
+fn prewarm_main(self: *BackendDriver) void {
+    if (self.stop_flag.load(.acquire)) return;
+    self.open() catch |err| std.log.warn("backend_driver: prewarm failed: {t}", .{err});
+}
+
+/// Fills the discovery cache (stored probe, or one `--version` run) before the child start.
+fn warm_discovery(self: *BackendDriver) Allocator.Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env_map = try self.make_env_map(arena);
+    const fallback_guard = if (self.config.sandbox_guard == null)
+        guard_module.detect(arena, self.io, guard_module.Kind.native())
+    else
+        undefined;
+    _ = try self.discovery.discover(
+        self.io,
+        self.clock,
+        self.config.sandbox_guard orelse &fallback_guard,
+        .full,
+        self.desc,
+        &env_map,
+        self.config.path_override,
+    );
 }
 
 /// Ensures the L2 local MCP server is running and returns its socket path.
@@ -760,6 +816,11 @@ pub fn set_thinking(
 
 pub fn close(self: *BackendDriver) void {
     self.stop_flag.store(true, .release);
+    // A prewarm that did not open yet does nothing; one that opens ends before the close.
+    if (self.prewarm_thread) |thread| {
+        thread.join();
+        self.prewarm_thread = null;
+    }
     self.mu.lockUncancelable(self.io);
     if (self.pending_approval) |*pending| {
         pending.outcome = .stopped;
@@ -1004,7 +1065,7 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
         try self.push_failure_locked(why);
         return;
     }
-    if (!self.opened) try self.open();
+    try self.open();
 
     self.stop_flag.store(false, .release);
     if (self.mcp) |*srv| srv.set_abort(false);
@@ -1057,7 +1118,11 @@ fn vt_steer_pending(context: *anyopaque) bool {
 fn vt_abort(context: *anyopaque) bool {
     const self = from(context);
     self.stop_flag.store(true, .release);
-    if (self.mcp) |*srv| srv.set_abort(true);
+    // A held `open_mu` is an open in progress: no codemode call runs before it ends.
+    if (self.open_mu.tryLock()) {
+        defer self.open_mu.unlock(self.io);
+        if (self.mcp) |*srv| srv.set_abort(true);
+    }
 
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
@@ -1312,7 +1377,15 @@ pub fn refresh_catalog(
     self.catalog_probe_mu.lockUncancelable(self.io);
     const found = found: {
         defer self.catalog_probe_mu.unlock(self.io);
-        if (self.catalog_discovery == null) self.catalog_discovery = .init(self.gpa);
+        if (self.catalog_discovery == null) self.catalog_discovery = .{
+            .gpa = self.gpa,
+            .store_dir = self.config.catalogs_dir,
+        };
+        // "Refresh models" also probes the CLI again: a new version shows at once.
+        switch (mode) {
+            .now => self.catalog_discovery.?.refresh(),
+            .due => {},
+        }
         const result = try self.catalog_discovery.?.discover(
             self.io,
             self.clock,

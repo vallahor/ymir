@@ -381,12 +381,13 @@ pub fn subscribe(
         .after = after,
         .full = mode == .full,
     };
+    const now = snapshot_now(h, params);
     if (runner_slot) |slot| {
         const runner = &h.runners[slot];
         job.runner = runners.runner_ref(h, slot);
         job.ready = runner.ready;
         job.observed = runner.observed;
-        if (!runner.ready and (!job.full or runner.creates_db)) {
+        if (!runner.ready and (!now or runner.creates_db)) {
             job.state = .waiting_ready;
             return;
         }
@@ -410,6 +411,18 @@ fn submit(h: *Host, job: *SnapshotJob) void {
             overloaded(h, job.client, job.id, "snapshot executor is full");
         job.pending = false;
         job_free(h, job);
+    };
+}
+
+/// True when a subscribe gives a snapshot (`full`, or `auto` with no cursor): its read does
+/// not wait for a starting runner. A replay from a cursor waits for the runner's cursor.
+pub fn snapshot_now(h: *Host, params: []const Member) bool {
+    const text = host.string_member(h, params, "snapshot") orelse "auto";
+    const mode = std.meta.stringToEnum(protocol.SnapshotMode, text) orelse return false;
+    return switch (mode) {
+        .full => true,
+        .auto => host.int_member(params, "after_seq") == null,
+        .none => false,
     };
 }
 
@@ -1088,6 +1101,8 @@ const TestHost = struct {
             gpa.free(entry.root);
         }
         t.h.projects.deinit(gpa);
+        host.model_catalog.release(&t.h);
+        host.model_catalog.deinit_cache(&t.h);
         t.h.out.deinit();
         t.h.arena.deinit();
         t.out.deinit(gpa);
@@ -1860,9 +1875,21 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "f1", .{}));
 }
 
-test "host work: full subscribe publishes before runner ready and keeps the snapshot cursor" {
+test "host work: a full, auto or default subscribe publishes before ready; keeps the cursor" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expect_snapshot_before_ready(
+        \\{"id":7,"method":"session/subscribe","params":{"session":"s1","snapshot":"full"}}
+    );
+    try expect_snapshot_before_ready(
+        \\{"id":7,"method":"session/subscribe","params":{"session":"s1","snapshot":"auto"}}
+    );
+    try expect_snapshot_before_ready(
+        \\{"id":7,"method":"session/subscribe","params":{"session":"s1"}}
+    );
+}
+
+fn expect_snapshot_before_ready(request: []const u8) !void {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1883,9 +1910,7 @@ test "host work: full subscribe publishes before runner ready and keeps the snap
     }
     const ref = try t.open_client(0);
     try t.open_runner(0, false);
-    host.handle(&t.h, ref,
-        \\{"id":7,"method":"session/subscribe","params":{"session":"s1","snapshot":"full"}}
-    );
+    host.handle(&t.h, ref, request);
     try testing.expectEqual(State.running, t.h.jobs[0].state);
     var events: [8]host.Loop.Event = undefined;
     for (0..16) |_| {
@@ -1918,7 +1943,9 @@ test "host work: a new subscribe replaces the pending one; it waits for runner/r
     const ref = try t.open_client(0);
     const old = try t.running_job(0, ref, "\"request\\u0020A\"");
     try t.open_runner(0, false);
-    subscribe(&t.h, ref, "s1", "\"replacement\"", &.{}, null);
+    var buffer: [2]Member = undefined;
+    const replay = try members_module.members("{\"after_seq\":3}", &buffer);
+    subscribe(&t.h, ref, "s1", "\"replacement\"", replay, null);
     try testing.expect(!old.pending);
     try testing.expect(old.cancelled.load(.acquire));
     try testing.expect(has(try t.wire(0), "\"id\":\"request\\u0020A\",\"error\""));
@@ -1933,4 +1960,83 @@ test "host work: a new subscribe replaces the pending one; it waits for runner/r
     try testing.expect(job.ready);
     snapshot_invalidate(&t.h, "s1", "the session runner exited");
     try testing.expect(has(try t.wire(0), "\"id\":\"replacement\",\"error\":{\"code\":-32603"));
+}
+
+/// Runs the pool's done jobs until the model catalog read ends.
+fn finish_catalog(t: *TestHost) !void {
+    var events: [8]host.Loop.Event = undefined;
+    for (0..32) |_| {
+        on_pool(&t.h);
+        if (t.h.catalog_job == null) return;
+        _ = try t.loop.wait(&events, 2 * std.time.ns_per_s);
+    }
+    return error.CatalogTimeout;
+}
+
+test "host model catalog: a runnerless session list, joined reads, a change and the TTL" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = try TestHost.create();
+    defer t.destroy();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try t.h.projects.append(gpa, .{ .id = try gpa.dupe(u8, "p"), .root = try gpa.dupe(u8, root) });
+    const path = try session_module.db_path(gpa, root, "s1");
+    defer gpa.free(path);
+    var writer = try session_module.Writer.open(gpa, io, path, "s1", 1);
+    writer.close();
+    const ref = try t.open_client(0);
+
+    // A session list with no runner reads the project list on the pool; no runner starts.
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\"," ++
+        "\"params\":{\"session\":\"s1\"}}");
+    try testing.expect(t.h.catalog_job != null);
+    for (t.runner_list) |entry| try testing.expectEqual(runners.State.free, entry.state);
+    // A project list of the same project joins the read.
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/list\"," ++
+        "\"params\":{\"session\":\"\",\"project\":\"p\"}}");
+    try testing.expectEqual(1, t.h.catalog_job.?.waiters.items.len);
+    try finish_catalog(t);
+    var out = try t.wire(0);
+    try testing.expect(has(out, "\"id\":1,\"result\":{"));
+    try testing.expect(has(out, "\"id\":2,\"result\":{"));
+    try testing.expectEqual(1, t.h.catalog_cache.items.len);
+
+    // The kept list answers at once, also while the session's runner starts.
+    try t.clear(0);
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"model/list\"," ++
+        "\"params\":{\"session\":\"s1\"}}");
+    try testing.expect(t.h.catalog_job == null);
+    try testing.expect(has(try t.wire(0), "\"id\":3,\"result\":{"));
+    t.runner_list[0] = .{ .state = .launching, .session = &t.session_names[0], .project = 0 };
+    try t.clear(0);
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/list\"," ++
+        "\"params\":{\"session\":\"s1\"}}");
+    try testing.expectEqual(0, t.runner_list[0].backlog.items.len);
+    try testing.expect(has(try t.wire(0), "\"id\":4,\"result\":{"));
+    t.runner_list[0] = .{};
+
+    // A settings change drops the kept list.
+    try testing.expect(host.model_catalog.changes_models(.@"x-ymir/providers/key"));
+    try testing.expect(!host.model_catalog.changes_models(.@"turn/start"));
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\"," ++
+        "\"params\":{\"session\":\"s9\",\"key\":\"mode\",\"value\":\"auto\"}}");
+    try testing.expectEqual(0, t.h.catalog_cache.items.len);
+
+    // A kept list older than the TTL is read again.
+    try host.model_catalog.remember(&t.h, 0, "{\"models\":[]}");
+    try testing.expect(host.model_catalog.serve_cached(&t.h, ref, "6", 0));
+    t.clock.advance_ns(host.model_catalog.CACHE_TTL_NS);
+    try testing.expect(!host.model_catalog.serve_cached(&t.h, ref, "7", 0));
+    try t.clear(0);
+    host.handle(&t.h, ref, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"model/list\"," ++
+        "\"params\":{\"session\":\"s1\"}}");
+    try testing.expect(t.h.catalog_job != null);
+    try finish_catalog(t);
+    out = try t.wire(0);
+    try testing.expect(has(out, "\"id\":8,\"result\":{"));
 }

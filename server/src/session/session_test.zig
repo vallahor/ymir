@@ -1105,3 +1105,81 @@ test "session: read_subscribe waits out a brief exclusive lock on session.db" {
     try testing.expectEqual(session.Failure.none, result.failure);
     try testing.expect(std.mem.find(u8, result.snapshot, "\"title\":\"locked\"") != null);
 }
+
+fn append_kind(
+    writer: *session.Writer,
+    id: []const u8,
+    kind: protocol.ItemKind,
+    data: []const u8,
+) !void {
+    const item: protocol.Item = .{
+        .id = id,
+        .kind = kind,
+        .status = .completed,
+        .at = "A",
+        .data = .{ .json = data },
+    };
+    var event = raw_event(.@"item.completed", "t_1", "{}");
+    event.item = id;
+    _ = try writer.append(T0, event, item);
+}
+
+fn has_object(writer: *session.Writer, name: [:0]const u8) !bool {
+    var statement = try writer.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = ?");
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    return statement.step();
+}
+
+test "session: a writer makes the snapshot indexes on an old file; a cut keeps skill rows" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    {
+        var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+        defer writer.close();
+        try testing.expect(try has_object(&writer, "item_kind_seq"));
+        try testing.expect(try has_object(&writer, "event_type_seq"));
+        // A file of an older build: no index.
+        try writer.db.exec("DROP INDEX item_kind_seq");
+        try writer.db.exec("DROP INDEX event_type_seq");
+    }
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try testing.expect(try has_object(&writer, "item_kind_seq"));
+    try testing.expect(try has_object(&writer, "event_type_seq"));
+
+    try append_kind(&writer, "m_1", .user_message,
+        \\{"text":"<skill name=\"alpha\">body</skill>"}
+    );
+    try append_kind(&writer, "m_2", .@"x-ymir/custom",
+        \\{"custom_type":"ymir-skill","details":{"name":"beta"}}
+    );
+    try append_kind(&writer, "m_3", .@"x-ymir/custom",
+        \\{"custom_type":"ymir-skill-off","details":{"name":"alpha"}}
+    );
+    try append_kind(&writer, "m_4", .@"x-ymir/custom",
+        \\{"custom_type":"ymir-skill-drop","details":{"names":["gamma"]}}
+    );
+    try append_kind(&writer, "m_5", .user_message,
+        \\{"text":"no skill here"}
+    );
+    var index: u32 = 0;
+    while (index < 201) : (index += 1) {
+        var id_buffer: [16]u8 = undefined;
+        const id = try std.mem.print(&id_buffer, "it_{d}", .{index + 1});
+        try append_kind(&writer, id, .agent_message, "{}");
+    }
+    var result = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1" },
+    );
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, result.failure);
+    const skills = "\"x-ymir/skills\":[{\"name\":\"alpha\",\"off\":true,\"drop\":false}," ++
+        "{\"name\":\"beta\",\"off\":false,\"drop\":false}," ++
+        "{\"name\":\"gamma\",\"off\":true,\"drop\":true}]";
+    try testing.expect(std.mem.find(u8, result.snapshot, skills) != null);
+    try testing.expect(std.mem.endsWith(u8, result.snapshot, "\"history_cursor\":\"7\"}"));
+}
