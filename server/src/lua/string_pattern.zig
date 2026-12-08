@@ -363,12 +363,12 @@ fn re_wrap(
 
 pub fn lib_re_gmatch(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    return re_wrap(ev, "re.gmatch: ", .gmatch, .regex, args);
+    return re_wrap(ev, "re.gmatch: ", .gmatch, .regex, try text_args(ev, args));
 }
 
 pub fn lib_re_gsub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    return re_wrap(ev, "re.gsub: ", .gsub, .regex, args);
+    return re_wrap(ev, "re.gsub: ", .gsub, .regex, try text_args(ev, args));
 }
 
 /// args with the first as its text.

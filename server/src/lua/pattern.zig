@@ -71,8 +71,7 @@ fn value_arg(ev: *const Eval, v: Value) cm_regex.PatternArg {
 fn pattern_run(ev: *Eval, op: cm_regex.PatternOp, args: []const Value) Error![]const Value {
     const from_lua = ev.builtin_lua;
     try eval.check_stop(ev, 0);
-    var first = lib.arg(args, 0);
-    if (op == .string_find or op == .string_match) first = try string_pattern.as_text(ev, first);
+    const first = try string_pattern.as_text(ev, lib.arg(args, 0));
     var a: [4]cm_regex.PatternArg = undefined;
     for (&a, 0..) |*x, n| x.* = value_arg(ev, lib.arg(args, n));
     a[0] = value_arg(ev, first);

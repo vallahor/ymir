@@ -7284,3 +7284,65 @@ test "S7 help: contract() returns per-verb ARGUMENTS for all 9 subagent start ve
     try testing.expect(std.mem.find(u8, out.text, "accept") != null);
     try testing.expect(std.mem.find(u8, out.text, "task") != null);
 }
+
+test "codemode helpers: text results support concat, string.*, re.*, and utf8.*" {
+    try expect_cases(&.{
+        // .. concatenation on both sides and between two text-result tables
+        .{ .source = "return 'pre:' .. pick({{a='q'}}, {'a'})", .text = "pre:a=q" },
+        .{ .source = "return pick({{a='q'}}, {'a'}) .. ':post'", .text = "a=q:post" },
+        .{
+            .source = "return pick({{a='1'}}, {'a'}) .. ' | ' .. procs('nothing')",
+            .text = "a=1 | no process holds nothing",
+        },
+        .{
+            .source = "return 'info=' .. tostring(contract('read')):sub(1, 4) .. '!'",
+            .text = "info=read!",
+        },
+        .{
+            .source = "local c = contract('read'); " ++
+                "return (#(c .. '') > 0) and (type(c.text) == 'string') and (c.name == 'read')",
+            .text = "true",
+        },
+        // string.* and re.* helpers coerce text-result tables transparently
+        .{
+            .source = "local a, b = string.find(procs('nothing'), 'process'); return a .. ',' .. b",
+            .text = "4,10",
+        },
+        .{
+            .source = "return re.match(procs('nothing'), 'no (\\w+) holds')",
+            .text = "process",
+        },
+        .{
+            .source = "local a, b = re.find(pick({{a='hello'}}, {'a'}), 'ell'); " ++
+                "return a .. ',' .. b",
+            .text = "4,6",
+        },
+        .{
+            .source = "return re.gsub(pick({{a='foo123'}}, {'a'}), '\\\\d+', 'X')",
+            .text = "a=fooX",
+        },
+        .{
+            .source = "local out = {}; " ++
+                "for m in re.gmatch(pick({{a='a1b2'}}, {'a'}), '\\\\d') do " ++
+                "out[#out+1] = m end; return table.concat(out, ',')",
+            .text = "1,2",
+        },
+        .{
+            .source = "return utf8.len(pick({{a='ok'}}, {'a'}))",
+            .text = "4",
+        },
+        // Structured fields remain intact on text-result tables
+        .{
+            .source = "local p = procs('sleep'); " ++
+                "return tostring(#p.items) .. ':' .. tostring(re.match(p, 'sleep'))",
+            .text = "1:sleep",
+        },
+        // Plain non-text tables still raise on ..
+        .{
+            .source = "local ok, err = pcall(function() return ({a=1}) .. 'x' end); " ++
+                "local hit = string.find(err, 'attempt to concatenate a table value', 1, true); " ++
+                "return tostring(ok) .. ':' .. tostring(hit ~= nil)",
+            .text = "false:true",
+        },
+    });
+}

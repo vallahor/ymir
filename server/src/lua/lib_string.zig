@@ -385,7 +385,8 @@ fn utf8_pos(pos: i64, len: i64) i64 {
 /// utf8.len.
 fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    const sv = arg(args, 0);
+    const a = try text_args(ev, args);
+    const sv = arg(a, 0);
     if (sv.kind == .string and sv.n > MIB) return eval.throw(ev, "string limit (1 MiB)");
     if (sv.kind != .string and sv.kind != .int and sv.kind != .float) {
         const msg = try ev.arena.print(
@@ -395,7 +396,7 @@ fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         return eval.throw_at_caller(ev, msg);
     }
     var buf: TextBuf = undefined;
-    const s = try lib.check_str(ev, args, 0, "len", &buf);
+    const s = try lib.check_str(ev, a, 0, "len", &buf);
     const i = try lib.opt_int(ev, args, 1, "len", 1);
     const j = try lib.opt_int(ev, args, 2, "len", -1);
     const lax = value.truthy(arg(args, 3));
@@ -465,16 +466,17 @@ fn lib_utf8_char(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
 /// utf8.codepoint.
 fn lib_codepoint(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    const sv = arg(args, 0);
-    const iv = arg(args, 1);
-    const jv = arg(args, 2);
+    const a = try text_args(ev, args);
+    const sv = arg(a, 0);
+    const iv = arg(a, 1);
+    const jv = arg(a, 2);
     if (sv.kind == .string) {
         const hi: i64 = if (jv.kind == .int) jv.u.i else if (iv.kind == .int) iv.u.i else 1;
         const lo: i64 = if (iv.kind == .int) iv.u.i else 1;
         if (sv.n > MIB or hi -% lo > RANGE_MAX) return eval.throw(ev, "UTF-8 range limit");
     }
     var buf: TextBuf = undefined;
-    const s = try lib.check_str(ev, args, 0, "rawcodepoint", &buf);
+    const s = try lib.check_str(ev, a, 0, "rawcodepoint", &buf);
     const i = try lib.opt_int(ev, args, 1, "rawcodepoint", 1);
     const posi: i64 = if (i != 0) str_start(i, s.len) else 0;
     const j = try lib.opt_int(ev, args, 2, "rawcodepoint", posi);

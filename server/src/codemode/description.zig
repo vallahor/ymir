@@ -59,10 +59,10 @@ const HEAD_FAILURES =
     "pattern=\"retry\"},{id=\"b\",op=\"body\",from=\"h\"},{id=\"d\",op=\"definition\"," ++
     "symbol=\"send\"}},view=\"full\"}) -- 1-8 queries; from= uses an earlier query's hits; " ++
     "ops: orient files symbols body occurrences references definition; literal pattern. " ++
-    "Cite its rows (path:line); do not reread. By id: scout{recall=\"s3-ab\"} reprints; " ++
-    "subagent.code{..., scout={{clone=\"s3-ab\"}}} hands it on.\n" ++
-    \\
-;
+    "Cite its rows (path:line); do not reread. By id: scout{recall=\"s3-ab\"} reprints";
+/// Appended to the Scout line only when the agent can delegate (`subagent.code`).
+pub const SCOUT_CLONE_HANDOFF =
+    "; subagent.code{task=..., accept={\"<check>\"}, scout={{clone=\"s3-ab\"}}} hands it on";
 /// Only when an LSP server covers a project file type.
 pub const LSP_LINE =
     \\  tools.lsp{action="definition"|"references"|"hover"|"symbols"|"diagnostics", path?, symbol?, line?, column?, query?}. LSP definition/references need a file path, not a folder.
@@ -90,7 +90,8 @@ const HEAD_SEARCH =
     \\
     \\Repo state: text(git{})
     \\
-    \\Shell to codemode (bash stays for builds, git commit/merge and project scripts):
+++ "\nShell to codemode (bash stays for builds, git commit/merge and project scripts; " ++
+    "inline interpreter one-liners are blocked in bash, use Lua instead):\n" ++
     \\  cat/sed/head -> tools.read{path="src/a.c",offset=10,limit=31}; wc -l -> tools.read({path="src/a.c",limit=1},{structured=true}).total
     \\  tail/log waits -> tail{path="run.log",n=30,match="ERROR"}; wait_for{path="run.log",match="EXIT",seconds=120}; processes -> procs{match="X"}. match is literal unless regex=true. Prefer an owned job when a producer can fail.
     \\  Background command -> local j=tools.bash({command="sleep 9; make",background=true},{structured=true}).job; ...; local r=tools.bash({job=j,wait=120},{structured=true}) (r.state, r.exit, r.tail). Foreground bash defaults to 120 s; set timeout=N for longer work.
@@ -119,7 +120,8 @@ const HEAD_SEARCH =
     "session, planner, a session or run id), transcript{id}.";
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
-    HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ LSP_LINE ++ TS_LINE ++ HEAD_SEARCH;
+    HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
+    TS_LINE ++ HEAD_SEARCH;
 
 /// Main sessions and supervisors only: an agent that cannot plan does not get it. It starts
 /// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
@@ -130,8 +132,9 @@ pub const DELEGATE =
     \\Pass the code you read in the brief to spare a reread.
     \\text(subagent.code{task=[=[<goal, scope, check, report>
     \\Evidence: <path:lines: what they show>
-    \\First script: <next call>]=],name="<2-5 words>",scout={{clone="<scout id>"}}})
-    ++ "\nNo scout id: scout={{path=\"<file or folder>\"}}, or name the files in the task: " ++
+    ++ "\nFirst script: <next call>]=],name=\"<2-5 words>\"," ++
+    "accept={\"<check>\"},scout={{clone=\"<scout id>\"}}})\n" ++
+    "No scout id: scout={{path=\"<file or folder>\"}}, or name the files in the task: " ++
     "subagent runs their scout. scout_skip=\"<why>\" only for a task with no checkout source.\n" ++
     \\Use pushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review and integration before closing a step.
     ;
@@ -152,6 +155,16 @@ pub const TAIL =
     "wait{mail=true}.\n" ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also agent.oracle{question,handoff},
     ++ " agent.status{}, decisions, ask_user; checkpoint and rewind act after the script.";
+/// Tail for workers, oracles, and restricted runs without subagent delegation in their catalog.
+pub const WORKER_TAIL =
+    "\n" ++
+    "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
+    "plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID: another plan.\n" ++
+    "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
+    "ends; a pass result closes its workflow step.\n" ++
+    "msg{to?=parent,text,call?,reply?,urgent?}. wait{mail=true}.\n" ++
+    \\Reads: query{from="steps"|"runs"|"mail"|...}. Also decisions, ask_user;
+    ++ " checkpoint and rewind act after the script.";
 /// The end of the `Helpers (` line for a worker that must file a report.
 pub const REPORT_HELPER = " Last: " ++
     "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
@@ -183,7 +196,7 @@ pub const Form = enum {
     oracle,
 
     /// The agent can plan and delegate: it gets `DELEGATE`.
-    fn plans(form: Form) bool {
+    pub fn plans(form: Form) bool {
         return switch (form) {
             .main, .orchestrator => true,
             .worker, .oracle => false,
@@ -210,6 +223,14 @@ pub const Options = struct {
     report: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`) select the order clause and outcome lines.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    /// Whether the active tool catalog exposes `subagent` delegation. Null follows `form.plans()`.
+    subagent_available: ?bool = null,
+    /// Whether the active tool catalog exposes `commitment`. Null follows `form.plans()`.
+    commitment_available: ?bool = null,
+
+    pub fn can_delegate(options: Options) bool {
+        return options.subagent_available orelse options.form.plans();
+    }
 };
 
 /// The codemode description, in `arena`. The order of the pieces: the preference head, the head
@@ -239,6 +260,8 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 "with enough unchanged context to match once.",
         );
     } else try out.appendSlice(arena, HEAD_FAILURES);
+    if (options.can_delegate()) try out.appendSlice(arena, SCOUT_CLONE_HANDOFF);
+    try out.appendSlice(arena, ".\n");
     if (options.lsp) try out.appendSlice(arena, LSP_LINE);
     if (options.tree_sitter) try out.appendSlice(arena, TS_LINE);
     switch (options.variant) {
@@ -286,14 +309,19 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             .{ "Plain bash", "Plain powershell" },
             .{ "structured bash", "structured powershell" },
             .{ "bash stays", "powershell stays" },
+            .{ "in bash", "in powershell" },
             .{ "sleep 9; make", "Start-Sleep -Seconds 9; make" },
             .{ "Foreground bash", "Foreground powershell" },
         }) |pair| rendered = try std.mem.replaceOwned(u8, arena, rendered, pair[0], pair[1]);
         out = .fromOwnedSlice(rendered);
     }
     if (options.report) try out.appendSlice(arena, REPORT_HELPER);
-    if (options.form.plans()) try out.appendSlice(arena, DELEGATE);
-    try out.appendSlice(arena, TAIL);
+    if (options.can_delegate()) {
+        try out.appendSlice(arena, DELEGATE);
+        try out.appendSlice(arena, TAIL);
+    } else {
+        try out.appendSlice(arena, WORKER_TAIL);
+    }
     if (options.project_lines.len > 0) {
         try out.appendSlice(arena, PROJECT_HEAD);
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
@@ -375,7 +403,7 @@ fn reference_contains_text(haystack: []const u8, needle: []const u8) !void {
 
 // reference: src/agent_core/payload_size_test.odin:30
 test "reference: codemode payload failure contract" {
-    const head = HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ LSP_LINE ++ TS_LINE ++ HEAD_SEARCH;
+    const head = DESC_HEAD;
     for ([_][]const u8{
         "Native permissions and validation still apply",
         "this is not a transaction and completed effects are not rolled back",
@@ -619,4 +647,39 @@ test "codemode description: the project lines are the codemode strings of .ymir/
 test "orch-flow: codemode description names inline=true and deliver once" {
     try testing.expect(std.mem.find(u8, TAIL, "inline=true") != null);
     try testing.expect(std.mem.find(u8, TAIL, "deliver{") != null);
+}
+
+test "codemode description: inline interpreter clause, accept field, and catalog gating" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const main = try build(arena, .{ .form = .main });
+    try testing.expect(
+        std.mem.find(u8, main, "inline interpreter one-liners are blocked in bash") != null,
+    );
+    try testing.expect(std.mem.find(u8, main, "accept={\"<check>\"}") != null);
+    try testing.expect(std.mem.find(u8, main, DELEGATE) != null);
+    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
+
+    const ps = try build(arena, .{ .form = .main, .powershell = true });
+    try testing.expect(
+        std.mem.find(u8, ps, "inline interpreter one-liners are blocked in powershell") != null,
+    );
+
+    // Workers, oracles, and main runs without subagent in catalog omit delegation docs.
+    for ([_]Options{
+        .{ .form = .worker },
+        .{ .form = .worker, .report = true },
+        .{ .form = .oracle },
+        .{ .form = .main, .subagent_available = false, .commitment_available = false },
+    }) |opts| {
+        const text = try build(arena, opts);
+        try testing.expect(std.mem.find(u8, text, DELEGATE) == null);
+        try testing.expect(std.mem.find(u8, text, "subagent.code") == null);
+        try testing.expect(std.mem.find(u8, text, "subagent.list") == null);
+        try testing.expect(std.mem.find(u8, text, "workflow.start") == null);
+        try testing.expect(std.mem.find(u8, text, "commitment") == null);
+        try testing.expect(std.mem.find(u8, text, "done{status=") != null);
+    }
 }

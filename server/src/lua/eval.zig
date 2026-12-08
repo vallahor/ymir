@@ -1056,12 +1056,15 @@ const Part = struct {
 };
 
 /// A string or number, a text result's text; null: no text.
-fn concat_text(v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) ?Part {
+fn concat_text(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error!?Part {
     switch (v.kind) {
         .string => return .{ .str = value.str_of(v) },
         .int => return .{ .text = value.int_text(buf, v.u.i) },
         .float => return .{ .text = value.fmt_float(buf, v.u.f) },
-        // A text-tagged or result table comes from tool results: none yet.
+        .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) {
+            const s = try meta.tostring_value(ev, v);
+            return .{ .str = value.str_of(s) };
+        },
         else => {},
     }
     return null;
@@ -1071,8 +1074,8 @@ fn concat_text(v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) ?Part {
 fn concat(ev: *Eval, a: Value, b: Value, id: NodeId) Error!Value {
     var buf_a: [value.NUMBER_TEXT_MAX]u8 = undefined;
     var buf_b: [value.NUMBER_TEXT_MAX]u8 = undefined;
-    const x = concat_text(a, &buf_a);
-    const y = concat_text(b, &buf_b);
+    const x = try concat_text(ev, a, &buf_a);
+    const y = try concat_text(ev, b, &buf_b);
     if (x == null or y == null) return concat_meta(ev, a, b, x != null, id);
     const n = x.?.len() + y.?.len();
     const o = &ev.o;

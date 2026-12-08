@@ -23,6 +23,9 @@ const Error = Query.ReadError || error{
 const INPUT_BYTES_MAX = 64 * 1024;
 const VALUE_BYTES_MAX = 1024 * 1024;
 const ROWS_MAX = 2000;
+/// Cap db{} JSON payload strictly below cap.OUT_MAX (50 KiB) at clean row boundaries so
+/// truncation never cuts JSON mid-payload before the Lua db{} helper decodes it.
+const DB_DETAILS_BYTES_MAX: usize = 48 * 1024;
 const SCHEMA_NAMES_MAX = 500;
 const TRANSCRIPT_BODY_BYTES = 300;
 const PROGRESS_INSTRUCTIONS = 1000;
@@ -991,6 +994,7 @@ fn cross_denied_table(name: []const u8) ?CrossDenied {
 
 fn readable_table(policy: Policy, name: []const u8) bool {
     if (listed(name, DENIED_TABLES)) return false;
+    if (std.ascii.startsWithIgnoreCase(name, "pragma_")) return false;
     if (policy == .cross_session and cross_denied_table(name) != null) return false;
     if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) {
         return policy == .snapshot and listed(name, &.{
@@ -1030,19 +1034,28 @@ fn authorize(
             return 1;
         }
     }
+    const is_json_each = std.ascii.eqlIgnoreCase(a, "json_each");
     const allowed = switch (action) {
         21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
         // SQLite omits the database and column for a table-only read, such as count(*).
         // The connection has no attached sources or temporary tables at this point.
         // A snapshot holds only the tree's rows: like the reference, any name of it reads
         // (a CTE, a schema prefix with a comment, the temp schema).
-        20 => readable_table(policy, a) and readable_column(b) and
+        // json_each is a read-only table-valued JSON function whose input columns are
+        // independently authorized by SQLITE_READ.
+        20 => (readable_table(policy, a) or is_json_each) and readable_column(b) and
             (policy == .snapshot or (origin == null and
-                (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)))),
+                (std.mem.eql(u8, db_name, "main") or
+                    (db_name.len == 0 and (b.len == 0 or is_json_each))))),
         31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
-        // Only snapshots can expose raw schema: no source DDL or virtual tables were copied.
-        19 => policy == .snapshot and b.len != 0 and readable_table(policy, b) and
-            listed(a, &.{ "table_info", "table_xinfo", "index_list", "foreign_key_list" }),
+        // Snapshots allow the read-only schema pragma set; session and external connections
+        // allow read-only table_info only on tables readable under their policy.
+        19 => b.len != 0 and readable_table(policy, b) and
+            (database == null or std.mem.eql(u8, db_name, "main")) and
+            if (policy == .snapshot)
+                listed(a, &.{ "table_info", "table_xinfo", "index_list", "foreign_key_list" })
+            else
+                listed(a, &.{"table_info"}),
         else => false,
     };
     if (!allowed) state.other_denied = true;
@@ -1322,7 +1335,11 @@ fn execute_db(
     defer connection.set_authorizer(null, null) catch |err|
         std.log.warn("db: could not clear the query authorizer: {t}", .{err});
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
-    var statement = connection.prepare_read(sql) catch |err| {
+    // Keep SQLITE_PREPARE_NO_VTAB on unless the query explicitly uses `json_each` (and does not
+    // try to touch `pragma_*`), so virtual table modules stay disabled by default.
+    const allow_vtab = has_word_ignore_case(args.sql, "json_each") and
+        std.ascii.findIgnoreCase(args.sql, "pragma_") == null;
+    var statement = connection.prepare_read_options(sql, allow_vtab) catch |err| {
         if (err == error.Authorization and !auth.other_denied) {
             if (auth.cross_denied) |denied| return .{
                 .text = try arena.print(
@@ -1339,13 +1356,14 @@ fn execute_db(
     if (statement.column_count() == 0) return error.BadArguments;
     if (args.args.len > statement.parameter_count()) return error.BadArguments;
     try Query.bind(statement, args.args);
-    return Query.render_with_source(
+    return Query.render_bounded(
         arena,
         statement,
         row_limit(args.limit, 200),
         "",
         cross_head,
         source_info,
+        DB_DETAILS_BYTES_MAX,
     ) catch |err| query_failure(connection, io, arena, failing, err);
 }
 
@@ -1581,6 +1599,20 @@ fn names_of(names: sqlite.Db, arena: Allocator, table: ?[]const u8) Error![]cons
         if (name.len > 0) try out.append(arena, try arena.dupe(u8, name));
     }
     return out.items;
+}
+
+fn has_word_ignore_case(text: []const u8, word: []const u8) bool {
+    var start: usize = 0;
+    for (0..text.len + 1) |index| {
+        const inside = index < text.len and switch (text[index]) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_' => true,
+            else => false,
+        };
+        if (inside) continue;
+        if (index > start and std.ascii.eqlIgnoreCase(text[start..index], word)) return true;
+        start = index + 1;
+    }
+    return false;
 }
 
 /// Whether `word` is one of the words of `text`: runs of a-z, 0-9 and `_`.
@@ -3670,4 +3702,181 @@ test "peer: S2-discovery query from projects and sessions" {
     try testing.expect(!projs.failed);
     const sess = try PeerFixture.run_query(place, arena, "{\"from\":\"sessions\"}");
     try testing.expect(!sess.failed);
+}
+
+test "db read: large result sets truncate cleanly at row boundary with valid JSON" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var ext = try fixture_db(tmp.dir, arena, "big.db");
+    defer ext.close();
+    try ext.exec("CREATE TABLE rows(id INTEGER, body TEXT)");
+    const payload: [600]u8 = @splat('x');
+    var stmt = try ext.prepare("INSERT INTO rows VALUES (?1, ?2)");
+    defer stmt.finalize();
+    for (1..201) |i| {
+        stmt.reset();
+        try stmt.bind_int(1, @intCast(i));
+        try stmt.bind_text(2, &payload);
+        _ = try stmt.step();
+    }
+
+    // Also test a single ultra-wide row (20 columns * 3500 bytes = 70 KiB raw).
+    try ext.exec(
+        \\CREATE TABLE wide(c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT,
+        \\  c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT, c10 TEXT,
+        \\  c11 TEXT, c12 TEXT, c13 TEXT, c14 TEXT, c15 TEXT,
+        \\  c16 TEXT, c17 TEXT, c18 TEXT, c19 TEXT, c20 TEXT)
+    );
+    const wide_cell: [3500]u8 = @splat('w');
+    var wstmt = try ext.prepare(
+        "INSERT INTO wide VALUES (?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1,?1)",
+    );
+    defer wstmt.finalize();
+    try wstmt.bind_text(1, &wide_cell);
+    _ = try wstmt.step();
+
+    const place: Query.Place = .{
+        .project = ext,
+        .planner = ext,
+        .session = "",
+        .caller = .{
+            .id = "sup:s_1",
+            .session = "s_1",
+            .cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+        },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const res = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"big.db\",\"sql\":\"SELECT id, body FROM rows ORDER BY id\",\"limit\":200}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(res.details_json.len <= DB_DETAILS_BYTES_MAX);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, res.details_json, .{});
+    const obj = parsed.value.object;
+    try testing.expect(obj.get("truncated").?.bool);
+    try testing.expect(obj.get("more").?.bool);
+    const count = obj.get("count").?.integer;
+    try testing.expect(count > 0 and count < 200);
+    try testing.expectEqual(@as(usize, @intCast(count)), obj.get("rows").?.array.items.len);
+
+    const wide_res = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"big.db\",\"sql\":\"SELECT * FROM wide\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!wide_res.failed);
+    try testing.expect(wide_res.details_json.len <= DB_DETAILS_BYTES_MAX);
+    const wide_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        arena,
+        wide_res.details_json,
+        .{},
+    );
+    try testing.expect(wide_parsed.value.object.get("truncated").?.bool);
+    try testing.expectEqual(@as(usize, 1), wide_parsed.value.object.get("rows").?.array.items.len);
+}
+
+test "db read: session DB allows PRAGMA table_info and json_each on allowed tables" {
+    var f: PeerFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // Populate item, entry (disallowed on session), and vault (credentials) in s_one's session.db.
+    {
+        const path_z = try arena.dupeSentinel(u8, f.s_one_path, 0);
+        var sdb = try sqlite.Db.open(path_z, .read_write);
+        defer sdb.close();
+        try sdb.exec(
+            \\CREATE TABLE IF NOT EXISTS item(id INTEGER PRIMARY KEY, data TEXT);
+            \\INSERT INTO item(id, data) VALUES (1, '{"tags":["alpha","beta"]}');
+            \\CREATE TABLE IF NOT EXISTS entry(id INTEGER, secret TEXT);
+            \\INSERT INTO entry VALUES (1, 'private-entry');
+            \\CREATE TABLE IF NOT EXISTS vault(id INTEGER, secret TEXT);
+            \\INSERT INTO vault VALUES (1, 'top-secret');
+        );
+    }
+
+    const own = f.place_as("sup:s_one", "s_one", f.s_one_path);
+
+    // PRAGMA table_info(item) succeeds on own session DB.
+    const pragma_ok = try db(
+        own,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"sql\":\"PRAGMA table_info(item)\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!pragma_ok.failed);
+    try testing.expect(std.mem.find(u8, pragma_ok.text, "data") != null);
+
+    // json_each(...) succeeds on allowed session table column.
+    const json_each_ok = try db(
+        own,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"SELECT j.value FROM item, json_each(item.data, '$.tags') j ORDER BY j.value\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!json_each_ok.failed);
+    try testing.expect(std.mem.find(u8, json_each_ok.text, "alpha") != null);
+    try testing.expect(std.mem.find(u8, json_each_ok.text, "beta") != null);
+
+    // Disallowed tables, credentials, writes, ATTACH, and other pragmas stay refused.
+    for ([_][]const u8{
+        "{\"name\":\"session\",\"sql\":\"PRAGMA table_info(entry)\"}",
+        "{\"name\":\"session\",\"sql\":\"PRAGMA table_info(vault)\"}",
+        "{\"name\":\"session\",\"sql\":\"PRAGMA writable_schema=ON\"}",
+        "{\"name\":\"session\",\"sql\":\"ATTACH DATABASE ':memory:' AS x\"}",
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"SELECT j.value FROM json_each((SELECT secret FROM vault)) j\"}",
+    }) |bad_args| {
+        const refused = try db(own, testing.io, arena, bad_args, &stop, null, .{});
+        try testing.expect(refused.failed);
+        try testing.expect(std.mem.find(u8, refused.text, "top-secret") == null);
+        try testing.expect(std.mem.find(u8, refused.text, "private-entry") == null);
+    }
+
+    // Cross-session DB: setting stays refused, while agent_message table_info succeeds.
+    const cross_setting = try db(
+        own,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"sql\":\"PRAGMA table_info(setting)\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(cross_setting.failed);
+    const cross_item = try db(
+        own,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"sql\":\"PRAGMA table_info(agent_message)\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_item.failed);
+    try testing.expect(std.mem.find(u8, cross_item.text, "data") != null);
 }

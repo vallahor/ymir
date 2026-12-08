@@ -473,6 +473,15 @@ pub const SessionCatalog = struct {
         full.powershell = session.harness.powershell_version() != null;
         full.lsp = session.covers(.lsp);
         full.tree_sitter = session.covers(.tree_sitter);
+        if (session.codemode.coordination != null) {
+            if (full.subagent_available == null) {
+                full.subagent_available = full.form.plans() and
+                    session.codemode.catalog.find("subagent") != null;
+            }
+            if (full.commitment_available == null) {
+                full.commitment_available = full.form.plans();
+            }
+        }
         return session.agent_tools.describe(full);
     }
 

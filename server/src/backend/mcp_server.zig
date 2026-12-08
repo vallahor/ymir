@@ -14,6 +14,8 @@ const c = std.c;
 const descriptor = @import("descriptor.zig");
 const CallFilter = descriptor.CallFilter;
 const AgentTool = @import("../codemode/agent_tool.zig");
+const lua_ast = @import("../lua/ast.zig");
+const LuaParser = @import("../lua/parser.zig");
 const fd_module = @import("../loop/fd.zig");
 const Fd = fd_module.Fd;
 const unix_socket = @import("../loop/unix_socket.zig");
@@ -295,9 +297,10 @@ pub fn deinit(self: *McpServer) void {
 }
 
 /// Detects inline Python invocations (`python[3[.x]]` followed by whitespace and `-c`, `-`, or
-/// `<<`) while allowing normal project scripts (`python3 script.py`, `python -m pytest`).
-pub fn is_inline_python(code: []const u8) bool {
-    var rest = code;
+/// `<<`) inside a shell command string while allowing normal project scripts
+/// (`python3 script.py`, `python -m pytest`).
+pub fn is_inline_python_command(command: []const u8) bool {
+    var rest = command;
     while (true) {
         const idx = std.mem.indexOf(u8, rest, "python") orelse return false;
         var j = idx + "python".len;
@@ -322,6 +325,215 @@ pub fn is_inline_python(code: []const u8) bool {
         }
         rest = rest[j..];
     }
+}
+
+/// Detects inline Python invocations ONLY inside shell command arguments of a Lua codemode script
+/// (`tools.bash`, `tools.powershell`, and `steps` commands), never in prose string literals
+/// passed to `subagent.code`, `tools.edit`, `tools.grep`, or Lua comments.
+pub fn is_inline_python(code: []const u8) bool {
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    return is_inline_python_with_allocator(arena_state.allocator(), code) catch false;
+}
+
+fn is_inline_python_with_allocator(arena: Allocator, code: []const u8) Allocator.Error!bool {
+    // Fast path: skip Lua parsing when the script does not mention the interpreter name.
+    if (std.mem.indexOf(u8, code, "python") == null) return false;
+    var parser: LuaParser = undefined;
+    parser.init(arena);
+    defer parser.deinit();
+    if (!try parser.parse(code, .{})) return false;
+    const tree = &parser.ast;
+
+    // Collect constant string bindings of local variables so indirect shell invocations
+    // (`local c = ...; tools.bash{command=c}`) are still caught without flagging prose locals.
+    var locals: std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8) = .empty;
+    const node_count: u32 = @intCast(tree.nodes.len);
+    for (0..node_count) |raw_id| {
+        const node = tree.full(@intCast(raw_id));
+        switch (node.kind) {
+            .local_decl => {
+                const vars = tree.span_ids(node.vars);
+                const vals = tree.span_ids(node.list);
+                for (vars, 0..) |var_id, i| {
+                    if (i >= vals.len) break;
+                    if (try eval_const_string(arena, tree, &locals, vals[i], 0)) |s| {
+                        try locals.put(arena, var_id, s);
+                    }
+                }
+            },
+            .assign => {
+                const targets = tree.span_ids(node.list2);
+                const vals = tree.span_ids(node.list);
+                for (targets, 0..) |target_id, i| {
+                    if (i >= vals.len) break;
+                    const target = tree.full(target_id);
+                    if (target.kind != .local) continue;
+                    const var_id: lua_ast.VarId = @intCast(target.v);
+                    if (try eval_const_string(arena, tree, &locals, vals[i], 0)) |s| {
+                        try locals.put(arena, var_id, s);
+                    } else {
+                        _ = locals.remove(var_id);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    for (0..node_count) |raw_id| {
+        const node = tree.full(@intCast(raw_id));
+        if (node.kind != .call) continue;
+        const call_kind = shell_call_kind(tree, node.a) orelse continue;
+        const args = tree.span_ids(node.list);
+        if (args.len == 0) continue;
+        switch (call_kind) {
+            .bash_tool => {
+                if (try check_bash_arg(arena, tree, &locals, args[0])) return true;
+            },
+            .steps_helper => {
+                if (try check_steps_arg(arena, tree, &locals, args[0])) return true;
+            },
+        }
+    }
+    return false;
+}
+
+const ShellCallKind = enum { bash_tool, steps_helper };
+const ShellGlobal = enum { steps, tools };
+const ShellToolField = enum { bash, powershell };
+const CommandField = enum { command, cmd };
+
+fn shell_call_kind(tree: *const lua_ast.Ast, callee_id: lua_ast.NodeId) ?ShellCallKind {
+    const callee = tree.full(callee_id);
+    switch (callee.kind) {
+        .global => {
+            const global = std.meta.stringToEnum(
+                ShellGlobal,
+                tree.name_text(callee.name),
+            ) orelse return null;
+            return switch (global) {
+                .steps => .steps_helper,
+                .tools => null,
+            };
+        },
+        .index => {
+            const base = tree.full(callee.a);
+            const is_tools = switch (base.kind) {
+                .global, .local => std.meta.stringToEnum(
+                    ShellGlobal,
+                    tree.name_text(base.name),
+                ) == .tools,
+                else => false,
+            };
+            if (!is_tools) return null;
+            const key_node = tree.full(callee.b);
+            if (key_node.kind != .string) return null;
+            const field = std.meta.stringToEnum(
+                ShellToolField,
+                tree.str_text(@intCast(key_node.v)),
+            ) orelse return null;
+            return switch (field) {
+                .bash, .powershell => .bash_tool,
+            };
+        },
+        else => return null,
+    }
+}
+
+fn check_bash_arg(
+    arena: Allocator,
+    tree: *const lua_ast.Ast,
+    locals: *const std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8),
+    arg_id: lua_ast.NodeId,
+) Allocator.Error!bool {
+    if (try eval_const_string(arena, tree, locals, arg_id, 0)) |cmd| {
+        return is_inline_python_command(cmd);
+    }
+    const arg_node = tree.full(arg_id);
+    if (arg_node.kind != .table) return false;
+    const keys = tree.span_ids(arg_node.list2);
+    const values = tree.span_ids(arg_node.list);
+    for (values, 0..) |val_id, i| {
+        const key_id = if (i < keys.len) keys[i] else 0;
+        if (key_id == 0) {
+            if (i == 0) {
+                if (try eval_const_string(arena, tree, locals, val_id, 0)) |cmd| {
+                    if (is_inline_python_command(cmd)) return true;
+                }
+            }
+            continue;
+        }
+        const key_node = tree.full(key_id);
+        if (key_node.kind != .string) continue;
+        if (std.meta.stringToEnum(CommandField, tree.str_text(@intCast(key_node.v))) != null) {
+            if (try eval_const_string(arena, tree, locals, val_id, 0)) |cmd| {
+                if (is_inline_python_command(cmd)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn check_steps_arg(
+    arena: Allocator,
+    tree: *const lua_ast.Ast,
+    locals: *const std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8),
+    arg_id: lua_ast.NodeId,
+) Allocator.Error!bool {
+    const outer = tree.full(arg_id);
+    if (outer.kind != .table) return false;
+    for (tree.span_ids(outer.list)) |entry_id| {
+        const entry = tree.full(entry_id);
+        if (entry.kind != .table) continue;
+        const keys = tree.span_ids(entry.list2);
+        const values = tree.span_ids(entry.list);
+        var pos_index: usize = 0;
+        for (values, 0..) |val_id, i| {
+            const key_id = if (i < keys.len) keys[i] else 0;
+            if (key_id == 0) {
+                pos_index += 1;
+                if (pos_index == 2) {
+                    if (try eval_const_string(arena, tree, locals, val_id, 0)) |cmd| {
+                        if (is_inline_python_command(cmd)) return true;
+                    }
+                }
+                continue;
+            }
+            const key_node = tree.full(key_id);
+            if (key_node.kind != .string) continue;
+            if (std.meta.stringToEnum(CommandField, tree.str_text(@intCast(key_node.v))) != null) {
+                if (try eval_const_string(arena, tree, locals, val_id, 0)) |cmd| {
+                    if (is_inline_python_command(cmd)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn eval_const_string(
+    arena: Allocator,
+    tree: *const lua_ast.Ast,
+    locals: *const std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8),
+    id: lua_ast.NodeId,
+    depth: u8,
+) Allocator.Error!?[]const u8 {
+    if (depth > 16) return null;
+    const node = tree.full(id);
+    return switch (node.kind) {
+        .string => tree.str_text(@intCast(node.v)),
+        .local => locals.get(@intCast(node.v)),
+        .paren => try eval_const_string(arena, tree, locals, node.a, depth + 1),
+        .binary => if (node.op == .concat) blk: {
+            const lhs = try eval_const_string(arena, tree, locals, node.a, depth + 1) orelse
+                break :blk null;
+            const rhs = try eval_const_string(arena, tree, locals, node.b, depth + 1) orelse
+                break :blk null;
+            break :blk try std.mem.concat(arena, u8, &.{ lhs, rhs });
+        } else null,
+        else => null,
+    };
 }
 
 fn is_word_byte(ch: u8) bool {
@@ -449,7 +661,7 @@ fn handle_tools_call(
     for (self.config.call_filters) |filter| {
         switch (filter) {
             .inline_python => {
-                if (is_inline_python(code)) {
+                if (try is_inline_python_with_allocator(arena, code)) {
                     if (self.config.on_result) |cb| {
                         cb(self.config.ctx, parent_call_id, AGY_INLINE_PYTHON, true);
                     }
@@ -1453,10 +1665,33 @@ test "backend_mcp: call_filters refuse inline_python and append lua_hint on synt
     const heredoc_sample = "tools.bash{command=\"python3 - <<EOF\\nprint(1)\\nEOF\"}";
     try std.testing.expect(is_inline_python(heredoc_sample));
     try std.testing.expect(is_inline_python("tools.bash{command=\"python <<EOF\"}"));
-    try std.testing.expect(is_inline_python("python3 -"));
+    try std.testing.expect(is_inline_python("tools.bash{command=\"python3 -\"}"));
+    try std.testing.expect(is_inline_python_command("python3 -"));
+    try std.testing.expect(is_inline_python("tools.bash{command=[=[python3 -c 'print(1)']=]}"));
+    try std.testing.expect(is_inline_python("tools.powershell{command=\"python -c 'x'\"}"));
+    try std.testing.expect(is_inline_python("steps{{\"run\", \"python3 -c 1\"}}"));
+    try std.testing.expect(is_inline_python(
+        "local cmd = \"python3 -c 1\"; tools.bash{command=cmd}",
+    ));
+    try std.testing.expect(is_inline_python(
+        "tools.bash{command=\"echo a && \" .. \"python -c 1\"}",
+    ));
     try std.testing.expect(!is_inline_python("tools.bash{command=\"python3 tests/run.py\"}"));
     try std.testing.expect(!is_inline_python("tools.bash{command=\"python -m pytest\"}"));
     try std.testing.expect(!is_inline_python("local python_ver = 3"));
+    // Non-bash string literals, prose briefs, edits, greps, and comments must NOT be refused.
+    try std.testing.expect(!is_inline_python(
+        "subagent.code{task=\"Never run python3 -c in bash\", " ++
+            "accept={\"ok\"}, scout_skip=\"docs\"}",
+    ));
+    try std.testing.expect(!is_inline_python(
+        "tools.edit{path=\"doc.md\", oldText=\"a\", newText=\"python -c 'print(1)'\"}",
+    ));
+    try std.testing.expect(!is_inline_python(
+        "tools.grep{pattern=\"python3 -c\", path=\"server\"}",
+    ));
+    try std.testing.expect(!is_inline_python("local note = \"python - <<EOF\"; text(note)"));
+    try std.testing.expect(!is_inline_python("-- python3 -c comment\ntools.read{path=\"a.zig\"}"));
 
     var ctx: TestRunnerCtx = .{
         .gpa = gpa,

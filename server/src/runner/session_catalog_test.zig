@@ -2202,11 +2202,50 @@ test "reference scout: clone evidence into a worker session" {
     try reference_contains(recall.text, "return 7");
     try reference_contains(recall.text, try arena.print("clone of parent {s}", .{id}));
 
+    // Normal oversized scout clone auto-trims text to fit the 7,936-byte worker start budget.
     const padding: [9000]u8 = @splat('y');
     try project.write("src/big.odin", "package a\nbig :: proc() {\n /* " ++ padding ++ " */\n}\n");
     const large = try sender.scout.call(arena, try clone_fixture_args(arena, "big"), false);
     const big = try clone_selection(arena, try clone_evidence_id(large.text));
-    const too_large = try worker.prepare(arena, sender, big, null, "");
+    const trimmed = try worker.prepare(arena, sender, big, null, "");
+    try testing.expect(!trimmed.failed);
+    try testing.expect(trimmed.text.len + 256 <= 8192);
+    try reference_contains(trimmed.text, "trimmed to fit worker start budget");
+    const received_big = try worker.receive_bounded(arena, receiver, trimmed.text, "", 0);
+    try reference_contains(received_big, "trimmed to fit worker start budget");
+
+    // Un-trimmable oversize clones (metadata alone exceeds budget) keep the exact oversize refusal.
+    var many_files: std.ArrayList(RecallStore.File) = .empty;
+    for (0..45) |i| {
+        try many_files.append(arena, .{
+            .path = try arena.print("src/module_dir_{d}/very_long_file_name_{d}.odin", .{ i, i }),
+            .version = 1,
+        });
+    }
+    const meta_id = (try sender.scout.store.?.put(
+        arena,
+        .{
+            .session = sender.scout.session,
+            .text = "Evidence summary",
+            .scope = "src",
+            .roots = &.{"src"},
+            .files = many_files.items,
+        },
+        sender.scout.now_ms(),
+    )).?;
+    const four_clones_json = try std.json.Stringify.valueAlloc(arena, .{
+        .{ .clone = meta_id },
+        .{ .clone = meta_id },
+        .{ .clone = meta_id },
+        .{ .clone = meta_id },
+    }, .{});
+    const four_clones = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        four_clones_json,
+        .{},
+    );
+    const too_large = try worker.prepare(arena, sender, four_clones, null, "");
     try testing.expect(too_large.failed);
     try reference_contains(too_large.text, "scout clones encode to");
     try reference_contains(too_large.text, "clone a narrower result");

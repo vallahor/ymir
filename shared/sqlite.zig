@@ -384,18 +384,26 @@ pub const Db = struct {
         _ = c.sqlite3_limit(db.handle, 0, bytes); // SQLITE_LIMIT_LENGTH
     }
 
-    /// Prepares exactly one read-only statement. The connection must also have an authorizer:
-    /// SQLite calls some operations read-only even though they change connection state.
+    /// Prepares exactly one read-only statement with virtual tables disabled. The connection must
+    /// also have an authorizer: SQLite calls some operations read-only even though they change
+    /// connection state.
     pub fn prepare_read(db: Db, sql: [:0]const u8) Error!Statement {
+        return db.prepare_read_options(sql, false);
+    }
+
+    /// Prepares exactly one read-only statement, optionally allowing authorizer-checked virtual
+    /// tables (such as SQLite's built-in read-only `json_each`).
+    pub fn prepare_read_options(db: Db, sql: [:0]const u8, allow_vtab: bool) Error!Statement {
         if (sql.len >= SQL_BYTES_MAX) return error.TooBig;
         if (std.mem.findScalar(u8, sql, 0) != null) return error.Misuse;
         var handle: ?*c.sqlite3_stmt = null;
         var tail: ?[*]const u8 = null;
+        const flags: c_uint = if (allow_vtab) 0 else c.PREPARE_NO_VTAB;
         try check(c.sqlite3_prepare_v3(
             db.handle,
             sql.ptr,
             @intCast(sql.len + 1),
-            c.PREPARE_NO_VTAB,
+            flags,
             &handle,
             &tail,
         ));

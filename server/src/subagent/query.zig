@@ -1104,8 +1104,47 @@ const Builder = struct {
     }
 };
 
+const FieldAlias = enum {
+    role,
+    created_at,
+    updated_at,
+    state,
+    title,
+};
+
+fn alias_field(from: From, name: []const u8) ?Field {
+    const alias = std.meta.stringToEnum(FieldAlias, name) orelse return null;
+    return switch (from) {
+        .runs => switch (alias) {
+            .role => .agent,
+            .created_at => .created,
+            else => null,
+        },
+        .lessons => switch (alias) {
+            .created_at => .created,
+            .updated_at => .updated,
+            else => null,
+        },
+        .commitments => switch (alias) {
+            .state => .state_tag,
+            .title => .text,
+            else => null,
+        },
+        .steps => switch (alias) {
+            .updated_at => .updated,
+            else => null,
+        },
+        else => null,
+    };
+}
+
 fn find_column(from: From, name: []const u8) ?Column {
-    return entities.get(from).column(std.meta.stringToEnum(Field, name) orelse return null);
+    const entity = entities.get(from);
+    if (std.meta.stringToEnum(Field, name)) |field| {
+        if (entity.column(field)) |column| return column;
+    }
+    const mapped = alias_field(from, name) orelse return null;
+    return entity.column(mapped);
 }
 
 fn kind_text(kind: Kind) []const u8 {
@@ -1142,11 +1181,7 @@ fn condition(builder: *Builder, out: *Writer, name: []const u8, input: Value) Bu
                 "query: where {s}: use {{null=true}} for no value",
                 .{name},
             )),
-            .array => return builder.invalid(try arena.print(
-                "query: where {s} takes a value or an operator table; " ++
-                    "a list goes in {{[\"in\"]={{...}}}}",
-                .{name},
-            )),
+            .array => return operator(builder, out, ref, raw, .in, value),
             else => {},
         }
         try builder.where_value(ref, value, false);
@@ -1934,6 +1969,7 @@ fn read(
         builder.cross_head,
         builder.from,
         builder.source,
+        null,
     );
 }
 
@@ -1949,6 +1985,7 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
         builder.cross_head,
         builder.from,
         builder.source,
+        null,
     );
 }
 
@@ -2975,7 +3012,7 @@ pub fn render(
     limit: u32,
     scope_text: []const u8,
 ) ReadError!Result {
-    return render_rows(arena, statement, limit, scope_text, "", null, null);
+    return render_rows(arena, statement, limit, scope_text, "", null, null, null);
 }
 
 pub fn render_with_head(
@@ -2985,7 +3022,7 @@ pub fn render_with_head(
     scope_text: []const u8,
     cross_head: []const u8,
 ) ReadError!Result {
-    return render_rows(arena, statement, limit, scope_text, cross_head, null, null);
+    return render_rows(arena, statement, limit, scope_text, cross_head, null, null, null);
 }
 
 pub fn render_with_source(
@@ -2996,7 +3033,40 @@ pub fn render_with_source(
     cross_head: []const u8,
     source_info: ?peer.Source,
 ) ReadError!Result {
-    return render_rows(arena, statement, limit, scope_text, cross_head, null, source_info);
+    return render_rows(arena, statement, limit, scope_text, cross_head, null, source_info, null);
+}
+
+pub fn render_bounded(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+    cross_head: []const u8,
+    source_info: ?peer.Source,
+    max_details_bytes: usize,
+) ReadError!Result {
+    return render_rows(
+        arena,
+        statement,
+        limit,
+        scope_text,
+        cross_head,
+        null,
+        source_info,
+        max_details_bytes,
+    );
+}
+
+fn json_escaped_len(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |byte| {
+        n += switch (byte) {
+            '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => 2,
+            0x00...0x07, 0x0b, 0x0e...0x1f => 6,
+            else => 1,
+        };
+    }
+    return n;
 }
 
 fn render_rows(
@@ -3007,6 +3077,7 @@ fn render_rows(
     cross_head: []const u8,
     source: ?From,
     source_info: ?peer.Source,
+    max_details_bytes: ?usize,
 ) ReadError!Result {
     const columns = statement.column_count();
     if (columns > COLUMNS_MAX) return error.TooBig;
@@ -3038,74 +3109,164 @@ fn render_rows(
     }
     try text.writer.writeByte('\n');
     try rows.writer.writeByte('[');
+    var columns_buf: Writer.Allocating = .init(arena);
+    try columns_buf.writer.print("{f}", .{std.json.fmt(header[0..columns], .{})});
+    var meta_extra: Writer.Allocating = .init(arena);
+    if (scope_text.len != 0) try meta_extra.writer.print("\"scope\":{f},", .{
+        std.json.fmt(try arena.print("scope: {s}", .{scope_text}), .{}),
+    });
+    if (source_info) |src| {
+        try meta_extra.writer.writeAll("\"source\":{\"session\":");
+        if (src.session) |sid| {
+            try meta_extra.writer.print("{f}", .{std.json.fmt(sid, .{})});
+        } else {
+            try meta_extra.writer.writeAll("null");
+        }
+        try meta_extra.writer.print(",\"project\":{f}}},", .{std.json.fmt(src.project, .{})});
+    }
+    // Fixed JSON framing + count/more/truncated + closing footer reserve.
+    const DETAILS_FRAME_RESERVE: usize = 256;
+    const base_overhead = columns_buf.written().len + meta_extra.written().len +
+        DETAILS_FRAME_RESERVE;
+    var text_json_len = json_escaped_len(text.written());
+    var row_json: Writer.Allocating = .init(arena);
+    var row_text: Writer.Allocating = .init(arena);
     var count: u32 = 0;
     var more = false;
+    var truncated = false;
     while (try statement.step()) : (count += 1) {
         if (count == limit or text.written().len > ROW_BYTES_MAX) {
             more = true;
             break;
         }
-        if (count != 0) try rows.writer.writeByte(',');
-        try rows.writer.writeByte('{');
-        for (header[0..columns], 0..) |name, index| {
-            if (index != 0) {
-                try rows.writer.writeByte(',');
-                try text.writer.writeByte('\t');
-            }
-            try rows.writer.print("{f}:", .{std.json.fmt(name, .{})});
-            if (ops_column == index and statement.column_type(@intCast(index)) == .text) {
-                // json_extract returns arrays as SQL text. Only the typed query may unwrap one;
-                // a db() column aliased as "ops" must stay an ordinary bounded cell.
-                const value = statement.column_text(@intCast(index));
-                const OPS_BYTES_MAX = 16 * 1024;
-                if (value.len > OPS_BYTES_MAX) return error.TooBig;
-                if (value.len == 0 or value[0] != '[' or !try std.json.validate(arena, value)) {
-                    return error.Sqlite;
+        try write_row(
+            arena,
+            &row_json,
+            &row_text,
+            statement,
+            header[0..columns],
+            ops_column,
+            locked_column,
+            full_verdict_column,
+            CELL_BYTES_MAX,
+        );
+        if (max_details_bytes) |cap_bytes| {
+            const comma_len: usize = if (count != 0) 1 else 0;
+            const projected = base_overhead + rows.written().len + comma_len +
+                row_json.written().len + text_json_len + json_escaped_len(row_text.written()) + 2;
+            if (projected > cap_bytes) {
+                if (count > 0) {
+                    more = true;
+                    truncated = true;
+                    break;
                 }
-                try rows.writer.writeAll(value);
-                try text.writer.writeAll(value);
-            } else if (locked_column == index and
-                statement.column_type(@intCast(index)) == .integer)
-            {
-                const flag = statement.column_int(@intCast(index)) != 0;
-                const word = if (flag) "true" else "false";
-                try rows.writer.writeAll(word);
-                try text.writer.writeAll(word);
-            } else {
-                const max_bytes: usize = if (full_verdict_column == index)
-                    branch_ledger.VERDICT_TEXT_BYTES_MAX
-                else
-                    CELL_BYTES_MAX;
-                try cell(arena, &rows.writer, &text.writer, statement, @intCast(index), max_bytes);
+                // Each truncated cell carries column name, quotes, and truncation note in both
+                // rows JSON and text (~160 bytes per column).
+                const avail = cap_bytes -| base_overhead -| columns_buf.written().len -|
+                    (columns * 160);
+                const cell_cap = @max(@as(usize, 32), (avail / 2) / @max(@as(usize, 1), columns));
+                try write_row(
+                    arena,
+                    &row_json,
+                    &row_text,
+                    statement,
+                    header[0..columns],
+                    ops_column,
+                    locked_column,
+                    full_verdict_column,
+                    cell_cap,
+                );
+                truncated = true;
             }
         }
-        try rows.writer.writeByte('}');
+        if (count != 0) try rows.writer.writeByte(',');
+        try rows.writer.writeAll(row_json.written());
+        try text.writer.writeAll(row_text.written());
         try text.writer.writeByte('\n');
+        text_json_len += json_escaped_len(row_text.written()) + 2;
     }
     try rows.writer.writeByte(']');
-    if (more) try text.writer.print("… more rows (limit={d}, or LIMIT/OFFSET in the sql)", .{
-        @min(limit * 2, 2_000),
-    }) else try text.writer.print("({d} row{s})", .{ count, if (count == 1) "" else "s" });
+    if (truncated) {
+        try text.writer.print(
+            "… more rows (truncated at {d} row{s} to fit output cap; " ++
+                "use LIMIT/OFFSET or select fewer columns)",
+            .{ count, if (count == 1) "" else "s" },
+        );
+    } else if (more) {
+        try text.writer.print("… more rows (limit={d}, or LIMIT/OFFSET in the sql)", .{
+            @min(limit * 2, 2_000),
+        });
+    } else {
+        try text.writer.print("({d} row{s})", .{ count, if (count == 1) "" else "s" });
+    }
     var details: Writer.Allocating = .init(arena);
     try details.writer.writeAll("{\"columns\":");
-    try details.writer.print("{f},\"rows\":{s},\"count\":{d},\"more\":{},", .{
-        std.json.fmt(header[0..columns], .{}), rows.written(), count, more,
+    try details.writer.print("{s},\"rows\":{s},\"count\":{d},\"more\":{},", .{
+        columns_buf.written(), rows.written(), count, more,
     });
-    if (scope_text.len != 0) try details.writer.print("\"scope\":{f},", .{
-        std.json.fmt(try arena.print("scope: {s}", .{scope_text}), .{}),
-    });
-    if (source_info) |src| {
-        try details.writer.writeAll("\"source\":{\"session\":");
-        if (src.session) |sid| {
-            try details.writer.print("{f}", .{std.json.fmt(sid, .{})});
-        } else {
-            try details.writer.writeAll("null");
-        }
-        try details.writer.print(",\"project\":{f}}},", .{std.json.fmt(src.project, .{})});
+    if (truncated) {
+        try details.writer.writeAll("\"truncated\":true,");
     }
+    try details.writer.writeAll(meta_extra.written());
     try details.writer.print("\"text\":{f}", .{std.json.fmt(text.written(), .{})});
     try details.writer.writeByte('}');
     return .{ .text = text.written(), .details_json = details.written() };
+}
+
+fn write_row(
+    arena: Allocator,
+    row_json: *Writer.Allocating,
+    row_text: *Writer.Allocating,
+    statement: sqlite.Statement,
+    header: []const []const u8,
+    ops_column: ?usize,
+    locked_column: ?usize,
+    full_verdict_column: ?usize,
+    default_cell_max: usize,
+) ReadError!void {
+    row_json.clearRetainingCapacity();
+    row_text.clearRetainingCapacity();
+    try row_json.writer.writeByte('{');
+    for (header, 0..) |name, index| {
+        if (index != 0) {
+            try row_json.writer.writeByte(',');
+            try row_text.writer.writeByte('\t');
+        }
+        try row_json.writer.print("{f}:", .{std.json.fmt(name, .{})});
+        if (ops_column == index and statement.column_type(@intCast(index)) == .text) {
+            // json_extract returns arrays as SQL text. Only the typed query may unwrap one;
+            // a db() column aliased as "ops" must stay an ordinary bounded cell.
+            const value = statement.column_text(@intCast(index));
+            const OPS_BYTES_MAX = 16 * 1024;
+            if (value.len > OPS_BYTES_MAX) return error.TooBig;
+            if (value.len == 0 or value[0] != '[' or !try std.json.validate(arena, value)) {
+                return error.Sqlite;
+            }
+            try row_json.writer.writeAll(value);
+            try row_text.writer.writeAll(value);
+        } else if (locked_column == index and
+            statement.column_type(@intCast(index)) == .integer)
+        {
+            const flag = statement.column_int(@intCast(index)) != 0;
+            const word = if (flag) "true" else "false";
+            try row_json.writer.writeAll(word);
+            try row_text.writer.writeAll(word);
+        } else {
+            const max_bytes: usize = if (full_verdict_column == index)
+                branch_ledger.VERDICT_TEXT_BYTES_MAX
+            else
+                default_cell_max;
+            try cell(
+                arena,
+                &row_json.writer,
+                &row_text.writer,
+                statement,
+                @intCast(index),
+                max_bytes,
+            );
+        }
+    }
+    try row_json.writer.writeByte('}');
 }
 
 fn cell(
@@ -3489,8 +3650,8 @@ const BAD = [_][2][]const u8{
         "(no value) or false (a value)" },
     .{ "{\"from\":\"runs\",\"where\":{\"plan\":{}}}", "query: where plan: an empty table; " ++
         "give a value or one of gt, lt, ge, le, like, in, null" },
-    .{ "{\"from\":\"runs\",\"where\":{\"id\":[\"a\",\"b\"]}}", "query: where id takes a value " ++
-        "or an operator table; a list goes in {[\"in\"]={...}}" },
+    .{ "{\"from\":\"runs\",\"where\":{\"id\":[]}}", "query: in takes a list of 1 to 100 " ++
+        "values, as {[\"in\"]={...}}" },
     .{ "{\"from\":\"runs\",\"where\":{\"id\":null}}", "query: where id: use {null=true} for " ++
         "no value" },
     .{ "{\"from\":\"runs\",\"where\":[\"id\"]}", "query: where is a table of field = value or " ++
@@ -3805,4 +3966,146 @@ test "query: runs filters by cause and refuses an unknown cause name" {
     try testing.expect(std.mem.find(u8, bad.text, "query: runs.cause is one of ") != null);
     try testing.expect(std.mem.find(u8, bad.text, "quota") != null);
     try testing.expect(std.mem.find(u8, bad.text, "got text \"nope\"") != null);
+}
+
+test "query: safe field aliases and where list sugar" {
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // Seed rows across runs, lessons, commitments, and steps.
+    try fixture.project.exec(
+        \\DROP TABLE run;
+        \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL DEFAULT '',
+        \\  name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+        \\  created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
+        \\  data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', metadata TEXT,
+        \\  session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '',
+        \\  plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0);
+        \\CREATE TABLE lesson (id INTEGER PRIMARY KEY, topic TEXT, title TEXT,
+        \\  symptom TEXT, cause TEXT, fix TEXT, paths TEXT DEFAULT '',
+        \\  created INTEGER, updated INTEGER, verified_commit TEXT DEFAULT '');
+        \\CREATE TABLE commitment (id INTEGER PRIMARY KEY, text TEXT, kind TEXT,
+        \\  source_tag TEXT, source_text TEXT DEFAULT '', source_id TEXT DEFAULT '',
+        \\  state_tag TEXT, run TEXT DEFAULT '', created INTEGER, updated INTEGER);
+        \\INSERT INTO run(id, name, state, supervisor, created, data) VALUES
+        \\  ('yw_a', 'alpha', 'done', 's1', 100, '{"role":"worker","agent":"worker"}'),
+        \\  ('yw_b', 'beta', 'running', 's1', 200, '{"role":"worker","agent":"reviewer"}');
+        \\INSERT INTO lesson(id, topic, title, symptom, cause, fix, created, updated) VALUES
+        \\  (1, 'lua', 't1', 's', 'c', 'f', 10, 20);
+        \\INSERT INTO commitment(id, text, kind, source_tag, state_tag, created, updated) VALUES
+        \\  (7, 'ship cm3', 'bug', 'user', 'open', 11, 22);
+    );
+    try fixture.planner.exec(
+        \\DROP TABLE plan;
+        \\DROP TABLE step;
+        \\CREATE TABLE plan (id INTEGER PRIMARY KEY, title TEXT, summary TEXT, state INTEGER,
+        \\  session TEXT, cwd TEXT, created INTEGER, updated INTEGER);
+        \\CREATE TABLE step (plan INTEGER, n INTEGER, title TEXT, summary TEXT, state INTEGER,
+        \\  who TEXT, brief TEXT, updated INTEGER);
+        \\CREATE TABLE entry (id INTEGER, plan INTEGER, n INTEGER, author TEXT);
+        \\CREATE TABLE decision (id INTEGER, plan INTEGER, author TEXT);
+        \\INSERT INTO plan(id, title, summary, state, session, cwd, created, updated) VALUES
+        \\  (1, 'p1', '', 1, 's1', '/p', 1, 2);
+        \\INSERT INTO step(plan, n, title, summary, state, who, brief, updated) VALUES
+        \\  (1, 1, 's1', '', 1, 'yw_a', '', 55);
+    );
+    const caller: Caller = .{ .id = "s1", .session = "s1", .cwd = "/p" };
+    const place = fixture.place(caller);
+
+    // runs: role -> agent, created_at -> created
+    const runs_alias = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"role\",\"created_at\"]," ++
+            "\"where\":{\"role\":\"reviewer\"},\"order\":\"-created_at\"}",
+        .{},
+    ));
+    try testing.expect(!runs_alias.failed);
+    try testing.expect(std.mem.find(u8, runs_alias.details_json, "\"id\":\"yw_b\"") != null);
+    try testing.expect(std.mem.find(u8, runs_alias.details_json, "\"role\":\"reviewer\"") != null);
+    try testing.expect(std.mem.find(u8, runs_alias.details_json, "\"created_at\":200") != null);
+    try testing.expect(std.mem.find(u8, runs_alias.details_json, "yw_a") == null);
+
+    // lessons: created_at -> created, updated_at -> updated
+    const lessons_alias = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"lessons\",\"select\":[\"id\",\"created_at\",\"updated_at\"]," ++
+            "\"where\":{\"updated_at\":20}}",
+        .{},
+    ));
+    try testing.expect(!lessons_alias.failed);
+    try testing.expect(std.mem.find(u8, lessons_alias.details_json, "\"created_at\":10") != null);
+    try testing.expect(std.mem.find(u8, lessons_alias.details_json, "\"updated_at\":20") != null);
+
+    // commitments: state -> state_tag, title -> text
+    const comm_alias = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"commitments\",\"select\":[\"id\",\"state\",\"title\"]," ++
+            "\"where\":{\"state\":\"open\"}}",
+        .{},
+    ));
+    try testing.expect(!comm_alias.failed);
+    try testing.expect(std.mem.find(u8, comm_alias.details_json, "\"state\":\"open\"") != null);
+    try testing.expect(std.mem.find(u8, comm_alias.details_json, "\"title\":\"ship cm3\"") != null);
+
+    // steps: updated_at -> updated
+    const steps_alias = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"steps\",\"select\":[\"n\",\"updated_at\"],\"where\":{\"updated_at\":55}}",
+        .{},
+    ));
+    try testing.expect(!steps_alias.failed);
+    try testing.expect(std.mem.find(u8, steps_alias.details_json, "\"updated_at\":55") != null);
+
+    // where list sugar: plain array equals {["in"]={...}}
+    const list_sugar = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\"],\"where\":{\"id\":[\"yw_a\",\"yw_b\"]}}",
+        .{},
+    ));
+    try testing.expect(!list_sugar.failed);
+    try testing.expect(std.mem.find(u8, list_sugar.details_json, "\"yw_a\"") != null);
+    try testing.expect(std.mem.find(u8, list_sugar.details_json, "\"yw_b\"") != null);
+
+    // Explicit {["in"]={...}} continues to work identically
+    const explicit_in = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\"],\"where\":{\"id\":{\"in\":[\"yw_a\"]}}}",
+        .{},
+    ));
+    try testing.expect(!explicit_in.failed);
+    try testing.expect(std.mem.find(u8, explicit_in.details_json, "\"yw_a\"") != null);
+    try testing.expect(std.mem.find(u8, explicit_in.details_json, "\"yw_b\"") == null);
+
+    // Empty and invalid-element lists remain rejected
+    const empty_list = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"id\":[]}}",
+        .{},
+    ));
+    try testing.expect(empty_list.failed);
+    try testing.expect(
+        std.mem.find(u8, empty_list.text, "query: in takes a list of 1 to 100") != null,
+    );
+
+    const bad_elem = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"plan\":[1,\"2\"]}}",
+        .{},
+    ));
+    try testing.expect(bad_elem.failed);
+    try testing.expect(
+        std.mem.find(u8, bad_elem.text, "query: runs.plan takes an integer") != null,
+    );
 }

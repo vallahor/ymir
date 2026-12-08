@@ -55,8 +55,9 @@ pub const SCOUT_QUERY_GUIDE =
     "t_id and targets[].id. Inspect queries[].status, coverage, partial and more (nex" ++
     "t is an offset); no_match with partial=true is not absence. focus is removed. Ev" ++
     "ery readable result starts with its id: recall=\"s3-ab\" reprints it without rer" ++
-    "un and names files changed since; subagent.code{..., scout={{clone=\"s3-ab\"}}} hands i" ++
-    "t to a worker without rerun. See docs/design/project-explore.md.";
+    "un and names files changed since; subagent.code{task=..., accept={\"<check>\"}, " ++
+    "scout={{clone=\"s3-ab\"}}} hands it to a worker without rerun. See " ++
+    "docs/design/project-explore.md.";
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "plan", "plan{step:integer, state?, brief?} -> {text}: changes a step (the host " ++

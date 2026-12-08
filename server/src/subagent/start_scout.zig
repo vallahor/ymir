@@ -113,16 +113,146 @@ pub fn prepare_with(
             packet.* = .{ .recipe = parsed.ok };
         }
     }
-    const data = try std.json.Stringify.valueAlloc(arena, packets[0..value.array.items.len], .{});
+    const slice = packets[0..value.array.items.len];
+    var data = try std.json.Stringify.valueAlloc(arena, slice, .{});
     if (data.len + FRAME_BYTES > BYTES_MAX) {
         if (!cloned) return refusal("scout selection is too large; select fewer scopes");
-        return refusal(try arena.print(
-            "scout clones encode to {d} bytes; a worker start takes " ++
-                "at most {d}; clone a narrower result or pass a scout recipe",
-            .{ data.len, BYTES_MAX - FRAME_BYTES },
-        ));
+        if (try trim_clones(arena, slice, BYTES_MAX - FRAME_BYTES)) |trimmed| {
+            data = trimmed;
+        } else {
+            return refusal(try arena.print(
+                "scout clones encode to {d} bytes; a worker start takes " ++
+                    "at most {d}; clone a narrower result or pass a scout recipe",
+                .{ data.len, BYTES_MAX - FRAME_BYTES },
+            ));
+        }
     }
     return .{ .text = data };
+}
+
+const CLONE_TRIM_NOTE = "\n[… trimmed to fit worker start budget]";
+const CLONE_TEXT_MIN: usize = 128;
+
+/// Compacts oversized `.clone` packet texts at clean line/UTF-8 boundaries so normal
+/// `scout={{clone="id"}}` handoffs fit within `max_bytes`. Returns null when even after
+/// trimming text the packet metadata cannot fit (preserving the oversize refusal).
+fn trim_clones(
+    arena: Allocator,
+    packets: []Packet,
+    max_bytes: usize,
+) Allocator.Error!?[]u8 {
+    var originals: [ITEMS_MAX][]const u8 = undefined;
+    var clone_count: usize = 0;
+    for (packets, 0..) |*packet, i| {
+        if (packet.* == .clone) {
+            originals[i] = packet.clone.text;
+            packet.clone.text = "";
+            clone_count += 1;
+        }
+    }
+    if (clone_count == 0) return null;
+    const base_json = try std.json.Stringify.valueAlloc(arena, packets, .{});
+    const min_needed = clone_count * (CLONE_TEXT_MIN + CLONE_TRIM_NOTE.len + 16);
+    if (base_json.len + min_needed > max_bytes) {
+        for (packets, 0..) |*packet, i| {
+            if (packet.* == .clone) packet.clone.text = originals[i];
+        }
+        return null;
+    }
+
+    // Reserve raw JSON budget evenly across clones; small clones keep their full text.
+    var remaining = max_bytes - base_json.len;
+    var trimmed_flags: [ITEMS_MAX]bool = @splat(false);
+    var big_count: usize = 0;
+    for (packets, 0..) |*packet, i| {
+        if (packet.* != .clone) continue;
+        const enc_len = json_escaped_len(originals[i]);
+        const fair = remaining / (clone_count -| big_count);
+        if (enc_len <= fair) {
+            packet.clone.text = originals[i];
+            remaining -|= enc_len;
+        } else {
+            trimmed_flags[i] = true;
+            big_count += 1;
+        }
+    }
+
+    const note_enc_len = json_escaped_len(CLONE_TRIM_NOTE);
+    const per_big_enc = if (big_count > 0) (remaining / big_count) -| note_enc_len else 0;
+    if (big_count > 0 and per_big_enc < CLONE_TEXT_MIN) {
+        for (packets, 0..) |*packet, i| {
+            if (packet.* == .clone) packet.clone.text = originals[i];
+        }
+        return null;
+    }
+
+    for (packets, 0..) |*packet, i| {
+        if (!trimmed_flags[i]) continue;
+        packet.clone.text = try trim_text_to_json_budget(arena, originals[i], per_big_enc);
+    }
+
+    var encoded = try std.json.Stringify.valueAlloc(arena, packets, .{});
+    if (encoded.len <= max_bytes) return encoded;
+
+    // Tighten once if exact JSON overhead exceeded the estimate by a few bytes.
+    var over = encoded.len - max_bytes;
+    for (packets, 0..) |*packet, i| {
+        if (!trimmed_flags[i] or over == 0) continue;
+        const cur_body = if (std.mem.endsWith(u8, packet.clone.text, CLONE_TRIM_NOTE))
+            packet.clone.text[0 .. packet.clone.text.len - CLONE_TRIM_NOTE.len]
+        else
+            packet.clone.text;
+        const cur_enc = json_escaped_len(cur_body);
+        if (cur_enc <= CLONE_TEXT_MIN + over) continue;
+        const next_enc = cur_enc - over;
+        packet.clone.text = try trim_text_to_json_budget(arena, originals[i], next_enc);
+        over = 0;
+    }
+    encoded = try std.json.Stringify.valueAlloc(arena, packets, .{});
+    if (encoded.len <= max_bytes) return encoded;
+
+    for (packets, 0..) |*packet, i| {
+        if (packet.* == .clone) packet.clone.text = originals[i];
+    }
+    return null;
+}
+
+fn json_escaped_len(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |byte| {
+        n += switch (byte) {
+            '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => 2,
+            0x00...0x07, 0x0b, 0x0e...0x1f => 6,
+            else => 1,
+        };
+    }
+    return n;
+}
+
+fn trim_text_to_json_budget(
+    arena: Allocator,
+    text: []const u8,
+    max_enc_bytes: usize,
+) Allocator.Error![]const u8 {
+    var enc: usize = 0;
+    var end: usize = 0;
+    for (text, 0..) |byte, idx| {
+        const step: usize = switch (byte) {
+            '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => 2,
+            0x00...0x07, 0x0b, 0x0e...0x1f => 6,
+            else => 1,
+        };
+        if (enc + step > max_enc_bytes) break;
+        enc += step;
+        end = idx + 1;
+    }
+    // Back off to a valid UTF-8 character boundary.
+    while (end > 0 and end < text.len and (text[end] & 0xC0) == 0x80) end -= 1;
+    // Prefer a line boundary when one sits in the second half of the kept prefix.
+    if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
+        if (nl >= end / 2) end = nl;
+    }
+    return std.mem.concat(arena, u8, &.{ text[0..end], CLONE_TRIM_NOTE });
 }
 
 /// True when a start with this task and neither scout field gets a recipe from its names.
