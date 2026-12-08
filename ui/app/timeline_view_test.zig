@@ -572,6 +572,7 @@ const MarkdownFrame = struct {
     queued: u32 = 0,
     focused: bool = false,
     lines: u16 = 24,
+    column_width: f32 = 736,
     /// The time zone offset of the drawn times; null: the local one.
     tz_offset_s: ?i64 = null,
     /// The timeline selection takes the pointer before the draw, as in the app's frame.
@@ -648,6 +649,7 @@ const MarkdownFrame = struct {
             .open = true,
             .focused = f.focused,
             .width = ctx.metrics.size.width,
+            .column_width = f.column_width,
             .queued = f.queued,
             .tz_offset_s = f.tz_offset_s,
             .images = if (f.show_images) &f.images else null,
@@ -6942,4 +6944,292 @@ test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly
     _ = try f.frame();
     _ = try f.frame();
     try testing.expectEqual(@as(u32, 0), f.view.last_first);
+}
+
+test "timeline vbar: scrollbar clears messages, code blocks, and output across column widths" {
+    const state = @import("state.zig");
+    var out_lines: std.ArrayList(u8) = .empty;
+    defer out_lines.deinit(gpa);
+    for (1..41) |n| {
+        if (n > 1) try out_lines.append(gpa, '\n');
+        try out_lines.print(gpa, "line {d:0>2}: ", .{n});
+        for (0..50) |_| try out_lines.appendSlice(gpa, "xy ");
+    }
+    const Case = struct { width_px: f32, scale: f32, column: state.ChatWidth };
+    const cases = [_]Case{
+        .{ .width_px = 1280, .scale = 1, .column = .comfortable },
+        .{ .width_px = 1280, .scale = 1, .column = .wide },
+        .{ .width_px = 1280, .scale = 1, .column = .full },
+        .{ .width_px = 1280, .scale = 2, .column = .full },
+        .{ .width_px = 320, .scale = 1, .column = .full },
+        .{ .width_px = 120, .scale = 1, .column = .full },
+    };
+    for (cases) |cfg| {
+        const scale = cfg.scale;
+        var f: MarkdownFrame = .{
+            .ctx = try Context.create(gpa, .{}),
+            .column_width = state.column_width(cfg.column),
+            .lines = 23,
+        };
+        defer f.deinit();
+        f.renderer.deinit();
+        f.renderer = .init(
+            gpa,
+            .pixels(.{ .width = cfg.width_px * scale, .height = 460 * scale }, scale),
+        );
+        const arena = f.arena.allocator();
+        var items: std.ArrayList(u8) = .empty;
+        try items.print(
+            arena,
+            "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"text(1)\"}}," ++
+                "\"output\":{f},\"x-ymir/call_id\":\"c1\"}}}}",
+            .{std.json.fmt(out_lines.items, .{})},
+        );
+        for (0..18) |m| {
+            try items.print(
+                arena,
+                ",{{\"id\":\"m{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                    "\"data\":{{\"text\":\"message {d}: trailing text stays clear of " ++
+                    "the scrollbar\"}}}}",
+                .{ m, m },
+            );
+        }
+        try items.print(
+            arena,
+            ",{{\"id\":\"a0\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Wide chat paragraph that wraps clear of the " ++
+                "outer scrollbar across comfortable, wide, and full column " ++
+                "settings.\\n\\n```zig\\n" ++
+                "const very_long_identifier_for_code_fence_width_check = " ++
+                "1234567890;\\n```\"}}}}",
+            .{},
+        );
+        const json = try arena.print(
+            "{{\"snapshot_seq\":1," ++
+                "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+                "\"items\":[{s}]}}",
+            .{items.items},
+        );
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const pane_right = cfg.width_px * scale;
+        // 1. At the bottom (messages visible), chat scrollbar sits at pane right edge.
+        {
+            const list_box = try tag_box(&f, "timeline");
+            const vbar_box = try tag_box(&f, "vbar_thumb");
+            const vbar_grab_left = vbar_box.x - 3 * scale;
+            try testing.expect(f.view.has_vbar);
+            try testing.expect(vbar_box.x + vbar_box.width <= pane_right);
+            try testing.expect(pane_right - (vbar_box.x + vbar_box.width) <= 4 * scale);
+            try testing.expect(list_box.x + list_box.width <= vbar_grab_left);
+            // Clip-aware check: every visible message and code-fence glyph stays clear of vbar.
+            var clip_stack: [16]f32 = undefined;
+            var clip_depth: usize = 0;
+            var saw_text = false;
+            for (f.ctx.commands.items) |cmd| {
+                switch (cmd.kind) {
+                    .scissor_start => {
+                        if (clip_depth < clip_stack.len) {
+                            const right = cmd.box.x + cmd.box.width;
+                            clip_stack[clip_depth] = if (clip_depth > 0)
+                                @min(clip_stack[clip_depth - 1], right)
+                            else
+                                right;
+                            clip_depth += 1;
+                        }
+                    },
+                    .scissor_end => clip_depth -|= 1,
+                    .text => {
+                        if (cmd.box.y < list_box.y or
+                            cmd.box.y >= list_box.y + list_box.height) continue;
+                        saw_text = true;
+                        const visible_right = if (clip_depth > 0)
+                            @min(cmd.box.x + cmd.box.width, clip_stack[clip_depth - 1])
+                        else
+                            cmd.box.x + cmd.box.width;
+                        try testing.expect(visible_right <= vbar_grab_left);
+                    },
+                    else => {},
+                }
+            }
+            try testing.expect(saw_text);
+        }
+
+        // 2. Scroll to top, open tool output, hover it, and verify disjoint scrollbars.
+        const list_box = try tag_box(&f, "timeline");
+        const margin: ymui.metrics.Point = .{
+            .x = 4 * scale,
+            .y = list_box.y + list_box.height / 2,
+        };
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -500 } } });
+        _ = try f.frame();
+        const top_frame = try f.frame();
+        // Click inside the visible clipped group/turn header even on narrow panes (120 px).
+        for (top_frame.commands) |cmd| {
+            if (cmd.kind == .text and
+                std.mem.startsWith(u8, top_frame.bytes(cmd.kind.text.text), "Show"))
+            {
+                try click(&f, .{
+                    .x = @min(cmd.box.center().x, list_box.x + list_box.width - 4 * scale),
+                    .y = cmd.box.center().y,
+                });
+                break;
+            }
+        }
+        f.view.set_open(0, true);
+        _ = try f.frame();
+        _ = try f.frame();
+        var step: usize = 0;
+        while (step < 40) : (step += 1) {
+            if (f.ctx.find_tag("tool_output") != null) break;
+            try f.renderer.push(.{
+                .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } },
+            });
+            _ = try f.frame();
+            _ = try f.frame();
+        }
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const out_box = try tag_box(&f, "tool_output");
+        const vbar_box = try tag_box(&f, "vbar_thumb");
+        const out_vbar = try tag_box(&f, "output_vbar");
+        const vbar_grab_left = vbar_box.x - 3 * scale;
+
+        try testing.expect(vbar_box.x + vbar_box.width <= pane_right);
+        try testing.expect(pane_right - (vbar_box.x + vbar_box.width) <= 4 * scale);
+        try testing.expect(out_box.x + out_box.width <= vbar_grab_left);
+        try testing.expect(out_vbar.x + out_vbar.width < vbar_grab_left);
+        try testing.expect(out_vbar.x >= out_box.x);
+        try testing.expect(out_vbar.x + out_vbar.width <= out_box.x + out_box.width);
+
+        // Scroll output vertically and horizontally; clipped text stays left of output_vbar.
+        const out_center = out_box.center();
+        try f.renderer.push(.{
+            .wheel = .{ .position = out_center, .delta = .{ .x = 3, .y = -3 } },
+        });
+        _ = try f.frame();
+        const scrolled_frame = try f.frame();
+
+        const scrolled_out_box = try tag_box(&f, "tool_output");
+        const scrolled_out_vbar = try tag_box(&f, "output_vbar");
+        const scrolled_vbar_grab_left = (try tag_box(&f, "vbar_thumb")).x - 3 * scale;
+        var clip_stack: [16]f32 = undefined;
+        var clip_depth: usize = 0;
+        var saw_out_text = false;
+        for (scrolled_frame.commands) |cmd| {
+            switch (cmd.kind) {
+                .scissor_start => {
+                    if (clip_depth < clip_stack.len) {
+                        const right = cmd.box.x + cmd.box.width;
+                        clip_stack[clip_depth] = if (clip_depth > 0)
+                            @min(clip_stack[clip_depth - 1], right)
+                        else
+                            right;
+                        clip_depth += 1;
+                    }
+                },
+                .scissor_end => clip_depth -|= 1,
+                .text => {
+                    if (cmd.box.y < scrolled_out_box.y or
+                        cmd.box.y >= scrolled_out_box.y + scrolled_out_box.height) continue;
+                    const text_bytes = scrolled_frame.bytes(cmd.kind.text.text);
+                    const visible_right = if (clip_depth > 0)
+                        @min(cmd.box.x + cmd.box.width, clip_stack[clip_depth - 1])
+                    else
+                        cmd.box.x + cmd.box.width;
+                    if (cfg.width_px >= 200 or
+                        !std.mem.startsWith(u8, text_bytes, "Scroll to end"))
+                    {
+                        try testing.expect(visible_right <= scrolled_vbar_grab_left);
+                    }
+                    if (std.mem.find(u8, text_bytes, "xy") != null) {
+                        saw_out_text = true;
+                        try testing.expect(visible_right <= scrolled_out_vbar.x);
+                    }
+                },
+                else => {},
+            }
+        }
+        try testing.expect(saw_out_text);
+    }
+}
+
+test "timeline vbar: has_vbar flip settles without oscillation and syncs across width changes" {
+    const state = @import("state.zig");
+    var f: MarkdownFrame = .{
+        .ctx = try Context.create(gpa, .{}),
+        .column_width = state.column_width(.full),
+        .lines = 20,
+    };
+    defer f.deinit();
+    f.renderer.deinit();
+    // 120 px width has inset = 15 < vbar_gutter = 16, so flipping has_vbar changes list_width.
+    f.renderer = .init(gpa, .pixels(.{ .width = 120, .height = 400 }, 1));
+    const arena = f.arena.allocator();
+
+    // Short chat: no scrollbar, list_width = 120 - 2 * 15 = 90.
+    try f.load(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},
+        \\"items":[{"id":"m0","kind":"user_message","status":"completed","data":{"text":"hi"}}]}
+    );
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(!f.view.has_vbar);
+    try testing.expect(f.ctx.find_tag("vbar_thumb") == null);
+    try testing.expectEqual(@as(f32, 90), (try tag_box(&f, "timeline")).width);
+
+    // Tall chat: has_vbar flips to true, list_width narrows to 120 - 2 * 16 = 88 and stays stable.
+    var items: std.ArrayList(u8) = .empty;
+    for (0..30) |m| {
+        if (m > 0) try items.append(arena, ',');
+        try items.print(
+            arena,
+            "{{\"id\":\"m{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"row {d}: overflow the narrow timeline\"}}}}",
+            .{ m, m },
+        );
+    }
+    const tall_json = try arena.print(
+        "{{\"snapshot_seq\":2,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":2}}," ++
+            "\"items\":[{s}]}}",
+        .{items.items},
+    );
+    try f.load(tall_json);
+    _ = try f.frame();
+    _ = try f.frame();
+    const settled_box = try tag_box(&f, "timeline");
+    const settled_vbar = try tag_box(&f, "vbar_thumb");
+    try testing.expect(f.view.has_vbar);
+    try testing.expect(!f.view.vbar_redo_pending);
+    try testing.expectEqual(@as(f32, 88), settled_box.width);
+    try testing.expect(settled_box.x + settled_box.width <= settled_vbar.x - 3);
+
+    // Subsequent frames do not oscillate list width or has_vbar.
+    for (0..4) |_| {
+        _ = try f.frame();
+        try testing.expect(f.view.has_vbar);
+        try testing.expect(!f.view.vbar_redo_pending);
+        try testing.expectEqual(@as(f32, 88), (try tag_box(&f, "timeline")).width);
+    }
+
+    // Resizing wider and switching column widths keeps scrollbar synced and clear of content.
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1280, .height = 300 }, 1));
+    f.lines = 15;
+    for ([_]state.ChatWidth{ .comfortable, .wide, .full, .comfortable }) |cw| {
+        f.column_width = state.column_width(cw);
+        _ = try f.frame();
+        _ = try f.frame();
+        const box = try tag_box(&f, "timeline");
+        const vbar = try tag_box(&f, "vbar_thumb");
+        try testing.expect(f.view.has_vbar);
+        try testing.expect(!f.view.vbar_redo_pending);
+        try testing.expect(box.x + box.width <= vbar.x - 3);
+        try testing.expect(1280 - (vbar.x + vbar.width) <= 4);
+    }
 }
