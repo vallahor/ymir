@@ -74,3 +74,38 @@ test "harness changed files: linked worktree stage, rename, index replacement an
     try tmp.dir.writeFile(io, .{ .sub_path = index, .data = "bad index" });
     try paths(&changed, arena, linked, &.{});
 }
+
+test "harness changed files: linked worktree warm calls see nested files and a stage" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    try tmp.dir.createDir(io, "main", .default_dir);
+    const main = try tmp.dir.realPathFileAlloc(io, "main", arena);
+    try git(arena, main, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main/old", .data = "tracked" });
+    try git(arena, main, &.{ "add", "old" });
+    try git(arena, main, &.{ "commit", "-qm", "initial" });
+    try git(arena, main, &.{ "worktree", "add", "-q", "--detach", "../linked" });
+    const linked = try tmp.dir.realPathFileAlloc(io, "linked", arena);
+    var changed = ChangedFiles.init(testing.allocator, io);
+    defer changed.deinit();
+    try paths(&changed, arena, linked, &.{});
+    try paths(&changed, arena, linked, &.{});
+    try tmp.dir.createDirPath(io, "linked/a/b/c");
+    try tmp.dir.writeFile(io, .{ .sub_path = "linked/a/b/new", .data = "new" });
+    try paths(&changed, arena, linked, &.{"a/b/new"});
+    try tmp.dir.writeFile(io, .{ .sub_path = "linked/a/b/c/more", .data = "more" });
+    try paths(&changed, arena, linked, &.{ "a/b/c/more", "a/b/new" });
+    try git(arena, linked, &.{ "add", "a/b/new" });
+    try paths(&changed, arena, linked, &.{ "a/b/c/more", "a/b/new" });
+    // The untracked cache stays out of the linked worktree's real index.
+    const index = try tmp.dir.readFileAlloc(
+        io,
+        "main/.git/worktrees/linked/index",
+        arena,
+        .limited(INDEX_BYTES_MAX),
+    );
+    try testing.expect(std.mem.find(u8, index, "UNTR") == null);
+}

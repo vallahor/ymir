@@ -1,9 +1,15 @@
 //! The files a bash command changed: git's status after it, the files written since it started
 //! (their mtime), and the files gone since the last look at the repository (a deleted file keeps
 //! no mtime). One git status per command; a command that only looks gets none (`looks_only`).
+//!
+//! The status reads a runner-private copy of the repository's index (`GIT_INDEX_FILE`) with
+//! git's untracked cache on: warm calls skip the folders that did not change. The copy is made
+//! again when the real index changes; the real index and the repository config are never
+//! written. When the private index fails, the status is the ordinary one.
 
 const ChangedFiles = @This();
 
+const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
@@ -13,6 +19,13 @@ io: Io,
 mutex: Io.Mutex = .init,
 /// Each repository's deleted paths at the last look; a slot with an empty root is free.
 repos: [REPOS_MAX]Repo = @splat(.{}),
+/// Each repository's private index; a slot with an empty root is free. Under `mutex`, except
+/// the `state` of a busy slot, which only its owner uses.
+indexes: [REPOS_MAX]PrivateIndex = @splat(.{}),
+/// The folder of the private index files, made at the first status.
+index_dir: IndexDir = .{},
+/// Counts the claims of `indexes`: the slot with the smallest `last_use` is reused first.
+uses: u64 = 0,
 
 /// The most repositories whose deleted files are kept; past them the oldest slot is reused.
 const REPOS_MAX: u32 = 8;
@@ -27,6 +40,79 @@ const Repo = struct {
     root: std.ArrayList(u8) = .empty,
     /// The deleted paths, each followed by a NUL byte.
     gone: std.ArrayList(u8) = .empty,
+};
+
+/// The private index needs `/usr/bin/env` to add `GIT_INDEX_FILE` to the inherited environment.
+const PRIVATE_INDEX = switch (builtin.os.tag) {
+    .windows, .wasi => false,
+    else => true,
+};
+const INDEX_DIR_MODE: Io.File.Permissions = if (PRIVATE_INDEX)
+    @fromBackingInt(0o700)
+else
+    .default_dir;
+const INDEX_FILE_MODE: Io.File.Permissions = if (PRIVATE_INDEX)
+    @fromBackingInt(0o600)
+else
+    .default_file;
+/// The largest `.git` file (`gitdir: PATH`) that is read.
+const GIT_FILE_BYTES_MAX: u32 = 4096;
+/// The suffixes of a private index file: the copy before its rename and git's lock.
+const INDEX_SUFFIXES = [_][]const u8{ "", ".new", ".lock" };
+
+/// The metadata of the real index at the last copy: git replaces the index file on each write.
+const IndexFingerprint = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+
+    fn of(stat: Io.File.Stat) IndexFingerprint {
+        return .{
+            .inode = stat.inode,
+            .size = stat.size,
+            .mtime_ns = stat.mtime.nanoseconds,
+            .ctime_ns = stat.ctime.nanoseconds,
+        };
+    }
+
+    fn eql(a: IndexFingerprint, b: IndexFingerprint) bool {
+        return a.inode == b.inode and a.size == b.size and a.mtime_ns == b.mtime_ns and
+            a.ctime_ns == b.ctime_ns;
+    }
+};
+
+const PrivateIndexState = union(enum) {
+    /// No private file, or one that is not trusted.
+    absent,
+    /// The private file is a copy of the real index with this fingerprint.
+    synced: IndexFingerprint,
+};
+
+const PrivateIndex = struct {
+    root: std.ArrayList(u8) = .empty,
+    state: PrivateIndexState = .absent,
+    /// A status uses the file: no other status and no reuse of the slot.
+    busy: bool = false,
+    last_use: u64 = 0,
+};
+
+const IndexDirState = enum { unset, ready, failed };
+
+const IndexDir = struct {
+    state: IndexDirState = .unset,
+    /// The absolute path when `ready`.
+    path: []u8 = &.{},
+};
+
+/// The way `sync` made the private index match the real one.
+const Sync = enum { reused, copied };
+
+/// The end of one git run.
+const GitRun = union(enum) {
+    output: []const u8,
+    failed,
+    canceled,
 };
 
 /// Commands that only look: no git status after them.
@@ -46,6 +132,20 @@ pub fn deinit(changed: *ChangedFiles) void {
     for (&changed.repos) |*repo| {
         repo.root.deinit(changed.gpa);
         repo.gone.deinit(changed.gpa);
+    }
+    for (&changed.indexes) |*index| {
+        assert(!index.busy);
+        index.root.deinit(changed.gpa);
+    }
+    switch (changed.index_dir.state) {
+        .ready => {
+            const path = changed.index_dir.path;
+            Io.Dir.cwd().deleteTree(changed.io, path) catch |err| {
+                std.log.warn("changed files: {s} not removed: {t}", .{ path, err });
+            };
+            changed.gpa.free(changed.index_dir.path);
+        },
+        .unset, .failed => {},
     }
     changed.* = undefined;
 }
@@ -87,7 +187,7 @@ pub fn since(
     start: Io.Timestamp,
 ) error{OutOfMemory}![]const []const u8 {
     const io = changed.io;
-    const status = try git_status(arena, io, root) orelse return &.{};
+    const status = try changed.status_of(arena, root) orelse return &.{};
     var found: std.ArrayList([]const u8) = .empty;
     var gone: std.ArrayList([]const u8) = .empty;
     var entries = std.mem.splitScalar(u8, status, 0);
@@ -162,17 +262,264 @@ fn seen(list: []const u8, path: []const u8) bool {
     return false;
 }
 
+/// The status of `root` through its private index; the ordinary `git_status` when no slot is
+/// free, the private index cannot be made, or git fails with it (the file is then dropped).
+fn status_of(
+    changed: *ChangedFiles,
+    arena: std.mem.Allocator,
+    root: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (comptime !PRIVATE_INDEX) return git_status(arena, changed.io, root);
+    const slot = changed.claim(root) orelse return git_status(arena, changed.io, root);
+    defer changed.release(slot);
+    switch (try changed.private_status(arena, root, slot)) {
+        .output => |output| return output,
+        .canceled => {
+            changed.drop_index(slot);
+            return null;
+        },
+        .failed => {
+            changed.drop_index(slot);
+            return git_status(arena, changed.io, root);
+        },
+    }
+}
+
+/// Marks the private index slot of `root` busy: its own, a free one, else the least recently
+/// used one that is not busy (its file is removed). Null: the folder is missing or every slot
+/// is busy.
+fn claim(changed: *ChangedFiles, root: []const u8) ?u32 {
+    assert(root.len > 0);
+    changed.mutex.lockUncancelable(changed.io);
+    defer changed.mutex.unlock(changed.io);
+    if (!changed.make_index_dir()) return null;
+    changed.uses += 1;
+    for (&changed.indexes, 0..) |*index, slot| {
+        if (!std.mem.eql(u8, index.root.items, root)) continue;
+        if (index.busy) return null;
+        index.busy = true;
+        index.last_use = changed.uses;
+        return @intCast(slot);
+    }
+    var chosen: ?u32 = null;
+    for (&changed.indexes, 0..) |*index, slot| {
+        if (index.busy) continue;
+        if (index.root.items.len == 0) {
+            chosen = @intCast(slot);
+            break;
+        }
+        if (chosen == null or index.last_use < changed.indexes[chosen.?].last_use) {
+            chosen = @intCast(slot);
+        }
+    }
+    const slot = chosen orelse return null;
+    const index = &changed.indexes[slot];
+    changed.drop_index(slot);
+    index.root.clearRetainingCapacity();
+    index.root.appendSlice(changed.gpa, root) catch {
+        index.root.clearRetainingCapacity();
+        return null;
+    };
+    index.busy = true;
+    index.last_use = changed.uses;
+    return slot;
+}
+
+fn release(changed: *ChangedFiles, slot: u32) void {
+    changed.mutex.lockUncancelable(changed.io);
+    defer changed.mutex.unlock(changed.io);
+    assert(changed.indexes[slot].busy);
+    changed.indexes[slot].busy = false;
+}
+
+/// Makes the private folder once (0700 under `TMPDIR`, else `/tmp`); false when it failed.
+/// Under `mutex`.
+fn make_index_dir(changed: *ChangedFiles) bool {
+    switch (changed.index_dir.state) {
+        .ready => return true,
+        .failed => return false,
+        .unset => {},
+    }
+    changed.index_dir.state = .failed;
+    var raw: [8]u8 = undefined;
+    changed.io.randomSecure(&raw) catch return false;
+    const path = std.fmt.allocPrint(changed.gpa, "{s}/ymir-index-{s}", .{
+        temp_base(),
+        &std.fmt.bytesToHex(raw, .lower),
+    }) catch return false;
+    Io.Dir.cwd().createDir(changed.io, path, INDEX_DIR_MODE) catch {
+        changed.gpa.free(path);
+        return false;
+    };
+    changed.index_dir = .{ .state = .ready, .path = path };
+    return true;
+}
+
+/// The absolute temp folder: `TMPDIR` when it is absolute, else `/tmp`.
+fn temp_base() []const u8 {
+    if (builtin.link_libc) {
+        if (std.c.getenv("TMPDIR")) |value| {
+            const text = std.mem.trimEnd(u8, std.mem.span(value), "/");
+            if (text.len > 0 and text[0] == '/') return text;
+        }
+    }
+    return "/tmp";
+}
+
+/// The path of the private index file of `slot` with `suffix`, in `arena`.
+fn index_file(
+    changed: *const ChangedFiles,
+    arena: std.mem.Allocator,
+    slot: u32,
+    suffix: []const u8,
+) error{OutOfMemory}![]const u8 {
+    assert(changed.index_dir.state == .ready);
+    return std.fmt.allocPrint(arena, "{s}/index-{d}{s}", .{ changed.index_dir.path, slot, suffix });
+}
+
+/// Removes the private index files of `slot`; its state becomes `absent`. The caller owns the
+/// slot: busy, or under `mutex`.
+fn drop_index(changed: *ChangedFiles, slot: u32) void {
+    changed.indexes[slot].state = .absent;
+    if (changed.index_dir.state != .ready) return;
+    for (INDEX_SUFFIXES) |suffix| {
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buffer, "{s}/index-{d}{s}", .{
+            changed.index_dir.path,
+            slot,
+            suffix,
+        }) catch continue;
+        remove_file(changed.io, path);
+    }
+}
+
+/// `git status` of `root` with the private index of the busy `slot`, synced first. git may
+/// write its untracked cache into the private file only: the optional locks stay on for it.
+fn private_status(
+    changed: *ChangedFiles,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    slot: u32,
+) error{OutOfMemory}!GitRun {
+    const real = try real_index_path(arena, changed.io, root) orelse return .failed;
+    _ = try changed.sync(arena, slot, real) orelse return .failed;
+    const assign = try std.fmt.allocPrint(arena, "GIT_INDEX_FILE={s}", .{
+        try changed.index_file(arena, slot, ""),
+    });
+    return run_git(arena, changed.io, &.{
+        "/usr/bin/env",                  assign,                     "GIT_OPTIONAL_LOCKS=1",
+        "git",                           "-C",                       root,
+        "-c",                            "core.untrackedCache=true", "-c",
+        "status.showUntrackedFiles=all", "-c",                       "core.splitIndex=false",
+        "status",                        "--porcelain=v1",           "-z",
+        "--untracked-files=all",
+    });
+}
+
+/// The real index of the repository at `root`: `.git/index`, or for a linked worktree (a
+/// `.git` file `gitdir: PATH`) `PATH/index`. Null when `.git` is neither.
+fn real_index_path(
+    arena: std.mem.Allocator,
+    io: Io,
+    root: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    const marker = try std.fs.path.join(arena, &.{ root, ".git" });
+    const stat = Io.Dir.cwd().statFile(io, marker, .{}) catch return null;
+    switch (stat.kind) {
+        .directory => return try std.fs.path.join(arena, &.{ marker, "index" }),
+        .file => {},
+        else => return null,
+    }
+    var buffer: [GIT_FILE_BYTES_MAX]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, marker, &buffer) catch return null;
+    const line = std.mem.trim(u8, text, " \t\r\n");
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const gitdir = std.mem.trim(u8, line[prefix.len..], " \t");
+    if (gitdir.len == 0) return null;
+    if (std.fs.path.isAbsolute(gitdir)) return try std.fs.path.join(arena, &.{ gitdir, "index" });
+    return try std.fs.path.join(arena, &.{ root, gitdir, "index" });
+}
+
+/// Makes the private index of the busy `slot` a copy of the real index at `real`: kept when
+/// the real index has the synced fingerprint and the private file is there, else copied with
+/// the real modify time (git's racy-entry check compares it) and renamed into place. Null when
+/// a file step fails.
+fn sync(
+    changed: *ChangedFiles,
+    arena: std.mem.Allocator,
+    slot: u32,
+    real: []const u8,
+) error{OutOfMemory}!?Sync {
+    const io = changed.io;
+    const index = &changed.indexes[slot];
+    assert(index.busy);
+    const cwd = Io.Dir.cwd();
+    const source = cwd.openFile(io, real, .{}) catch return null;
+    defer source.close(io);
+    const stat = source.stat(io) catch return null;
+    const now: IndexFingerprint = .of(stat);
+    const path = try changed.index_file(arena, slot, "");
+    switch (index.state) {
+        .synced => |was| if (was.eql(now)) {
+            if (cwd.statFile(io, path, .{})) |_| return .reused else |_| {}
+        },
+        .absent => {},
+    }
+    index.state = .absent;
+    const fresh = try changed.index_file(arena, slot, ".new");
+    copy_file(io, source, fresh, stat.mtime) catch {
+        remove_file(io, fresh);
+        return null;
+    };
+    cwd.rename(fresh, cwd, path, io) catch {
+        remove_file(io, fresh);
+        return null;
+    };
+    index.state = .{ .synced = now };
+    return .copied;
+}
+
+/// Removes the file at `path`; a missing file is no error.
+fn remove_file(io: Io, path: []const u8) void {
+    Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("changed files: {s} not removed: {t}", .{ path, err }),
+    };
+}
+
+/// Writes the rest of `source` to a new file at `path` (mode 0600) with modify time `mtime`.
+fn copy_file(io: Io, source: Io.File, path: []const u8, mtime: Io.Timestamp) !void {
+    const target = try Io.Dir.cwd().createFile(io, path, .{ .permissions = INDEX_FILE_MODE });
+    defer target.close(io);
+    var read_buffer: [64 * 1024]u8 = undefined;
+    var write_buffer: [64 * 1024]u8 = undefined;
+    var reader = source.reader(io, &read_buffer);
+    var writer = target.writer(io, &write_buffer);
+    _ = try reader.interface.streamRemaining(&writer.interface);
+    try writer.interface.flush();
+    try target.setTimestamps(io, .{ .modify_timestamp = .{ .new = mtime } });
+}
+
 /// `git status` of `root` (porcelain v1, NUL ends, every untracked file); null when it fails.
 fn git_status(arena: std.mem.Allocator, io: Io, root: []const u8) error{OutOfMemory}!?[]const u8 {
+    const run = try run_git(arena, io, &.{
+        "git",            "-C", root,                    "--no-optional-locks", "status",
+        "--porcelain=v1", "-z", "--untracked-files=all",
+    });
+    return switch (run) {
+        .output => |output| output,
+        .failed, .canceled => null,
+    };
+}
+
+fn run_git(arena: std.mem.Allocator, io: Io, argv: []const []const u8) error{OutOfMemory}!GitRun {
     const timeout: Io.Timeout = .{ .duration = .{
         .raw = .fromMilliseconds(GIT_TIMEOUT_MS),
         .clock = .awake,
     } };
     const result = std.process.run(arena, io, .{
-        .argv = &.{
-            "git",            "-C", root,                    "--no-optional-locks", "status",
-            "--porcelain=v1", "-z", "--untracked-files=all",
-        },
+        .argv = argv,
         .stdout_limit = .limited(STATUS_BYTES_MAX),
         .stderr_limit = .limited(STATUS_BYTES_MAX),
         .timeout = timeout.toDeadline(io),
@@ -181,11 +528,11 @@ fn git_status(arena: std.mem.Allocator, io: Io, root: []const u8) error{OutOfMem
         error.Canceled => {
             // Keep the request: the task's next cancelation point sees it too.
             io.recancel();
-            return null;
+            return .canceled;
         },
-        else => return null,
+        else => return .failed,
     };
-    return if (result.term.success()) result.stdout else null;
+    return if (result.term.success()) .{ .output = result.stdout } else .failed;
 }
 
 test {
@@ -364,4 +711,288 @@ test "harness changed files: new, nested, same-size, deleted, staged and moved f
             try testing.expectEqual(index_before.mtime.nanoseconds, index_now.mtime.nanoseconds);
         }
     }
+}
+
+const TEST_FILE_BYTES_MAX = 1 << 20;
+
+fn test_git(arena: std.mem.Allocator, dir: []const u8, args: []const []const u8) !void {
+    const argv = try std.mem.concat(arena, []const u8, &.{
+        &.{ "git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t" },
+        &.{ "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null" },
+        args,
+    });
+    const result = try std.process.run(arena, std.testing.io, .{ .argv = argv });
+    try std.testing.expect(result.term.success());
+}
+
+fn test_put(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(std.testing.io, parent);
+    try dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+}
+
+fn test_slot(changed: *const ChangedFiles, root: []const u8) ?u32 {
+    for (&changed.indexes, 0..) |*index, slot| {
+        if (std.mem.eql(u8, index.root.items, root)) return @intCast(slot);
+    }
+    return null;
+}
+
+/// The real index's fingerprint differs from the one the slot of `root` synced.
+fn test_real_changed(changed: *ChangedFiles, arena: std.mem.Allocator, root: []const u8) !bool {
+    const real = (try real_index_path(arena, changed.io, root)).?;
+    const stat = try Io.Dir.cwd().statFile(changed.io, real, .{});
+    return switch (changed.indexes[test_slot(changed, root).?].state) {
+        .synced => |was| !was.eql(.of(stat)),
+        .absent => true,
+    };
+}
+
+/// The private status of `root` is byte for byte the ordinary one, and its slot holds the real
+/// index's fingerprint.
+fn test_same_status(changed: *ChangedFiles, arena: std.mem.Allocator, root: []const u8) !void {
+    const testing = std.testing;
+    const want = (try git_status(arena, changed.io, root)).?;
+    const got = (try changed.status_of(arena, root)).?;
+    try testing.expectEqualStrings(want, got);
+    try testing.expect(!try test_real_changed(changed, arena, root));
+}
+
+test "harness changed files: the private index is made once, then reused with the untracked cache" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // skip: missing git binary on PATH.
+    test_git(arena, root, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_put(tmp.dir, ".gitignore", "*.log\nbuild/\n");
+    try test_put(tmp.dir, "a.txt", "one\n");
+    try test_put(tmp.dir, "src/b.txt", "two\n");
+    try test_put(tmp.dir, "src/deep/c.txt", "three\n");
+    try test_git(arena, root, &.{ "add", "-A" });
+    try test_git(arena, root, &.{ "commit", "-qm", "init" });
+    const limit: Io.Limit = .limited(TEST_FILE_BYTES_MAX);
+    const index_before = try tmp.dir.readFileAlloc(io, ".git/index", arena, limit);
+    const config_before = try tmp.dir.readFileAlloc(io, ".git/config", arena, limit);
+
+    var changed: ChangedFiles = .init(testing.allocator, io);
+    var live = true;
+    defer if (live) changed.deinit();
+    try testing.expectEqual(0, (try changed.since(arena, root, Io.Timestamp.now(io, .real))).len);
+    try testing.expectEqual(IndexDirState.ready, changed.index_dir.state);
+    const slot = test_slot(&changed, root).?;
+    try testing.expect(!changed.indexes[slot].busy);
+    const private = try changed.index_file(arena, slot, "");
+    // git writes the private file with its own mode: the folder keeps others out.
+    const folder_stat = try Io.Dir.cwd().statFile(io, changed.index_dir.path, .{});
+    try testing.expectEqual(0o700, @backingInt(folder_stat.permissions) & 0o777);
+    // git wrote its untracked cache into the private file, not into the real index.
+    const cached = try Io.Dir.cwd().readFileAlloc(io, private, arena, limit);
+    try testing.expect(std.mem.find(u8, cached, "UNTR") != null);
+    try testing.expect(std.mem.find(u8, index_before, "UNTR") == null);
+    // A warm call with the same real index reuses the private file.
+    {
+        const claimed = changed.claim(root).?;
+        defer changed.release(claimed);
+        try testing.expectEqual(slot, claimed);
+        const real = (try real_index_path(arena, io, root)).?;
+        try testing.expectEqual(Sync.reused, (try changed.sync(arena, slot, real)).?);
+    }
+    // New nested folders, ignored files, a change and a deletion.
+    try test_put(tmp.dir, "fresh/dir/deep/x.txt", "x\n");
+    try test_put(tmp.dir, "src/deep/more/y.txt", "y\n");
+    try test_put(tmp.dir, "trace.log", "ignored\n");
+    try test_put(tmp.dir, "build/out.o", "ignored\n");
+    try test_put(tmp.dir, "src/b.txt", "TWO\n");
+    try tmp.dir.deleteFile(io, "a.txt");
+    try test_same_status(&changed, arena, root);
+    const got = try changed.since(arena, root, .{ .nanoseconds = 0 });
+    const want = [_][]const u8{
+        "a.txt",
+        "fresh/dir/deep/x.txt",
+        "src/b.txt",
+        "src/deep/more/y.txt",
+    };
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+    // A new file in a folder the cache knows, and one in an ignored folder.
+    try test_put(tmp.dir, "fresh/dir/deep/z.txt", "z\n");
+    try test_put(tmp.dir, "build/more/o.o", "ignored\n");
+    try test_same_status(&changed, arena, root);
+    try testing.expectEqualSlices(u8, index_before, try tmp.dir.readFileAlloc(
+        io,
+        ".git/index",
+        arena,
+        .limited(TEST_FILE_BYTES_MAX),
+    ));
+    try testing.expectEqualSlices(u8, config_before, try tmp.dir.readFileAlloc(
+        io,
+        ".git/config",
+        arena,
+        .limited(TEST_FILE_BYTES_MAX),
+    ));
+    // deinit removes the private folder.
+    const folder = try arena.dupe(u8, changed.index_dir.path);
+    live = false;
+    changed.deinit();
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, folder, .{}));
+}
+
+test "harness changed files: a stage, unstage, reset or commit copies the real index again" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // skip: missing git binary on PATH.
+    test_git(arena, root, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_put(tmp.dir, "a.txt", "one\n");
+    try test_put(tmp.dir, "src/b.txt", "two\n");
+    try test_git(arena, root, &.{ "add", "-A" });
+    try test_git(arena, root, &.{ "commit", "-qm", "init" });
+    var changed: ChangedFiles = .init(testing.allocator, io);
+    defer changed.deinit();
+    try test_same_status(&changed, arena, root);
+    const Step = struct { put: []const u8 = "", git: []const []const u8 };
+    const steps = [_]Step{
+        .{ .put = "new/n.txt", .git = &.{ "add", "new/n.txt" } },
+        .{ .git = &.{ "reset", "-q" } },
+        .{ .put = "src/b.txt", .git = &.{ "add", "-A" } },
+        .{ .git = &.{ "commit", "-qm", "second" } },
+        .{ .git = &.{ "mv", "a.txt", "moved.txt" } },
+        .{ .git = &.{ "reset", "-q", "--hard", "HEAD~1" } },
+    };
+    for (steps) |step| {
+        if (step.put.len > 0) try test_put(tmp.dir, step.put, "changed\n");
+        try test_git(arena, root, step.git);
+        try testing.expect(try test_real_changed(&changed, arena, root));
+        try test_same_status(&changed, arena, root);
+    }
+    // Two statuses at once on one repository: one uses the private index, the other the
+    // ordinary status; both see the same files.
+    try test_put(tmp.dir, "c/d/e.txt", "e\n");
+    var arena_a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_a.deinit();
+    var arena_b: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_b.deinit();
+    const zero: Io.Timestamp = .{ .nanoseconds = 0 };
+    var first = io.async(since, .{ &changed, arena_a.allocator(), root, zero });
+    var second = io.async(since, .{ &changed, arena_b.allocator(), root, zero });
+    const got_a = try first.await(io);
+    const got_b = try second.await(io);
+    try testing.expect(got_a.len > 0);
+    var found = false;
+    for (got_a) |path| found = found or std.mem.eql(u8, path, "c/d/e.txt");
+    try testing.expect(found);
+    found = false;
+    for (got_b) |path| found = found or std.mem.eql(u8, path, "c/d/e.txt");
+    try testing.expect(found);
+    try test_same_status(&changed, arena, root);
+}
+
+test "harness changed files: without a usable private index the status is the ordinary one" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDir(io, "repo", .default_dir);
+    try tmp.dir.createDir(io, "bare", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const fresh = try tmp.dir.realPathFileAlloc(io, "bare", arena);
+    // skip: missing git binary on PATH.
+    test_git(arena, root, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_put(tmp.dir, "repo/a.txt", "one\n");
+    try test_git(arena, root, &.{ "add", "-A" });
+    try test_git(arena, root, &.{ "commit", "-qm", "init" });
+    try test_put(tmp.dir, "repo/new/u.txt", "u\n");
+    const want = (try git_status(arena, io, root)).?;
+    // The private folder could not be made.
+    {
+        var changed: ChangedFiles = .init(testing.allocator, io);
+        defer changed.deinit();
+        changed.index_dir.state = .failed;
+        try testing.expectEqualStrings(want, (try changed.status_of(arena, root)).?);
+        try testing.expectEqual(null, test_slot(&changed, root));
+    }
+    var changed: ChangedFiles = .init(testing.allocator, io);
+    defer changed.deinit();
+    // A repository with no index yet: no private file.
+    try test_git(arena, fresh, &.{ "init", "-q" });
+    try test_put(tmp.dir, "bare/x/y.txt", "y\n");
+    const fresh_want = (try git_status(arena, io, fresh)).?;
+    try testing.expectEqualStrings(fresh_want, (try changed.status_of(arena, fresh)).?);
+    const fresh_slot = test_slot(&changed, fresh).?;
+    try testing.expect(changed.indexes[fresh_slot].state == .absent);
+    const fresh_private = try changed.index_file(arena, fresh_slot, "");
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, fresh_private, .{}));
+    // A busy slot: the ordinary status, the private file untouched.
+    try test_same_status(&changed, arena, root);
+    const slot = test_slot(&changed, root).?;
+    {
+        const claimed = changed.claim(root).?;
+        defer changed.release(claimed);
+        try testing.expectEqual(null, changed.claim(root));
+        try testing.expectEqualStrings(want, (try changed.status_of(arena, root)).?);
+    }
+    // A private file removed by someone else is copied again, not trusted.
+    const private = try changed.index_file(arena, slot, "");
+    try Io.Dir.cwd().deleteFile(io, private);
+    try test_same_status(&changed, arena, root);
+    try testing.expect(changed.indexes[slot].state == .synced);
+    _ = try Io.Dir.cwd().statFile(io, private, .{});
+    // A private file git cannot read is dropped and the ordinary status answers.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = private, .data = "bad index" });
+    const real = (try real_index_path(arena, io, root)).?;
+    {
+        const claimed = changed.claim(root).?;
+        defer changed.release(claimed);
+        try testing.expectEqual(Sync.reused, (try changed.sync(arena, claimed, real)).?);
+    }
+    try testing.expectEqualStrings(want, (try changed.status_of(arena, root)).?);
+    try testing.expect(changed.indexes[slot].state == .absent);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, private, .{}));
+}
+
+test "harness changed files: a reused slot and deinit remove the private index files" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var changed: ChangedFiles = .init(testing.allocator, io);
+    var live = true;
+    defer if (live) changed.deinit();
+    const cwd = Io.Dir.cwd();
+    for (0..REPOS_MAX) |n| {
+        const slot = changed.claim(try std.fmt.allocPrint(arena, "/r{d}", .{n})).?;
+        defer changed.release(slot);
+        for (INDEX_SUFFIXES) |suffix| {
+            const path = try changed.index_file(arena, slot, suffix);
+            try cwd.writeFile(io, .{ .sub_path = path, .data = "x" });
+        }
+    }
+    // Slot 0 is used again: slot 1 is now the least recently used.
+    changed.release(changed.claim("/r0").?);
+    const slot = changed.claim("/other").?;
+    try testing.expectEqual(1, slot);
+    try testing.expectEqual(null, changed.claim("/other"));
+    changed.release(slot);
+    for (INDEX_SUFFIXES) |suffix| {
+        const path = try changed.index_file(arena, 1, suffix);
+        try testing.expectError(error.FileNotFound, cwd.statFile(io, path, .{}));
+        _ = try cwd.statFile(io, try changed.index_file(arena, 0, suffix), .{});
+    }
+    const folder = try arena.dupe(u8, changed.index_dir.path);
+    live = false;
+    changed.deinit();
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, folder, .{}));
 }
