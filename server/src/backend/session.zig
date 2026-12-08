@@ -399,6 +399,20 @@ const OwnedBlock = union(enum) {
     }
 };
 
+/// Urgency of a mid-turn steer on ACP / Codex app-server sessions.
+/// Non-urgent notices and queued follow-ups stay queued until MCP piggyback or `turn_end`
+/// on the same live child (preserving its warm prompt cache). Only explicit urgent
+/// interrupts cancel an active turn (and restart on cancel timeout/exit).
+pub const SteerUrgency = enum {
+    queued,
+    urgent,
+};
+
+pub const SteerOptions = struct {
+    mail_id: i64 = 0,
+    urgency: SteerUrgency = .queued,
+};
+
 pub const PiggybackSteer = struct {
     id: []const u8,
     text: []const u8,
@@ -490,6 +504,9 @@ cwd: []u8,
 model: []u8,
 level: []u8,
 rules_block: []u8,
+/// Hash of the last `rules_block` sent to the current live child session
+/// (for `rules_place == .every_prompt`). Reset on child start/restart, fold reset, or handoff.
+sent_rules_hash: ?u64 = null,
 client_name: []u8,
 client_version: []u8,
 session_id: []u8 = &.{},
@@ -698,6 +715,13 @@ pub fn clear_record(self: *Session) void {
 /// Sets the handoff text to be injected once before the next prompt (skipped for `/usage`).
 pub fn set_pending_handoff(self: *Session, handoff: []const u8) Allocator.Error!void {
     try set_owned(self.gpa, &self.pending_handoff, handoff);
+    if (handoff.len > 0) self.sent_rules_hash = null;
+}
+
+/// Replaces the session's `rules_block` text; on `.every_prompt` wires, the next prompt
+/// detects the changed hash and injects the updated block once.
+pub fn set_rules_block(self: *Session, rules_block: []const u8) Allocator.Error!void {
+    try set_owned(self.gpa, &self.rules_block, rules_block);
 }
 
 /// Returns the number of steers currently tracked in the queue.
@@ -779,15 +803,24 @@ pub fn prompt(self: *Session, id: []const u8, blocks: []const wire.Block) Alloca
             try self.dispatch_prompt(&owned);
         },
         .in_turn, .cancelling => {
-            try self.steer(id, blocks);
+            try self.steer_with_options(id, blocks, .{ .urgency = .queued });
         },
         .dead => unreachable,
     }
 }
 
-/// Submits a steer during an active turn (spec 3.5 rule 2).
+/// Submits a non-urgent steer during an active turn (queues on ACP without cancelling).
 pub fn steer(self: *Session, id: []const u8, blocks: []const wire.Block) Allocator.Error!void {
-    return self.steer_with_mail_id(id, blocks, 0);
+    return self.steer_with_options(id, blocks, .{});
+}
+
+/// Submits an urgent interrupt steer during an active turn (cancels idle-streaming ACP turns).
+pub fn steer_urgent(
+    self: *Session,
+    id: []const u8,
+    blocks: []const wire.Block,
+) Allocator.Error!void {
+    return self.steer_with_options(id, blocks, .{ .urgency = .urgent });
 }
 
 /// Submits a steer carrying an optional durable `mail_id` for idempotent piggyback receipts.
@@ -796,6 +829,16 @@ pub fn steer_with_mail_id(
     id: []const u8,
     blocks: []const wire.Block,
     mail_id: i64,
+) Allocator.Error!void {
+    return self.steer_with_options(id, blocks, .{ .mail_id = mail_id, .urgency = .queued });
+}
+
+/// Submits a steer with explicit `mail_id` and `urgency`.
+pub fn steer_with_options(
+    self: *Session,
+    id: []const u8,
+    blocks: []const wire.Block,
+    options: SteerOptions,
 ) Allocator.Error!void {
     if (self.state == .dead) return;
     if (self.state == .idle or self.state == .ready) {
@@ -808,18 +851,18 @@ pub fn steer_with_mail_id(
                 self.gpa,
                 id,
                 blocks,
-                mail_id,
+                options.mail_id,
             );
         } else {
             try self.steer_queue.append(
                 self.gpa,
-                try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, mail_id),
+                try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, options.mail_id),
             );
         }
         return;
     }
 
-    var owned = try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, mail_id);
+    var owned = try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, options.mail_id);
     errdefer owned.deinit(self.gpa);
 
     switch (self.desc.wire) {
@@ -839,21 +882,26 @@ pub fn steer_with_mail_id(
         },
         .acp, .codex_app_server => {
             // Rule 2 (ACP / Codex app-server):
-            // Case A (tool call executing): hold for mid-turn MCP piggyback (zero wasted work).
-            // Case B (thinking/streaming with no tool in flight): cancel active prompt and
-            // immediately reprompt with `steer_queue` on the cancelled `turn_end`.
+            // Non-urgent notices and queued follow-ups stay queued for MCP piggyback or
+            // same-child `turn_end` dispatch (preserving the warm prompt cache).
+            // Only explicit urgent interrupts cancel a turn with no tool in flight.
             try self.steer_queue.append(self.gpa, owned);
-            if (self.state == .in_turn and !self.has_tool_in_flight()) {
-                self.cancel_for_steer = true;
-                self.state = .cancelling;
-                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-                defer arena_state.deinit();
-                const out = try self.adapter.encode(arena_state.allocator(), .cancel);
-                try self.send_lines(out.lines);
-                try self.handle_adapter_events(out.events);
-                self.child.arm_cancel_timer(CANCEL_TIMEOUT_MS);
-            } else if (self.state == .cancelling) {
-                self.cancel_for_steer = true;
+            switch (options.urgency) {
+                .queued => {},
+                .urgent => {
+                    if (self.state == .in_turn and !self.has_tool_in_flight()) {
+                        self.cancel_for_steer = true;
+                        self.state = .cancelling;
+                        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                        defer arena_state.deinit();
+                        const out = try self.adapter.encode(arena_state.allocator(), .cancel);
+                        try self.send_lines(out.lines);
+                        try self.handle_adapter_events(out.events);
+                        self.child.arm_cancel_timer(CANCEL_TIMEOUT_MS);
+                    } else if (self.state == .cancelling) {
+                        self.cancel_for_steer = true;
+                    }
+                },
             }
         },
     }
@@ -971,6 +1019,7 @@ pub fn on_exit(
     _ = signal;
     self.child.disarm_cancel_timer();
     self.child_alive = false;
+    self.sent_rules_hash = null;
     self.clear_open_tools();
 
     if (self.state == .dead) return;
@@ -1093,6 +1142,7 @@ pub fn send_fold_prompt(self: *Session, prompt_text: []const u8) Allocator.Error
 pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
     self.clear_open_tools();
     free_slice(self.gpa, &self.session_id);
+    self.sent_rules_hash = null;
     self.stats.context_used = 0;
     self.fold_resetting = true;
 
@@ -1127,6 +1177,7 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
 
 fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
     self.start_attempts += 1;
+    self.sent_rules_hash = null;
     const resume_id: []const u8 = if (!fresh_session and
         (self.desc.wire == .stream_json or self.desc.wire == .codex_app_server))
         self.session_id
@@ -1195,6 +1246,7 @@ fn stop_child_now(self: *Session) void {
         self.child.stop();
         self.child_alive = false;
     }
+    self.sent_rules_hash = null;
     self.clear_open_tools();
 }
 
@@ -1734,6 +1786,19 @@ fn restart_for_acp_steers(self: *Session) Allocator.Error!void {
     try self.start_child(false);
 }
 
+fn hash_rules_block(rules: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, rules);
+}
+
+fn needs_rules_block(self: *const Session, is_usage: bool) bool {
+    if (is_usage or self.desc.rules_place != .every_prompt or self.rules_block.len == 0) {
+        return false;
+    }
+    if (self.pending_handoff.len > 0) return true;
+    const current_hash = hash_rules_block(self.rules_block);
+    return self.sent_rules_hash == null or self.sent_rules_hash.? != current_hash;
+}
+
 fn decorate_prompt_blocks(
     self: *Session,
     arena: Allocator,
@@ -1741,14 +1806,12 @@ fn decorate_prompt_blocks(
 ) Allocator.Error![]wire.Block {
     var out: std.ArrayList(wire.Block) = .empty;
     const is_usage = owned.is_usage_only();
+    const include_rules = self.needs_rules_block(is_usage);
 
     // Handoff (if any) goes once before the next non-/usage prompt, bounded across all wires
     // so an oversized handoff never crowds out or truncates `rules_block` or the user's prompt.
     if (!is_usage and self.pending_handoff.len > 0) {
-        const rules_len: usize = if (self.desc.rules_place == .every_prompt)
-            self.rules_block.len
-        else
-            0;
+        const rules_len: usize = if (include_rules) self.rules_block.len else 0;
         var user_text_len: usize = 0;
         for (owned.blocks) |blk| {
             switch (blk) {
@@ -1771,9 +1834,11 @@ fn decorate_prompt_blocks(
         free_slice(self.gpa, &self.pending_handoff);
     }
 
-    // Rule 11: rules_place == .every_prompt prepends the rules block (skipped for /usage).
-    if (!is_usage and self.desc.rules_place == .every_prompt and self.rules_block.len > 0) {
+    // Rule 11: rules_place == .every_prompt injects `rules_block` once per live child session
+    // (and again after restart, fold, handoff, or a content change), skipped for /usage.
+    if (include_rules) {
         try out.append(arena, .{ .text = self.rules_block });
+        self.sent_rules_hash = hash_rules_block(self.rules_block);
     }
 
     for (owned.blocks) |blk| {
@@ -2504,7 +2569,8 @@ test "backend_session rule 2: steer sends on stream_json and queues on acp" {
         try testing.expectEqualStrings("PROMPT:one|two", child.written.items[2]);
     }
 
-    // 2b. acp with no tool in flight cancels active prompt and reprompts on cancelled turn_end.
+    // 2b. acp non-urgent steer/notice with no tool in flight stays queued (no cancel/restart)
+    // and flushes on the SAME live child when turn_end arrives.
     {
         const desc = test_descriptor(.acp);
         var child = FakeChild.init(testing.allocator);
@@ -2524,10 +2590,54 @@ test "backend_session rule 2: steer sends on stream_json and queues on acp" {
         try sess.on_line("READY:s-agy");
         try sess.prompt("p1", &.{.{ .text = "hello" }});
         try sess.on_line("TEXT:partial reply");
-        try sess.steer("s1", &.{.{ .text = "one" }});
-        try sess.steer("s2", &.{.{ .text = "two" }});
+        try sess.steer("s1", &.{.{ .text = "[ymir mail] fyi" }});
+        try sess.steer("s2", &.{.{ .text = "[ymir disk] low space" }});
 
-        // First steer triggers one CANCEL; second steer queues without duplicate CANCEL.
+        // Non-urgent notices do NOT send CANCEL or restart the child.
+        try testing.expectEqual(@as(usize, 2), child.written.items.len);
+        try testing.expectEqual(State.in_turn, sess.state);
+        try testing.expect(!sess.cancel_for_steer);
+        try testing.expectEqual(@as(u32, 1), child.start_count);
+        try testing.expectEqual(@as(usize, 2), sess.steer_queue_len());
+
+        // Normal turn_end flushes queued notices on the same live child without restart.
+        try sess.on_line("TURN_END");
+        try testing.expectEqual(State.in_turn, sess.state);
+        try testing.expectEqual(@as(u32, 1), child.start_count);
+        try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+        try testing.expectEqualStrings(
+            "PROMPT:[ymir mail] fyi|[ymir disk] low space",
+            child.written.items[2],
+        );
+
+        try sess.on_line("TURN_END");
+        try testing.expectEqual(State.ready, sess.state);
+    }
+
+    // 2c. acp urgent steer with no tool in flight cancels active prompt and reprompts on cancel.
+    {
+        const desc = test_descriptor(.acp);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s-agy");
+        try sess.prompt("p1", &.{.{ .text = "hello" }});
+        try sess.on_line("TEXT:partial reply");
+        try sess.steer_urgent("s1", &.{.{ .text = "one" }});
+        try sess.steer_urgent("s2", &.{.{ .text = "two" }});
+
+        // First urgent steer triggers one CANCEL; second queues without duplicate CANCEL.
         try testing.expectEqual(@as(usize, 3), child.written.items.len);
         try testing.expectEqualStrings("CANCEL", child.written.items[2]);
         try testing.expectEqual(State.cancelling, sess.state);
@@ -3104,6 +3214,43 @@ test "backend_session rule 11: rules_place system vs every_prompt /usage" {
 
     try sess.prompt("p2", &.{.{ .text = "do work" }});
     try testing.expectEqualStrings("PROMPT:[rules]|do work", child.written.items[2]);
+    try sess.on_line("TURN_END");
+
+    // Same warm live ACP child with unchanged rules_block: do NOT re-inject identical rules.
+    try sess.prompt("p3", &.{.{ .text = "next turn" }});
+    try testing.expectEqualStrings("PROMPT:next turn", child.written.items[3]);
+    try sess.on_line("TURN_END");
+
+    // Changing rules_block content injects the updated block once, then skips duplicates again.
+    try sess.set_rules_block("[rules-v2]");
+    try sess.prompt("p4", &.{.{ .text = "after update" }});
+    try testing.expectEqualStrings("PROMPT:[rules-v2]|after update", child.written.items[4]);
+    try sess.on_line("TURN_END");
+
+    try sess.prompt("p5", &.{.{ .text = "steady again" }});
+    try testing.expectEqualStrings("PROMPT:steady again", child.written.items[5]);
+    try sess.on_line("TURN_END");
+
+    // Fold reset clears sent_rules_hash so the fresh product session gets rules_block again.
+    try sess.reset_product_session_for_fold();
+    try sess.on_line("READY:s2");
+    try sess.flush_held_after_fold();
+    try sess.prompt("p6", &.{.{ .text = "after fold" }});
+    try testing.expectEqualStrings(
+        "PROMPT:[rules-v2]|after fold",
+        child.written.items[child.written.items.len - 1],
+    );
+    try sess.on_line("TURN_END");
+
+    // Child crash/restart clears sent_rules_hash so the restarted child gets rules_block again.
+    try sess.on_exit(1, null, "crash");
+    try sess.prompt("p7", &.{.{ .text = "after restart" }});
+    try sess.on_line("READY:s3");
+    try testing.expect(std.mem.find(
+        u8,
+        child.written.items[child.written.items.len - 1],
+        "[rules-v2]",
+    ) != null);
 }
 
 // no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d

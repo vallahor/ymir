@@ -135,55 +135,59 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         fd_module.close_pair(out);
         return failure_from_errno(errno_now());
     };
-    const report = fd_module.pipe_cloexec() catch {
-        fd_module.close_pair(out);
-        fd_module.close_pair(err_pipe);
-        return failure_from_errno(errno_now());
-    };
 
-    const pid = fd_module.fork();
-    if (pid == 0) exec_in_child(
-        path,
-        argv,
-        envp,
-        cwd,
-        input,
-        out[1],
-        err_pipe[1],
-        -1,
-        report[1],
-        options.limits,
-    );
-    fd_module.close(out[1]);
-    fd_module.close(err_pipe[1]);
-    fd_module.close(report[1]);
-    if (pid < 0) {
-        const code = errno_now();
-        fd_module.close(out[0]);
-        fd_module.close(err_pipe[0]);
-        fd_module.close(report[0]);
-        return failure_from_errno(code);
-    }
+    if (can_use_posix_spawn(input, out[1], err_pipe[1], -1, options.limits)) {
+        const spawned = spawn_fast(path, argv, envp, cwd, input, out[1], err_pipe[1], -1);
+        fd_module.close(out[1]);
+        fd_module.close(err_pipe[1]);
+        const pid = switch (spawned) {
+            .pid => |p| p,
+            .failed => |fail| {
+                fd_module.close(out[0]);
+                fd_module.close(err_pipe[0]);
+                return fail;
+            },
+        };
+        child.os = .{ .pid = pid, .stdout_fd = out[0], .stderr_fd = err_pipe[0], .reaped = false };
+    } else {
+        const report = fd_module.pipe_cloexec() catch {
+            fd_module.close_pair(out);
+            fd_module.close_pair(err_pipe);
+            return failure_from_errno(errno_now());
+        };
 
-    // The report pipe closes at a successful execve, or carries the errno of a failed one.
-    var code_bytes: [4]u8 = undefined;
-    var got: usize = 0;
-    while (got < code_bytes.len) {
-        const n = c.read(report[0], code_bytes[got..].ptr, code_bytes.len - got);
-        if (n == 0) break;
-        if (n < 0) {
-            if (errno_now() == .INTR) continue;
-            break;
+        const pid = fd_module.fork();
+        if (pid == 0) exec_in_child(
+            path,
+            argv,
+            envp,
+            cwd,
+            input,
+            out[1],
+            err_pipe[1],
+            -1,
+            report[1],
+            options.limits,
+        );
+        fd_module.close(out[1]);
+        fd_module.close(err_pipe[1]);
+        fd_module.close(report[1]);
+        if (pid < 0) {
+            const code = errno_now();
+            fd_module.close(out[0]);
+            fd_module.close(err_pipe[0]);
+            fd_module.close(report[0]);
+            return failure_from_errno(code);
         }
-        got += @intCast(n);
-    }
-    fd_module.close(report[0]);
-    child.os = .{ .pid = pid, .stdout_fd = out[0], .stderr_fd = err_pipe[0], .reaped = false };
-    if (got == code_bytes.len) {
-        reap_blocking(child);
-        close_streams(child);
-        const code: u32 = @bitCast(code_bytes);
-        return failure_from_errno(@fromBackingInt(@as(u16, @intCast(code))));
+
+        const failed = read_report(report[0]);
+        fd_module.close(report[0]);
+        child.os = .{ .pid = pid, .stdout_fd = out[0], .stderr_fd = err_pipe[0], .reaped = false };
+        if (failed) |code| {
+            reap_blocking(child);
+            close_streams(child);
+            return failure_from_errno(code);
+        }
     }
 
     child.stdout.open = true;
@@ -251,6 +255,14 @@ fn start_with_stdio(
     fd3: c.fd_t,
     limits: child_module.Limits,
 ) ?StartFailure {
+    if (can_use_posix_spawn(in_out, in_out, err_fd, fd3, limits)) {
+        const pid = switch (spawn_fast(path, argv, envp, cwd, in_out, in_out, err_fd, fd3)) {
+            .pid => |p| p,
+            .failed => |fail| return fail,
+        };
+        child.os = .{ .pid = pid, .reaped = false };
+        return null;
+    }
     const report = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const pid = fd_module.fork();
     if (pid == 0)
@@ -338,6 +350,128 @@ fn exec_in_child(
     _ = c.sigprocmask(c.SIG.SETMASK, &empty, null);
     _ = c.execve(path, argv, envp);
     report_and_exit(report_fd);
+}
+
+const SpawnResult = union(enum) {
+    pid: c.pid_t,
+    failed: StartFailure,
+};
+
+fn has_limits(limits: child_module.Limits) bool {
+    return limits.file_size_bytes != 0 or
+        limits.cpu_seconds != 0 or
+        limits.processes != 0 or
+        limits.memory_bytes != 0;
+}
+
+/// Fast `posix_spawnp` path avoids `fork()` page-table copy overhead on large multithreaded
+/// processes whenever no `setrlimit` hooks or low-fd aliasing (`0..3`) require `fork()`.
+fn can_use_posix_spawn(
+    stdin_fd: c.fd_t,
+    stdout_fd: c.fd_t,
+    stderr_fd: c.fd_t,
+    fd3: c.fd_t,
+    limits: child_module.Limits,
+) bool {
+    if (comptime os_tag != .macos) return false;
+    if (has_limits(limits)) return false;
+    if (stdin_fd <= 2 or stdout_fd <= 2 or stderr_fd <= 2) return false;
+    if (fd3 >= 0 and fd3 <= 3) return false;
+    return true;
+}
+
+fn failure_from_spawn_rc(rc: c_int) StartFailure {
+    if (rc > 0 and rc <= std.math.maxInt(u16)) {
+        return failure_from_errno(@fromBackingInt(@as(u16, @intCast(rc))));
+    }
+    return system_failure();
+}
+
+const darwin_spawn = if (os_tag == .macos) struct {
+    extern "c" fn posix_spawnattr_setsigdefault(
+        attr: *c.posix_spawnattr_t,
+        sigdefault: *const c.sigset_t,
+    ) c_int;
+    extern "c" fn posix_spawnattr_setsigmask(
+        attr: *c.posix_spawnattr_t,
+        sigmask: *const c.sigset_t,
+    ) c_int;
+
+    fn run(
+        path: [*:0]const u8,
+        argv: [*:null]const ?[*:0]const u8,
+        envp: [*:null]const ?[*:0]const u8,
+        cwd: ?[*:0]const u8,
+        stdin_fd: c.fd_t,
+        stdout_fd: c.fd_t,
+        stderr_fd: c.fd_t,
+        fd3: c.fd_t,
+    ) SpawnResult {
+        var attr: c.posix_spawnattr_t = undefined;
+        const attr_rc = c.posix_spawnattr_init(&attr);
+        if (attr_rc != 0) return .{ .failed = failure_from_spawn_rc(attr_rc) };
+        defer _ = c.posix_spawnattr_destroy(&attr);
+
+        var actions: c.posix_spawn_file_actions_t = undefined;
+        const act_rc = c.posix_spawn_file_actions_init(&actions);
+        if (act_rc != 0) return .{ .failed = failure_from_spawn_rc(act_rc) };
+        defer _ = c.posix_spawn_file_actions_destroy(&actions);
+
+        const flags: c.POSIX_SPAWN = .{
+            .SETSID = true,
+            .SETSIGDEF = true,
+            .SETSIGMASK = true,
+            .CLOEXEC_DEFAULT = true,
+        };
+        const flag_rc = c.posix_spawnattr_setflags(&attr, flags);
+        if (flag_rc != 0) return .{ .failed = failure_from_spawn_rc(flag_rc) };
+
+        const sigdef: c.sigset_t = @as(c.sigset_t, 1) << (@backingInt(c.SIG.PIPE) - 1);
+        const sigdef_rc = posix_spawnattr_setsigdefault(&attr, &sigdef);
+        if (sigdef_rc != 0) return .{ .failed = failure_from_spawn_rc(sigdef_rc) };
+
+        const empty_mask = std.mem.zeroes(c.sigset_t);
+        const mask_rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+        if (mask_rc != 0) return .{ .failed = failure_from_spawn_rc(mask_rc) };
+
+        const dup0_rc = c.posix_spawn_file_actions_adddup2(&actions, stdin_fd, 0);
+        if (dup0_rc != 0) return .{ .failed = failure_from_spawn_rc(dup0_rc) };
+        const dup1_rc = c.posix_spawn_file_actions_adddup2(&actions, stdout_fd, 1);
+        if (dup1_rc != 0) return .{ .failed = failure_from_spawn_rc(dup1_rc) };
+        const dup2_rc = c.posix_spawn_file_actions_adddup2(&actions, stderr_fd, 2);
+        if (dup2_rc != 0) return .{ .failed = failure_from_spawn_rc(dup2_rc) };
+        if (fd3 >= 0) {
+            const dup3_rc = c.posix_spawn_file_actions_adddup2(&actions, fd3, 3);
+            if (dup3_rc != 0) return .{ .failed = failure_from_spawn_rc(dup3_rc) };
+        }
+        if (cwd) |dir| {
+            const chdir_rc = c.posix_spawn_file_actions_addchdir_np(&actions, dir);
+            if (chdir_rc != 0) return .{ .failed = failure_from_spawn_rc(chdir_rc) };
+        }
+
+        var pid: c.pid_t = 0;
+        fd_module.lock_inheritance();
+        const spawn_rc = c.posix_spawnp(&pid, path, &actions, &attr, argv, envp);
+        fd_module.unlock_inheritance();
+        if (spawn_rc != 0) return .{ .failed = failure_from_spawn_rc(spawn_rc) };
+        return .{ .pid = pid };
+    }
+} else struct {};
+
+fn spawn_fast(
+    path: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd: ?[*:0]const u8,
+    stdin_fd: c.fd_t,
+    stdout_fd: c.fd_t,
+    stderr_fd: c.fd_t,
+    fd3: c.fd_t,
+) SpawnResult {
+    if (comptime os_tag == .macos) {
+        return darwin_spawn.run(path, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, fd3);
+    }
+    unreachable;
 }
 
 /// Sets the soft and hard bound of one resource; a refused bound fails the start, so a child

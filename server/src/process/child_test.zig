@@ -348,3 +348,54 @@ test "process child: deinit of a running child kills and reaps it" {
     child.deinit();
     try expect_process_gone(pid);
 }
+
+test "process child: fast spawn starts a new session with exact cwd and fd3" {
+    // skip: requires POSIX (not supported on Windows).
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const fd = @import("../loop/fd.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+
+    // Default launch (no limits -> posix_spawnp fast path on Darwin) creates its own
+    // session and process group (pid == pgid) and changes to `cwd`.
+    var out = try run_for_test(.{
+        .argv = &.{ "/bin/sh", "-c", "pwd; ps -o pid=,pgid= -p $$" },
+        .env = &TEST_ENV,
+        .cwd = dir,
+    }, null);
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(End{ .exited = 0 }, out.end);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.stdout, "\n"), '\n');
+    try testing.expectEqualStrings(dir, lines.next().?);
+    const ids_line = std.mem.trim(u8, lines.next().?, " \t");
+    var cols = std.mem.tokenizeScalar(u8, ids_line, ' ');
+    const child_pid = cols.next().?;
+    const child_pgid = cols.next().?;
+    try testing.expectEqualStrings(child_pid, child_pgid);
+
+    // External stdio with fd 3 also works through the fast spawn path.
+    const pair = try fd.stream_pair();
+    defer fd.close(pair[0]);
+    const extra = try fd.pipe_cloexec();
+    defer fd.close(extra[0]);
+    var system: SystemClock = .init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
+    defer loop.deinit();
+    var child: Child = undefined;
+    child.start(testing.allocator, &loop, .{
+        .argv = &.{ "/bin/sh", "-c", "printf ok >&3" },
+        .env = &TEST_ENV,
+        .cwd = dir,
+        .stdio = .{ .in_out = pair[1], .fd3 = extra[1] },
+    }, 0);
+    defer child.deinit();
+    fd.close(pair[1]);
+    fd.close(extra[1]);
+    try testing.expect(child.end == null);
+    var buf: [16]u8 = undefined;
+    const n = std.c.read(extra[0], &buf, buf.len);
+    try testing.expectEqual(@as(isize, 2), n);
+    try testing.expectEqualStrings("ok", buf[0..2]);
+}

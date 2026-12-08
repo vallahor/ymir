@@ -1057,11 +1057,11 @@ pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (steers) |msg| {
-            try self.deliver_note_steer_locked(msg);
+            try self.deliver_note_steer_locked(msg, steer_urgency_for_text(msg, true));
             delivered += 1;
         }
         for (mail) |msg| {
-            try self.deliver_note_steer_locked(msg);
+            try self.deliver_note_steer_locked(msg, .queued);
             delivered += 1;
         }
         if (status.len > 0) {
@@ -1069,7 +1069,7 @@ pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
                 status
             else
                 try std.fmt.allocPrint(arena, "[ymir status] {s}", .{status});
-            try self.deliver_note_steer_locked(prefixed);
+            try self.deliver_note_steer_locked(prefixed, .queued);
             delivered += 1;
         }
         should_wake = try self.drain_session_events_locked();
@@ -1079,12 +1079,36 @@ pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
     return delivered;
 }
 
-fn deliver_note_steer_locked(self: *BackendDriver, msg: []const u8) Allocator.Error!void {
+fn is_non_urgent_notice(text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    const prefixes = [_][]const u8{
+        "[ymir disk]",
+        "[ymir mail]",
+        "[ymir status]",
+        "[ymir focus]",
+        "[ymir note]",
+    };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) return true;
+    }
+    return false;
+}
+
+fn steer_urgency_for_text(text: []const u8, default_urgent: bool) Session.SteerUrgency {
+    if (is_non_urgent_notice(text)) return .queued;
+    return if (default_urgent) .urgent else .queued;
+}
+
+fn deliver_note_steer_locked(
+    self: *BackendDriver,
+    msg: []const u8,
+    urgency: Session.SteerUrgency,
+) Allocator.Error!void {
     const blocks = [_]wire.Block{.{ .text = msg }};
     self.prompt_seq += 1;
     var id_buf: [32]u8 = undefined;
     const pid = std.fmt.bufPrint(&id_buf, "steer-{d}", .{self.prompt_seq}) catch "steer";
-    try self.session.steer(pid, &blocks);
+    try self.session.steer_with_options(pid, &blocks, .{ .urgency = urgency });
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,7 +1187,9 @@ fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
         self.prompt_seq += 1;
         var id_buf: [32]u8 = undefined;
         const pid = std.fmt.bufPrint(&id_buf, "s-{d}", .{self.prompt_seq}) catch "s";
-        try self.session.steer(pid, blocks);
+        try self.session.steer_with_options(pid, blocks, .{
+            .urgency = steer_urgency_for_text(input.text, true),
+        });
         _ = try self.drain_session_events_locked();
     }
     self.flush_pending_usage();

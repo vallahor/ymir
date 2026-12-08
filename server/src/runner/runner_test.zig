@@ -10526,3 +10526,200 @@ test "runner: session_tree_cost subagent_cost_poll pushes throttled stats.update
     defer testing.allocator.free(after_done);
     try testing.expectEqual(@as(usize, 0), count(after_done, "\"type\":\"stats.updated\""));
 }
+
+// no reference test: background offload for vcs/diff and usage.summary is a Zig extension
+test "runner: vcs/diff and usage_summary offload keeps lightweight RPCs responsive" {
+    const ledger = @import("../spend/usage_ledger.zig");
+    const prices = @import("../spend/prices.zig");
+    const store = @import("../store/store.zig");
+    const RpcWakes = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn wake(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "t" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "a.zig", .data = "const a: u32 = 1;\n" },
+    );
+    try run_git(arena, fixture.root, &.{ "add", "a.zig" });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "a.zig", .data = "const a: u32 = 2;\n" },
+    );
+
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.ymir, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = 1_700_000_000_000,
+        .session_id = "s_1",
+        .root_session_id = "s_1",
+        .project_id = fixture.root,
+        .provider = "anthropic",
+        .model = "claude-test",
+        .model_calls = 1,
+        .tokens = .{ .input = 100, .output = 25 },
+        .reported_cost_usd = 0.02,
+        .dedupe_key = "offload-sum-1",
+    }));
+
+    var options = fixture.options(fixture.root, null);
+    options.ymir_db = db;
+    options.pricer = db_pricer.pricer();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    var wakes: RpcWakes = .{};
+    runner.rpc_wake = .{ .context = &wakes, .function = RpcWakes.wake };
+
+    // Full vcs/diff (stats_only=false) and x-ymir/usage.summary offload off handle_line.
+    const diff_req = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(diff_req);
+    try testing.expectEqual(@as(usize, 0), count(diff_req, "\"id\":1,"));
+
+    const sum_req = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\"," ++
+            "\"window\":\"all\",\"group_by\":\"model\"}}",
+    );
+    defer testing.allocator.free(sum_req);
+    try testing.expectEqual(@as(usize, 0), count(sum_req, "\"id\":2,"));
+
+    // Lightweight RPCs reply immediately while offloaded jobs run on background workers.
+    const quick = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}",
+    );
+    defer testing.allocator.free(quick);
+    try testing.expectEqual(@as(usize, 1), count(quick, "\"id\":3,\"result\""));
+
+    // stats_only vcs/diff also remains lightweight inline.
+    const stats = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\",\"stats_only\":true}}",
+    );
+    defer testing.allocator.free(stats);
+    try testing.expectEqual(@as(usize, 1), count(stats, "\"id\":4,\"result\""));
+
+    // Poll until both offloaded jobs complete and wake the loop.
+    var got_diff = false;
+    var got_sum = false;
+    for (0..500) |_| {
+        try runner.rpc_poll();
+        const chunk = try fixture.take();
+        defer testing.allocator.free(chunk);
+        if (count(chunk, "\"id\":1,\"result\"") == 1) {
+            try testing.expect(count(chunk, "const a: u32 = 2;") == 1);
+            got_diff = true;
+        }
+        if (count(chunk, "\"id\":2,\"result\"") == 1) {
+            try testing.expect(count(chunk, "\"input_tokens\":100") >= 1);
+            try testing.expect(count(chunk, "\"output_tokens\":25") >= 1);
+            got_sum = true;
+        }
+        if (got_diff and got_sum) break;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(got_diff);
+    try testing.expect(got_sum);
+    try testing.expect(wakes.count.load(.acquire) >= 2);
+}
+
+// no reference test: runner background offload clean shutdown with in-flight jobs
+test "runner: vcs/diff and usage_summary close joins in-flight and queued jobs cleanly" {
+    const store = @import("../store/store.zig");
+    const NoopWake = struct {
+        fn wake(_: ?*anyopaque) void {}
+    };
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "t" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = "hello\n" });
+    try run_git(arena, fixture.root, &.{ "add", "f.txt" });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = "world\n" });
+
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.ymir, ":memory:", .read_write, &refusal);
+    defer db.close();
+
+    var options = fixture.options(fixture.root, null);
+    options.ymir_db = db;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    runner.rpc_wake = .{ .context = null, .function = NoopWake.wake };
+
+    // Submit 3 jobs (fills 2 active slots + 1 pending queue entry), then close immediately.
+    const r1 = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(r1);
+    const r2 = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(r2);
+    const r3 = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\"," ++
+            "\"window\":\"all\",\"group_by\":\"model\"}}",
+    );
+    defer testing.allocator.free(r3);
+
+    // Close without polling: must cancel, join all worker threads, and leak zero memory.
+    runner.close();
+}

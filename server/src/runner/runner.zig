@@ -312,6 +312,10 @@ find_wake: agent_module.Wake = .none,
 grammar_store: ?*Store = null,
 /// The grammar census and installs, made at the first need; null: none yet.
 grammar_jobs: ?*GrammarJobs = null,
+/// Bounded background worker pool for heavy read-only RPCs (`vcs/diff`, `x-ymir/usage.summary`).
+rpc_jobs: ?*RpcJobs = null,
+/// Wake callback for completed background RPC jobs; `.none` runs inline (unit tests without loop).
+rpc_wake: agent_module.Wake = .none,
 /// The process supplies the shell and file provider keys. Null: no key store.
 keys: ?*provider_keys.Keys = null,
 /// The ChatGPT sign-in of the Providers page. Null: none here.
@@ -1278,6 +1282,8 @@ pub fn end_jobs(runner: *Runner) void {
     runner.finds = null;
     if (runner.grammar_jobs) |jobs| jobs.destroy();
     runner.grammar_jobs = null;
+    if (runner.rpc_jobs) |jobs| jobs.destroy();
+    runner.rpc_jobs = null;
     runner.fff_jobs.deinit(runner.gpa, runner.io);
 }
 
@@ -4845,14 +4851,14 @@ fn collect_summary_limits(
     runner: *Runner,
     arena: std.mem.Allocator,
     caller: Caller,
-    params: protocol.XUsageSummaryParams,
+    provider_filter: ?[]const u8,
     summary_providers: []const []const u8,
 ) std.mem.Allocator.Error![]const protocol.XUsageLimit {
     if (!caller.local()) return &.{};
     const reader = runner.usage_reader orelse return &.{};
     const selected = try runner.current_selected_provider(arena);
     var candidates: std.ArrayList([]const u8) = .empty;
-    if (params.provider) |prov| {
+    if (provider_filter) |prov| {
         if (prov.len > 0) try candidates.append(arena, prov);
     } else {
         if (selected.len > 0) try candidates.append(arena, selected);
@@ -4956,23 +4962,59 @@ fn usage_summary_rpc(
         (if (p.len > 0) p else null)
     else
         null;
-    const summary = usage_summary.summarize(db, arena, runner.pricer, .{
+    const job: RpcJobs.UsageSummaryJob = .{
+        .id = message.id.json,
+        .caller = caller,
         .scope = scope,
         .window = window,
-        .now_ms = runner.clock.wall_ms(),
-        .provider = provider_filter,
         .group_by = group_by,
+        .provider_filter = provider_filter,
         .include_summaries = params.include_summaries,
         .tz_offset_min = params.tz_offset_min,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return runner.reply_kind(message.id, .internal, "usage summary query failed"),
+        .now_ms = runner.clock.wall_ms(),
     };
+    if (runner.rpc_wake.function != null) {
+        const jobs = try runner.rpc_jobs_of();
+        jobs.start(.{ .usage_summary = job }, runner.rpc_wake) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Busy => return runner.reply_find_overloaded(
+                message.id,
+                "Too many read-only queries run: ask again.",
+            ),
+        };
+        return;
+    }
+    const outcome = compute_usage_summary(db, runner.pricer, null, arena, job);
+    try runner.reply_usage_summary(arena, message.id, caller, provider_filter, outcome);
+}
 
-    const daily = try arena.alloc(protocol.XUsageDailyPoint, summary.daily.len);
+fn compute_usage_summary(
+    db: sqlite.Db,
+    pricer: prices.Pricer,
+    cancel: ?*const std.atomic.Value(bool),
+    arena: std.mem.Allocator,
+    job: RpcJobs.UsageSummaryJob,
+) RpcJobs.UsageSummaryOutcome {
+    if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
+    const summary = usage_summary.summarize(db, arena, pricer, .{
+        .scope = job.scope,
+        .window = job.window,
+        .now_ms = job.now_ms,
+        .provider = job.provider_filter,
+        .group_by = job.group_by,
+        .include_summaries = job.include_summaries,
+        .tz_offset_min = job.tz_offset_min,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return .out_of_memory,
+        else => return .failed,
+    };
+    if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
+
+    const daily = arena.alloc(protocol.XUsageDailyPoint, summary.daily.len) catch
+        return .out_of_memory;
     for (summary.daily, daily) |point, *out| {
         out.* = .{
-            .day_ymd = try arena.dupe(u8, &point.day_ymd),
+            .day_ymd = arena.dupe(u8, &point.day_ymd) catch return .out_of_memory,
             .provider = point.provider,
             .total_tokens = point.total_tokens,
             .cost_usd = point.cost_usd,
@@ -4980,7 +5022,8 @@ fn usage_summary_rpc(
             .records = point.records,
         };
     }
-    const rows = try arena.alloc(protocol.XUsageBreakdownRow, summary.rows.len);
+    const rows = arena.alloc(protocol.XUsageBreakdownRow, summary.rows.len) catch
+        return .out_of_memory;
     for (summary.rows, rows) |row, *out| {
         out.* = .{
             .key = row.key,
@@ -4992,16 +5035,50 @@ fn usage_summary_rpc(
             .sessions_count = row.sessions_count,
         };
     }
-    const limits = try runner.collect_summary_limits(arena, caller, params, summary.providers);
-    try runner.reply(message.id, protocol.XUsageSummaryResult{
+    return .{ .ok = .{
         .totals = convert_token_totals(summary.totals),
         .cost = convert_cost_totals(summary.cost),
         .daily = daily,
         .rows = rows,
         .providers = summary.providers,
         .unlisted_models = summary.unlisted_models,
-        .limits = limits,
-    });
+    } };
+}
+
+fn reply_usage_summary(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    caller: Caller,
+    provider_filter: ?[]const u8,
+    outcome: RpcJobs.UsageSummaryOutcome,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    switch (outcome) {
+        .canceled => return,
+        .out_of_memory => return runner.reply_kind(
+            id,
+            .internal,
+            "usage summary ran out of memory",
+        ),
+        .failed => return runner.reply_kind(id, .internal, "usage summary query failed"),
+        .ok => |data| {
+            const limits = try runner.collect_summary_limits(
+                arena,
+                caller,
+                provider_filter,
+                data.providers,
+            );
+            try runner.reply(id, protocol.XUsageSummaryResult{
+                .totals = data.totals,
+                .cost = data.cost,
+                .daily = data.daily,
+                .rows = data.rows,
+                .providers = data.providers,
+                .unlisted_models = data.unlisted_models,
+                .limits = limits,
+            });
+        },
+    }
 }
 
 fn rate_value_valid(value: f64) bool {
@@ -6871,67 +6948,138 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         });
         return;
     }
+    const job: RpcJobs.DiffJob = .{
+        .id = message.id.json,
+        .target_dir = target_dir,
+        .against = against,
+        .path = params.path orelse ".",
+        .worktree_out = worktree_out,
+        .base_out = base_out,
+        .shared = shared,
+        .start_ns = start,
+    };
+    if (runner.rpc_wake.function != null) {
+        const jobs = try runner.rpc_jobs_of();
+        jobs.start(.{ .vcs_diff = job }, runner.rpc_wake) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Busy => return runner.reply_find_overloaded(
+                message.id,
+                "Too many read-only queries run: ask again.",
+            ),
+        };
+        return;
+    }
+    const outcome = compute_full_vcs_diff(
+        runner.gpa,
+        runner.io,
+        runner.highlighter,
+        null,
+        arena,
+        job,
+    );
+    try runner.reply_vcs_diff(message.id, start, outcome);
+}
+
+fn compute_full_vcs_diff(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    highlighter_opt: ?*highlight.Highlighter,
+    cancel: ?*const std.atomic.Value(bool),
+    arena: std.mem.Allocator,
+    job: RpcJobs.DiffJob,
+) RpcJobs.DiffOutcome {
+    if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
+    const fixed = [_][]const u8{
+        "git",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-C",
+        job.target_dir,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        // GIT_SAFE_ARGS ends here.
+        if (job.against == null) "diff-files" else "diff-index",
+        "--patch",
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "--ignore-submodules=all",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+    };
+    var ls_args: [GIT_SAFE_ARGS + 6][]const u8 = undefined;
+    @memcpy(ls_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
+    ls_args[GIT_SAFE_ARGS..].* = .{
+        "ls-files", "--others", "--exclude-standard", "-z", "--", job.path,
+    };
     var args: [fixed.len + 3][]const u8 = undefined;
     @memcpy(args[0..fixed.len], &fixed);
     var len: usize = fixed.len;
-    if (against) |base| {
+    if (job.against) |base| {
         args[len] = base;
         len += 1;
     }
-    args[len..][0..2].* = .{ "--", params.path orelse "." };
+    args[len..][0..2].* = .{ "--", job.path };
     len += 2;
-    var listing = runner.io.async(run_diff_git, .{ list_memory.allocator(), runner.io, &ls_args });
-    const tracked = run_diff_patch(arena, runner.io, args[0..len], DIFF_BYTES_MAX);
+    var list_memory: std.heap.ArenaAllocator = .init(gpa);
+    defer list_memory.deinit();
+    var listing = io.async(run_diff_git, .{ list_memory.allocator(), io, &ls_args });
+    const tracked = run_diff_patch(arena, io, args[0..len], DIFF_BYTES_MAX);
     const use_list = if (tracked) |patch| patch.term.success() else |_| false;
-    const list_result = if (use_list) listing.await(runner.io) else listing.cancel(runner.io);
+    const list_result = if (use_list) listing.await(io) else listing.cancel(io);
+    if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
     const out = tracked catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Timeout => return runner.reply_kind(message.id, .internal, "Git diff timed out."),
-        else => return runner.reply_kind(message.id, .internal, "Git diff failed."),
+        error.OutOfMemory => return .out_of_memory,
+        error.Timeout => return .timed_out,
+        else => return .failed,
     };
     if (!out.term.success()) {
-        // Plain projects have no Git source. Keep a bad ref in a repository an error.
-        if (try diff_has_no_git(runner.io, arena, target_dir)) return runner.reply_unsupported(
-            message.id,
-            "git-worktree",
-            "Not a git repository",
-        );
-        return runner.reply_kind(
-            message.id,
-            .not_found,
-            "The working tree or comparison revision is unavailable.",
-        );
+        const no_git = diff_has_no_git(io, arena, job.target_dir) catch return .out_of_memory;
+        if (no_git) return .no_git;
+        return .not_found;
     }
     var text: std.ArrayList(u8) = .fromOwnedSlice(out.stdout);
     var untracked_omitted: std.ArrayList(protocol.VcsDiffOmitted) = .empty;
     var truncated = out.truncated;
-    // Untracked files are no part of the tracked diff: add them as new files after it.
     const listed = list_result catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The tracked diff stands alone when the list fails.
+        error.OutOfMemory => return .out_of_memory,
         else => null,
     };
     if (listed) |names| if (names.term.success()) {
-        if (try untracked.append_patches(
-            runner.io,
+        const appended = untracked.append_patches(
+            io,
             arena,
-            target_dir,
+            job.target_dir,
             names.stdout,
             &text,
             DIFF_BYTES_MAX,
             &untracked_omitted,
             DIFF_OMITTED_MAX,
-        )) truncated = true;
+        ) catch return .out_of_memory;
+        if (appended) truncated = true;
     };
-    const diff_text = try display_patch(arena, text.items);
-    // Count the original hunks, even for files whose content cannot go on the wire.
-    const parsed_files = try diff_meta.parse_diff_files(arena, text.items);
+    if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
+    const diff_text = display_patch(arena, text.items) catch return .out_of_memory;
+    const parsed_files = diff_meta.parse_diff_files(arena, text.items) catch return .out_of_memory;
     var omitted: std.ArrayList(protocol.VcsDiffOmitted) = .empty;
     if (out.truncated) {
         var numstat_args: [GIT_SAFE_ARGS + 9][]const u8 = undefined;
         @memcpy(numstat_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
         numstat_args[GIT_SAFE_ARGS..][0..6].* = .{
-            if (against == null) "diff-files" else "diff-index",
+            if (job.against == null) "diff-files" else "diff-index",
             "--numstat",
             "-z",
             "--relative",
@@ -6939,62 +7087,390 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             "--ignore-submodules=all",
         };
         var numstat_len: usize = GIT_SAFE_ARGS + 6;
-        if (against) |base| {
+        if (job.against) |base| {
             numstat_args[numstat_len] = base;
             numstat_len += 1;
         }
-        numstat_args[numstat_len..][0..2].* = .{ "--", params.path orelse "." };
+        numstat_args[numstat_len..][0..2].* = .{ "--", job.path };
         numstat_len += 2;
         const numstat = run_diff_bounded(
             arena,
-            runner.io,
+            io,
             numstat_args[0..numstat_len],
             DIFF_BYTES_MAX,
         ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Timeout => return runner.reply_kind(
-                message.id,
-                .internal,
-                "Git diff timed out.",
-            ),
-            else => return runner.reply_kind(message.id, .internal, "Git diff failed."),
+            error.OutOfMemory => return .out_of_memory,
+            error.Timeout => return .timed_out,
+            else => return .failed,
         };
-        if (!numstat.term.success()) {
-            return runner.reply_kind(message.id, .internal, "Git diff failed.");
-        }
-        try diff_meta.parse_numstat_z(
+        if (!numstat.term.success()) return .failed;
+        diff_meta.parse_numstat_z(
             arena,
             numstat.stdout,
             parsed_files,
             &omitted,
             DIFF_OMITTED_MAX,
-        );
+        ) catch return .out_of_memory;
     }
     for (untracked_omitted.items) |entry| {
         if (omitted.items.len >= DIFF_OMITTED_MAX) break;
-        try omitted.append(arena, entry);
+        omitted.append(arena, entry) catch return .out_of_memory;
     }
-    const diff_files = if (runner.highlighter) |highlighter|
-        try highlight.attach_diff_highlights(highlighter, arena, diff_text, parsed_files)
+    if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
+    const diff_files = if (highlighter_opt) |highlighter|
+        highlight.attach_diff_highlights(highlighter, arena, diff_text, parsed_files) catch
+            return .out_of_memory
     else
         parsed_files;
-    try runner.reply(message.id, protocol.VcsDiffResult{
+    return .{ .ok = .{
         .diff = diff_text,
         .files = diff_files,
         .omitted = omitted.items,
         .truncated = truncated,
-        .worktree = worktree_out,
-        .base = base_out,
-        .shared = shared,
-    });
-    if (sink) |trace| trace.put(.{
-        .phase = .diff,
-        .action = trace.current,
-        .start_ns = start,
-        .elapsed_ns = runner.clock.monotonic_ns() - start,
-        .id = trace.request,
-    });
+        .worktree = job.worktree_out,
+        .base = job.base_out,
+        .shared = job.shared,
+    } };
 }
+
+fn reply_vcs_diff(
+    runner: *Runner,
+    id: codec.Raw,
+    start: u64,
+    outcome: RpcJobs.DiffOutcome,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    switch (outcome) {
+        .canceled => return,
+        .out_of_memory => return error.OutOfMemory,
+        .timed_out => return runner.reply_kind(id, .internal, "Git diff timed out."),
+        .failed => return runner.reply_kind(id, .internal, "Git diff failed."),
+        .no_git => return runner.reply_unsupported(id, "git-worktree", "Not a git repository"),
+        .not_found => return runner.reply_kind(
+            id,
+            .not_found,
+            "The working tree or comparison revision is unavailable.",
+        ),
+        .ok => |result| {
+            try runner.reply(id, result);
+            if (telemetry.route_trace()) |trace| trace.put(.{
+                .phase = .diff,
+                .action = trace.current,
+                .start_ns = start,
+                .elapsed_ns = runner.clock.monotonic_ns() - start,
+                .id = trace.request,
+            });
+        },
+    }
+}
+
+fn rpc_jobs_of(runner: *Runner) error{OutOfMemory}!*RpcJobs {
+    if (runner.rpc_jobs) |jobs| return jobs;
+    const made = try RpcJobs.create(
+        runner.gpa,
+        runner.io,
+        runner.highlighter,
+        runner.ymir_db,
+        runner.pricer,
+    );
+    runner.rpc_jobs = made;
+    return made;
+}
+
+/// Drains finished background read-only RPC jobs (`vcs/diff`, `x-ymir/usage.summary`), sends
+/// their JSON-RPC replies on the runner thread, and starts any queued jobs on freed slots.
+pub fn rpc_poll(runner: *Runner) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    const jobs = runner.rpc_jobs orelse return;
+    for (0..RpcJobs.SLOTS_MAX) |_| {
+        const index = jobs.ended() orelse break;
+        defer jobs.release(index);
+        const slot = &jobs.slots[index];
+        switch (slot.job) {
+            .vcs_diff => |diff_job| {
+                const id: codec.Raw = .{ .json = diff_job.id };
+                const outcome = switch (slot.outcome) {
+                    .vcs_diff => |d| d,
+                    else => RpcJobs.DiffOutcome.canceled,
+                };
+                try runner.reply_vcs_diff(id, diff_job.start_ns, outcome);
+            },
+            .usage_summary => |sum_job| {
+                const id: codec.Raw = .{ .json = sum_job.id };
+                const outcome = switch (slot.outcome) {
+                    .usage_summary => |u| u,
+                    else => RpcJobs.UsageSummaryOutcome.canceled,
+                };
+                try runner.reply_usage_summary(
+                    slot.arena.allocator(),
+                    id,
+                    sum_job.caller,
+                    sum_job.provider_filter,
+                    outcome,
+                );
+            },
+        }
+    }
+    jobs.start_pending(runner.rpc_wake);
+}
+
+/// Bounded background worker pool for heavy read-only runner RPCs (`vcs/diff` full patches and
+/// `x-ymir/usage.summary`). Runs up to `SLOTS_MAX` jobs concurrently on dedicated threads with
+/// a bounded FIFO overflow queue, wakes the runner event loop on completion, and joins cleanly
+/// on `destroy()`.
+const RpcJobs = struct {
+    pub const SLOTS_MAX: usize = 2;
+    pub const PENDING_MAX: usize = 8;
+
+    const State = enum(u8) { idle, running, ended };
+
+    const DiffJob = struct {
+        id: []const u8,
+        target_dir: []const u8,
+        against: ?[]const u8,
+        path: []const u8,
+        worktree_out: ?[]const u8,
+        base_out: ?[]const u8,
+        shared: bool,
+        start_ns: u64,
+    };
+
+    const UsageSummaryJob = struct {
+        id: []const u8,
+        caller: Caller,
+        scope: usage_summary.Scope,
+        window: usage_summary.Window,
+        group_by: usage_summary.GroupBy,
+        provider_filter: ?[]const u8,
+        include_summaries: bool,
+        tz_offset_min: i32,
+        now_ms: i64,
+    };
+
+    const Job = union(enum) {
+        vcs_diff: DiffJob,
+        usage_summary: UsageSummaryJob,
+    };
+
+    const DiffOutcome = union(enum) {
+        ok: protocol.VcsDiffResult,
+        timed_out,
+        failed,
+        no_git,
+        not_found,
+        out_of_memory,
+        canceled,
+    };
+
+    const UsageSummaryOutcome = union(enum) {
+        ok: struct {
+            totals: protocol.XUsageTokenTotals,
+            cost: protocol.XUsageCostTotals,
+            daily: []const protocol.XUsageDailyPoint,
+            rows: []const protocol.XUsageBreakdownRow,
+            providers: []const []const u8,
+            unlisted_models: []const []const u8,
+        },
+        failed,
+        out_of_memory,
+        canceled,
+    };
+
+    const Outcome = union(enum) {
+        vcs_diff: DiffOutcome,
+        usage_summary: UsageSummaryOutcome,
+        canceled,
+    };
+
+    const Slot = struct {
+        state: std.atomic.Value(State) = .init(.idle),
+        thread: ?std.Thread = null,
+        arena: std.heap.ArenaAllocator,
+        job: Job = undefined,
+        wake: agent_module.Wake = .none,
+        outcome: Outcome = .canceled,
+    };
+
+    const Pending = struct {
+        arena: std.heap.ArenaAllocator,
+        job: Job,
+    };
+
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    highlighter: ?*highlight.Highlighter,
+    ymir_db: ?sqlite.Db,
+    pricer: prices.Pricer,
+    cancel: std.atomic.Value(bool) = .init(false),
+    slots: [SLOTS_MAX]Slot,
+    pending: std.ArrayList(*Pending) = .empty,
+
+    fn create(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        highlighter: ?*highlight.Highlighter,
+        ymir_db: ?sqlite.Db,
+        pricer: prices.Pricer,
+    ) error{OutOfMemory}!*RpcJobs {
+        const jobs = try gpa.create(RpcJobs);
+        jobs.* = .{
+            .gpa = gpa,
+            .io = io,
+            .highlighter = highlighter,
+            .ymir_db = ymir_db,
+            .pricer = pricer,
+            .slots = undefined,
+        };
+        for (&jobs.slots) |*slot| slot.* = .{ .arena = .init(gpa) };
+        return jobs;
+    }
+
+    fn destroy(jobs: *RpcJobs) void {
+        jobs.cancel.store(true, .release);
+        for (jobs.pending.items) |entry| {
+            entry.arena.deinit();
+            jobs.gpa.destroy(entry);
+        }
+        jobs.pending.deinit(jobs.gpa);
+        for (&jobs.slots) |*slot| {
+            if (slot.thread) |thread| thread.join();
+            slot.arena.deinit();
+        }
+        jobs.gpa.destroy(jobs);
+    }
+
+    fn clone_job(arena: std.mem.Allocator, job: Job) error{OutOfMemory}!Job {
+        return switch (job) {
+            .vcs_diff => |d| .{ .vcs_diff = .{
+                .id = try arena.dupe(u8, d.id),
+                .target_dir = try arena.dupe(u8, d.target_dir),
+                .against = if (d.against) |a| try arena.dupe(u8, a) else null,
+                .path = try arena.dupe(u8, d.path),
+                .worktree_out = if (d.worktree_out) |w| try arena.dupe(u8, w) else null,
+                .base_out = if (d.base_out) |b| try arena.dupe(u8, b) else null,
+                .shared = d.shared,
+                .start_ns = d.start_ns,
+            } },
+            .usage_summary => |u| .{ .usage_summary = .{
+                .id = try arena.dupe(u8, u.id),
+                .caller = u.caller,
+                .scope = switch (u.scope) {
+                    .global => .global,
+                    .project => |pid| .{ .project = try arena.dupe(u8, pid) },
+                    .session => |s| .{ .session = .{
+                        .session_id = try arena.dupe(u8, s.session_id),
+                        .include_subagents = s.include_subagents,
+                    } },
+                },
+                .window = u.window,
+                .group_by = u.group_by,
+                .provider_filter = if (u.provider_filter) |p| try arena.dupe(u8, p) else null,
+                .include_summaries = u.include_summaries,
+                .tz_offset_min = u.tz_offset_min,
+                .now_ms = u.now_ms,
+            } },
+        };
+    }
+
+    fn start(
+        jobs: *RpcJobs,
+        job: Job,
+        wake: agent_module.Wake,
+    ) error{ OutOfMemory, Busy }!void {
+        if (jobs.free_slot()) |index| {
+            const slot = &jobs.slots[index];
+            _ = slot.arena.reset(.retain_capacity);
+            slot.job = try clone_job(slot.arena.allocator(), job);
+            slot.wake = wake;
+            slot.outcome = .canceled;
+            slot.state.store(.running, .release);
+            slot.thread = std.Thread.spawn(.{}, run_slot, .{ jobs, index }) catch {
+                slot.state.store(.idle, .release);
+                return error.Busy;
+            };
+            return;
+        }
+        if (jobs.pending.items.len >= PENDING_MAX) return error.Busy;
+        const entry = try jobs.gpa.create(Pending);
+        errdefer jobs.gpa.destroy(entry);
+        entry.* = .{ .arena = .init(jobs.gpa), .job = undefined };
+        errdefer entry.arena.deinit();
+        entry.job = try clone_job(entry.arena.allocator(), job);
+        try jobs.pending.append(jobs.gpa, entry);
+    }
+
+    fn start_pending(jobs: *RpcJobs, wake: agent_module.Wake) void {
+        while (jobs.pending.items.len > 0) {
+            const index = jobs.free_slot() orelse return;
+            const entry = jobs.pending.orderedRemove(0);
+            const slot = &jobs.slots[index];
+            slot.arena.deinit();
+            slot.arena = entry.arena;
+            slot.job = entry.job;
+            slot.wake = wake;
+            slot.outcome = .canceled;
+            jobs.gpa.destroy(entry);
+            slot.state.store(.running, .release);
+            slot.thread = std.Thread.spawn(.{}, run_slot, .{ jobs, index }) catch {
+                slot.outcome = switch (slot.job) {
+                    .vcs_diff => .{ .vcs_diff = .failed },
+                    .usage_summary => .{ .usage_summary = .failed },
+                };
+                slot.state.store(.ended, .release);
+                return;
+            };
+        }
+    }
+
+    fn free_slot(jobs: *RpcJobs) ?usize {
+        for (&jobs.slots, 0..) |*slot, index| {
+            if (slot.state.load(.acquire) == .idle) return index;
+        }
+        return null;
+    }
+
+    fn ended(jobs: *RpcJobs) ?usize {
+        for (&jobs.slots, 0..) |*slot, index| {
+            if (slot.state.load(.acquire) == .ended) return index;
+        }
+        return null;
+    }
+
+    fn release(jobs: *RpcJobs, index: usize) void {
+        const slot = &jobs.slots[index];
+        if (slot.thread) |thread| {
+            thread.join();
+            slot.thread = null;
+        }
+        _ = slot.arena.reset(.retain_capacity);
+        slot.state.store(.idle, .release);
+    }
+
+    fn run_slot(jobs: *RpcJobs, index: usize) void {
+        const slot = &jobs.slots[index];
+        const arena = slot.arena.allocator();
+        slot.outcome = switch (slot.job) {
+            .vcs_diff => |diff_job| .{ .vcs_diff = compute_full_vcs_diff(
+                jobs.gpa,
+                jobs.io,
+                jobs.highlighter,
+                &jobs.cancel,
+                arena,
+                diff_job,
+            ) },
+            .usage_summary => |sum_job| if (jobs.ymir_db) |db|
+                .{ .usage_summary = compute_usage_summary(
+                    db,
+                    jobs.pricer,
+                    &jobs.cancel,
+                    arena,
+                    sum_job,
+                ) }
+            else
+                .{ .usage_summary = .failed },
+        };
+        slot.state.store(.ended, .release);
+        slot.wake.call();
+    }
+};
 
 /// Counts lines of readable untracked text files for `vcs/diff` with `stats_only = true`,
 /// matching `untracked.append_patches` limits and filters without building unified patches.

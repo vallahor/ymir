@@ -1211,6 +1211,87 @@ test "backend_integration: worker pushed mail delivers as steer on claude-code a
         const flushed = fake_child.written.items[fake_child.written.items.len - 1];
         try testing.expect(std.mem.find(u8, flushed, "check edge case") != null);
     }
+
+    // 3. Antigravity (acp): non-urgent mail/status/disk notices stay queued with NO session/cancel
+    // and NO child restart, flushing on the same live child when end_turn completes.
+    {
+        const NoticeFeed = struct {
+            mail: ?[]const u8 = null,
+            status_text: []const u8 = "",
+
+            const VTABLE: notes_module.Sources.VTable = blk: {
+                var vt = notes_module.Sources.none.vtable.*;
+                vt.take_mail = take_mail_fn;
+                vt.status = status_fn;
+                break :blk vt;
+            };
+
+            fn sources(self: *@This()) notes_module.Sources {
+                return .{ .context = self, .vtable = &VTABLE };
+            }
+
+            fn take_mail_fn(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const msg = self.mail orelse return &.{};
+                self.mail = null;
+                const out = try arena.alloc([]const u8, 1);
+                out[0] = try arena.dupe(u8, msg);
+                return out;
+            }
+
+            fn status_fn(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const msg = self.status_text;
+                self.status_text = "";
+                return arena.dupe(u8, msg);
+            }
+        };
+
+        var feed: NoticeFeed = .{};
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock, .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .notes = feed.sources(),
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        try driver.open();
+        try driver.feed_line(
+            \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+        );
+        try driver.feed_line(
+            \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-cache"}}
+        );
+        try driver.agent().prompt(.{ .text = "start work" });
+        const starts_before = fake_child.start_count;
+        const lines_before = fake_child.written.items.len;
+
+        // Deliver non-urgent mail, status, and [ymir disk] notice while no tool is in flight.
+        feed.mail = "[ymir mail] routine update";
+        feed.status_text = "yw_bg: running";
+        _ = driver.agent().next();
+        _ = try driver.agent().steer(.{ .text = "[ymir disk] 14.0 GiB free" });
+
+        // Zero session/cancel sent, zero child restarts; all notices queued for turn_end.
+        try testing.expectEqual(lines_before, fake_child.written.items.len);
+        try testing.expectEqual(starts_before, fake_child.start_count);
+        try testing.expect(driver.agent().steer_pending());
+
+        // Normal end_turn dispatches queued notices as one prompt on the SAME live child.
+        try driver.feed_line(
+            \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+        );
+        try testing.expect(!driver.agent().steer_pending());
+        try testing.expectEqual(starts_before, fake_child.start_count);
+        try testing.expectEqual(lines_before + 1, fake_child.written.items.len);
+        const flushed = fake_child.written.items[fake_child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, flushed, "[ymir mail] routine update") != null);
+        try testing.expect(std.mem.find(u8, flushed, "[ymir status] yw_bg: running") != null);
+        try testing.expect(std.mem.find(u8, flushed, "[ymir disk] 14.0 GiB free") != null);
+    }
 }
 
 // no reference test: grep for "rate_limit_event" backend driver test in a0301b53d found none
