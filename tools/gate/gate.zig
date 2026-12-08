@@ -15,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
+const disk = @import("disk.zig");
 const triage = @import("triage.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -35,6 +36,7 @@ const PATH_SEPARATOR = if (builtin.os.tag == .windows) ";" else ":";
 
 /// The gate steps, in the order they run.
 pub const Step = enum {
+    disk,
     fetch,
     fmt,
     @"test",
@@ -76,6 +78,14 @@ pub fn write_step_line(w: *Io.Writer, step: Step, end: StepEnd) Io.Writer.Error!
         .crashed => |code| try w.print("{t} crashed 0x{X}\n", .{ step, code }),
         .not_started => |why| try w.print("{t} not started: {s}\n", .{ step, why }),
     }
+}
+
+/// The summary line of the disk step: `disk exit CODE` followed by both readings.
+pub fn write_disk_step_line(w: *Io.Writer, report: disk.Report) Io.Writer.Error!void {
+    const code: u8 = if (report.ok()) 0 else 1;
+    try w.print("disk exit {d} ", .{code});
+    try disk.write_summary_readings(w, report);
+    try w.writeByte('\n');
 }
 
 /// The `.global_cache_dir` string of the ZON that `zig env` prints, with its `\\` and `\"`
@@ -296,6 +306,68 @@ fn gate_in_root(
     var summary_writer = summary_file.writer(io, &summary_buffer);
     const summary = &summary_writer.interface;
 
+    // env.txt: the zig, the revision and the folders. Written before disk and clone so
+    // early failures still leave revision metadata for triage.
+    var env_text: Io.Writer.Allocating = .init(arena);
+    const e = &env_text.writer;
+    const version = try common.run(arena, io, &.{ options.zig, "version" }, .{
+        .timeout_seconds = GIT_SECONDS_MAX,
+    });
+    try e.print("zig {s} {s} rev {s}\n", .{
+        options.zig,
+        std.mem.trim(u8, version.stdout, " \t\r\n"),
+        sha,
+    });
+    try e.print("root {s}\nfff {s}{s}\n", .{
+        root,
+        fff,
+        if (common.exists(io, cwd, fff)) "" else " (missing)",
+    });
+    try write_file(output, io, try common.join(arena, &.{ out, "env.txt" }), env_text.written());
+
+    // Run the disk check first, in-process, before cloning or compiling anything.
+    if (options.steps.contains(.disk)) {
+        const cache_path = try disk.resolve_cache_path(arena, environ, places.repo, false, "");
+        const report = disk.check(io, root, cache_path);
+        var log_text: Io.Writer.Allocating = .init(arena);
+        try disk.write_report(&log_text.writer, report, root, cache_path);
+        const log = try common.join(arena, &.{ out, "disk.log" });
+        try write_file(output, io, log, log_text.written());
+        var readings_text: Io.Writer.Allocating = .init(arena);
+        try disk.write_summary_readings(&readings_text.writer, report);
+        try output.print("gate: disk: {s}\n", .{readings_text.written()});
+        try write_disk_step_line(summary, report);
+        try summary.flush();
+        if (!report.ok()) {
+            try summary.writeAll("DONE\n");
+            try summary.flush();
+            try output.print("gate: {s}\n", .{summary_path});
+            triage.run_for_gate(arena, io, output, out, places.repo, places.commit) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => try output.print_err("gate: triage failed: {t}\n", .{err}),
+                };
+            if (options.tag) try tag_green(arena, io, output, places, .{
+                .failed = true,
+                .default_steps = options.steps.supersetOf(DEFAULT_STEPS),
+            });
+            return 1;
+        }
+    }
+
+    var remaining = options.steps;
+    remaining.remove(.disk);
+    if (remaining.count() == 0) {
+        try summary.writeAll("DONE\n");
+        try summary.flush();
+        try output.print("gate: {s}\n", .{summary_path});
+        if (options.tag) try tag_green(arena, io, output, places, .{
+            .failed = false,
+            .default_steps = options.steps.supersetOf(DEFAULT_STEPS),
+        });
+        return 0;
+    }
+
     const src = try common.join(arena, &.{ root, "src" });
     const clone_failure = try common.shared_clone(arena, io, places.repo, places.commit, src);
     if (clone_failure) |failed| {
@@ -354,24 +426,6 @@ fn gate_in_root(
         }
     }
 
-    // env.txt: the zig, the revision and the folders.
-    var env_text: Io.Writer.Allocating = .init(arena);
-    const e = &env_text.writer;
-    const version = try common.run(arena, io, &.{ options.zig, "version" }, .{
-        .timeout_seconds = GIT_SECONDS_MAX,
-    });
-    try e.print("zig {s} {s} rev {s}\n", .{
-        options.zig,
-        std.mem.trim(u8, version.stdout, " \t\r\n"),
-        sha,
-    });
-    try e.print("root {s}\nfff {s}{s}\n", .{
-        root,
-        fff,
-        if (common.exists(io, cwd, fff)) "" else " (missing)",
-    });
-    try write_file(output, io, try common.join(arena, &.{ out, "env.txt" }), env_text.written());
-
     var failed = false;
     const jobs = try arena.print("-j{d}", .{options.jobs});
     const case_jobs: u32 = if (options.case_jobs > 0)
@@ -380,7 +434,7 @@ fn gate_in_root(
         2 * @as(u32, options.jobs);
     const headless_times = try common.join(arena, &.{ out, "headless-times.txt" });
     for (std.enums.values(Step)) |step| {
-        if (!options.steps.contains(step)) continue;
+        if (step == .disk or !options.steps.contains(step)) continue;
         const argv = try step_argv(arena, step, .{
             .zig = options.zig,
             .jobs = jobs,
@@ -460,6 +514,7 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
     const z = in.zig;
     const j = in.jobs;
     return switch (step) {
+        .disk => arena.dupe([]const u8, &.{ z, "build", "disk" }),
         .fetch => arena.dupe([]const u8, &.{ z, "build", "--fetch" }),
         .fmt => arena.dupe([]const u8, &.{ z, "fmt", "--check", "--exclude", "zig-pkg", "." }),
         .@"test" => if (in.conformance) arena.dupe([]const u8, &.{
@@ -543,16 +598,41 @@ test "gate: the summary has one line per step and the shell's exit codes" {
 
 test "gate: the step list takes known names only" {
     // no reference test: the reference has no gate; -Dgate_steps is new.
+    try std.testing.expectEqual(Step.disk, std.enums.values(Step)[0]);
+    const only_disk = try parse_steps("disk");
+    try std.testing.expectEqual(1, only_disk.count());
+    try std.testing.expect(only_disk.contains(.disk));
     const some = try parse_steps("fmt,doc_check");
     try std.testing.expectEqual(2, some.count());
     try std.testing.expect(some.contains(.fmt));
     try std.testing.expect(some.contains(.doc_check));
     const default = try parse_steps("");
     try std.testing.expectEqual(std.enums.values(Step).len, default.count());
+    try std.testing.expect(default.contains(.disk));
     try std.testing.expect(default.contains(.headless));
     try std.testing.expectError(error.UnknownStep, parse_steps("fmt,lint"));
     try std.testing.expectError(error.UnknownStep, parse_steps("parity"));
     try std.testing.expectError(error.UnknownStep, parse_steps("reference_tests"));
+}
+
+test "gate: the disk summary line includes both readings" {
+    var buffer: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    const pass = disk.evaluate(.{
+        .free_bytes = 20 * disk.GIB,
+        .cache_bytes = 500 * disk.KIB,
+    }, .{});
+    const fail = disk.evaluate(.{
+        .free_bytes = disk.FREE_SPACE_FLOOR_BYTES - 1,
+        .cache_bytes = disk.LOCAL_CACHE_CAP_BYTES,
+    }, .{});
+    try write_disk_step_line(&w, pass);
+    try write_disk_step_line(&w, fail);
+    try std.testing.expectEqualStrings(
+        "disk exit 0 free 20.0 GiB (floor 13 GiB), cache 500 KiB (cap 976562 KiB)\n" ++
+            "disk exit 1 free 12.9 GiB (floor 13 GiB), cache 976562 KiB (cap 976562 KiB)\n",
+        w.buffered(),
+    );
 }
 
 test "gate: the zig cache folder comes from the ZON of zig env" {

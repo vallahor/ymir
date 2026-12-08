@@ -13,9 +13,10 @@ from any checkout or worktree.
 2. The steps run in the clone with their own home and temporary folder inside it: `HOME` and `TMPDIR`, or
    `USERPROFILE`, `TEMP` and `TMP` on Windows. `YMIR_FFF_LIB` is set, `PATH` is passed through, and
    `ZIG_GLOBAL_CACHE_DIR` keeps the zig cache of the old home. Each step uses the zig that runs `zig build gate`.
-3. It runs the steps in this order, each with its log file: `fetch` (`zig build --fetch`), `fmt`
-   (`zig fmt --check --exclude zig-pkg .`), `test` (`zig build test -Dgui --summary all`),
-   `conformance`, `doc_check` and `headless`
+3. It runs the steps in this order, each with its log file: `disk` (free space floor of 13 GiB
+   and local `.zig-cache` cap below 976562 KiB, checked before cloning or compiling; `zig build disk`
+   runs it by hand), `fetch` (`zig build --fetch`), `fmt` (`zig fmt --check --exclude zig-pkg .`),
+   `test` (`zig build test -Dgui --summary all`), `conformance`, `doc_check` and `headless`
    (`zig build headless -Dgui -Doptimize=ReleaseSafe -Dheadless_jobs=N`). Each build gets `-j2`.
    Run `zig build headless -Dgui -Doptimize=ReleaseSafe` for a full local headless run.
    When `conformance` runs too, the `test` step also builds `conformance_server`: its ReleaseSafe
@@ -40,7 +41,7 @@ The output folder `OUT/gate-SHA` (SHA: the first 8 hex digits of REV) holds:
 
 | File | Content |
 |---|---|
-| `summary.txt` | one line per step, `STEP exit CODE` (128 plus the number for a signal) and `DONE` at the end. A failed clone gives `clone exit CODE` and `DONE`. |
+| `summary.txt` | one line per step, `STEP exit CODE` (128 plus the number for a signal) and `DONE` at the end. The `disk` line also shows both readings (`free ... GiB`, `cache ... KiB`), and a failed `disk` step stops before cloning or compiling. A failed clone gives `clone exit CODE` and `DONE`. |
 | `STEP.log` | the stdout and stderr of the step |
 | `headless-times.txt` | per-script headless times (`script`, `ms`, `status`), sorted slowest-first, with sum, wall time and parallel ratio |
 | `env.txt` | the zig and its version, the revision, the clone folder and the fff library (`(missing)` when it is not there) |

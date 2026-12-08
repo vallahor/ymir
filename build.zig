@@ -393,6 +393,12 @@ pub fn build(b: *std.Build) void {
     backend_conformance.has_side_effects = true;
     b.step("backend_conformance", "Live probe of the installed Claude Code and agy backends")
         .dependOn(&backend_conformance.step);
+    // `zig build disk [-- --dir PATH --cache PATH]`: check the free-space floor and local
+    // .zig-cache cap (docs/gate.md, tools/gate/disk.zig).
+    const disk_check = gate_run(b, "disk");
+    disk_check.addPassthruArgs();
+    b.step("disk", "Check free disk space and local .zig-cache size")
+        .dependOn(&disk_check.step);
     // `zig build gate -- REV`: the gate of REV in a shared clone with its own HOME and
     // TMPDIR, one log per step and a summary (docs/gate.md, tools/gate/gate.zig).
     const gate = gate_run(b, "gate");
@@ -1763,6 +1769,7 @@ const FIXTURE_NAMES = [_][]const u8{
 /// The files of tools/gate whose tests `zig build test` runs; each but common is a program.
 const GATE_TEST_ROOTS = [_][]const u8{
     "common",
+    "disk",
     "conformance",
     "doc_check",
     "primitives",
@@ -1781,6 +1788,9 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
     });
     // The smoke and the headless check guard their private roots (each path they write or
     // remove) like the servers do.
+    if (std.mem.eql(u8, name, "disk") or std.mem.eql(u8, name, "gate")) {
+        if (b.graph.host.result.os.tag != .windows) module.link_libc = true;
+    }
     if (std.mem.eql(u8, name, "triage") or std.mem.eql(u8, name, "gate")) {
         module.addImport("failure_lines", b.createModule(.{
             .root_source_file = b.path("server/src/harness/failure_lines.zig"),

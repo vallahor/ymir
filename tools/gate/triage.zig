@@ -531,7 +531,8 @@ pub fn parse_summary(arena: Allocator, text: []const u8) Allocator.Error![]const
         if (line.len == 0 or std.mem.eql(u8, line, "DONE")) continue;
         const name, const rest = std.mem.cutScalar(u8, line, ' ') orelse continue;
         const status = std.mem.trim(u8, rest, " \t");
-        const kind: StepStatusKind = if (std.mem.eql(u8, status, "exit 0"))
+        const kind: StepStatusKind = if (std.mem.eql(u8, status, "exit 0") or
+            std.mem.startsWith(u8, status, "exit 0 "))
             .passed
         else if (std.mem.startsWith(u8, status, "exit "))
             .exited
@@ -2472,14 +2473,18 @@ test "triage: lane name extraction and summary parsing" {
 
     const entries = try parse_summary(
         arena,
-        "fetch exit 0\ntest exit 1\n" ++
+        "disk exit 0 free 20.0 GiB (floor 13 GiB), cache 500 KiB (cap 976562 KiB)\n" ++
+            "disk exit 1 free 12.9 GiB (floor 13 GiB), cache 976562 KiB (cap 976562 KiB)\n" ++
+            "fetch exit 0\ntest exit 1\n" ++
             "doc_check crashed 0xC0000005\nfmt not started: FileNotFound\nDONE\n",
     );
-    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expectEqual(@as(usize, 6), entries.len);
     try std.testing.expectEqual(StepStatusKind.passed, entries[0].kind);
     try std.testing.expectEqual(StepStatusKind.exited, entries[1].kind);
-    try std.testing.expectEqual(StepStatusKind.crashed, entries[2].kind);
-    try std.testing.expectEqual(StepStatusKind.not_started, entries[3].kind);
+    try std.testing.expectEqual(StepStatusKind.passed, entries[2].kind);
+    try std.testing.expectEqual(StepStatusKind.exited, entries[3].kind);
+    try std.testing.expectEqual(StepStatusKind.crashed, entries[4].kind);
+    try std.testing.expectEqual(StepStatusKind.not_started, entries[5].kind);
 }
 
 test "triage: cli options parse flags and reject invalid usage" {

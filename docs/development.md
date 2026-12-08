@@ -143,12 +143,13 @@ full gate does not hold the merge (user decision 2026-12-03,
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip
   that passes receives the tag `green/<sha>`; preview builds and restarts use the last green tip
   only. A gate failure gets a fix lane immediately while other lanes continue.
-- Gate steps are defined by the step table of `tools/gate/gate.zig` (`fetch`, `fmt`, `test`,
-  `conformance`, `doc_check`, `headless`). The gate gives each run its own `HOME` and `TMPDIR`
+- Gate steps are defined by the step table of `tools/gate/gate.zig` (`disk`, `fetch`, `fmt`,
+  `test`, `conformance`, `doc_check`, `headless`). The gate gives each run its own `HOME` and `TMPDIR`
   outside any git repository so `rg`, `fff`, and marker searches cannot see this checkout's
   `.gitignore` or files. Run gate steps through `zig build gate`, not by hand, and verify GUI test
   counts and zero leaks in the test log.
-- Build slot budget: verify at least 13 GiB free disk space and a local cache below 976562 KiB.
+- Build slot budget: verify at least 13 GiB free disk space and a local cache below 976562 KiB
+  (`zig build disk`; run first by the gate).
 - Release configuration for benches, probes, and gates: the `fff` library present
   (`YMIR_FFF_LIB`), `rg` on `PATH`, and default settings. Each search row must name the backend
   that answered (`details.search`); a row without it is void.
