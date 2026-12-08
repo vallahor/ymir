@@ -127,7 +127,12 @@ fn run_integration(r: *Runner, tips: []const MergeTip) Allocator.Error!StepResul
     };
     const candidate = merged.candidate;
     const base = merged.base;
-    assert(candidate.len > 0 and base.len > 0);
+    if (candidate.len == 0 or base.len == 0) {
+        return .{ .failed = try r.gpa.dupe(
+            u8,
+            "workflow: journaled merge record has an empty candidate or base SHA",
+        ) };
+    }
 
     switch (try run_fast_checks_stage(r, candidate, base)) {
         .ok => {},
@@ -143,6 +148,20 @@ fn run_integration(r: *Runner, tips: []const MergeTip) Allocator.Error!StepResul
                 "publish not delegated (D1), main not updated",
             .{ candidate, tips.len, base },
         ));
+    }
+
+    // Fail closed before the approval: never update main without the callbacks that must run
+    // after the publish.
+    if (r.opts.callbacks.update_main == null) {
+        return blocked_result(r, .invalid_config, "update_main callback is required; " ++
+            "main not updated");
+    }
+    if (r.opts.callbacks.run_gate == null) {
+        return blocked_result(r, .no_checks, "no project gate configured; main not updated");
+    }
+    if (r.opts.callbacks.write_green_tag == null) {
+        return blocked_result(r, .invalid_config, "write_green_tag callback is required; " ++
+            "main not updated");
     }
 
     switch (try run_approve_stage(r, candidate, base, tips)) {
@@ -191,8 +210,14 @@ fn run_gate_fix(r: *Runner, candidate: []const u8, gate: StageRecord) Allocator.
             "do not update main.",
         .{ candidate, gate.exit_code, gate_detail, candidate },
     );
+    const from_table = r.opts.route_table.get(.urgent);
+    // `integrate` falls back to the subagent routes; `lane_merge` keeps its lane routes apart.
+    const entries = if (from_table.len == 0 and r.opts.workflow == .integrate)
+        r.opts.subagent_routes
+    else
+        from_table;
     const routes: native_lane.RouteList = .{
-        .entries = r.opts.route_table.get(.urgent),
+        .entries = entries,
         .fallback = .{ .model = r.opts.model, .effort = r.opts.effort },
     };
     const head = try std.fmt.allocPrint(
@@ -339,7 +364,12 @@ fn run_approve_stage(
     const ref, const recorded_call = @as(StepCall, switch (advance) {
         .failed => |msg| return .{ .failed = msg },
         .existing => |st| switch (st.state) {
-            .done, .failed => return decode_stage_record(r, st.result orelse "{}"),
+            .done => return approved_record(
+                r,
+                try decode_stage_record(r, st.result orelse "{}"),
+                candidate,
+            ),
+            .failed => return .{ .failed = try failed_step_message(r, st.result orelse "") },
             .pending, .running => blk: {
                 const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
                 if (st.child.len > 0) break :blk .{ step_ref, st.child };
@@ -364,9 +394,11 @@ fn run_approve_stage(
     };
 
     if (recorded_call.len == 0) {
-        var req_buf: [48]u8 = undefined;
-        const request_id = std.fmt.bufPrint(&req_buf, "wf.{d}.approve", .{ref.n}) catch
-            unreachable;
+        const request_id = try std.fmt.allocPrint(
+            r.arena,
+            "{s}.wf.{d}.approve",
+            .{ r.opts.owner, ref.n },
+        );
         const call_id = send_fn(r.opts.callbacks.ctx, r.arena, .{
             .request_id = request_id,
             .candidate = candidate,
@@ -393,12 +425,13 @@ fn run_approve_stage(
     const call_id = std.fmt.parseInt(i64, recorded_call, 10) catch {
         return fail_stage(r, ref, "workflow: invalid journaled approval call id");
     };
+    // A lookup error is transient: keep the step open so the next pass looks up again.
     const reply = lookup_fn(r.opts.callbacks.ctx, r.arena, call_id) catch |err| {
-        return fail_stage(r, ref, try std.fmt.allocPrint(
-            r.arena,
+        return .{ .failed = try std.fmt.allocPrint(
+            r.gpa,
             "workflow lookup_approval failed: {t}",
             .{err},
-        ));
+        ) };
     };
     const answer = reply orelse {
         return .{ .wait = .{ .kind = .reply, .arg = try r.gpa.dupe(u8, recorded_call) } };
@@ -410,7 +443,14 @@ fn run_approve_stage(
             .approval_rejected,
             if (why.len > 0) why else "main rejected the candidate",
         ),
-        .approved => |sha| if (std.mem.eql(u8, sha, candidate))
+        .approved => |sha| if (sha.len == 0)
+            end_stage_blocked(
+                r,
+                ref,
+                .approval_mismatch,
+                "main approved an empty SHA; main not updated",
+            )
+        else if (std.mem.eql(u8, sha, candidate))
             end_stage_ok(r, ref, .{ .candidate = candidate, .base = base, .detail = sha })
         else
             end_stage_blocked(r, ref, .approval_mismatch, try std.fmt.allocPrint(
@@ -453,7 +493,7 @@ fn run_publish_stage(
         ));
     };
     return switch (res) {
-        .updated => |head| if (std.mem.eql(u8, head, candidate))
+        .updated => |head| if (head.len > 0 and std.mem.eql(u8, head, candidate))
             end_stage_ok(r, ref, .{ .candidate = candidate, .base = base })
         else
             end_stage_blocked(r, ref, .publish_failed, try std.fmt.allocPrint(
@@ -463,7 +503,8 @@ fn run_publish_stage(
             )),
         // A retry after a crash that followed a done compare-and-swap finds main at the
         // approved candidate: the publish already happened.
-        .moved => |actual| if (attempt > 1 and std.mem.eql(u8, actual, candidate))
+        .moved => |actual| if (attempt > 1 and actual.len > 0 and
+            std.mem.eql(u8, actual, candidate))
             end_stage_ok(r, ref, .{ .candidate = candidate, .base = base })
         else
             end_stage_blocked(r, ref, .main_moved, try std.fmt.allocPrint(
@@ -512,11 +553,17 @@ fn run_gate_stage(r: *Runner, sha: []const u8) Allocator.Error!StageOutcome {
 
 fn run_tag_stage(r: *Runner, sha: []const u8) Allocator.Error!StageOutcome {
     const input_json = try stage_input(r, .tag, sha, "", &.{});
-    const ref = switch (try begin_sync_stage(r, .gate, .tag, input_json)) {
+    const StepRun = struct { journal.StepRef, u32 };
+    const ref, const attempt = @as(StepRun, switch (try begin_sync_stage(
+        r,
+        .gate,
+        .tag,
+        input_json,
+    )) {
         .recorded => |raw| return decode_stage_record(r, raw),
-        .run => |run| run.ref,
+        .run => |run| .{ run.ref, run.attempt },
         .failed => |msg| return .{ .failed = msg },
-    };
+    });
     const tag_fn = r.opts.callbacks.write_green_tag orelse {
         return end_stage_blocked(r, ref, .invalid_config, "write_green_tag callback is required");
     };
@@ -527,8 +574,26 @@ fn run_tag_stage(r: *Runner, sha: []const u8) Allocator.Error!StageOutcome {
             .{err},
         ));
     };
+    const expected = try std.fmt.allocPrint(r.arena, "green/{s}", .{sha});
     return switch (res) {
-        .written => |tag| end_stage_ok(r, ref, .{ .candidate = sha, .green = true, .detail = tag }),
+        .written => |tag| if (tag.len > 0 and std.mem.eql(u8, tag, expected))
+            end_stage_ok(r, ref, .{ .candidate = sha, .green = true, .detail = tag })
+        else
+            end_stage_blocked(r, ref, .publish_failed, try std.fmt.allocPrint(
+                r.arena,
+                "host wrote tag '{s}', expected {s}",
+                .{ tag, expected },
+            )),
+        // A retry after a crash that followed a done tag write finds the tag already there.
+        .already_exists => |tag| if (attempt > 1 and tag.len > 0 and
+            std.mem.eql(u8, tag, expected))
+            end_stage_ok(r, ref, .{ .candidate = sha, .green = true, .detail = tag })
+        else
+            end_stage_blocked(r, ref, .publish_failed, try std.fmt.allocPrint(
+                r.arena,
+                "tag '{s}' already exists before the first write of {s}",
+                .{ tag, expected },
+            )),
         .failed => |why| end_stage_blocked(
             r,
             ref,
@@ -564,7 +629,8 @@ fn begin_sync_stage(
         .failed => |msg| .{ .failed = msg },
         .created => |ref| .{ .run = .{ .ref = ref, .attempt = 1 } },
         .existing => |st| switch (st.state) {
-            .done, .failed => .{ .recorded = st.result orelse "{}" },
+            .done => .{ .recorded = st.result orelse "{}" },
+            .failed => .{ .failed = try failed_step_message(r, st.result orelse "") },
             .pending, .running => retry_stage(
                 r,
                 .{ .run = r.opts.owner, .n = st.n },
@@ -670,6 +736,43 @@ fn fail_stage(
         std.log.warn("workflow: journal_end on integrate error failed: {t}", .{err});
     };
     return .{ .failed = try r.gpa.dupe(u8, message) };
+}
+
+/// Message of a journaled failed step; a failed step never decodes as a stage record.
+fn failed_step_message(r: *Runner, raw: []const u8) Allocator.Error![]u8 {
+    const generic = "workflow: journaled integrate step failed";
+    const rec = std.json.parseFromSliceLeaky(
+        StageRecord,
+        r.arena,
+        raw,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return r.gpa.dupe(u8, generic),
+    };
+    return r.gpa.dupe(u8, if (rec.@"error".len > 0) rec.@"error" else generic);
+}
+
+/// A replayed approval is valid only for the exact candidate of this run.
+fn approved_record(
+    r: *Runner,
+    outcome: StageOutcome,
+    candidate: []const u8,
+) Allocator.Error!StageOutcome {
+    switch (outcome) {
+        .ok => |rec| {
+            if (!std.mem.eql(u8, rec.candidate, candidate) or
+                !std.mem.eql(u8, rec.detail, candidate))
+            {
+                return .{ .failed = try r.gpa.dupe(
+                    u8,
+                    "workflow: journaled approval does not match the candidate",
+                ) };
+            }
+        },
+        .blocked, .wait, .failed => {},
+    }
+    return outcome;
 }
 
 fn decode_stage_record(r: *Runner, raw: []const u8) Allocator.Error!StageOutcome {

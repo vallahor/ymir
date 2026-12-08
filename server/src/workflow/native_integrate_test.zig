@@ -69,6 +69,7 @@ const IntegrateHost = struct {
     approval_request_ids: [2]Text = .{ .{}, .{} },
     approval_candidate: Text = .{},
     approval_reply: ?native.ApprovalReply = null,
+    lookup_fails: bool = false,
     update_calls: u32 = 0,
     update_expected_old: Text = .{},
     gate_calls: u32 = 0,
@@ -281,7 +282,7 @@ const IntegrateHost = struct {
         call_id: i64,
     ) runtime.CallbackError!?native.ApprovalReply {
         const self: *IntegrateHost = @ptrCast(@alignCast(ctx));
-        if (call_id != APPROVAL_CALL_ID) return error.Failed;
+        if (self.lookup_fails or call_id != APPROVAL_CALL_ID) return error.Failed;
         const reply = self.approval_reply orelse return null;
         return switch (reply) {
             .approved => |sha| .{ .approved = try arena.dupe(u8, sha) },
@@ -316,6 +317,7 @@ const IntegrateHost = struct {
         return self.gate_result;
     }
 
+    /// Tag store that never overwrites: an existing tag is reported, not written again.
     fn on_write_green_tag(
         ctx: *anyopaque,
         arena: std.mem.Allocator,
@@ -324,6 +326,7 @@ const IntegrateHost = struct {
         const self: *IntegrateHost = @ptrCast(@alignCast(ctx));
         self.tag_calls += 1;
         const tag = try std.fmt.allocPrint(arena, "green/{s}", .{sha});
+        if (std.mem.eql(u8, self.tag.get(), tag)) return .{ .already_exists = tag };
         self.tag.set(tag);
         return .{ .written = tag };
     }
@@ -470,6 +473,9 @@ test "native workflow: integrate merges two tips and fast-forwards on exact appr
     try testing.expectEqual(@as(u32, 1), host.fast_check_calls);
     try testing.expectEqual(@as(u32, 1), host.approval_calls);
     try testing.expectEqualStrings(CANDIDATE, host.approval_candidate.get());
+    const request_id = host.approval_request_ids[0].get();
+    try testing.expect(std.mem.startsWith(u8, request_id, "yw_0000000000008001.wf."));
+    try testing.expect(std.mem.endsWith(u8, request_id, ".approve"));
     try testing.expectEqual(@as(u32, 0), host.update_calls);
     try testing.expectEqualStrings(MAIN_START, host.main.get());
 
@@ -782,6 +788,8 @@ test "native workflow: lane_merge delegated publish recovers at every integratio
             "WHERE n = (SELECT MAX(n) FROM workflow_step WHERE verb = 'integrate')",
     );
     try tdb.db.exec("DELETE FROM workflow_step WHERE verb = 'gate'");
+    // The crash came before the gate, so the tag store has no tag yet.
+    host.tag = .{};
     var r5 = try native.step(gpa, opts);
     defer r5.deinit(gpa);
     const summary = try expect_passed(r5);
@@ -809,4 +817,206 @@ test "native workflow: lane_merge delegated publish recovers at every integratio
     for (rows) |row| {
         try testing.expectEqual(journal.State.done, row.state);
     }
+}
+
+const SUBAGENT_ROUTES = [_]strategy.RouteEntry{
+    .{ .model = "mock/subagent-primary", .effort = .high },
+};
+
+/// Runs a delegated integrate until the first step that does not wait for the approval reply.
+fn run_to_approval(gpa: std.mem.Allocator, opts: native.Options) !void {
+    var r1 = try native.step(gpa, opts);
+    defer r1.deinit(gpa);
+    try testing.expect(r1 == .wait);
+    try testing.expectEqual(run_module.WaitKind.reply, r1.wait.kind);
+}
+
+test "native workflow: integrate blocks on empty tips, an empty tip head, or missing callbacks" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    // Empty merge_tips: blocked before any host call.
+    {
+        var host: IntegrateHost = .init();
+        var opts = integrate_opts(&tdb, "yw_0000000000008011", &host, true);
+        opts.merge_tips = &.{};
+        var res = try native.step(gpa, opts);
+        defer res.deinit(gpa);
+        _ = try expect_blocked(res, .invalid_config);
+        try testing.expectEqual(@as(u32, 0), host.merge_calls);
+    }
+
+    // One tip without a head SHA: blocked before any host call.
+    {
+        const tips = [_]native.MergeTip{
+            .{ .branch = "feat/a", .head = "tipa111" },
+            .{ .branch = "feat/b", .head = "" },
+        };
+        var host: IntegrateHost = .init();
+        var opts = integrate_opts(&tdb, "yw_0000000000008012", &host, true);
+        opts.merge_tips = &tips;
+        var res = try native.step(gpa, opts);
+        defer res.deinit(gpa);
+        _ = try expect_blocked(res, .invalid_config);
+        try testing.expectEqual(@as(u32, 0), host.merge_calls);
+    }
+
+    // A missing post-publish callback: blocked before the approval; main not updated.
+    const Missing = enum { update_main, run_gate, write_green_tag };
+    const owners = [_][]const u8{
+        "yw_0000000000008013",
+        "yw_0000000000008014",
+        "yw_0000000000008015",
+    };
+    for (std.enums.values(Missing), owners) |missing, owner| {
+        var host: IntegrateHost = .init();
+        var opts = integrate_opts(&tdb, owner, &host, true);
+        const cause: native.BlockCause = switch (missing) {
+            .update_main => blk: {
+                opts.callbacks.update_main = null;
+                break :blk .invalid_config;
+            },
+            .run_gate => blk: {
+                opts.callbacks.run_gate = null;
+                break :blk .no_checks;
+            },
+            .write_green_tag => blk: {
+                opts.callbacks.write_green_tag = null;
+                break :blk .invalid_config;
+            },
+        };
+        var res = try native.step(gpa, opts);
+        defer res.deinit(gpa);
+        _ = try expect_blocked(res, cause);
+        try testing.expectEqual(@as(u32, 0), host.approval_calls);
+        try testing.expectEqual(@as(u32, 0), host.update_calls);
+        try testing.expectEqualStrings(MAIN_START, host.main.get());
+    }
+}
+
+test "native workflow: integrate refuses an empty approved SHA after a transient lookup error" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+    var host: IntegrateHost = .init();
+    const opts = integrate_opts(&tdb, "yw_0000000000008016", &host, true);
+    try run_to_approval(gpa, opts);
+
+    // A lookup error does not seal the approval step: the next pass looks up again.
+    host.lookup_fails = true;
+    host.approval_reply = .{ .approved = CANDIDATE };
+    var r2 = try native.step(gpa, opts);
+    defer r2.deinit(gpa);
+    try testing.expect(r2 == .failed);
+
+    host.lookup_fails = false;
+    host.approval_reply = .{ .approved = "" };
+    var r3 = try native.step(gpa, opts);
+    defer r3.deinit(gpa);
+    _ = try expect_blocked(r3, .approval_mismatch);
+    try testing.expectEqual(@as(u32, 1), host.approval_calls);
+    try testing.expectEqual(@as(u32, 0), host.update_calls);
+    try testing.expectEqualStrings(MAIN_START, host.main.get());
+}
+
+test "native workflow: integrate recovers between write_green_tag and its journal commit" {
+    const gpa = testing.allocator;
+    {
+        var tdb = try workers_db.TestDb.init();
+        defer tdb.deinit();
+        var host: IntegrateHost = .init();
+        const opts = integrate_opts(&tdb, "yw_0000000000008017", &host, true);
+        try run_to_approval(gpa, opts);
+        host.approval_reply = .{ .approved = CANDIDATE };
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        _ = try expect_passed(r2);
+        try testing.expectEqual(@as(u32, 1), host.tag_calls);
+
+        // Crash after the tag write and before journal_end: the tag step is open again.
+        try tdb.db.exec(
+            "UPDATE workflow_step SET state = 'pending', result = NULL, ended = 0 " ++
+                "WHERE n = (SELECT MAX(n) FROM workflow_step WHERE verb = 'gate')",
+        );
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        const summary = try expect_passed(r3);
+        try testing.expect(std.mem.indexOf(u8, summary, "tag green/cand111") != null);
+        try testing.expectEqual(@as(u32, 2), host.tag_calls);
+        try testing.expectEqualStrings("green/cand111", host.tag.get());
+        try testing.expectEqual(@as(u32, 1), host.update_calls);
+        try testing.expectEqual(@as(u32, 1), host.gate_calls);
+
+        var r4 = try native.step(gpa, opts);
+        defer r4.deinit(gpa);
+        _ = try expect_passed(r4);
+        try testing.expectEqual(@as(u32, 2), host.tag_calls);
+    }
+    {
+        // A tag that exists before the first write is refused.
+        var tdb = try workers_db.TestDb.init();
+        defer tdb.deinit();
+        var host: IntegrateHost = .init();
+        host.tag.set("green/cand111");
+        const opts = integrate_opts(&tdb, "yw_0000000000008018", &host, true);
+        try run_to_approval(gpa, opts);
+        host.approval_reply = .{ .approved = CANDIDATE };
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        _ = try expect_blocked(r2, .publish_failed);
+        try testing.expectEqual(@as(u32, 1), host.tag_calls);
+    }
+}
+
+test "native workflow: integrate replays failed or corrupt journal records fail closed" {
+    const gpa = testing.allocator;
+    const cases = [_][:0]const u8{
+        // A failed approval step never decodes as approved, even with an ok record.
+        "UPDATE workflow_step SET state = 'failed', " ++
+            "result = '{\"status\":\"ok\",\"candidate\":\"cand111\",\"detail\":\"cand111\"}' " ++
+            "WHERE verb = 'decide'",
+        // A done approval for another SHA is refused.
+        "UPDATE workflow_step SET state = 'done', " ++
+            "result = '{\"status\":\"ok\",\"candidate\":\"other99\",\"detail\":\"other99\"}' " ++
+            "WHERE verb = 'decide'",
+        // A merge record with an empty candidate fails without a panic.
+        "UPDATE workflow_step SET " ++
+            "result = '{\"status\":\"ok\",\"candidate\":\"\",\"base\":\"main000\"}' WHERE n = 1",
+    };
+    for (cases) |sql| {
+        var tdb = try workers_db.TestDb.init();
+        defer tdb.deinit();
+        var host: IntegrateHost = .init();
+        const opts = integrate_opts(&tdb, "yw_0000000000008019", &host, true);
+        try run_to_approval(gpa, opts);
+        try tdb.db.exec(sql);
+        host.approval_reply = .{ .approved = CANDIDATE };
+        var res = try native.step(gpa, opts);
+        defer res.deinit(gpa);
+        try testing.expect(res == .failed);
+        try testing.expectEqual(@as(u32, 1), host.approval_calls);
+        try testing.expectEqual(@as(u32, 0), host.update_calls);
+        try testing.expectEqualStrings(MAIN_START, host.main.get());
+    }
+}
+
+test "native workflow: integrate fix lane falls back to subagent routes without urgent routes" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+    var host: IntegrateHost = .init();
+    host.gate_result = .{ .red = .{ .exit_code = 1, .detail = "test_server failed" } };
+    var opts = integrate_opts(&tdb, "yw_0000000000008020", &host, true);
+    opts.route_table = .{ .exec = &EXEC_ROUTES };
+    opts.subagent_routes = &SUBAGENT_ROUTES;
+    try run_to_approval(gpa, opts);
+    host.approval_reply = .{ .approved = CANDIDATE };
+    var r2 = try native.step(gpa, opts);
+    defer r2.deinit(gpa);
+    try testing.expect(r2 == .wait);
+    try testing.expectEqual(@as(u32, 1), host.start_calls);
+    try testing.expectEqual(run_module.TaskKind.fix, host.started[0].kind);
+    try testing.expectEqualStrings("mock/subagent-primary", host.started[0].model.get());
+    try testing.expectEqual(@as(u32, 0), host.tag_calls);
 }

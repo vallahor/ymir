@@ -393,7 +393,8 @@ pub const CandidateTarget = struct {
 };
 
 /// Typed approval request sent to main for the exact candidate SHA.
-/// `request_id` is deterministic per journal step so a host can drop a resent request.
+/// `request_id` is `<owner>.wf.<step>.approve`: deterministic per workflow run and journal step,
+/// so a host can drop a resent request without a collision across runs.
 pub const ApprovalRequest = struct {
     request_id: []const u8,
     candidate: []const u8,
@@ -431,9 +432,12 @@ pub const GateResult = union(enum) {
     missing_config: void,
 };
 
-/// Typed outcome of writing the `green/<sha>` tag.
+/// Typed outcome of writing the `green/<sha>` tag. A host that never overwrites a tag returns
+/// `already_exists` with the tag name when the tag is already there; the workflow accepts it only
+/// on a retry after a host restart (attempt > 1) for the expected `green/<sha>`.
 pub const TagResult = union(enum) {
     written: []const u8,
+    already_exists: []const u8,
     failed: []const u8,
 };
 
