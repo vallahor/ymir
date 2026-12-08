@@ -1,4 +1,4 @@
-//! Native Zig durable workflows (`plain` and `solo`) backed by `workflow_step`.
+//! Native Zig durable workflows (`plain`, `solo`, and `lane`) backed by `workflow_step`.
 //!
 //! Each step replays from the top against `journal.zig`. Done steps return their journaled
 //! records with zero callback re-invocation. Running child steps suspend with `runtime.Wait`
@@ -7,9 +7,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const branch_ledger = @import("../subagent/branch_ledger.zig");
+const red_green = @import("../subagent/red_green.zig");
+const risk_review = @import("../subagent/risk_review.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
+const native_lane = @import("native_lane.zig");
 const runtime = @import("runtime.zig");
 
 /// Maximum quota reset timer waits after a configured route list is spent before blocking.
@@ -18,10 +22,20 @@ pub const MAX_QUOTA_WAITS: u32 = 3;
 /// Fallback timer backoff (1 minute) when a quota failure omits `reset_at_ms`.
 pub const DEFAULT_QUOTA_BACKOFF_MS: i64 = 60_000;
 
+/// Default maximum same-run rework cycles allowed in `lane`.
+pub const DEFAULT_REWORK_MAX: u32 = 1;
+
+/// Default worker turn budget for `lane` before sending a wrap-up steer.
+pub const DEFAULT_TURN_BUDGET: u32 = 25;
+
+/// Percentage of `turn_budget` at which `lane` sends one wrap-up steer mail.
+pub const TURN_BUDGET_WARN_PERCENT: u32 = 80;
+
 /// Built-in native workflows implemented directly in Zig.
 pub const NativeWorkflow = enum {
     plain,
     solo,
+    lane,
 
     pub fn parse(name: []const u8) ?NativeWorkflow {
         return std.meta.stringToEnum(NativeWorkflow, name);
@@ -39,6 +53,170 @@ pub const BlockCause = enum {
     refused,
     quota_exhausted,
     wip_commit_failed,
+    missing_red_green,
+    review_changes_requested,
+    review_failed,
+    rework_exhausted,
+};
+
+/// Closed set of stages traversed by the `lane` workflow.
+pub const LaneStage = enum {
+    work,
+    accept,
+    rework,
+    check,
+    prove,
+    classify,
+    review,
+    judge,
+    ready,
+    blocked,
+};
+
+/// Closed terminal classification for `lane`: `ready` (waiting for merge) or `blocked`.
+pub const LaneOutcome = enum {
+    ready,
+    blocked,
+};
+
+/// Maps a native workflow `Outcome` into its closed `LaneOutcome` tag.
+pub fn lane_outcome(outcome: Outcome) LaneOutcome {
+    return switch (outcome) {
+        .passed => .ready,
+        .blocked => .blocked,
+    };
+}
+
+/// Closed drift escalation level observed on a live coding worker.
+pub const DriftLevel = enum(u8) {
+    none = 0,
+    level_1 = 1,
+    level_2 = 2,
+
+    /// Converts raw `Run.drift` and `Run.drift_level` telemetry into a closed `DriftLevel`.
+    pub fn from_status(drift: run_module.Drift, raw_level: u8) DriftLevel {
+        if (drift == .none or raw_level == 0) return .none;
+        if (raw_level == 1) return .level_1;
+        return .level_2;
+    }
+};
+
+/// Returns true when `turn_count` has reached the warning threshold for `turn_budget`.
+pub fn should_warn_turn_budget(turn_count: u32, turn_budget: u32) bool {
+    if (turn_budget == 0) return false;
+    return @as(u64, turn_count) * 100 >= @as(u64, turn_budget) * TURN_BUDGET_WARN_PERCENT;
+}
+
+/// Recipient category for a journaled steer or focus notice.
+pub const SteerRecipient = enum {
+    worker,
+    parent,
+};
+
+/// Closed kind of steer or focus notice emitted during `lane` work.
+pub const SteerKind = enum {
+    drift_level_1,
+    drift_level_2,
+    turn_budget,
+};
+
+/// Typed steer or parent focus notice passed to `NativeCallbacks.send_steer`.
+pub const SteerMessage = struct {
+    recipient: SteerRecipient,
+    kind: SteerKind,
+    target_run: []const u8,
+    worker_run: []const u8 = "",
+    text: []const u8,
+};
+
+/// Typed same-run rework request passed to `NativeCallbacks.resume_child`.
+/// Rework always resumes the existing worker run; it never performs a cross-provider resume.
+pub const ResumeSpec = struct {
+    id: []const u8,
+    message: []const u8,
+    step_key: []const u8,
+};
+
+/// Structured red/green proof supplied by `NativeCallbacks.check_red_green`.
+pub const RedGreenProof = struct {
+    evidence: []const red_green.Evidence = &.{},
+    not_checked_reason: []const u8 = "",
+};
+
+/// Closed outcome of evaluating red/green proof for a task kind.
+pub const RedGreenEval = union(enum) {
+    verified: void,
+    missing: []const u8,
+};
+
+/// Evaluates typed `red_green.Evidence` for `kind`:
+/// - `.fix` requires at least one evidence entry and every entry `.verified` (never `not_checked`).
+/// - `.code` requires every named test entry `.verified`, or an explicit `not_checked_reason` when
+///   no named tests were supplied.
+/// - Other kinds require every supplied evidence entry `.verified`.
+pub fn evaluate_red_green(
+    arena: Allocator,
+    kind: run_module.TaskKind,
+    proof: RedGreenProof,
+) Allocator.Error!RedGreenEval {
+    for (proof.evidence) |item| {
+        switch (item.verdict) {
+            .verified => {},
+            .not_red_at_base, .not_green_at_head, .could_not_run => {
+                const detail = if (item.detail.len > 0)
+                    try std.fmt.allocPrint(
+                        arena,
+                        "test {s} red/green verdict is {s}: {s}",
+                        .{ item.@"test", @tagName(item.verdict), item.detail },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        arena,
+                        "test {s} red/green verdict is {s}",
+                        .{ item.@"test", @tagName(item.verdict) },
+                    );
+                return .{ .missing = detail };
+            },
+        }
+    }
+
+    switch (kind) {
+        .fix => {
+            if (proof.evidence.len == 0) {
+                return .{ .missing = "fix task requires a verified red/green test pair" };
+            }
+            return .verified;
+        },
+        .code => {
+            if (proof.evidence.len > 0) return .verified;
+            const trimmed = std.mem.trim(u8, proof.not_checked_reason, " \t\r\n");
+            if (trimmed.len > 0) return .verified;
+            return .{
+                .missing = "code task requires verified red/green proof or a not_checked reason",
+            };
+        },
+        .review, .investigate, .design, .docs, .integrate, .eval, .summarize => return .verified,
+    }
+}
+
+/// Typed diff risk classification input supplied by `NativeCallbacks.classify_risk`.
+/// Hosts may return pre-evaluated `reasons` or `diff_files` for `risk_review.reasons`.
+pub const RiskClassification = struct {
+    reasons: []const []const u8 = &.{},
+    diff_files: []const risk_review.DiffFile = &.{},
+    limits: risk_review.Limits = .{},
+
+    /// Evaluates typed risk reasons; empty slice means the diff is non-risky.
+    pub fn evaluate(
+        self: RiskClassification,
+        arena: Allocator,
+    ) Allocator.Error![]const []const u8 {
+        if (self.reasons.len > 0) return self.reasons;
+        if (self.diff_files.len > 0) {
+            return risk_review.reasons(arena, self.diff_files, self.limits);
+        }
+        return &.{};
+    }
 };
 
 const MainBranch = enum {
@@ -98,7 +276,7 @@ pub fn triggers_route_fallback(status: runtime.ChildStatus) bool {
     return fallback_for_cause(status.end_cause, status.content_flagged);
 }
 
-fn fallback_for_cause(end_cause: run_module.EndCause, content_flagged: bool) bool {
+pub fn fallback_for_cause(end_cause: run_module.EndCause, content_flagged: bool) bool {
     return switch (end_cause) {
         .quota, .login => true,
         .provider => content_flagged,
@@ -125,7 +303,7 @@ pub const DecodeError = error{
     InvalidOutcome,
 };
 
-const OutcomeTag = enum {
+pub const OutcomeTag = enum {
     passed,
     blocked,
 };
@@ -258,6 +436,26 @@ pub const NativeCallbacks = struct {
         arena: Allocator,
         target: CheckTarget,
     ) runtime.CallbackError!WipCommitResult = null,
+    resume_child: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        spec: ResumeSpec,
+    ) runtime.CallbackError!runtime.StartResult = null,
+    send_steer: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        steer: SteerMessage,
+    ) runtime.CallbackError!void = null,
+    check_red_green: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        target: CheckTarget,
+    ) runtime.CallbackError!RedGreenProof = null,
+    classify_risk: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        target: CheckTarget,
+    ) runtime.CallbackError!RiskClassification = null,
 
     pub fn from_runtime(
         base: runtime.Callbacks,
@@ -283,7 +481,7 @@ pub const NativeCallbacks = struct {
         };
     }
 
-    fn effective_tree_ctx(self: NativeCallbacks) *anyopaque {
+    pub fn effective_tree_ctx(self: NativeCallbacks) *anyopaque {
         return self.tree_ctx orelse self.ctx;
     }
 };
@@ -292,6 +490,7 @@ pub const NativeCallbacks = struct {
 pub const Options = struct {
     db: journal.Db,
     owner: []const u8,
+    parent: []const u8 = "",
     workflow: NativeWorkflow,
     task: []const u8,
     kind: run_module.TaskKind = .code,
@@ -300,8 +499,11 @@ pub const Options = struct {
     effort: ?strategy.Effort = null,
     route_role: ?strategy.RouteRole = null,
     subagent_routes: []const strategy.RouteEntry = &.{},
+    route_table: strategy.RouteTable = .empty,
     worktree: bool = false,
     group: []const u8 = "",
+    rework_max: u32 = DEFAULT_REWORK_MAX,
+    turn_budget: u32 = DEFAULT_TURN_BUDGET,
     now_ms: i64,
     callbacks: NativeCallbacks,
 };
@@ -379,14 +581,33 @@ pub fn step(gpa: Allocator, opts: Options) Allocator.Error!StepResult {
     return switch (opts.workflow) {
         .plain => runner.run_plain(),
         .solo => runner.run_solo(),
+        .lane => native_lane.run(&runner),
     };
 }
 
-const ActiveRoute = struct {
+/// Returns true when a journal row is a side-band `lane` steer or parent notice step.
+pub fn is_steer_step(arena: Allocator, st: journal.Step) Allocator.Error!bool {
+    if (st.verb != .decide) return false;
+    const SteerProbe = struct {
+        lane_steer: bool = false,
+    };
+    const parsed = std.json.parseFromSliceLeaky(
+        SteerProbe,
+        arena,
+        st.input,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return parsed.lane_steer;
+}
+
+pub const ActiveRoute = struct {
     model: []const u8,
     effort: ?strategy.Effort,
 
-    fn effort_name(route: ActiveRoute) []const u8 {
+    pub fn effort_name(route: ActiveRoute) []const u8 {
         return if (route.effort) |e| @tagName(e) else "";
     }
 };
@@ -406,7 +627,7 @@ const WorkInput = struct {
     quota_wait: u32 = 0,
 };
 
-const WorkRecord = struct {
+pub const WorkRecord = struct {
     child_id: []const u8 = "",
     state: []const u8 = "",
     report: []const u8 = "",
@@ -414,6 +635,7 @@ const WorkRecord = struct {
     @"error": []const u8 = "",
     branch: []const u8 = "",
     head: []const u8 = "",
+    verdict: []const u8 = "",
     refused: []const u8 = "",
     end_cause: []const u8 = "",
     content_flagged: bool = false,
@@ -421,7 +643,7 @@ const WorkRecord = struct {
     answer: []const u8 = "",
 };
 
-const WorkEval = struct {
+pub const WorkEval = struct {
     child_id: []const u8,
     state: run_module.State,
     report: run_module.Report,
@@ -429,6 +651,7 @@ const WorkEval = struct {
     @"error": []const u8,
     branch: []const u8,
     head: []const u8,
+    verdict: ?branch_ledger.Verdict = null,
     refused: []const u8,
     end_cause: run_module.EndCause,
     content_flagged: bool,
@@ -463,7 +686,7 @@ const WipCommitSaved = struct {
     head: []const u8,
 };
 
-const WipStepOutcome = union(enum) {
+pub const WipStepOutcome = union(enum) {
     ok: WipCommitSaved,
     blocked: Outcome,
     failed: []u8,
@@ -476,7 +699,7 @@ const SleepInput = struct {
     reset_at_ms: ?i64 = null,
 };
 
-const SleepStepOutcome = union(enum) {
+pub const SleepStepOutcome = union(enum) {
     done: void,
     wait: runtime.Wait,
     failed: []u8,
@@ -498,26 +721,26 @@ const CheckRecord = struct {
     detail: []const u8 = "",
 };
 
-const StepAdvance = union(enum) {
+pub const StepAdvance = union(enum) {
     existing: journal.Step,
     created: journal.StepRef,
     failed: []u8,
 };
 
-const WorkStepOutcome = union(enum) {
+pub const WorkStepOutcome = union(enum) {
     done: WorkEval,
     wait: runtime.Wait,
     failed: []u8,
 };
 
-const WorkLoopOutcome = union(enum) {
+pub const WorkLoopOutcome = union(enum) {
     done: WorkEval,
     blocked: Outcome,
     wait: runtime.Wait,
     failed: []u8,
 };
 
-const Runner = struct {
+pub const Runner = struct {
     gpa: Allocator,
     arena: Allocator,
     opts: Options,
@@ -682,11 +905,14 @@ const Runner = struct {
         };
     }
 
-    fn advance_step(
+    pub fn advance_step(
         r: *Runner,
         verb: journal.Verb,
         input_json: []const u8,
     ) Allocator.Error!StepAdvance {
+        while (r.cursor < r.steps.len and try is_steer_step(r.arena, r.steps[r.cursor])) {
+            r.cursor += 1;
+        }
         var hash_buf: [16]u8 = undefined;
         const args_hash = journal.hash_args(input_json, &hash_buf);
         const step_n: u32 = @intCast(r.cursor + 1);
@@ -834,6 +1060,7 @@ const Runner = struct {
             .@"error" = status.@"error",
             .branch = status.branch,
             .head = status.head,
+            .verdict = if (status.verdict) |v| @tagName(v) else "",
             .end_cause = @tagName(status.end_cause),
             .content_flagged = status.content_flagged,
             .reset_at_ms = status.reset_at_ms,
@@ -859,6 +1086,7 @@ const Runner = struct {
             .@"error" = status.@"error",
             .branch = status.branch,
             .head = status.head,
+            .verdict = status.verdict,
             .refused = "",
             .end_cause = status.end_cause,
             .content_flagged = status.content_flagged,
@@ -970,7 +1198,10 @@ const Runner = struct {
         return .{ .started = .{ .child_id = started_id, .status = null } };
     }
 
-    fn decode_work_record(r: *Runner, raw: []const u8) error{ OutOfMemory, BadRecord }!WorkEval {
+    pub fn decode_work_record(
+        r: *Runner,
+        raw: []const u8,
+    ) error{ OutOfMemory, BadRecord }!WorkEval {
         const rec = std.json.parseFromSliceLeaky(
             WorkRecord,
             r.arena,
@@ -984,6 +1215,10 @@ const Runner = struct {
             return error.BadRecord;
         const report = std.meta.stringToEnum(run_module.Report, rec.report) orelse
             return error.BadRecord;
+        const verdict: ?branch_ledger.Verdict = if (rec.verdict.len == 0)
+            null
+        else
+            branch_ledger.Verdict.parse(rec.verdict) catch return error.BadRecord;
         const end_cause: run_module.EndCause = if (rec.end_cause.len == 0)
             .none
         else
@@ -997,6 +1232,7 @@ const Runner = struct {
             .@"error" = rec.@"error",
             .branch = rec.branch,
             .head = rec.head,
+            .verdict = verdict,
             .refused = rec.refused,
             .end_cause = end_cause,
             .content_flagged = rec.content_flagged,
@@ -1005,7 +1241,7 @@ const Runner = struct {
         };
     }
 
-    fn run_wip_commit_step(
+    pub fn run_wip_commit_step(
         r: *Runner,
         work: WorkEval,
         route_index: usize,
@@ -1181,7 +1417,7 @@ const Runner = struct {
         };
     }
 
-    fn run_quota_sleep_step(
+    pub fn run_quota_sleep_step(
         r: *Runner,
         work: WorkEval,
         quota_wait: u32,

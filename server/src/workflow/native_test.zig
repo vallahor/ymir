@@ -138,7 +138,14 @@ test "native workflow: parse, main branch check, and Outcome JSON round-trip" {
         @as(?native.NativeWorkflow, .solo),
         native.NativeWorkflow.parse("solo"),
     );
-    try testing.expectEqual(@as(?native.NativeWorkflow, null), native.NativeWorkflow.parse("lane"));
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, .lane),
+        native.NativeWorkflow.parse("lane"),
+    );
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, null),
+        native.NativeWorkflow.parse("unknown"),
+    );
     try testing.expectEqual(@as(?native.NativeWorkflow, null), native.NativeWorkflow.parse("SOLO"));
     try testing.expectEqual(@as(?native.NativeWorkflow, null), native.NativeWorkflow.parse(""));
 

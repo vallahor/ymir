@@ -65,6 +65,10 @@ pub const ChildStatus = struct {
     content_flagged: bool = false,
     reset_at_ms: ?i64 = null,
     answer: []const u8 = "",
+    drift: run_module.Drift = .none,
+    drift_level: u8 = 0,
+    drift_text: []const u8 = "",
+    turn_count: u32 = 0,
 };
 
 pub const MailItem = struct {
