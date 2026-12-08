@@ -348,43 +348,27 @@ pub const VaultStore = struct {
 
     /// Returns metadata for every vaulted credential without ever unsealing secret bytes.
     pub fn list_meta(store: *VaultStore, gpa: Allocator) ListError![]CredentialMeta {
-        var lock = try FileLock.acquire(store.io, store.lock_path, LOCK_TIMEOUT_MS);
+        var lock = try store.acquire_lock();
         defer lock.release(store.io);
+        return store.list_meta_locked(gpa, &lock);
+    }
 
+    /// Takes `vault.lock` so that one caller can check and change the vault and the stores
+    /// that depend on it in one sequence. The caller releases the lock.
+    pub fn acquire_lock(store: *VaultStore) FileLock.Error!FileLock {
+        return FileLock.acquire(store.io, store.lock_path, LOCK_TIMEOUT_MS);
+    }
+
+    /// `list_meta` for a caller that holds `held` from `acquire_lock`.
+    pub fn list_meta_locked(
+        store: *VaultStore,
+        gpa: Allocator,
+        held: *const FileLock,
+    ) LoadError![]CredentialMeta {
+        _ = held;
         var records = try load_records(store, gpa);
         defer free_records(gpa, &records);
-
-        const out = try gpa.alloc(CredentialMeta, records.items.len);
-        var built: usize = 0;
-        errdefer {
-            for (out[0..built]) |*item| item.deinit(gpa);
-            gpa.free(out);
-        }
-
-        for (records.items) |rec| {
-            const cred_id_copy = try gpa.dupe(u8, rec.credential_id);
-            errdefer gpa.free(cred_id_copy);
-            const owner_id_copy = try gpa.dupe(u8, rec.owner_id);
-            errdefer gpa.free(owner_id_copy);
-            const hosts_copy = try clone_owned_hosts(gpa, rec.allowed_hosts);
-
-            out[built] = .{
-                .credential_id = cred_id_copy,
-                .purpose = rec.purpose,
-                .owner_kind = rec.owner_kind,
-                .owner_id = owner_id_copy,
-                .version = rec.version,
-                .key_version = rec.key_version,
-                .allowed_hosts = hosts_copy,
-                .allowed_placements = rec.allowed_placements,
-                .strength = rec.strength,
-                .revoked_at_ms = rec.revoked_at_ms,
-                .created_at_ms = rec.created_at_ms,
-                .updated_at_ms = rec.updated_at_ms,
-            };
-            built += 1;
-        }
-        return out;
+        return meta_of_records(gpa, records.items);
     }
 
     /// Marks `credential_id` revoked so subsequent `get_secret` calls fail closed.
@@ -415,8 +399,20 @@ pub const VaultStore = struct {
     pub fn delete(store: *VaultStore, gpa: Allocator, credential_id: []const u8) MutateError!void {
         try types.validate_credential_id(credential_id);
 
-        var lock = try FileLock.acquire(store.io, store.lock_path, LOCK_TIMEOUT_MS);
+        var lock = try store.acquire_lock();
         defer lock.release(store.io);
+        return store.delete_locked(gpa, credential_id, &lock);
+    }
+
+    /// `delete` for a caller that holds `held` from `acquire_lock`.
+    pub fn delete_locked(
+        store: *VaultStore,
+        gpa: Allocator,
+        credential_id: []const u8,
+        held: *const FileLock,
+    ) MutateError!void {
+        _ = held;
+        try types.validate_credential_id(credential_id);
 
         var records = try load_records(store, gpa);
         defer free_records(gpa, &records);
@@ -430,15 +426,81 @@ pub const VaultStore = struct {
     }
 };
 
+/// Reads the metadata of an existing vault folder and creates no folder, lock or key file.
+/// Returns null when `dir_path` does not exist. A save replaces `vault.json` by a rename, so
+/// the read sees one whole version without the lock.
+pub fn list_meta_existing(
+    gpa: Allocator,
+    io: Io,
+    dir_path: []const u8,
+) LoadError!?[]CredentialMeta {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.NotDir, error.SymLinkLoop => return error.NotDir,
+        else => return error.IoFailed,
+    };
+    defer dir.close(io);
+    var records = try load_records_in(io, dir, gpa);
+    defer free_records(gpa, &records);
+    return try meta_of_records(gpa, records.items);
+}
+
+fn meta_of_records(
+    gpa: Allocator,
+    records: []const StoredRecord,
+) Allocator.Error![]CredentialMeta {
+    const out = try gpa.alloc(CredentialMeta, records.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*item| item.deinit(gpa);
+        gpa.free(out);
+    }
+
+    for (records) |rec| {
+        const cred_id_copy = try gpa.dupe(u8, rec.credential_id);
+        errdefer gpa.free(cred_id_copy);
+        const owner_id_copy = try gpa.dupe(u8, rec.owner_id);
+        errdefer gpa.free(owner_id_copy);
+        const hosts_copy = try clone_owned_hosts(gpa, rec.allowed_hosts);
+
+        out[built] = .{
+            .credential_id = cred_id_copy,
+            .purpose = rec.purpose,
+            .owner_kind = rec.owner_kind,
+            .owner_id = owner_id_copy,
+            .version = rec.version,
+            .key_version = rec.key_version,
+            .allowed_hosts = hosts_copy,
+            .allowed_placements = rec.allowed_placements,
+            .strength = rec.strength,
+            .revoked_at_ms = rec.revoked_at_ms,
+            .created_at_ms = rec.created_at_ms,
+            .updated_at_ms = rec.updated_at_ms,
+        };
+        built += 1;
+    }
+    return out;
+}
+
 fn load_records(store: *const VaultStore, gpa: Allocator) LoadError!std.ArrayList(StoredRecord) {
-    const dir_stat = store.vault_dir.stat(store.io) catch return error.IoFailed;
+    return load_records_in(store.io, store.vault_dir, gpa);
+}
+
+fn load_records_in(
+    io: Io,
+    vault_dir: Io.Dir,
+    gpa: Allocator,
+) LoadError!std.ArrayList(StoredRecord) {
+    const dir_stat = vault_dir.stat(io) catch return error.IoFailed;
     try crypto.check_private_dir_stat(dir_stat);
 
     var out: std.ArrayList(StoredRecord) = .empty;
     errdefer free_records(gpa, &out);
 
-    const file_stat = store.vault_dir.statFile(
-        store.io,
+    const file_stat = vault_dir.statFile(
+        io,
         VAULT_FILE,
         .{ .follow_symlinks = false },
     ) catch |err| switch (err) {
@@ -447,16 +509,16 @@ fn load_records(store: *const VaultStore, gpa: Allocator) LoadError!std.ArrayLis
     };
     try crypto.check_private_file_stat(file_stat);
 
-    const file = store.vault_dir.openFile(store.io, VAULT_FILE, .{
+    const file = vault_dir.openFile(io, VAULT_FILE, .{
         .mode = .read_only,
         .follow_symlinks = false,
     }) catch |open_err| switch (open_err) {
         error.SymLinkLoop => return error.InvalidFileKind,
         else => return error.IoFailed,
     };
-    defer file.close(store.io);
+    defer file.close(io);
 
-    const fd_stat = file.stat(store.io) catch return error.IoFailed;
+    const fd_stat = file.stat(io) catch return error.IoFailed;
     try crypto.check_same_entry(file_stat, fd_stat);
     try crypto.check_private_file_stat(fd_stat);
     if (fd_stat.size > types.VAULT_FILE_BYTES_MAX) return error.VaultCorrupt;
@@ -467,7 +529,7 @@ fn load_records(store: *const VaultStore, gpa: Allocator) LoadError!std.ArrayLis
 
     const file_len: usize = @intCast(fd_stat.size);
     const raw = try scratch.alloc(u8, file_len);
-    const n = file.readPositionalAll(store.io, raw, 0) catch return error.IoFailed;
+    const n = file.readPositionalAll(io, raw, 0) catch return error.IoFailed;
     if (n != file_len) return error.IoFailed;
 
     const wire = std.json.parseFromSliceLeaky(WireVault, scratch, raw, .{

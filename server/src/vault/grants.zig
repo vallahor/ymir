@@ -17,6 +17,9 @@ const sqlite = @import("../store/sqlite.zig");
 
 /// Prefix identifying a root human-approved supervisor session principal (`"sup:<session>"`).
 pub const ROOT_PREFIX = "sup:";
+/// Prefix of a root project principal (`"sup:project:<hash>"`); a session ID never holds `:`,
+/// so a session principal never takes this form.
+pub const PROJECT_PRINCIPAL_PREFIX = ROOT_PREFIX ++ "project:";
 /// `granted_by` marker for root human-approved session grants.
 pub const ROOT_GRANTED_BY = "user";
 /// Maximum byte length of a principal identifier (`"sup:<session>"` or worker `run_id`).
@@ -2073,4 +2076,68 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
         defer forged_root.deinit(gpa);
         try testing.expectEqual(EvaluateResult{ .deny = .deny_no_grant }, forged_root);
     }
+}
+
+test "vault grants case 9: credential-wide revoke, delete and active count" {
+    const gpa = testing.allocator;
+    var db = try open_test_db();
+    defer db.close();
+    var map: MapLookup = .{ .edges = &.{.{ .child = "yw_orch", .parent = "sup:s1" }} };
+    const hosts: []const types.HostRule = &.{.{ .host = "api.example.com" }};
+
+    _ = try insert_root_grant(db, gpa, .{
+        .principal_id = "sup:s1",
+        .credential_id = "cred_a",
+        .allowed_hosts = hosts,
+        .now_ms = 100,
+    });
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
+        .parent_principal_id = "sup:s1",
+        .child_principal_id = "yw_orch",
+        .credential_id = "cred_a",
+        .allowed_hosts = hosts,
+        .now_ms = 110,
+    });
+    _ = try insert_root_grant(db, gpa, .{
+        .principal_id = "sup:s2",
+        .credential_id = "cred_a",
+        .allowed_hosts = hosts,
+        .expires_at_ms = 500,
+        .now_ms = 120,
+    });
+    _ = try insert_root_grant(db, gpa, .{
+        .principal_id = "sup:s1",
+        .credential_id = "cred_b",
+        .allowed_hosts = hosts,
+        .now_ms = 130,
+    });
+
+    // The time must be positive and the credential ID valid.
+    try testing.expectError(error.InvalidTimestamp, count_active_grants(db, null, 0));
+    try testing.expectError(error.InvalidTimestamp, count_active_grants(db, "cred_a", -1));
+    try testing.expectError(error.InvalidCredentialId, count_active_grants(db, "", 100));
+    try testing.expectError(error.InvalidTimestamp, revoke_credential_grants(db, "cred_a", 0));
+    try testing.expectError(error.InvalidCredentialId, revoke_credential_grants(db, "a b", 9));
+    try testing.expectError(error.InvalidCredentialId, delete_credential_grants(db, ""));
+
+    // The delegated row counts; a grant is not active at its exact expiry time.
+    try testing.expectEqual(3, try count_active_grants(db, "cred_a", 499));
+    try testing.expectEqual(2, try count_active_grants(db, "cred_a", 500));
+    try testing.expectEqual(3, try count_active_grants(db, null, 500));
+    try testing.expectEqual(0, try count_active_grants(db, "cred_none", 500));
+
+    // Revoke marks every unrevoked row of the credential, the expired and delegated rows too.
+    try testing.expectEqual(3, try revoke_credential_grants(db, "cred_a", 600));
+    try testing.expectEqual(0, try revoke_credential_grants(db, "cred_a", 700));
+    try testing.expectEqual(0, try count_active_grants(db, "cred_a", 600));
+    try testing.expectEqual(1, try count_active_grants(db, "cred_b", 600));
+    var revoked = (try get_grant(db, gpa, "yw_orch", "cred_a")).?;
+    defer revoked.deinit(gpa);
+    try testing.expectEqual(600, revoked.revoked_at_ms);
+
+    // Delete removes every row of the credential and leaves the other credentials.
+    try testing.expectEqual(3, try delete_credential_grants(db, "cred_a"));
+    try testing.expectEqual(0, try delete_credential_grants(db, "cred_a"));
+    try testing.expect((try get_grant(db, gpa, "yw_orch", "cred_a")) == null);
+    try testing.expectEqual(1, try count_active_grants(db, null, 600));
 }
