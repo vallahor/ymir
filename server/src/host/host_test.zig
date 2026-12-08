@@ -509,13 +509,13 @@ fn handshake_and_exit(source: ExitSource) !void {
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 
     // A runner method: the runner starts and gets the request under a host id.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/read\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/stats\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
-    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const forwarded = try runner.expect("\"method\":\"session/stats\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -3320,13 +3320,13 @@ fn worker_recovery(recorded: bool) !void {
         try expect_worker_recovery(db, false);
         try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
 
-        try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\"," ++
+        try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\"," ++
             "\"params\":{\"session\":\"" ++ SESSION ++ "\"}}\n");
         _ = try stub.wait_runner_fd(testing.io);
         var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
         try testing.expect(runner.fd >= 0);
         defer host.fd_module.close(runner.fd);
-        _ = try runner.expect("\"method\":\"session/read\"");
+        _ = try runner.expect("\"method\":\"session/stats\"");
         try expect_worker_recovery(db, true);
     }
     const roots = try cwd.readFileAlloc(io, roots_file, arena, .limited(std.fs.max_path_bytes + 1));
@@ -4552,7 +4552,8 @@ test "host: session/read with root opens a session of a project the host did not
     try testing.expect(std.mem.find(u8, missing, "no such session") != null);
     try testing.expectEqual(0, stub.starts.load(.acquire));
 
-    // With root: the host registers the project and starts the session's runner there.
+    // With root: the host registers the project and serves session/read directly without
+    // spawning a cold runner.
     var line_buffer: [1 << 12]u8 = undefined;
     try client.send(try std.mem.print(
         &line_buffer,
@@ -4560,12 +4561,19 @@ test "host: session/read with root opens a session of a project the host did not
             "{{\"session\":\"s_1\",\"root\":\"{s}\"}}}}\n",
         .{root},
     ));
+    const opened = try client.expect("\"id\":3,");
+    try testing.expect(std.mem.find(u8, opened, "\"id\":\"s_1\"") != null);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    // A runner-only method now starts the session's runner in the newly registered project.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/stats\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
     try testing.expectEqualStrings("s_1", stub.session[0..stub.session_len]);
-    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const forwarded = try runner.expect("\"method\":\"session/stats\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -4575,8 +4583,8 @@ test "host: session/read with root opens a session of a project the host did not
         "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
         .{forwarded[id_start..id_end]},
     ));
-    const opened = try client.expect("\"id\":3,");
-    try testing.expect(std.mem.find(u8, opened, "\"result\":{}") != null);
+    const stats_reply = try client.expect("\"id\":4,");
+    try testing.expect(std.mem.find(u8, stats_reply, "\"result\":{}") != null);
 }
 
 test "host workers: subagent.updated is durable and replays via after_seq" {
@@ -4658,13 +4666,13 @@ test "host workers: subagent.updated is durable and replays via after_seq" {
     );
 
     // A runner method starts the root session's runner; its reply makes it live.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
-    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const forwarded = try runner.expect("\"method\":\"session/stats\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -4938,13 +4946,13 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     try testing.expect(std.mem.find(u8, unsupported, "\"kind\":\"unsupported\"") != null);
 
     // Main's runner starts for a request.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
     _ = try stub.wait_runner_fd(testing.io);
     var main: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(main.fd >= 0);
     defer host.fd_module.close(main.fd);
-    const forwarded = try main.expect("\"method\":\"session/read\"");
+    const forwarded = try main.expect("\"method\":\"session/stats\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and
@@ -5929,4 +5937,824 @@ test "host: x-ymir/host/shutdown validates auth/params, notifies clients and sto
     thread.join();
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
+}
+
+fn write_test_file(io: std.Io, path: []const u8, body: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |dir| try cwd.createDirPath(io, dir);
+    var file = try cwd.createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, body);
+}
+
+fn append_test_item(
+    writer: *session_module.Writer,
+    session_id: []const u8,
+    at_ms: i64,
+    seq: i64,
+    item_id: []const u8,
+    text_body: []const u8,
+) !void {
+    var data_buf: [256]u8 = undefined;
+    const data = try std.mem.print(&data_buf, "{{\"text\":\"{s}\"}}", .{text_body});
+    const item: protocol.Item = .{
+        .id = item_id,
+        .kind = .user_message,
+        .status = .completed,
+        .at = "2026-01-01T00:00:00Z",
+        .data = .{ .json = data },
+    };
+    const event: protocol.Event = .{
+        .session = session_id,
+        .seq = seq,
+        .at = "2026-01-01T00:00:00Z",
+        .type = .@"item.completed",
+        .item = item_id,
+        .data = .{ .json = "{}" },
+    };
+    _ = try writer.append(at_ms, event, item);
+}
+
+fn find_setting(
+    settings: []const protocol.SettingValue,
+    key: []const u8,
+) ?protocol.SettingValue {
+    for (settings) |entry| {
+        if (std.mem.eql(u8, entry.key, key)) return entry;
+    }
+    return null;
+}
+
+const ManualReadyStarter = struct {
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    runner_fd: std.atomic.Value(c.fd_t) = .init(host.FD_NONE),
+    starts: std.atomic.Value(u32) = .init(0),
+
+    fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
+        _ = request;
+        if (builtin.os.tag == .windows) return null;
+        const self: *ManualReadyStarter = @ptrCast(@alignCast(context));
+        self.entered.set(testing.io);
+        self.release.waitTimeout(testing.io, seconds(15)) catch return null;
+        const pair = host.runners.socket_pair() orelse return null;
+        self.runner_fd.store(pair[1], .release);
+        _ = self.starts.fetchAdd(1, .acq_rel);
+        return .{ .fd = pair[0], .pid = null };
+    }
+};
+
+test "host: session/read serves idle persisted session without starting a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    const store = @import("../store/store.zig");
+    const schema = @import("../store/schema.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("idle session/read test cleanup: {t}", .{err});
+
+    const root_a = try paths.join(arena, .native, &.{ base, "pa" });
+    const root_b = try paths.join(arena, .native, &.{ base, "pb" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    const global_settings = try paths.join(arena, .native, &.{ base, "global.json" });
+    try std.Io.Dir.cwd().createDirPath(io, root_a);
+    try std.Io.Dir.cwd().createDirPath(io, root_b);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+    try write_test_file(io, global_settings, "{\"theme\":\"dark\"}");
+
+    // Project A: session settings override project settings, with saved usage and title.
+    try write_test_file(
+        io,
+        try paths.project_file(arena, .native, root_a, .local_settings),
+        "{\"model\":\"openai-chatgpt/gpt-5\",\"thinking\":\"medium\"}",
+    );
+    const db_idle = try session_module.db_path(arena, root_a, "s_idle");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db_idle, "s_idle", 1_700_000_000_000);
+        defer writer.close();
+        try writer.db.exec("UPDATE meta SET title = 'Saved chat' WHERE k = 0");
+        try append_test_item(&writer, "s_idle", 1_700_000_001_000, 1, "i1", "hi");
+        try append_test_item(&writer, "s_idle", 1_700_000_002_000, 2, "i2", "hello");
+        var refusal: store.Refusal = .{};
+        try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
+        const row1 =
+            "INSERT INTO agent_message (at, data, ctx_window) VALUES (1700000001000, " ++
+            "'{\"role\":\"assistant\",\"model\":\"anthropic/claude-opus-4-7\"," ++
+            "\"usage\":{\"input\":100,\"output\":40,\"cacheRead\":20,\"cacheWrite\":10," ++
+            "\"costAccounting\":{\"reported\":0.25,\"estimated\":0.05," ++
+            "\"known\":1,\"estimates\":0,\"unknown\":0}}}', 200000)";
+        const row2 =
+            "INSERT INTO agent_message (at, data, ctx_window) VALUES (1700000002000, " ++
+            "'{\"role\":\"assistant\",\"model\":\"anthropic/claude-opus-4-7\"," ++
+            "\"usage\":{\"input\":50,\"output\":25,\"cacheRead\":5,\"cacheWrite\":0," ++
+            "\"costAccounting\":{\"reported\":0.10,\"estimated\":0.02," ++
+            "\"known\":0,\"estimates\":1,\"unknown\":0}}}', 200000)";
+        try writer.db.exec(row1);
+        try writer.db.exec(row2);
+    }
+    const idle_dir = try paths.run_file(arena, .native, root_a, .session, "s_idle");
+    try write_test_file(
+        io,
+        try paths.join(arena, .native, &.{ idle_dir, paths.SETTINGS_FILE }),
+        "{\"model\":\"anthropic/claude-opus-4-7\",\"thinking\":\"high\"}",
+    );
+
+    // Project B (no project/global model): test last-answer model, claude-code default, and unset.
+    const db_last = try session_module.db_path(arena, root_b, "s_last");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db_last, "s_last", 1_700_000_000_000);
+        defer writer.close();
+        var refusal: store.Refusal = .{};
+        try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
+        const last_row =
+            "INSERT INTO agent_message (at, data, ctx_window) VALUES (1700000001000, " ++
+            "'{\"role\":\"assistant\",\"model\":\"openai-chatgpt/gpt-5\"," ++
+            "\"usage\":{\"input\":10,\"output\":5,\"costAccounting\":" ++
+            "{\"reported\":0.01,\"estimated\":0,\"known\":1,\"estimates\":0,\"unknown\":0}}}', " ++
+            "128000)";
+        try writer.db.exec(last_row);
+    }
+    const db_claude = try session_module.db_path(arena, root_b, "s_claude");
+    {
+        var writer = try session_module.Writer.open(
+            gpa,
+            io,
+            db_claude,
+            "s_claude",
+            1_700_000_000_000,
+        );
+        defer writer.close();
+        const backend_sql =
+            "INSERT OR REPLACE INTO setting (key, value, author, at) " ++
+            "VALUES ('backend', '\"claude-code\"', 'local', 1)";
+        try writer.db.exec(backend_sql);
+    }
+    const db_empty = try session_module.db_path(arena, root_b, "s_empty");
+    {
+        var writer = try session_module.Writer.open(
+            gpa,
+            io,
+            db_empty,
+            "s_empty",
+            1_700_000_000_000,
+        );
+        defer writer.close();
+    }
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .settings_file = global_settings,
+        .projects = &.{
+            .{ .id = "pa", .root = root_a },
+            .{ .id = "pb", .root = root_b },
+        },
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [2048]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. Session with settings model, title, last_seq, and saved stats.
+    const r_idle = try send_request(&client, &line, 2, "session/read", "{\"session\":\"s_idle\"}");
+    const idle = try codec.decode(protocol.SessionReadResult, arena, try result_of(r_idle), null);
+    try testing.expectEqualStrings("s_idle", idle.session.id);
+    try testing.expectEqualStrings("Saved chat", idle.session.title);
+    try testing.expectEqual(protocol.SessionStatus.idle, idle.session.status);
+    try testing.expectEqual(@as(i64, 2), idle.session.last_seq);
+    try testing.expect(!idle.session.held);
+    try testing.expectEqual(@as(usize, 2), idle.settings.len);
+    const model_s = find_setting(idle.settings, "model") orelse return error.MissingModel;
+    try testing.expectEqualStrings("\"anthropic/claude-opus-4-7\"", model_s.value.json);
+    const state_s = find_setting(idle.settings, "x-ymir/state") orelse return error.MissingState;
+    try testing.expect(std.mem.find(u8, state_s.value.json, "\"isStreaming\":false") != null);
+    try testing.expect(std.mem.find(u8, state_s.value.json, "\"provider\":\"anthropic\"") != null);
+    try testing.expect(std.mem.find(u8, state_s.value.json, "\"id\":\"claude-opus-4-7\"") != null);
+    try testing.expect(std.mem.find(u8, state_s.value.json, "\"thinkingLevel\":\"high\"") != null);
+    try testing.expect(
+        std.mem.find(u8, state_s.value.json, "\"thinkingSource\":\"session\"") != null,
+    );
+    try testing.expect(std.mem.find(u8, state_s.value.json, "\"contextWindow\":200000") != null);
+    try testing.expectEqual(@as(i64, 150), idle.stats.input);
+    try testing.expectEqual(@as(i64, 65), idle.stats.output);
+    try testing.expectEqual(@as(i64, 25), idle.stats.cache_read);
+    try testing.expectEqual(@as(i64, 10), idle.stats.cache_write);
+    try testing.expectEqual(@as(i64, 250), idle.stats.tokens);
+    try testing.expectApproxEqAbs(@as(f64, 0.35), idle.stats.cost, 1e-9);
+    try testing.expectEqual(@as(?i64, null), idle.stats.context_tokens);
+    try testing.expectEqual(@as(i64, 200_000), idle.stats.context_window);
+    const acct = idle.stats.cost_accounting orelse return error.MissingAccounting;
+    try testing.expectApproxEqAbs(@as(f64, 0.35), acct.reported, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.07), acct.estimated, 1e-9);
+    try testing.expectEqual(@as(i64, 1), acct.known);
+    try testing.expectEqual(@as(i64, 1), acct.estimates);
+    try testing.expectEqual(@as(i64, 0), acct.unknown);
+
+    // 2. Fallback to last assistant model when no model setting exists.
+    const r_last = try send_request(&client, &line, 3, "session/read", "{\"session\":\"s_last\"}");
+    const last = try codec.decode(protocol.SessionReadResult, arena, try result_of(r_last), null);
+    const last_model = find_setting(last.settings, "model") orelse return error.MissingModel;
+    try testing.expectEqualStrings("\"openai-chatgpt/gpt-5\"", last_model.value.json);
+    try testing.expectEqual(@as(i64, 128_000), last.stats.context_window);
+
+    // 3. Fallback to claude-code/default when backend is claude-code and no model is configured.
+    const r_claude = try send_request(
+        &client,
+        &line,
+        4,
+        "session/read",
+        "{\"session\":\"s_claude\"}",
+    );
+    const claude = try codec.decode(
+        protocol.SessionReadResult,
+        arena,
+        try result_of(r_claude),
+        null,
+    );
+    const claude_model = find_setting(claude.settings, "model") orelse return error.MissingModel;
+    try testing.expectEqualStrings("\"claude-code/default\"", claude_model.value.json);
+
+    // 4. Unset model omits settings and cost_accounting.
+    const r_empty = try send_request(
+        &client,
+        &line,
+        5,
+        "session/read",
+        "{\"session\":\"s_empty\"}",
+    );
+    const empty = try codec.decode(
+        protocol.SessionReadResult,
+        arena,
+        try result_of(r_empty),
+        null,
+    );
+    try testing.expectEqual(@as(usize, 0), empty.settings.len);
+    try testing.expectEqual(@as(?protocol.CostAccounting, null), empty.stats.cost_accounting);
+
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+}
+
+test "host: settings/read merges session layers without starting a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("idle settings/read test cleanup: {t}", .{err});
+
+    const root_raw = try paths.join(arena, .native, &.{ base, "p" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    const global_settings = try paths.join(arena, .native, &.{ base, "global.json" });
+    try std.Io.Dir.cwd().createDirPath(io, root_raw);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+    const root = try paths.real_path(arena, io, root_raw);
+
+    try write_test_file(io, global_settings, "{\"theme\":\"tokyo_moon\",\"model\":\"global/m\"}");
+    try write_test_file(
+        io,
+        try paths.project_file(arena, .native, root, .local_settings),
+        "{\"model\":\"project/m\",\"thinking\":\"medium\"}",
+    );
+
+    const db = try session_module.db_path(arena, root, "s_set");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db, "s_set", 1);
+        writer.close();
+    }
+    const s_dir = try paths.run_file(arena, .native, root, .session, "s_set");
+    try write_test_file(
+        io,
+        try paths.join(arena, .native, &.{ s_dir, paths.SETTINGS_FILE }),
+        "{\"model\":\"session/m\",\"thinking\":\"high\",\"theme\":\"invalid_theme\"}",
+    );
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .settings_file = global_settings,
+        .invocation_root = root,
+        .projects = &.{.{ .id = "p", .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [2048]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. Merged read (no scope, no keys): verifies precedence, chain, and untrusted refusal.
+    const r_all = try send_request(&client, &line, 2, "settings/read", "{\"session\":\"s_set\"}");
+    const all = try codec.decode(protocol.SettingsReadResult, arena, try result_of(r_all), null);
+    const m = find_setting(all.settings, "model") orelse return error.MissingModel;
+    try testing.expectEqualStrings("\"session/m\"", m.value.json);
+    try testing.expectEqual(protocol.SettingLayer.session, m.scope);
+    try testing.expectEqual(@as(usize, 3), m.chain.len);
+    const th = find_setting(all.settings, "thinking") orelse return error.MissingThinking;
+    try testing.expectEqualStrings("\"high\"", th.value.json);
+    try testing.expectEqual(protocol.SettingLayer.session, th.scope);
+    const theme = find_setting(all.settings, "theme") orelse return error.MissingTheme;
+    try testing.expectEqualStrings("\"tokyo_moon\"", theme.value.json);
+    try testing.expectEqual(protocol.SettingLayer.global, theme.scope);
+    var saw_refused = false;
+    for (theme.chain) |entry| {
+        if (entry.scope == .session and entry.refused) saw_refused = true;
+    }
+    try testing.expect(saw_refused);
+
+    // 2. Keys filter on merged read.
+    const r_keys = try send_request(
+        &client,
+        &line,
+        3,
+        "settings/read",
+        "{\"session\":\"s_set\",\"keys\":[\"model\",\"thinking\"]}",
+    );
+    const keyed = try codec.decode(protocol.SettingsReadResult, arena, try result_of(r_keys), null);
+    try testing.expectEqual(@as(usize, 2), keyed.settings.len);
+    try testing.expect(find_setting(keyed.settings, "model") != null);
+    try testing.expect(find_setting(keyed.settings, "thinking") != null);
+
+    // 3. Explicit scope=session returns raw session layer entries sorted without chain.
+    const r_sess = try send_request(
+        &client,
+        &line,
+        4,
+        "settings/read",
+        "{\"session\":\"s_set\",\"scope\":\"session\"}",
+    );
+    const sess = try codec.decode(protocol.SettingsReadResult, arena, try result_of(r_sess), null);
+    try testing.expectEqual(@as(usize, 3), sess.settings.len);
+    try testing.expectEqualStrings("model", sess.settings[0].key);
+    try testing.expectEqualStrings("\"session/m\"", sess.settings[0].value.json);
+    try testing.expectEqual(protocol.SettingLayer.session, sess.settings[0].scope);
+    try testing.expectEqual(@as(usize, 0), sess.settings[0].chain.len);
+    try testing.expectEqualStrings("theme", sess.settings[1].key);
+    try testing.expectEqualStrings("thinking", sess.settings[2].key);
+
+    // 4. Explicit scope=project + keys filter.
+    const r_proj = try send_request(
+        &client,
+        &line,
+        5,
+        "settings/read",
+        "{\"session\":\"s_set\",\"scope\":\"project\",\"keys\":[\"model\"]}",
+    );
+    const proj = try codec.decode(protocol.SettingsReadResult, arena, try result_of(r_proj), null);
+    try testing.expectEqual(@as(usize, 1), proj.settings.len);
+    try testing.expectEqualStrings("\"project/m\"", proj.settings[0].value.json);
+    try testing.expectEqual(protocol.SettingLayer.project, proj.settings[0].scope);
+
+    // 5. Explicit scope=default.
+    const r_def = try send_request(
+        &client,
+        &line,
+        6,
+        "settings/read",
+        "{\"session\":\"s_set\",\"scope\":\"default\",\"keys\":[\"thinking\"]}",
+    );
+    const def = try codec.decode(protocol.SettingsReadResult, arena, try result_of(r_def), null);
+    try testing.expectEqual(@as(usize, 1), def.settings.len);
+    try testing.expectEqual(protocol.SettingLayer.default, def.settings[0].scope);
+
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+}
+
+test "host: session/items serves idle regular session pages without starting a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("idle session/items test cleanup: {t}", .{err});
+
+    const root = try paths.join(arena, .native, &.{ base, "p" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    const db = try session_module.db_path(arena, root, "s_items");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db, "s_items", 1);
+        defer writer.close();
+        var item_id: [16]u8 = undefined;
+        var msg_buf: [32]u8 = undefined;
+        for (1..13) |n| {
+            const id = try std.mem.print(&item_id, "m{d}", .{n});
+            const msg = try std.mem.print(&msg_buf, "Msg {d}", .{n});
+            try append_test_item(
+                &writer,
+                "s_items",
+                1000 + @as(i64, @intCast(n)),
+                @intCast(n),
+                id,
+                msg,
+            );
+        }
+    }
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = "p", .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [2048]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // Page 1: newest 5 items (Msg 8..12).
+    const p1 = try send_request(
+        &client,
+        &line,
+        2,
+        "session/items",
+        "{\"session\":\"s_items\",\"limit\":5}",
+    );
+    try testing.expect(std.mem.find(u8, p1, "\"Msg 12\"") != null);
+    try testing.expect(std.mem.find(u8, p1, "\"Msg 8\"") != null);
+    try testing.expect(std.mem.find(u8, p1, "\"Msg 7\"") == null);
+    try testing.expect(std.mem.find(u8, p1, "\"next\":\"8\"") != null);
+
+    // Page 2: older 5 items before seq 8 (Msg 3..7).
+    const p2 = try send_request(
+        &client,
+        &line,
+        3,
+        "session/items",
+        "{\"session\":\"s_items\",\"before\":\"8\",\"limit\":5}",
+    );
+    try testing.expect(std.mem.find(u8, p2, "\"Msg 7\"") != null);
+    try testing.expect(std.mem.find(u8, p2, "\"Msg 3\"") != null);
+    try testing.expect(std.mem.find(u8, p2, "\"Msg 2\"") == null);
+    try testing.expect(std.mem.find(u8, p2, "\"next\":\"3\"") != null);
+
+    // Page 3: remaining 2 items before seq 3 (Msg 1..2), no next cursor.
+    const p3 = try send_request(
+        &client,
+        &line,
+        4,
+        "session/items",
+        "{\"session\":\"s_items\",\"before\":\"3\",\"limit\":5}",
+    );
+    try testing.expect(std.mem.find(u8, p3, "\"Msg 1\"") != null);
+    try testing.expect(std.mem.find(u8, p3, "\"Msg 2\"") != null);
+    try testing.expect(std.mem.find(u8, p3, "\"next\"") == null);
+
+    // Invalid bounds rejected without starting a runner.
+    const bad_limit = try send_request(
+        &client,
+        &line,
+        5,
+        "session/items",
+        "{\"session\":\"s_items\",\"limit\":0}",
+    );
+    try testing.expect(std.mem.find(u8, bad_limit, "\"invalid_params\"") != null);
+    const bad_before = try send_request(
+        &client,
+        &line,
+        6,
+        "session/items",
+        "{\"session\":\"s_items\",\"before\":\"0\"}",
+    );
+    try testing.expect(std.mem.find(u8, bad_before, "\"invalid_params\"") != null);
+
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+}
+
+test "host: read methods reply while runner launches and forward once ready" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("launching read test cleanup: {t}", .{err});
+
+    const root = try paths.join(arena, .native, &.{ base, "p" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    const db = try session_module.db_path(arena, root, "s_launch");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db, "s_launch", 1_700_000_000_000);
+        defer writer.close();
+        try writer.db.exec("UPDATE meta SET title = 'Launching chat' WHERE k = 0");
+        try append_test_item(&writer, "s_launch", 1_700_000_001_000, 1, "m1", "Persisted msg");
+    }
+    const s_dir = try paths.run_file(arena, .native, root, .session, "s_launch");
+    try write_test_file(
+        io,
+        try paths.join(arena, .native, &.{ s_dir, paths.SETTINGS_FILE }),
+        "{\"model\":\"anthropic/claude-opus-4-7\"}",
+    );
+
+    var starter: ManualReadyStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = "p", .root = root }},
+        .starter = .{ .context = &starter, .vtable = &.{ .start = ManualReadyStarter.start } },
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        starter.release.set(io);
+        host.request_stop();
+        thread.join();
+        host.fd_module.close(starter.runner_fd.load(.acquire));
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var c1: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(c1.fd);
+    var c2: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(c2.fd);
+    var line: [2048]u8 = undefined;
+    _ = try send_request(&c1, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try c1.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try send_request(&c2, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try c2.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // Start a runner launch for the existing persisted session (!creates_db).
+    try write_request(&c1, &line, 2, "session/stats", "{\"session\":\"s_launch\"}");
+    try starter.entered.waitTimeout(io, seconds(5));
+
+    // Stage A: runner state is `.launching` (!creates_db). All 3 reads must answer immediately.
+    const r_read_a = try send_request(&c2, &line, 10, "session/read", "{\"session\":\"s_launch\"}");
+    try testing.expect(std.mem.find(u8, r_read_a, "\"Launching chat\"") != null);
+    try testing.expect(std.mem.find(u8, r_read_a, "\"anthropic/claude-opus-4-7\"") != null);
+    const r_set_a = try send_request(&c2, &line, 11, "settings/read", "{\"session\":\"s_launch\"}");
+    try testing.expect(std.mem.find(u8, r_set_a, "\"anthropic/claude-opus-4-7\"") != null);
+    const r_items_a = try send_request(
+        &c2,
+        &line,
+        12,
+        "session/items",
+        "{\"session\":\"s_launch\"}",
+    );
+    try testing.expect(std.mem.find(u8, r_items_a, "\"Persisted msg\"") != null);
+
+    // Release starter: runner transitions to `.live` with `ready == false` (no runner/ready).
+    starter.release.set(io);
+    var runner_fd: c.fd_t = host.FD_NONE;
+    for (0..200) |_| {
+        runner_fd = starter.runner_fd.load(.acquire);
+        if (runner_fd >= 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(runner_fd >= 0);
+    // Give the host loop a brief beat to finish_launch into `.live` with `ready == false`.
+    try io.sleep(.fromMilliseconds(30), .awake);
+
+    // Stage B: `.live` and `!ready` (!creates_db); all 3 reads still answer immediately.
+    const r_read_b = try send_request(&c2, &line, 20, "session/read", "{\"session\":\"s_launch\"}");
+    try testing.expect(std.mem.find(u8, r_read_b, "\"Launching chat\"") != null);
+    const r_set_b = try send_request(&c2, &line, 21, "settings/read", "{\"session\":\"s_launch\"}");
+    try testing.expect(std.mem.find(u8, r_set_b, "\"anthropic/claude-opus-4-7\"") != null);
+    const r_items_b = try send_request(
+        &c2,
+        &line,
+        22,
+        "session/items",
+        "{\"session\":\"s_launch\"}",
+    );
+    try testing.expect(std.mem.find(u8, r_items_b, "\"Persisted msg\"") != null);
+
+    // Stage C: runner sends `runner/ready` -> becomes authoritative and receives forwarded reads.
+    var runner: LineIn = .{ .fd = runner_fd };
+    try runner.send("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
+        "{\"session\":\"s_launch\",\"last_seq\":1}}\n");
+    const stats_fwd = try runner.expect("\"method\":\"session/stats\"");
+    const stats_id_start = (std.mem.find(u8, stats_fwd, "\"id\":") orelse return error.NoId) + 5;
+    var stats_id_end = stats_id_start;
+    while (stats_id_end < stats_fwd.len and stats_fwd[stats_id_end] >= '0' and
+        stats_fwd[stats_id_end] <= '9') stats_id_end += 1;
+    var reply_buf: [256]u8 = undefined;
+    try runner.send(try std.mem.print(
+        &reply_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"live\":true}}}}\n",
+        .{stats_fwd[stats_id_start..stats_id_end]},
+    ));
+    _ = try c1.expect("\"id\":2,");
+
+    // Live ready runner now receives forwarded session/read, settings/read, and session/items.
+    const methods_to_check = [_]struct { id: u32, name: []const u8, marker: []const u8 }{
+        .{ .id = 30, .name = "session/read", .marker = "from_live_read" },
+        .{ .id = 31, .name = "settings/read", .marker = "from_live_settings" },
+        .{ .id = 32, .name = "session/items", .marker = "from_live_items" },
+    };
+    for (methods_to_check) |m| {
+        try write_request(&c2, &line, m.id, m.name, "{\"session\":\"s_launch\"}");
+        var needle_buf: [64]u8 = undefined;
+        const method_pat = try std.mem.print(&needle_buf, "\"method\":\"{s}\"", .{m.name});
+        const fwd = try runner.expect(method_pat);
+        const id_start = (std.mem.find(u8, fwd, "\"id\":") orelse return error.NoId) + 5;
+        var id_end = id_start;
+        while (id_end < fwd.len and fwd[id_end] >= '0' and fwd[id_end] <= '9') id_end += 1;
+        try runner.send(try std.mem.print(
+            &reply_buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"{s}\":true}}}}\n",
+            .{ fwd[id_start..id_end], m.marker },
+        ));
+        const got = try c2.expect(try std.mem.print(&needle_buf, "\"id\":{d},", .{m.id}));
+        try testing.expect(std.mem.find(u8, got, m.marker) != null);
+    }
+    try testing.expectEqual(@as(u32, 1), starter.starts.load(.acquire));
+}
+
+test "host: unknown or wrong-project session returns not_found without starting a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("not_found read test cleanup: {t}", .{err});
+
+    const root_a = try paths.join(arena, .native, &.{ base, "pa" });
+    const root_b = try paths.join(arena, .native, &.{ base, "pb" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    try std.Io.Dir.cwd().createDirPath(io, root_a);
+    try std.Io.Dir.cwd().createDirPath(io, root_b);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    const db = try session_module.db_path(arena, root_a, "s_known");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db, "s_known", 1);
+        writer.close();
+    }
+    const run_db = try session_module.run_db_path(arena, root_a, "yw_run_only");
+    {
+        var writer = try session_module.Writer.open(gpa, io, run_db, "yw_run_only", 1);
+        defer writer.close();
+        try append_test_item(&writer, "yw_run_only", 1001, 1, "r1", "Run item");
+    }
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{
+            .{ .id = "pa", .root = root_a },
+            .{ .id = "pb", .root = root_b },
+        },
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [2048]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. Missing session returns not_found for all 3 methods.
+    const missing_methods = [_][]const u8{ "session/read", "settings/read", "session/items" };
+    for (missing_methods, 2..) |method_name, req_id| {
+        const reply = try send_request(
+            &client,
+            &line,
+            @intCast(req_id),
+            method_name,
+            "{\"session\":\"s_missing\"}",
+        );
+        try testing.expect(std.mem.find(u8, reply, "\"not_found\"") != null);
+    }
+
+    // 2. Existing session with mismatched project hint returns not_found for all 3 methods.
+    for (missing_methods, 10..) |method_name, req_id| {
+        const reply = try send_request(
+            &client,
+            &line,
+            @intCast(req_id),
+            method_name,
+            "{\"session\":\"s_known\",\"project\":\"pb\"}",
+        );
+        try testing.expect(std.mem.find(u8, reply, "\"not_found\"") != null);
+    }
+
+    // 3. Worker run folder: session/read & settings/read return not_found; items succeeds.
+    const run_read = try send_request(
+        &client,
+        &line,
+        20,
+        "session/read",
+        "{\"session\":\"yw_run_only\"}",
+    );
+    try testing.expect(std.mem.find(u8, run_read, "\"not_found\"") != null);
+    const run_settings = try send_request(
+        &client,
+        &line,
+        21,
+        "settings/read",
+        "{\"session\":\"yw_run_only\"}",
+    );
+    try testing.expect(std.mem.find(u8, run_settings, "\"not_found\"") != null);
+    const run_items = try send_request(
+        &client,
+        &line,
+        22,
+        "session/items",
+        "{\"session\":\"yw_run_only\"}",
+    );
+    try testing.expect(std.mem.find(u8, run_items, "\"Run item\"") != null);
+
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 }

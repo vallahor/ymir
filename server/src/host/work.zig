@@ -231,15 +231,18 @@ const ItemsReply = struct {
     pub const omit_empty = .{"items"};
 };
 
-/// `session/items` for a worker run folder: no runner owns a run folder, so the host reads
-/// the page from the run's read-only database using the same bounds and errors as a runner.
-pub fn serve_run_items(
+pub const ItemsSource = enum { session, run };
+
+/// `session/items` for a session or worker run without a live ready runner: the host reads
+/// the page from the read-only database using the same bounds and errors as a runner.
+pub fn serve_items(
     h: *Host,
     ref: Ref,
     id: []const u8,
     raw_params: []const u8,
     project_index: u32,
-    run_id: []const u8,
+    session_id: []const u8,
+    source: ItemsSource,
 ) void {
     const arena = h.arena.allocator();
     const params = codec.decode(protocol.ItemsParams, arena, raw_params, null) catch {
@@ -259,7 +262,10 @@ pub fn serve_run_items(
         return host.reply_error(h, ref, id, .invalid_params, "limit: 1 to 200");
     }
     const root = h.projects.items[project_index].root;
-    const db_path = session_module.run_db_path(arena, root, run_id) catch {
+    const db_path = switch (source) {
+        .session => session_module.db_path(arena, root, session_id),
+        .run => session_module.run_db_path(arena, root, session_id),
+    } catch {
         return host.reply_error(h, ref, id, .internal, "out of memory");
     };
     var refusal: store.Refusal = .{};

@@ -83,7 +83,7 @@ fn read_retention_days(h: *host.Host, root: []const u8) !u32 {
     return layers.retention_days(arena, &loaded.stack);
 }
 
-fn settings_files(h: *host.Host, root: []const u8) !files.Files {
+pub fn settings_files(h: *host.Host, root: []const u8) host.paths.Error!files.Files {
     const arena = h.arena.allocator();
     return .{
         .global = if (h.config.settings_file.len == 0) null else h.config.settings_file,
@@ -176,7 +176,7 @@ fn setting_value(arena: std.mem.Allocator, merged: *const layers.Value) !protoco
     };
 }
 
-fn setting_layer(layer: table.Layer) protocol.SettingLayer {
+pub fn setting_layer(layer: table.Layer) protocol.SettingLayer {
     return switch (layer) {
         .default => .default,
         .global => .global,
@@ -278,7 +278,7 @@ fn setting_text(arena: std.mem.Allocator, key: WriteKey, text: []const u8) !?[]c
     return compact;
 }
 
-fn env_model(worker_env: []const []const u8) ?[]const u8 {
+pub fn env_model(worker_env: []const []const u8) ?[]const u8 {
     const prefix = "YMIR_MODEL=";
     for (worker_env) |entry| {
         if (!std.mem.startsWith(u8, entry, prefix)) continue;

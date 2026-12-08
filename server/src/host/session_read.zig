@@ -1,0 +1,518 @@
+//! Direct host-side reads for persisted sessions when no live ready runner owns them.
+//! Serves `session/read` and session-scoped `settings/read` from the read-only session SQLite
+//! database and settings files without spawning a cold runner.
+
+const std = @import("std");
+const host = @import("host.zig");
+const project_settings = @import("project_settings.zig");
+const codec = @import("../wire/codec.zig");
+const protocol = @import("../wire/protocol.zig");
+const files = @import("../settings/files.zig");
+const layers = @import("../settings/layers.zig");
+const table = @import("../settings/table.zig");
+const trust = @import("../settings/trust.zig");
+const session_module = @import("../session/session.zig");
+const store = @import("../store/store.zig");
+const sqlite = @import("../store/sqlite.zig");
+const MessageLog = @import("../runner/message_log.zig");
+const oracle_seed = @import("../runner/oracle_seed.zig");
+const claude_module = @import("../runner/claude.zig");
+
+const BACKEND_KEY = "backend";
+
+pub fn serve_read(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+    held_by_host: bool,
+) void {
+    read_session(h, ref, id, raw, project_index, session, held_by_host) catch
+        host.reply_error(h, ref, id, .internal, "session read failed");
+}
+
+pub fn serve_settings(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+) void {
+    read_settings(h, ref, id, raw, project_index, session) catch
+        host.reply_error(h, ref, id, .internal, "session settings failed");
+}
+
+const SessionTrust = struct {
+    answer: trust.Answer,
+    invocation_root: ?[]const u8 = null,
+};
+
+fn session_trust(h: *host.Host, arena: std.mem.Allocator, root: []const u8) !SessionTrust {
+    if (h.config.invocation_root) |grant_root| {
+        if (host.runners.matching_root(h, root, root, grant_root)) |matched| {
+            return .{
+                .answer = .{ .trusted = true, .root = matched, .hosts = null },
+                .invocation_root = matched,
+            };
+        }
+    }
+    if (h.config.state_root.len == 0) {
+        return .{ .answer = .{ .trusted = false, .root = root, .hosts = &.{} } };
+    }
+    const answer = try trust.effective(
+        arena,
+        h.io,
+        h.config.state_root,
+        h.config.home,
+        root,
+        h.config.trust_roots,
+    );
+    return .{ .answer = answer };
+}
+
+fn session_settings_files(
+    h: *host.Host,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    session: []const u8,
+) !files.Files {
+    var out = try project_settings.settings_files(h, root);
+    const folder = try host.paths.run_file(arena, .native, root, .session, session);
+    out.session = try host.paths.join(arena, .native, &.{ folder, host.paths.SETTINGS_FILE });
+    return out;
+}
+
+fn read_settings(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+) !void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.SettingsReadParams, arena, raw, null) catch
+        return host.reply_error(h, ref, id, .invalid_params, "invalid settings/read params");
+    const root = h.projects.items[project_index].root;
+    const file_paths = try session_settings_files(h, arena, root, session);
+    const resolved_trust = try session_trust(h, arena, root);
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths, resolved_trust.answer.tree());
+    var out: std.ArrayList(protocol.SettingValue) = .empty;
+    if (params.scope) |scope| {
+        var members: std.ArrayList(layers.Member) = .empty;
+        if (scope == .default) {
+            for (table.SETTINGS) |setting| {
+                if (setting.default.len > 0) try members.append(
+                    arena,
+                    .{ .key = setting.name, .value = setting.default },
+                );
+            }
+        } else {
+            const layer: table.Layer = switch (scope) {
+                .default => unreachable,
+                .global => .global,
+                .project_shared => .project_shared,
+                .project => .project,
+                .session => .session,
+            };
+            try members.appendSlice(arena, loaded.stack.get(layer).members);
+        }
+        std.mem.sort(layers.Member, members.items, {}, struct {
+            fn less(_: void, a: layers.Member, b: layers.Member) bool {
+                return std.mem.order(u8, a.key, b.key) == .lt;
+            }
+        }.less);
+        for (members.items) |member| {
+            if (!wanted(params.keys, member.key)) continue;
+            if (std.meta.stringToEnum(table.CreateKey, member.key) != null) continue;
+            try out.append(
+                arena,
+                .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },
+            );
+        }
+    } else {
+        const values = try layers.merge_all(arena, &loaded.stack);
+        for (values) |value| {
+            if (!wanted(params.keys, value.key)) continue;
+            var chain: std.ArrayList(protocol.SettingLayerValue) = .empty;
+            for (std.enums.values(table.Layer)) |layer| {
+                const text = value.chain.get(layer) orelse continue;
+                try chain.append(arena, .{
+                    .scope = project_settings.setting_layer(layer),
+                    .value = .{ .json = text },
+                    .refused = value.refused.contains(layer),
+                });
+            }
+            if (value.value == null and chain.items.len == 0) continue;
+            try out.append(arena, .{
+                .key = value.key,
+                .value = .{ .json = value.value orelse "" },
+                .scope = project_settings.setting_layer(value.from),
+                .chain = chain.items,
+            });
+        }
+    }
+    var writer: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&writer.writer, protocol.SettingsReadResult{ .settings = out.items });
+    host.reply_raw(h, ref, id, .result, writer.written());
+}
+
+fn wanted(keys: []const []const u8, key: []const u8) bool {
+    if (keys.len == 0) return true;
+    for (keys) |name| {
+        if (std.mem.eql(u8, name, key)) return true;
+    }
+    return false;
+}
+
+const SessionMeta = struct {
+    created_ms: i64 = 0,
+    title: []const u8 = "",
+    last_seq: i64 = 0,
+};
+
+fn read_meta(arena: std.mem.Allocator, db: sqlite.Db) !SessionMeta {
+    var out: SessionMeta = .{};
+    {
+        var stmt = try db.prepare("SELECT created, title FROM meta WHERE k = 0");
+        defer stmt.finalize();
+        if (try stmt.step()) {
+            out.created_ms = stmt.column_int(0);
+            out.title = try arena.dupe(u8, stmt.column_text(1));
+        }
+    }
+    {
+        var stmt = try db.prepare("SELECT COALESCE(MAX(seq), 0) FROM event");
+        defer stmt.finalize();
+        if (try stmt.step()) out.last_seq = stmt.column_int(0);
+    }
+    return out;
+}
+
+fn read_backend(arena: std.mem.Allocator, db: sqlite.Db) !claude_module.Backend {
+    var stmt = db.prepare("SELECT value FROM setting WHERE key = ?") catch return .ymir;
+    defer stmt.finalize();
+    stmt.bind_text(1, BACKEND_KEY) catch return .ymir;
+    if (!(stmt.step() catch return .ymir)) return .ymir;
+    const raw = try arena.dupe(u8, stmt.column_text(0));
+    const plain = layers.plain_string(raw) orelse return .ymir;
+    return claude_module.backend_of(plain) catch .ymir;
+}
+
+fn read_oracle_report(arena: std.mem.Allocator, db: sqlite.Db) error{OutOfMemory}!?[]const u8 {
+    const setting = (oracle_seed.setting_of(arena, db) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable => return null,
+    }) orelse return null;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&out.writer, setting) catch return error.OutOfMemory;
+    return out.written();
+}
+
+const LastAnswer = struct {
+    model: []const u8 = "",
+    context_window: i64 = 0,
+};
+
+fn has_agent_message_table(db: sqlite.Db) bool {
+    var stmt = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_message'",
+    ) catch return false;
+    defer stmt.finalize();
+    return stmt.step() catch false;
+}
+
+fn read_last_answer(arena: std.mem.Allocator, db: sqlite.Db) !LastAnswer {
+    if (!has_agent_message_table(db)) return .{};
+    var stmt = db.prepare(
+        \\SELECT json_extract(data, '$.model'), ctx_window FROM agent_message
+        \\WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') = 'assistant'
+        \\  AND json_type(data, '$.model') = 'text' ELSE 0 END
+        \\ORDER BY n DESC LIMIT 1
+    ) catch return .{};
+    defer stmt.finalize();
+    if (!(stmt.step() catch return .{})) return .{};
+    return .{
+        .model = try arena.dupe(u8, stmt.column_text(0)),
+        .context_window = @max(0, stmt.column_int(1)),
+    };
+}
+
+const ResolvedModel = struct {
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    context_window: i64 = 0,
+};
+
+fn resolve_model(
+    arena: std.mem.Allocator,
+    stack: *const layers.Stack,
+    worker_env: []const []const u8,
+    last: LastAnswer,
+    backend: claude_module.Backend,
+) !ResolvedModel {
+    const merged = try layers.merge(arena, stack, "model");
+    const from_settings = if (merged.value) |text| layers.plain_string(text) else null;
+    const chosen: []const u8 = blk: {
+        if (from_settings) |text| if (text.len > 0) break :blk text;
+        if (project_settings.env_model(worker_env)) |text| break :blk text;
+        if (last.model.len > 0) break :blk last.model;
+        break :blk "";
+    };
+    if (chosen.len > 0) {
+        if (std.mem.findScalar(u8, chosen, '/')) |slash| {
+            if (slash > 0 and slash + 1 < chosen.len) {
+                const window = if (last.context_window > 0 and std.mem.eql(u8, last.model, chosen))
+                    last.context_window
+                else
+                    0;
+                return .{
+                    .provider = chosen[0..slash],
+                    .model = chosen[slash + 1 ..],
+                    .context_window = window,
+                };
+            }
+        }
+        return .{};
+    }
+    if (backend == .@"claude-code") {
+        return .{
+            .provider = claude_module.PROVIDER,
+            .model = claude_module.DEFAULT_MODEL,
+        };
+    }
+    return .{};
+}
+
+fn pending_hosts(
+    arena: std.mem.Allocator,
+    loaded: *const files.Loaded,
+    answer: trust.Answer,
+) ![]const []const u8 {
+    const text = loaded.raw.values.get(.project_shared).get("net_allow") orelse return &.{};
+    const hosts = std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const read = hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
+    if (!answer.trusted) return read;
+    const accepted = answer.hosts orelse return &.{};
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (read) |name| {
+        for (accepted) |known| {
+            if (std.mem.eql(u8, known, name)) break;
+        } else try pending.append(arena, name);
+    }
+    return pending.items;
+}
+
+fn model_settings(
+    arena: std.mem.Allocator,
+    session: []const u8,
+    root: []const u8,
+    resolved: ResolvedModel,
+    loaded: *const files.Loaded,
+    resolved_trust: SessionTrust,
+    oracle_report: ?[]const u8,
+) !struct { model: []const u8, state: []const u8 } {
+    var model_buf: std.Io.Writer.Allocating = .init(arena);
+    const full = try arena.print("{s}/{s}", .{ resolved.provider, resolved.model });
+    try codec.write_string(&model_buf.writer, full);
+
+    var state_buf: std.Io.Writer.Allocating = .init(arena);
+    const w = &state_buf.writer;
+    try w.writeAll("{\"continuation\":{\"accepted\":true,\"cause\":\"None\",\"first\":0,\"genera" ++
+        "tion\":1,\"last\":0,\"plan\":0,\"remaining\":0,\"state\":\"Disabled\",\"text\":\"Contin" ++
+        "uation: Disabled, cause None, plan 0, steps 0\u{2013}0, remaining 0, generation 1\"}");
+    try w.print(",\"display_description\":\"\",\"display_title\":\"\",\"isStreaming\":false," ++
+        "\"model\":{{\"contextWindow\":{d},\"id\":", .{resolved.context_window});
+    try codec.write_string(w, resolved.model);
+    try w.writeAll(",\"name\":");
+    try codec.write_string(w, resolved.model);
+    try w.writeAll(",\"provider\":");
+    try codec.write_string(w, resolved.provider);
+    try w.writeAll("},\"oracleImport\":");
+    if (oracle_report) |report|
+        try w.writeAll(report)
+    else
+        try codec.encode(w, oracle_seed.Import{});
+    try w.writeAll(",\"sessionFile\":");
+    try codec.write_string(w, session);
+    try w.writeAll(",\"sessionId\":");
+    try codec.write_string(w, session);
+    const thinking = layers.thinking_in_force(&loaded.stack, null);
+    try w.print(
+        ",\"thinkingLevel\":\"{t}\",\"thinkingSource\":\"{t}\",\"workspaceTrust\":{{\"root\":",
+        .{ thinking.level, thinking.source },
+    );
+    const trust_root: []const u8 = if (!resolved_trust.answer.trusted)
+        (if (resolved_trust.answer.root.len > 0) resolved_trust.answer.root else root)
+    else
+        (resolved_trust.invocation_root orelse "");
+    try codec.write_string(w, trust_root);
+    try w.print(",\"trusted\":{}", .{resolved_trust.answer.trusted});
+    const pending = try pending_hosts(arena, loaded, resolved_trust.answer);
+    if (pending.len > 0) {
+        try w.writeAll(",\"x-ymir/hosts_pending\":");
+        try codec.encode(w, pending);
+    }
+    try w.writeAll("}}");
+    return .{ .model = model_buf.written(), .state = state_buf.written() };
+}
+
+fn accounting_read(of: protocol.CostAccounting) protocol.CostAccounting {
+    const counts_valid = of.known >= 0 and of.estimates >= 0 and of.unknown >= 0 and
+        of.known +| of.estimates +| of.unknown > 0;
+    const amounts_valid = of.reported >= 0 and std.math.isFinite(of.reported) and
+        of.estimated >= 0 and std.math.isFinite(of.estimated);
+    if (counts_valid and amounts_valid) return of;
+    return .{
+        .reported = 0,
+        .estimated = 0,
+        .known = 0,
+        .estimates = 0,
+        .unknown = 1,
+        .input_usd = 0,
+        .output_usd = 0,
+        .cache_read_usd = 0,
+        .cache_write_usd = 0,
+    };
+}
+
+fn read_session(
+    h: *host.Host,
+    ref: host.Ref,
+    id: []const u8,
+    raw: []const u8,
+    project_index: u32,
+    session: []const u8,
+    held_by_host: bool,
+) !void {
+    const arena = h.arena.allocator();
+    _ = codec.decode(protocol.SessionParams, arena, raw, null) catch
+        return host.reply_error(h, ref, id, .invalid_params, "invalid session/read params");
+    const root = h.projects.items[project_index].root;
+    const db_path = try session_module.db_path(arena, root, session);
+    var refusal: store.Refusal = .{};
+    var db = store.open(.session, db_path, .read_only, &refusal) catch
+        return host.reply_error(h, ref, id, .internal, "the session did not read");
+    defer db.close();
+
+    const meta = try read_meta(arena, db);
+    const backend = try read_backend(arena, db);
+    const oracle_report = try read_oracle_report(arena, db);
+    const last_answer = try read_last_answer(arena, db);
+    const saved_usage: MessageLog.SavedUsage = if (backend == .ymir)
+        MessageLog.restore_usage(h.gpa, db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{},
+        }
+    else
+        .{};
+
+    const file_paths = try session_settings_files(h, arena, root, session);
+    const resolved_trust = try session_trust(h, arena, root);
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths, resolved_trust.answer.tree());
+    const resolved = try resolve_model(
+        arena,
+        &loaded.stack,
+        h.config.worker_env,
+        last_answer,
+        backend,
+    );
+
+    var settings_out: [2]protocol.SettingValue = undefined;
+    var setting_count: usize = 0;
+    if (resolved.model.len > 0) {
+        const values = try model_settings(
+            arena,
+            session,
+            root,
+            resolved,
+            &loaded,
+            resolved_trust,
+            oracle_report,
+        );
+        settings_out[0] = .{
+            .key = "model",
+            .value = .{ .json = values.model },
+            .scope = .session,
+        };
+        settings_out[1] = .{
+            .key = "x-ymir/state",
+            .value = .{ .json = values.state },
+            .scope = .session,
+        };
+        setting_count = 2;
+    }
+
+    var held = held_by_host;
+    var held_outside = false;
+    var lock_state: ?protocol.SessionLockState = if (held_by_host) .held else null;
+    if (!held_by_host) {
+        const is_busy = session_module.lock.probe_busy(arena, h.io, db_path) catch false;
+        if (is_busy) {
+            held = true;
+            held_outside = true;
+            lock_state = .held_outside;
+        }
+    }
+
+    var time_buffer: [24]u8 = undefined;
+    const session_info: protocol.Session = .{
+        .id = session,
+        .project = root,
+        .title = meta.title,
+        .created_at = session_module.rfc3339_ms(&time_buffer, meta.created_ms),
+        .status = .idle,
+        .settings_rev = 0,
+        .last_seq = meta.last_seq,
+        .held = held,
+        .held_outside = held_outside,
+        .lock = lock_state,
+    };
+
+    const input = saved_usage.input;
+    const output = saved_usage.output;
+    const cache_read = saved_usage.cache_read;
+    const cache_write = saved_usage.cache_write;
+    var session_stats: protocol.SessionStats = .{
+        .tokens = input +| output +| cache_read +| cache_write,
+        .cost = saved_usage.cost.reported,
+        .context_tokens = null,
+        .context_window = resolved.context_window,
+        .input = input,
+        .output = output,
+        .cache_read = cache_read,
+        .cache_write = cache_write,
+    };
+    if (saved_usage.has_answers) {
+        session_stats.cost_accounting = accounting_read(.{
+            .reported = saved_usage.cost.reported,
+            .estimated = saved_usage.cost.estimated,
+            .known = saved_usage.cost.known,
+            .estimates = saved_usage.cost.estimates,
+            .unknown = saved_usage.cost.unknown,
+            .input_usd = 0,
+            .output_usd = 0,
+            .cache_read_usd = 0,
+            .cache_write_usd = 0,
+        });
+    }
+
+    var writer: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&writer.writer, protocol.SessionReadResult{
+        .session = session_info,
+        .settings = settings_out[0..setting_count],
+        .stats = session_stats,
+    });
+    host.reply_raw(h, ref, id, .result, writer.written());
+}

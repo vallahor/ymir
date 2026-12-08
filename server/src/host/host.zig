@@ -45,6 +45,7 @@ pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
 const plans = @import("plans.zig");
 const project_settings = @import("project_settings.zig");
+const session_read = @import("session_read.zig");
 pub const model_catalog = @import("model_catalog.zig");
 pub const provider_settings = @import("provider_settings.zig");
 pub const pool_settings = @import("pool_settings.zig");
@@ -1325,12 +1326,42 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         return;
     };
     if (runners.launching(h, session)) |slot| {
-        // A snapshot is a read of the admitted project's DB, not of the runner's pipe: the
-        // client sees the session while its runner starts.
-        if (index == .@"session/subscribe" and !h.runners[slot].creates_db and
-            work.snapshot_now(h, params))
-        {
-            return work.subscribe(h, ref, session, id, params, h.runners[slot].project);
+        // Reads of an admitted persisted DB do not wait on the runner's pipe: the client
+        // sees the session, its settings, and older items while its runner starts.
+        if (!h.runners[slot].creates_db) {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            if (index) |known_index| switch (known_index) {
+                .@"session/subscribe" => if (work.snapshot_now(h, params)) {
+                    return work.subscribe(h, ref, session, id, params, h.runners[slot].project);
+                },
+                .@"session/read" => return session_read.serve_read(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    h.runners[slot].project,
+                    session,
+                    true,
+                ),
+                .@"settings/read" => return session_read.serve_settings(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    h.runners[slot].project,
+                    session,
+                ),
+                .@"session/items" => return work.serve_items(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    h.runners[slot].project,
+                    session,
+                    .session,
+                ),
+                else => {},
+            };
         }
         // A kept list answers at once; the runner's own list waits for its start.
         if (index == .@"model/list" and
@@ -1375,8 +1406,37 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             const raw = members_module.find(list, "params").?.value;
             return plugin_settings.submit(h, ref, id, known_index, raw, project_index);
         },
-        .@"settings/read", .@"settings/write" => if (session.len == 0) {
-            const raw = members_module.find(list, "params").?.value;
+        .@"session/read" => {
+            if (idle_session_project(h, session, params, known, launch)) |target| {
+                const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+                return session_read.serve_read(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    target.project,
+                    session,
+                    target.held,
+                );
+            }
+            if (runners.runner_of(h, session) == null) {
+                return reply_error(h, ref, id, .not_found, "no such session");
+            }
+        },
+        .@"settings/read" => {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            if (session.len == 0) {
+                return project_settings.serve(h, ref, id, known_index, params, raw, known);
+            }
+            if (idle_session_project(h, session, params, known, launch)) |target| {
+                return session_read.serve_settings(h, ref, id, raw, target.project, session);
+            }
+            if (runners.runner_of(h, session) == null) {
+                return reply_error(h, ref, id, .not_found, "no such session");
+            }
+        },
+        .@"settings/write" => if (session.len == 0) {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
             return project_settings.serve(h, ref, id, known_index, params, raw, known);
         },
         .@"session/fork" => return work.fork(h, ref, id, session, params, known),
@@ -1399,12 +1459,18 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         },
         // Admission comes before any database read. A reader never starts a runner.
         .@"session/subscribe" => return work.subscribe(h, ref, session, id, params, known),
-        .@"session/items" => if (runners.runner_of(h, session) == null and
-            session_project(h, session, params, known) == null)
-        {
-            if (run_project(h, session, params, known)) |project_index| {
-                const raw = members_module.find(list, "params").?.value;
-                return work.serve_run_items(h, ref, id, raw, project_index, session);
+        .@"session/items" => {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            if (idle_session_project(h, session, params, known, launch)) |target| {
+                return work.serve_items(h, ref, id, raw, target.project, session, .session);
+            }
+            if (runners.runner_of(h, session) == null) {
+                if (launch != .failed) {
+                    if (run_project(h, session, params, known)) |project_index| {
+                        return work.serve_items(h, ref, id, raw, project_index, session, .run);
+                    }
+                }
+                return reply_error(h, ref, id, .not_found, "no such session");
             }
         },
         else => {},
@@ -1953,6 +2019,30 @@ pub fn valid_session_id(id: []const u8) bool {
         if (!ok) return false;
     }
     return true;
+}
+
+const IdleSession = struct {
+    project: u32,
+    held: bool,
+};
+
+/// Returns the admitted project for a persisted session when no live ready runner owns it
+/// (either no runner exists, or a runner is starting for an existing DB).
+fn idle_session_project(
+    h: *Host,
+    session: []const u8,
+    params: []const Member,
+    known: ?u32,
+    launch: LaunchAccess,
+) ?IdleSession {
+    if (runners.runner_of(h, session)) |slot| {
+        const entry = &h.runners[slot];
+        if (entry.ready or entry.creates_db) return null;
+        return .{ .project = entry.project, .held = true };
+    }
+    if (launch == .failed) return null;
+    const project_index = session_project(h, session, params, known) orelse return null;
+    return .{ .project = project_index, .held = false };
 }
 
 /// The project that holds the session's session.db. `known`: the project the client named
