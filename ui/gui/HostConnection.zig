@@ -287,6 +287,10 @@ fn activate(
 ) link.Error!void {
     const client = &connection.client;
     const arena = connection.arena.allocator();
+    if (!folder_is_project) {
+        _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, connection.folder);
+        _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, app.project_root());
+    }
     try link.load_project_groups(app, client, arena);
     if (page) |rows| try link.install_sessions(app, rows);
     client.deadline = discover.timeout_of(client.io, ATTACH_TIMEOUT_MS);
@@ -607,6 +611,7 @@ test "host connection: a bare launch lists the saved projects and starts a chat 
     var now: u64 = 1000;
     try connection.settle_online(&app, arena, &now);
     try std.testing.expectEqualStrings("", app.composer.notice());
+    try std.testing.expect(!ymir_app.state.is_pinned(app.ui_state.projects.items, launch));
     try std.testing.expectEqual(3, app.side.project_count);
     var second: ?u8 = null;
     var first_listed = false;
