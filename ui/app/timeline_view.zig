@@ -5057,7 +5057,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     const needs_vbar = !cells and last_first > 0;
-    const vbar_changed = needs_vbar != view.has_vbar;
+    var vbar_changed = needs_vbar != view.has_vbar;
     if (vbar_changed) {
         view.has_vbar = needs_vbar;
         view.vbar_redo_pending = true;
@@ -5315,6 +5315,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (used > height) pin = height - used;
         }
     }
+    const final_needs_vbar = !cells and last_first > 0;
+    if (final_needs_vbar != view.has_vbar) {
+        view.has_vbar = final_needs_vbar;
+        view.vbar_redo_pending = true;
+        vbar_changed = true;
+        ctx.redo_frame(@src());
+    }
+    window.vbar = if (final_needs_vbar) .{
+        .offset = @floatFromInt(@min(window.first, last_first)),
+        .view_height = @floatFromInt(row_budget),
+        .content_height = @as(f32, @floatFromInt(row_budget)) + @as(f32, @floatFromInt(last_first)),
+    } else .{};
     const measured = view.content_offset(ctx, window.first);
     const view_top = measured - pin;
     const drawn = if (snap) @round(view_top * density) / density else view_top;
@@ -6475,10 +6487,11 @@ fn draw_output_box(
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, scroll);
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
-    // Clip tall output text to the inner width so unwrapped lines stay clear of output_vbar.
+    // Clip tall output text inside the right padding so unwrapped lines stay clear of output_vbar.
+    const text_clip_w = @max(0, width - pad_x);
     const text_clip: ?elements.Tree = if (vertical != null)
         try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .w(.{ .fixed = pad_x + inner_w }).overflow_x_hidden())
+            .w(.{ .fixed = text_clip_w }).overflow_x_hidden())
     else
         null;
     var i = first;
@@ -6569,12 +6582,13 @@ fn output_vertical_bar(
     const total = shown + @as(f32, @floatFromInt(scroll.hidden));
     const inset = OUTPUT_TRACK_INSET * scale;
     const track = box.height - 2 * inset;
-    if (track <= 0) return;
+    const vbar_x_inset = 7 * scale;
+    if (track <= 0 or box.width <= vbar_x_inset) return;
     const thumb = @min(track, @max(track * shown / total, 24 * scale));
     const from_top: f32 = @floatFromInt(scroll.hidden - scroll.back);
     const ratio = from_top / @as(f32, @floatFromInt(scroll.hidden));
     try output_bar_thumb(ctx, thumb_id, "output_vbar", .{
-        .x = box.width - 7 * scale,
+        .x = box.width - vbar_x_inset,
         .y = inset + (track - thumb) * ratio,
         .width = 4 * scale,
         .height = thumb,
