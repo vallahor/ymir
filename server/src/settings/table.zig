@@ -131,6 +131,7 @@ const NO_SESSION: Layers = .initMany(&.{ .global, .project });
 const NO_SESSION_TRUSTED: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_TOO: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_AND_SESSION: Layers = .initMany(&.{ .project, .session });
+const NO_PROJECT_SHARED: Layers = .initMany(&.{ .global, .project, .session });
 
 /// The words of the security modes, from the strictest (the order of `Mode`).
 pub const MODES = words: {
@@ -664,7 +665,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         },
         .subagent_routes = .{
             .kind = .subagent_routes,
-            .layers = PROJECT_AND_SESSION,
+            .layers = NO_PROJECT_SHARED,
             .effect = "Ordered \"provider/model@effort\" routes per subagent role (exec, " ++
                 "think, urgent); Sonnet model ids are refused.",
         },

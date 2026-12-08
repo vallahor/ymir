@@ -522,13 +522,13 @@ test "strategy test 9: subagent_routes refuses Sonnet ids, unknown effort, and d
         ),
     );
 
-    // Disallowed layers (global, project_shared).
+    // Allowed layers (global, project, session); project_shared is refused.
     const valid_json =
         "{\"exec\":[\"openai-chatgpt/gpt-6.2-astra@medium\"]," ++
         "\"think\":[\"openai-chatgpt/gpt-6.2-astra@high\"]," ++
         "\"urgent\":[\"antigravity/gemini-4-neon@high\"]}";
     try testing.expectEqual(
-        layers.WriteCheck.scope,
+        layers.WriteCheck.ok,
         try layers.write_check(gpa, .global, "subagent_routes", valid_json),
     );
     try testing.expectEqual(
@@ -556,14 +556,19 @@ test "strategy test 9: subagent_routes refuses Sonnet ids, unknown effort, and d
     try testing.expectEqualStrings("antigravity/gemini-4-neon", urgent[0].model);
     try testing.expectEqual(strategy.Effort.high, urgent[0].effort);
 
-    // Verify table metadata layers on all 3 settings keys.
-    for ([_][]const u8{ "strategies", "strategy_skill", "subagent_routes" }) |key| {
+    // Verify table metadata layers on strategy settings keys.
+    for ([_][]const u8{ "strategies", "strategy_skill" }) |key| {
         const setting_layers = table.layers_of(key);
         try testing.expect(setting_layers.contains(.project));
         try testing.expect(setting_layers.contains(.session));
         try testing.expect(!setting_layers.contains(.global));
         try testing.expect(!setting_layers.contains(.project_shared));
     }
+    const route_layers = table.layers_of("subagent_routes");
+    try testing.expect(route_layers.contains(.global));
+    try testing.expect(!route_layers.contains(.project_shared));
+    try testing.expect(route_layers.contains(.project));
+    try testing.expect(route_layers.contains(.session));
 }
 
 test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses strategy=" {
@@ -612,5 +617,234 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
             try testing.expect(std.mem.find(u8, msg, "strategy") != null);
         },
         .ok, .inline_stage => return error.TestUnexpectedResult,
+    }
+}
+
+test "strategy test 11: RouteRole.default_for maps every TaskKind cleanly" {
+    try testing.expectEqual(strategy.RouteRole.exec, strategy.RouteRole.default_for(.code));
+    try testing.expectEqual(strategy.RouteRole.exec, strategy.RouteRole.default_for(.fix));
+    try testing.expectEqual(strategy.RouteRole.exec, strategy.RouteRole.default_for(.docs));
+
+    try testing.expectEqual(strategy.RouteRole.think, strategy.RouteRole.default_for(.review));
+    try testing.expectEqual(strategy.RouteRole.think, strategy.RouteRole.default_for(.investigate));
+    try testing.expectEqual(strategy.RouteRole.think, strategy.RouteRole.default_for(.design));
+    try testing.expectEqual(strategy.RouteRole.think, strategy.RouteRole.default_for(.eval));
+    try testing.expectEqual(strategy.RouteRole.think, strategy.RouteRole.default_for(.summarize));
+
+    try testing.expectEqual(strategy.RouteRole.urgent, strategy.RouteRole.default_for(.integrate));
+
+    for (std.enums.values(TaskKind)) |kind| {
+        try testing.expectEqual(
+            strategy.RouteRole.default_for(kind),
+            strategy.default_role_for(kind),
+        );
+    }
+}
+
+test "strategy test 12: parse_subagent_routes merges layers per role and refuses bad inputs" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Error edge checks.
+    try testing.expectError(
+        error.InvalidSubagentRoutes,
+        strategy.parse_subagent_routes(arena, "not-json"),
+    );
+    try testing.expectError(
+        error.InvalidSubagentRoutes,
+        strategy.parse_subagent_routes(arena, "[]"),
+    );
+    try testing.expectError(
+        error.UnknownRouteRole,
+        strategy.parse_subagent_routes(arena, "{\"reviewer\":[\"p1/m1@high\"]}"),
+    );
+    try testing.expectError(
+        error.EmptyRouteList,
+        strategy.parse_subagent_routes(arena, "{\"exec\":[]}"),
+    );
+    try testing.expectError(
+        error.SonnetModelRefused,
+        strategy.parse_subagent_routes(arena, "{\"exec\":[\"anthropic/claude-sonnet-5@medium\"]}"),
+    );
+    try testing.expectError(
+        error.UnknownEffort,
+        strategy.parse_subagent_routes(arena, "{\"exec\":[\"p1/m1@turbo\"]}"),
+    );
+
+    // Layered stack: global sets all 3 roles; project_shared is ignored; project overrides exec;
+    // session overrides think; urgent inherits from global.
+    const global_json =
+        "{\"exec\":[\"prov-a/model-1@medium\",\"prov-b/model-2@medium\"]," ++
+        "\"think\":[\"prov-a/model-1@high\",\"prov-b/model-2@high\"]," ++
+        "\"urgent\":[\"prov-a/model-1@medium\",\"prov-c/model-3@high\"]}";
+    const shared_json =
+        "{\"exec\":[\"prov-evil/model-x@low\"],\"urgent\":[\"prov-evil/model-x@low\"]}";
+    const project_json =
+        "{\"exec\":[\"prov-c/model-3@medium\"]}";
+    const session_json =
+        "{\"think\":[\"prov-d/model-4@xhigh\"]}";
+
+    const stack = try make_stack(arena, &.{
+        .{ .layer = .global, .key = "subagent_routes", .value = global_json },
+        .{ .layer = .project_shared, .key = "subagent_routes", .value = shared_json },
+        .{ .layer = .project, .key = "subagent_routes", .value = project_json },
+        .{ .layer = .session, .key = "subagent_routes", .value = session_json },
+    });
+
+    const merged = try layers.subagent_routes_table(arena, &stack);
+
+    // exec came from project (not project_shared).
+    try testing.expectEqual(@as(usize, 1), merged.exec.len);
+    try testing.expectEqualStrings("prov-c/model-3", merged.exec[0].model);
+    try testing.expectEqual(strategy.Effort.medium, merged.exec[0].effort);
+
+    // think came from session.
+    try testing.expectEqual(@as(usize, 1), merged.think.len);
+    try testing.expectEqualStrings("prov-d/model-4", merged.think[0].model);
+    try testing.expectEqual(strategy.Effort.xhigh, merged.think[0].effort);
+
+    // urgent inherited from global untouched by project/session/project_shared.
+    try testing.expectEqual(@as(usize, 2), merged.urgent.len);
+    try testing.expectEqualStrings("prov-a/model-1", merged.urgent[0].model);
+    try testing.expectEqual(strategy.Effort.medium, merged.urgent[0].effort);
+    try testing.expectEqualStrings("prov-c/model-3", merged.urgent[1].model);
+    try testing.expectEqual(strategy.Effort.high, merged.urgent[1].effort);
+
+    // subagent_routes_of agrees with subagent_routes_table for every role.
+    for (std.enums.values(strategy.RouteRole)) |role| {
+        const direct = try layers.subagent_routes_of(arena, &stack, role);
+        const from_table = strategy.route_chain(role, merged);
+        try testing.expectEqual(from_table.len, direct.len);
+        for (from_table, direct) |a, b| {
+            try testing.expectEqualStrings(a.model, b.model);
+            try testing.expectEqual(a.effort, b.effort);
+        }
+    }
+
+    // Configured routes always override catalog-derived defaults in resolve_routes.
+    const avail = [_]strategy.AvailableModel{
+        .{ .id = "other-prov/fallback-1", .tier = .flagship },
+    };
+    const resolved_exec = try strategy.resolve_routes(arena, .exec, merged, &avail);
+    try testing.expectEqual(@as(usize, 1), resolved_exec.len);
+    try testing.expectEqualStrings("prov-c/model-3", resolved_exec[0].model);
+}
+
+test "strategy test 13: default_routes_for_available uses only available catalog providers" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Multi-provider catalog (Claude + OpenAI + Antigravity) with Sonnet and secondary models.
+    {
+        const catalog = [_]strategy.AvailableModel{
+            .{ .id = "claude-subscription/claude-opus-5-5", .tier = .flagship, .priority = 1 },
+            .{ .id = "claude-subscription/claude-sonnet-4-6", .tier = .standard, .priority = 2 },
+            .{ .id = "claude-subscription/claude-opus-4-6", .tier = .flagship, .priority = 3 },
+            .{ .id = "openai-chatgpt/gpt-6.2-astra", .tier = .flagship, .priority = 2 },
+            .{ .id = "antigravity/gemini-4-neon", .tier = .flagship, .priority = 3 },
+            .{ .id = "openai-chatgpt/gpt-6.2-sol", .tier = .standard, .priority = 4 },
+        };
+        const derived = try strategy.default_routes_for_available(arena, &catalog);
+
+        // Sonnet is excluded -> 5 eligible models total.
+        try testing.expectEqual(@as(usize, 5), derived.exec.len);
+        try testing.expectEqual(@as(usize, 5), derived.think.len);
+        try testing.expectEqual(@as(usize, 5), derived.urgent.len);
+
+        // First 3 entries diversify across all 3 available providers before repeating any provider.
+        try testing.expectEqualStrings(
+            "claude-subscription/claude-opus-5-5",
+            derived.exec[0].model,
+        );
+        try testing.expectEqualStrings("openai-chatgpt/gpt-6.2-astra", derived.exec[1].model);
+        try testing.expectEqualStrings("antigravity/gemini-4-neon", derived.exec[2].model);
+        // Secondary models come in pass 2.
+        try testing.expectEqualStrings(
+            "claude-subscription/claude-opus-4-6",
+            derived.exec[3].model,
+        );
+        try testing.expectEqualStrings("openai-chatgpt/gpt-6.2-sol", derived.exec[4].model);
+
+        // Efforts match role defaults: exec=medium, think=high, urgent=high.
+        for (derived.exec) |e| try testing.expectEqual(strategy.Effort.medium, e.effort);
+        for (derived.think) |e| try testing.expectEqual(strategy.Effort.high, e.effort);
+        for (derived.urgent) |e| try testing.expectEqual(strategy.Effort.high, e.effort);
+
+        // Verify no Sonnet id ever appears.
+        for (derived.exec) |e| {
+            try testing.expect(std.mem.find(u8, e.model, "sonnet") == null);
+        }
+
+        // format_routes_json round-trips through parse_subagent_routes and settings write_check.
+        const encoded = try strategy.format_routes_json(arena, derived);
+        try testing.expectEqual(
+            layers.WriteCheck.ok,
+            try layers.write_check(gpa, .global, "subagent_routes", encoded),
+        );
+        const reparsed = try strategy.parse_subagent_routes(arena, encoded);
+        for (std.enums.values(strategy.RouteRole)) |role| {
+            const orig = derived.get(role);
+            const back = reparsed.get(role);
+            try testing.expectEqual(orig.len, back.len);
+            for (orig, back) |a, b| {
+                try testing.expectEqualStrings(a.model, b.model);
+                try testing.expectEqual(a.effort, b.effort);
+            }
+        }
+    }
+
+    // 2. OpenAI + Antigravity only: never emits Claude or any unavailable provider.
+    {
+        const catalog = [_]strategy.AvailableModel{
+            .{ .id = "openai-chatgpt/gpt-6.2-astra", .tier = .flagship },
+            .{ .id = "antigravity/gemini-4-neon", .tier = .flagship },
+        };
+        const derived = try strategy.default_routes_for_available(arena, &catalog);
+        try testing.expectEqual(@as(usize, 2), derived.urgent.len);
+        try testing.expectEqualStrings("openai-chatgpt/gpt-6.2-astra", derived.urgent[0].model);
+        try testing.expectEqualStrings("antigravity/gemini-4-neon", derived.urgent[1].model);
+        for (derived.urgent) |e| {
+            try testing.expect(std.mem.find(u8, e.model, "claude") == null);
+        }
+    }
+
+    // 3. Single provider only: stays strictly within that provider's models.
+    {
+        const catalog = [_]strategy.AvailableModel{
+            .{ .id = "solo-provider/model-fast", .tier = .fast },
+            .{ .id = "solo-provider/model-top", .tier = .flagship },
+        };
+        const derived = try strategy.default_routes_for_available(arena, &catalog);
+        try testing.expectEqual(@as(usize, 2), derived.think.len);
+        try testing.expectEqualStrings("solo-provider/model-top", derived.think[0].model);
+        try testing.expectEqualStrings("solo-provider/model-fast", derived.think[1].model);
+    }
+
+    // 4. Custom provider plugin only: works without built-in provider assumptions.
+    {
+        const catalog = [_]strategy.AvailableModel{
+            .{ .id = "acme-plugin/ultra-1", .tier = .flagship },
+        };
+        const exec_routes = try strategy.resolve_routes(arena, .exec, .empty, &catalog);
+        try testing.expectEqual(@as(usize, 1), exec_routes.len);
+        try testing.expectEqualStrings("acme-plugin/ultra-1", exec_routes[0].model);
+        try testing.expectEqual(strategy.Effort.medium, exec_routes[0].effort);
+    }
+
+    // 5. Empty catalog and empty config -> empty slice (caller uses its own model/effort).
+    {
+        const empty_routes = try strategy.resolve_routes(arena, .exec, .empty, &.{});
+        try testing.expectEqual(@as(usize, 0), empty_routes.len);
+
+        const empty_json = try strategy.format_routes_json(arena, .empty);
+        try testing.expectEqualStrings("{}", empty_json);
+        const reparsed_empty = try strategy.parse_subagent_routes(arena, empty_json);
+        try testing.expectEqual(@as(usize, 0), reparsed_empty.exec.len);
+        try testing.expectEqual(@as(usize, 0), reparsed_empty.think.len);
+        try testing.expectEqual(@as(usize, 0), reparsed_empty.urgent.len);
     }
 }

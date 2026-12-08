@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const workers_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
+const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
 const native = @import("native.zig");
@@ -711,7 +712,9 @@ test "native workflow: solo crash recovery at every journal checkpoint converges
     // Helper: canonical solo work input JSON matching native.zig.
     const work_input_json =
         "{\"workflow\":\"solo\",\"kind\":\"code\",\"task\":\"ship s3\"," ++
-        "\"name\":\"\",\"model\":\"\",\"worktree\":true,\"group\":\"\"}";
+        "\"name\":\"\",\"model\":\"\",\"effort\":\"\",\"base_branch\":\"\"," ++
+        "\"handoff\":\"\",\"worktree\":true,\"group\":\"\"," ++
+        "\"route_index\":0,\"quota_wait\":0}";
 
     // Baseline clean run -> capture expected canonical JSON outcome.
     const baseline_json = blk: {
@@ -1020,4 +1023,1115 @@ test "native workflow: select_workflow gives custom Lua precedence over native b
         @as(?native.WorkflowDef, null),
         native.select_workflow("missing", null),
     );
+}
+
+const RecordedStart = struct {
+    id_buf: [32]u8 = undefined,
+    id_len: usize = 0,
+    req_buf: [64]u8 = undefined,
+    req_len: usize = 0,
+    model_buf: [128]u8 = undefined,
+    model_len: usize = 0,
+    effort: ?strategy.Effort = null,
+    branch_buf: [128]u8 = undefined,
+    branch_len: usize = 0,
+    handoff_buf: [256]u8 = undefined,
+    handoff_len: usize = 0,
+
+    fn id(self: *const RecordedStart) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+
+    fn req_id(self: *const RecordedStart) []const u8 {
+        return self.req_buf[0..self.req_len];
+    }
+
+    fn model(self: *const RecordedStart) []const u8 {
+        return self.model_buf[0..self.model_len];
+    }
+
+    fn base_branch(self: *const RecordedStart) []const u8 {
+        return self.branch_buf[0..self.branch_len];
+    }
+
+    fn handoff(self: *const RecordedStart) []const u8 {
+        return self.handoff_buf[0..self.handoff_len];
+    }
+};
+
+fn copy_trunc(dst: []u8, src: []const u8) usize {
+    const n = @min(dst.len, src.len);
+    @memcpy(dst[0..n], src[0..n]);
+    return n;
+}
+
+const FallbackHost = struct {
+    const MAX_CHILDREN = 32;
+
+    start_calls: u32 = 0,
+    lookup_calls: u32 = 0,
+    commit_wip_calls: u32 = 0,
+    inspect_calls: u32 = 0,
+    check_calls: u32 = 0,
+
+    starts: [MAX_CHILDREN]RecordedStart = undefined,
+    start_count: usize = 0,
+
+    child_ids: [MAX_CHILDREN][32]u8 = undefined,
+    child_id_lens: [MAX_CHILDREN]usize = @splat(0),
+    child_statuses: [MAX_CHILDREN]runtime.ChildStatus = undefined,
+    child_count: usize = 0,
+
+    wip_result: native.WipCommitResult = .{ .committed = .{
+        .branch = "feat/wip-branch",
+        .head = "wip0001",
+    } },
+    provide_wip_callback: bool = true,
+    last_wip_child_buf: [32]u8 = undefined,
+    last_wip_child_len: usize = 0,
+
+    tree_state: native.TreeState = .{ .branch = "feat/wip-branch", .dirty = false },
+    check_result: native.CheckResult = .passed,
+    last_check_child_buf: [32]u8 = undefined,
+    last_check_child_len: usize = 0,
+
+    fn callbacks(self: *FallbackHost) native.NativeCallbacks {
+        return .{
+            .ctx = self,
+            .start_child = on_start_child,
+            .lookup_child = on_lookup_child,
+            .inspect_tree = on_inspect_tree,
+            .run_check = on_run_check,
+            .commit_wip = if (self.provide_wip_callback) on_commit_wip else null,
+        };
+    }
+
+    fn latest_child_id(self: *const FallbackHost) []const u8 {
+        return self.starts[self.start_count - 1].id();
+    }
+
+    fn set_child_status(
+        self: *FallbackHost,
+        child_id: []const u8,
+        status: runtime.ChildStatus,
+    ) void {
+        for (0..self.child_count) |idx| {
+            const existing_id = self.child_ids[idx][0..self.child_id_lens[idx]];
+            if (std.mem.eql(u8, existing_id, child_id)) {
+                self.child_statuses[idx] = status;
+                self.child_statuses[idx].id = existing_id;
+                return;
+            }
+        }
+        const idx = self.child_count;
+        self.child_id_lens[idx] = copy_trunc(&self.child_ids[idx], child_id);
+        self.child_statuses[idx] = status;
+        self.child_statuses[idx].id = self.child_ids[idx][0..self.child_id_lens[idx]];
+        self.child_count += 1;
+    }
+
+    fn on_start_child(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        spec: runtime.ChildSpec,
+    ) runtime.CallbackError!runtime.StartResult {
+        const self: *FallbackHost = @ptrCast(@alignCast(ctx));
+        self.start_calls += 1;
+
+        var rec: RecordedStart = .{};
+        rec.id_len = copy_trunc(&rec.id_buf, spec.id);
+        rec.req_len = copy_trunc(&rec.req_buf, spec.request_id);
+        rec.model_len = copy_trunc(&rec.model_buf, spec.model);
+        rec.effort = spec.effort;
+        rec.branch_len = copy_trunc(&rec.branch_buf, spec.base_branch);
+        rec.handoff_len = copy_trunc(&rec.handoff_buf, spec.handoff);
+        self.starts[self.start_count] = rec;
+        self.start_count += 1;
+
+        self.set_child_status(spec.id, .{
+            .id = spec.id,
+            .state = .running,
+        });
+        return .{ .ok = try arena.dupe(u8, spec.id) };
+    }
+
+    fn on_lookup_child(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        id: []const u8,
+    ) runtime.CallbackError!?runtime.ChildStatus {
+        const self: *FallbackHost = @ptrCast(@alignCast(ctx));
+        self.lookup_calls += 1;
+        for (0..self.child_count) |idx| {
+            const existing_id = self.child_ids[idx][0..self.child_id_lens[idx]];
+            if (std.mem.eql(u8, existing_id, id)) {
+                const st = self.child_statuses[idx];
+                return .{
+                    .id = try arena.dupe(u8, existing_id),
+                    .state = st.state,
+                    .result = try arena.dupe(u8, st.result),
+                    .@"error" = try arena.dupe(u8, st.@"error"),
+                    .status = st.status,
+                    .branch = try arena.dupe(u8, st.branch),
+                    .head = try arena.dupe(u8, st.head),
+                    .verdict = st.verdict,
+                    .end_cause = st.end_cause,
+                    .content_flagged = st.content_flagged,
+                    .reset_at_ms = st.reset_at_ms,
+                    .answer = try arena.dupe(u8, st.answer),
+                };
+            }
+        }
+        return null;
+    }
+
+    fn on_commit_wip(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: native.CheckTarget,
+    ) runtime.CallbackError!native.WipCommitResult {
+        const self: *FallbackHost = @ptrCast(@alignCast(ctx));
+        self.commit_wip_calls += 1;
+        self.last_wip_child_len = copy_trunc(&self.last_wip_child_buf, target.child_id);
+        return switch (self.wip_result) {
+            .committed => |c| .{ .committed = .{
+                .branch = try arena.dupe(u8, c.branch),
+                .head = try arena.dupe(u8, c.head),
+            } },
+            .clean => |c| .{ .clean = .{
+                .branch = try arena.dupe(u8, c.branch),
+                .head = try arena.dupe(u8, c.head),
+            } },
+            .failed => |why| .{ .failed = try arena.dupe(u8, why) },
+        };
+    }
+
+    fn on_inspect_tree(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: native.CheckTarget,
+    ) runtime.CallbackError!native.TreeState {
+        const self: *FallbackHost = @ptrCast(@alignCast(ctx));
+        self.inspect_calls += 1;
+        self.last_check_child_len = copy_trunc(&self.last_check_child_buf, target.child_id);
+        return .{
+            .branch = try arena.dupe(u8, self.tree_state.branch),
+            .dirty = self.tree_state.dirty,
+        };
+    }
+
+    fn on_run_check(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: native.CheckTarget,
+    ) runtime.CallbackError!native.CheckResult {
+        const self: *FallbackHost = @ptrCast(@alignCast(ctx));
+        self.check_calls += 1;
+        self.last_check_child_len = copy_trunc(&self.last_check_child_buf, target.child_id);
+        return switch (self.check_result) {
+            .passed => .passed,
+            .missing_config => .missing_config,
+            .failed => |f| .{ .failed = .{
+                .exit_code = f.exit_code,
+                .output = try arena.dupe(u8, f.output),
+            } },
+        };
+    }
+};
+
+test "native workflow: triggers_route_fallback enforces closed EndCause rules" {
+    try testing.expect(native.triggers_route_fallback(.{
+        .id = "c1",
+        .state = .failed,
+        .end_cause = .quota,
+    }));
+    try testing.expect(native.triggers_route_fallback(.{
+        .id = "c1",
+        .state = .failed,
+        .end_cause = .login,
+    }));
+    try testing.expect(native.triggers_route_fallback(.{
+        .id = "c1",
+        .state = .failed,
+        .end_cause = .provider,
+        .content_flagged = true,
+    }));
+
+    try testing.expect(!native.triggers_route_fallback(.{
+        .id = "c1",
+        .state = .failed,
+        .end_cause = .provider,
+        .content_flagged = false,
+    }));
+
+    for ([_]run_module.EndCause{
+        .none,
+        .done,
+        .connection,
+        .overload,
+        .context_limit,
+        .start,
+        .tool,
+        .crash,
+        .cancelled,
+        .host_restart,
+        .other,
+        .limit,
+        .step_limit,
+        .no_report,
+    }) |cause| {
+        try testing.expect(!native.triggers_route_fallback(.{
+            .id = "c1",
+            .state = .failed,
+            .end_cause = cause,
+            .content_flagged = true,
+        }));
+    }
+}
+
+test "native workflow: quota commits WIP once and starts new run on route 2" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    const routes = [_]strategy.RouteEntry{
+        .{ .model = "provider-a/model-1", .effort = .medium },
+        .{ .model = "provider-b/model-2", .effort = .high },
+    };
+
+    var host: FallbackHost = .{
+        .wip_result = .{ .committed = .{ .branch = "feat/s4-lane", .head = "wip111" } },
+        .tree_state = .{ .branch = "feat/s4-lane", .dirty = false },
+        .check_result = .passed,
+    };
+    const opts: native.Options = .{
+        .db = tdb.db,
+        .owner = "yw_0000000000004001",
+        .workflow = .solo,
+        .task = "implement fallback",
+        .kind = .code,
+        .subagent_routes = &routes,
+        .worktree = true,
+        .now_ms = 40_000,
+        .callbacks = host.callbacks(),
+    };
+
+    // Pass 1: starts route 1.
+    var r1 = try native.step(gpa, opts);
+    defer r1.deinit(gpa);
+    const child1_id = switch (r1) {
+        .wait => |w| blk: {
+            try testing.expectEqual(run_module.WaitKind.worker, w.kind);
+            break :blk try gpa.dupe(u8, w.arg);
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    defer gpa.free(child1_id);
+    try testing.expectEqual(@as(u32, 1), host.start_calls);
+    try testing.expectEqualStrings("provider-a/model-1", host.starts[0].model());
+    try testing.expectEqual(@as(?strategy.Effort, .medium), host.starts[0].effort);
+    try testing.expectEqualStrings("", host.starts[0].base_branch());
+    try testing.expectEqualStrings("", host.starts[0].handoff());
+
+    // Route 1 hits quota with partial answer.
+    host.set_child_status(child1_id, .{
+        .id = child1_id,
+        .state = .failed,
+        .@"error" = "quota exceeded",
+        .branch = "feat/s4-lane",
+        .head = "old000",
+        .end_cause = .quota,
+        .answer = "parsed config, tests remaining",
+    });
+
+    // Pass 2: commits WIP once, starts a NEW run on route 2 with base_branch and handoff.
+    var r2 = try native.step(gpa, opts);
+    defer r2.deinit(gpa);
+    const child2_id = switch (r2) {
+        .wait => |w| blk: {
+            try testing.expectEqual(run_module.WaitKind.worker, w.kind);
+            break :blk try gpa.dupe(u8, w.arg);
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    defer gpa.free(child2_id);
+
+    try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
+    try testing.expect(!std.mem.eql(u8, child1_id, child2_id));
+    try testing.expect(!std.mem.eql(u8, host.starts[0].req_id(), host.starts[1].req_id()));
+    try testing.expectEqualStrings("provider-b/model-2", host.starts[1].model());
+    try testing.expectEqual(@as(?strategy.Effort, .high), host.starts[1].effort);
+    try testing.expectEqualStrings("feat/s4-lane", host.starts[1].base_branch());
+    try testing.expectEqualStrings("parsed config, tests remaining", host.starts[1].handoff());
+
+    // Route 2 completes cleanly -> solo runs check on route 2's child and passes.
+    host.set_child_status(child2_id, .{
+        .id = child2_id,
+        .state = .done,
+        .status = .pass,
+        .result = "finished on route 2",
+        .branch = "feat/s4-lane",
+        .head = "done222",
+        .end_cause = .done,
+    });
+    var r3 = try native.step(gpa, opts);
+    defer r3.deinit(gpa);
+    switch (r3) {
+        .done => |o| switch (o) {
+            .passed => |summary| try testing.expectEqualStrings("finished on route 2", summary),
+            .blocked => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
+    try testing.expectEqual(@as(u32, 1), host.inspect_calls);
+    try testing.expectEqual(@as(u32, 1), host.check_calls);
+    try testing.expectEqualStrings(
+        child2_id,
+        host.last_check_child_buf[0..host.last_check_child_len],
+    );
+
+    // Replaying after completion performs zero additional callbacks.
+    var r4 = try native.step(gpa, opts);
+    defer r4.deinit(gpa);
+    try testing.expect(r4 == .done and r4.done == .passed);
+    try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
+    try testing.expectEqual(@as(u32, 1), host.check_calls);
+}
+
+test "native workflow: login and content_flagged provider trigger WIP commit and route 2 fallback" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    const routes = [_]strategy.RouteEntry{
+        .{ .model = "provider-a/model-1", .effort = .high },
+        .{ .model = "provider-b/model-2", .effort = .high },
+    };
+
+    const Case = struct {
+        owner: []const u8,
+        cause: run_module.EndCause,
+        content_flagged: bool,
+        wip: native.WipCommitResult,
+    };
+    const cases = [_]Case{
+        .{
+            .owner = "yw_0000000000004010",
+            .cause = .login,
+            .content_flagged = false,
+            .wip = .{ .committed = .{ .branch = "feat/login-wip", .head = "aaa1" } },
+        },
+        .{
+            .owner = "yw_0000000000004011",
+            .cause = .provider,
+            .content_flagged = true,
+            .wip = .{ .clean = .{ .branch = "feat/flag-clean", .head = "bbb2" } },
+        },
+    };
+
+    for (cases) |c| {
+        var host: FallbackHost = .{ .wip_result = c.wip };
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = c.owner,
+            .workflow = .plain,
+            .task = "review patch",
+            .kind = .review,
+            .subagent_routes = &routes,
+            .worktree = true,
+            .now_ms = 41_000,
+            .callbacks = host.callbacks(),
+        };
+
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        try testing.expect(r1 == .wait);
+        const child1 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(child1);
+
+        host.set_child_status(child1, .{
+            .id = child1,
+            .state = .failed,
+            .@"error" = "provider stop",
+            .end_cause = c.cause,
+            .content_flagged = c.content_flagged,
+            .answer = "handoff notes",
+        });
+
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        try testing.expect(r2 == .wait);
+        const child2 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(child2);
+
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 2), host.start_calls);
+        try testing.expect(!std.mem.eql(u8, child1, child2));
+        try testing.expectEqualStrings("provider-b/model-2", host.starts[1].model());
+        try testing.expectEqualStrings("handoff notes", host.starts[1].handoff());
+
+        host.set_child_status(child2, .{
+            .id = child2,
+            .state = .done,
+            .status = .pass,
+            .result = "recovered on route 2",
+            .end_cause = .done,
+        });
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        switch (r3) {
+            .done => |o| switch (o) {
+                .passed => |s| try testing.expectEqualStrings("recovered on route 2", s),
+                .blocked => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "native workflow: connection and non-flagged provider do not commit WIP or change routes" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    const routes = [_]strategy.RouteEntry{
+        .{ .model = "provider-a/model-1", .effort = .medium },
+        .{ .model = "provider-b/model-2", .effort = .medium },
+    };
+
+    const Case = struct {
+        owner: []const u8,
+        cause: run_module.EndCause,
+        err_text: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .owner = "yw_0000000000004020", .cause = .connection, .err_text = "socket reset" },
+        .{ .owner = "yw_0000000000004021", .cause = .provider, .err_text = "500 internal" },
+    };
+
+    for (cases) |c| {
+        var host: FallbackHost = .{};
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = c.owner,
+            .workflow = .solo,
+            .task = "stay on route",
+            .kind = .code,
+            .subagent_routes = &routes,
+            .worktree = true,
+            .now_ms = 42_000,
+            .callbacks = host.callbacks(),
+        };
+
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        try testing.expect(r1 == .wait);
+        const child1 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(child1);
+
+        host.set_child_status(child1, .{
+            .id = child1,
+            .state = .failed,
+            .@"error" = c.err_text,
+            .end_cause = c.cause,
+            .content_flagged = false,
+        });
+
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        switch (r2) {
+            .done => |o| switch (o) {
+                .blocked => |b| {
+                    try testing.expectEqual(native.BlockCause.worker_failed, b.cause);
+                    try testing.expectEqualStrings(c.err_text, b.detail);
+                },
+                .passed => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 0), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
+        try testing.expectEqual(@as(u32, 0), host.check_calls);
+    }
+}
+
+test "native workflow: wip commit failure blocks with wip_commit_failed without starting route 2" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    const routes = [_]strategy.RouteEntry{
+        .{ .model = "provider-a/model-1", .effort = .medium },
+        .{ .model = "provider-b/model-2", .effort = .medium },
+    };
+
+    // 1. commit_wip returns .failed
+    {
+        var host: FallbackHost = .{
+            .wip_result = .{ .failed = "merge conflict in worktree" },
+        };
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = "yw_0000000000004030",
+            .workflow = .plain,
+            .task = "wip fail",
+            .subagent_routes = &routes,
+            .now_ms = 43_000,
+            .callbacks = host.callbacks(),
+        };
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        const child1 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(child1);
+
+        host.set_child_status(child1, .{
+            .id = child1,
+            .state = .failed,
+            .end_cause = .quota,
+        });
+
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        switch (r2) {
+            .done => |o| switch (o) {
+                .blocked => |b| {
+                    try testing.expectEqual(native.BlockCause.wip_commit_failed, b.cause);
+                    try testing.expectEqualStrings("merge conflict in worktree", b.detail);
+                },
+                .passed => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
+
+        // Replay returns the journaled wip_commit_failed without re-invoking commit_wip.
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        try testing.expect(r3 == .done and r3.done == .blocked and
+            r3.done.blocked.cause == .wip_commit_failed);
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+    }
+
+    // 2. Missing commit_wip callback blocks with wip_commit_failed.
+    {
+        var host: FallbackHost = .{ .provide_wip_callback = false };
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = "yw_0000000000004031",
+            .workflow = .plain,
+            .task = "missing wip cb",
+            .subagent_routes = &routes,
+            .now_ms = 43_500,
+            .callbacks = host.callbacks(),
+        };
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        const child1 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(child1);
+        host.set_child_status(child1, .{
+            .id = child1,
+            .state = .failed,
+            .end_cause = .quota,
+        });
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        switch (r2) {
+            .done => |o| switch (o) {
+                .blocked => |b| try testing.expectEqual(
+                    native.BlockCause.wip_commit_failed,
+                    b.cause,
+                ),
+                .passed => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
+    }
+}
+
+test "native workflow: spent routes wait on reset timer up to 3 waits then block quota_exhausted" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    // 1. Multi-route list with explicit reset_at_ms: 3 timer waits, then quota_exhausted.
+    {
+        const routes = [_]strategy.RouteEntry{
+            .{ .model = "provider-a/model-1", .effort = .medium },
+            .{ .model = "provider-b/model-2", .effort = .high },
+        };
+        var host: FallbackHost = .{
+            .wip_result = .{ .committed = .{ .branch = "feat/quota-loop", .head = "h0" } },
+        };
+        var now_ms: i64 = 50_000;
+        const owner = "yw_0000000000004040";
+
+        // 4 full cycles across the 2 routes (3 timer waits between cycles 0->1, 1->2, 2->3).
+        var cycle: u32 = 0;
+        while (cycle <= native.MAX_QUOTA_WAITS) : (cycle += 1) {
+            // Route 0 starts via step() on cycle 0; later cycles start after timer wake.
+            if (cycle == 0) {
+                var s0 = try native.step(gpa, .{
+                    .db = tdb.db,
+                    .owner = owner,
+                    .workflow = .plain,
+                    .task = "exhaust routes",
+                    .subagent_routes = &routes,
+                    .now_ms = now_ms,
+                    .callbacks = host.callbacks(),
+                });
+                defer s0.deinit(gpa);
+                try testing.expect(s0 == .wait and s0.wait.kind == .worker);
+            }
+            const c0 = try gpa.dupe(u8, host.latest_child_id());
+            defer gpa.free(c0);
+            try testing.expectEqualStrings(
+                "provider-a/model-1",
+                host.starts[host.start_count - 1].model(),
+            );
+            host.set_child_status(c0, .{
+                .id = c0,
+                .state = .failed,
+                .@"error" = "quota r0",
+                .end_cause = .quota,
+            });
+
+            // Advances to Route 1.
+            var s1 = try native.step(gpa, .{
+                .db = tdb.db,
+                .owner = owner,
+                .workflow = .plain,
+                .task = "exhaust routes",
+                .subagent_routes = &routes,
+                .now_ms = now_ms,
+                .callbacks = host.callbacks(),
+            });
+            defer s1.deinit(gpa);
+            try testing.expect(s1 == .wait and s1.wait.kind == .worker);
+            const c1 = try gpa.dupe(u8, host.latest_child_id());
+            defer gpa.free(c1);
+            try testing.expectEqualStrings(
+                "provider-b/model-2",
+                host.starts[host.start_count - 1].model(),
+            );
+
+            const reset_at = now_ms + 30_000;
+            host.set_child_status(c1, .{
+                .id = c1,
+                .state = .failed,
+                .@"error" = "quota r1",
+                .end_cause = .quota,
+                .reset_at_ms = reset_at,
+            });
+
+            var after_r1 = try native.step(gpa, .{
+                .db = tdb.db,
+                .owner = owner,
+                .workflow = .plain,
+                .task = "exhaust routes",
+                .subagent_routes = &routes,
+                .now_ms = now_ms,
+                .callbacks = host.callbacks(),
+            });
+            defer after_r1.deinit(gpa);
+
+            if (cycle < native.MAX_QUOTA_WAITS) {
+                switch (after_r1) {
+                    .wait => |w| {
+                        try testing.expectEqual(run_module.WaitKind.timer, w.kind);
+                        try testing.expectEqual(reset_at, w.until_ms);
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+                // Replaying before reset_at stays suspended on the same timer without extra starts.
+                const starts_before = host.start_calls;
+                const wips_before = host.commit_wip_calls;
+                var still_waiting = try native.step(gpa, .{
+                    .db = tdb.db,
+                    .owner = owner,
+                    .workflow = .plain,
+                    .task = "exhaust routes",
+                    .subagent_routes = &routes,
+                    .now_ms = reset_at - 1,
+                    .callbacks = host.callbacks(),
+                });
+                defer still_waiting.deinit(gpa);
+                try testing.expect(still_waiting == .wait and
+                    still_waiting.wait.kind == .timer and
+                    still_waiting.wait.until_ms == reset_at);
+                try testing.expectEqual(starts_before, host.start_calls);
+                try testing.expectEqual(wips_before, host.commit_wip_calls);
+
+                // Advance clock to reset_at -> wakes timer, resets to route 0 on committed branch.
+                now_ms = reset_at;
+                var woke = try native.step(gpa, .{
+                    .db = tdb.db,
+                    .owner = owner,
+                    .workflow = .plain,
+                    .task = "exhaust routes",
+                    .subagent_routes = &routes,
+                    .now_ms = now_ms,
+                    .callbacks = host.callbacks(),
+                });
+                defer woke.deinit(gpa);
+                try testing.expect(woke == .wait and woke.wait.kind == .worker);
+                try testing.expectEqualStrings(
+                    "feat/quota-loop",
+                    host.starts[host.start_count - 1].base_branch(),
+                );
+            } else {
+                // After 3 waits, cycle 3 exhaustion blocks immediately with quota_exhausted.
+                switch (after_r1) {
+                    .done => |o| switch (o) {
+                        .blocked => |b| {
+                            try testing.expectEqual(native.BlockCause.quota_exhausted, b.cause);
+                            try testing.expectEqualStrings("quota r1", b.detail);
+                        },
+                        .passed => return error.TestUnexpectedResult,
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+        }
+
+        // Every started run across all 4 cycles x 2 routes = 8 runs has a unique child_id.
+        try testing.expectEqual(@as(usize, 8), host.start_count);
+        for (0..host.start_count) |i| {
+            for (i + 1..host.start_count) |j| {
+                try testing.expect(!std.mem.eql(u8, host.starts[i].id(), host.starts[j].id()));
+            }
+        }
+    }
+
+    // 2. Empty subagent_routes (single route using caller model/effort) with null reset_at_ms
+    //    uses DEFAULT_QUOTA_BACKOFF_MS and blocks quota_exhausted after 3 waits.
+    {
+        var host: FallbackHost = .{
+            .wip_result = .{ .clean = .{ .branch = "feat/single", .head = "s1" } },
+        };
+        var now_ms: i64 = 100_000;
+        const owner = "yw_0000000000004041";
+
+        var step0 = try native.step(gpa, .{
+            .db = tdb.db,
+            .owner = owner,
+            .workflow = .plain,
+            .task = "single route",
+            .model = "custom/model-only",
+            .effort = .medium,
+            .now_ms = now_ms,
+            .callbacks = host.callbacks(),
+        });
+        defer step0.deinit(gpa);
+        try testing.expect(step0 == .wait and step0.wait.kind == .worker);
+        try testing.expectEqualStrings("custom/model-only", host.starts[0].model());
+        try testing.expectEqual(@as(?strategy.Effort, .medium), host.starts[0].effort);
+
+        var w: u32 = 0;
+        while (w <= native.MAX_QUOTA_WAITS) : (w += 1) {
+            const cid = try gpa.dupe(u8, host.latest_child_id());
+            defer gpa.free(cid);
+            host.set_child_status(cid, .{
+                .id = cid,
+                .state = .failed,
+                .@"error" = "single route quota",
+                .end_cause = .quota,
+                .reset_at_ms = null,
+            });
+            var res = try native.step(gpa, .{
+                .db = tdb.db,
+                .owner = owner,
+                .workflow = .plain,
+                .task = "single route",
+                .model = "custom/model-only",
+                .effort = .medium,
+                .now_ms = now_ms,
+                .callbacks = host.callbacks(),
+            });
+            defer res.deinit(gpa);
+
+            if (w < native.MAX_QUOTA_WAITS) {
+                try testing.expect(res == .wait and res.wait.kind == .timer);
+                try testing.expectEqual(
+                    now_ms + native.DEFAULT_QUOTA_BACKOFF_MS,
+                    res.wait.until_ms,
+                );
+                now_ms = res.wait.until_ms;
+                var wake = try native.step(gpa, .{
+                    .db = tdb.db,
+                    .owner = owner,
+                    .workflow = .plain,
+                    .task = "single route",
+                    .model = "custom/model-only",
+                    .effort = .medium,
+                    .now_ms = now_ms,
+                    .callbacks = host.callbacks(),
+                });
+                defer wake.deinit(gpa);
+                try testing.expect(wake == .wait and wake.wait.kind == .worker);
+            } else {
+                switch (res) {
+                    .done => |o| switch (o) {
+                        .blocked => |b| try testing.expectEqual(
+                            native.BlockCause.quota_exhausted,
+                            b.cause,
+                        ),
+                        .passed => return error.TestUnexpectedResult,
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 4), host.start_count);
+    }
+}
+
+test "native workflow: fallback crash recovery never double-commits or resumes" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    const routes = [_]strategy.RouteEntry{
+        .{ .model = "provider-a/model-1", .effort = .medium },
+        .{ .model = "provider-b/model-2", .effort = .high },
+    };
+
+    // Baseline clean fallback run: route 1 quota -> WIP commit -> route 2 pass -> check pass.
+    const owner_base = "yw_0000000000004050";
+    const baseline_json = blk: {
+        var host: FallbackHost = .{
+            .wip_result = .{ .committed = .{ .branch = "feat/recover", .head = "wip9" } },
+            .tree_state = .{ .branch = "feat/recover", .dirty = false },
+            .check_result = .passed,
+        };
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = owner_base,
+            .workflow = .solo,
+            .task = "crash safe fallback",
+            .kind = .code,
+            .subagent_routes = &routes,
+            .worktree = true,
+            .now_ms = 60_000,
+            .callbacks = host.callbacks(),
+        };
+        var p1 = try native.replay(gpa, opts);
+        defer p1.deinit(gpa);
+        try testing.expect(p1 == .wait);
+        const c1 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(c1);
+
+        host.set_child_status(c1, .{
+            .id = c1,
+            .state = .failed,
+            .@"error" = "quota hit",
+            .branch = "feat/recover",
+            .head = "old1",
+            .end_cause = .quota,
+            .answer = "checkpoint handoff",
+        });
+        var p2 = try native.replay(gpa, opts);
+        defer p2.deinit(gpa);
+        try testing.expect(p2 == .wait);
+        const c2 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(c2);
+        try testing.expect(!std.mem.eql(u8, c1, c2));
+
+        host.set_child_status(c2, .{
+            .id = c2,
+            .state = .done,
+            .status = .pass,
+            .result = "recovered cleanly",
+            .branch = "feat/recover",
+            .head = "final2",
+            .end_cause = .done,
+        });
+        var p3 = try native.replay(gpa, opts);
+        errdefer p3.deinit(gpa);
+        const out = switch (p3) {
+            .done => |s| s,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 2), host.start_calls);
+        try testing.expectEqual(@as(u32, 1), host.check_calls);
+        break :blk out;
+    };
+    defer gpa.free(baseline_json);
+
+    // Load baseline journal steps so we can seed exact partial crash checkpoints on fresh owners.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base_steps = try journal.journal_load(tdb.db, arena, owner_base);
+    // Expected 4 steps: 1=work(route 0), 2=handoff(WIP commit), 3=work(route 1), 4=check.
+    try testing.expectEqual(@as(usize, 4), base_steps.len);
+    try testing.expectEqual(journal.Verb.code, base_steps[0].verb);
+    try testing.expectEqual(journal.Verb.handoff, base_steps[1].verb);
+    try testing.expectEqual(journal.Verb.code, base_steps[2].verb);
+    try testing.expectEqual(journal.Verb.check, base_steps[3].verb);
+
+    // Checkpoint A: crash right after step 2 (.handoff WIP commit) finished, before step 3 starts.
+    {
+        const owner = "yw_0000000000004051";
+        var id1_buf: [19]u8 = undefined;
+        const c1 = run_module.request_run_id(&id1_buf, owner, "wf.1.1");
+        const s1 = try journal.journal_begin(tdb.db, owner, .code, base_steps[0].input, 60_000);
+        try journal.journal_child(tdb.db, s1, c1);
+        const rec1 = try std.fmt.allocPrint(
+            arena,
+            "{{\"child_id\":\"{s}\",\"state\":\"failed\",\"report\":\"none\"," ++
+                "\"result\":\"\",\"error\":\"quota hit\",\"branch\":\"feat/recover\"," ++
+                "\"head\":\"old1\",\"refused\":\"\",\"end_cause\":\"quota\"," ++
+                "\"content_flagged\":false,\"reset_at_ms\":null," ++
+                "\"answer\":\"checkpoint handoff\"}}",
+            .{c1},
+        );
+        try journal.journal_end(tdb.db, s1, .{
+            .failed = .{ .cause = .child_failed, .result = rec1 },
+        }, 60_005);
+
+        const wip_input = try std.fmt.allocPrint(
+            arena,
+            "{{\"workflow\":\"solo\",\"child_id\":\"{s}\",\"branch\":\"feat/recover\"," ++
+                "\"head\":\"old1\",\"route_index\":0,\"quota_wait\":0}}",
+            .{c1},
+        );
+        const s2 = try journal.journal_begin(tdb.db, owner, .handoff, wip_input, 60_006);
+        try journal.journal_end(tdb.db, s2, .{
+            .done = "{\"status\":\"committed\",\"branch\":\"feat/recover\"," ++
+                "\"head\":\"wip9\",\"detail\":\"\"}",
+        }, 60_007);
+
+        var host: FallbackHost = .{
+            .commit_wip_calls = 1, // simulates the pre-crash commit
+            .tree_state = .{ .branch = "feat/recover", .dirty = false },
+            .check_result = .passed,
+        };
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = owner,
+            .workflow = .solo,
+            .task = "crash safe fallback",
+            .kind = .code,
+            .subagent_routes = &routes,
+            .worktree = true,
+            .now_ms = 60_010,
+            .callbacks = host.callbacks(),
+        };
+
+        var r1 = try native.replay(gpa, opts);
+        defer r1.deinit(gpa);
+        try testing.expect(r1 == .wait);
+        const c2 = try gpa.dupe(u8, host.latest_child_id());
+        defer gpa.free(c2);
+
+        // Must NOT re-invoke commit_wip; must start a NEW distinct child on route 2.
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
+        try testing.expect(!std.mem.eql(u8, c1, c2));
+        try testing.expectEqualStrings("provider-b/model-2", host.starts[0].model());
+        try testing.expectEqualStrings("feat/recover", host.starts[0].base_branch());
+        try testing.expectEqualStrings("checkpoint handoff", host.starts[0].handoff());
+
+        host.set_child_status(c2, .{
+            .id = c2,
+            .state = .done,
+            .status = .pass,
+            .result = "recovered cleanly",
+            .branch = "feat/recover",
+            .head = "final2",
+            .end_cause = .done,
+        });
+        var r2 = try native.replay(gpa, opts);
+        defer r2.deinit(gpa);
+        switch (r2) {
+            .done => |s| try testing.expectEqualStrings(baseline_json, s),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
+        try testing.expectEqual(@as(u32, 1), host.check_calls);
+    }
+
+    // Checkpoint B: crash right after Route 2 start_child returned, before journal_child committed.
+    {
+        const owner = "yw_0000000000004052";
+        var id1_buf: [19]u8 = undefined;
+        const c1 = run_module.request_run_id(&id1_buf, owner, "wf.1.1");
+        var id3_buf: [19]u8 = undefined;
+        const c2 = run_module.request_run_id(&id3_buf, owner, "wf.3.1");
+        try testing.expect(!std.mem.eql(u8, c1, c2));
+
+        const s1 = try journal.journal_begin(tdb.db, owner, .code, base_steps[0].input, 60_000);
+        try journal.journal_child(tdb.db, s1, c1);
+        const rec1 = try std.fmt.allocPrint(
+            arena,
+            "{{\"child_id\":\"{s}\",\"state\":\"failed\",\"report\":\"none\"," ++
+                "\"result\":\"\",\"error\":\"quota hit\",\"branch\":\"feat/recover\"," ++
+                "\"head\":\"old1\",\"refused\":\"\",\"end_cause\":\"quota\"," ++
+                "\"content_flagged\":false,\"reset_at_ms\":null," ++
+                "\"answer\":\"checkpoint handoff\"}}",
+            .{c1},
+        );
+        try journal.journal_end(tdb.db, s1, .{
+            .failed = .{ .cause = .child_failed, .result = rec1 },
+        }, 60_005);
+
+        const wip_input = try std.fmt.allocPrint(
+            arena,
+            "{{\"workflow\":\"solo\",\"child_id\":\"{s}\",\"branch\":\"feat/recover\"," ++
+                "\"head\":\"old1\",\"route_index\":0,\"quota_wait\":0}}",
+            .{c1},
+        );
+        const s2 = try journal.journal_begin(tdb.db, owner, .handoff, wip_input, 60_006);
+        try journal.journal_end(tdb.db, s2, .{
+            .done = "{\"status\":\"committed\",\"branch\":\"feat/recover\"," ++
+                "\"head\":\"wip9\",\"detail\":\"\"}",
+        }, 60_007);
+
+        // Step 3 began and child started on host as c2, then crashed before journal_child.
+        _ = try journal.journal_begin(tdb.db, owner, .code, base_steps[2].input, 60_008);
+
+        var host: FallbackHost = .{
+            .commit_wip_calls = 1,
+            .tree_state = .{ .branch = "feat/recover", .dirty = false },
+            .check_result = .passed,
+        };
+        host.set_child_status(c2, .{
+            .id = c2,
+            .state = .done,
+            .status = .pass,
+            .result = "recovered cleanly",
+            .branch = "feat/recover",
+            .head = "final2",
+            .end_cause = .done,
+        });
+
+        var res = try native.replay(gpa, .{
+            .db = tdb.db,
+            .owner = owner,
+            .workflow = .solo,
+            .task = "crash safe fallback",
+            .kind = .code,
+            .subagent_routes = &routes,
+            .worktree = true,
+            .now_ms = 60_020,
+            .callbacks = host.callbacks(),
+        });
+        defer res.deinit(gpa);
+        switch (res) {
+            .done => |s| try testing.expectEqualStrings(baseline_json, s),
+            else => return error.TestUnexpectedResult,
+        }
+        // Zero duplicate start_child and zero duplicate commit_wip!
+        try testing.expectEqual(@as(u32, 0), host.start_calls);
+        try testing.expectEqual(@as(u32, 1), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 1), host.check_calls);
+    }
 }

@@ -154,7 +154,313 @@ pub const RouteRole = enum {
     pub fn parse(text: []const u8) error{UnknownRouteRole}!RouteRole {
         return std.meta.stringToEnum(RouteRole, text) orelse error.UnknownRouteRole;
     }
+
+    /// Maps a `TaskKind` to its default `RouteRole`.
+    pub fn default_for(kind: TaskKind) RouteRole {
+        return switch (kind) {
+            .code, .fix, .docs => .exec,
+            .review, .investigate, .design, .eval, .summarize => .think,
+            .integrate => .urgent,
+        };
+    }
 };
+
+/// Maximum route entries per role in `subagent_routes`.
+pub const SUBAGENT_ROUTES_MAX: usize = 16;
+
+/// Maps a `TaskKind` to its default `RouteRole`.
+pub fn default_role_for(kind: TaskKind) RouteRole {
+    return RouteRole.default_for(kind);
+}
+
+/// Per-role configured subagent route chains parsed from `subagent_routes` settings.
+/// No provider or model ids are baked into the binary: unconfigured roles are empty slices.
+pub const RouteTable = struct {
+    exec: []const RouteEntry = &.{},
+    think: []const RouteEntry = &.{},
+    urgent: []const RouteEntry = &.{},
+
+    pub const empty: RouteTable = .{};
+
+    pub fn get(table: RouteTable, role: RouteRole) []const RouteEntry {
+        return switch (role) {
+            .exec => table.exec,
+            .think => table.think,
+            .urgent => table.urgent,
+        };
+    }
+
+    pub fn set(table: *RouteTable, role: RouteRole, routes: []const RouteEntry) void {
+        switch (role) {
+            .exec => table.exec = routes,
+            .think => table.think = routes,
+            .urgent => table.urgent = routes,
+        }
+    }
+
+    /// Applies non-empty role lists from `override` on top of `base`, per role.
+    pub fn merge(base: RouteTable, override: RouteTable) RouteTable {
+        var out = base;
+        for (std.enums.values(RouteRole)) |role| {
+            const routes = override.get(role);
+            if (routes.len > 0) out.set(role, routes);
+        }
+        return out;
+    }
+
+    /// Merges global, project, and session route tables with session > project > global per role.
+    pub fn merge_layers(global: RouteTable, project: RouteTable, session: RouteTable) RouteTable {
+        return global.merge(project).merge(session);
+    }
+};
+
+/// Capability tier of an available model in the user's catalog, highest first.
+pub const ModelTier = enum(u8) {
+    flagship = 0,
+    standard = 1,
+    fast = 2,
+
+    pub fn rank(tier: ModelTier) u8 {
+        return @backingInt(tier);
+    }
+};
+
+/// One model currently available from the user's configured providers/catalog.
+pub const AvailableModel = struct {
+    /// Canonical `"provider/model"` id.
+    id: []const u8,
+    tier: ModelTier = .standard,
+    reasoning: bool = true,
+    /// Lower number means higher catalog preference within the same tier.
+    priority: u16 = 0,
+};
+
+/// Default reasoning effort assigned per route role when deriving initial routes.
+pub fn default_effort_for(role: RouteRole) Effort {
+    return switch (role) {
+        .exec => .medium,
+        .think => .high,
+        .urgent => .high,
+    };
+}
+
+/// Returns the configured route chain for `role` (empty when unconfigured).
+pub fn route_chain(role: RouteRole, configured: RouteTable) []const RouteEntry {
+    return configured.get(role);
+}
+
+/// Resolves the route chain for `role`:
+/// 1. Configured `subagent_routes` (session > project > global) always wins when non-empty.
+/// 2. Otherwise derives defaults strictly from `available_models`.
+/// 3. When nothing is configured and no eligible models exist, returns `&.{}`.
+pub fn resolve_routes(
+    arena: Allocator,
+    role: RouteRole,
+    configured: RouteTable,
+    available_models: []const AvailableModel,
+) Allocator.Error![]const RouteEntry {
+    const explicit = configured.get(role);
+    if (explicit.len > 0) return explicit;
+    if (available_models.len == 0) return &.{};
+    const derived = try default_routes_for_available(arena, available_models);
+    return derived.get(role);
+}
+
+const Candidate = struct {
+    id: []const u8,
+    provider: []const u8,
+    tier: ModelTier,
+    reasoning: bool,
+    priority: u16,
+    order: usize,
+};
+
+fn candidate_less_than(role: RouteRole, a: Candidate, b: Candidate) bool {
+    switch (role) {
+        .think, .urgent => {
+            if (a.reasoning != b.reasoning) return a.reasoning;
+            if (a.tier.rank() != b.tier.rank()) return a.tier.rank() < b.tier.rank();
+        },
+        .exec => {
+            if (a.tier.rank() != b.tier.rank()) return a.tier.rank() < b.tier.rank();
+            if (a.reasoning != b.reasoning) return a.reasoning;
+        },
+    }
+    if (a.priority != b.priority) return a.priority < b.priority;
+    return a.order < b.order;
+}
+
+fn build_role_routes(
+    arena: Allocator,
+    role: RouteRole,
+    base_candidates: []const Candidate,
+) Allocator.Error![]const RouteEntry {
+    if (base_candidates.len == 0) return &.{};
+
+    const sorted = try arena.dupe(Candidate, base_candidates);
+    std.mem.sort(Candidate, sorted, role, candidate_less_than);
+
+    const limit = @min(sorted.len, SUBAGENT_ROUTES_MAX);
+    const out = try arena.alloc(RouteEntry, limit);
+    const used = try arena.alloc(bool, sorted.len);
+    @memset(used, false);
+    const round_providers = try arena.alloc([]const u8, limit);
+
+    const effort = default_effort_for(role);
+    var out_len: usize = 0;
+
+    // Diversify fallbacks across available providers: each pass takes the highest-ranked
+    // remaining model from each distinct provider before taking secondary models from a
+    // provider already represented in that pass.
+    var pass: usize = 0;
+    while (out_len < limit and pass < sorted.len) : (pass += 1) {
+        var seen_count: usize = 0;
+        var added_in_pass = false;
+        for (sorted, 0..) |cand, idx| {
+            if (out_len >= limit) break;
+            if (used[idx]) continue;
+            if (slice_contains(round_providers[0..seen_count], cand.provider)) continue;
+
+            used[idx] = true;
+            round_providers[seen_count] = cand.provider;
+            seen_count += 1;
+            out[out_len] = .{
+                .model = try arena.dupe(u8, cand.id),
+                .effort = effort,
+            };
+            out_len += 1;
+            added_in_pass = true;
+        }
+        if (!added_in_pass) break;
+    }
+
+    assert(out_len == limit);
+    return out[0..out_len];
+}
+
+/// Derives initial per-role default routes strictly from `available_models`.
+/// Refuses invalid or Sonnet model ids, prefers higher-tier models, and diversifies
+/// fallbacks across the user's actually available providers without inventing models.
+pub fn default_routes_for_available(
+    arena: Allocator,
+    available_models: []const AvailableModel,
+) Allocator.Error!RouteTable {
+    if (available_models.len == 0) return .empty;
+
+    var candidates: std.ArrayList(Candidate) = .empty;
+    for (available_models, 0..) |m, index| {
+        if (!is_valid_model(m.id)) continue;
+        const slash = std.mem.findScalar(u8, m.id, '/').?;
+        const model_id = m.id[slash + 1 ..];
+        if (contains_sonnet_ci(model_id)) continue;
+
+        var duplicate = false;
+        for (candidates.items) |existing| {
+            if (std.mem.eql(u8, existing.id, m.id)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+
+        try candidates.append(arena, .{
+            .id = m.id,
+            .provider = m.id[0..slash],
+            .tier = m.tier,
+            .reasoning = m.reasoning,
+            .priority = m.priority,
+            .order = index,
+        });
+    }
+    if (candidates.items.len == 0) return .empty;
+
+    var table: RouteTable = .empty;
+    for (std.enums.values(RouteRole)) |role| {
+        table.set(role, try build_role_routes(arena, role, candidates.items));
+    }
+    return table;
+}
+
+/// Serializes `table` as a canonical `subagent_routes` JSON object suitable for
+/// seeding or writing settings (`global`, `project`, or `session`). Empty roles are omitted.
+pub fn format_routes_json(arena: Allocator, table: RouteTable) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    for (std.enums.values(RouteRole)) |role| {
+        const routes = table.get(role);
+        if (routes.len == 0) continue;
+        jw.objectField(@tagName(role)) catch return error.OutOfMemory;
+        jw.beginArray() catch return error.OutOfMemory;
+        for (routes) |entry| {
+            const formatted = try std.fmt.allocPrint(
+                arena,
+                "{s}@{t}",
+                .{ entry.model, entry.effort },
+            );
+            jw.write(formatted) catch return error.OutOfMemory;
+        }
+        jw.endArray() catch return error.OutOfMemory;
+    }
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+pub const ParseSubagentRoutesError = RouteEntry.ParseError || error{
+    OutOfMemory,
+    InvalidSubagentRoutes,
+    UnknownRouteRole,
+    EmptyRouteList,
+    TooManyRoutes,
+};
+
+/// Parses a `subagent_routes` JSON object into a typed `RouteTable`.
+/// Refuses unknown roles, empty or oversized lists, malformed entries, and Sonnet model ids.
+pub fn parse_subagent_routes(
+    arena: Allocator,
+    json_bytes: []const u8,
+) ParseSubagentRoutesError!RouteTable {
+    const parsed_value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        json_bytes,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSubagentRoutes,
+    };
+    const obj = switch (parsed_value) {
+        .object => |o| o,
+        else => return error.InvalidSubagentRoutes,
+    };
+
+    var table: RouteTable = .empty;
+    var iter = obj.iterator();
+    while (iter.next()) |entry| {
+        const role = try RouteRole.parse(entry.key_ptr.*);
+        const items = switch (entry.value_ptr.*) {
+            .array => |arr| arr.items,
+            else => return error.InvalidSubagentRoutes,
+        };
+        if (items.len == 0) return error.EmptyRouteList;
+        if (items.len > SUBAGENT_ROUTES_MAX) return error.TooManyRoutes;
+
+        const routes = try arena.alloc(RouteEntry, items.len);
+        for (items, routes) |item, *slot| {
+            const raw = switch (item) {
+                .string => |s| s,
+                else => return error.InvalidSubagentRoutes,
+            };
+            const parsed = try RouteEntry.parse(raw);
+            slot.* = .{
+                .model = try arena.dupe(u8, parsed.model),
+                .effort = parsed.effort,
+            };
+        }
+        table.set(role, routes);
+    }
+    return table;
+}
 
 /// One `provider/model@effort` entry in `subagent_routes`.
 pub const RouteEntry = struct {

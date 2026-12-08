@@ -8,8 +8,15 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const run_module = @import("../subagent/run.zig");
+const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
+
+/// Maximum quota reset timer waits after a configured route list is spent before blocking.
+pub const MAX_QUOTA_WAITS: u32 = 3;
+
+/// Fallback timer backoff (1 minute) when a quota failure omits `reset_at_ms`.
+pub const DEFAULT_QUOTA_BACKOFF_MS: i64 = 60_000;
 
 /// Built-in native workflows implemented directly in Zig.
 pub const NativeWorkflow = enum {
@@ -30,6 +37,8 @@ pub const BlockCause = enum {
     check_failed,
     no_checks,
     refused,
+    quota_exhausted,
+    wip_commit_failed,
 };
 
 const MainBranch = enum {
@@ -68,6 +77,48 @@ pub const CheckResult = union(enum) {
     },
     missing_config: void,
 };
+
+/// Typed outcome of committing work in progress on a lane branch before route fallback.
+pub const WipCommitResult = union(enum) {
+    committed: struct {
+        branch: []const u8,
+        head: []const u8,
+    },
+    clean: struct {
+        branch: []const u8,
+        head: []const u8,
+    },
+    failed: []const u8,
+};
+
+/// Returns true when a terminal child status requires WIP commit and route fallback.
+/// Triggers only for `quota`, `login`, or `provider` with `content_flagged`.
+/// Never triggers for `connection`, `overload`, `start`, `cancelled`, `none`, etc.
+pub fn triggers_route_fallback(status: runtime.ChildStatus) bool {
+    return fallback_for_cause(status.end_cause, status.content_flagged);
+}
+
+fn fallback_for_cause(end_cause: run_module.EndCause, content_flagged: bool) bool {
+    return switch (end_cause) {
+        .quota, .login => true,
+        .provider => content_flagged,
+        .none,
+        .done,
+        .connection,
+        .overload,
+        .context_limit,
+        .start,
+        .tool,
+        .crash,
+        .cancelled,
+        .host_restart,
+        .other,
+        .limit,
+        .step_limit,
+        .no_report,
+        => false,
+    };
+}
 
 pub const DecodeError = error{
     OutOfMemory,
@@ -202,6 +253,11 @@ pub const NativeCallbacks = struct {
         arena: Allocator,
         target: CheckTarget,
     ) runtime.CallbackError!CheckResult = null,
+    commit_wip: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        target: CheckTarget,
+    ) runtime.CallbackError!WipCommitResult = null,
 
     pub fn from_runtime(
         base: runtime.Callbacks,
@@ -241,6 +297,9 @@ pub const Options = struct {
     kind: run_module.TaskKind = .code,
     name: []const u8 = "",
     model: []const u8 = "",
+    effort: ?strategy.Effort = null,
+    route_role: ?strategy.RouteRole = null,
+    subagent_routes: []const strategy.RouteEntry = &.{},
     worktree: bool = false,
     group: []const u8 = "",
     now_ms: i64,
@@ -323,14 +382,28 @@ pub fn step(gpa: Allocator, opts: Options) Allocator.Error!StepResult {
     };
 }
 
+const ActiveRoute = struct {
+    model: []const u8,
+    effort: ?strategy.Effort,
+
+    fn effort_name(route: ActiveRoute) []const u8 {
+        return if (route.effort) |e| @tagName(e) else "";
+    }
+};
+
 const WorkInput = struct {
     workflow: []const u8,
     kind: []const u8,
     task: []const u8,
     name: []const u8,
     model: []const u8,
+    effort: []const u8 = "",
+    base_branch: []const u8 = "",
+    handoff: []const u8 = "",
     worktree: bool,
     group: []const u8,
+    route_index: usize = 0,
+    quota_wait: u32 = 0,
 };
 
 const WorkRecord = struct {
@@ -342,6 +415,10 @@ const WorkRecord = struct {
     branch: []const u8 = "",
     head: []const u8 = "",
     refused: []const u8 = "",
+    end_cause: []const u8 = "",
+    content_flagged: bool = false,
+    reset_at_ms: ?i64 = null,
+    answer: []const u8 = "",
 };
 
 const WorkEval = struct {
@@ -353,6 +430,56 @@ const WorkEval = struct {
     branch: []const u8,
     head: []const u8,
     refused: []const u8,
+    end_cause: run_module.EndCause,
+    content_flagged: bool,
+    reset_at_ms: ?i64,
+    answer: []const u8,
+};
+
+const WipCommitInput = struct {
+    workflow: []const u8,
+    child_id: []const u8,
+    branch: []const u8,
+    head: []const u8,
+    route_index: usize,
+    quota_wait: u32,
+};
+
+const WipRecordStatus = enum {
+    committed,
+    clean,
+    failed,
+};
+
+const WipCommitRecord = struct {
+    status: []const u8 = "",
+    branch: []const u8 = "",
+    head: []const u8 = "",
+    detail: []const u8 = "",
+};
+
+const WipCommitSaved = struct {
+    branch: []const u8,
+    head: []const u8,
+};
+
+const WipStepOutcome = union(enum) {
+    ok: WipCommitSaved,
+    blocked: Outcome,
+    failed: []u8,
+};
+
+const SleepInput = struct {
+    workflow: []const u8,
+    child_id: []const u8,
+    quota_wait: u32,
+    reset_at_ms: ?i64 = null,
+};
+
+const SleepStepOutcome = union(enum) {
+    done: void,
+    wait: runtime.Wait,
+    failed: []u8,
 };
 
 const CheckInput = struct {
@@ -383,6 +510,13 @@ const WorkStepOutcome = union(enum) {
     failed: []u8,
 };
 
+const WorkLoopOutcome = union(enum) {
+    done: WorkEval,
+    blocked: Outcome,
+    wait: runtime.Wait,
+    failed: []u8,
+};
+
 const Runner = struct {
     gpa: Allocator,
     arena: Allocator,
@@ -390,9 +524,25 @@ const Runner = struct {
     steps: []const journal.Step,
     cursor: usize = 0,
 
+    fn route_count(r: *const Runner) usize {
+        if (r.opts.subagent_routes.len > 0) return r.opts.subagent_routes.len;
+        return 1;
+    }
+
+    fn route_at(r: *const Runner, index: usize) ActiveRoute {
+        if (r.opts.subagent_routes.len > 0) {
+            assert(index < r.opts.subagent_routes.len);
+            const entry = r.opts.subagent_routes[index];
+            return .{ .model = entry.model, .effort = entry.effort };
+        }
+        assert(index == 0);
+        return .{ .model = r.opts.model, .effort = r.opts.effort };
+    }
+
     fn run_plain(r: *Runner) Allocator.Error!StepResult {
-        const work = switch (try r.run_work_step()) {
+        const work = switch (try r.run_work_with_fallback()) {
             .done => |w| w,
+            .blocked => |b| return .{ .done = b },
             .wait => |w| return .{ .wait = w },
             .failed => |msg| return .{ .failed = msg },
         };
@@ -400,8 +550,9 @@ const Runner = struct {
     }
 
     fn run_solo(r: *Runner) Allocator.Error!StepResult {
-        const work = switch (try r.run_work_step()) {
+        const work = switch (try r.run_work_with_fallback()) {
             .done => |w| w,
+            .blocked => |b| return .{ .done = b },
             .wait => |w| return .{ .wait = w },
             .failed => |msg| return .{ .failed = msg },
         };
@@ -409,6 +560,79 @@ const Runner = struct {
             return .{ .done = blocked };
         }
         return r.run_check_step(work);
+    }
+
+    fn run_work_with_fallback(r: *Runner) Allocator.Error!WorkLoopOutcome {
+        const routes_len = r.route_count();
+        assert(routes_len > 0);
+        const max_iterations = routes_len * (MAX_QUOTA_WAITS + 1);
+
+        var route_index: usize = 0;
+        var quota_waits: u32 = 0;
+        var base_branch: []const u8 = "";
+        var handoff: []const u8 = "";
+
+        var iteration: usize = 0;
+        while (iteration < max_iterations) : (iteration += 1) {
+            const route = r.route_at(route_index);
+            const work = switch (try r.run_work_step(
+                route,
+                route_index,
+                quota_waits,
+                base_branch,
+                handoff,
+            )) {
+                .done => |w| w,
+                .wait => |w| return .{ .wait = w },
+                .failed => |msg| return .{ .failed = msg },
+            };
+
+            if (work.refused.len > 0 or !fallback_for_cause(work.end_cause, work.content_flagged)) {
+                return .{ .done = work };
+            }
+
+            const wip = switch (try r.run_wip_commit_step(work, route_index, quota_waits)) {
+                .ok => |saved| saved,
+                .blocked => |outcome| return .{ .blocked = outcome },
+                .failed => |msg| return .{ .failed = msg },
+            };
+
+            if (wip.branch.len > 0) {
+                base_branch = wip.branch;
+            } else if (work.branch.len > 0) {
+                base_branch = work.branch;
+            }
+            if (work.answer.len > 0) {
+                handoff = work.answer;
+            }
+
+            if (route_index + 1 < routes_len) {
+                route_index += 1;
+                continue;
+            }
+
+            if (quota_waits >= MAX_QUOTA_WAITS) {
+                const detail = if (work.@"error".len > 0)
+                    work.@"error"
+                else if (work.result.len > 0)
+                    work.result
+                else
+                    "all subagent routes exhausted after quota waits";
+                return .{ .blocked = .{ .blocked = .{
+                    .cause = .quota_exhausted,
+                    .detail = try r.gpa.dupe(u8, detail),
+                } } };
+            }
+
+            switch (try r.run_quota_sleep_step(work, quota_waits + 1)) {
+                .done => {},
+                .wait => |w| return .{ .wait = w },
+                .failed => |msg| return .{ .failed = msg },
+            }
+            quota_waits += 1;
+            route_index = 0;
+        }
+        unreachable;
     }
 
     fn finish_work_only(r: *Runner, work: WorkEval) Allocator.Error!StepResult {
@@ -499,16 +723,28 @@ const Runner = struct {
         return .{ .created = ref };
     }
 
-    fn run_work_step(r: *Runner) Allocator.Error!WorkStepOutcome {
+    fn run_work_step(
+        r: *Runner,
+        route: ActiveRoute,
+        route_index: usize,
+        quota_wait: u32,
+        base_branch: []const u8,
+        handoff: []const u8,
+    ) Allocator.Error!WorkStepOutcome {
         const verb = verb_for_kind(r.opts.kind);
         const input_json = try std.json.Stringify.valueAlloc(r.arena, WorkInput{
             .workflow = @tagName(r.opts.workflow),
             .kind = @tagName(r.opts.kind),
             .task = r.opts.task,
             .name = r.opts.name,
-            .model = r.opts.model,
+            .model = route.model,
+            .effort = route.effort_name(),
+            .base_branch = base_branch,
+            .handoff = handoff,
             .worktree = r.opts.worktree,
             .group = r.opts.group,
+            .route_index = route_index,
+            .quota_wait = quota_wait,
         }, .{});
 
         const advance = try r.advance_step(verb, input_json);
@@ -545,7 +781,15 @@ const Runner = struct {
         const child_id: []const u8, const initial_status: ?runtime.ChildStatus =
             if (recorded_child.len > 0)
                 .{ recorded_child, null }
-            else switch (try r.ensure_child_started(ref, derived_id, req_id, input_json)) {
+            else switch (try r.ensure_child_started(
+                ref,
+                derived_id,
+                req_id,
+                input_json,
+                route,
+                base_branch,
+                handoff,
+            )) {
                 .started => |s| .{ s.child_id, s.status },
                 .refused => |work_eval| return .{ .done = work_eval },
                 .failed => |msg| return .{ .failed = msg },
@@ -590,6 +834,10 @@ const Runner = struct {
             .@"error" = status.@"error",
             .branch = status.branch,
             .head = status.head,
+            .end_cause = @tagName(status.end_cause),
+            .content_flagged = status.content_flagged,
+            .reset_at_ms = status.reset_at_ms,
+            .answer = status.answer,
         };
         const record_json = try std.json.Stringify.valueAlloc(r.arena, record, .{});
         const journal_outcome: journal.Outcome = switch (status.state) {
@@ -612,6 +860,10 @@ const Runner = struct {
             .branch = status.branch,
             .head = status.head,
             .refused = "",
+            .end_cause = status.end_cause,
+            .content_flagged = status.content_flagged,
+            .reset_at_ms = status.reset_at_ms,
+            .answer = status.answer,
         } };
     }
 
@@ -630,6 +882,9 @@ const Runner = struct {
         derived_id: []const u8,
         req_id: []const u8,
         input_json: []const u8,
+        route: ActiveRoute,
+        base_branch: []const u8,
+        handoff: []const u8,
     ) Allocator.Error!EnsureChildResult {
         // Recover cleanly when a crash occurred after `start_child` returned and before
         // `journal_child` committed: look up the deterministic run id first.
@@ -660,7 +915,10 @@ const Runner = struct {
             .task = r.opts.task,
             .kind = r.opts.kind,
             .name = r.opts.name,
-            .model = r.opts.model,
+            .model = route.model,
+            .effort = route.effort,
+            .base_branch = base_branch,
+            .handoff = handoff,
             .worktree = r.opts.worktree,
             .group = r.opts.group,
         }) catch |err| {
@@ -676,6 +934,7 @@ const Runner = struct {
                     .state = @tagName(run_module.State.failed),
                     .report = @tagName(run_module.Report.none),
                     .refused = why,
+                    .end_cause = @tagName(run_module.EndCause.none),
                 }, .{});
                 journal.journal_end(r.opts.db, ref, .{
                     .failed = .{ .cause = .refused, .result = record_json },
@@ -696,6 +955,10 @@ const Runner = struct {
                     .branch = "",
                     .head = "",
                     .refused = why,
+                    .end_cause = .none,
+                    .content_flagged = false,
+                    .reset_at_ms = null,
+                    .answer = "",
                 } };
             },
         };
@@ -721,6 +984,11 @@ const Runner = struct {
             return error.BadRecord;
         const report = std.meta.stringToEnum(run_module.Report, rec.report) orelse
             return error.BadRecord;
+        const end_cause: run_module.EndCause = if (rec.end_cause.len == 0)
+            .none
+        else
+            std.meta.stringToEnum(run_module.EndCause, rec.end_cause) orelse
+                return error.BadRecord;
         return .{
             .child_id = rec.child_id,
             .state = state,
@@ -730,7 +998,235 @@ const Runner = struct {
             .branch = rec.branch,
             .head = rec.head,
             .refused = rec.refused,
+            .end_cause = end_cause,
+            .content_flagged = rec.content_flagged,
+            .reset_at_ms = rec.reset_at_ms,
+            .answer = rec.answer,
         };
+    }
+
+    fn run_wip_commit_step(
+        r: *Runner,
+        work: WorkEval,
+        route_index: usize,
+        quota_wait: u32,
+    ) Allocator.Error!WipStepOutcome {
+        const input_json = try std.json.Stringify.valueAlloc(r.arena, WipCommitInput{
+            .workflow = @tagName(r.opts.workflow),
+            .child_id = work.child_id,
+            .branch = work.branch,
+            .head = work.head,
+            .route_index = route_index,
+            .quota_wait = quota_wait,
+        }, .{});
+
+        const advance = try r.advance_step(.handoff, input_json);
+        const ref: journal.StepRef = switch (advance) {
+            .failed => |msg| return .{ .failed = msg },
+            .existing => |st| switch (st.state) {
+                .done, .failed => return r.outcome_from_wip_record(st.result orelse "{}"),
+                .pending, .running => blk: {
+                    const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
+                    if (st.attempt >= runtime.MAX_ATTEMPTS) {
+                        const fail_json =
+                            "{\"status\":\"failed\",\"detail\":" ++
+                            "\"wip commit step exceeded max attempts after host restart\"}";
+                        journal.journal_end(r.opts.db, step_ref, .{
+                            .failed = .{ .cause = .host_restart, .result = fail_json },
+                        }, r.opts.now_ms) catch |err| {
+                            const msg = try std.fmt.allocPrint(
+                                r.gpa,
+                                "workflow journal_end failed: {t}",
+                                .{err},
+                            );
+                            return .{ .failed = msg };
+                        };
+                        return .{ .failed = try r.gpa.dupe(
+                            u8,
+                            "workflow: wip commit step exceeded max attempts after host restart",
+                        ) };
+                    }
+                    _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
+                        const msg = try std.fmt.allocPrint(
+                            r.gpa,
+                            "workflow journal_retry failed: {t}",
+                            .{err},
+                        );
+                        return .{ .failed = msg };
+                    };
+                    break :blk step_ref;
+                },
+            },
+            .created => |created| created,
+        };
+
+        const commit_fn = r.opts.callbacks.commit_wip orelse {
+            return r.finish_wip_blocked(ref, "commit_wip callback is required for route fallback");
+        };
+        const target: CheckTarget = .{
+            .child_id = work.child_id,
+            .branch = work.branch,
+            .head = work.head,
+        };
+        const wip_res = commit_fn(
+            r.opts.callbacks.effective_tree_ctx(),
+            r.arena,
+            target,
+        ) catch |err| {
+            const msg = try std.fmt.allocPrint(
+                r.arena,
+                "workflow commit_wip failed: {t}",
+                .{err},
+            );
+            const fail_json = try std.json.Stringify.valueAlloc(r.arena, .{
+                .ok = false,
+                .@"error" = msg,
+            }, .{});
+            journal.journal_end(r.opts.db, ref, .{
+                .failed = .{ .cause = .@"error", .result = fail_json },
+            }, r.opts.now_ms) catch |jerr| {
+                std.log.warn("workflow: journal_end on wip commit error failed: {t}", .{jerr});
+            };
+            return .{ .failed = try r.gpa.dupe(u8, msg) };
+        };
+
+        return switch (wip_res) {
+            .committed => |c| r.finish_wip_saved(ref, .committed, c.branch, c.head),
+            .clean => |c| r.finish_wip_saved(ref, .clean, c.branch, c.head),
+            .failed => |why| r.finish_wip_blocked(
+                ref,
+                if (why.len > 0) why else "wip commit failed",
+            ),
+        };
+    }
+
+    fn finish_wip_saved(
+        r: *Runner,
+        ref: journal.StepRef,
+        status: WipRecordStatus,
+        branch: []const u8,
+        head: []const u8,
+    ) Allocator.Error!WipStepOutcome {
+        const record_json = try std.json.Stringify.valueAlloc(r.arena, WipCommitRecord{
+            .status = @tagName(status),
+            .branch = branch,
+            .head = head,
+        }, .{});
+        journal.journal_end(r.opts.db, ref, .{ .done = record_json }, r.opts.now_ms) catch |err| {
+            const msg = try std.fmt.allocPrint(r.gpa, "workflow journal_end failed: {t}", .{err});
+            return .{ .failed = msg };
+        };
+        return .{ .ok = .{ .branch = branch, .head = head } };
+    }
+
+    fn finish_wip_blocked(
+        r: *Runner,
+        ref: journal.StepRef,
+        detail: []const u8,
+    ) Allocator.Error!WipStepOutcome {
+        const record_json = try std.json.Stringify.valueAlloc(r.arena, WipCommitRecord{
+            .status = @tagName(WipRecordStatus.failed),
+            .detail = detail,
+        }, .{});
+        journal.journal_end(r.opts.db, ref, .{ .done = record_json }, r.opts.now_ms) catch |err| {
+            const msg = try std.fmt.allocPrint(r.gpa, "workflow journal_end failed: {t}", .{err});
+            return .{ .failed = msg };
+        };
+        return .{ .blocked = .{ .blocked = .{
+            .cause = .wip_commit_failed,
+            .detail = try r.gpa.dupe(u8, detail),
+        } } };
+    }
+
+    fn outcome_from_wip_record(r: *Runner, raw: []const u8) Allocator.Error!WipStepOutcome {
+        const WireWip = struct {
+            status: []const u8 = "",
+            branch: []const u8 = "",
+            head: []const u8 = "",
+            detail: []const u8 = "",
+            @"error": []const u8 = "",
+        };
+        const rec = std.json.parseFromSliceLeaky(
+            WireWip,
+            r.arena,
+            raw,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                return .{ .failed = try r.gpa.dupe(
+                    u8,
+                    "workflow: invalid journaled wip commit record",
+                ) };
+            },
+        };
+        if (rec.status.len == 0 and rec.@"error".len > 0) {
+            return .{ .failed = try r.gpa.dupe(u8, rec.@"error") };
+        }
+        const status = std.meta.stringToEnum(WipRecordStatus, rec.status) orelse {
+            return .{ .failed = try r.gpa.dupe(
+                u8,
+                "workflow: unknown journaled wip commit status",
+            ) };
+        };
+        return switch (status) {
+            .committed, .clean => .{ .ok = .{ .branch = rec.branch, .head = rec.head } },
+            .failed => .{ .blocked = .{ .blocked = .{
+                .cause = .wip_commit_failed,
+                .detail = try r.gpa.dupe(
+                    u8,
+                    if (rec.detail.len > 0) rec.detail else "wip commit failed",
+                ),
+            } } },
+        };
+    }
+
+    fn run_quota_sleep_step(
+        r: *Runner,
+        work: WorkEval,
+        quota_wait: u32,
+    ) Allocator.Error!SleepStepOutcome {
+        const input_json = try std.json.Stringify.valueAlloc(r.arena, SleepInput{
+            .workflow = @tagName(r.opts.workflow),
+            .child_id = work.child_id,
+            .quota_wait = quota_wait,
+            .reset_at_ms = work.reset_at_ms,
+        }, .{});
+
+        const advance = try r.advance_step(.sleep, input_json);
+        const StepTimer = struct { journal.StepRef, i64 };
+        const ref, const created_ms = @as(StepTimer, switch (advance) {
+            .failed => |msg| return .{ .failed = msg },
+            .existing => |st| switch (st.state) {
+                .done, .failed => return .done,
+                .pending, .running => .{ .{ .run = r.opts.owner, .n = st.n }, st.created },
+            },
+            .created => |created| .{ created, r.opts.now_ms },
+        });
+
+        const until_ms: i64 = if (work.reset_at_ms) |reset_ms|
+            (if (reset_ms > created_ms) reset_ms else created_ms + DEFAULT_QUOTA_BACKOFF_MS)
+        else
+            created_ms + DEFAULT_QUOTA_BACKOFF_MS;
+
+        if (r.opts.now_ms < until_ms) {
+            return .{ .wait = .{
+                .kind = .timer,
+                .arg = try r.gpa.dupe(u8, ""),
+                .until_ms = until_ms,
+            } };
+        }
+
+        const result_json = try std.fmt.allocPrint(
+            r.arena,
+            "{{\"ok\":true,\"until_ms\":{d}}}",
+            .{until_ms},
+        );
+        journal.journal_end(r.opts.db, ref, .{ .done = result_json }, r.opts.now_ms) catch |err| {
+            const msg = try std.fmt.allocPrint(r.gpa, "workflow journal_end failed: {t}", .{err});
+            return .{ .failed = msg };
+        };
+        return .done;
     }
 
     fn run_check_step(r: *Runner, work: WorkEval) Allocator.Error!StepResult {

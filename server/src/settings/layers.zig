@@ -1067,32 +1067,36 @@ pub fn strategy_skill_of_layer(
     return try arena.dupe(u8, document.string(.root));
 }
 
-/// Reads the merged `subagent_routes` list for `role` across allowed layers (session over project).
+/// Reads the merged `subagent_routes` table across allowed layers
+/// (session over project over global, merged per role).
+pub fn subagent_routes_table(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!strategy.RouteTable {
+    const key = @tagName(table.Key.subagent_routes);
+    const allowed = table.layers_of(key);
+    var out: strategy.RouteTable = .empty;
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        if (!allowed.contains(layer)) continue;
+        const text = stack.get(layer).get(key) orelse continue;
+        const parsed = strategy.parse_subagent_routes(arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        out = out.merge(parsed);
+    }
+    return out;
+}
+
+/// Reads the merged `subagent_routes` list for `role` across allowed layers
+/// (session over project over global, merged per role).
 pub fn subagent_routes_of(
     arena: std.mem.Allocator,
     stack: *const Stack,
     role: strategy.RouteRole,
 ) std.mem.Allocator.Error![]const strategy.RouteEntry {
-    const merged = try merge(arena, stack, @tagName(table.Key.subagent_routes));
-    const text = merged.value orelse return &.{};
-    var document = Document.parse(arena, text) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => unreachable, // merge gives only valid values
-    };
-    defer document.deinit(arena);
-    const list = document.find(.root, @tagName(role)) orelse return &.{};
-    const count = document.len(list);
-    assert(count > 0 and count <= SUBAGENT_ROUTES_MAX);
-    const entries = try arena.alloc(strategy.RouteEntry, count);
-    for (entries, 0..) |*slot, index| {
-        const raw = document.string(document.element(list, @intCast(index)));
-        const parsed = strategy.RouteEntry.parse(raw) catch unreachable;
-        slot.* = .{
-            .model = try arena.dupe(u8, parsed.model),
-            .effort = parsed.effort,
-        };
-    }
-    return entries;
+    const routes = try subagent_routes_table(arena, stack);
+    return routes.get(role);
 }
 
 /// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views

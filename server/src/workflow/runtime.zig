@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
+const provider_types = @import("../providers/types.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
 const run_module = @import("../subagent/run.zig");
 const lua_engine = @import("../lua/engine.zig");
@@ -39,6 +40,9 @@ pub const ChildSpec = struct {
     kind: run_module.TaskKind = .code,
     name: []const u8 = "",
     model: []const u8 = "",
+    effort: ?provider_types.Effort = null,
+    base_branch: []const u8 = "",
+    handoff: []const u8 = "",
     worktree: bool = false,
     group: []const u8 = "",
 };
@@ -57,6 +61,10 @@ pub const ChildStatus = struct {
     branch: []const u8 = "",
     head: []const u8 = "",
     verdict: ?branch_ledger.Verdict = null,
+    end_cause: run_module.EndCause = .none,
+    content_flagged: bool = false,
+    reset_at_ms: ?i64 = null,
+    answer: []const u8 = "",
 };
 
 pub const MailItem = struct {
