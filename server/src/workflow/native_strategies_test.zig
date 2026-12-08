@@ -49,6 +49,8 @@ const StartedSpec = struct {
     model_len: usize = 0,
     effort: ?strategy.Effort = null,
     worktree: bool = false,
+    handoff_buf: [256]u8 = undefined,
+    handoff_len: usize = 0,
     task_buf: [1024]u8 = undefined,
     task_len: usize = 0,
 
@@ -62,6 +64,10 @@ const StartedSpec = struct {
 
     fn model(self: *const StartedSpec) []const u8 {
         return self.model_buf[0..self.model_len];
+    }
+
+    fn handoff(self: *const StartedSpec) []const u8 {
+        return self.handoff_buf[0..self.handoff_len];
     }
 
     fn task(self: *const StartedSpec) []const u8 {
@@ -116,6 +122,9 @@ const StrategyHost = struct {
     provide_check_cb: bool = true,
     open_decisions: []const []const u8 = &.{},
     provide_decisions_cb: bool = false,
+    verify_plan_db: ?journal.Db = null,
+    verify_plan_owner: []const u8 = "",
+    plan_seen_done_before_cancel: bool = false,
 
     fn callbacks(self: *StrategyHost) native.NativeCallbacks {
         return .{
@@ -189,6 +198,7 @@ const StrategyHost = struct {
         rec.id_len = copy_trunc(&rec.id_buf, spec.id);
         rec.name_len = copy_trunc(&rec.name_buf, spec.name);
         rec.model_len = copy_trunc(&rec.model_buf, spec.model);
+        rec.handoff_len = copy_trunc(&rec.handoff_buf, spec.handoff);
         rec.task_len = copy_trunc(&rec.task_buf, spec.task);
         self.started[call_idx] = rec;
 
@@ -221,11 +231,25 @@ const StrategyHost = struct {
 
     fn on_cancel_child(
         ctx: *anyopaque,
-        _: std.mem.Allocator,
+        arena: std.mem.Allocator,
         id: []const u8,
         reason: []const u8,
     ) runtime.CallbackError!void {
         const self: *StrategyHost = @ptrCast(@alignCast(ctx));
+        if (self.cancel_calls == 0) {
+            if (self.verify_plan_db) |db| {
+                const steps = journal.journal_load(db, arena, self.verify_plan_owner) catch
+                    return error.Failed;
+                for (steps) |st| {
+                    if (st.verb == .decide and st.state == .done and
+                        std.mem.indexOf(u8, st.input, "\"cancel_plan\"") != null)
+                    {
+                        self.plan_seen_done_before_cancel = true;
+                        break;
+                    }
+                }
+            }
+        }
         const idx = self.cancel_calls;
         self.cancel_calls += 1;
         var rec: CancelledChild = .{};
@@ -818,18 +842,19 @@ test "native workflow: finding read-only think worker and deterministic verifier
         try testing.expectEqual(@as(u32, 1), host.verifier_calls);
     }
 
-    // Case 3: verifier falls back to run_check when run_verifier is null; blocks when neither set.
+    // Case 3: missing run_verifier refuses cleanly as invalid_config and NEVER runs run_check.
     {
         var host: StrategyHost = .{
             .provide_verifier_cb = false,
-            .check_result = .{ .failed = .{ .exit_code = 1, .output = "check tail" } },
+            .provide_check_cb = true,
+            .check_result = .{ .failed = .{ .exit_code = 1, .output = "wrong check command" } },
         };
         const opts: native.Options = .{
             .db = tdb.db,
             .owner = "yw_0000000000006203",
             .workflow = .finding,
-            .task = "check fallback",
-            .verifier_command = "zig build check",
+            .task = "missing verifier callback",
+            .verifier_command = "zig build test_server -Dfilter=specific",
             .route_table = test_route_table(),
             .now_ms = 3_000,
             .callbacks = host.callbacks(),
@@ -848,15 +873,32 @@ test "native workflow: finding read-only think worker and deterministic verifier
         defer r2.deinit(gpa);
         switch (r2) {
             .done => |outcome| switch (outcome) {
-                .passed => |summary| {
-                    try testing.expect(std.mem.indexOf(u8, summary, "exit 1") != null);
-                    try testing.expect(std.mem.indexOf(u8, summary, "check tail") != null);
+                .blocked => |b| {
+                    try testing.expectEqual(native.BlockCause.invalid_config, b.cause);
+                    try testing.expect(
+                        std.mem.indexOf(u8, b.detail, "no verifier callback") != null,
+                    );
                 },
-                .blocked, .reviewed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
-        try testing.expectEqual(@as(u32, 1), host.check_calls);
+        try testing.expectEqual(@as(u32, 0), host.check_calls);
+        try testing.expectEqual(@as(u32, 0), host.verifier_calls);
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
+
+        // Replay after missing_config journaled: still blocked(.invalid_config) with zero calls!
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        switch (r3) {
+            .done => |outcome| switch (outcome) {
+                .blocked => |b| try testing.expectEqual(native.BlockCause.invalid_config, b.cause),
+                .passed, .reviewed => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 0), host.check_calls);
+        try testing.expectEqual(@as(u32, 1), host.start_calls);
     }
 }
 
@@ -1550,4 +1592,402 @@ test "native workflow: crash recovery replay across review_panel and finding_fan
         }
         try testing.expectEqual(@as(u32, 2), host.cancel_calls);
     }
+}
+
+test "native workflow: review_panel per-member S4 route fallback and exhaustion" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    // Case 1: panel member hits quota on route 0 and succeeds on route 1 without cancelling panel;
+    // out-of-order concurrent member fallbacks replay cleanly without divergence.
+    {
+        var host: StrategyHost = .{};
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = "yw_0000000000006701",
+            .workflow = .review_panel,
+            .task = "route fallback panel",
+            .review_tip = "tip_fb1",
+            .route_table = test_route_table(),
+            .now_ms = 1_000,
+            .callbacks = host.callbacks(),
+        };
+
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u32, 3), host.start_calls);
+        const id0 = try gpa.dupe(u8, host.started[0].id());
+        defer gpa.free(id0);
+        const id1 = try gpa.dupe(u8, host.started[1].id());
+        defer gpa.free(id1);
+        const id2 = try gpa.dupe(u8, host.started[2].id());
+        defer gpa.free(id2);
+
+        // Member 1 (tests) hits quota on route 0 while members 0 and 2 are still running.
+        host.set_child_status(id1, .{
+            .id = id1,
+            .state = .failed,
+            .end_cause = .quota,
+            .@"error" = "rate limited on primary",
+            .answer = "partial tests scan",
+        });
+
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        switch (r2) {
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.children, w.kind),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 0), host.cancel_calls);
+        try testing.expectEqual(@as(u32, 0), host.commit_wip_calls);
+        try testing.expectEqual(@as(u32, 4), host.start_calls);
+        try testing.expectEqualStrings("review-tests", host.started[3].name());
+        try testing.expectEqualStrings("mock/think-backup", host.started[3].model());
+        try testing.expect(!host.started[3].worktree);
+        try testing.expectEqualStrings("partial tests scan", host.started[3].handoff());
+        const id1_backup = try gpa.dupe(u8, host.started[3].id());
+        defer gpa.free(id1_backup);
+
+        // Member 0 (policy) ALSO hits quota later (out-of-order relative to member 1!)
+        // while member 2 finishes with approve.
+        host.set_child_status(id0, .{
+            .id = id0,
+            .state = .failed,
+            .end_cause = .login,
+            .@"error" = "login expired",
+        });
+        host.set_child_status(id2, .{
+            .id = id2,
+            .state = .done,
+            .status = .pass,
+            .verdict = .approve,
+            .result = "behavior ok",
+        });
+
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        switch (r3) {
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.children, w.kind),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 0), host.cancel_calls);
+        try testing.expectEqual(@as(u32, 5), host.start_calls);
+        try testing.expectEqualStrings("review-policy", host.started[4].name());
+        try testing.expectEqualStrings("mock/think-backup", host.started[4].model());
+        try testing.expect(!host.started[4].worktree);
+        const id0_backup = try gpa.dupe(u8, host.started[4].id());
+        defer gpa.free(id0_backup);
+
+        // Both backup reviewers approve -> whole panel approves with zero cancels!
+        host.set_child_status(id0_backup, .{
+            .id = id0_backup,
+            .state = .done,
+            .status = .pass,
+            .verdict = .approve,
+            .result = "policy ok on backup",
+        });
+        host.set_child_status(id1_backup, .{
+            .id = id1_backup,
+            .state = .done,
+            .status = .pass,
+            .verdict = .approve,
+            .result = "tests ok on backup",
+        });
+
+        var r4 = try native.step(gpa, opts);
+        defer r4.deinit(gpa);
+        switch (r4) {
+            .done => |outcome| switch (outcome) {
+                .reviewed => |rev| {
+                    try testing.expectEqual(branch_ledger.Verdict.approve, rev.verdict);
+                    try testing.expectEqual(@as(usize, 0), rev.blockers.len);
+                },
+                .passed, .blocked => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 0), host.cancel_calls);
+        try testing.expectEqual(@as(u32, 0), host.commit_wip_calls);
+    }
+
+    // Case 2: member exhausts all think routes + quota waits -> panel cancels live siblings.
+    {
+        const scopes = [_]native.ReviewScope{ .policy, .tests };
+        var host: StrategyHost = .{};
+        var now_ms: i64 = 10_000;
+        const make_opts = struct {
+            fn call(db: journal.Db, h: *StrategyHost, t: i64) native.Options {
+                return .{
+                    .db = db,
+                    .owner = "yw_0000000000006702",
+                    .workflow = .review_panel,
+                    .task = "exhaust all routes",
+                    .review_scopes = &scopes,
+                    .route_table = test_route_table(),
+                    .now_ms = t,
+                    .callbacks = h.callbacks(),
+                };
+            }
+        }.call;
+
+        var r1 = try native.step(gpa, make_opts(tdb.db, &host, now_ms));
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u32, 2), host.start_calls);
+        const sibling_id = try gpa.dupe(u8, host.started[1].id());
+        defer gpa.free(sibling_id);
+
+        // Fail every attempt for member 0 with .quota across all routes and MAX_QUOTA_WAITS.
+        var last_policy_idx: usize = 0;
+        var blocked_ok = false;
+        var iter: usize = 0;
+        while (iter < 16) : (iter += 1) {
+            const fail_id = host.started[last_policy_idx].id();
+            host.set_child_status(fail_id, .{
+                .id = fail_id,
+                .state = .failed,
+                .end_cause = .quota,
+                .@"error" = "quota still exhausted",
+            });
+            now_ms += native.DEFAULT_QUOTA_BACKOFF_MS + 1;
+
+            const starts_before = host.start_calls;
+            var res = try native.step(gpa, make_opts(tdb.db, &host, now_ms));
+            defer res.deinit(gpa);
+            switch (res) {
+                .wait => {
+                    if (host.start_calls > starts_before) {
+                        last_policy_idx = host.start_calls - 1;
+                    }
+                },
+                .done => |outcome| switch (outcome) {
+                    .blocked => |b| {
+                        try testing.expectEqual(native.BlockCause.panel_member_failed, b.cause);
+                        try testing.expect(
+                            std.mem.indexOf(u8, b.detail, "quota still exhausted") != null,
+                        );
+                        blocked_ok = true;
+                        break;
+                    },
+                    .passed, .reviewed => return error.TestUnexpectedResult,
+                },
+                .failed => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expect(blocked_ok);
+        try testing.expectEqual(@as(u32, 1), host.cancel_calls);
+        try testing.expect(host.was_cancelled(sibling_id));
+    }
+
+    // Case 3: member 0 falls back to route 1, then member 1 crashes -> cancels member 0's backup.
+    {
+        const scopes = [_]native.ReviewScope{ .policy, .tests };
+        var host: StrategyHost = .{};
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = "yw_0000000000006703",
+            .workflow = .review_panel,
+            .task = "cancel live backup",
+            .review_scopes = &scopes,
+            .route_table = test_route_table(),
+            .now_ms = 20_000,
+            .callbacks = host.callbacks(),
+        };
+
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        const id0 = try gpa.dupe(u8, host.started[0].id());
+        defer gpa.free(id0);
+        const id1 = try gpa.dupe(u8, host.started[1].id());
+        defer gpa.free(id1);
+
+        host.set_child_status(id0, .{
+            .id = id0,
+            .state = .failed,
+            .end_cause = .quota,
+            .@"error" = "primary quota",
+        });
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(u32, 3), host.start_calls);
+        const id0_backup = try gpa.dupe(u8, host.started[2].id());
+        defer gpa.free(id0_backup);
+
+        // Now member 1 suffers a non-retryable crash while id0_backup is live.
+        host.set_child_status(id1, .{
+            .id = id1,
+            .state = .failed,
+            .end_cause = .crash,
+            .@"error" = "tests crashed",
+        });
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        switch (r3) {
+            .done => |outcome| switch (outcome) {
+                .blocked => |b| {
+                    try testing.expectEqual(native.BlockCause.panel_member_failed, b.cause);
+                    try testing.expect(std.mem.indexOf(u8, b.detail, "tests crashed") != null);
+                },
+                .passed, .reviewed => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u32, 1), host.cancel_calls);
+        try testing.expect(host.was_cancelled(id0_backup));
+        try testing.expect(!host.was_cancelled(id0));
+    }
+}
+
+test "native workflow: cancel plan journaled before cancel_child and mid-cancel crash replay" {
+    var tdb = try workers_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000006801";
+    var host: StrategyHost = .{
+        .verify_plan_db = tdb.db,
+        .verify_plan_owner = owner,
+    };
+    const opts: native.Options = .{
+        .db = tdb.db,
+        .owner = owner,
+        .workflow = .review_panel,
+        .task = "mid-cancel crash replay",
+        .review_tip = "tip_mc1",
+        .route_table = test_route_table(),
+        .now_ms = 1_000,
+        .callbacks = host.callbacks(),
+    };
+
+    // Start all 3 reviewers.
+    var r1 = try native.step(gpa, opts);
+    defer r1.deinit(gpa);
+    try testing.expectEqual(@as(u32, 3), host.start_calls);
+    const id0 = try gpa.dupe(u8, host.started[0].id());
+    defer gpa.free(id0);
+    const id1 = try gpa.dupe(u8, host.started[1].id());
+    defer gpa.free(id1);
+    const id2 = try gpa.dupe(u8, host.started[2].id());
+    defer gpa.free(id2);
+
+    // Middle reviewer (index 1) fails while lower-index member 0 and higher-index member 2 run.
+    host.set_child_status(id1, .{
+        .id = id1,
+        .state = .failed,
+        .end_cause = .crash,
+        .@"error" = "tests reviewer died",
+    });
+
+    // Step 2: verify cancel_plan is ALREADY persisted (.done) in SQLite BEFORE first cancel_child!
+    var r2 = try native.step(gpa, opts);
+    defer r2.deinit(gpa);
+    switch (r2) {
+        .done => |outcome| switch (outcome) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.panel_member_failed, b.cause);
+                try testing.expect(std.mem.indexOf(u8, b.detail, "tests reviewer died") != null);
+            },
+            .passed, .reviewed => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(host.plan_seen_done_before_cancel);
+    try testing.expectEqual(@as(u32, 2), host.cancel_calls);
+    try testing.expect(host.was_cancelled(id0));
+    try testing.expect(host.was_cancelled(id2));
+
+    // Scenario A: simulate crash MID-CANCEL after cancel_plan (n=4) and cancel_member(id0) (n=5)
+    // committed, BEFORE cancel_member(id2) (n=6) ran. Crucially, id0 is ALREADY .cancelled!
+    try tdb.db.exec(
+        "DELETE FROM workflow_step WHERE run = 'yw_0000000000006801' AND n = 6",
+    );
+    host.set_child_status(id2, .{
+        .id = id2,
+        .state = .running,
+        .status = .none,
+    });
+    host.cancel_calls = 0;
+
+    var r3 = try native.step(gpa, opts);
+    defer r3.deinit(gpa);
+    switch (r3) {
+        .done => |outcome| switch (outcome) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.panel_member_failed, b.cause);
+                try testing.expect(std.mem.indexOf(u8, b.detail, "tests reviewer died") != null);
+            },
+            .passed, .reviewed => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    // Only id2 is cancelled; id0 is NOT re-cancelled and never masks id1's blocker!
+    try testing.expectEqual(@as(u32, 1), host.cancel_calls);
+    try testing.expect(host.was_cancelled(id2));
+    try testing.expect(!host.was_cancelled(id0));
+
+    // Scenario B: simulate crash AFTER cancel_child(id0) marked id0 .cancelled in host,
+    // BEFORE journal_end on cancel_member(id0) (n=5) committed, and before n=6 ran.
+    try tdb.db.exec(
+        "UPDATE workflow_step SET state = 'running', result = NULL, ended = 0 " ++
+            "WHERE run = 'yw_0000000000006801' AND n = 5",
+    );
+    try tdb.db.exec(
+        "DELETE FROM workflow_step WHERE run = 'yw_0000000000006801' AND n = 6",
+    );
+    host.set_child_status(id2, .{
+        .id = id2,
+        .state = .running,
+        .status = .none,
+    });
+    host.cancel_calls = 0;
+
+    var r4 = try native.step(gpa, opts);
+    defer r4.deinit(gpa);
+    switch (r4) {
+        .done => |outcome| switch (outcome) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.panel_member_failed, b.cause);
+                try testing.expect(std.mem.indexOf(u8, b.detail, "tests reviewer died") != null);
+            },
+            .passed, .reviewed => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    // lookup_child sees id0 is already .cancelled -> skips duplicate cancel of id0, cancels id2.
+    try testing.expectEqual(@as(u32, 1), host.cancel_calls);
+    try testing.expect(host.was_cancelled(id2));
+    try testing.expect(!host.was_cancelled(id0));
+
+    // Scenario C: simulate crash right AFTER cancel_plan (n=4) committed, BEFORE any cancel ran,
+    // even if member 0 later failed with different noise.
+    try tdb.db.exec(
+        "DELETE FROM workflow_step WHERE run = 'yw_0000000000006801' AND n >= 5",
+    );
+    host.set_child_status(id0, .{
+        .id = id0,
+        .state = .running,
+        .status = .none,
+    });
+    host.set_child_status(id2, .{
+        .id = id2,
+        .state = .running,
+        .status = .none,
+    });
+    host.cancel_calls = 0;
+
+    var r5 = try native.step(gpa, opts);
+    defer r5.deinit(gpa);
+    switch (r5) {
+        .done => |outcome| switch (outcome) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.panel_member_failed, b.cause);
+                try testing.expect(std.mem.indexOf(u8, b.detail, "tests reviewer died") != null);
+            },
+            .passed, .reviewed => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 2), host.cancel_calls);
+    try testing.expect(host.was_cancelled(id0));
+    try testing.expect(host.was_cancelled(id2));
 }
