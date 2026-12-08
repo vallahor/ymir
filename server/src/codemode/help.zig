@@ -996,6 +996,26 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
 });
 
 pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contract(\"{s}\").";
+/// A copy-paste call of the tools models call most, by bare name. In a run of an agent
+/// session signature(NAME) shows it on its `Example:` line, contract(NAME) as its `example`
+/// field and line; a run without a session keeps the recorded texts.
+pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "read", "text(tools.read{path=\"src/main.zig\", offset=1, limit=80})" },
+    .{
+        "grep",
+        "local r = tools.grep({pattern=\"fn main\", path=\"src\"}, {structured=true}) " ++
+            "for _, it in ipairs(r.items) do print(it.path, it.line, it.text) end",
+    },
+    .{ "edit", "tools.edit{path=\"src/main.zig\", oldText=\"old line\", newText=\"new line\"}" },
+    .{ "write", "tools.write{path=\"notes.txt\", content=\"text\"}" },
+    .{ "find", "text(tools.find{path=\"src\", pattern=\"*.zig\"})" },
+    .{ "ls", "text(tools.ls{path=\"src\"})" },
+    .{
+        "bash",
+        "local r = tools.bash({command=\"zig build check\"}, {structured=true}) " ++
+            "print(r.exit, r.tail)",
+    },
+});
 pub const ARGS_OF = std.StaticStringMap([]const u8).initComptime(.{.{ "check", "check" }});
 pub const PLAN_ACTIONS =
     "\nActions: create{title,steps,summary?}; step " ++

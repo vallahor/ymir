@@ -23,6 +23,8 @@ const SpecTests = @import("SpecTests.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
+const trim = @import("trim.zig");
+const loop_brake = @import("loop_brake.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const spill_file = @import("../harness/spill.zig");
 const resume_module = @import("resume.zig");
@@ -262,6 +264,7 @@ fn set_request(tool: *AgentTool, text: []const u8) void {
 fn folded(context: *anyopaque) void {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     tool.kept.drop(.fold);
+    tool.session_store.on_fold(tool.io);
     tool.invalidate_tests();
 }
 
@@ -644,6 +647,7 @@ fn run_script(
             return .{ .text = ARGS_ERROR, .is_error = true };
         },
     };
+    const brake_key = loop_brake.canonical_key(args.code);
     // A resume call never runs while it streams (stream.zig): it runs whole here.
     if (streamed) |slot| {
         const s = slot.stream.?;
@@ -656,11 +660,19 @@ fn run_script(
                 .text = OUT_OF_MEMORY,
                 .is_error = true,
             };
-            if (done) |result| return tool.stream_result(arena, call, s, result);
+            if (done) |result| {
+                tool.note_run(brake_key, result);
+                return tool.stream_result(arena, call, s, result);
+            }
         }
     }
     // Only the direct entry selects a language from the arguments.
     _ = args.selected_language() orelse return .{ .text = LUA_ONLY, .is_error = true };
+    const braked = tool.brake_refusal(arena, brake_key) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    };
+    if (braked) |refused| return refused;
     var rewind: seam.RewindCatalog = undefined;
     const catalog = if (call.rewind) |owner| joined: {
         rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return .{
@@ -707,12 +719,56 @@ fn run_script(
         .outcome = tool.outcome,
         .bash_preferred = tool.bash_preference(),
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
+    tool.note_run(brake_key, result);
     return tool.result_with_details(
         arena,
         call.id,
         result,
         started.untilNow(tool.io, .awake).toMilliseconds(),
     ) catch .{ .text = OUT_OF_MEMORY, .is_error = true };
+}
+
+/// The refusal of a script that the session's loop brake stops (loop_brake.zig); null: the
+/// script runs.
+fn brake_refusal(
+    tool: *AgentTool,
+    arena: Allocator,
+    key: u64,
+) Allocator.Error!?agent_tools.Result {
+    const store = &tool.session_store;
+    const verdict = verdict: {
+        store.mutex.lockUncancelable(tool.io);
+        defer store.mutex.unlock(tool.io);
+        break :verdict store.brake.check(key, now_ms(tool.io));
+    };
+    return switch (verdict) {
+        .allow, .warn => null,
+        .refuse => |info| .{
+            .text = try arena.print(
+                "[{s}]\n{s}",
+                .{ loop_brake.REFUSED_HEAD, try loop_brake.refusal_text(arena, info) },
+            ),
+            .is_error = true,
+        },
+    };
+}
+
+/// Notes a finished run in the session's loop brake. The run's text stays as it is: exact
+/// results of a repeated script do not change; only the next identical call is refused.
+fn note_run(tool: *AgentTool, key: u64, result: codemode.Result) void {
+    const store = &tool.session_store;
+    store.mutex.lockUncancelable(tool.io);
+    defer store.mutex.unlock(tool.io);
+    _ = store.brake.record(key, .{
+        .result = loop_brake.result_key(result.text),
+        .failed = result.failed,
+        .effect = result.effect_ran,
+        .tool_calls = result.tool_calls,
+    }, now_ms(tool.io));
+}
+
+fn now_ms(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
 fn stream_result(
@@ -784,6 +840,11 @@ fn capped(
 ) Allocator.Error![]const u8 {
     if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) return text;
     const path = try tool.write_spill(arena, id, text);
+    // A JSON result keeps whole items in a valid envelope (trim.zig), not a cut mid-value.
+    if (try trim.fit_json(arena, text, cap.CAP, path)) |trimmed| switch (trimmed) {
+        .whole => |whole| if (!cap.over(.of_text(whole), cap.CAP, cap.OUT_LINES)) return whole,
+        .cut => |cut| return cut.json,
+    };
     return cap.cap_text(arena, text, path);
 }
 

@@ -47,6 +47,8 @@ const failure_module = @import("failure.zig");
 const executed = @import("executed.zig");
 const Revert = @import("revert.zig");
 const hint_module = @import("hint.zig");
+const loop_brake = @import("loop_brake.zig");
+const discovery = @import("discovery.zig");
 const recent_text = @import("recent_text.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
@@ -504,6 +506,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
+    /// A call ended after the run's deadline had passed: a timeout is the call's (tool_hop).
+    hop_overran: bool = false,
     /// A catalog call started, a text went out or a shared store changed. A cancelled attempt
     /// does not count.
     stream_effects: bool = false,
@@ -630,6 +634,18 @@ pub const SessionStore = struct {
     parsers: Parser.Pool = .{},
     mutex: std.Io.Mutex = .init,
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The loop brake of the session's codemode calls (loop_brake.zig).
+    brake: loop_brake.Brake = .{},
+    /// The signature() and contract() texts the session's runs gave (discovery.zig).
+    discovery: discovery.DiscoveryDedup = .{},
+
+    /// A fold dropped the history: the brake's streak and the shown texts go with it.
+    pub fn on_fold(store: *SessionStore, io: std.Io) void {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        store.brake.reset();
+        store.discovery.reset_on_fold();
+    }
 
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
         var entries = store.values.iterator();
@@ -661,6 +677,20 @@ pub const SessionStore = struct {
         try store.values.put(gpa, kept_key, kept);
     }
 };
+/// The session's signature() and contract() dedup for a new run; null: the run has no session.
+fn discovery_link(options: Options) ?discovery.Link {
+    const store = options.session_store orelse return null;
+    const io = options.io orelse return null;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    return .{
+        .mutex = &store.mutex,
+        .io = io,
+        .dedup = &store.discovery,
+        .generation = store.discovery.begin_run(),
+    };
+}
+
 /// A longer key is kept as its first STORE_KEY_PREFIX bytes and a hash of the whole key.
 const STORE_KEY_MAX: usize = 1024;
 const STORE_KEY_PREFIX: usize = 900;
@@ -1126,6 +1156,7 @@ fn resume_run(
         if (options.explore) |state| state.finder else null,
         options.stop,
     );
+    helpers.bind_discovery(&k.ev, discovery_link(options));
     const resumed = engine.resume_tree(
         &k.ev,
         host,
@@ -2038,6 +2069,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,
     );
+    helpers.bind_discovery(ev, discovery_link(runner.options));
     try entry_helpers(ev, table);
     // Mail and run waits share the router. Only tools.wait can end a worker's turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
@@ -5977,7 +6009,9 @@ fn wait_catalog(runner: *Runner, arena: Allocator, job: CatalogJob) Allocator.Er
                 if (call.external_effect)
                     runner.options.test_reuse.?.end_effect(runner.options.io.?);
             }
-            break :result runner.catalog.wait(call.id, arena);
+            const result = try runner.catalog.wait(call.id, arena);
+            if (runner.clock.passed()) runner.hop_overran = true;
+            break :result result;
         },
         .ready => |result| result,
     };
@@ -6953,6 +6987,27 @@ fn run_details(
     );
 }
 
+/// The stopped line of a run that timed out. A call that ran past the deadline (tool_hop) or a
+/// deadline the calls moved (wall_clock) adds its `Error:` and `Next step:` lines; the script's
+/// own Lua (compute_lua) keeps the one line.
+fn timed_out_text(runner: *const Runner) Allocator.Error![]const u8 {
+    const arena = runner.arena;
+    const limit_s = runner.options.timeout_ms / 1000;
+    const head = try arena.print(
+        "timed out after {d} s (the script's limit; a call's own timeout=N or " ++
+            "seconds=N extends it, up to 1 h)",
+        .{limit_s},
+    );
+    const clock = runner.clock;
+    const kind = hint_module.timeout_kind(.{
+        .hop_overran = runner.hop_overran,
+        .deadline_moved = clock.deadline - (clock.started_ms + runner.options.timeout_ms) >=
+            COVER_MIN_MS,
+    });
+    if (kind == .compute_lua) return head;
+    return arena.print("{s}\n{s}", .{ head, try hint_module.timeout_advice(arena, kind, limit_s) });
+}
+
 fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator.Error!Result {
     const end: engine.End = switch (engine_end) {
         .exited => |code| if (code == 0) .done else .failed,
@@ -7064,11 +7119,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
             const why = runner.stop orelse .cancelled;
             try part(&w, arena, "stopped", switch (why) {
                 .steered => "steered: a message came for you; it joins your conversation now",
-                .timed_out => try arena.print(
-                    "timed out after {d} s (the script's limit; a call's own timeout=N or " ++
-                        "seconds=N extends it, up to 1 h)",
-                    .{runner.options.timeout_ms / 1000},
-                ),
+                .timed_out => try timed_out_text(runner),
                 .cancelled => "cancelled",
                 // The calls run one at a time: only a result the limit refused waits.
                 .run_limit => try arena.print(
@@ -7156,6 +7207,8 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         .text = text,
         .details_json = details,
         .failed = end != .done,
+        .effect_ran = runner.effect_ran,
+        .tool_calls = @intCast(runner.calls.items.len),
         .nested = runner.nested.items,
         .ops = try arena.dupe(NestedOp, runner.ops[0..runner.ops_len]),
         .ops_dropped = runner.ops_dropped,

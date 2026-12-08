@@ -926,6 +926,52 @@ fn quote(
     try out.print(arena, "\n{s}{d:>4} | {s}…", .{ mark, n, text[0..cut] });
 }
 
+/// What used the time of a run that timed out.
+pub const TimeoutKind = enum {
+    /// The script's own Lua ran out of time: a loop or a filter over too much data.
+    compute_lua,
+    /// A tool, bash or MCP call the script waited on ran past the deadline.
+    tool_hop,
+    /// The run used all its time, the time the calls added to it included.
+    wall_clock,
+};
+
+/// The facts of a run that timed out.
+pub const TimeoutFacts = struct {
+    /// A call ended after the run's deadline had passed.
+    hop_overran: bool,
+    /// The calls' own time or untimed calls moved the deadline past the script's limit.
+    deadline_moved: bool,
+};
+
+pub fn timeout_kind(facts: TimeoutFacts) TimeoutKind {
+    if (facts.hop_overran) return .tool_hop;
+    if (facts.deadline_moved) return .wall_clock;
+    return .compute_lua;
+}
+
+/// The `Error:` and `Next step:` lines of a run that timed out after `limit_s` seconds.
+pub fn timeout_advice(
+    arena: Allocator,
+    kind: TimeoutKind,
+    limit_s: u32,
+) Allocator.Error![]const u8 {
+    return switch (kind) {
+        .compute_lua => std.fmt.allocPrint(arena, "Error: the script's own Lua used the " ++
+            "{d} s limit (compute_lua).\nNext step: narrow the loop or filter in Lua: fewer " ++
+            "items (pick(r, {{...}}, 50)), an early break, or a narrower path or pattern in " ++
+            "the call.", .{limit_s}),
+        .tool_hop => std.fmt.allocPrint(arena, "Error: a call the script waited on ran past " ++
+            "the {d} s limit (tool_hop).\nNext step: give that call its own time " ++
+            "(timeout=N or seconds=N, up to 1 h), or start it with background=true and " ++
+            "wait_for{{...}} its log in a later call.", .{limit_s}),
+        .wall_clock => std.fmt.allocPrint(arena, "Error: the run used all its time, the " ++
+            "{d} s limit and the time its calls added (wall_clock).\nNext step: split the " ++
+            "work into more codemode calls, or run the long step with background=true and " ++
+            "wait_for{{...}}.", .{limit_s}),
+    };
+}
+
 const testing = std.testing;
 
 fn hint(arena: Allocator, code: []const u8, msg: []const u8) ![]const u8 {

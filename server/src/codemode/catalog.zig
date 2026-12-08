@@ -110,6 +110,10 @@ pub const Result = struct {
     /// The result of the call's wire item when it is not `details_json` ("": the same).
     wire_details: []const u8 = "",
     failed: bool = false,
+    /// A script's result: a call with an effect ran (the loop brake's state change).
+    effect_ran: bool = false,
+    /// A script's result: the tool calls it made (0: the loop brake does not count the run).
+    tool_calls: u32 = 0,
     /// The policy check refused the whole script before any call ran.
     refused: bool = false,
     /// The call took actual mail, not an empty inbox or a timeout. Not sent on the wire.

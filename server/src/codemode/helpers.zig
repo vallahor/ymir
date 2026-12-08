@@ -13,6 +13,7 @@ const meta = @import("../lua/meta.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const help = @import("help.zig");
+const discovery = @import("discovery.zig");
 const file_helpers = @import("file_helpers.zig");
 const check_items = @import("check_items.zig");
 const tool_fields = @import("tool_fields.zig");
@@ -806,6 +807,8 @@ const Context = struct {
     coordination: ?Coordination,
     git_finder: ?GitFinder,
     stop: *const std.atomic.Value(bool),
+    /// The session's signature() and contract() dedup; null: every lookup is full.
+    discovery: ?discovery.Link = null,
 };
 
 /// The native function of each helper; null: the helper is bound elsewhere (the file helpers,
@@ -997,6 +1000,19 @@ pub fn rebind(
         context.coordination = coordination;
         context.git_finder = git_finder;
         context.stop = stop;
+        return;
+    }
+}
+
+/// Gives the helpers' context the session's signature() and contract() dedup of this run.
+pub fn bind_discovery(ev: *Eval, link: ?discovery.Link) void {
+    const states = ev.o.natives.items(.state);
+    const builtins = ev.o.natives.items(.builtin);
+    for (states, builtins) |state, builtin| {
+        const pointer = state orelse continue;
+        if (!is_helper_native(builtin)) continue;
+        const context: *Context = @ptrCast(@alignCast(pointer));
+        context.discovery = link;
         return;
     }
 }
@@ -3037,9 +3053,56 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const v = lib.arg(args, 0);
     if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
     const name = try text_of(ev, v);
-    return switch (try signature(ev.arena, c.context.catalog, name)) {
-        .text => |text| lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text)),
-        .missing => |why| eval.throw(ev, why),
+    const text = switch (try signature(ev.arena, c.context.catalog, name)) {
+        .text => |text| text,
+        .missing => |why| return eval.throw(ev, why),
+    };
+    if (try discovery_ref(ev, c.context, .signature, name, args)) |ref| {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ref));
+    }
+    const example = session_example(c.context, name) orelse
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
+    const full = try with_example(ev.arena, name, text, example);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, full));
+}
+
+/// The copy-paste call of a bare tool name (help.EXAMPLES) in a run of an agent session; a run
+/// without a session gives the recorded signature() and contract() texts unchanged.
+fn session_example(context: *const Context, name: []const u8) ?[]const u8 {
+    if (context.discovery == null) return null;
+    return help.EXAMPLES.get(name);
+}
+
+/// A signature with its `Example:` line before the library root line that ends it.
+fn with_example(
+    arena: Allocator,
+    name: []const u8,
+    text: []const u8,
+    example: []const u8,
+) Allocator.Error![]const u8 {
+    const root_line = @import("root_signature.zig").of(name);
+    const ends = std.mem.endsWith(u8, text, root_line);
+    const body = if (ends) text[0 .. text.len - root_line.len] else text;
+    return std.mem.concat(arena, u8, &.{ body, "\nExample: ", example, root_line });
+}
+
+/// The compact reference of a lookup an earlier run of the session gave in full; null: give
+/// the full text (no session, the first lookup, a repeat in this run, or {full=true}).
+fn discovery_ref(
+    ev: *Eval,
+    context: *const Context,
+    kind: discovery.Lookup,
+    name: []const u8,
+    args: []const Value,
+) LuaFailure!?[]const u8 {
+    const link = context.discovery orelse return null;
+    const options = lib.arg(args, 1);
+    if (options.kind == .table and value.truthy(value.raw_get_str(&ev.o, options.u.t, "full"))) {
+        return null;
+    }
+    return switch (link.lookup(kind, name)) {
+        .full => null,
+        .seen => try discovery.compact_ref(ev.arena, kind, name),
     };
 }
 
@@ -3164,7 +3227,12 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     try put_text(ev, out, "kind", if (is_helper) "helper" else "tool");
     try put(ev, out, "args", value.table_value(data));
     try put(ev, out, "returns", returns);
-    try put_text(ev, out, "text", report.items);
+    if (session_example(c.context, name)) |example| {
+        try put_text(ev, out, "example", example);
+        try report.print(ev.arena, "\nExample: {s}", .{example});
+    }
+    const ref = try discovery_ref(ev, c.context, .contract, full_name, args);
+    try put_text(ev, out, "text", ref orelse report.items);
     return lib.ret1(ev, text_result(ev, out));
 }
 
