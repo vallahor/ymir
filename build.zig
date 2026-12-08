@@ -637,6 +637,30 @@ pub fn build(b: *std.Build) void {
         test_times.addArg(compile.root_module.root_source_file.?.getDisplayName());
         test_times.addArtifactArg(compile);
     }
+    // `zig build test_repeat [-Dgui] [-Dfilter=NAME] [-Dcount=N]`: repeat each matching test N
+    // times through the test runner protocol and report the pass count (tools/test_repeat.zig).
+    const repeat_count = b.option(u32, "count", "test_repeat: runs per matching test " ++
+        "(default 10)") orelse 10;
+    const test_repeat_step = b.step(
+        "test_repeat",
+        "Repeat each matching test -Dcount=N times and report the pass count",
+    );
+    if (repeat_count == 0) {
+        test_repeat_step.dependOn(&b.addFail("test_repeat: -Dcount must be at least 1").step);
+    } else {
+        const test_repeat = b.addRunArtifact(tool_exe(b, "test_repeat"));
+        test_repeat.setCwd(b.path("."));
+        test_repeat.has_side_effects = true;
+        test_repeat.addArg(b.fmt("{d}", .{repeat_count}));
+        test_repeat.addArg(b.fmt("{d}", .{test_filters.len}));
+        test_repeat.addArgs(test_filters);
+        for (runs) |run| {
+            const compile = run.producer.?;
+            test_repeat.addArg(compile.root_module.root_source_file.?.getDisplayName());
+            test_repeat.addArtifactArg(compile);
+        }
+        test_repeat_step.dependOn(&test_repeat.step);
+    }
     const driver = tool_exe(b, "test_impact");
     inline for (@typeInfo(impact.Root).@"enum".field_names) |name| {
         const step = b.step("test_" ++ name, "Run the " ++ name ++ " test roots");
@@ -1912,6 +1936,7 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
 const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
     "test_times",
+    "test_repeat",
     "test_shards",
     "test_impact",
     "gui_pacing_probe",

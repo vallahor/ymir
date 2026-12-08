@@ -78,7 +78,9 @@ selects, the test name filters found in the area's files, and the contract tests
   - docs: `zig build doc_check` when the diff touches `docs/` or a file that a doc cites;
   - drawn pixels or cells: the `ymir-ui` skill, sections 2 and 3;
   - code for Windows only (`builtin.os.tag`): `zig build check_windows`;
-  - a build or gate program: `zig build test_tools -Dfilter=NAME`.
+  - a build or gate program: `zig build test_tools -Dfilter=NAME`;
+  - a test with a thread, a timer, or a child process:
+    `zig build test_repeat -Dfilter=NAME -Dcount=N`.
 - A new area or a new contract is a row of `AREAS` or `Contract` in `tools/verify_table.zig`,
   not a line in this skill.
 
