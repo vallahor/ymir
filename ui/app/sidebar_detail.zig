@@ -95,7 +95,9 @@ pub fn format_detail(
     base_color: ColorToken,
     bufs: *DetailBuffers,
 ) FormattedDetail {
+    const dep_wait = if (!snapshot.state.is_live()) snapshot.dependent_wait else .none;
     var status_raw = snapshot.state.caption();
+    var failed_wait = false;
     if (snapshot.needs_you) {
         status_raw = "Awaiting cleanup";
     } else if (snapshot.is_queued()) {
@@ -104,9 +106,27 @@ pub fn format_detail(
         status_raw = "Paused (app quit)";
     } else if (snapshot.is_sleeping()) {
         status_raw = "Waiting";
+    } else if (dep_wait != .none) {
+        if (snapshot.is_failed()) {
+            failed_wait = true;
+        } else {
+            status_raw = dep_wait.caption();
+        }
     }
     const reason = worker_activity.worker_reason_text(snapshot.reason);
-    const status = if (reason.len > 0 and !snapshot.needs_you)
+    const status = if (failed_wait) blk: {
+        break :blk if (reason.len > 0)
+            std.mem.print(&bufs.status, "{s} · {s} · {s}", .{
+                status_raw,
+                dep_wait.caption(),
+                reason,
+            }) catch status_raw
+        else
+            std.mem.print(&bufs.status, "{s} · {s}", .{
+                status_raw,
+                dep_wait.caption(),
+            }) catch status_raw;
+    } else if (reason.len > 0 and !snapshot.needs_you)
         if (snapshot.is_sleeping() and std.mem.startsWith(u8, reason, "Waiting "))
             reason
         else
@@ -123,8 +143,8 @@ pub fn format_detail(
         break :blk bufs.full_status[0..base_full.len];
     };
 
-    const waiting = (snapshot.cleanup == .waiting or snapshot.cleanup == .pending) and
-        !snapshot.cleanup_active();
+    const waiting = ((snapshot.cleanup == .waiting or snapshot.cleanup == .pending) and
+        !snapshot.cleanup_active()) or dep_wait != .none;
     const color: ColorToken = if (snapshot.is_failed())
         base_color
     else if (snapshot.needs_you)
@@ -377,4 +397,47 @@ test "format_detail: renders status, reasons, cleanup, and verified diff counts"
     try testing.expectEqualStrings("", clean_zero.added);
     try testing.expectEqualStrings("", clean_zero.deleted);
     try testing.expectEqual(ColorToken.muted, clean_zero.color);
+
+    const waiting_review = format_detail(
+        .{ .state = .done, .dependent_wait = .review },
+        .{ .added = 5, .deleted = 2, .ready = true },
+        .accent,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Waiting for review", waiting_review.status);
+    try testing.expectEqualStrings("Waiting for review", waiting_review.full_status);
+    try testing.expectEqual(ColorToken.muted, waiting_review.color);
+
+    const waiting_dep = format_detail(
+        .{ .state = .done, .dependent_wait = .dependent },
+        .{ .ready = true },
+        .accent,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Waiting on subagent", waiting_dep.status);
+    try testing.expectEqualStrings("Waiting on subagent", waiting_dep.full_status);
+    try testing.expectEqual(ColorToken.muted, waiting_dep.color);
+
+    const failed_review = format_detail(
+        .{ .state = .failed, .dependent_wait = .review },
+        .{ .ready = true },
+        .danger,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Failed · Waiting for review", failed_review.status);
+    try testing.expectEqualStrings("Failed · Waiting for review", failed_review.full_status);
+    try testing.expectEqual(ColorToken.danger, failed_review.color);
+
+    const review_cleanup = format_detail(
+        .{ .state = .done, .cleanup = .waiting, .dependent_wait = .review },
+        .{ .ready = true },
+        .accent,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Waiting for review", review_cleanup.status);
+    try testing.expectEqualStrings(
+        "Waiting for review · Cleanup pending",
+        review_cleanup.full_status,
+    );
+    try testing.expectEqual(ColorToken.muted, review_cleanup.color);
 }

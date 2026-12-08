@@ -1586,3 +1586,310 @@ test "sidebar dots: shows Awaiting, Failed, running statuses and folds to open s
     try T.expect(std.mem.find(u8, s.t.recorded(), "beta one") == null);
     try T.expect(std.mem.find(u8, s.t.recorded(), "scratch one") == null);
 }
+
+test "sidebar dependent: finished code subagent stays with Waiting for review until reviewer ends" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 1;
+    try s.load_workers(&.{
+        .{
+            .session = "code_1",
+            .state = "done",
+            .role = "worker",
+            .agent = "worker",
+            .name = "DX code",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "rev_1",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .of = "code_1",
+            .name = "DX review",
+            .started_ms = 1_500,
+        },
+    });
+    // View the finished code subagent, then leave its tab for Main.
+    try s.click("child_0_0");
+    s.app.toggle_worker_tab_pin(0);
+    try s.click("main_tab");
+    s.t.clock_ms += 5_000;
+    try s.frame();
+
+    // Code subagent stays in the tree with "Waiting for review" and reviewer nests under it.
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    const code_title = try s.text_box("child_0_0", "DX code");
+    const rev_title = try s.text_box("child_0_1", "review of DX");
+    try T.expect(rev_title.x > code_title.x);
+    _ = try s.text_box("child_0_0", "Waiting for review");
+    const forest = s.app.side.forest_cache.slice();
+    try T.expectEqual(@as(usize, 2), forest.len);
+    try T.expectEqual(@as(u8, 0), forest[0].depth);
+    try T.expectEqual(@as(u8, 1), forest[1].depth);
+
+    // Once the reviewer finishes, the code subagent returns to "Done" and auto-dismiss resumes.
+    try s.worker_update(
+        "{\"session\":\"rev_1\",\"state\":\"done\",\"role\":\"reviewer\"," ++
+            "\"agent\":\"reviewer\",\"of\":\"code_1\",\"name\":\"DX review\",\"ended_ms\":6000}",
+    );
+    _ = try s.text_box("child_0_0", "Done");
+    s.t.clock_ms += 1_500;
+    try s.frame();
+    try T.expect(!s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+}
+
+test "sidebar dependent: auto-dismissed code subagent reappears when live reviewer starts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 1;
+    const ended_ms: i64 = 1_800_000_000_000;
+    s.app.wall_ms = ended_ms + 5_000;
+    const code_row: client.wire.SubagentInfo = .{
+        .session = "code_2",
+        .state = "done",
+        .role = "worker",
+        .agent = "worker",
+        .name = "DX code",
+        .ended_ms = ended_ms,
+    };
+    try s.load_workers(&.{code_row});
+    // Auto-dismiss already hid code_2.
+    try T.expect(!s.shown("child_0_0"));
+
+    // Live reviewer arrives via update: code_2 reappears as parent with Waiting for review.
+    try s.worker_update(
+        "{\"session\":\"rev_2\",\"state\":\"running\",\"role\":\"reviewer\"," ++
+            "\"agent\":\"reviewer\",\"of\":\"code_2\",\"name\":\"DX review\"}",
+    );
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    const code_title = try s.text_box("child_0_0", "DX code");
+    const rev_title = try s.text_box("child_0_1", "review of DX");
+    try T.expect(rev_title.x > code_title.x);
+    _ = try s.text_box("child_0_0", "Waiting for review");
+
+    // Full roster reload while reviewer is still live keeps code_2 in the tree too.
+    try s.load_workers(&.{
+        code_row,
+        .{
+            .session = "rev_2",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .of = "code_2",
+            .name = "DX review",
+        },
+    });
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    _ = try s.text_box("child_0_0", "Waiting for review");
+}
+
+test "sidebar dependent: live child or non-reviewer of holds parent with Waiting on subagent" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 1;
+    try s.load_workers(&.{
+        .{
+            .session = "parent_a",
+            .state = "done",
+            .role = "worker",
+            .agent = "worker",
+            .name = "Parent A",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "child_b",
+            .state = "running",
+            .role = "worker",
+            .agent = "worker",
+            .parent_id = "parent_a",
+            .name = "Child B",
+        },
+        .{
+            .session = "target_c",
+            .state = "done",
+            .role = "worker",
+            .agent = "worker",
+            .name = "Target C",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "dep_d",
+            .state = "running",
+            .role = "worker",
+            .agent = "worker",
+            .of = "target_c",
+            .name = "Integrate D",
+        },
+    });
+    s.t.clock_ms += 5_000;
+    try s.frame();
+
+    // Parent A stays with "Waiting on subagent" and Child B nests under it.
+    const parent_box = try s.text_box("child_0_0", "Parent A");
+    const child_box = try s.text_box("child_0_1", "Child B");
+    try T.expect(child_box.x > parent_box.x);
+    _ = try s.text_box("child_0_0", "Waiting on subagent");
+
+    // Target C stays with "Waiting on subagent" for non-reviewer `of` dependent D.
+    const target_box = try s.text_box("child_0_2", "Target C");
+    const dep_box = try s.text_box("child_0_3", "Integrate D");
+    try T.expect(dep_box.x > target_box.x);
+    _ = try s.text_box("child_0_2", "Waiting on subagent");
+
+    // Once Child B ends, Parent A returns to "Done" and auto-dismisses after cleanup delay.
+    try s.worker_update(
+        "{\"session\":\"child_b\",\"state\":\"done\",\"role\":\"worker\"," ++
+            "\"agent\":\"worker\",\"parent_id\":\"parent_a\"," ++
+            "\"name\":\"Child B\",\"ended_ms\":6000}",
+    );
+    _ = try s.text_box("child_0_0", "Done");
+    s.t.clock_ms += 1_500;
+    try s.frame();
+    try T.expectEqual(@as(u32, 2), s.app.listed_worker_count(0));
+}
+
+test "sidebar dependent: cyclic dependencies terminate safely and render" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 1;
+    try s.load_workers(&.{
+        .{
+            .session = "cyc_a",
+            .state = "done",
+            .role = "worker",
+            .parent_id = "cyc_b",
+            .name = "Cycle A",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "cyc_b",
+            .state = "running",
+            .role = "worker",
+            .parent_id = "cyc_a",
+            .name = "Cycle B",
+        },
+    });
+    s.t.clock_ms += 5_000;
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    _ = try s.text_box("child_0_0", "Waiting on subagent");
+
+    // When both cycle members are ended, neither holds the other and both auto-dismiss.
+    try s.worker_update(
+        "{\"session\":\"cyc_b\",\"state\":\"done\",\"role\":\"worker\"," ++
+            "\"parent_id\":\"cyc_a\",\"name\":\"Cycle B\",\"ended_ms\":6000}",
+    );
+    s.t.clock_ms += 1_500;
+    try s.frame();
+    try T.expect(!s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+}
+
+test "sidebar dependent: transitive chain keeps grandparent and parent with distinct wait labels" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 1;
+    try s.load_workers(&.{
+        .{
+            .session = "sup_1",
+            .state = "done",
+            .role = "orchestrator",
+            .agent = "orchestrator",
+            .name = "Plan lead",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "code_1",
+            .state = "done",
+            .role = "worker",
+            .agent = "worker",
+            .parent_id = "sup_1",
+            .name = "DX code",
+            .ended_ms = 2_000,
+        },
+        .{
+            .session = "rev_1",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .parent_id = "sup_1",
+            .of = "code_1",
+            .name = "DX review",
+            .started_ms = 2_500,
+        },
+    });
+    s.t.clock_ms += 5_000;
+    try s.frame();
+
+    // Transitive wait: sup_1 waits on subagent, code_1 waits for review, rev_1 nests at depth 2.
+    const sup_box = try s.text_box("child_0_0", "Plan lead");
+    const code_box = try s.text_box("child_0_1", "DX code");
+    const rev_box = try s.text_box("child_0_2", "review of DX");
+    try T.expect(code_box.x > sup_box.x);
+    try T.expect(rev_box.x > code_box.x);
+    _ = try s.text_box("child_0_0", "Waiting on subagent");
+    _ = try s.text_box("child_0_1", "Waiting for review");
+    const forest = s.app.side.forest_cache.slice();
+    try T.expectEqual(@as(usize, 3), forest.len);
+    try T.expectEqual(@as(u8, 0), forest[0].depth);
+    try T.expectEqual(@as(u8, 1), forest[1].depth);
+    try T.expectEqual(@as(u8, 2), forest[2].depth);
+}
+
+test "sidebar dependent: background session keeps finished parent with live reviewer nested" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .idle },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    try s.app.set_current("other");
+    try s.app.set_current("root");
+    s.app.workers_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    s.app.wall_ms = ended_ms + 30_000;
+    try s.app.side.background.append("other", &.{
+        .{
+            .session = "bg_code",
+            .state = "done",
+            .role = "worker",
+            .agent = "worker",
+            .name = "BG code",
+            .ended_ms = ended_ms,
+        },
+        .{
+            .session = "bg_rev",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .of = "bg_code",
+            .name = "BG review",
+            .started_ms = ended_ms + 1_000,
+        },
+    }, &.{});
+    try s.frame();
+
+    // Background sweep does not dismiss bg_code while bg_rev is live; nesting and status hold.
+    try T.expectEqual(@as(u32, 2), s.app.listed_worker_count(1));
+    const code_box = try s.text_box("child_1_0", "BG code");
+    const rev_box = try s.text_box("child_1_1", "review of BG");
+    try T.expect(rev_box.x > code_box.x);
+    _ = try s.text_box("child_1_0", "Waiting for review");
+
+    // Explicit session dismissal still hides both rows together.
+    try s.dismiss("session_1");
+    try T.expectEqual(@as(u32, 0), s.app.listed_worker_count(1));
+    try T.expect(!s.shown("child_1_0"));
+    try T.expect(!s.shown("child_1_1"));
+}

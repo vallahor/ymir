@@ -1214,7 +1214,7 @@ fn side_workers(app: *App, owner: u32) []const SideSubagent {
                 .id = app.workers.session_id(idx),
                 .of = app.workers.meta[idx].of.get(),
                 .spawn_parent = app.workers.meta[idx].parent_id.get(),
-                .running = app.workers.states[idx] == .running,
+                .running = app.workers.states[idx].is_live(),
                 .cleaning = app.workers.meta[idx].cleanup != .none,
                 .kind = app.workers.meta[idx].kind,
             };
@@ -1260,7 +1260,7 @@ fn side_workers(app: *App, owner: u32) []const SideSubagent {
             .id = app.side.background.ids[bg_idx].get(),
             .of = app.side.background.meta[bg_idx].of.get(),
             .spawn_parent = app.side.background.meta[bg_idx].parent_id.get(),
-            .running = app.side.background.states[bg_idx] == .running,
+            .running = app.side.background.states[bg_idx].is_live(),
         };
         if (app.worker_listed(owner, bg_idx)) {
             tops[top_count] = @intCast(offset);
@@ -1917,7 +1917,9 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
             (worker.name.len > 0 and !std.mem.eql(u8, title, worker.name));
         worker.description = app.workers.description(i);
         worker.task = app.workers.meta[i].task.get();
-        worker.snapshot = app.workers.snapshot(i);
+        var snap = app.workers.snapshot(i);
+        snap.dependent_wait = app.worker_dependent_wait(owner, i);
+        worker.snapshot = snap;
         worker.result = app.workers.meta[i].result.get();
         worker.progress = app.workers.meta[i].plan_summary.get();
         worker.now = worker_activity.worker_now(
@@ -1941,6 +1943,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
             .thinking = bg.thinking.get(),
             .needs_you = bg.needs_you,
             .paused = bg.paused,
+            .dependent_wait = app.worker_dependent_wait(owner, i),
         };
         if (bg.ended_ms > 0) worker.ended_s = @divTrunc(bg.ended_ms, 1000);
     }
@@ -3232,12 +3235,13 @@ fn draw_child(
     line.end(ctx);
 
     // Second line: status, plan progress hover, and verified diff counts via sidebar_detail.
-    const snap = if (current) app.workers.snapshot(i) else worker_activity.Snapshot{
+    var snap = if (current) app.workers.snapshot(i) else worker_activity.Snapshot{
         .state = state,
         .role = role,
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
+    snap.dependent_wait = app.worker_dependent_wait(child.owner, i);
     // The worker's Diff view read wins (same files and hide-tests switch as the view); without
     // a read, the host's counts show.
     const live = if (current) app.subagent_diff.shown(run, app.diff.hide_tests) else null;
