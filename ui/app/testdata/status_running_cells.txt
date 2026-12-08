@@ -67,7 +67,7 @@ scissor_end 0,0 0x0
 scissor_start 28,19 72x1
 text 28,19 1x1 role=ui color=accent "⠋" tag=spinner
 text 30,19 17x1 role=small color=muted "◔ 6% · 12.3k/200k"
-text 48,19 5x1 role=small color=muted "$0.50"
+text 48,19 5x1 role=small color=muted "$0.50" tag=status_cost
 text 54,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

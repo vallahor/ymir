@@ -66,7 +66,7 @@ scissor_start 28,11 72x1
 text 28,11 15x1 role=small color=muted "◔ 13% · 132k/1M"
 text 44,11 5x1 role=small color=muted "↑4.5k"
 text 50,11 5x1 role=small color=muted "↓1.1M"
-text 56,11 5x1 role=small color=muted "$1.67"
+text 56,11 5x1 role=small color=muted "$1.67" tag=status_cost
 text 62,11 1x1 role=small color=muted "…"
 text 90,11 2x1 role=small color=muted "wk"
 rectangle 93,11 3x1 color=border radius=round

@@ -30,7 +30,7 @@ scissor_start 58,159 0x0
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 51,169 14x14 role=ui color=muted "◷" icon=timer
+text 51,169 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
 scissor_end 0,0 0x0
 scissor_start 64,32 634x166
 rectangle 64,32 634x32 color=tab_bar radius=none tag=center_tabs

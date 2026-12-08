@@ -627,7 +627,8 @@ fn draw_series(
     options: Options,
 ) DrawError!void {
     const radius = mark_radius(canvas.ctx);
-    const smooth = options.smooth and (view.kind == .line or view.kind == .sparkline);
+    const smooth = options.smooth and
+        (view.kind == .line or view.kind == .area or view.kind == .sparkline);
     // Circles use at most 11 raster points at the capped radius. Smooth lines emit four
     // samples per segment; an area's lower edge takes the same space as its top edge.
     const per_mark: usize = switch (view.kind) {
@@ -636,7 +637,7 @@ fn draw_series(
             .square => 4,
             .triangle => 3,
         },
-        .area => 2,
+        .area => if (smooth) 8 else 2,
         .bar => 4,
         .line, .sparkline => if (smooth) 4 else 1,
         else => unreachable,
@@ -666,7 +667,7 @@ fn draw_series(
         const color = series_color(series, s, options.series_colors);
         switch (view.kind) {
             .line, .sparkline => try draw_line(canvas, selected, color, smooth, radius),
-            .area => try draw_area(canvas, selected, color, options.area_alpha, radius),
+            .area => try draw_area(canvas, selected, color, options.area_alpha, smooth, radius),
             .bar => {
                 const groups = if (options.stacked) 1 else view.series.len;
                 const group = if (options.stacked) 0 else s;
@@ -773,6 +774,7 @@ fn draw_area(
     marks: []Mark,
     color: ColorToken,
     alpha: f32,
+    smooth: bool,
     radius: f32,
 ) DrawError!void {
     if (marks.len == 1) {
@@ -785,14 +787,41 @@ fn draw_area(
             .height = box.height,
         }, .{ .fill = color, .alpha = alpha });
     }
-    std.debug.assert(marks.len <= MARK_POINTS_MAX / 2);
     std.mem.sort(Mark, marks, false, shape_less);
+    const edge_count: usize = if (smooth) 4 * marks.len - 3 else marks.len;
+    std.debug.assert(edge_count * 2 <= MARK_POINTS_MAX);
     var polygon: [MARK_POINTS_MAX]Point = undefined;
+    var count: usize = 0;
     for (marks, 0..) |mark, i| {
-        polygon[i] = mark.point;
-        polygon[2 * marks.len - 1 - i] = mark.base;
+        if (smooth and i > 0) {
+            const prev = marks[i - 1];
+            const non_negative = prev.point.y <= prev.base.y and mark.point.y <= mark.base.y;
+            const non_positive = prev.point.y >= prev.base.y and mark.point.y >= mark.base.y;
+            for (1..4) |step| {
+                const t = scalar(step) / 4;
+                // Flatten the tangent at the sample. The curve never overshoots its samples.
+                const part = t * t * (3 - 2 * t);
+                const base_point: Point = .{
+                    .x = prev.base.x + (mark.base.x - prev.base.x) * t,
+                    .y = prev.base.y + (mark.base.y - prev.base.y) * part,
+                };
+                var top_y = prev.point.y + (mark.point.y - prev.point.y) * part;
+                if (non_negative) top_y = @min(top_y, base_point.y);
+                if (non_positive) top_y = @max(top_y, base_point.y);
+                polygon[count] = .{
+                    .x = prev.point.x + (mark.point.x - prev.point.x) * t,
+                    .y = top_y,
+                };
+                polygon[2 * edge_count - 1 - count] = base_point;
+                count += 1;
+            }
+        }
+        polygon[count] = mark.point;
+        polygon[2 * edge_count - 1 - count] = mark.base;
+        count += 1;
     }
-    try canvas.polygon(polygon[0 .. 2 * marks.len], .{ .fill = color, .alpha = alpha });
+    std.debug.assert(count == edge_count);
+    try canvas.polygon(polygon[0 .. 2 * edge_count], .{ .fill = color, .alpha = alpha });
 }
 
 fn rect_between(a: Point, b: Point) Rect {

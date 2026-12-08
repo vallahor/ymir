@@ -2018,8 +2018,12 @@ pub const App = struct {
         app.toasts.push(.info, msg, now_ms +| toasts_file.ERROR_MS);
     }
 
-    /// Cmd+W: closes Settings first, else the active worker tab; never closes Main.
+    /// Cmd+W: closes Usage or Settings first, else the active worker tab; never closes Main.
     pub fn close_key(app: *App, ctx: *Context) bool {
+        if (app.usage_page.shown) {
+            app.usage_page.close(ctx);
+            return true;
+        }
         if (app.settings_window.shown) {
             app.settings_window.reset();
             app.palette.close();
@@ -2674,6 +2678,7 @@ pub const App = struct {
         app.status.usage.select(.quota);
         app.status.clear();
         app.settings_window.reset();
+        app.usage_page.shown = false;
         app.palette.forget();
         app.skills.close();
     }
@@ -3243,7 +3248,8 @@ pub const App = struct {
     /// True while a modal, settings page or OS file/folder dialog blocks attachments.
     /// reference: src/gui/app_attach.odin:163 (`attach_blocked`)
     pub fn attach_blocked(app: *const App) bool {
-        return app.composer.dialog_open or app.modal_shown or app.settings_window.shown;
+        return app.composer.dialog_open or app.modal_shown or app.settings_window.shown or
+            app.usage_page.shown;
     }
 
     pub fn show_image(app: *App) void {
@@ -3254,7 +3260,8 @@ pub const App = struct {
 
     /// Whether the right pane is expanded over the center (Settings takes the center).
     pub fn panel_maxed_effective(app: *const App) bool {
-        return app.panel_maxed and app.panels.shown(.right) and !app.settings_window.shown;
+        return app.panel_maxed and app.panels.shown(.right) and !app.settings_window.shown and
+            !app.usage_page.shown;
     }
 
     /// Shows the right pane, overriding narrow-window hiding as well.
@@ -3343,7 +3350,7 @@ pub const App = struct {
                 &app.plan,
                 ctx,
                 facts_ptr,
-                app.settings_window.shown,
+                app.settings_window.shown or app.usage_page.shown,
                 app.panel_maxed,
                 plan_scale(frame_metrics),
                 font_gen,
@@ -3460,9 +3467,39 @@ pub const App = struct {
         } else if (settings.closed == .outside_press) {
             app.palette.close();
         }
+        const usage_modal = ymui.components.Dialog.new().inset(margin).padding(.none)
+            .tag("usage_screen").close_on_escape(false);
+        const usage = try usage_modal.begin(ctx, @src(), &app.usage_page.shown);
+        if (usage.card != null) {
+            defer usage_modal.end(ctx);
+            for (ctx.frame_events()) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.action == .press and key.code == .codepoint and
+                    key.codepoint == 'w' and key.mods.is_command())
+                {
+                    ctx.handle(event, @src());
+                    _ = app.close_key(ctx);
+                    return;
+                }
+            }
+            app.show_theme(ctx);
+            try app.usage_page.draw(ctx, usage.size.width);
+            if (app.usage_page.shown) {
+                for (ctx.frame_events()) |*event| {
+                    if (event.handled or event.data != .key) continue;
+                    const key = event.data.key;
+                    if (key.action == .press and key.code == .escape) {
+                        ctx.handle(event, @src());
+                        app.usage_page.close(ctx);
+                        break;
+                    }
+                }
+            }
+        }
         // The workspace still draws. Only the modal and end-of-frame focus/scroll see input.
         const events = ctx.events.items;
-        if (settings.card != null) ctx.events.items.len = 0;
+        if (settings.card != null or usage.card != null) ctx.events.items.len = 0;
         defer ctx.events.items = events;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
@@ -5811,7 +5848,8 @@ pub const App = struct {
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and !app.layout_dialog.open and
-                !app.settings_window.shown and !app.diff.body.comment_open and
+                !app.settings_window.shown and !app.usage_page.shown and
+                !app.diff.body.comment_open and
                 !app.files.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
@@ -6094,7 +6132,7 @@ pub const App = struct {
                 try app.composer.apply(app.gpa, edit, ctx.now_ms);
                 app.focus = .composer;
             },
-            .settings, .themes, .grammars, .open, .chosen, .models, .page => unreachable,
+            .settings, .themes, .grammars, .open, .chosen, .models, .page, .usage => unreachable,
             .toggle_changes, .compact, .copy_session_path => unreachable,
             .manage_skills, .skills_menu, .session => unreachable,
         }
@@ -6546,7 +6584,6 @@ pub const App = struct {
             &app.sandbox_view,
             &app.code_checks,
             &app.storage_page,
-            &app.usage_page,
             &app.install_skills,
             &app.pulls,
             &app.client_settings,
@@ -6579,11 +6616,35 @@ pub const App = struct {
         }
     }
 
+    /// Opens the standalone Usage screen and requests a fresh summary with current prices.
+    pub fn open_usage_screen(
+        app: *App,
+        ctx: *Context,
+        scope: ?ymir_client.wire.UsageScope,
+    ) void {
+        app.status.more.close();
+        app.skills.close();
+        app.palette.close();
+        if (app.settings_window.shown) app.settings_window.reset();
+        app.usage_page.open(scope, ctx);
+        ctx.focus = .none;
+        ctx.refresh(@src());
+    }
+
+    pub fn toggle_usage_screen(app: *App, ctx: *Context) void {
+        if (app.usage_page.shown) {
+            app.usage_page.close(ctx);
+        } else {
+            app.open_usage_screen(ctx, null);
+        }
+    }
+
     fn show_settings_window(
         app: *App,
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
+        app.usage_page.shown = false;
         app.palette.close();
         if (page) |target| {
             app.settings_window.open_page(target);
@@ -6634,6 +6695,7 @@ pub const App = struct {
             else
                 app.ask(.{ .write_setting = chosen }),
             .page => |page| app.show_settings_window(ctx, page),
+            .usage => app.open_usage_screen(ctx, .global),
             .manage_skills => app.show_settings_window(ctx, .skills),
             .skills_menu => {
                 if (ctx.metrics.unit == .pixel and app.popup_style == .modal) {
@@ -7388,6 +7450,17 @@ pub const App = struct {
                 ctx.handle(event, @src());
                 app.toggle_settings_window(ctx);
                 return;
+            }
+            if (!blocked and ctx.metrics.unit == .pixel and key.action == .press and
+                key.code == .codepoint and (key.codepoint == 'u' or key.codepoint == 'U'))
+            {
+                var mods = key.mods;
+                mods.shift = false;
+                if (key.mods.shift and mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.toggle_usage_screen(ctx);
+                    return;
+                }
             }
             if (!blocked and key.action == .press and key.code == .codepoint and
                 key.codepoint == 'w' and key.mods.is_command())

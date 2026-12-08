@@ -2306,14 +2306,11 @@ test "status_more: Usage pill opens popover, toggles Session/Project and opens S
     try testing.expect(std.mem.find(u8, rec_project, "$3.50") != null);
     try testing.expect(std.mem.find(u8, rec_project, "5 sessions") != null);
 
-    // Clicking "Open full Usage" opens Settings -> Usage on the selected scope.
+    // Clicking "Open full Usage" opens the standalone Usage screen on the selected scope.
     try screen.t.click_tag(ctx, "status_usage_open_settings");
     try screen.settle();
-    try testing.expect(screen.app.settings_window.shown);
-    try testing.expectEqual(
-        @import("settings_index.zig").Page.usage,
-        screen.app.settings_window.schema_page,
-    );
+    try testing.expect(!screen.app.settings_window.shown);
+    try testing.expect(screen.app.usage_page.shown);
     try testing.expectEqual(wire.UsageScope.project, screen.app.usage_page.scope);
     try testing.expectEqual(
         @import("UsagePage.zig").Fetch.requested,

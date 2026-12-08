@@ -32,7 +32,7 @@ scissor_end 0,0 0x0
 text 210,124 28x14 role=small color=faint "idle"
 scissor_end 0,0 0x0
 text 19,269 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 227,269 14x14 role=ui color=muted "◷" icon=timer
+text 227,269 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x32 color=tab_bar radius=none tag=center_tabs

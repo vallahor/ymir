@@ -105,5 +105,7 @@ pub fn codepoint(icon: Icon) u21 {
         .at_sign => 0xe04e,
         // Not in the Lucide font: tools/lucide_glyphs.zig adds it at this private codepoint.
         .dot => 0xe903,
+        // Not in the Lucide font: tools/lucide_glyphs.zig adds it at this private codepoint.
+        .chart_no_axes_column => 0xe904,
     };
 }
