@@ -1,5 +1,6 @@
-//! Settings → Usage through App.run: the KPIs, the charts, the breakdown, the filters that ask
-//! for a new summary and the manual price form.
+//! Standalone Usage screen through App.run: header controls, 2-column hero with smooth curved
+//! area chart, flat Totals strip, slim Cost-by-type pill bar, Breakdown table, Limits tab,
+//! sidebar footer 3-bar icon, Escape/close dismissal, and manual price overrides.
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
@@ -9,8 +10,8 @@ const UsagePage = @import("UsagePage.zig");
 const wire = ymir_client.wire;
 const testing = std.testing;
 const gpa = testing.allocator;
-const WIDE: ymui.Metrics = .pixels(.{ .width = 1000, .height = 550 }, 1);
-const NARROW: ymui.Metrics = .pixels(.{ .width = 360, .height = 240 }, 1);
+const WIDE: ymui.Metrics = .pixels(.{ .width = 1120, .height = 680 }, 1);
+const NARROW: ymui.Metrics = .pixels(.{ .width = 360, .height = 420 }, 1);
 const NOW_MS: i64 = 1_765_000_000_000;
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
 
@@ -23,10 +24,12 @@ const SUMMARY =
     \\"daily":[{"day_ymd":"2026-12-01","provider":"prov-a","total_tokens":700000,"cost_usd":0.75},
     \\{"day_ymd":"2026-12-02","provider":"prov-b","total_tokens":500000,"cost_usd":0.5},
     \\{"day_ymd":"2026-12-02","provider":"prov-a","total_tokens":0,"cost_usd":0}],
-    \\"rows":[{"key":"m-1","label":"m-1","provider":"prov-a","totals":{"total_tokens":700000,
-    \\"model_calls":30},"cost":{"total":0.75},"sessions_count":2},
-    \\{"key":"m-3","label":"m-3","provider":"prov-b","totals":{"total_tokens":500000,
-    \\"model_calls":12},"cost":{"total":0.5},"sessions_count":1}],
+    \\"rows":[{"key":"m-1","label":"m-1","provider":"prov-a","totals":{"input_tokens":400000,
+    \\"cache_read_tokens":200000,"total_tokens":700000,"model_calls":30},"cost":{"total":0.75},
+    \\"sessions_count":2},
+    \\{"key":"m-3","label":"m-3","provider":"prov-b","totals":{"input_tokens":300000,
+    \\"cache_read_tokens":100000,"total_tokens":500000,"model_calls":12},"cost":{"total":0.5},
+    \\"sessions_count":1}],
     \\"providers":["prov-a","prov-b"],"unlisted_models":["m-2"],
     \\"limits":[{"provider":"prov-a","state":"ok","windows":[{"kind":"session","label":"5h",
     \\"used_fraction":0.4,"resets_at_ms":1765007200000}]}]}
@@ -43,23 +46,22 @@ const Screen = struct {
     ctx: *ymui.Context,
     renderer: ymui.testing.Testing,
 
-    /// The Usage page open in Settings, with one session.
+    /// The standalone Usage screen open, with one session.
     fn init(s: *Screen, metrics: ymui.Metrics) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
         s.ctx = try ymui.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
-        // The settings gear shows on a wide window; the page then draws at `metrics`.
         s.renderer = .init(gpa, WIDE);
         errdefer s.renderer.deinit();
         try s.app.set_sessions(&.{.{ .id = "s_usage", .title = "Draft", .status = .idle }});
         try s.app.set_current("s_usage");
         try s.settle();
-        try s.click("side_settings");
-        try testing.expectEqual(.palette_load, s.app.take_intent());
-        s.app.settings_window.open_page(.usage);
+        try s.click("side_usage");
         s.renderer.frame_metrics = metrics;
         try s.settle();
+        try testing.expect(s.app.usage_page.shown);
+        try testing.expect(!s.app.settings_window.shown);
         try testing.expect(s.has("usage_scope"));
     }
 
@@ -78,9 +80,11 @@ const Screen = struct {
         try s.settle();
     }
 
-    /// Scrolls the page to `tag`, then clicks it.
+    /// Scrolls the body to `tag` if it sits inside `usage_scroll`, then clicks it.
     fn press(s: *Screen, tag: []const u8) !void {
-        try s.scroll_to(tag);
+        const header = try s.rect("usage_header");
+        const box = try s.rect(tag);
+        if (box.y >= header.y + header.height) try s.scroll_to(tag);
         try s.click(tag);
     }
 
@@ -106,19 +110,16 @@ const Screen = struct {
         return s.ctx.box_of(id) orelse error.TagNotFound;
     }
 
-    /// Scrolls `settings_rows` until `tag` lies inside its viewport.
+    /// Scrolls `usage_scroll` until `tag` lies inside its viewport.
     fn scroll_to(s: *Screen, tag: []const u8) !void {
         const margin: f32 = 2;
         for (0..200) |_| {
-            const rows = try s.rect("settings_rows");
+            const rows = try s.rect("usage_scroll");
             const box = try s.rect(tag);
             const top_ok = box.y >= rows.y + margin;
-            // A box taller than the viewport only needs its top inside.
             const tall = box.height >= rows.height - 2 * margin;
             const bot_ok = tall or box.y + box.height <= rows.y + rows.height - margin;
             if (top_ok and bot_ok) return;
-            // A wheel step can jump over a box that just fits: a top in the
-            // upper half of the viewport is enough.
             if (top_ok and box.y < rows.y + rows.height / 2) return;
             const delta: f32 = if (!top_ok) -3 else 3;
             try s.renderer.push(.{ .wheel = .{
@@ -132,7 +133,8 @@ const Screen = struct {
 
     fn load(s: *Screen, json: []const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(gpa);
-        errdefer arena.deinit();
+        var owned = true;
+        errdefer if (owned) arena.deinit();
         const summary = try std.json.parseFromSliceLeaky(
             wire.XUsageSummaryResult,
             arena.allocator(),
@@ -140,12 +142,14 @@ const Screen = struct {
             DECODE,
         );
         s.app.usage_page.set_summary(arena, summary, NOW_MS);
+        owned = false;
         try s.settle();
     }
 
     fn load_overrides(s: *Screen) !void {
         var arena: std.heap.ArenaAllocator = .init(gpa);
-        errdefer arena.deinit();
+        var owned = true;
+        errdefer if (owned) arena.deinit();
         const result = try std.json.parseFromSliceLeaky(
             wire.XUsagePriceOverrideResult,
             arena.allocator(),
@@ -153,11 +157,12 @@ const Screen = struct {
             DECODE,
         );
         s.app.usage_page.set_overrides(arena, result.overrides);
+        owned = false;
         try s.settle();
     }
 
     fn query(s: *Screen) !UsagePage.Query {
-        return s.app.usage_page.take_fetch() orelse error.NoFetch;
+        return s.app.usage_page.take_fetch() orelse error.ExpectedFetch;
     }
 
     fn type_into(s: *Screen, tag: []const u8, text: []const u8) !void {
@@ -167,12 +172,16 @@ const Screen = struct {
     }
 };
 
-test "usage page: KPIs, cache savings, cost by type, chart, rows and unlisted notice" {
+test "usage page: hero, smooth area chart, totals, cost by type, breakdown and unlisted" {
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         var s: Screen = undefined;
         try s.init(metrics);
         defer s.deinit();
         try testing.expect(s.has("usage_loading"));
+        // Header does not clutter with an "Update prices" button.
+        try testing.expect(!s.has("usage_update_prices"));
+        try testing.expect(!s.shows("Update prices"));
+
         const first = try s.query();
         try testing.expectEqual(wire.UsageScope.global, first.scope);
         try testing.expectEqual(wire.UsageWindow.d30, first.window);
@@ -184,41 +193,57 @@ test "usage page: KPIs, cache savings, cost by type, chart, rows and unlisted no
         try s.scroll_to("usage_kpi_cost");
         try testing.expect(s.shows("$1.25"));
         try testing.expect(s.shows("Reported $0.25"));
-        try s.scroll_to("usage_kpi_tokens");
-        try testing.expect(s.shows("1.2M"));
-        try testing.expect(s.shows("42 model calls"));
-        try s.scroll_to("usage_kpi_savings");
-        try testing.expect(s.shows("$0.90 saved"));
-        try s.scroll_to("usage_unlisted");
-        try testing.expect(s.shows("m-2"));
-        try testing.expect(s.shows("Manual price"));
-
-        // KPI cards and tab bar have clear breathing room below the KPI section.
-        const strip_box = try s.rect("usage_kpi_strip");
-        const tab_box = try s.rect("usage_tab");
-        try testing.expect(tab_box.y >= strip_box.y + strip_box.height + s.ctx.metrics.gap(.lg));
-
-        try s.scroll_to("usage_cache_bar");
+        try s.scroll_to("usage_providers");
+        try testing.expect(s.shows("prov-a"));
+        try testing.expect(s.shows("60% of cost"));
         try s.scroll_to("usage_daily_stats");
         try testing.expect(s.shows("Peak $0.75"));
         try s.scroll_to("usage_daily_chart");
-        try s.scroll_to("usage_trend_chart");
+
+        // On wide layout, left total/providers and right Daily cost chart sit side-by-side.
+        if (metrics.size.width >= 1000) {
+            const left = try s.rect("usage_hero_left");
+            const right = try s.rect("usage_hero_right");
+            try testing.expect(right.x >= left.x + left.width);
+        }
+
+        try s.scroll_to("usage_totals_strip");
+        try testing.expect(s.shows("Input"));
+        try testing.expect(s.shows("Cache read"));
+        try testing.expect(s.shows("Cache write"));
+        try testing.expect(s.shows("Output"));
+        try s.scroll_to("usage_kpi_tokens");
+        try testing.expect(s.shows("1.2M"));
+        try testing.expect(s.shows("42 calls"));
+        try s.scroll_to("usage_kpi_savings");
+        try testing.expect(s.shows("$0.90"));
+        try testing.expect(s.shows("42% saved"));
+
         try s.scroll_to("usage_cost_type");
-        try testing.expect(s.shows("Cache Read"));
-        try testing.expect(s.shows("Other (Tools & summaries)"));
-        try s.scroll_to("usage_cache_visual");
-        try s.scroll_to("usage_cache_savings_bar");
+        try testing.expect(s.shows("Cost by type"));
+        try s.scroll_to("usage_type_legend");
+        try testing.expect(s.shows("Other"));
+        // Hovering a slim cost-by-type segment displays its formatted tooltip.
+        try s.renderer.move_to(s.ctx, "usage_type_seg_0");
+        try s.settle();
+        s.renderer.clock_ms += 600;
+        try s.settle();
+        try testing.expect(s.shows("Input · $0.50 · 40%"));
+
         try s.scroll_to("usage_row_0");
         try s.scroll_to("usage_row_bar_0");
         try testing.expect(s.shows("m-1"));
         try s.scroll_to("usage_row_1");
         try s.scroll_to("usage_row_bar_1");
         try testing.expect(s.shows("m-3"));
+
+        try s.scroll_to("usage_unlisted");
+        try testing.expect(s.shows("m-2"));
         try testing.expect(s.app.usage_page.take_fetch() == null);
     }
 }
 
-test "sidebar footer: Global Usage button opens Usage page on global scope and refreshes" {
+test "sidebar footer: 3-bar chart icon only opens standalone Usage screen and closes via Escape/X" {
     var app = application.App.init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -230,20 +255,22 @@ test "sidebar footer: Global Usage button opens Usage page on global scope and r
     app.usage_page.scope = .session;
     _ = try renderer.settle(ctx, &app);
 
-    // Global Usage button sits on the right side of the sidebar footer opposite Settings gear.
+    // Usage button sits on the right of the sidebar footer opposite Settings gear.
     const settings_box = ctx.box_of(ctx.find_tag("side_settings").?).?;
-    const usage_box = ctx.box_of(ctx.find_tag("side_usage").?).?;
+    const usage_id = ctx.find_tag("side_usage").?;
+    const usage_box = ctx.box_of(usage_id).?;
     try testing.expect(usage_box.x > settings_box.x + settings_box.width);
 
+    // Click opens standalone Usage (NOT Settings) and immediately requests a fresh summary.
     try renderer.click_tag(ctx, "side_usage");
     _ = try renderer.settle(ctx, &app);
-    try testing.expect(app.settings_window.shown);
-    try testing.expectEqual(settings_index.Page.usage, app.settings_window.schema_page);
+    try testing.expect(!app.settings_window.shown);
+    try testing.expect(app.usage_page.shown);
     try testing.expectEqual(wire.UsageScope.global, app.usage_page.scope);
     const q = app.usage_page.take_fetch().?;
     try testing.expectEqual(wire.UsageScope.global, q.scope);
 
-    // Once global summary loads, the sidebar footer displays the compact cost summary.
+    // Load global summary, then close via Escape.
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const summary = try std.json.parseFromSliceLeaky(
@@ -253,13 +280,32 @@ test "sidebar footer: Global Usage button opens Usage page on global scope and r
         DECODE,
     );
     app.usage_page.set_summary(arena, summary, NOW_MS);
-    app.settings_window.close(ctx, &app.palette);
     _ = try renderer.settle(ctx, &app);
-    try testing.expect(ctx.find_tag("side_usage") != null);
-    try testing.expect(std.mem.find(u8, renderer.recorded(), "$1.25") != null);
+
+    try renderer.press_key(.escape, .{});
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(!app.usage_page.shown);
+
+    // Sidebar footer NEVER displays the "$1.25" cost pill text or stopwatch icon.
+    const foot_frame = try ymui.renderer.run_frame(ctx, &renderer, &app);
+    try testing.expect(std.mem.find(u8, renderer.recorded(), "$1.25") == null);
+    var saw_bars = false;
+    for (foot_frame.data) |data| {
+        if (data.icon == .chart_no_axes_column) saw_bars = true;
+    }
+    try testing.expect(saw_bars);
+
+    // Reopening Usage always requests a fresh summary on entry, and close button dismisses it.
+    try renderer.click_tag(ctx, "side_usage");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(app.usage_page.shown);
+    try testing.expect(app.usage_page.take_fetch() != null);
+    try renderer.click_tag(ctx, "usage_close");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(!app.usage_page.shown);
 }
 
-test "usage page: scope, window, tab and provider switches ask for a summary" {
+test "usage page: scope, window, tab, group and provider switches ask for a summary" {
     var s: Screen = undefined;
     try s.init(WIDE);
     defer s.deinit();
@@ -267,7 +313,7 @@ test "usage page: scope, window, tab and provider switches ask for a summary" {
     try s.load(SUMMARY);
 
     try testing.expect(!s.has("usage_subagents"));
-    try s.press("usage_scope.2");
+    try s.pick("usage_scope", 2);
     try testing.expectEqual(wire.UsageScope.session, (try s.query()).scope);
     try s.press("usage_subagents");
     const without = try s.query();
@@ -282,8 +328,8 @@ test "usage page: scope, window, tab and provider switches ask for a summary" {
     try s.pick("usage_provider", 0);
     try testing.expectEqual(@as(?[]const u8, null), (try s.query()).provider);
 
-    try s.pick("usage_group", 1);
-    try testing.expectEqual(wire.UsageGroupBy.provider, (try s.query()).group_by);
+    try s.press("usage_group.1");
+    try testing.expectEqual(wire.UsageGroupBy.day, (try s.query()).group_by);
 
     try s.press("usage_tab.1");
     _ = try s.query();
@@ -316,7 +362,6 @@ test "usage page: limits, no session and failure have their own states" {
     s.app.usage_page.set_no_session();
     try s.settle();
     try s.scroll_to("usage_no_session");
-    // The narrow title wraps, so the check reads its first words.
     try testing.expect(s.shows("Open a session"));
 }
 
@@ -382,10 +427,29 @@ test "usage page: overrides expand, list, validate, submit and delete" {
     try testing.expect(s.shows("Saved the price of m-9"));
 }
 
-test "usage page: the Settings search finds Usage" {
+test "usage page: Usage is removed from Settings and opens from Cmd+Shift+U" {
     var out: [settings_index.STATIC_ENTRIES.len]settings_index.StaticHit = undefined;
     const hits = settings_index.search_static("usage", &out);
-    try testing.expect(hits.len >= 1);
-    try testing.expectEqual(@as(?settings_index.Page, .usage), hits[0].entry.page);
-    try testing.expectEqualStrings("Usage", settings_index.Page.usage.title());
+    try testing.expectEqual(@as(usize, 0), hits.len);
+
+    var app = application.App.init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, WIDE);
+    defer renderer.deinit();
+    try app.set_sessions(&.{.{ .id = "s_key", .title = "Draft", .status = .idle }});
+    try app.set_current("s_key");
+    _ = try renderer.settle(ctx, &app);
+
+    try renderer.push(.{ .key = .{
+        .action = .press,
+        .code = .codepoint,
+        .codepoint = 'u',
+        .mods = .{ .super = true, .shift = true },
+    } });
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(app.usage_page.shown);
+    try testing.expect(!app.settings_window.shown);
+    try testing.expect(app.usage_page.take_fetch() != null);
 }

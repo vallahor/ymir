@@ -407,3 +407,66 @@ test "status format: the live fields use the configured order" {
     try testing.expect(totals.x < context.x);
     try testing.expect(context.x < more.x);
 }
+
+test "status cost: tree_cost shows total and hover tooltip breaks down main vs subagents" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("a");
+    try read_stats(
+        &app,
+        ",\"stats\":{\"cost\":0.40,\"tree_cost\":" ++
+            "{\"main\":0.40,\"subagents\":0.85,\"total\":1.25,\"unknown\":0}}",
+    );
+    try expect_cost(&app, "\"$1.25\"");
+
+    // Hovering the cost slot shows the Main session / Subagents / Total tooltip.
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    _ = try renderer.settle(ctx, &app);
+    try renderer.move_to(ctx, "status_cost");
+    _ = try renderer.settle(ctx, &app);
+    renderer.clock_ms += 600;
+    _ = try renderer.settle(ctx, &app);
+    const tip_record = renderer.recorded();
+    try testing.expect(std.mem.find(u8, tip_record, "Main session: $0.40") != null);
+    try testing.expect(std.mem.find(u8, tip_record, "Subagents: $0.85") != null);
+    try testing.expect(std.mem.find(u8, tip_record, "Total: $1.25") != null);
+    try testing.expect(std.mem.find(u8, tip_record, "Unpriced calls") == null);
+
+    // Live update_stats refreshes total cost and includes unpriced calls note when unknown > 0.
+    try update(
+        &app,
+        "a",
+        "{\"cost\":0.60,\"tree_cost\":" ++
+            "{\"main\":0.60,\"subagents\":1.90,\"total\":2.50,\"unknown\":2}}",
+    );
+    _ = try renderer.settle(ctx, &app);
+    renderer.clock_ms += 600;
+    _ = try renderer.settle(ctx, &app);
+    const updated_record = renderer.recorded();
+    try testing.expect(std.mem.find(u8, updated_record, "\"$2.50\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "Main session: $0.60") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "Subagents: $1.90") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "Total: $2.50") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "Unpriced calls: 2") != null);
+
+    // Fallback when tree_cost is null uses status.cost and omits breakdown tooltip.
+    try read_stats(&app, ",\"stats\":{\"cost\":0.75}");
+    try testing.expectEqual(@as(?wire.TreeCost, null), app.status.tree_cost);
+    try testing.expectEqual(@as(?f64, 0.75), app.status.effective_cost());
+    var tip_buf: [Status.COST_TOOLTIP_BYTES_MAX]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), app.status.cost_tooltip(&tip_buf));
+    try expect_cost(&app, "\"$0.75\"");
+
+    // Switching sessions clears tree_cost cleanly.
+    try read_stats(
+        &app,
+        ",\"stats\":{\"cost\":0.40,\"tree_cost\":" ++
+            "{\"main\":0.40,\"subagents\":0.85,\"total\":1.25}}",
+    );
+    try app.set_current("b");
+    try testing.expectEqual(@as(?wire.TreeCost, null), app.status.tree_cost);
+    try expect_cost(&app, null);
+}

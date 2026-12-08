@@ -177,6 +177,8 @@ pub const Action = union(enum) {
     models,
     /// The command palette's "Settings: PAGE": the Settings window at this page.
     page: Page,
+    /// Open the standalone Usage screen.
+    usage,
     toggle_changes,
     compact,
     copy_session_path,
@@ -687,7 +689,7 @@ pub const Palette = struct {
                 .context, .model_tools, .sandbox => null,
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
-            .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
+            .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page, .usage => null,
             .toggle_changes, .compact, .copy_session_path, .manage_skills => null,
             .skills_menu, .session => null,
         };
@@ -1039,6 +1041,12 @@ pub const Palette = struct {
                     count += 1;
                 }
                 buffer[count] = .{
+                    .label = "Usage",
+                    .shortcut = "⇧⌘U",
+                    .action = .usage,
+                };
+                count += 1;
+                buffer[count] = .{
                     .label = "Toggle Diff panel",
                     .shortcut = "⌘D",
                     .action = .toggle_changes,
@@ -1317,7 +1325,7 @@ pub const Palette = struct {
                 palette.close();
                 return action;
             },
-            .page, .toggle_changes, .compact, .copy_session_path, .manage_skills => {
+            .page, .usage, .toggle_changes, .compact, .copy_session_path, .manage_skills => {
                 palette.close();
                 return action;
             },

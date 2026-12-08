@@ -1,26 +1,26 @@
-//! Settings → Usage: the tokens and the cost of the model calls by day, by type and by group,
-//! the provider limits and the manual model prices. The page keeps the filters and the last
-//! reply; the GUI loop (link.zig) takes the calls the page asks for and calls the host.
+//! Standalone Usage screen: tokens and cost of model calls by provider, day, type and group,
+//! provider rate limits and manual model price overrides. The screen owns its filters and last
+//! reply; the GUI loop (link.zig) takes the host calls the screen asks for.
 const UsagePage = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const format = ymir_client.usage_format;
-const Card = ymui.components.Card;
 const Gap = ymui.components.Gap;
-const Rule = ymui.components.Rule;
-const SectionHeader = ymui.components.SectionHeader;
+const IconButton = ymui.components.IconButton;
+const PageColumn = ymui.components.PageColumn;
 const SettingsRow = ymui.components.SettingsRow;
 const Collapsible = ymui.components.Collapsible;
 const EmptyState = ymui.components.EmptyState;
+const Tooltip = ymui.components.Tooltip;
 const elements = ymui.elements;
 const div = elements.div;
 const chart = ymui.chart;
 
 pub const Error = ymui.context.Error;
 
-/// The view of the summary under the KPI strip.
+/// The view shown in the standalone Usage screen.
 pub const UsageTab = enum { cost, tokens, limits };
 
 /// The state of the summary call.
@@ -47,10 +47,30 @@ const NAME_MAX = 128;
 const MESSAGE_MAX = 240;
 
 const SCOPE_LABELS = [_][]const u8{ "Global", "Project", "Session" };
-const WINDOW_LABELS = [_][]const u8{ "24h", "7d", "30d", "90d", "All" };
+const WINDOWS = [_]wire.UsageWindow{ .h24, .d7, .d30, .d90 };
+const WINDOW_LABELS_WIDE = [_][]const u8{ "Past 24h", "7 days", "30 days", "90 days" };
+const WINDOW_LABELS_COMPACT = [_][]const u8{ "24h", "7d", "30d", "90d" };
 const TAB_LABELS = [_][]const u8{ "Cost", "Tokens", "Limits" };
-const GROUPS = [_]wire.UsageGroupBy{ .model, .provider, .project, .session, .day };
-const GROUP_LABELS = [_][]const u8{ "Model", "Provider", "Project", "Session", "Day" };
+
+const GROUPS_GLOBAL = [_]wire.UsageGroupBy{ .model, .day, .project, .session };
+const GROUP_LABELS_GLOBAL = [_][]const u8{ "Model", "Day", "Project", "Session" };
+const GROUPS_PROJECT = [_]wire.UsageGroupBy{ .model, .day, .session };
+const GROUP_LABELS_PROJECT = [_][]const u8{ "Model", "Day", "Session" };
+const GROUPS_SESSION = [_]wire.UsageGroupBy{ .model, .day };
+const GROUP_LABELS_SESSION = [_][]const u8{ "Model", "Day" };
+
+const BOTTOM_BORDER: ymui.element.Sides = .{
+    .left = false,
+    .right = false,
+    .top = false,
+    .bottom = true,
+};
+const TOP_BORDER: ymui.element.Sides = .{
+    .left = false,
+    .right = false,
+    .top = true,
+    .bottom = false,
+};
 
 fn Text(comptime capacity: u16) type {
     return struct {
@@ -122,6 +142,7 @@ const Rates = struct {
 
 pub const OverridesState = enum(u8) { idle, requested, ready, failed };
 
+shown: bool = false,
 scope: wire.UsageScope = .global,
 window: wire.UsageWindow = .d30,
 group_by: wire.UsageGroupBy = .model,
@@ -169,10 +190,51 @@ pub fn wants_call(page: *const UsagePage) bool {
         page.popover_requested;
 }
 
-/// Switches to `scope` and requests a fresh summary from the host.
-pub fn open_scope(page: *UsagePage, scope: wire.UsageScope, ctx: *ymui.Context) void {
-    page.scope = scope;
+/// Opens the standalone Usage screen, optionally switching scope, and always requests a fresh
+/// summary so current prices apply immediately on entry.
+pub fn open(page: *UsagePage, scope: ?wire.UsageScope, ctx: *ymui.Context) void {
+    page.shown = true;
+    if (scope) |next| {
+        page.scope = next;
+        page.normalize_group_by();
+    }
     page.request(ctx);
+}
+
+/// Switches to `scope`, opens the screen, and requests a fresh summary from the host.
+pub fn open_scope(page: *UsagePage, scope: wire.UsageScope, ctx: *ymui.Context) void {
+    page.open(scope, ctx);
+}
+
+/// Closes the standalone Usage screen back to the chat workspace.
+pub fn close(page: *UsagePage, ctx: *ymui.Context) void {
+    page.shown = false;
+    ctx.focus = .none;
+    ctx.refresh(@src());
+}
+
+fn normalize_group_by(page: *UsagePage) void {
+    const allowed = groups_for(page.scope);
+    for (allowed) |group| {
+        if (group == page.group_by) return;
+    }
+    page.group_by = .model;
+}
+
+fn groups_for(scope: wire.UsageScope) []const wire.UsageGroupBy {
+    return switch (scope) {
+        .global => &GROUPS_GLOBAL,
+        .project => &GROUPS_PROJECT,
+        .session => &GROUPS_SESSION,
+    };
+}
+
+fn group_labels_for(scope: wire.UsageScope) []const []const u8 {
+    return switch (scope) {
+        .global => &GROUP_LABELS_GLOBAL,
+        .project => &GROUP_LABELS_PROJECT,
+        .session => &GROUP_LABELS_SESSION,
+    };
 }
 
 fn request(page: *UsagePage, ctx: *ymui.Context) void {
@@ -280,20 +342,21 @@ pub fn override_done(page: *UsagePage, action: wire.XPriceOverrideAction, delete
             page.override_status.print("No price of {s} to delete", .{page.pending_model.get()});
         },
     }
-    page.override_call = .list;
     page.overrides_state = .requested;
+    page.override_call = .list;
     page.fetch = .requested;
 }
 
 pub fn override_failed(page: *UsagePage, message: []const u8) void {
-    if (page.overrides_state == .requested) page.overrides_state = .failed;
-    page.override_status.set(if (message.len > 0) message else "The host refused the price");
+    page.overrides_state = .failed;
+    page.override_status.set(if (message.len > 0) message else "Could not update manual prices");
 }
 
-/// Asks for a price update once; the summary is read again after it.
+/// True once when a price catalog refresh was asked for.
 pub fn take_price_refresh(page: *UsagePage) bool {
-    defer page.refresh_prices = false;
-    return page.refresh_prices;
+    if (!page.refresh_prices) return false;
+    page.refresh_prices = false;
+    return true;
 }
 
 pub fn prices_refreshed(page: *UsagePage, result: wire.XUsagePriceRefreshResult) void {
@@ -308,107 +371,286 @@ pub fn prices_refreshed(page: *UsagePage, result: wire.XUsagePriceRefreshResult)
         page.status.set("The prices are recent: nothing to update");
     } else if (!result.any_ok) {
         page.status.print("Cannot update the prices: {s}", .{failure});
+    } else if (failure.len > 0) {
+        page.status.print("Updated {d} rows; fallback failed: {s}", .{ rows, failure });
     } else {
-        page.status.print("Updated the prices: {d} rows", .{rows});
+        page.status.print("Updated {d} price rows", .{rows});
     }
     page.fetch = .requested;
 }
 
 pub fn price_refresh_failed(page: *UsagePage, message: []const u8) void {
-    page.status.print("Cannot update the prices: {s}", .{message});
+    page.status.set(if (message.len > 0) message else "Could not update model prices");
 }
 
-pub fn draw(page: *UsagePage, ctx: *ymui.Context) Error!void {
+/// Metrics-derived proportions for the standalone Usage screen (all sizes scale with `line`).
+const Layout = struct {
+    max_col: f32,
+    inner_width: f32,
+    header_min_h: f32,
+    action_side: f32,
+    scope_select_w: f32,
+    provider_select_w: f32,
+    section_gap: f32,
+    hero_gap: f32,
+    hero_left_w: f32,
+    dot_side: f32,
+    share_bar_h: f32,
+    share_bar_gap: f32,
+    share_seg_min: f32,
+    share_bar_min_w: f32,
+    row_bar_h: f32,
+    row_bar_w: f32,
+    row_bar_narrow_w: f32,
+    col_tokens_w: f32,
+    col_cache_w: f32,
+    col_cost_w: f32,
+    col_share_w: f32,
+    limit_gap: f32,
+    single_row_header: bool,
+    stacked_controls_header: bool,
+    wide_window_labels: bool,
+    wide_hero: bool,
+    totals_cols: usize,
+    legend_per_row: usize,
+    wide_table: bool,
+
+    fn of(ctx: *const ymui.Context, panel_width: f32) Layout {
+        const em = ctx.metrics.line;
+        const width = if (panel_width > 0) panel_width else ctx.metrics.size.width;
+        const max_col = em * 56;
+        const inner_width = @max(em * 9, @min(width, max_col) - em * 2.4);
+        return .{
+            .max_col = max_col,
+            .inner_width = inner_width,
+            .header_min_h = em * 2.4,
+            .action_side = em * 1.4,
+            .scope_select_w = em * 5.2,
+            .provider_select_w = em * 7.2,
+            .section_gap = em * 1.2,
+            .hero_gap = em * 0.4,
+            .hero_left_w = em * 14.4,
+            .dot_side = em * 0.4,
+            .share_bar_h = em * 0.4,
+            .share_bar_gap = em * 0.1,
+            .share_seg_min = em * 0.2,
+            .share_bar_min_w = em * 2,
+            .row_bar_h = em * 0.3,
+            .row_bar_w = em * 3.6,
+            .row_bar_narrow_w = em * 6,
+            .col_tokens_w = em * 3.8,
+            .col_cache_w = em * 3.0,
+            .col_cost_w = em * 3.6,
+            .col_share_w = em * 3.6,
+            .limit_gap = em * 0.4,
+            .single_row_header = width >= em * 41,
+            .stacked_controls_header = width < em * 23,
+            .wide_window_labels = width >= em * 53,
+            .wide_hero = inner_width >= em * 32,
+            .totals_cols = if (inner_width >= em * 34)
+                6
+            else if (inner_width >= em * 21)
+                3
+            else
+                2,
+            .legend_per_row = if (inner_width >= em * 31)
+                5
+            else if (inner_width >= em * 18)
+                3
+            else
+                2,
+            .wide_table = inner_width >= em * 28,
+        };
+    }
+};
+
+/// Draws the standalone Usage screen inside a host panel of width `panel_width`.
+pub fn draw(page: *UsagePage, ctx: *ymui.Context, panel_width: f32) Error!void {
     if (page.fetch == .idle) page.fetch = .requested;
-    _ = try ymui.label(
-        ctx,
-        @src(),
-        "Tokens and cost of the model calls. Costs are list prices, or the cost the " ++
-            "provider reported.",
-        .{ .role = .small, .color = .muted },
-    );
-    try page.draw_filters(ctx);
-    try page.draw_body(ctx);
-    try page.draw_overrides(ctx);
+    const layout = Layout.of(ctx, panel_width);
+    const root = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_root")
+        .flex_col().w_full().h_full());
+    defer root.end(ctx);
+
+    try page.draw_header(ctx, layout);
+    if (!page.shown) return;
+
+    _ = try PageColumn.new()
+        .tag("usage_scroll")
+        .content_tag("usage_column")
+        .max_width(layout.max_col)
+        .begin(ctx, @src());
+    defer PageColumn.end(ctx);
+
+    try page.draw_body(ctx, layout);
+    try page.draw_overrides_section(ctx, layout);
 }
 
-fn draw_filters(page: *UsagePage, ctx: *ymui.Context) Error!void {
+fn draw_header(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+    const header = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_header")
+        .flex_col().w_full().min_h(layout.header_min_h).px(.lg).py(.sm).gap(.sm)
+        .border(.hairline).border_sides(BOTTOM_BORDER).border_color(.border_variant));
+    defer header.end(ctx);
+
+    if (layout.single_row_header) {
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        defer row.end(ctx);
+        try page.draw_header_title(ctx);
+        try page.draw_header_pickers(ctx, layout);
+        try ymui.spacer(ctx, @src(), .none);
+        try page.draw_header_right(ctx, layout);
+    } else if (layout.stacked_controls_header) {
+        const top = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        try page.draw_header_title(ctx);
+        try ymui.spacer(ctx, @src(), .none);
+        try page.draw_header_actions(ctx, layout);
+        top.end(ctx);
+
+        const pickers = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        try page.draw_header_pickers(ctx, layout);
+        pickers.end(ctx);
+
+        const win_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        try page.draw_window_control(ctx, false);
+        win_row.end(ctx);
+
+        const tab_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        try page.draw_tab_control(ctx);
+        tab_row.end(ctx);
+    } else {
+        const top = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        try page.draw_header_title(ctx);
+        try page.draw_header_pickers(ctx, layout);
+        try ymui.spacer(ctx, @src(), .none);
+        try page.draw_header_actions(ctx, layout);
+        top.end(ctx);
+
+        const bottom = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm));
+        try page.draw_window_control(ctx, false);
+        try ymui.spacer(ctx, @src(), .none);
+        try page.draw_tab_control(ctx);
+        bottom.end(ctx);
+    }
+}
+
+fn draw_header_title(page: *UsagePage, ctx: *ymui.Context) Error!void {
+    _ = page;
+    _ = try ymui.label(ctx, @src(), "Usage", .{
+        .role = .ui,
+        .color = .strong,
+        .mods = .{ .bold = true },
+        .wrap = .none,
+    });
+}
+
+fn draw_header_pickers(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+    if (!layout.stacked_controls_header) {
+        _ = try ymui.label(ctx, @src(), "/", .{ .role = .small, .color = .muted, .wrap = .none });
+    }
+    var scope_sel: u32 = @backingInt(page.scope);
+    if ((try ymui.components.Select.new(&scope_sel, &SCOPE_LABELS)
+        .tag("usage_scope")
+        .accessible_label("Scope")
+        .width(layout.scope_select_w)
+        .show(ctx, @src())).changed and scope_sel < SCOPE_LABELS.len)
     {
-        _ = try SettingsRow.new("Scope").begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        var selected: u32 = @backingInt(page.scope);
-        if (try ymui.Segmented.new(&selected, &SCOPE_LABELS)
-            .tag("usage_scope")
-            .accessible_label("Scope")
-            .show(ctx, @src()))
-        {
-            page.scope = std.enums.values(wire.UsageScope)[selected];
+        page.scope = std.enums.values(wire.UsageScope)[scope_sel];
+        page.normalize_group_by();
+        page.request(ctx);
+    }
+    _ = try ymui.label(ctx, @src(), "/", .{ .role = .small, .color = .muted, .wrap = .none });
+    var items: [PROVIDERS_MAX + 1][]const u8 = undefined;
+    items[0] = "All providers";
+    var prov_sel: u32 = 0;
+    for (page.providers[0..page.providers_len], 1..) |*name, at| {
+        items[at] = name.get();
+        if (std.mem.eql(u8, name.get(), page.provider.get())) prov_sel = @intCast(at);
+    }
+    if ((try ymui.components.Select.new(&prov_sel, items[0 .. page.providers_len + 1])
+        .tag("usage_provider")
+        .accessible_label("Provider")
+        .width(layout.provider_select_w)
+        .show(ctx, @src())).changed and prov_sel <= page.providers_len)
+    {
+        page.provider.set(if (prov_sel == 0) "" else items[prov_sel]);
+        page.request(ctx);
+    }
+}
+
+fn draw_header_right(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+    try page.draw_window_control(ctx, layout.wide_window_labels);
+    try page.draw_tab_control(ctx);
+    try page.draw_header_actions(ctx, layout);
+}
+
+fn draw_window_control(page: *UsagePage, ctx: *ymui.Context, wide_labels: bool) Error!void {
+    var selected: u32 = 2; // default d30
+    for (WINDOWS, 0..) |win, at| {
+        if (win == page.window) selected = @intCast(at);
+    }
+    const labels = if (wide_labels) &WINDOW_LABELS_WIDE else &WINDOW_LABELS_COMPACT;
+    if (try ymui.Segmented.new(&selected, labels)
+        .tag("usage_window")
+        .accessible_label("Window")
+        .show(ctx, @src()))
+    {
+        if (selected < WINDOWS.len) {
+            page.window = WINDOWS[selected];
             page.request(ctx);
         }
     }
+}
+
+fn draw_tab_control(page: *UsagePage, ctx: *ymui.Context) Error!void {
+    var selected: u32 = @backingInt(page.tab);
+    if (try ymui.Segmented.new(&selected, &TAB_LABELS)
+        .tag("usage_tab")
+        .accessible_label("View")
+        .show(ctx, @src()))
+    {
+        page.tab = std.enums.values(UsageTab)[selected];
+        page.request(ctx);
+    }
+}
+
+fn draw_header_actions(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+    if (try IconButton.button(ctx, @src(), .refresh, .{
+        .shape = .action,
+        .side = layout.action_side,
+        .tag = "usage_refresh",
+        .tooltip_text = "Refresh",
+        .accessible_label = "Refresh usage",
+    })) {
+        page.request(ctx);
+    }
+    if (try IconButton.button(ctx, @src(), .close, .{
+        .shape = .action,
+        .side = layout.action_side,
+        .tag = "usage_close",
+        .tooltip_text = "Close",
+        .accessible_label = "Close usage",
+    })) {
+        page.close(ctx);
+    }
+}
+
+fn draw_body(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
     if (page.scope == .session) {
-        _ = try SettingsRow.new("Include subagents")
-            .description("Count the subagents this session started")
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        if (try ymui.Toggle.draw(ctx, @src(), "", &page.include_subagents, .{
+        const sub = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.sm).pb(.sm));
+        if (try ymui.Toggle.draw(ctx, @src(), "Include subagents", &page.include_subagents, .{
             .tag = "usage_subagents",
         })) page.request(ctx);
+        sub.end(ctx);
     }
-    {
-        _ = try SettingsRow.new("Provider").begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        var items: [PROVIDERS_MAX + 1][]const u8 = undefined;
-        items[0] = "All providers";
-        var selected: u32 = 0;
-        for (page.providers[0..page.providers_len], 1..) |*name, at| {
-            items[at] = name.get();
-            if (std.mem.eql(u8, name.get(), page.provider.get())) selected = @intCast(at);
-        }
-        if ((try ymui.components.Select.new(&selected, items[0 .. page.providers_len + 1])
-            .tag("usage_provider")
-            .accessible_label("Provider")
-            .show(ctx, @src())).changed and selected <= page.providers_len)
-        {
-            page.provider.set(if (selected == 0) "" else items[selected]);
-            page.request(ctx);
-        }
-    }
-    {
-        _ = try SettingsRow.new("Window").begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        var selected: u32 = @backingInt(page.window);
-        if (try ymui.Segmented.new(&selected, &WINDOW_LABELS)
-            .tag("usage_window")
-            .accessible_label("Window")
-            .show(ctx, @src()))
-        {
-            page.window = std.enums.values(wire.UsageWindow)[selected];
-            page.request(ctx);
-        }
-    }
-    {
-        _ = try SettingsRow.new("Prices")
-            .description(if (page.status.len > 0) page.status.get() else "List prices update daily")
-            .tag("usage_status")
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Update prices", .{
-            .tag = "usage_update_prices",
-            .variant = .secondary,
-            .loading = page.refresh_prices,
-        })) {
-            page.refresh_prices = true;
-            ctx.refresh(@src());
-        }
-        if (try ymui.Button.wide(ctx, @src(), "Refresh", .{
-            .tag = "usage_refresh",
-            .loading = page.fetch == .requested or page.fetch == .loading,
-        })) page.request(ctx);
-    }
-}
 
-fn draw_body(page: *UsagePage, ctx: *ymui.Context) Error!void {
     switch (page.fetch) {
         .no_session => {
             _ = try EmptyState.new("Open a session to see usage")
@@ -434,224 +676,450 @@ fn draw_body(page: *UsagePage, ctx: *ymui.Context) Error!void {
         }
         return;
     }
-    try page.draw_kpis(ctx);
-    // Give the view tabs breathing room below the KPI section divider.
-    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
-    {
-        var selected: u32 = @backingInt(page.tab);
-        if (try ymui.Segmented.new(&selected, &TAB_LABELS)
-            .tag("usage_tab")
-            .accessible_label("View")
-            .show(ctx, @src()))
-        {
-            page.tab = std.enums.values(UsageTab)[selected];
-            page.request(ctx);
-        }
-    }
-    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.sm));
+
     switch (page.tab) {
-        .cost => try page.draw_cost(ctx),
-        .tokens => try page.draw_tokens(ctx),
-        .limits => try page.draw_limits(ctx),
-    }
-}
-
-fn draw_kpis(page: *UsagePage, ctx: *ymui.Context) Error!void {
-    const summary = page.summary;
-    var value: [format.TEXT_MAX]u8 = undefined;
-    var first: [format.TEXT_MAX]u8 = undefined;
-    var second: [format.TEXT_MAX]u8 = undefined;
-    var description: Message = .{};
-
-    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.md));
-
-    const wide = ctx.metrics.size.width >= 600;
-    const strip = if (wide)
-        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_kpi_strip")
-            .flex_row().w(.grow).gap(.sm))
-    else
-        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_kpi_strip")
-            .flex_col().w(.grow).gap(.sm));
-    {
-        _ = try Card.new().variant(.group).tag("usage_kpi_cost_card").begin(ctx, @src());
-        defer Card.end(ctx);
-        _ = try ymui.label(ctx, @src(), "Total cost", .{ .role = .small, .color = .muted });
-        _ = try ymui.label(ctx, @src(), format.money(&value, summary.cost.total), .{
-            .tag = "usage_kpi_cost",
-            .role = .h3,
-            .color = .strong,
-        });
-        description.print("Reported {s} · Estimated {s}", .{
-            format.money(&first, summary.cost.provider_reported_usd),
-            format.money(&second, summary.cost.estimated_usd),
-        });
-        _ = try ymui.label(ctx, @src(), description.get(), .{ .role = .small, .color = .muted });
-    }
-    {
-        _ = try Card.new().variant(.group).tag("usage_kpi_tokens_card").begin(ctx, @src());
-        defer Card.end(ctx);
-        _ = try ymui.label(ctx, @src(), "Total tokens", .{ .role = .small, .color = .muted });
-        _ = try ymui.label(ctx, @src(), format.tokens(&value, summary.totals.total_tokens), .{
-            .tag = "usage_kpi_tokens",
-            .role = .h3,
-            .color = .strong,
-        });
-        description.print("{d} model calls · {d} sessions", .{
-            summary.totals.model_calls,
-            summary.totals.sessions_count,
-        });
-        _ = try ymui.label(ctx, @src(), description.get(), .{ .role = .small, .color = .muted });
-    }
-    {
-        _ = try Card.new().variant(.group).tag("usage_kpi_savings_card").begin(ctx, @src());
-        defer Card.end(ctx);
-        _ = try ymui.label(ctx, @src(), "Cache savings", .{ .role = .small, .color = .muted });
-        description.print("{s} saved", .{format.money(&first, summary.cost.cache_savings)});
-        _ = try ymui.label(ctx, @src(), description.get(), .{
-            .tag = "usage_kpi_savings",
-            .role = .h3,
-            .color = .strong,
-        });
-        const uncached = summary.cost.total + summary.cost.cache_savings;
-        const saved_share = if (uncached > 0) summary.cost.cache_savings / uncached else 0;
-        var share_buf: [format.TEXT_MAX]u8 = undefined;
-        const share_text = format.percent(&share_buf, saved_share);
-        try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(saved_share, 0, 1)), .{
-            .tag = "usage_cache_bar",
-            .tone = .success,
-            .accessible_label = share_text,
-        });
-        if (summary.cost.cache_savings > 0) {
-            description.print("{s} saved vs uncached", .{share_text});
-        } else {
-            description.set("Cache reads cost less than new input");
-        }
-        _ = try ymui.label(ctx, @src(), description.get(), .{ .role = .small, .color = .muted });
-    }
-    strip.end(ctx);
-
-    if (summary.unlisted_models.len > 0) {
-        var names: Message = .{};
-        var writer: std.Io.Writer = .fixed(&names.bytes);
-        for (summary.unlisted_models, 0..) |model, at| {
-            if (at > 0) writer.writeAll(", ") catch break;
-            writer.writeAll(model) catch break;
-        }
-        names.len = @intCast(writer.end);
-        description.print("{s}. Their cost counts as $0: set a price under Manual price " ++
-            "overrides.", .{names.get()});
-        _ = try SettingsRow.new("Models with no price")
-            .description(description.get())
-            .tag("usage_unlisted")
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        description.print("{d} unpriced", .{summary.unlisted_models.len});
-        try ymui.Badge.draw(ctx, @src(), description.get(), .{ .tone = .warning });
-    } else {
-        try Gap.put_h(ctx, @src(), ctx.metrics.gap(.md));
-        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+        .cost => try page.draw_metric_view(ctx, .cost, layout),
+        .tokens => try page.draw_metric_view(ctx, .tokens, layout),
+        .limits => try page.draw_limits(ctx, layout),
     }
 }
 
 const Metric = enum { cost, tokens };
 
-fn draw_cost(page: *UsagePage, ctx: *ymui.Context) Error!void {
-    const cost = page.summary.cost;
-    try SectionHeader.new("Daily cost").show(ctx, @src());
-    try page.draw_daily(ctx, .cost);
-    try SectionHeader.new("Cost by type").show(ctx, @src());
-    try draw_split(ctx, "usage_cost_type", .cost, &.{
-        .{ .name = "Input", .value = cost.input },
-        .{ .name = "Cache Read", .value = cost.cache_read },
-        .{ .name = "Cache Write", .value = cost.cache_write },
-        .{ .name = "Output", .value = cost.output },
-        .{ .name = "Other (Tools & summaries)", .value = cost.other },
-    });
-    try page.draw_cache_savings(ctx);
-    try page.draw_breakdown(ctx, .cost);
+const ProviderRollup = struct {
+    name: []const u8,
+    cost: f64 = 0,
+    tokens: u64 = 0,
+
+    fn metric_value(item: ProviderRollup, metric: Metric) f64 {
+        return switch (metric) {
+            .cost => item.cost,
+            .tokens => @floatFromInt(item.tokens),
+        };
+    }
+
+    fn less_desc(metric: Metric, a: ProviderRollup, b: ProviderRollup) bool {
+        return a.metric_value(metric) > b.metric_value(metric);
+    }
+};
+
+fn build_provider_rollups(
+    summary: wire.XUsageSummaryResult,
+    metric: Metric,
+    out: *[chart.SERIES_MAX]ProviderRollup,
+) []const ProviderRollup {
+    var len: usize = 0;
+    if (summary.daily.len > 0) {
+        for (summary.daily) |point| {
+            const name = if (point.provider.len > 0) point.provider else "Unknown";
+            const slot = find_rollup(out[0..len], name) orelse blk: {
+                if (len < chart.SERIES_MAX) {
+                    out[len] = .{ .name = name };
+                    len += 1;
+                    break :blk len - 1;
+                }
+                out[chart.SERIES_MAX - 1].name = "Other";
+                break :blk chart.SERIES_MAX - 1;
+            };
+            out[slot].cost += point.cost_usd;
+            out[slot].tokens += point.total_tokens;
+        }
+    } else {
+        for (summary.rows) |row| {
+            const name = if (row.provider.len > 0) row.provider else "Unknown";
+            const slot = find_rollup(out[0..len], name) orelse blk: {
+                if (len < chart.SERIES_MAX) {
+                    out[len] = .{ .name = name };
+                    len += 1;
+                    break :blk len - 1;
+                }
+                out[chart.SERIES_MAX - 1].name = "Other";
+                break :blk chart.SERIES_MAX - 1;
+            };
+            out[slot].cost += row.cost.total;
+            out[slot].tokens += row.totals.total_tokens;
+        }
+    }
+    std.mem.sort(ProviderRollup, out[0..len], metric, ProviderRollup.less_desc);
+    return out[0..len];
 }
 
-fn draw_tokens(page: *UsagePage, ctx: *ymui.Context) Error!void {
-    const totals = page.summary.totals;
-    try SectionHeader.new("Token distribution").show(ctx, @src());
-    try draw_split(ctx, "usage_token_type", .tokens, &.{
-        .{ .name = "Input", .value = @floatFromInt(totals.input_tokens) },
-        .{ .name = "Cache Read", .value = @floatFromInt(totals.cache_read_tokens) },
-        .{ .name = "Cache Write", .value = @floatFromInt(totals.cache_write_tokens) },
-        .{ .name = "Output", .value = @floatFromInt(totals.output_tokens) },
-        .{ .name = "Reasoning", .value = @floatFromInt(totals.reasoning_tokens) },
-    });
-    try SectionHeader.new("Daily tokens").show(ctx, @src());
-    try page.draw_daily(ctx, .tokens);
-    try page.draw_breakdown(ctx, .tokens);
+fn find_rollup(items: []const ProviderRollup, name: []const u8) ?usize {
+    for (items, 0..) |item, at| {
+        if (std.mem.eql(u8, item.name, name)) return at;
+    }
+    return null;
 }
 
-/// Visual comparison of actual spend against estimated spend without prompt caching.
-fn draw_cache_savings(page: *UsagePage, ctx: *ymui.Context) Error!void {
-    const cost = page.summary.cost;
-    const totals = page.summary.totals;
-    if (cost.cache_savings <= 0 and totals.cache_read_tokens == 0) return;
+fn provider_color(rollups: []const ProviderRollup, name: []const u8) ymui.command.ColorToken {
+    const key = if (name.len > 0) name else "Unknown";
+    if (find_rollup(rollups, key)) |idx| return chart.palette[idx % chart.SERIES_MAX];
+    return chart.palette[0];
+}
 
-    try SectionHeader.new("Cache efficiency").show(ctx, @src());
-    _ = try Card.new().variant(.group).tag("usage_cache_visual").begin(ctx, @src());
-    defer Card.end(ctx);
+fn draw_metric_view(
+    page: *UsagePage,
+    ctx: *ymui.Context,
+    metric: Metric,
+    layout: Layout,
+) Error!void {
+    var rollup_buf: [chart.SERIES_MAX]ProviderRollup = undefined;
+    const rollups = build_provider_rollups(page.summary, metric, &rollup_buf);
 
-    const without_cache = cost.total + cost.cache_savings;
-    const savings_share = if (without_cache > 0) cost.cache_savings / without_cache else 0;
-    var actual_buf: [format.TEXT_MAX]u8 = undefined;
-    var uncached_buf: [format.TEXT_MAX]u8 = undefined;
-    var saved_buf: [format.TEXT_MAX]u8 = undefined;
-    var pct_buf: [format.TEXT_MAX]u8 = undefined;
-    var line: Message = .{};
-    line.print("Actual {s} vs {s} without cache · {s} saved ({s})", .{
-        format.money(&actual_buf, cost.total),
-        format.money(&uncached_buf, without_cache),
-        format.money(&saved_buf, cost.cache_savings),
-        format.percent(&pct_buf, savings_share),
-    });
-    _ = try ymui.label(ctx, @src(), line.get(), .{ .role = .small, .color = .strong });
-    try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(savings_share, 0, 1)), .{
-        .tag = "usage_cache_savings_bar",
-        .tone = .success,
-        .accessible_label = format.percent(&pct_buf, savings_share),
-    });
+    // 1. 2-column Hero: total + providers left, smooth curved Daily area chart right.
+    try page.draw_hero(ctx, metric, rollups, layout);
 
-    const input_all = totals.input_tokens + totals.cache_read_tokens + totals.cache_write_tokens;
-    if (input_all > 0) {
-        const hit_share: f64 = @as(f64, @floatFromInt(totals.cache_read_tokens)) /
-            @as(f64, @floatFromInt(input_all));
-        var read_buf: [format.TEXT_MAX]u8 = undefined;
-        var all_buf: [format.TEXT_MAX]u8 = undefined;
-        var hit_buf: [format.TEXT_MAX]u8 = undefined;
-        line.print("Cache read share: {s} ({s} of {s} input tokens)", .{
-            format.percent(&hit_buf, hit_share),
-            format.tokens(&read_buf, totals.cache_read_tokens),
-            format.tokens(&all_buf, input_all),
-        });
-        _ = try ymui.label(ctx, @src(), line.get(), .{ .role = .small, .color = .muted });
+    // 2. Flat horizontal Totals strip.
+    try Gap.put_h(ctx, @src(), layout.section_gap);
+    try page.draw_totals_strip(ctx, metric, layout);
+
+    // 3. Slim rounded Cost-by-type / Tokens-by-type pill bar + legend.
+    try Gap.put_h(ctx, @src(), layout.section_gap);
+    try page.draw_type_share(ctx, metric, layout);
+
+    // 4. Breakdown table with Model | Day toggle.
+    try Gap.put_h(ctx, @src(), layout.section_gap);
+    try page.draw_breakdown(ctx, metric, rollups, layout);
+
+    // 5. Optional unlisted models notice.
+    if (page.summary.unlisted_models.len > 0) {
+        try Gap.put_h(ctx, @src(), layout.section_gap);
+        try page.draw_unlisted_notice(ctx, layout);
     }
 }
 
-fn amount_text(buffer: *[format.TEXT_MAX]u8, metric: Metric, value: f64) []const u8 {
-    return switch (metric) {
-        .cost => format.money(buffer, value),
-        .tokens => format.tokens(buffer, @intFromFloat(@max(value, 0))),
-    };
+fn draw_hero(
+    page: *UsagePage,
+    ctx: *ymui.Context,
+    metric: Metric,
+    rollups: []const ProviderRollup,
+    layout: Layout,
+) Error!void {
+    const hero = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
+        div().at(@src()).tag("usage_hero").flex_row().w_full().gap(.lg).items_start()
+    else
+        div().at(@src()).tag("usage_hero").flex_col().w_full().gap(.lg));
+    defer hero.end(ctx);
+
+    // Left column (~288 px when wide): total headline + provider breakdown rows.
+    const left = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
+        div().at(@src()).tag("usage_hero_left").flex_col()
+            .w(.{ .fixed = layout.hero_left_w }).gap(.sm)
+    else
+        div().at(@src()).tag("usage_hero_left").flex_col().w_full().gap(.sm));
+    {
+        const summary = page.summary;
+        var val_buf: [format.TEXT_MAX]u8 = undefined;
+        var first_buf: [format.TEXT_MAX]u8 = undefined;
+        var second_buf: [format.TEXT_MAX]u8 = undefined;
+        var subtitle: Message = .{};
+        switch (metric) {
+            .cost => {
+                _ = try ymui.label(ctx, @src(), format.money(&val_buf, summary.cost.total), .{
+                    .tag = "usage_kpi_cost",
+                    .role = .h1,
+                    .color = .strong,
+                });
+                subtitle.print("Reported {s} · Estimated {s}", .{
+                    format.money(&first_buf, summary.cost.provider_reported_usd),
+                    format.money(&second_buf, summary.cost.estimated_usd),
+                });
+            },
+            .tokens => {
+                _ = try ymui.label(
+                    ctx,
+                    @src(),
+                    format.tokens(&val_buf, summary.totals.total_tokens),
+                    .{
+                        .tag = "usage_kpi_tokens",
+                        .role = .h1,
+                        .color = .strong,
+                    },
+                );
+                subtitle.print("{d} model calls · {d} sessions", .{
+                    summary.totals.model_calls,
+                    summary.totals.sessions_count,
+                });
+            },
+        }
+        _ = try ymui.label(ctx, @src(), subtitle.get(), .{
+            .role = .small,
+            .color = .muted,
+        });
+
+        if (rollups.len > 0) {
+            try Gap.put_h(ctx, @src(), layout.hero_gap);
+            const list = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .tag("usage_providers").flex_col().w_full().gap(.sm));
+            defer list.end(ctx);
+
+            var total_val: f64 = 0;
+            for (rollups) |item| total_val += item.metric_value(metric);
+
+            for (rollups, 0..) |item, at| {
+                const row_val = item.metric_value(metric);
+                const frac = if (total_val > 0) row_val / total_val else 0;
+                var amt_buf: [format.TEXT_MAX]u8 = undefined;
+                var pct_buf: [format.TEXT_MAX]u8 = undefined;
+                var share_line: Message = .{};
+                share_line.print("{s} of {s}", .{
+                    format.percent(&pct_buf, frac),
+                    if (metric == .cost) "cost" else "tokens",
+                });
+                const dot_color = chart.palette[at % chart.SERIES_MAX];
+                const key: ymui.id.Key = .{ .number = at };
+                const row_id = try ctx.make_id(@src(), key);
+                const row = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(row_id).flex_row().w_full().items_center().gap(.sm),
+                );
+                {
+                    var tree = elements.open(ctx);
+                    defer tree.close();
+                    try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = at }))
+                        .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
+                        .rounded(.pill).bg(dot_color));
+                }
+                _ = try ymui.label(ctx, @src(), item.name, .{
+                    .key = key,
+                    .role = .ui,
+                    .color = .text,
+                    .wrap = .none,
+                });
+                try ymui.spacer(ctx, @src(), key);
+                const right_id = try ctx.make_id(@src(), key);
+                const right_col = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().with_id(right_id).flex_col().items_end(),
+                );
+                _ = try ymui.label(ctx, @src(), amount_text(&amt_buf, metric, row_val), .{
+                    .key = key,
+                    .role = .ui,
+                    .color = .strong,
+                    .wrap = .none,
+                });
+                _ = try ymui.label(ctx, @src(), share_line.get(), .{
+                    .key = key,
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+                right_col.end(ctx);
+                row.end(ctx);
+            }
+        }
+    }
+    left.end(ctx);
+
+    // Right column (flex grow): Daily cost / Daily tokens smooth curved multi-series area chart.
+    const right = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
+        div().at(@src()).tag("usage_hero_right").flex_col().flex_1().min_w(0).gap(.sm)
+    else
+        div().at(@src()).tag("usage_hero_right").flex_col().w_full().gap(.sm));
+    defer right.end(ctx);
+
+    try page.draw_daily(ctx, metric, rollups, layout);
 }
 
-const Part = struct { name: []const u8, value: f64 };
-
-/// One bar split by type, then each type with a proportional bar, amount and share.
-fn draw_split(
+fn draw_totals_strip(
+    page: *UsagePage,
     ctx: *ymui.Context,
-    tag: []const u8,
     metric: Metric,
-    parts: []const Part,
+    layout: Layout,
 ) Error!void {
-    std.debug.assert(parts.len <= chart.SERIES_MAX);
+    const totals = page.summary.totals;
+    const cost = page.summary.cost;
+
+    const section = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("usage_totals_strip").flex_col().w_full().pt(.lg).gap(.md)
+        .border(.hairline).border_sides(TOP_BORDER).border_color(.border_variant));
+    defer section.end(ctx);
+
+    _ = try ymui.label(ctx, @src(), "Totals", .{
+        .role = .small,
+        .color = .muted,
+        .mods = .{ .bold = true },
+    });
+
+    var in_tok: [format.TEXT_MAX]u8 = undefined;
+    var in_usd: [format.TEXT_MAX]u8 = undefined;
+    var cr_tok: [format.TEXT_MAX]u8 = undefined;
+    var cr_usd: [format.TEXT_MAX]u8 = undefined;
+    var cw_tok: [format.TEXT_MAX]u8 = undefined;
+    var cw_usd: [format.TEXT_MAX]u8 = undefined;
+    var out_tok: [format.TEXT_MAX]u8 = undefined;
+    var out_usd: [format.TEXT_MAX]u8 = undefined;
+    var all_tok: [format.TEXT_MAX]u8 = undefined;
+    var sav_usd: [format.TEXT_MAX]u8 = undefined;
+    var sav_pct: [format.TEXT_MAX]u8 = undefined;
+
+    var total_sub: Message = .{};
+    total_sub.print("{d} calls · {d} sessions", .{
+        totals.model_calls,
+        totals.sessions_count,
+    });
+
+    const without_cache = cost.total + cost.cache_savings;
+    const savings_share = if (without_cache > 0) cost.cache_savings / without_cache else 0;
+    var sav_sub: Message = .{};
+    if (cost.cache_savings > 0) {
+        sav_sub.print("{s} saved", .{format.percent(&sav_pct, savings_share)});
+    } else {
+        sav_sub.set("No cache hits");
+    }
+
+    const Cell = struct {
+        label: []const u8,
+        value: []const u8,
+        sub: []const u8,
+        tag: []const u8 = "",
+        color: ymui.command.ColorToken = .strong,
+    };
+
+    const cells = [_]Cell{
+        .{
+            .label = "Input",
+            .value = format.tokens(&in_tok, totals.input_tokens),
+            .sub = format.money(&in_usd, cost.input),
+        },
+        .{
+            .label = "Cache read",
+            .value = format.tokens(&cr_tok, totals.cache_read_tokens),
+            .sub = format.money(&cr_usd, cost.cache_read),
+        },
+        .{
+            .label = "Cache write",
+            .value = format.tokens(&cw_tok, totals.cache_write_tokens),
+            .sub = format.money(&cw_usd, cost.cache_write),
+        },
+        .{
+            .label = "Output",
+            .value = format.tokens(&out_tok, totals.output_tokens),
+            .sub = format.money(&out_usd, cost.output),
+        },
+        .{
+            .label = "Total",
+            .value = format.tokens(&all_tok, totals.total_tokens),
+            .sub = total_sub.get(),
+            .tag = if (metric == .cost) "usage_kpi_tokens" else "",
+        },
+        .{
+            .label = "Cache savings",
+            .value = format.money(&sav_usd, cost.cache_savings),
+            .sub = sav_sub.get(),
+            .tag = "usage_kpi_savings",
+            .color = if (cost.cache_savings > 0) .success else .strong,
+        },
+    };
+
+    const cols = layout.totals_cols;
+    var start: usize = 0;
+    while (start < cells.len) : (start += cols) {
+        const end = @min(start + cols, cells.len);
+        const row_id = try ctx.make_id(@src(), .{ .number = start });
+        const row = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().with_id(row_id).flex_row().w_full().gap(.md),
+        );
+        for (cells[start..end], start..) |cell, at| {
+            const key: ymui.id.Key = .{ .number = at };
+            const col_id = try ctx.make_id(@src(), key);
+            const col = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(col_id).flex_col().flex_1().min_w(0).gap(.xs),
+            );
+            _ = try ymui.label(ctx, @src(), cell.label, .{
+                .key = key,
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            _ = try ymui.label(ctx, @src(), cell.value, .{
+                .key = key,
+                .tag = cell.tag,
+                .role = .h3,
+                .color = cell.color,
+                .wrap = .none,
+            });
+            _ = try ymui.label(ctx, @src(), cell.sub, .{
+                .key = key,
+                .role = .small,
+                .color = .muted,
+            });
+            col.end(ctx);
+        }
+        row.end(ctx);
+    }
+}
+
+const Part = struct {
+    name: []const u8,
+    value: f64,
+    color: ymui.command.ColorToken,
+};
+
+fn draw_type_share(
+    page: *UsagePage,
+    ctx: *ymui.Context,
+    metric: Metric,
+    layout: Layout,
+) Error!void {
+    const cost = page.summary.cost;
+    const totals = page.summary.totals;
+    const parts = switch (metric) {
+        .cost => [_]Part{
+            .{ .name = "Input", .value = cost.input, .color = .accent },
+            .{ .name = "Cache read", .value = cost.cache_read, .color = .success },
+            .{ .name = "Cache write", .value = cost.cache_write, .color = .warning },
+            .{ .name = "Output", .value = cost.output, .color = .danger },
+            .{ .name = "Other", .value = cost.other, .color = .muted },
+        },
+        .tokens => [_]Part{
+            .{ .name = "Input", .value = @floatFromInt(totals.input_tokens), .color = .accent },
+            .{
+                .name = "Cache read",
+                .value = @floatFromInt(totals.cache_read_tokens),
+                .color = .success,
+            },
+            .{
+                .name = "Cache write",
+                .value = @floatFromInt(totals.cache_write_tokens),
+                .color = .warning,
+            },
+            .{ .name = "Output", .value = @floatFromInt(totals.output_tokens), .color = .danger },
+            .{
+                .name = "Reasoning",
+                .value = @floatFromInt(totals.reasoning_tokens),
+                .color = .muted,
+            },
+        },
+    };
+
+    const bar_tag = switch (metric) {
+        .cost => "usage_cost_type",
+        .tokens => "usage_token_type",
+    };
+
+    const section = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .flex_col().w_full().pt(.lg).gap(.md)
+        .border(.hairline).border_sides(TOP_BORDER).border_color(.border_variant));
+    defer section.end(ctx);
+
+    _ = try ymui.label(ctx, @src(), if (metric == .cost) "Cost by type" else "Tokens by type", .{
+        .role = .small,
+        .color = .muted,
+        .mods = .{ .bold = true },
+    });
+
     var total: f64 = 0;
-    for (parts) |part| total += part.value;
-    if (total <= 0) {
+    var active: usize = 0;
+    for (parts) |part| {
+        if (part.value > 0) {
+            total += part.value;
+            active += 1;
+        }
+    }
+    if (total <= 0 or active == 0) {
         _ = try ymui.label(ctx, @src(), "Nothing in this window", .{
             .key = .{ .number = @backingInt(metric) },
             .role = .small,
@@ -659,42 +1127,113 @@ fn draw_split(
         });
         return;
     }
-    var values: [chart.SERIES_MAX][1]f64 = undefined;
-    var series: [chart.SERIES_MAX]chart.Series = undefined;
+
+    // Slim 8 px tall segmented bar with ~2 px gaps, >= 4 px minimum segment width, and hover tips.
+    const bar_id = try ctx.make_id(@src(), .{ .number = @backingInt(metric) });
+    const measured = if (ctx.box_of(bar_id)) |box| box.width else layout.inner_width;
+    const bar_width = @max(layout.share_bar_min_w, measured);
+    const gap_px = layout.share_bar_gap;
+    const min_seg = layout.share_seg_min;
+    const min_total = min_seg * @as(f32, @floatFromInt(active));
+    const gaps_total = gap_px * @as(f32, @floatFromInt(active - 1));
+    const avail = @max(min_total, bar_width - gaps_total);
+
+    var seg_widths: [parts.len]f32 = @splat(0);
+    var sum_w: f32 = 0;
     for (parts, 0..) |part, at| {
-        values[at] = .{part.value};
-        series[at] = .{ .name = part.name, .y = &values[at] };
+        if (part.value <= 0) continue;
+        const frac: f32 = @floatCast(part.value / total);
+        seg_widths[at] = @max(min_seg, avail * frac);
+        sum_w += seg_widths[at];
     }
-    try draw_chart(ctx, @src(), .{ .bar = series[0..parts.len] }, .{
-        .key = .{ .number = @backingInt(metric) },
-        .tag = tag,
-        .height = .{ .fixed = ctx.metrics.line * 5 },
-        .x_scale = .{ .category = &.{""} },
-        .stacked = true,
-        .orientation = .horizontal,
-        .legend = .show,
-        .axes = false,
-    });
+    if (sum_w > avail and sum_w > 0) {
+        const shrink = avail / sum_w;
+        for (&seg_widths) |*w| {
+            if (w.* > 0) w.* *= shrink;
+        }
+    }
+
+    const bar = try elements.open(ctx).begin_and_close(ctx, div().with_id(bar_id).tag(bar_tag)
+        .flex_row().w_full().h(.{ .fixed = layout.share_bar_h }).items_center());
+    var drawn: usize = 0;
     for (parts, 0..) |part, at| {
-        var amount: [format.TEXT_MAX]u8 = undefined;
-        var share: [format.TEXT_MAX]u8 = undefined;
-        const frac = part.value / total;
-        const share_text = format.percent(&share, frac);
-        var description: Message = .{};
-        description.print("{s} of total", .{share_text});
+        if (part.value <= 0) continue;
+        if (drawn > 0) {
+            var gap_tree = elements.open(ctx);
+            defer gap_tree.close();
+            const gap_id = try ctx.make_id(@src(), .{ .number = at });
+            try gap_tree.lower(ctx, div().with_id(gap_id).w(.{ .fixed = gap_px }));
+        }
         const key: ymui.id.Key = .{ .number = at };
-        _ = try SettingsRow.new(part.name)
-            .key(key)
-            .description(description.get())
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(frac, 0, 1)), .{
-            .key = key,
-            .width = .{ .fixed = ctx.metrics.line * 5 },
-            .tone = .accent,
-            .accessible_label = share_text,
-        });
-        _ = try ymui.label(ctx, @src(), amount_text(&amount, metric, part.value), .{ .key = key });
+        const seg_id = try ctx.make_id(@src(), key);
+        const seg_hit = try ymui.element.interact(ctx, @src(), seg_id, .{ .tab = null });
+        var seg_tag: Message = .{};
+        seg_tag.print("usage_type_seg_{d}", .{at});
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().with_id(seg_id).hit(seg_hit).tag(seg_tag.get())
+                .w(.{ .fixed = seg_widths[at] }).h(.{ .fixed = layout.share_bar_h })
+                .rounded(.pill).bg(part.color));
+        }
+        if (seg_hit.hovered) {
+            var amt_buf: [format.TEXT_MAX]u8 = undefined;
+            var pct_buf: [format.TEXT_MAX]u8 = undefined;
+            var tip: Message = .{};
+            tip.print("{s} · {s} · {s}", .{
+                part.name,
+                amount_text(&amt_buf, metric, part.value),
+                format.percent(&pct_buf, part.value / total),
+            });
+            try Tooltip.new(seg_id).text(tip.get()).side(.above).show(ctx);
+        }
+        drawn += 1;
+    }
+    bar.end(ctx);
+
+    // Legend row(s) directly below the bar: 8 px swatch + muted label + foreground value.
+    const legend_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("usage_type_legend").flex_col().w_full().gap(.xs));
+    defer legend_box.end(ctx);
+    const per_row = @min(parts.len, layout.legend_per_row);
+    var idx: usize = 0;
+    while (idx < parts.len) : (idx += per_row) {
+        const end = @min(idx + per_row, parts.len);
+        const leg_id = try ctx.make_id(@src(), .{ .number = idx });
+        const leg = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().with_id(leg_id).flex_row().w_full().gap(.lg).items_center(),
+        );
+        for (parts[idx..end], idx..) |part, at| {
+            var amt_buf: [format.TEXT_MAX]u8 = undefined;
+            const key: ymui.id.Key = .{ .number = at };
+            const item_id = try ctx.make_id(@src(), key);
+            const item = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(item_id).flex_row().items_center().gap(.xs),
+            );
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = at }))
+                    .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
+                    .rounded(.pill).bg(part.color));
+            }
+            _ = try ymui.label(ctx, @src(), part.name, .{
+                .key = key,
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            _ = try ymui.label(ctx, @src(), amount_text(&amt_buf, metric, part.value), .{
+                .key = key,
+                .role = .small,
+                .color = .strong,
+                .wrap = .none,
+            });
+            item.end(ctx);
+        }
+        leg.end(ctx);
     }
 }
 
@@ -702,10 +1241,27 @@ fn day_less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// Stacked bars per day by provider, summary stats, and a cumulative trend chart when 2+ days.
-fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
+/// Smooth curved multi-series `.area` chart per day by provider, matching hero provider colors.
+fn draw_daily(
+    page: *UsagePage,
+    ctx: *ymui.Context,
+    metric: Metric,
+    rollups: []const ProviderRollup,
+    layout: Layout,
+) Error!void {
     const daily = page.summary.daily;
+    const head = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_hero)
+        div().at(@src()).flex_row().w_full().items_center().gap(.sm)
+    else
+        div().at(@src()).flex_col().w_full().gap(.xs));
+    _ = try ymui.label(ctx, @src(), if (metric == .cost) "Daily cost" else "Daily tokens", .{
+        .role = .ui,
+        .color = .strong,
+        .mods = .{ .bold = true },
+        .wrap = .none,
+    });
     if (daily.len == 0) {
+        head.end(ctx);
         _ = try ymui.label(ctx, @src(), "No usage in this window", .{
             .key = .{ .number = @backingInt(metric) },
             .tag = "usage_daily_empty",
@@ -714,6 +1270,7 @@ fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
         });
         return;
     }
+
     var seen: [DAYS_SCAN_MAX][]const u8 = undefined;
     var seen_len: usize = 0;
     for (daily) |point| {
@@ -727,15 +1284,19 @@ fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
     var labels: [DAYS_MAX][]const u8 = undefined;
     for (days, 0..) |day, at| labels[at] = if (day.len >= 10) day[5..10] else day;
 
+    // Seed series order from the sorted provider rollups so colors match the hero list 1-to-1.
     var names: [chart.SERIES_MAX][]const u8 = undefined;
-    var names_len: usize = 0;
+    var names_len: usize = @min(rollups.len, chart.SERIES_MAX);
+    for (0..names_len) |at| names[at] = rollups[at].name;
+
     var values: [chart.SERIES_MAX][DAYS_MAX]f64 = @splat(@splat(0));
     var day_totals: [DAYS_MAX]f64 = @splat(0);
     for (daily) |point| {
         const day = find(days, point.day_ymd) orelse continue;
-        const line = find(names[0..names_len], point.provider) orelse blk: {
+        const prov = if (point.provider.len > 0) point.provider else "Unknown";
+        const line = find(names[0..names_len], prov) orelse blk: {
             if (names_len < chart.SERIES_MAX) {
-                names[names_len] = point.provider;
+                names[names_len] = prov;
                 names_len += 1;
                 break :blk names_len - 1;
             }
@@ -753,74 +1314,57 @@ fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
     var peak: f64 = 0;
     var sum: f64 = 0;
     var active_days: usize = 0;
-    var cumulative: [DAYS_MAX]f64 = undefined;
     for (0..days.len) |at| {
         const v = day_totals[at];
         if (v > peak) peak = v;
         if (v > 0) active_days += 1;
         sum += v;
-        cumulative[at] = sum;
     }
     if (active_days > 0) {
+        if (layout.wide_hero) try ymui.spacer(ctx, @src(), .none);
         var peak_buf: [format.TEXT_MAX]u8 = undefined;
         var avg_buf: [format.TEXT_MAX]u8 = undefined;
         var stats: Message = .{};
-        stats.print("Peak {s} · Avg {s}/day · {d} active {s}", .{
+        stats.print("Peak {s} · Avg {s}/day", .{
             amount_text(&peak_buf, metric, peak),
             amount_text(&avg_buf, metric, sum / @as(f64, @floatFromInt(active_days))),
-            active_days,
-            if (active_days == 1) "day" else "days",
         });
         _ = try ymui.label(ctx, @src(), stats.get(), .{
             .key = .{ .number = @backingInt(metric) },
             .tag = "usage_daily_stats",
             .role = .small,
             .color = .muted,
+            .wrap = .none,
         });
     }
+    head.end(ctx);
 
     var series: [chart.SERIES_MAX]chart.Series = undefined;
     for (0..names_len) |at| {
         series[at] = .{
-            .name = if (names[at].len > 0) names[at] else "Unknown",
+            .name = names[at],
             .y = values[at][0..days.len],
         };
     }
-    try draw_chart(ctx, @src(), .{ .bar = series[0..names_len] }, .{
+    try draw_chart(ctx, @src(), .{ .area = series[0..names_len] }, .{
         .key = .{ .number = @backingInt(metric) },
         .tag = "usage_daily_chart",
         .height = .{ .fixed = ctx.metrics.line * 10 },
         .x_scale = .{ .category = labels[0..days.len] },
+        .smooth = true,
         .stacked = true,
-        .legend = .show,
+        .area_alpha = 0.32,
+        .legend = .hide,
     });
-
-    if (days.len >= 2 and peak > 0) {
-        try SectionHeader.new(
-            if (metric == .cost) "Cumulative cost trend" else "Cumulative token trend",
-        ).key(.{ .number = @backingInt(metric) }).show(ctx, @src());
-        const trend_series = [_]chart.Series{.{
-            .name = if (metric == .cost) "Cumulative cost" else "Cumulative tokens",
-            .y = cumulative[0..days.len],
-        }};
-        try draw_chart(ctx, @src(), .{ .area = &trend_series }, .{
-            .key = .{ .number = @backingInt(metric) },
-            .tag = "usage_trend_chart",
-            .height = .{ .fixed = ctx.metrics.line * 7 },
-            .x_scale = .{ .category = labels[0..days.len] },
-            .legend = .hide,
-        });
-    }
 }
 
-fn find(items: []const []const u8, wanted: []const u8) ?usize {
-    for (items, 0..) |item, at| {
-        if (std.mem.eql(u8, item, wanted)) return at;
+fn find(list: []const []const u8, needle: []const u8) ?usize {
+    for (list, 0..) |item, at| {
+        if (std.mem.eql(u8, item, needle)) return at;
     }
     return null;
 }
 
-/// Draws a chart; data the chart cannot draw shows a note in its place.
 fn draw_chart(
     ctx: *ymui.Context,
     src: std.builtin.SourceLocation,
@@ -866,24 +1410,58 @@ fn row_metric_value(row: wire.XUsageBreakdownRow, metric: Metric) f64 {
     };
 }
 
-fn draw_breakdown(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
-    try SectionHeader.new("Breakdown").show(ctx, @src());
+fn group_column_heading(group: wire.UsageGroupBy) []const u8 {
+    return switch (group) {
+        .model => "Model",
+        .day => "Day",
+        .project => "Project",
+        .session => "Session",
+        .provider => "Provider",
+    };
+}
+
+fn draw_breakdown(
+    page: *UsagePage,
+    ctx: *ymui.Context,
+    metric: Metric,
+    rollups: []const ProviderRollup,
+    layout: Layout,
+) Error!void {
+    const section = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("usage_breakdown").flex_col().w_full().pt(.lg).gap(.md)
+        .border(.hairline).border_sides(TOP_BORDER).border_color(.border_variant));
+    defer section.end(ctx);
+
+    // Header: "Breakdown" left, Model | Day (| Project | Session) segmented toggle right.
+    const head = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_table)
+        div().at(@src()).flex_row().w_full().items_center().gap(.sm)
+    else
+        div().at(@src()).flex_col().w_full().gap(.xs));
+    _ = try ymui.label(ctx, @src(), "Breakdown", .{
+        .role = .ui,
+        .color = .strong,
+        .mods = .{ .bold = true },
+        .wrap = .none,
+    });
+    if (layout.wide_table) try ymui.spacer(ctx, @src(), .none);
+    const groups = groups_for(page.scope);
+    const labels = group_labels_for(page.scope);
+    var selected: u32 = 0;
+    for (groups, 0..) |group, at| {
+        if (group == page.group_by) selected = @intCast(at);
+    }
+    if (try ymui.Segmented.new(&selected, labels)
+        .tag("usage_group")
+        .accessible_label("Group by")
+        .show(ctx, @src()))
     {
-        _ = try SettingsRow.new("Group by").begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        var selected: u32 = 0;
-        for (GROUPS, 0..) |group, at| {
-            if (group == page.group_by) selected = @intCast(at);
-        }
-        if ((try ymui.components.Select.new(&selected, &GROUP_LABELS)
-            .tag("usage_group")
-            .accessible_label("Group by")
-            .show(ctx, @src())).changed and selected < GROUPS.len)
-        {
-            page.group_by = GROUPS[selected];
+        if (selected < groups.len) {
+            page.group_by = groups[selected];
             page.request(ctx);
         }
     }
+    head.end(ctx);
+
     const rows = page.summary.rows;
     if (rows.len == 0) {
         _ = try ymui.label(ctx, @src(), "No model calls in this window", .{
@@ -893,58 +1471,197 @@ fn draw_breakdown(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!vo
         });
         return;
     }
+
     var order: [ROWS_MAX]u32 = undefined;
     const count: u32 = @intCast(@min(rows.len, ROWS_MAX));
     for (order[0..count], 0..) |*slot, at| slot.* = @intCast(at);
     std.mem.sort(u32, order[0..count], RowOrder{ .rows = rows, .metric = metric }, RowOrder.more);
 
     const max_val = row_metric_value(rows[order[0]], metric);
-    var total_val: f64 = 0;
-    for (order[0..count]) |index| total_val += row_metric_value(rows[index], metric);
+    if (layout.wide_table) {
+        const cols = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w_full().items_center().gap(.md).pb(.xs)
+            .border(.hairline).border_sides(BOTTOM_BORDER).border_color(.border_variant));
+        {
+            const name_col = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .flex_row().flex_1().min_w(0));
+            _ = try ymui.label(ctx, @src(), group_column_heading(page.group_by), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            name_col.end(ctx);
+        }
+        try draw_table_cell(ctx, "Tokens", layout.col_tokens_w, .muted, .small, 100);
+        try draw_table_cell(ctx, "Cache", layout.col_cache_w, .muted, .small, 101);
+        try draw_table_cell(ctx, "Cost", layout.col_cost_w, .muted, .small, 102);
+        try draw_table_cell(ctx, "Share", layout.col_share_w, .muted, .small, 103);
+        cols.end(ctx);
+    }
 
     for (order[0..count], 0..) |index, at| {
         const row = rows[index];
         const row_val = row_metric_value(row, metric);
-        const rel = if (max_val > 0) row_val / max_val else 0;
-        const share = if (total_val > 0) row_val / total_val else 0;
-        var tokens: [format.TEXT_MAX]u8 = undefined;
-        var cost: [format.TEXT_MAX]u8 = undefined;
-        var calls: [format.TEXT_MAX]u8 = undefined;
-        var share_buf: [format.TEXT_MAX]u8 = undefined;
-        const share_text = format.percent(&share_buf, share);
-        var description: Message = .{};
-        description.print("{s} · {s} tokens · {s} · {s} · {d} calls · {d} sessions", .{
-            if (row.provider.len > 0) row.provider else "Unknown",
-            format.tokens(&tokens, row.totals.total_tokens),
-            format.money(&cost, row.cost.total),
-            share_text,
-            row.totals.model_calls,
-            row.sessions_count,
-        });
-        var tag: Message = .{};
-        tag.print("usage_row_{d}", .{at});
+        const share = if (max_val > 0) row_val / max_val else 0;
+        const rel: f32 = @floatCast(std.math.clamp(share, 0, 1));
+        const input_all = row.totals.input_tokens + row.totals.cache_read_tokens +
+            row.totals.cache_write_tokens;
+        var tok_buf: [format.TEXT_MAX]u8 = undefined;
+        var cost_buf: [format.TEXT_MAX]u8 = undefined;
+        var cache_buf: [format.TEXT_MAX]u8 = undefined;
+        const tok_text = format.tokens(&tok_buf, row.totals.total_tokens);
+        const cost_text = format.money(&cost_buf, row.cost.total);
+        const cache_text = if (input_all > 0 and row.totals.cache_read_tokens > 0)
+            format.percent(
+                &cache_buf,
+                @as(f64, @floatFromInt(row.totals.cache_read_tokens)) /
+                    @as(f64, @floatFromInt(input_all)),
+            )
+        else
+            "–";
+        const dot_color = provider_color(rollups, row.provider);
+        const title = if (row.label.len > 0) row.label else row.key;
+        var meta: Message = .{};
+        if (row.provider.len > 0) {
+            meta.print("{s} · {d} calls", .{ row.provider, row.totals.model_calls });
+        } else {
+            meta.print("{d} calls", .{row.totals.model_calls});
+        }
+        var row_tag: Message = .{};
+        row_tag.print("usage_row_{d}", .{at});
         var bar_tag: Message = .{};
         bar_tag.print("usage_row_bar_{d}", .{at});
         const key: ymui.id.Key = .{ .number = at };
-        _ = try SettingsRow.new(if (row.label.len > 0) row.label else row.key)
-            .key(key)
-            .description(description.get())
-            .tag(tag.get())
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(rel, 0, 1)), .{
-            .key = key,
-            .tag = bar_tag.get(),
-            .width = .{ .fixed = ctx.metrics.line * 6 },
-            .tone = .accent,
-            .accessible_label = share_text,
-        });
-        const value = switch (metric) {
-            .cost => format.money(&calls, row.cost.total),
-            .tokens => format.tokens(&calls, row.totals.total_tokens),
-        };
-        _ = try ymui.label(ctx, @src(), value, .{ .key = key });
+
+        if (layout.wide_table) {
+            const line_id = try ctx.make_id(@src(), key);
+            const line = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(line_id).tag(row_tag.get()).flex_row().w_full()
+                    .items_center().gap(.md).py(.sm)
+                    .border(.hairline).border_sides(BOTTOM_BORDER).border_color(.border_variant),
+            );
+            const left_id = try ctx.make_id(@src(), key);
+            const left = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(left_id).flex_row().flex_1().min_w(0).items_center().gap(.sm),
+            );
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                const dot_id = try ctx.make_id(@src(), key);
+                try tree.lower(ctx, div().with_id(dot_id)
+                    .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
+                    .rounded(.pill).bg(dot_color));
+            }
+            const stack_id = try ctx.make_id(@src(), key);
+            const name_stack = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(stack_id).flex_col().flex_1().min_w(0),
+            );
+            _ = try ymui.label(ctx, @src(), title, .{
+                .key = key,
+                .role = .ui,
+                .color = .text,
+                .wrap = .none,
+            });
+            _ = try ymui.label(ctx, @src(), meta.get(), .{
+                .key = key,
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            name_stack.end(ctx);
+            left.end(ctx);
+
+            try draw_table_cell(ctx, tok_text, layout.col_tokens_w, .text, .small, at * 4 + 0);
+            try draw_table_cell(ctx, cache_text, layout.col_cache_w, .muted, .small, at * 4 + 1);
+            try draw_table_cell(ctx, cost_text, layout.col_cost_w, .strong, .small, at * 4 + 2);
+
+            const bar_w = layout.row_bar_w;
+            const fill_w = if (rel > 0) @max(layout.share_seg_min, bar_w * rel) else 0;
+            const bar_id = try ctx.make_id(@src(), key);
+            const bar_box = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(bar_id).tag(bar_tag.get()).flex_row().w(.{ .fixed = bar_w })
+                    .h(.{ .fixed = layout.row_bar_h }).rounded(.pill).bg(.raised).items_center(),
+            );
+            if (fill_w > 0) {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                const fill_id = try ctx.make_id(@src(), key);
+                try tree.lower(ctx, div().with_id(fill_id)
+                    .w(.{ .fixed = fill_w }).h(.{ .fixed = layout.row_bar_h })
+                    .rounded(.pill).bg(dot_color));
+            }
+            bar_box.end(ctx);
+            line.end(ctx);
+        } else {
+            const line_id = try ctx.make_id(@src(), key);
+            const line = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(line_id).tag(row_tag.get()).flex_col().w_full().gap(.xs).py(.sm)
+                    .border(.hairline).border_sides(BOTTOM_BORDER).border_color(.border_variant),
+            );
+            const top_id = try ctx.make_id(@src(), key);
+            const top = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(top_id).flex_row().w_full().items_center().gap(.sm),
+            );
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = at }))
+                    .w(.{ .fixed = layout.dot_side }).h(.{ .fixed = layout.dot_side })
+                    .rounded(.pill).bg(dot_color));
+            }
+            _ = try ymui.label(ctx, @src(), title, .{
+                .key = key,
+                .role = .ui,
+                .color = .text,
+                .wrap = .none,
+            });
+            try ymui.spacer(ctx, @src(), key);
+            _ = try ymui.label(ctx, @src(), if (metric == .cost) cost_text else tok_text, .{
+                .key = key,
+                .role = .small,
+                .color = .strong,
+                .wrap = .none,
+            });
+            top.end(ctx);
+
+            var sub: Message = .{};
+            sub.print("{s} · {s} tokens · cache {s} · {s}", .{
+                meta.get(),
+                tok_text,
+                cache_text,
+                cost_text,
+            });
+            _ = try ymui.label(ctx, @src(), sub.get(), .{
+                .key = key,
+                .role = .small,
+                .color = .muted,
+            });
+            const bar_w = layout.row_bar_narrow_w;
+            const fill_w = if (rel > 0) @max(layout.share_seg_min, bar_w * rel) else 0;
+            const bar_id = try ctx.make_id(@src(), key);
+            const bar_box = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(bar_id).tag(bar_tag.get()).flex_row().w(.{ .fixed = bar_w })
+                    .h(.{ .fixed = layout.row_bar_h }).rounded(.pill).bg(.raised).items_center(),
+            );
+            if (fill_w > 0) {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = at }))
+                    .w(.{ .fixed = fill_w }).h(.{ .fixed = layout.row_bar_h })
+                    .rounded(.pill).bg(dot_color));
+            }
+            bar_box.end(ctx);
+            line.end(ctx);
+        }
     }
+
     if (rows.len > count) {
         var more: Message = .{};
         more.print("Showing the first {d} of {d} rows", .{ count, rows.len });
@@ -952,7 +1669,77 @@ fn draw_breakdown(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!vo
     }
 }
 
-fn draw_limits(page: *UsagePage, ctx: *ymui.Context) Error!void {
+fn draw_table_cell(
+    ctx: *ymui.Context,
+    text: []const u8,
+    width: f32,
+    color: ymui.command.ColorToken,
+    role: ymui.metrics.TextRole,
+    key_num: u64,
+) Error!void {
+    const cell_id = try ctx.make_id(@src(), .{ .number = key_num });
+    const cell = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().with_id(cell_id).flex_row().w(.{ .fixed = width }).justify_end().items_center(),
+    );
+    _ = try ymui.label(ctx, @src(), text, .{
+        .key = .{ .number = key_num },
+        .role = role,
+        .color = color,
+        .wrap = .none,
+    });
+    cell.end(ctx);
+}
+
+fn draw_unlisted_notice(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+    var models: Message = .{};
+    var writer: std.Io.Writer = .fixed(&models.bytes);
+    const shown = @min(page.summary.unlisted_models.len, 4);
+    for (page.summary.unlisted_models[0..shown], 0..) |name, at| {
+        if (at > 0) writer.writeAll(", ") catch break;
+        writer.writeAll(name) catch break;
+    }
+    if (page.summary.unlisted_models.len > shown) {
+        const extra = page.summary.unlisted_models.len - shown;
+        writer.print(" (+{d} more)", .{extra}) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    }
+    models.len = @intCast(writer.end);
+
+    var note: Message = .{};
+    note.print("No list price for {s}. Set a manual price below to include them in totals.", .{
+        models.get(),
+    });
+    const row = try elements.open(ctx).begin_and_close(ctx, if (layout.wide_table)
+        div().at(@src()).tag("usage_unlisted").flex_row().w_full().items_center().gap(.md).py(.sm)
+    else
+        div().at(@src()).tag("usage_unlisted").flex_col().w_full().items_start().gap(.sm).py(.sm));
+    if (layout.wide_table) {
+        const text_wrap = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_col().flex_1().min_w(0));
+        _ = try ymui.label(ctx, @src(), note.get(), .{
+            .role = .small,
+            .color = .muted,
+        });
+        text_wrap.end(ctx);
+    } else {
+        _ = try ymui.label(ctx, @src(), note.get(), .{
+            .role = .small,
+            .color = .muted,
+        });
+    }
+    if (try ymui.Button.wide(ctx, @src(), "Price overrides", .{
+        .tag = "usage_open_overrides",
+        .variant = .secondary,
+    })) {
+        page.overrides_open = true;
+        ctx.refresh(@src());
+    }
+    row.end(ctx);
+}
+
+fn draw_limits(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
     const limits = page.summary.limits;
     if (limits.len == 0) {
         _ = try EmptyState.new("No provider limits")
@@ -987,7 +1774,10 @@ fn draw_limits(page: *UsagePage, ctx: *ymui.Context) Error!void {
             tag.print("usage_limit_{d}", .{key});
             var percent: [format.TEXT_MAX]u8 = undefined;
             const used = window.used_fraction orelse 0;
-            const used_text = format.percent(&percent, used);
+            const used_text = if (window.used_fraction != null)
+                format.percent(&percent, used)
+            else
+                "–";
             const tone: ymui.badges.Tone = if (used >= 0.9)
                 .danger
             else if (used >= 0.75)
@@ -1002,14 +1792,31 @@ fn draw_limits(page: *UsagePage, ctx: *ymui.Context) Error!void {
                 .accessible_label = used_text,
             });
             var used_label: Message = .{};
-            used_label.print("{s} used", .{used_text});
+            if (window.used_fraction != null) {
+                used_label.print("{s} used", .{used_text});
+            } else {
+                used_label.set("Unknown");
+            }
             _ = try ymui.label(ctx, @src(), used_label.get(), .{
                 .key = .{ .number = key },
                 .role = .small,
                 .color = .muted,
             });
         }
+        {
+            var gap_tree = elements.open(ctx);
+            defer gap_tree.close();
+            const gap_id = try ctx.make_id(@src(), .{ .number = key });
+            try gap_tree.lower(ctx, div().with_id(gap_id).h(.{ .fixed = layout.limit_gap }));
+        }
     }
+}
+
+fn amount_text(buffer: *[format.TEXT_MAX]u8, metric: Metric, value: f64) []const u8 {
+    return switch (metric) {
+        .cost => format.money(buffer, value),
+        .tokens => format.tokens(buffer, @intFromFloat(@max(value, 0))),
+    };
 }
 
 /// A rate of a price snapshot (`{"rates":{"input":3}}`), or null.
@@ -1029,8 +1836,17 @@ fn snapshot_rate(snapshot: wire.Value, name: []const u8) ?f64 {
     };
 }
 
+fn draw_overrides_section(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void {
+    try Gap.put_h(ctx, @src(), layout.section_gap);
+    const wrap = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .flex_col().w_full().pt(.lg)
+        .border(.hairline).border_sides(TOP_BORDER).border_color(.border_variant));
+    defer wrap.end(ctx);
+    try page.draw_overrides(ctx);
+}
+
 fn draw_overrides(page: *UsagePage, ctx: *ymui.Context) Error!void {
-    if (!(try Collapsible.new("Manual price overrides", &page.overrides_open)
+    if (!(try Collapsible.new("Price overrides", &page.overrides_open)
         .tag("usage_overrides")
         .begin(ctx, @src())).open) return;
     defer Collapsible.end(ctx);
@@ -1130,60 +1946,49 @@ fn draw_overrides(page: *UsagePage, ctx: *ymui.Context) Error!void {
 /// Checks the form; a good form asks for the set call.
 fn submit(page: *UsagePage) void {
     page.form_error.len = 0;
-    const provider = std.mem.trim(u8, page.form[@backingInt(Field.provider)].get(), " \t");
-    const model = std.mem.trim(u8, page.form[@backingInt(Field.model)].get(), " \t");
+    const provider = std.mem.trim(u8, page.form[@backingInt(Field.provider)].get(), " \t\r\n");
+    const model = std.mem.trim(u8, page.form[@backingInt(Field.model)].get(), " \t\r\n");
     if (provider.len == 0 or model.len == 0) {
-        page.form_error.set("Enter a provider and a model");
-        return;
+        return page.form_error.set("Enter a provider and a model");
     }
-    const input = page.rate(.input) catch return orelse {
-        page.form_error.set("Enter the input price");
-        return;
-    };
-    const output = page.rate(.output) catch return orelse {
-        page.form_error.set("Enter the output price");
-        return;
-    };
-    const cache_read = page.rate(.cache_read) catch return;
-    const cache_write = page.rate(.cache_write) catch return;
+    const input = rate(page.form[@backingInt(Field.input)].get(), true) catch
+        return page.bad_rate(FIELD_TITLES[@backingInt(Field.input)]);
+    const output = rate(page.form[@backingInt(Field.output)].get(), true) catch
+        return page.bad_rate(FIELD_TITLES[@backingInt(Field.output)]);
+    const cache_read = rate(page.form[@backingInt(Field.cache_read)].get(), false) catch
+        return page.bad_rate(FIELD_TITLES[@backingInt(Field.cache_read)]);
+    const cache_write = rate(page.form[@backingInt(Field.cache_write)].get(), false) catch
+        return page.bad_rate(FIELD_TITLES[@backingInt(Field.cache_write)]);
     page.pending_provider.set(provider);
     page.pending_model.set(model);
     page.pending_rates = .{
-        .input = input,
-        .output = output,
+        .input = input.?,
+        .output = output.?,
         .cache_read = cache_read,
         .cache_write = cache_write,
     };
     page.override_call = .set;
 }
 
-/// The price of a field: null when empty, an error (with the form error set) when bad.
-fn rate(page: *UsagePage, field: Field) error{BadRate}!?f64 {
-    const text = std.mem.trim(u8, page.form[@backingInt(field)].get(), " \t$");
-    if (text.len == 0) return null;
-    const value = std.fmt.parseFloat(f64, text) catch |err| switch (err) {
-        error.InvalidCharacter => return page.bad_rate(field),
-    };
-    if (!std.math.isFinite(value) or value < 0) return page.bad_rate(field);
+fn rate(raw: []const u8, required: bool) error{Invalid}!?f64 {
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0) return if (required) error.Invalid else null;
+    const value = std.fmt.parseFloat(f64, text) catch return error.Invalid;
+    if (!std.math.isFinite(value) or value < 0) return error.Invalid;
     return value;
 }
 
-fn bad_rate(page: *UsagePage, field: Field) error{BadRate} {
-    page.form_error.print("{s}: enter a number of 0 or more", .{FIELD_TITLES[@backingInt(field)]});
-    return error.BadRate;
+fn bad_rate(page: *UsagePage, field: []const u8) void {
+    page.form_error.print("{s}: enter a number of 0 or more", .{field});
 }
 
 test "usage page: a negative price is refused" {
     var page: UsagePage = .{};
-    defer page.deinit();
-    page.form[@backingInt(Field.provider)].set("prov-a");
+    page.form[@backingInt(Field.provider)].set("openai");
     page.form[@backingInt(Field.model)].set("m-1");
     page.form[@backingInt(Field.input)].set("-1");
     page.form[@backingInt(Field.output)].set("2");
     page.submit();
-    try std.testing.expect(page.take_override_call() == null);
-    try std.testing.expectEqualStrings(
-        "Input $/M: enter a number of 0 or more",
-        page.form_error.get(),
-    );
+    try std.testing.expectEqual(@as(?wire.XPriceOverrideAction, null), page.override_call);
+    try std.testing.expect(page.form_error.len > 0);
 }

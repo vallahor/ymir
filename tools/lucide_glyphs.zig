@@ -64,9 +64,19 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
     const dot = try arena.dupe(Shape, &.{
         .{ .circle = .{ .center = .{ .x = 12, .y = 12 }, .radius = 1 } },
     });
+    // chart-no-axes-column: "M5 21v-6", "M12 21V3", "M19 21V9" on the 24-unit grid.
+    const left_bar = try arena.dupe(Point, &.{ .{ .x = 5, .y = 21 }, .{ .x = 5, .y = 15 } });
+    const mid_bar = try arena.dupe(Point, &.{ .{ .x = 12, .y = 21 }, .{ .x = 12, .y = 3 } });
+    const right_bar = try arena.dupe(Point, &.{ .{ .x = 19, .y = 21 }, .{ .x = 19, .y = 9 } });
+    const chart_no_axes_column = try arena.dupe(Shape, &.{
+        .{ .path = left_bar },
+        .{ .path = mid_bar },
+        .{ .path = right_bar },
+    });
     return arena.dupe(NewGlyph, &.{
         .{ .codepoint = 0xe902, .shapes = triangle },
         .{ .codepoint = 0xe903, .shapes = dot },
+        .{ .codepoint = 0xe904, .shapes = chart_no_axes_column },
     });
 }
 

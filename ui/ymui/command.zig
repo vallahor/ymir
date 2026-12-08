@@ -306,6 +306,8 @@ pub const Icon = enum(u8) {
     at_sign,
     /// A small filled dot (tool row and fold summary marker); added by `zig build lucide_glyphs`.
     dot,
+    /// Three vertical bars (usage screen trigger); added by `zig build lucide_glyphs`.
+    chart_no_axes_column,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -405,6 +407,7 @@ pub const Icon = enum(u8) {
             .triangle => "△",
             .at_sign => "@",
             .dot => "●",
+            .chart_no_axes_column => "⫴",
             .none => "",
             .close => "×",
             .menu => "≡",

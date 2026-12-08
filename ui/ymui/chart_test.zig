@@ -478,3 +478,67 @@ test "ymui chart: empty charts describe themselves and take no focus" {
         } else return error.MissingChartSemantics;
     }
 }
+
+test "ymui chart: smooth area interpolates curves, clamps baseline, and supports multi-series" {
+    const spiky: []const chart.Series = &.{
+        .{ .name = "Alpha", .y = &.{ 0, 5, 0, 3, 0 } },
+        .{ .name = "Beta", .y = &.{ 2, 0, 4, 0, 1 } },
+    };
+    for ([_]bool{ false, true }) |stacked| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, FRAMES[1]);
+        defer testing.deinit();
+        var screen: Screen = .{
+            .data = .{ .area = spiky },
+            .options = .{ .axes = false, .smooth = true, .stacked = stacked },
+        };
+        _ = try testing.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try equal(@as(usize, 2), shape_commands(frame));
+        const edge_count: usize = 4 * spiky[0].y.len - 3;
+        for (frame.shapes) |shape| {
+            try equal(command.ShapeKind.polygon, shape.kind);
+            try equal(edge_count * 2, shape.points.len);
+            const p_end = shape.points.start + shape.points.len;
+            const pts = frame.shape_points[shape.points.start..p_end];
+            // Top edge stays on or above the baseline in screen coordinates (y down).
+            for (0..edge_count) |i| {
+                const top = pts[i];
+                const base = pts[2 * edge_count - 1 - i];
+                try expect(top.y <= base.y + 0.001);
+                if (i > 0) try expect(top.x >= pts[i - 1].x - 0.001);
+            }
+        }
+        if (stacked) {
+            const first = frame.shapes[0];
+            const second = frame.shapes[1];
+            const pts0 = frame.shape_points[first.points.start..][0..first.points.len];
+            const pts1 = frame.shape_points[second.points.start..][0..second.points.len];
+            // Stacked second series bottom edge tracks first series smooth top edge cleanly.
+            for (0..edge_count) |i| {
+                const top0 = pts0[i];
+                const base1 = pts1[2 * edge_count - 1 - i];
+                try expect(@abs(top0.x - base1.x) < 0.01);
+                try expect(@abs(top0.y - base1.y) < 0.01);
+            }
+        }
+    }
+
+    // Budget decimation stays within Canvas.POINTS_MAX when all SERIES_MAX smooth areas are dense.
+    var dense_y: [chart.POINTS_PER_SERIES_MAX]f64 = undefined;
+    for (&dense_y, 0..) |*v, i| v.* = @floatFromInt(i % 7);
+    const dense_series: [chart.SERIES_MAX]chart.Series = @splat(.{ .y = &dense_y });
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, FRAMES[1]);
+    defer testing.deinit();
+    var dense_screen: Screen = .{
+        .data = .{ .area = &dense_series },
+        .options = .{ .axes = false, .smooth = true, .stacked = true },
+    };
+    _ = try testing.settle(ctx, &dense_screen);
+    const dense_frame = try renderer.run_frame(ctx, &testing, &dense_screen);
+    try equal(@as(usize, chart.SERIES_MAX), shape_commands(dense_frame));
+    try expect(dense_frame.shape_points.len <= Canvas.POINTS_MAX);
+}

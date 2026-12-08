@@ -366,6 +366,7 @@ pub const Status = struct {
     usage: Usage = .{},
     usage_popover: usage_view.Popover = .{},
     cost: ?f64 = null,
+    tree_cost: ?wire.TreeCost = null,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
     /// The kind of front end: it gives the themes it lists and its default theme.
@@ -643,6 +644,8 @@ pub const Status = struct {
         return 100 * tokens / window;
     }
 
+    pub const COST_TOOLTIP_BYTES_MAX = 160;
+
     pub fn set_stats(status: *Status, stats: wire.SessionStats) void {
         status.input = stats.input;
         status.output = stats.output;
@@ -653,18 +656,63 @@ pub const Status = struct {
         // A zero subtotal does not price calls the agent could not account for.
         const priced = if (stats.cost_accounting) |account| account.unknown == 0 else false;
         status.cost = known_cost(stats.cost, priced);
+        status.tree_cost = stats.tree_cost;
     }
 
     pub fn update_stats(status: *Status, stats: wire.StatsUpdatedData) void {
         status.context_tokens = stats.context_tokens;
         status.context_window = stats.context_window;
         status.cost = known_cost(stats.cost, true);
+        status.tree_cost = stats.tree_cost;
+    }
+
+    /// Effective total cost shown in the prompt status bar: `tree_cost.total` when present
+    /// (main + subagents, reported + list-price estimated), falling back to `status.cost`.
+    pub fn effective_cost(status: *const Status) ?f64 {
+        if (status.tree_cost) |tree| {
+            return known_cost(tree.total, tree.unknown == 0);
+        }
+        return status.cost;
+    }
+
+    /// Hover breakdown for the status bar cost slot when `tree_cost` is available.
+    pub fn cost_tooltip(status: *const Status, buf: *[COST_TOOLTIP_BYTES_MAX]u8) ?[]const u8 {
+        const tree = status.tree_cost orelse return null;
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("Main session: ${d:.2}\nSubagents: ${d:.2}\nTotal: ${d:.2}", .{
+            tree.main,
+            tree.subagents,
+            tree.total,
+        }) catch return null;
+        if (tree.unknown > 0) {
+            w.print("\nUnpriced calls: {d}", .{tree.unknown}) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
+        return w.buffered();
     }
 
     fn known_cost(cost: ?f64, zero_known: bool) ?f64 {
         const amount = cost orelse return null;
         if (amount > 0 or (amount == 0 and zero_known)) return amount;
         return null;
+    }
+
+    fn draw_cost_part(
+        status: *const Status,
+        ctx: *Context,
+        text: []const u8,
+        small: ymui.element.LabelOptions,
+        key: ymui.id.Key,
+    ) Error!void {
+        var part = small;
+        part.key = key;
+        part.tag = "status_cost";
+        const id = try ymui.label(ctx, @src(), text, part);
+        var tip_buf: [COST_TOOLTIP_BYTES_MAX]u8 = undefined;
+        if (status.cost_tooltip(&tip_buf)) |tip| {
+            try kit.Tooltip.new(id).text(tip).side(.above).show(ctx);
+        }
     }
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
@@ -730,8 +778,10 @@ pub const Status = struct {
             totals[count] = w.buffered();
             count += 1;
         }
-        if (status.cost) |amount| {
+        var cost_index: ?usize = null;
+        if (status.effective_cost()) |amount| {
             totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
+            cost_index = count;
             count += 1;
         }
         var ring_action: StatusMore.Action = .none;
@@ -789,9 +839,13 @@ pub const Status = struct {
                 }
             }
             if (i == count) break;
-            var part = small;
-            part.key = .{ .number = @intCast(i) };
-            _ = try ymui.label(ctx, @src(), totals[i], part);
+            if (cost_index == i) {
+                try status.draw_cost_part(ctx, totals[i], small, .{ .number = @intCast(i) });
+            } else {
+                var part = small;
+                part.key = .{ .number = @intCast(i) };
+                _ = try ymui.label(ctx, @src(), totals[i], part);
+            }
             leading += widths[i];
         }
         try ymui.spacer(ctx, @src(), .none);
@@ -946,6 +1000,9 @@ pub const Status = struct {
             } else if (kind == .ctx) {
                 const ring = try status.draw_ring_part(ctx, .{ .number = index }, running);
                 if (ring != .none) action = ring;
+            } else if (kind == .cost) {
+                const text = status.format_text(&buffer, kind, line.text(index)).?;
+                try status.draw_cost_part(ctx, text, small, .{ .number = index });
             } else {
                 var label = small;
                 label.key = .{ .number = index };
@@ -966,7 +1023,7 @@ pub const Status = struct {
         return switch (kind) {
             .text, .space, .separator => text,
             .tokens => format_totals(buffer, status.input, status.output),
-            .cost => if (status.cost) |amount|
+            .cost => if (status.effective_cost()) |amount|
                 std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?"
             else
                 null,

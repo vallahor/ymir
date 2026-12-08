@@ -2078,20 +2078,8 @@ fn search_build(
     }
 }
 
-/// Opens Settings → Usage on `scope` and requests a fresh usage summary.
-fn open_usage_settings(app: *App, ctx: *Context, scope: ymir_client.wire.UsageScope) void {
-    app.status.more.close();
-    app.skills.close();
-    app.palette.close();
-    app.usage_page.open_scope(scope, ctx);
-    app.settings_window.open_page(.usage);
-    if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
-    ctx.focus = .none;
-    ctx.refresh(@src());
-}
-
 /// Bridges the status More Usage popover's fetch requests and "Open full Usage" button to
-/// `UsagePage` and `SettingsWindow`.
+/// the standalone Usage screen.
 fn sync_status_more_usage(app: *App, ctx: *Context) void {
     const more = &app.status.more;
     if (more.usage_open and more.usage_scope == .session) {
@@ -2112,11 +2100,11 @@ fn sync_status_more_usage(app: *App, ctx: *Context) void {
             .session => .session,
             .project => .project,
         };
-        open_usage_settings(app, ctx, wire_scope);
+        app.open_usage_screen(ctx, wire_scope);
     }
 }
 
-/// The footer of the sidebar: the settings gear at the bottom left and Global Usage on the right.
+/// The footer of the sidebar: the settings gear at the bottom left and Usage on the right.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("side_foot")
         .flex_row().w(.grow).h(.{ .fixed = sizes.foot }).items_center());
@@ -2132,42 +2120,15 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     }
     if (ctx.metrics.unit == .pixel) {
         try ymui.spacer(ctx, @src(), .none);
-        const has_global_cost = app.usage_page.summary_arena != null and
-            app.usage_page.scope == .global and app.usage_page.summary.cost.total > 0;
-        if (has_global_cost) {
-            var cost_buf: [ymir_client.usage_format.TEXT_MAX]u8 = undefined;
-            const cost_text = ymir_client.usage_format.money(
-                &cost_buf,
-                app.usage_page.summary.cost.total,
-            );
-            const id = try ctx.make_id(@src(), .none);
-            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 0 });
-            const hot = hit.hovered or hit.ring;
-            var tree = elements.open(ctx);
-            defer tree.close();
-            try tree.lower(ctx, div().with_id(id).hit(hit).tag("side_usage").semantic(.button)
-                .accessible_label("Global usage").flex_row().h(.{ .fixed = button }).px(.sm)
-                .gap(.xs).items_center().rounded(.pill)
-                .bg(if (hot) .hover else .none)
-                .child(ymui.components.Icon.new(.timer).icon_size(.small)
-                    .text_color(if (hot) .strong else .muted))
-                .child(elements.text(cost_text).text_role(.small)
-                .text_color(if (hot) .strong else .muted).whitespace_nowrap()));
-            if (hit.hovered) {
-                try kit.Tooltip.new(id).text("Global usage").side(.above).show(ctx);
-            }
-            if (hit.fired()) open_usage_settings(app, ctx, .global);
-        } else {
-            const usage_look: kit.IconButton.Options = .{
-                .shape = .action,
-                .side = button,
-                .tag = "side_usage",
-                .tooltip_text = "Global usage",
-                .accessible_label = "Global usage",
-            };
-            if (try kit.IconButton.button(ctx, @src(), .timer, usage_look)) {
-                open_usage_settings(app, ctx, .global);
-            }
+        const usage_look: kit.IconButton.Options = .{
+            .shape = .action,
+            .side = button,
+            .tag = "side_usage",
+            .tooltip_text = "Usage",
+            .accessible_label = "Usage",
+        };
+        if (try kit.IconButton.button(ctx, @src(), .chart_no_axes_column, usage_look)) {
+            app.open_usage_screen(ctx, .global);
         }
     }
     row.end(ctx);
