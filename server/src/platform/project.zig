@@ -29,6 +29,8 @@ pub const Error = error{
     ReadOnly,
     /// project.json could not be written.
     Io,
+    /// A test build resolved the live project folder without an injected fake.
+    RealUserStateInTest,
     OutOfMemory,
 };
 
@@ -65,6 +67,7 @@ pub fn resolve(
         probe_state.probe(),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.RealUserStateInTest => return error.RealUserStateInTest,
         else => return error.NotFound,
     };
     errdefer gpa.free(root);
@@ -325,4 +328,12 @@ test "project: home and the state folder are refused" {
     try testing.expectError(error.StateFolder, check_root("/h/.ymir", "/h", "/h/.ymir"));
     try testing.expectError(error.StateFolder, check_root("/h/.ymir/x", "/h", "/h/.ymir"));
     try check_root("/h/code", "/h", "/h/.ymir");
+}
+
+test "project: test build refuses resolving the live project folder" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const live_cwd = try paths.real_path(gpa, io, ".");
+    defer gpa.free(live_cwd);
+    try testing.expectError(error.RealUserStateInTest, resolve(gpa, io, live_cwd, false));
 }

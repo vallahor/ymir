@@ -6,6 +6,7 @@
 //! `native_*` functions and `real_path` touch the running system.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const shared = @import("state_paths");
 pub const Os = shared.Os;
@@ -177,20 +178,141 @@ pub fn project_root(
     assert(is_absolute(os, working_folder));
     const candidate_buffer = try gpa.alloc(u8, working_folder.len + 5);
     defer gpa.free(candidate_buffer);
-    var folder: []const u8 = working_folder;
+    const chosen: []const u8 = blk: {
+        var folder: []const u8 = working_folder;
+        var steps: u32 = 0;
+        while (steps <= COMPONENTS_MAX) : (steps += 1) {
+            const ends_with_separator = is_separator(os, folder[folder.len - 1]);
+            var count = folder.len;
+            @memcpy(candidate_buffer[0..count], folder);
+            if (!ends_with_separator) {
+                candidate_buffer[count] = os.separator();
+                count += 1;
+            }
+            @memcpy(candidate_buffer[count..][0..4], ".git");
+            count += 4;
+            if (probe.exists(candidate_buffer[0..count])) break :blk folder;
+            folder = parent(os, folder) orelse break :blk working_folder;
+        }
+        return error.TooManyComponents;
+    };
+    const found = try gpa.dupe(u8, chosen);
+    errdefer gpa.free(found);
+    if (builtin.is_test and os == Os.native and probe.exists_fn == FileSystemProbe.exists) {
+        const file_system: *const FileSystemProbe = @ptrCast(@alignCast(probe.context));
+        try refuse_live_project_in_test(gpa, file_system.io, found);
+    }
+    return found;
+}
+
+const MAC_DATA_VOLUME = "/System/Volumes/Data";
+const GITDIR_BYTES_MAX = PATH_BYTES_MAX + 32;
+
+fn without_data_volume(path: []const u8) []const u8 {
+    if (Os.native != .macos) return path;
+    const len = MAC_DATA_VOLUME.len;
+    if (path.len <= len or path[len] != '/') return path;
+    if (!std.ascii.eqlIgnoreCase(path[0..len], MAC_DATA_VOLUME)) return path;
+    return path[len..];
+}
+
+fn same_native_path(a: []const u8, b: []const u8) bool {
+    return equal(.native, without_data_volume(a), without_data_volume(b));
+}
+
+fn inside_native_path(path: []const u8, folder: []const u8) bool {
+    return is_inside(.native, without_data_volume(path), without_data_volume(folder));
+}
+
+fn worktree_main_root(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    checkout_dir: []const u8,
+    git_file: []const u8,
+) Error!?[]u8 {
+    const content = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        git_file,
+        gpa,
+        .limited(GITDIR_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(content);
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const raw = std.mem.trim(u8, trimmed[prefix.len..], " \t\r\n");
+    if (raw.len == 0) return null;
+    const resolved_gitdir = absolute(gpa, .native, checkout_dir, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(resolved_gitdir);
+    const needle = if (Os.native == .windows) "\\.git\\" else "/.git/";
+    const idx = std.mem.find(u8, resolved_gitdir, needle) orelse return null;
+    if (idx == 0) return null;
+    return try gpa.dupe(u8, resolved_gitdir[0..idx]);
+}
+
+fn refuse_live_project_in_test(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    resolved_root: []const u8,
+) Error!void {
+    const real_target: ?[]u8 = real_path(gpa, io, resolved_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    defer if (real_target) |target| gpa.free(target);
+    const target = real_target orelse resolved_root;
+
+    const real_home: ?[]u8 = account_home(gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (real_home) |home| {
+        defer gpa.free(home);
+        if (same_native_path(resolved_root, home) or same_native_path(target, home)) {
+            return error.RealUserStateInTest;
+        }
+        const home_state = try join(gpa, .native, &.{ home, STATE_FOLDER });
+        defer gpa.free(home_state);
+        if (inside_native_path(resolved_root, home_state) or
+            inside_native_path(target, home_state))
+        {
+            return error.RealUserStateInTest;
+        }
+    }
+
+    const cwd = real_path(gpa, io, ".") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer gpa.free(cwd);
+    var dir: []const u8 = cwd;
     var steps: u32 = 0;
     while (steps <= COMPONENTS_MAX) : (steps += 1) {
-        const ends_with_separator = is_separator(os, folder[folder.len - 1]);
-        var count = folder.len;
-        @memcpy(candidate_buffer[0..count], folder);
-        if (!ends_with_separator) {
-            candidate_buffer[count] = os.separator();
-            count += 1;
+        const git_entry = try join(gpa, .native, &.{ dir, ".git" });
+        defer gpa.free(git_entry);
+        const maybe_stat = std.Io.Dir.cwd().statFile(io, git_entry, .{}) catch null;
+        if (maybe_stat) |stat| {
+            if (same_native_path(resolved_root, dir) or same_native_path(target, dir)) {
+                return error.RealUserStateInTest;
+            }
+            if (stat.kind == .file) {
+                if (try worktree_main_root(gpa, io, dir, git_entry)) |main_root| {
+                    defer gpa.free(main_root);
+                    if (same_native_path(resolved_root, main_root) or
+                        same_native_path(target, main_root))
+                    {
+                        return error.RealUserStateInTest;
+                    }
+                }
+            }
         }
-        @memcpy(candidate_buffer[count..][0..4], ".git");
-        count += 4;
-        if (probe.exists(candidate_buffer[0..count])) return gpa.dupe(u8, folder);
-        folder = parent(os, folder) orelse return gpa.dupe(u8, working_folder);
+        dir = parent(.native, dir) orelse return;
     }
     return error.TooManyComponents;
 }
@@ -484,4 +606,103 @@ test "account home: missing HOME does not change the default POSIX startup rule"
     const account = try account_home(testing.allocator);
     defer testing.allocator.free(account);
     try testing.expect(is_absolute(.native, account));
+}
+
+test "paths: test build refuses real user state folder without an override" {
+    const gpa = testing.allocator;
+    const real_home = account_home(gpa) catch |err| switch (err) {
+        error.NoHome => return error.SkipZigTest, // skip: environment has no OS account record.
+        else => |other| return other,
+    };
+    defer gpa.free(real_home);
+    const local_app_data = if (Os.native == .windows) blk: {
+        var env = try testing.environ.createMap(gpa);
+        defer env.deinit();
+        const folders = try native_folders(gpa, &env);
+        defer free_folders(gpa, folders);
+        break :blk try gpa.dupe(u8, folders.local_app_data);
+    } else try gpa.dupe(u8, "");
+    defer gpa.free(local_app_data);
+    const folders: Folders = .{ .home = real_home, .local_app_data = local_app_data };
+
+    // Without an override, resolving the real account's state layout is refused.
+    try testing.expectError(
+        error.RealUserStateInTest,
+        state_layout(gpa, .native, folders, null, real_home),
+    );
+
+    // An explicit override pointing into the real account's .ymir is also refused.
+    const real_state = try join(gpa, .native, &.{ real_home, STATE_FOLDER });
+    defer gpa.free(real_state);
+    try testing.expectError(
+        error.RealUserStateInTest,
+        state_layout(gpa, .native, folders, real_state, real_home),
+    );
+    const real_sub = try join(gpa, .native, &.{ real_state, "sub" });
+    defer gpa.free(real_sub);
+    try testing.expectError(
+        error.RealUserStateInTest,
+        state_layout(gpa, .native, folders, real_sub, real_home),
+    );
+
+    // macOS Data-volume spelling of the real account home is also refused.
+    if (Os.native == .macos) {
+        const data_home = try std.mem.concat(gpa, u8, &.{ "/System/Volumes/Data", real_home });
+        defer gpa.free(data_home);
+        try testing.expectError(
+            error.RealUserStateInTest,
+            state_layout(gpa, .native, .{ .home = data_home }, null, real_home),
+        );
+    }
+
+    // An override pointing to a private folder succeeds even when folders holds the real home.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const private = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(private);
+    var moved = try state_layout(gpa, .native, folders, private, real_home);
+    defer moved.deinit(gpa);
+    try testing.expectEqualStrings(private, moved.root);
+}
+
+test "paths: test build refuses live project folder via FileSystemProbe" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const live_cwd = try real_path(gpa, io, ".");
+    defer gpa.free(live_cwd);
+    const fs_probe: FileSystemProbe = .{ .io = io };
+
+    // Asking the real file system probe for the live repository folder is refused.
+    try testing.expectError(
+        error.RealUserStateInTest,
+        project_root(gpa, .native, live_cwd, fs_probe.probe()),
+    );
+
+    // A temporary directory inside the repo without its own .git walks up to the live repo.
+    var unbounded = testing.tmpDir(.{});
+    defer unbounded.cleanup();
+    const unbounded_path = try unbounded.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(unbounded_path);
+    try testing.expectError(
+        error.RealUserStateInTest,
+        project_root(gpa, .native, unbounded_path, fs_probe.probe()),
+    );
+
+    // A temporary directory with its own .git boundary succeeds.
+    var bounded = testing.tmpDir(.{});
+    defer bounded.cleanup();
+    try bounded.dir.createDirPath(io, ".git");
+    const bounded_path = try bounded.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(bounded_path);
+    const found = try project_root(gpa, .native, bounded_path, fs_probe.probe());
+    defer gpa.free(found);
+    try testing.expectEqualStrings(bounded_path, found);
+
+    // An injected fake probe on the same path succeeds without touching the file system.
+    const fake_git = try join(gpa, .native, &.{ live_cwd, ".git" });
+    defer gpa.free(fake_git);
+    const fake_probe: ListProbe = .{ .os = .native, .entries = &.{fake_git} };
+    const fake_root = try project_root(gpa, .native, live_cwd, fake_probe.probe());
+    defer gpa.free(fake_root);
+    try testing.expectEqualStrings(live_cwd, fake_root);
 }

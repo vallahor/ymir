@@ -4495,10 +4495,16 @@ const Models = struct {
         var credential = config.secret;
         if (credential.len == 0 and provider.credential_strategy == .@"claude-subscription") {
             // Optional metadata must not run the child or start sign-in just to renew.
-            if (models.claude_login) |login| switch (try login.read(arena)) {
-                .token => |token| credential = token,
-                .failure => {},
-            };
+            if (models.claude_login) |login| {
+                const found = login.read(arena) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.RealKeychainInTest => null,
+                };
+                if (found) |result| switch (result) {
+                    .token => |token| credential = token,
+                    .failure => {},
+                };
+            }
         }
         if (credential.len == 0 and provider.credential_strategy == .@"codex-oauth") {
             // Optional metadata must not renew the Codex login just to list models.

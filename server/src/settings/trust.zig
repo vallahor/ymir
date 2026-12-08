@@ -567,6 +567,7 @@ fn run_in(
             error.PathTooLong,
             error.NotAbsolute,
             error.NoLocalAppData,
+            error.RealUserStateInTest,
             => "Workspace trust user directory path is unsafe",
             error.Sqlite,
             error.Busy,

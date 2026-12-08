@@ -4428,7 +4428,11 @@ const UsageClaudeLogin = @import("claude_login.zig");
 /// Another token than the login's: model calls take these variables, the usage read never does.
 const USAGE_SETUP_TOKEN = "setup-token-inference-only";
 
-fn usage_no_keychain(_: std.mem.Allocator, _: std.Io, _: []const u8) []const u8 {
+fn usage_no_keychain(
+    _: std.mem.Allocator,
+    _: std.Io,
+    _: []const u8,
+) UsageClaudeLogin.ReadError![]const u8 {
     @panic("a usage test reads the Claude login from its own folder, not the Keychain");
 }
 

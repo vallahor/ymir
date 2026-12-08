@@ -46,6 +46,9 @@ pub const Error = error{
     NoLocalAppData,
     /// A session or run id that is empty, `.`, `..` or holds a separator.
     BadName,
+    /// A test build asked for the real account's state folder or live project folder without an
+    /// injected fake or override.
+    RealUserStateInTest,
 } || std.mem.Allocator.Error;
 
 pub fn is_separator(os: Os, c: u8) bool {
@@ -240,22 +243,99 @@ pub fn state_layout(
     override: ?[]const u8,
     working_folder: []const u8,
 ) Error!StateLayout {
-    if (override) |dir| {
-        const root = try absolute(gpa, os, working_folder, dir);
-        errdefer gpa.free(root);
-        return .{ .root = root, .settings_file = try join(gpa, os, &.{ root, SETTINGS_FILE }) };
+    var layout: StateLayout = blk: {
+        if (override) |dir| {
+            const root = try absolute(gpa, os, working_folder, dir);
+            errdefer gpa.free(root);
+            break :blk .{
+                .root = root,
+                .settings_file = try join(gpa, os, &.{ root, SETTINGS_FILE }),
+            };
+        }
+        const home = try normalize(gpa, os, folders.home);
+        defer gpa.free(home);
+        const settings_file = try join(gpa, os, &.{ home, STATE_FOLDER, SETTINGS_FILE });
+        errdefer gpa.free(settings_file);
+        if (os == .windows) {
+            if (folders.local_app_data.len == 0) return error.NoLocalAppData;
+            const local = try normalize(gpa, os, folders.local_app_data);
+            defer gpa.free(local);
+            break :blk .{
+                .root = try join(gpa, os, &.{ local, "ymir" }),
+                .settings_file = settings_file,
+            };
+        }
+        break :blk .{
+            .root = try join(gpa, os, &.{ home, STATE_FOLDER }),
+            .settings_file = settings_file,
+        };
+    };
+    errdefer layout.deinit(gpa);
+    if (builtin.is_test and os == Os.native) {
+        try refuse_real_user_state_in_test(gpa, layout.root, layout.settings_file);
     }
-    const home = try normalize(gpa, os, folders.home);
-    defer gpa.free(home);
-    const settings_file = try join(gpa, os, &.{ home, STATE_FOLDER, SETTINGS_FILE });
-    errdefer gpa.free(settings_file);
-    if (os == .windows) {
-        if (folders.local_app_data.len == 0) return error.NoLocalAppData;
-        const local = try normalize(gpa, os, folders.local_app_data);
-        defer gpa.free(local);
-        return .{ .root = try join(gpa, os, &.{ local, "ymir" }), .settings_file = settings_file };
+    return layout;
+}
+
+const MAC_DATA_VOLUME = "/System/Volumes/Data";
+
+fn without_data_volume(os: Os, path: []const u8) []const u8 {
+    if (os != .macos) return path;
+    const len = MAC_DATA_VOLUME.len;
+    if (path.len <= len or path[len] != '/') return path;
+    if (!std.ascii.eqlIgnoreCase(path[0..len], MAC_DATA_VOLUME)) return path;
+    return path[len..];
+}
+
+fn fold_byte(os: Os, byte: u8) u8 {
+    if (os == .windows and byte == '/') return '\\';
+    return if (os.case_insensitive()) std.ascii.toLower(byte) else byte;
+}
+
+fn path_in_protected(os: Os, candidate: []const u8, protected: []const u8) bool {
+    const path = without_data_volume(os, candidate);
+    const root = without_data_volume(os, protected);
+    if (root.len == 0 or path.len < root.len) return false;
+    if (path.len > root.len and !is_separator(os, path[root.len])) return false;
+    for (path[0..root.len], root) |a, b| {
+        if (fold_byte(os, a) != fold_byte(os, b)) return false;
     }
-    return .{ .root = try join(gpa, os, &.{ home, STATE_FOLDER }), .settings_file = settings_file };
+    return true;
+}
+
+fn refuse_real_user_state_in_test(
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    settings_file: []const u8,
+) Error!void {
+    const real_home: ?[]u8 = account_home(gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (real_home) |home| {
+        defer gpa.free(home);
+        const real_state = try join(gpa, Os.native, &.{ home, STATE_FOLDER });
+        defer gpa.free(real_state);
+        if (path_in_protected(Os.native, root, real_state) or
+            path_in_protected(Os.native, settings_file, real_state))
+        {
+            return error.RealUserStateInTest;
+        }
+    }
+    if (Os.native == .windows) {
+        const real_local: ?[]u8 = windows_folders.local_app_data(gpa) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (real_local) |local| {
+            defer gpa.free(local);
+            const normal = try normalize(gpa, .windows, local);
+            defer gpa.free(normal);
+            const real_state = try join(gpa, .windows, &.{ normal, "ymir" });
+            defer gpa.free(real_state);
+            if (path_in_protected(.windows, root, real_state)) return error.RealUserStateInTest;
+        }
+    }
 }
 
 /// The folder for temporary files: TMPDIR (else `/tmp`) on macOS and Linux; TEMP, then TMP,

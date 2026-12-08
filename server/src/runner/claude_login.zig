@@ -80,8 +80,17 @@ pub const Read = union(enum) {
     failure: Failure,
 };
 
+pub const ReadError = error{
+    /// A test build asked for the real OS Keychain without injecting a fake reader.
+    RealKeychainInTest,
+} || Allocator.Error;
+
 /// A generic password by its service name; empty when there is none or it is not allowed.
-pub const SecretRead = *const fn (scratch: Allocator, io: std.Io, service: []const u8) []const u8;
+pub const SecretRead = *const fn (
+    scratch: Allocator,
+    io: std.Io,
+    service: []const u8,
+) ReadError![]const u8;
 
 /// The renewal command: runs `argv` in folder `cwd`; true when it ended with success.
 pub const RenewRun = struct {
@@ -168,6 +177,10 @@ fn prepare(
     defer arena.deinit();
     const found = claude.credential(arena.allocator(), note) catch |err| switch (err) {
         error.OutOfMemory => return .{ .credential = current, .failure = "out of memory" },
+        error.RealKeychainInTest => return .{
+            .credential = current,
+            .failure = "real OS keychain refused in test build",
+        },
     };
     switch (found) {
         .token => |token| {
@@ -199,7 +212,7 @@ fn renew(
     var arena: std.heap.ArenaAllocator = .init(claude.gpa);
     defer arena.deinit();
     const found = claude.credential(arena.allocator(), note) catch |err| switch (err) {
-        error.OutOfMemory => return null,
+        error.OutOfMemory, error.RealKeychainInTest => return null,
     };
     switch (found) {
         .token => |token| return copy(buffer, token),
@@ -215,7 +228,7 @@ pub fn credential(
     claude: *ClaudeLogin,
     scratch: Allocator,
     note: Login.Note,
-) Allocator.Error!Read {
+) ReadError!Read {
     const first = try claude.read(scratch);
     switch (first) {
         .token => return first,
@@ -226,7 +239,7 @@ pub fn credential(
     return claude.read(scratch);
 }
 
-pub fn read(claude: *ClaudeLogin, scratch: Allocator) Allocator.Error!Read {
+pub fn read(claude: *ClaudeLogin, scratch: Allocator) ReadError!Read {
     if (!claude.account_effect_allowed) return .{ .failure = .test_harness };
     return read_from(scratch, claude.io, claude.source, now_ms(claude.io));
 }
@@ -356,10 +369,10 @@ fn run_command(
 
 /// Reads the login from `source`. A nonempty Keychain secret decides, also when it is
 /// malformed or expired: no file is read then.
-pub fn read_from(scratch: Allocator, io: std.Io, source: Source, now: i64) Allocator.Error!Read {
+pub fn read_from(scratch: Allocator, io: std.Io, source: Source, now: i64) ReadError!Read {
     var folder = source.config_dir;
     if (folder.len == 0) {
-        const credentials = source.secret_read(scratch, io, SERVICE);
+        const credentials = try source.secret_read(scratch, io, SERVICE);
         if (credentials.len > 0) return parse(scratch, credentials, now);
         folder = try std.fs.path.join(scratch, &.{ source.home, ".claude" });
     }
@@ -401,11 +414,11 @@ pub fn parse(scratch: Allocator, credentials: []const u8, now: i64) Allocator.Er
 }
 
 /// The Keychain item on macOS (`security find-generic-password -s NAME -w`); elsewhere none:
-/// Claude Code keeps its file there. A test build refuses the read and counts the refusal.
-fn keychain_read(scratch: Allocator, io: std.Io, service: []const u8) []const u8 {
+/// Claude Code keeps its file there. A test build refuses the real read with a named error.
+fn keychain_read(scratch: Allocator, io: std.Io, service: []const u8) ReadError![]const u8 {
     if (builtin.is_test) {
         _ = test_refused_reads.fetchAdd(1, .monotonic);
-        return "";
+        return error.RealKeychainInTest;
     }
     if (builtin.os.tag != .macos) return "";
     const timeout: std.Io.Timeout = .{ .duration = .{
@@ -467,7 +480,7 @@ pub fn now_ms(io: std.Io) i64 {
 
 const testing = std.testing;
 
-fn unexpected_secret(_: Allocator, _: std.Io, _: []const u8) []const u8 {
+fn unexpected_secret(_: Allocator, _: std.Io, _: []const u8) ReadError![]const u8 {
     @panic("a test harness must not call the Keychain reader");
 }
 
@@ -545,16 +558,16 @@ test "claude login: malformed credentials fail with a text that holds no credent
     }
 }
 
-fn no_secret(_: Allocator, _: std.Io, _: []const u8) []const u8 {
+fn no_secret(_: Allocator, _: std.Io, _: []const u8) ReadError![]const u8 {
     return "";
 }
 
-fn keychain_secret(_: Allocator, _: std.Io, service: []const u8) []const u8 {
+fn keychain_secret(_: Allocator, _: std.Io, service: []const u8) ReadError![]const u8 {
     if (!std.mem.eql(u8, service, SERVICE)) return "";
     return "{\"claudeAiOauth\":{\"accessToken\":\"keychain-token\",\"expiresAt\":99999999999999}}";
 }
 
-fn malformed_secret(_: Allocator, _: std.Io, _: []const u8) []const u8 {
+fn malformed_secret(_: Allocator, _: std.Io, _: []const u8) ReadError![]const u8 {
     return "not json";
 }
 
@@ -764,10 +777,14 @@ test "claude login: a test build never reads the Keychain and never starts claud
     var claude: ClaudeLogin = .init(testing.allocator, io, &environ);
     const reads = test_refused_reads.load(.monotonic);
     const runs = test_refused_runs.load(.monotonic);
-    // The Keychain read is refused: the home file decides (there is none).
-    try expect_failure(.unavailable, try claude.read(arena));
+    // The Keychain read is refused with a named error instead of silently falling through.
+    try testing.expectError(error.RealKeychainInTest, claude.read(arena));
     try testing.expectEqual(reads + 1, test_refused_reads.load(.monotonic));
-    // A refused login asks for a renewal: the run of `claude` is refused, so it fails.
+    try testing.expectError(error.RealKeychainInTest, keychain_read(arena, io, SERVICE));
+    try testing.expectEqual(reads + 2, test_refused_reads.load(.monotonic));
+    // With an injected fake reader, the home file decides and renewal refuses `claude`.
+    claude.source.secret_read = no_secret;
+    try expect_failure(.unavailable, try claude.read(arena));
     try testing.expect(!claude.renew_login(true));
     try testing.expectEqual(runs + 1, test_refused_runs.load(.monotonic));
 }
