@@ -454,7 +454,9 @@ pub const Channel = struct {
         const target = vault.egress.parse_target_url(channel_state.url) catch return error.Config;
         var single_ip: [1]std.Io.net.IpAddress = undefined;
         var resolved_storage: transport.Addresses = .{};
-        const resolved_ips: []const std.Io.net.IpAddress = if (vault.egress.parse_ip_literal(target.host())) |ip| blk: {
+        const resolved_ips: []const std.Io.net.IpAddress = if (vault.egress.parse_ip_literal(
+            target.host(),
+        )) |ip| blk: {
             single_ip[0] = ip;
             break :blk &single_ip;
         } else blk: {
@@ -1319,7 +1321,11 @@ const V2bServer = struct {
         };
     }
 
-    fn handle_request(srv: *V2bServer, request: *std.http.Server.Request, gpa: std.mem.Allocator) void {
+    fn handle_request(
+        srv: *V2bServer,
+        request: *std.http.Server.Request,
+        gpa: std.mem.Allocator,
+    ) void {
         _ = srv.seen_requests.fetchAdd(1, .acq_rel);
 
         var auth_val: []const u8 = "";
@@ -1651,7 +1657,9 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
 
     // (a) Plain http:// with allow_http = false -> deny_insecure_scheme.
     {
-        var fixed_pub: V2bFixedResolver = .{ .address = try net.IpAddress.parseIp4("93.184.216.34", 80) };
+        var fixed_pub: V2bFixedResolver = .{
+            .address = try net.IpAddress.parseIp4("93.184.216.34", 80),
+        };
         web.lookups.resolver = fixed_pub.resolver();
         var ch = try Channel.init(
             &web,
@@ -1675,7 +1683,9 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
 
     // (b) Hostname resolving to private/loopback IP -> deny_internal_address.
     {
-        var fixed_priv: V2bFixedResolver = .{ .address = try net.IpAddress.parseIp4("127.0.0.1", 443) };
+        var fixed_priv: V2bFixedResolver = .{
+            .address = try net.IpAddress.parseIp4("127.0.0.1", 443),
+        };
         web.lookups.resolver = fixed_priv.resolver();
         fake_clock.set_wall_ms(1_501);
         var ch = try Channel.init(
@@ -1700,7 +1710,9 @@ test "V2B: MCP HTTP egress enforces https, DNS, CRLF, and 302 redirects" {
 
     // (c) CR/LF header injection rejected before any request is sent.
     {
-        var fixed_pub: V2bFixedResolver = .{ .address = try net.IpAddress.parseIp4("93.184.216.34", 443) };
+        var fixed_pub: V2bFixedResolver = .{
+            .address = try net.IpAddress.parseIp4("93.184.216.34", 443),
+        };
         web.lookups.resolver = fixed_pub.resolver();
         fake_clock.set_wall_ms(1_502);
         var ch = try Channel.init(

@@ -96,7 +96,11 @@ pub const Body = struct {
             Body,
             arena,
             text,
-            .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+            .{
+                .ignore_unknown_fields = true,
+                .duplicate_field_behavior = .@"error",
+                .allocate = .alloc_always,
+            },
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -346,19 +350,23 @@ pub fn answer_held(
     if (!try exists(db)) return false;
     if (given == .allow) {
         // Fail closed: a model can NEVER approve a `human_only` (credential egress) row,
-        // or a row whose JSON body is malformed. Checked in SQL so bodies up to
-        // `BODY_BYTES_MAX` (64 KiB) never hit a fixed stack buffer limit.
+        // or a row whose JSON body fails strict `Body.decode` (malformed JSON, non-object,
+        // wrong field types, duplicate keys, or > `BODY_BYTES_MAX`).
         var check_stmt = try db.prepare(
-            \\SELECT CASE WHEN json_valid(body)
-            \\  THEN COALESCE(json_extract(body, '$.human_only'), 0)
-            \\  ELSE 1 END
-            \\ FROM approval WHERE id = ?1 AND holder = ?2 AND taken = 2 AND answer = ''
+            \\SELECT body FROM approval
+            \\ WHERE id = ?1 AND holder = ?2 AND taken = 2 AND answer = ''
         );
         defer check_stmt.finalize();
         try check_stmt.bind_int(1, id);
         try check_stmt.bind_text(2, holder);
         if (!try check_stmt.step()) return false;
-        if (check_stmt.column_int(0) != 0) return false;
+        var body_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer body_arena.deinit();
+        const body = (Body.decode(
+            body_arena.allocator(),
+            check_stmt.column_text(0),
+        ) catch return false) orelse return false;
+        if (body.human_only) return false;
     }
     var statement = try db.prepare(
         \\UPDATE approval SET answer = ?1, answered_by = holder, note = ?2, answered_at = ?3
@@ -1947,7 +1955,8 @@ test "V2B: answer_held supports >8 KiB normal bodies and refuses >8 KiB human_on
     try testing.expect(normal_json.len > 8192);
     {
         var ins = try db.prepare(
-            "INSERT INTO approval (at, origin, holder, nonce, body, taken) VALUES (1000, 'child_1', 'parent_1', 'n1', ?1, 2)",
+            \\INSERT INTO approval (at, origin, holder, nonce, body, taken)
+            \\ VALUES (1000, 'child_1', 'parent_1', 'n1', ?1, 2)
         );
         defer ins.finalize();
         try ins.bind_text(1, normal_json);
@@ -1966,7 +1975,8 @@ test "V2B: answer_held supports >8 KiB normal bodies and refuses >8 KiB human_on
     try testing.expect(cred_json.len > 8192);
     {
         var ins = try db.prepare(
-            "INSERT INTO approval (at, origin, holder, nonce, body, taken) VALUES (2000, 'child_1', 'parent_1', 'n2', ?1, 2)",
+            \\INSERT INTO approval (at, origin, holder, nonce, body, taken)
+            \\ VALUES (2000, 'child_1', 'parent_1', 'n2', ?1, 2)
         );
         defer ins.finalize();
         try ins.bind_text(1, cred_json);
@@ -1974,4 +1984,57 @@ test "V2B: answer_held supports >8 KiB normal bodies and refuses >8 KiB human_on
     }
     const cred_id = db.last_insert_rowid();
     try testing.expect(!try answer_held(db, 2_001, cred_id, "parent_1", .allow, "model try"));
+
+    // 3. Adversarial / malformed JSON bodies MUST fail closed on model allow.
+    const adversarial_bodies = [_][]const u8{
+        "{\"human_only\":\"true\"}",
+        "{\"human_only\":1}",
+        "{\"human_only\":0.5}",
+        "{\"human_only\":{}}",
+        "{\"human_only\":[]}",
+        "{\"human_only\":false,\"human_only\":true}",
+        "[]",
+        "{not valid json",
+    };
+    for (adversarial_bodies, 0..) |bad_json, idx| {
+        var ins = try db.prepare(
+            \\INSERT INTO approval (at, origin, holder, nonce, body, taken)
+            \\ VALUES (3000, 'child_1', 'parent_1', 'bad', ?1, 2)
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, bad_json);
+        _ = try ins.step();
+        const bad_id = db.last_insert_rowid();
+        try testing.expect(!try answer_held(
+            db,
+            3_001 + @as(i64, @intCast(idx)),
+            bad_id,
+            "parent_1",
+            .allow,
+            "model try",
+        ));
+    }
+
+    // 4. Oversized (> BODY_BYTES_MAX) body MUST fail closed on model allow.
+    const oversized_pad = try gpa.alloc(u8, BODY_BYTES_MAX + 64);
+    defer gpa.free(oversized_pad);
+    @memset(oversized_pad, 'b');
+    const oversized_json = try (Body{
+        .tool = "bash",
+        .what = oversized_pad,
+        .actions = &.{"exec ls"},
+        .human_only = false,
+    }).encode(arena);
+    try testing.expect(oversized_json.len > BODY_BYTES_MAX);
+    {
+        var ins = try db.prepare(
+            \\INSERT INTO approval (at, origin, holder, nonce, body, taken)
+            \\ VALUES (4000, 'child_1', 'parent_1', 'big', ?1, 2)
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, oversized_json);
+        _ = try ins.step();
+    }
+    const oversized_id = db.last_insert_rowid();
+    try testing.expect(!try answer_held(db, 4_001, oversized_id, "parent_1", .allow, "model try"));
 }
