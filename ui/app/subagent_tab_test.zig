@@ -1129,3 +1129,413 @@ test "worker tab: workflow line shows in sidebar and worker bar and drops empty 
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "worker_bar", "Workflow deploy step 1 code"));
 }
+
+fn make_chat_items(
+    alloc: std.mem.Allocator,
+    from_idx: u32,
+    count: u32,
+) ![]client.wire.Item {
+    const items = try alloc.alloc(client.wire.Item, count);
+    for (items, 0..) |*it, k| {
+        const n = from_idx + @as(u32, @intCast(k));
+        const id = try std.fmt.allocPrint(alloc, "m_{d}", .{n});
+        const text = try std.fmt.allocPrint(
+            alloc,
+            "Main message {d} with enough text to wrap onto multiple lines in the chat.",
+            .{n},
+        );
+        it.* = .{
+            .id = id,
+            .kind = if (n % 2 == 0) .user_message else .agent_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                alloc,
+                try std.fmt.allocPrint(alloc, "{{\"text\":\"{s}\"}}", .{text}),
+                .{},
+            ),
+        };
+    }
+    return items;
+}
+
+fn make_turn_script_items(
+    alloc: std.mem.Allocator,
+    from_turn: u32,
+    to_turn: u32,
+) ![]client.wire.Item {
+    const turns = to_turn - from_turn + 1;
+    const items = try alloc.alloc(client.wire.Item, turns * 3);
+    var out_lines: std.ArrayList(u8) = .empty;
+    for (1..25) |n| {
+        if (n > 1) try out_lines.append(alloc, '\n');
+        try out_lines.print(alloc, "output line {d:0>2}", .{n});
+    }
+    for (0..turns) |k| {
+        const turn_num = from_turn + @as(u32, @intCast(k));
+        const base = k * 3;
+        items[base] = .{
+            .id = try std.fmt.allocPrint(alloc, "u_{d}", .{turn_num}),
+            .kind = .user_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                alloc,
+                try std.fmt.allocPrint(alloc, "{{\"text\":\"Turn {d} prompt\"}}", .{turn_num}),
+                .{},
+            ),
+        };
+        items[base + 1] = .{
+            .id = try std.fmt.allocPrint(alloc, "s_{d}", .{turn_num}),
+            .kind = .tool_call,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                alloc,
+                try std.fmt.allocPrint(
+                    alloc,
+                    "{{\"tool\":\"codemode\",\"args\":{{\"code\":\"text({d})\"}}," ++
+                        "\"output\":{f},\"x-ymir/call_id\":\"c_{d}\"}}",
+                    .{ turn_num, std.json.fmt(out_lines.items, .{}), turn_num },
+                ),
+                .{},
+            ),
+        };
+        items[base + 2] = .{
+            .id = try std.fmt.allocPrint(alloc, "a_{d}", .{turn_num}),
+            .kind = .agent_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                alloc,
+                try std.fmt.allocPrint(alloc, "{{\"text\":\"Turn {d} reply\"}}", .{turn_num}),
+                .{},
+            ),
+        };
+    }
+    return items;
+}
+
+test "session panel keep: main stays at tail after worker or session switch" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const worker_items = [_]client.wire.Item{.{
+        .id = "w_m0",
+        .kind = .agent_message,
+        .status = .completed,
+        .data = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            alloc,
+            "{\"text\":\"Short worker output.\"}",
+            .{},
+        ),
+    }};
+    const other_items = [_]client.wire.Item{.{
+        .id = "o_m0",
+        .kind = .agent_message,
+        .status = .completed,
+        .data = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            alloc,
+            "{\"text\":\"Other session message.\"}",
+            .{},
+        ),
+    }};
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{
+        .{ .id = "root", .status = .idle },
+        .{ .id = "other", .status = .idle },
+    });
+    try app.set_current("root");
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
+        .items = try make_chat_items(alloc, 0, 60),
+    });
+    try app.update_worker(.{ .session = "w_1", .state = "done", .name = "sub" });
+
+    // Main starts at the tail; clicking a message at the bottom sets cursor_pointed while at tail.
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.has_vbar);
+    try T.expect(!app.view.away);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+    const old_bottom = app.view.last_first;
+    app.view.cursor = 58;
+    app.view.cursor_pointed = true;
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+
+    // Switch to worker tab; while away, 15 new items arrive on main.
+    app.open_worker(0);
+    try app.worker_timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "w_1", .status = .idle, .last_seq = 1 },
+        .items = &worker_items,
+    });
+    app.set_worker_load("w_1", .ready);
+    _ = try t.settle(ctx, &app);
+
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 2 },
+        .items = try make_chat_items(alloc, 0, 75),
+    });
+
+    // Return to main: must advance to the new tail, never jump up to old_bottom.
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expect(!app.view.away);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+    try T.expect(app.view.last_first > old_bottom);
+    try T.expect(std.mem.find(u8, t.recorded(), "Main message 74") != null);
+
+    // Switch to another session, then return to main with a shifted `.auto` tail reload.
+    try app.switch_session("other", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "other", .status = .idle, .last_seq = 1 },
+        .items = &other_items,
+    });
+    _ = try t.settle(ctx, &app);
+
+    try app.switch_session("root", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 3,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 3 },
+        .items = try make_chat_items(alloc, 15, 75),
+    });
+    _ = try t.settle(ctx, &app);
+    try T.expect(!app.view.away);
+    try T.expect(app.view.scroll_anchor.follow_tail);
+    try T.expect(std.mem.find(u8, t.recorded(), "Main message 89") != null);
+}
+
+test "session panel keep: mid-history scroll anchor survives tail shift" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const worker_items = [_]client.wire.Item{.{
+        .id = "w_m0",
+        .kind = .agent_message,
+        .status = .completed,
+        .data = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            alloc,
+            "{\"text\":\"Short worker output.\"}",
+            .{},
+        ),
+    }};
+    const other_items = [_]client.wire.Item{.{
+        .id = "o_m0",
+        .kind = .agent_message,
+        .status = .completed,
+        .data = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            alloc,
+            "{\"text\":\"Other session message.\"}",
+            .{},
+        ),
+    }};
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{
+        .{ .id = "root", .status = .idle },
+        .{ .id = "other", .status = .idle },
+    });
+    try app.set_current("root");
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
+        .items = try make_chat_items(alloc, 0, 60),
+    });
+    try app.update_worker(.{ .session = "w_1", .state = "done", .name = "sub" });
+
+    _ = try t.settle(ctx, &app);
+    const bottom_first = app.view.last_first;
+    // Scroll to mid-history so scroll_anchor captures a stable item_id + line_offset.
+    app.view.away = true;
+    app.view.last_first = bottom_first / 2;
+    app.view.restore_top = true;
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.away);
+    try T.expect(!app.view.scroll_anchor.follow_tail);
+    const anchor_id = app.view.scroll_anchor.item_id;
+    const anchor_offset = app.view.scroll_anchor.line_offset;
+    const initial_row = app.view.line_at(app.view.last_first).row;
+    const anchored_item_id = try alloc.dupe(u8, app.timeline.row(initial_row).id);
+    try T.expect(initial_row >= 15);
+
+    // Switch to worker; while away, `.auto` tail drops 10 oldest items and adds 10 new items.
+    app.open_worker(0);
+    try app.worker_timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "w_1", .status = .idle, .last_seq = 1 },
+        .items = &worker_items,
+    });
+    app.set_worker_load("w_1", .ready);
+    _ = try t.settle(ctx, &app);
+
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 2 },
+        .items = try make_chat_items(alloc, 10, 60),
+    });
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.away);
+    try T.expect(!app.view.scroll_anchor.follow_tail);
+    try T.expectEqual(anchor_id, app.view.scroll_anchor.item_id);
+    try T.expectEqual(anchor_offset, app.view.scroll_anchor.line_offset);
+    const after_worker_row = app.view.line_at(app.view.last_first).row;
+    try T.expectEqualStrings(anchored_item_id, app.timeline.row(after_worker_row).id);
+    try T.expectEqual(initial_row - 10, after_worker_row);
+
+    // Switch to another session and return after another `.auto` shift of 5 items.
+    try app.switch_session("other", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "other", .status = .idle, .last_seq = 1 },
+        .items = &other_items,
+    });
+    _ = try t.settle(ctx, &app);
+
+    try app.switch_session("root", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 3,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 3 },
+        .items = try make_chat_items(alloc, 15, 60),
+    });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.away);
+    try T.expect(!app.view.scroll_anchor.follow_tail);
+    const after_session_row = app.view.line_at(app.view.last_first).row;
+    try T.expectEqualStrings(anchored_item_id, app.timeline.row(after_session_row).id);
+    try T.expectEqual(initial_row - 15, after_session_row);
+}
+
+test "session panel keep: script and fold survive >64 switches via LRU and root pin" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    // Load turns 1..3: turn2 is u_2 (row 3), s_2 (row 4), a_2 (row 5).
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
+        .items = try make_turn_script_items(alloc, 1, 3),
+    });
+    _ = try t.settle(ctx, &app);
+
+    // Open turn 2 fold and expand script s_2 + Show all (output_full).
+    try T.expect(app.view.folds.items[5].head);
+    app.view.toggle_turn_fold(5);
+    _ = try t.settle(ctx, &app);
+    try T.expect(!app.view.folds.items[4].hidden);
+    app.view.set_open(4, true);
+    app.view.output_full.set(4);
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.open.isSet(4));
+    try T.expect(app.view.output_full.isSet(4));
+
+    // Part 1: Open >64 distinct subagents without returning to root.
+    // Active root protection must prevent root's keep from being evicted.
+    var batch1: [40]client.wire.SubagentInfo = undefined;
+    for (&batch1, 0..) |*row, i| {
+        row.* = .{
+            .session = try std.fmt.allocPrint(alloc, "w_{d}", .{i}),
+            .state = "done",
+            .name = "sub",
+        };
+    }
+    _ = app.load_workers(&batch1);
+    for (0..batch1.len) |i| {
+        app.open_worker(@intCast(i));
+    }
+    // Refresh roster with a second batch (keeping active w_39 so root stays inactive).
+    var batch2: [40]client.wire.SubagentInfo = undefined;
+    batch2[0] = batch1[batch1.len - 1];
+    for (batch2[1..], 0..) |*row, i| {
+        row.* = .{
+            .session = try std.fmt.allocPrint(alloc, "w_{d}", .{batch1.len + i}),
+            .state = "done",
+            .name = "sub",
+        };
+    }
+    _ = app.load_workers(&batch2);
+    for (1..batch2.len) |i| {
+        app.open_worker(@intCast(i));
+    }
+    try T.expectEqual(@as(usize, App.SESSION_PANEL_KEEPS_MAX), app.session_panel_keeps.items.len);
+
+    // Return to root with a shifted `.auto` reload (turns 2..4 -> s_2 shifts from row 4 to row 1).
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 2 },
+        .items = try make_turn_script_items(alloc, 2, 4),
+    });
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.turn_folds_open.isSet(1));
+    try T.expect(!app.view.folds.items[1].hidden);
+    try T.expect(app.view.open.isSet(1));
+    try T.expect(app.view.output_full.isSet(1));
+    try T.expect(!app.view.open.isSet(4));
+
+    // Part 2: LRU promotion across >64 session switches keeps root and evicts cold keeps.
+    try app.switch_session("cold_session", .existing);
+    app.view.away = true;
+    app.view.last_first = 12;
+
+    var s_idx: u32 = 0;
+    while (s_idx < App.SESSION_PANEL_KEEPS_MAX + 10) : (s_idx += 1) {
+        if (s_idx % 20 == 0) {
+            // Revisit root so LRU promotes root to MRU while cold_session stays LRU.
+            try app.switch_session("root", .existing);
+        }
+        const sid = try std.fmt.allocPrint(alloc, "sess_{d}", .{s_idx});
+        try app.switch_session(sid, .existing);
+    }
+    try T.expectEqual(@as(usize, App.SESSION_PANEL_KEEPS_MAX), app.session_panel_keeps.items.len);
+
+    // Cold session was evicted (resets to default); root's script and turn fold survived.
+    try app.switch_session("cold_session", .existing);
+    try T.expect(!app.view.away);
+    try T.expectEqual(@as(u32, 0), app.view.last_first);
+
+    try app.switch_session("root", .existing);
+    try app.timeline.load(alloc, .{
+        .snapshot_seq = 3,
+        .session = .{ .id = "root", .status = .idle, .last_seq = 3 },
+        .items = try make_turn_script_items(alloc, 2, 5),
+    });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.view.turn_folds_open.isSet(1));
+    try T.expect(!app.view.folds.items[1].hidden);
+    try T.expect(app.view.open.isSet(1));
+    try T.expect(app.view.output_full.isSet(1));
+}
