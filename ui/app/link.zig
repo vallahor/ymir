@@ -55,6 +55,55 @@ pub const Error = queue_link.Error || ymir_client.timeline.Error ||
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
 
+/// Controls whether background RPC failures surface in the composer notice and
+/// whether user-action notices show raw RPC methods or user-facing labels.
+pub const NoticePolicy = composer_file.NoticePolicy;
+
+/// Whether a failed RPC came from background sync or a direct user action.
+pub const ReportClass = enum {
+    background,
+    user_action,
+};
+
+/// Where a failed RPC originated, so logs and notices attribute it accurately.
+pub const ReportOrigin = union(enum) {
+    main,
+    subagent: []const u8,
+    project,
+};
+
+/// Closed action identity for `report_with`: carries debug name and clean release copy.
+pub const ReportAction = union(enum) {
+    intent: std.meta.Tag(app_file.Intent),
+    method: wire.Method,
+    open_folder,
+    session_details,
+    open_session,
+    load_diff,
+
+    pub fn debug_name(action: ReportAction) []const u8 {
+        return switch (action) {
+            .intent => |tag| @tagName(tag),
+            .method => |m| @tagName(m),
+            .open_folder => "Open folder",
+            .session_details => "session details",
+            .open_session => "open",
+            .load_diff => "load_diff",
+        };
+    }
+
+    pub fn user_label(action: ReportAction) []const u8 {
+        return switch (action) {
+            .intent => |tag| intent_label(tag),
+            .method => |m| method_label(m),
+            .open_folder => "Open folder",
+            .session_details => "Load session details",
+            .open_session => "Open session",
+            .load_diff => "Load changes",
+        };
+    }
+};
+
 /// The project of the app. `id`: the host listed the folder at `initialize`. `root`: an absolute
 /// folder the host did not list; the host registers it on its first use in a call.
 pub const Project = union(enum) {
@@ -231,7 +280,7 @@ fn replace_roster(app: *App, owner: []const u8, rows: []const wire.SubagentInfo)
 pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     var method: wire.Method = .@"project/sessions";
     const page = fetch_sessions(client, arena, project, &method) catch |err|
-        return report(app, client, @tagName(method), err);
+        return report_with(app, client, .background, .project, .{ .method = method }, err);
     if (page) |rows| try install_sessions(app, rows);
 }
 
@@ -247,7 +296,7 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
     };
     if (std.mem.eql(u8, root, app.project_root())) return false;
     open_folder_session(app, client, arena, root) catch |err| {
-        report(app, client, "Open folder", err) catch {
+        report_with(app, client, .user_action, .project, .open_folder, err) catch {
             app.composer.set_notice(.failure, "Open folder: disconnected from the host", .{});
         };
     };
@@ -326,7 +375,14 @@ pub fn start_sessions(
     project: Project,
 ) LinkError!void {
     load_sessions(app, client, arena, project) catch |err|
-        return report(app, client, "project/sessions", err);
+        return report_with(
+            app,
+            client,
+            .background,
+            .project,
+            .{ .method = .@"project/sessions" },
+            err,
+        );
 }
 
 /// The sessions of every saved project but the app's folder, each in its own sidebar group
@@ -355,14 +411,35 @@ pub fn load_project_groups(app: *App, client: *Client, arena: Allocator) LinkErr
                 _ = state_file.remove_project(app.gpa, &app.ui_state, root);
                 continue;
             }
-            try report(app, client, "project/sessions", err);
+            try report_with(
+                app,
+                client,
+                .background,
+                .project,
+                .{ .method = .@"project/sessions" },
+                err,
+            );
             index += 1;
             continue;
         };
         const group = sidebar.add_project_group(app, root) catch |err|
-            return report(app, client, "project/sessions", err);
+            return report_with(
+                app,
+                client,
+                .background,
+                .project,
+                .{ .method = .@"project/sessions" },
+                err,
+            );
         app.set_project_sessions(listed.sessions, group) catch |err|
-            try report(app, client, "project/sessions", err);
+            try report_with(
+                app,
+                client,
+                .background,
+                .project,
+                .{ .method = .@"project/sessions" },
+                err,
+            );
         index += 1;
     }
 }
@@ -383,7 +460,7 @@ pub fn load_project_draft(
     }
     if (app.status.model().len == 0 or !client.serves(.@"model/list")) return;
     client.begin_catalog_params(project_catalog_params(project)) catch |err|
-        return report(app, client, "model/list", err);
+        return report_with(app, client, .background, .project, .{ .method = .@"model/list" }, err);
 }
 
 fn read_project_draft(
@@ -402,9 +479,23 @@ fn read_project_draft(
             // Older hosts route an empty session to the session lookup.
             const kind = client.last_error.kind;
             if (kind == .method_not_found or kind == .not_found) return;
-            return report(app, client, "settings/read", err);
+            return report_with(
+                app,
+                client,
+                .background,
+                .project,
+                .{ .method = .@"settings/read" },
+                err,
+            );
         },
-        else => |other| return report(app, client, "settings/read", other),
+        else => |other| return report_with(
+            app,
+            client,
+            .background,
+            .project,
+            .{ .method = .@"settings/read" },
+            other,
+        ),
     };
     for (read.settings) |setting| app.take_setting(setting);
     if (app.draft_mode) |mode| {
@@ -425,22 +516,307 @@ pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u
     });
 }
 
-/// Shows the failure of `action` in the composer's notice: an error reply with its method and
-/// message, another error with its name. A lost link passes to the caller.
-fn report(app: *App, client: *const Client, action: []const u8, err: Error) LinkError!void {
+fn active_origin(app: *const App) ReportOrigin {
+    if (app.active_worker_tab()) |tab| return .{ .subagent = app.worker_tab_id(tab) };
+    if (app.current() != null) return .main;
+    return .project;
+}
+
+fn intent_report_class(intent: app_file.Intent) ReportClass {
+    return switch (intent) {
+        .none,
+        .more_sessions,
+        .older_items,
+        .worker_read,
+        .worker_poll,
+        .find_files,
+        .load_diff,
+        .list_paths,
+        .read_path,
+        .find_symbols,
+        .read_plan,
+        .cancel_dialogs,
+        .quit_pause_workers,
+        .refresh_projects,
+        => .background,
+        .grammars_status => |reason| if (reason == .asked) .user_action else .background,
+        .open,
+        .restart_session,
+        .create,
+        .start_chat,
+        .start_worktree,
+        .submit,
+        .send_prompt,
+        .compact,
+        .compress,
+        .held_continue,
+        .continue_command,
+        .retry_turn,
+        .queue_action,
+        .interrupt,
+        .stop_turn,
+        .respond,
+        .remove_skill,
+        .inject_skill,
+        .palette_load,
+        .write_setting,
+        .set_worker_model,
+        .trust,
+        .find_symbol_nav,
+        .grammars_install,
+        .grammars_never,
+        .end_request,
+        .end_session,
+        .worker_resume,
+        .cleanup_request,
+        .rename_session,
+        .btw,
+        .btw_leave,
+        .btw_close,
+        => .user_action,
+    };
+}
+
+fn intent_report_origin(app: *const App, intent: app_file.Intent) ReportOrigin {
+    return switch (intent) {
+        .open,
+        .create,
+        .start_chat,
+        .start_worktree,
+        .more_sessions,
+        .refresh_projects,
+        => .project,
+        .set_worker_model => |pick| .{ .subagent = pick.worker.get() },
+        .older_items => |target| switch (target) {
+            .worker => active_origin(app),
+            .session => .main,
+        },
+        else => active_origin(app),
+    };
+}
+
+fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
+    return switch (tag) {
+        .none => "Background sync",
+        .open => "Open session",
+        .restart_session => "Restart session",
+        .more_sessions => "Load sessions",
+        .older_items => "Load history",
+        .worker_read => "Load subagent",
+        .worker_poll => "Update subagent",
+        .create => "Create session",
+        .start_chat => "Start session",
+        .start_worktree => "Create worktree",
+        .submit, .send_prompt => "Send message",
+        .compact, .compress => "Compact context",
+        .held_continue, .continue_command => "Continue session",
+        .retry_turn => "Retry message",
+        .queue_action => "Update queue",
+        .interrupt => "Stop run",
+        .stop_turn => "Stop turn",
+        .respond => "Send response",
+        .remove_skill => "Remove skill",
+        .inject_skill => "Add skill",
+        .palette_load => "Load menu",
+        .write_setting => "Update setting",
+        .set_worker_model => "Update subagent model",
+        .find_files => "Find files",
+        .load_diff => "Load changes",
+        .trust => "Trust workspace",
+        .list_paths => "List files",
+        .read_path => "Read file",
+        .find_symbols, .find_symbol_nav => "Find symbol",
+        .grammars_status => "Check grammars",
+        .grammars_install => "Install grammars",
+        .grammars_never => "Update grammar preference",
+        .end_request, .end_session => "End session",
+        .read_plan => "Read plan",
+        .cancel_dialogs => "Cancel dialogs",
+        .quit_pause_workers => "Pause subagents",
+        .worker_resume => "Resume subagent",
+        .cleanup_request => "Clean up subagent",
+        .rename_session => "Rename session",
+        .refresh_projects => "Refresh projects",
+        .btw => "Open side session",
+        .btw_leave => "Return to main session",
+        .btw_close => "Close side session",
+    };
+}
+
+fn method_label(method: wire.Method) []const u8 {
+    return switch (method) {
+        .initialize => "Connect to host",
+        .@"project/sessions" => "Load sessions",
+        .@"session/create" => "Create session",
+        .@"session/close" => "End session",
+        .@"session/fork" => "Open side session",
+        .@"session/update" => "Rename session",
+        .@"session/subscribe" => "Open session",
+        .@"session/policy_log" => "Load policy log",
+        .@"session/unsubscribe" => "Leave session",
+        .@"session/stats" => "Load session stats",
+        .@"session/read" => "Load session",
+        .@"session/export" => "Export session",
+        .@"session/items" => "Load history",
+        .@"files/history" => "Load file history",
+        .@"files/undo" => "Undo file change",
+        .@"turn/start" => "Send message",
+        .@"turn/interrupt" => "Stop turn",
+        .@"queue/list" => "Load queue",
+        .@"queue/cancel", .@"queue/clear" => "Update queue",
+        .@"context/compact" => "Compact context",
+        .@"command/exec" => "Run command",
+        .@"command/interrupt" => "Stop command",
+        .@"request/respond" => "Send response",
+        .@"commands/list" => "Load commands",
+        .@"skills/set" => "Update skill",
+        .@"model/list" => "Load models",
+        .@"settings/read" => "Load settings",
+        .@"settings/write" => "Update setting",
+        .@"settings/schema" => "Load settings",
+        .@"vcs/diff" => "Load changes",
+        .@"fs/read" => "Read file",
+        .@"x-ymir/files/find" => "List files",
+        .@"x-ymir/symbols/find" => "Find symbol",
+        .@"x-ymir/fs/exists" => "Check files",
+        .@"x-ymir/plugin/command",
+        .@"x-ymir/plugin/inspect",
+        .@"x-ymir/plugin/set",
+        => "Update plugin",
+        .@"x-ymir/grammars/status" => "Check grammars",
+        .@"x-ymir/grammars/install" => "Install grammars",
+        .@"x-ymir/usage",
+        .@"x-ymir/usage.summary",
+        .@"x-ymir/usage.price_override",
+        .@"x-ymir/usage.price_refresh",
+        => "Load usage",
+        .@"x-ymir/providers/list",
+        .@"x-ymir/providers/key",
+        .@"x-ymir/providers/signin",
+        .@"x-ymir/providers/custom",
+        .@"x-ymir/providers/models",
+        .@"x-ymir/providers/pool",
+        => "Update provider",
+        .@"subagents/list" => "Load subagents",
+        .@"subagents/start" => "Start subagent",
+        .@"subagents/pause" => "Pause subagent",
+        .@"subagents/resume" => "Resume subagent",
+        .@"subagents/cancel" => "Cancel subagent",
+        .@"subagents/discard" => "Discard subagent",
+        .@"subagents/set_model" => "Update subagent model",
+        .@"plan/read" => "Read plan",
+        .@"x-ymir/continuation" => "Load continuation",
+        .@"x-ymir/payload" => "Load payload",
+        .@"x-ymir/session/trash" => "Trash session",
+        .@"x-ymir/session/untrash" => "Restore session",
+        .@"x-ymir/sessions/open" => "Load open sessions",
+        .@"x-ymir/host/summary" => "Load host summary",
+        .@"x-ymir/host/shutdown" => "Stop host",
+        .@"x-ymir/subagents/cleanup" => "Clean up subagent",
+        .@"x-ymir/subagents/limits" => "Sync subagent limits",
+        .@"x-ymir/worktree/create" => "Create worktree",
+        .@"x-ymir/backlog/list" => "Load requests",
+    };
+}
+
+fn release_error_text(err: Error) []const u8 {
+    return switch (err) {
+        error.Timeout => "request timed out",
+        error.OutOfMemory => "out of memory",
+        error.BadMessage,
+        error.BadData,
+        error.NoSnapshot,
+        error.WrongSession,
+        => "unexpected host response",
+        error.TooManyProjects => "project limit reached",
+        else => @errorName(err),
+    };
+}
+
+/// Logs the structured failure of `action` and, according to `class` and
+/// `app.composer.notice_policy`, updates the composer notice. Lost link errors propagate.
+pub fn report_with(
+    app: *App,
+    client: *const Client,
+    class: ReportClass,
+    origin: ReportOrigin,
+    action: ReportAction,
+    err: Error,
+) LinkError!void {
     switch (err) {
         error.Closed, error.NotConnected => |lost| return lost,
-        error.QueueSessionsFull => app.composer.set_notice(
-            .failure,
-            "All queue slots are in use. Open a queued session and recover or remove its rows.",
-            .{},
-        ),
-        error.Remote => {
-            const remote = &client.last_error;
-            const method = if (remote.method) |called| @tagName(called) else action;
-            app.composer.set_notice(.failure, "{s} failed: {s}", .{ method, remote.message() });
+        error.QueueSessionsFull => {
+            app.composer.set_notice(
+                .failure,
+                "All queue slots are in use. Open a queued session and recover or remove its rows.",
+                .{},
+            );
+            return;
         },
-        else => |other| app.composer.set_notice(.failure, "{s} failed: {t}", .{ action, other }),
+        else => {},
+    }
+
+    const origin_kind: []const u8 = @tagName(origin);
+    const origin_id: []const u8 = switch (origin) {
+        .main => app.current() orelse "-",
+        .subagent => |id| id,
+        .project => if (app.project_root().len > 0) app.project_root() else "-",
+    };
+    const class_name: []const u8 = switch (class) {
+        .background => "background",
+        .user_action => "action",
+    };
+    const debug_action: []const u8 = switch (err) {
+        error.Remote => if (client.last_error.method) |called|
+            @tagName(called)
+        else
+            action.debug_name(),
+        else => action.debug_name(),
+    };
+    switch (err) {
+        error.Remote => std.log.warn(
+            "link: {s} {s} failed ({s}:{s}): {s}",
+            .{ class_name, debug_action, origin_kind, origin_id, client.last_error.message() },
+        ),
+        else => std.log.warn(
+            "link: {s} {s} failed ({s}:{s}): {t}",
+            .{ class_name, debug_action, origin_kind, origin_id, err },
+        ),
+    }
+
+    const policy = app.composer.notice_policy;
+    if (class == .background and policy == .release) return;
+
+    const subagent_prefix: []const u8 = if (origin == .subagent) "Subagent: " else "";
+    switch (policy) {
+        .debug => switch (err) {
+            error.Remote => app.composer.set_notice(
+                .failure,
+                "{s}{s} failed: {s}",
+                .{ subagent_prefix, debug_action, client.last_error.message() },
+            ),
+            else => |other| app.composer.set_notice(
+                .failure,
+                "{s}{s} failed: {t}",
+                .{ subagent_prefix, action.debug_name(), other },
+            ),
+        },
+        .release => switch (err) {
+            error.Remote => {
+                const msg = client.last_error.message();
+                const reason = if (msg.len > 0) msg else "request refused";
+                app.composer.set_notice(
+                    .failure,
+                    "{s}{s} failed: {s}",
+                    .{ subagent_prefix, action.user_label(), reason },
+                );
+            },
+            else => app.composer.set_notice(
+                .failure,
+                "{s}{s} failed: {s}",
+                .{ subagent_prefix, action.user_label(), release_error_text(err) },
+            ),
+        },
     }
 }
 
@@ -495,7 +871,14 @@ fn open_session(
         // The full snapshot already has a queue. A refusal must not interrupt session open.
         if (client.call(arena, .@"queue/list", .{ .session = id })) |list| {
             try app.pending.load(app.gpa, list.queue);
-        } else |err| try report(app, client, "queue/list", err);
+        } else |err| try report_with(
+            app,
+            client,
+            .background,
+            .main,
+            .{ .method = .@"queue/list" },
+            err,
+        );
     }
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
     if (details == .connected) {
@@ -519,7 +902,14 @@ fn open_session(
             arena,
             .@"subagents/list",
             .{ .session = worker_owner },
-        ) catch |err| return report(app, client, "subagents/list", err);
+        ) catch |err| return report_with(
+            app,
+            client,
+            .background,
+            .main,
+            .{ .method = .@"subagents/list" },
+            err,
+        );
         workers = list.workers;
     }
     if (same_owner or workers.len > 0) {
@@ -745,10 +1135,17 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) L
     if (app.open_details != null and intent != .open and intent != .restart_session) {
         if (finish_open(app, client, arena, intent)) |deferred| {
             if (deferred) return;
-        } else |err| try report(app, client, "session details", err);
+        } else |err| try report_with(app, client, .background, .main, .session_details, err);
     }
     perform_intent(app, client, arena, project, intent) catch |err|
-        return report(app, client, @tagName(intent), err);
+        return report_with(
+            app,
+            client,
+            intent_report_class(intent),
+            intent_report_origin(app, intent),
+            .{ .intent = std.meta.activeTag(intent) },
+            err,
+        );
 }
 
 /// After a frame, finish the current open. Never install the catalog of a session we left.
@@ -943,7 +1340,14 @@ fn perform_intent(
                     _ = client.call(arena, .@"session/update", .{
                         .session = rid.get(),
                         .title = title,
-                    }) catch |err| return report(app, client, "session/update", err);
+                    }) catch |err| return report_with(
+                        app,
+                        client,
+                        .user_action,
+                        active_origin(app),
+                        .{ .method = .@"session/update" },
+                        err,
+                    );
                 }
             }
         },
@@ -1195,7 +1599,14 @@ fn create(
 fn list_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     if (!client.serves(.@"project/sessions")) return;
     const listed = project_sessions(client, arena, project, SESSIONS_PAGE, null) catch |err|
-        return report(app, client, "project/sessions", err);
+        return report_with(
+            app,
+            client,
+            .background,
+            .project,
+            .{ .method = .@"project/sessions" },
+            err,
+        );
     const group = sidebar.current_project(app);
     try app.set_project_sessions(listed.sessions, group);
     app.side.set_next_cursor(listed.next);
@@ -1410,7 +1821,14 @@ fn sync_storage_worktrees(
                 params,
             ) catch |err| switch (err) {
                 error.Remote => {
-                    try report(app, client, "x-ymir/subagents/cleanup", err);
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .project,
+                        .{ .method = .@"x-ymir/subagents/cleanup" },
+                        err,
+                    );
                     app.storage_page.worktrees_state = .requested;
                     return;
                 },
@@ -1600,7 +2018,14 @@ fn submit(
     const session = try arena.dupe(u8, app.current().?);
     if (is_compact(app.composer.text())) {
         compact(client, arena, session) catch |err|
-            return report(app, client, "context/compact", err);
+            return report_with(
+                app,
+                client,
+                .user_action,
+                active_origin(app),
+                .{ .method = .@"context/compact" },
+                err,
+            );
         app.composer.sent();
         return;
     }
@@ -1707,7 +2132,14 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
     }
     const params: wire.ForkParams = .{ .session = parent, .side = "btw" };
     const forked = client.call(arena, .@"session/fork", params) catch |err| {
-        try report(app, client, "session/fork", err);
+        try report_with(
+            app,
+            client,
+            .user_action,
+            active_origin(app),
+            .{ .method = .@"session/fork" },
+            err,
+        );
         return false;
     };
     try app.btw.set(parent, forked.session.id);
@@ -1860,7 +2292,14 @@ fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
 /// are yet, a later one only when the Settings change, so the last change of any window wins.
 pub fn sync_limits(app: *App, client: *Client, arena: Allocator) LinkError!void {
     sync_worker_limits(app, client, arena) catch |err|
-        return report(app, client, "x-ymir/subagents/limits", err);
+        return report_with(
+            app,
+            client,
+            .background,
+            .project,
+            .{ .method = .@"x-ymir/subagents/limits" },
+            err,
+        );
 }
 
 fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -2250,15 +2689,9 @@ fn load_project_catalog(
 fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bool {
     if (app.open_details != null or client.catalog_id == null) return false;
     if (client.catalog_wait_ms() != 0) return false;
-    const models = client.take_catalog(arena) catch |err| switch (err) {
-        error.Remote => {
-            app.composer.refused(&client.last_error);
-            return true;
-        },
-        else => |other| {
-            try report(app, client, "model/list", other);
-            return true;
-        },
+    const models = client.take_catalog(arena) catch |err| {
+        try report_with(app, client, .background, .project, .{ .method = .@"model/list" }, err);
+        return true;
     };
     if (app.current() != null) return false;
     app.status.set_model_catalog(models.models);
@@ -2713,13 +3146,52 @@ pub fn list_paths(app: *App, client: *Client, arena: Allocator, session: ?[]cons
         app.files.result = .{ .failed = .session_required };
         return;
     };
+    const limit = @import("files_view.zig").PATHS_MAX;
     const result = client.call(arena, .@"x-ymir/files/find", .{
         .session = id,
         .query = "",
-        .limit = @import("files_view.zig").PATHS_MAX,
-    }) catch |err| {
-        app.files.result = .{ .failed = if (err == error.Remote) .refused else .unavailable };
-        return err;
+        .limit = limit,
+    }) catch |err| switch (err) {
+        error.Remote => {
+            if (app.current()) |root_id| {
+                if (!std.mem.eql(u8, id, root_id)) {
+                    std.log.warn(
+                        "link: x-ymir/files/find failed for subagent {s} ({s}); retrying {s}",
+                        .{ id, client.last_error.message(), root_id },
+                    );
+                    const retry = client.call(arena, .@"x-ymir/files/find", .{
+                        .session = root_id,
+                        .query = "",
+                        .limit = limit,
+                    }) catch |retry_err| switch (retry_err) {
+                        error.Remote => {
+                            std.log.warn(
+                                "link: x-ymir/files/find failed for session {s}: {s}",
+                                .{ root_id, client.last_error.message() },
+                            );
+                            app.files.result = .{ .failed = .refused };
+                            return;
+                        },
+                        else => {
+                            app.files.result = .{ .failed = .unavailable };
+                            return retry_err;
+                        },
+                    };
+                    app.files.receive(retry.paths);
+                    return;
+                }
+            }
+            std.log.warn(
+                "link: x-ymir/files/find failed for session {s}: {s}",
+                .{ id, client.last_error.message() },
+            );
+            app.files.result = .{ .failed = .refused };
+            return;
+        },
+        else => {
+            app.files.result = .{ .failed = .unavailable };
+            return err;
+        },
     };
     app.files.receive(result.paths);
 }
@@ -3635,7 +4107,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
         if (finish_diff(app, client, arena)) |finished| {
             changed = changed or finished;
         } else |err| {
-            try report(app, client, "load_diff", err);
+            try report_with(app, client, .background, active_origin(app), .load_diff, err);
             changed = true;
         }
         const message = polled orelse {
@@ -3646,11 +4118,25 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             const id = try arena.dupe(u8, app.current() orelse return changed);
             app.status.model_catalog_due = false;
             read_session(app, client, arena, id) catch |err| {
-                try report(app, client, "session/read", err);
+                try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"session/read" },
+                    err,
+                );
                 return changed;
             };
             _ = load_model_catalog(app, client, arena, id) catch |err| {
-                try report(app, client, "model/list", err);
+                try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"model/list" },
+                    err,
+                );
                 return changed;
             };
             return true;
@@ -3670,7 +4156,8 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             // The host lost events for this client: a new snapshot of the open session.
             .resync => if (app.current()) |current| {
                 const id = try arena.dupe(u8, current);
-                open(app, client, arena, id) catch |err| try report(app, client, "open", err);
+                open(app, client, arena, id) catch |err|
+                    try report_with(app, client, .background, .main, .open_session, err);
                 changed = true;
             },
         }
@@ -3685,7 +4172,7 @@ fn refresh_stats(app: *App, client: *Client, arena: Allocator, id: []const u8) E
     const index = app.find_session(id) orelse return;
     if (!app.is_current(index)) return;
     const stats = client.call(arena, .@"session/stats", .{ .session = id }) catch |err|
-        return report(app, client, "session/stats", err);
+        return report_with(app, client, .background, .main, .{ .method = .@"session/stats" }, err);
     app.status.set_stats(stats);
 }
 
@@ -3701,7 +4188,7 @@ fn refresh_untitled_session(
     const index = app.find_session(id) orelse return;
     if (!app.is_current(index) or app.session_title(index).len != 0) return;
     const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err|
-        return report(app, client, "session/read", err);
+        return report_with(app, client, .background, .main, .{ .method = .@"session/read" }, err);
     if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
     if (read.session.title.len != 0) {
         app.set_session_title(id, read.session.title);
@@ -3709,7 +4196,14 @@ fn refresh_untitled_session(
     }
     if (!client.serves(.@"project/sessions")) return;
     const page = project_sessions(client, arena, project, SESSIONS_PAGE, null) catch |err|
-        return report(app, client, "project/sessions", err);
+        return report_with(
+            app,
+            client,
+            .background,
+            .main,
+            .{ .method = .@"project/sessions" },
+            err,
+        );
     for (page.sessions) |row| {
         if (!std.mem.eql(u8, row.id, id)) continue;
         app.set_session_title(id, row.title);

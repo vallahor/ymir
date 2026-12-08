@@ -6,6 +6,7 @@
 //! it when another session opens, and gets it back when the session opens again.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = ymui.markdown;
@@ -35,6 +36,15 @@ pub const DRAFTS_MAX: u32 = 50;
 pub const DRAFTS_BYTES_MAX: u32 = 512 * 1024;
 
 pub const NoticeLevel = enum(u8) { info, failure };
+
+/// Controls whether background RPC failures surface in the composer notice and
+/// whether user-action notices show raw RPC methods or user-facing labels.
+pub const NoticePolicy = enum(u8) {
+    debug,
+    release,
+
+    pub const default: NoticePolicy = if (builtin.mode == .debug) .debug else .release;
+};
 
 /// A text that starts with `!` is a shell line (`command/exec`), not a prompt.
 pub const ShellLine = enum(u8) {
@@ -283,6 +293,7 @@ pub const Composer = struct {
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
+    notice_policy: NoticePolicy = .default,
     /// The frame lines of the last frame's layout: a change moves the box, and the next frame
     /// places the caret in the new box.
     height_drawn: f32 = 0,
@@ -1278,6 +1289,10 @@ pub const Composer = struct {
 
     pub fn clear_notice(composer: *Composer) void {
         composer.notice_len = 0;
+    }
+
+    pub fn clear_failure_notice(composer: *Composer) void {
+        if (composer.notice_level == .failure) composer.clear_notice();
     }
 
     /// The server took the text: the box empties, or gets the user's own text back when it
