@@ -47,8 +47,17 @@ const RouteList = struct {
     }
 };
 
-fn resolve_work_routes(opts: native.Options) RouteList {
-    const role = opts.route_role orelse .exec;
+/// Policy parameters allowing `lane`, `design`, and `docs` to share one durable lane engine.
+pub const LanePolicy = struct {
+    default_work_role: strategy.RouteRole = .exec,
+    effective_kind: ?run_module.TaskKind = null,
+    require_red_green: bool = true,
+    always_review: bool = false,
+    surface_open_decisions: bool = false,
+};
+
+fn resolve_work_routes(opts: native.Options, default_role: strategy.RouteRole) RouteList {
+    const role = opts.route_role orelse default_role;
     const from_table = opts.route_table.get(role);
     const fallback: ActiveRoute = .{ .model = opts.model, .effort = opts.effort };
     if (from_table.len > 0) {
@@ -206,13 +215,19 @@ const EnsureChildResult = union(enum) {
 
 /// Executes one replay pass of the native `lane` workflow against `workflow_step`.
 pub fn run(r: *Runner) Allocator.Error!StepResult {
-    const work_routes = resolve_work_routes(r.opts);
+    return run_with_policy(r, .{});
+}
+
+/// Executes one replay pass of a lane-backed workflow (`lane`, `design`, or `docs`).
+pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResult {
+    const effective_kind = policy.effective_kind orelse r.opts.kind;
+    const work_routes = resolve_work_routes(r.opts, policy.default_work_role);
     var current_work = switch (try run_work_loop(
         r,
         work_routes,
         .work,
         0,
-        r.opts.kind,
+        effective_kind,
         r.opts.task,
         r.opts.name,
         true,
@@ -324,40 +339,50 @@ pub fn run(r: *Runner) Allocator.Error!StepResult {
             },
         };
 
-        // 3. Prove: verify typed red/green evidence.
-        switch (try run_lane_prove_step(r, current_work, checked_branch, rework_used)) {
-            .verified => {},
-            .failed => |msg| return .{ .failed = msg },
-            .missing => |detail| {
-                if (can_rework(r, rework_used, rework_max)) {
-                    rework_used += 1;
-                    const msg = try std.fmt.allocPrint(
-                        r.arena,
-                        "Rework required (attempt {d}/{d}): missing red/green proof: {s}",
-                        .{ rework_used, rework_max, detail },
-                    );
-                    current_work = switch (try run_rework_cycle(
-                        r,
-                        work_routes,
-                        current_work.child_id,
-                        rework_used,
-                        .missing_red_green,
-                        msg,
-                    )) {
-                        .done => |w| w,
-                        .blocked => |b| return .{ .done = b },
-                        .wait => |w| return .{ .wait = w },
-                        .failed => |err_msg| return .{ .failed = err_msg },
-                    };
-                    continue;
-                }
-                return blocked_result(r.gpa, .missing_red_green, detail);
-            },
+        // 3. Prove: verify typed red/green evidence when required by policy.
+        if (policy.require_red_green) {
+            switch (try run_lane_prove_step(
+                r,
+                effective_kind,
+                current_work,
+                checked_branch,
+                rework_used,
+            )) {
+                .verified => {},
+                .failed => |msg| return .{ .failed = msg },
+                .missing => |detail| {
+                    if (can_rework(r, rework_used, rework_max)) {
+                        rework_used += 1;
+                        const msg = try std.fmt.allocPrint(
+                            r.arena,
+                            "Rework required (attempt {d}/{d}): missing red/green proof: {s}",
+                            .{ rework_used, rework_max, detail },
+                        );
+                        current_work = switch (try run_rework_cycle(
+                            r,
+                            work_routes,
+                            current_work.child_id,
+                            rework_used,
+                            .missing_red_green,
+                            msg,
+                        )) {
+                            .done => |w| w,
+                            .blocked => |b| return .{ .done = b },
+                            .wait => |w| return .{ .wait = w },
+                            .failed => |err_msg| return .{ .failed = err_msg },
+                        };
+                        continue;
+                    }
+                    return blocked_result(r.gpa, .missing_red_green, detail);
+                },
+            }
         }
 
         // 4. Classify risk at tip T; non-risky non-design diffs skip review.
         const classified = switch (try run_lane_classify_step(
             r,
+            effective_kind,
+            policy.always_review,
             current_work,
             checked_branch,
             rework_used,
@@ -367,7 +392,7 @@ pub fn run(r: *Runner) Allocator.Error!StepResult {
         };
 
         if (!classified.needs_review) {
-            return finish_ready(r.gpa, current_work);
+            return finish_ready_with_policy(r, policy, current_work, checked_branch, rework_used);
         }
 
         // 5. Review: start read-only reviewer on `think` route with S4 fallback.
@@ -417,7 +442,13 @@ pub fn run(r: *Runner) Allocator.Error!StepResult {
             return blocked_result(r.gpa, .review_failed, "reviewer did not return a typed verdict");
         };
         switch (verdict) {
-            .approve => return finish_ready(r.gpa, current_work),
+            .approve => return finish_ready_with_policy(
+                r,
+                policy,
+                current_work,
+                checked_branch,
+                rework_used,
+            ),
             .changes => {
                 const detail = first_non_empty(
                     review_work.result,
@@ -474,8 +505,29 @@ fn blocked_result(
     } } };
 }
 
-fn finish_ready(gpa: Allocator, work: WorkEval) Allocator.Error!StepResult {
-    const summary = if (work.head.len > 0 and work.result.len > 0)
+fn finish_ready_with_policy(
+    r: *Runner,
+    policy: LanePolicy,
+    work: WorkEval,
+    checked_branch: []const u8,
+    cycle: u32,
+) Allocator.Error!StepResult {
+    if (!policy.surface_open_decisions) {
+        return finish_ready(r.gpa, work, &.{});
+    }
+    const decisions = switch (try run_open_decisions_step(r, work, checked_branch, cycle)) {
+        .done => |list| list,
+        .failed => |msg| return .{ .failed = msg },
+    };
+    return finish_ready(r.gpa, work, decisions);
+}
+
+fn finish_ready(
+    gpa: Allocator,
+    work: WorkEval,
+    open_decisions: []const []const u8,
+) Allocator.Error!StepResult {
+    const base = if (work.head.len > 0 and work.result.len > 0)
         try std.fmt.allocPrint(gpa, "ready at {s}: {s}", .{ work.head, work.result })
     else if (work.head.len > 0)
         try std.fmt.allocPrint(gpa, "ready at {s}", .{work.head})
@@ -483,7 +535,20 @@ fn finish_ready(gpa: Allocator, work: WorkEval) Allocator.Error!StepResult {
         try std.fmt.allocPrint(gpa, "ready: {s}", .{work.result})
     else
         try gpa.dupe(u8, "ready");
-    return .{ .done = .{ .passed = summary } };
+    if (open_decisions.len == 0) {
+        return .{ .done = .{ .passed = base } };
+    }
+    defer gpa.free(base);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, base);
+    try out.appendSlice(gpa, "\nopen user decisions:");
+    for (open_decisions) |decision| {
+        try out.appendSlice(gpa, "\n- ");
+        try out.appendSlice(gpa, decision);
+    }
+    return .{ .done = .{ .passed = try out.toOwnedSlice(gpa) } };
 }
 
 fn build_review_task(
@@ -629,6 +694,7 @@ fn run_child_step(
         .review => journal.Verb.review,
     };
     const input_json = try std.json.Stringify.valueAlloc(r.arena, LaneWorkInput{
+        .workflow = @tagName(r.opts.workflow),
         .stage = @tagName(stage),
         .cycle = cycle,
         .kind = @tagName(kind),
@@ -924,6 +990,7 @@ fn run_rework_step(
 ) Allocator.Error!WorkStepOutcome {
     assert(child_id.len > 0);
     const input_json = try std.json.Stringify.valueAlloc(r.arena, ReworkInput{
+        .workflow = @tagName(r.opts.workflow),
         .rework_num = rework_num,
         .child_id = child_id,
         .reason = @tagName(reason),
@@ -1184,6 +1251,7 @@ fn ensure_steer_sent(
     const send_fn = r.opts.callbacks.send_steer orelse return .ok;
 
     const input_json = try std.json.Stringify.valueAlloc(r.arena, SteerInput{
+        .workflow = @tagName(r.opts.workflow),
         .work_step = work_step_key,
         .steer_kind = @tagName(kind),
         .child_id = child_id,
@@ -1341,6 +1409,7 @@ fn run_lane_check_step(
     cycle: u32,
 ) Allocator.Error!LaneCheckOutcome {
     const input_json = try std.json.Stringify.valueAlloc(r.arena, LaneCheckInput{
+        .workflow = @tagName(r.opts.workflow),
         .cycle = cycle,
         .child_id = work.child_id,
         .branch = work.branch,
@@ -1581,13 +1650,15 @@ fn decode_lane_check_record(r: *Runner, raw: []const u8) Allocator.Error!LaneChe
 
 fn run_lane_prove_step(
     r: *Runner,
+    effective_kind: run_module.TaskKind,
     work: WorkEval,
     branch: []const u8,
     cycle: u32,
 ) Allocator.Error!LaneProveOutcome {
     const input_json = try std.json.Stringify.valueAlloc(r.arena, LaneProveInput{
+        .workflow = @tagName(r.opts.workflow),
         .cycle = cycle,
-        .kind = @tagName(r.opts.kind),
+        .kind = @tagName(effective_kind),
         .child_id = work.child_id,
         .branch = branch,
         .head = work.head,
@@ -1656,12 +1727,12 @@ fn run_lane_prove_step(
             };
             return .{ .failed = try r.gpa.dupe(u8, msg) };
         }
-    else if (r.opts.kind == .fix)
+    else if (effective_kind == .fix)
         .{}
     else
         .{ .not_checked_reason = "red/green checker not configured" };
 
-    const eval_res = try native.evaluate_red_green(r.arena, r.opts.kind, proof);
+    const eval_res = try native.evaluate_red_green(r.arena, effective_kind, proof);
     return switch (eval_res) {
         .verified => blk: {
             const record_json = try std.json.Stringify.valueAlloc(r.arena, LaneProveRecord{
@@ -1740,13 +1811,16 @@ fn decode_lane_prove_record(r: *Runner, raw: []const u8) Allocator.Error!LanePro
 
 fn run_lane_classify_step(
     r: *Runner,
+    effective_kind: run_module.TaskKind,
+    always_review: bool,
     work: WorkEval,
     branch: []const u8,
     cycle: u32,
 ) Allocator.Error!LaneClassifyOutcome {
     const input_json = try std.json.Stringify.valueAlloc(r.arena, LaneClassifyInput{
+        .workflow = @tagName(r.opts.workflow),
         .cycle = cycle,
-        .kind = @tagName(r.opts.kind),
+        .kind = @tagName(effective_kind),
         .child_id = work.child_id,
         .branch = branch,
         .head = work.head,
@@ -1819,7 +1893,7 @@ fn run_lane_classify_step(
         .{};
 
     const reasons = try classification.evaluate(r.arena);
-    const needs_review = (reasons.len > 0) or (r.opts.kind == .design);
+    const needs_review = always_review or (reasons.len > 0) or (effective_kind == .design);
 
     const record_json = try std.json.Stringify.valueAlloc(r.arena, LaneClassifyRecord{
         .needs_review = needs_review,
@@ -1854,4 +1928,174 @@ fn decode_lane_classify_record(r: *Runner, raw: []const u8) Allocator.Error!Lane
         return .{ .failed = try r.gpa.dupe(u8, rec.@"error") };
     }
     return .{ .done = .{ .needs_review = rec.needs_review, .reasons = rec.reasons } };
+}
+
+const OpenDecisionsInput = struct {
+    workflow: []const u8,
+    stage: []const u8 = "open_decisions",
+    cycle: u32,
+    child_id: []const u8,
+    branch: []const u8,
+    head: []const u8,
+};
+
+const OpenDecisionsRecord = struct {
+    decisions: []const []const u8 = &.{},
+    @"error": []const u8 = "",
+};
+
+const OpenDecisionsOutcome = union(enum) {
+    done: []const []const u8,
+    failed: []u8,
+};
+
+fn run_open_decisions_step(
+    r: *Runner,
+    work: WorkEval,
+    branch: []const u8,
+    cycle: u32,
+) Allocator.Error!OpenDecisionsOutcome {
+    const input_json = try std.json.Stringify.valueAlloc(r.arena, OpenDecisionsInput{
+        .workflow = @tagName(r.opts.workflow),
+        .cycle = cycle,
+        .child_id = work.child_id,
+        .branch = branch,
+        .head = work.head,
+    }, .{});
+
+    const advance = try r.advance_step(.decide, input_json);
+    const ref: journal.StepRef = switch (advance) {
+        .failed => |msg| return .{ .failed = msg },
+        .existing => |st| switch (st.state) {
+            .done, .failed => {
+                const rec = std.json.parseFromSliceLeaky(
+                    OpenDecisionsRecord,
+                    r.arena,
+                    st.result orelse "{}",
+                    .{ .ignore_unknown_fields = true },
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .failed = try r.gpa.dupe(
+                        u8,
+                        "workflow: invalid journaled open decisions record",
+                    ) },
+                };
+                if (rec.@"error".len > 0) {
+                    return .{ .failed = try r.gpa.dupe(u8, rec.@"error") };
+                }
+                return .{ .done = rec.decisions };
+            },
+            .pending, .running => blk: {
+                const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
+                if (st.attempt >= runtime.MAX_ATTEMPTS) {
+                    const fail_json =
+                        "{\"error\":" ++
+                        "\"open decisions step exceeded max attempts after host restart\"}";
+                    journal.journal_end(r.opts.db, step_ref, .{
+                        .failed = .{ .cause = .host_restart, .result = fail_json },
+                    }, r.opts.now_ms) catch |err| {
+                        const msg = try std.fmt.allocPrint(
+                            r.gpa,
+                            "workflow journal_end failed: {t}",
+                            .{err},
+                        );
+                        return .{ .failed = msg };
+                    };
+                    return .{ .failed = try r.gpa.dupe(
+                        u8,
+                        "workflow: open decisions step exceeded max attempts after host restart",
+                    ) };
+                }
+                _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
+                    const msg = try std.fmt.allocPrint(
+                        r.gpa,
+                        "workflow journal_retry failed: {t}",
+                        .{err},
+                    );
+                    return .{ .failed = msg };
+                };
+                break :blk step_ref;
+            },
+        },
+        .created => |created| created,
+    };
+
+    var list: std.ArrayList([]const u8) = .empty;
+    for (r.opts.open_decisions) |item| {
+        try append_unique_trimmed(r.arena, &list, item);
+    }
+    if (r.opts.callbacks.collect_open_decisions) |collect_fn| {
+        const target: native.CheckTarget = .{
+            .child_id = work.child_id,
+            .branch = branch,
+            .head = work.head,
+        };
+        const collected = collect_fn(
+            r.opts.callbacks.effective_tree_ctx(),
+            r.arena,
+            target,
+        ) catch |err| {
+            const msg = try std.fmt.allocPrint(
+                r.arena,
+                "workflow collect_open_decisions failed: {t}",
+                .{err},
+            );
+            const fail_json = try std.json.Stringify.valueAlloc(r.arena, OpenDecisionsRecord{
+                .@"error" = msg,
+            }, .{});
+            journal.journal_end(r.opts.db, ref, .{
+                .failed = .{ .cause = .@"error", .result = fail_json },
+            }, r.opts.now_ms) catch |jerr| {
+                std.log.warn("workflow: journal_end on open decisions error failed: {t}", .{jerr});
+            };
+            return .{ .failed = try r.gpa.dupe(u8, msg) };
+        };
+        for (collected) |item| {
+            try append_unique_trimmed(r.arena, &list, item);
+        }
+    }
+    try extract_open_decisions_from_text(r.arena, &list, work.answer);
+    try extract_open_decisions_from_text(r.arena, &list, work.result);
+
+    const decisions = list.items;
+    const record_json = try std.json.Stringify.valueAlloc(r.arena, OpenDecisionsRecord{
+        .decisions = decisions,
+    }, .{});
+    journal.journal_end(r.opts.db, ref, .{ .done = record_json }, r.opts.now_ms) catch |err| {
+        const msg = try std.fmt.allocPrint(r.gpa, "workflow journal_end failed: {t}", .{err});
+        return .{ .failed = msg };
+    };
+    return .{ .done = decisions };
+}
+
+fn append_unique_trimmed(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    raw: []const u8,
+) Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, trimmed)) return;
+    }
+    try list.append(arena, trimmed);
+}
+
+fn extract_open_decisions_from_text(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    text: []const u8,
+) Allocator.Error!void {
+    if (text.len == 0) return;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
+            trimmed = std.mem.trim(u8, trimmed[2..], " \t");
+        }
+        const prefix = "open decision:";
+        if (trimmed.len > prefix.len and std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) {
+            try append_unique_trimmed(arena, list, trimmed[prefix.len..]);
+        }
+    }
 }

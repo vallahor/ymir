@@ -5,6 +5,7 @@ pub const runtime = @import("runtime.zig");
 pub const cleanup = @import("cleanup.zig");
 pub const native = @import("native.zig");
 pub const native_lane = @import("native_lane.zig");
+pub const native_strategies = @import("native_strategies.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
 pub const WorkflowAction = enum { run, start, @"resume", patch };
@@ -14,8 +15,10 @@ test {
     _ = runtime;
     _ = native;
     _ = native_lane;
+    _ = native_strategies;
     _ = @import("workflow_test.zig");
     _ = @import("cleanup_test.zig");
     _ = @import("native_test.zig");
     _ = @import("native_lane_test.zig");
+    _ = @import("native_strategies_test.zig");
 }

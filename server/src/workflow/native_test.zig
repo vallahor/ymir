@@ -143,8 +143,60 @@ test "native workflow: parse, main branch check, and Outcome JSON round-trip" {
         native.NativeWorkflow.parse("lane"),
     );
     try testing.expectEqual(
+        @as(?native.NativeWorkflow, .review),
+        native.NativeWorkflow.parse("review"),
+    );
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, .review_panel),
+        native.NativeWorkflow.parse("review_panel"),
+    );
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, .finding),
+        native.NativeWorkflow.parse("finding"),
+    );
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, .finding_fan),
+        native.NativeWorkflow.parse("finding_fan"),
+    );
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, .design),
+        native.NativeWorkflow.parse("design"),
+    );
+    try testing.expectEqual(
+        @as(?native.NativeWorkflow, .docs),
+        native.NativeWorkflow.parse("docs"),
+    );
+    try testing.expectEqual(
         @as(?native.NativeWorkflow, null),
         native.NativeWorkflow.parse("unknown"),
+    );
+    try testing.expectEqual(
+        native.GroupPolicy.one_for_all,
+        native.NativeWorkflow.review_panel.group_policy(),
+    );
+    try testing.expectEqual(
+        native.GroupPolicy.rest_for_one,
+        native.NativeWorkflow.finding_fan.group_policy(),
+    );
+    try testing.expectEqual(
+        native.GroupPolicy.none,
+        native.NativeWorkflow.review.group_policy(),
+    );
+    try testing.expectEqual(
+        @as(?native.ReviewScope, .policy),
+        native.ReviewScope.parse("policy"),
+    );
+    try testing.expectEqual(
+        @as(?native.ReviewScope, .tests),
+        native.ReviewScope.parse("tests"),
+    );
+    try testing.expectEqual(
+        @as(?native.ReviewScope, .behavior),
+        native.ReviewScope.parse("behavior"),
+    );
+    try testing.expectEqual(
+        @as(?native.ReviewScope, null),
+        native.ReviewScope.parse("other"),
     );
     try testing.expectEqual(@as(?native.NativeWorkflow, null), native.NativeWorkflow.parse("SOLO"));
     try testing.expectEqual(@as(?native.NativeWorkflow, null), native.NativeWorkflow.parse(""));
@@ -161,7 +213,7 @@ test "native workflow: parse, main branch check, and Outcome JSON round-trip" {
     defer passed_back.deinit(gpa);
     switch (passed_back) {
         .passed => |summary| try testing.expectEqualStrings("all checks passed", summary),
-        .blocked => return error.TestUnexpectedResult,
+        .blocked, .reviewed => return error.TestUnexpectedResult,
     }
 
     for (std.enums.values(native.BlockCause)) |cause| {
@@ -176,13 +228,37 @@ test "native workflow: parse, main branch check, and Outcome JSON round-trip" {
                 try testing.expectEqual(cause, b.cause);
                 try testing.expectEqualStrings("typed detail", b.detail);
             },
-            .passed => return error.TestUnexpectedResult,
+            .passed, .reviewed => return error.TestUnexpectedResult,
         }
     }
 
     try testing.expectError(
         error.InvalidOutcome,
         native.Outcome.decode_json(gpa, "{\"status\":\"unknown\"}"),
+    );
+    const reviewed_blockers = [_][]const u8{ "missing test", "leaked fd" };
+    const reviewed_json = try (native.Outcome{ .reviewed = .{
+        .verdict = .changes,
+        .blockers = &reviewed_blockers,
+        .summary = "2 blockers found",
+    } }).encode_json(gpa);
+    defer gpa.free(reviewed_json);
+    var reviewed_back = try native.Outcome.decode_json(gpa, reviewed_json);
+    defer reviewed_back.deinit(gpa);
+    switch (reviewed_back) {
+        .reviewed => |rev| {
+            try testing.expectEqual(.changes, rev.verdict);
+            try testing.expectEqual(@as(usize, 2), rev.blockers.len);
+            try testing.expectEqualStrings("missing test", rev.blockers[0]);
+            try testing.expectEqualStrings("leaked fd", rev.blockers[1]);
+            try testing.expectEqualStrings("2 blockers found", rev.summary);
+        },
+        .passed, .blocked => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectError(
+        error.InvalidOutcome,
+        native.Outcome.decode_json(gpa, "{\"status\":\"reviewed\",\"verdict\":\"maybe\"}"),
     );
     try testing.expectError(
         error.InvalidOutcome,
@@ -246,7 +322,7 @@ test "native workflow: plain happy path suspends while running and passes on don
     switch (r3) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expectEqualStrings("plain work done", summary),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -266,7 +342,7 @@ test "native workflow: plain happy path suspends while running and passes on don
     defer decoded.deinit(gpa);
     switch (decoded) {
         .passed => |summary| try testing.expectEqualStrings("plain work done", summary),
-        .blocked => return error.TestUnexpectedResult,
+        .blocked, .reviewed => return error.TestUnexpectedResult,
     }
     try testing.expectEqual(@as(u32, 1), host.start_calls);
     try testing.expectEqual(lookups_before, host.lookup_calls);
@@ -301,7 +377,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
                     try testing.expectEqual(native.BlockCause.worker_failed, b.cause);
                     try testing.expectEqualStrings("process crashed", b.detail);
                 },
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -327,7 +403,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
                     try testing.expectEqual(native.BlockCause.worker_issues, b.cause);
                     try testing.expectEqualStrings("missing test", b.detail);
                 },
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -352,7 +428,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
                     try testing.expectEqual(native.BlockCause.refused, b.cause);
                     try testing.expectEqualStrings("slot limit reached", b.detail);
                 },
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -363,7 +439,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(native.BlockCause.refused, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -405,7 +481,7 @@ test "native workflow: solo happy path passes after worker pass, clean branch, a
     switch (r2) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expectEqualStrings("race fixed", summary),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -460,7 +536,7 @@ test "native workflow: solo check fail returns blocked check_failed" {
                 try testing.expectEqual(native.BlockCause.check_failed, b.cause);
                 try testing.expectEqualStrings("unit test failed", b.detail);
             },
-            .passed => return error.TestUnexpectedResult,
+            .passed, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -474,7 +550,7 @@ test "native workflow: solo check fail returns blocked check_failed" {
     switch (r3) {
         .done => |o| switch (o) {
             .blocked => |b| try testing.expectEqual(native.BlockCause.check_failed, b.cause),
-            .passed => return error.TestUnexpectedResult,
+            .passed, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -512,7 +588,7 @@ test "native workflow: solo missing check config returns blocked no_checks" {
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(native.BlockCause.no_checks, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -544,7 +620,7 @@ test "native workflow: solo missing check config returns blocked no_checks" {
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(native.BlockCause.no_checks, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -581,7 +657,7 @@ test "native workflow: solo dirty tree returns blocked dirty_tree without runnin
     switch (r2) {
         .done => |o| switch (o) {
             .blocked => |b| try testing.expectEqual(native.BlockCause.dirty_tree, b.cause),
-            .passed => return error.TestUnexpectedResult,
+            .passed, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -623,7 +699,7 @@ test "native workflow: solo main branch returns blocked main_branch without runn
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(native.BlockCause.main_branch, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -701,7 +777,7 @@ test "native workflow: solo worker failed or non-pass skips inspect_tree and run
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(c.expected, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1387,7 +1463,7 @@ test "native workflow: quota commits WIP once and starts new run on route 2" {
     switch (r3) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expectEqualStrings("finished on route 2", summary),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -1493,7 +1569,7 @@ test "native workflow: login and content_flagged provider trigger WIP commit and
         switch (r3) {
             .done => |o| switch (o) {
                 .passed => |s| try testing.expectEqualStrings("recovered on route 2", s),
-                .blocked => return error.TestUnexpectedResult,
+                .blocked, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1556,7 +1632,7 @@ test "native workflow: connection and non-flagged provider do not commit WIP or 
                     try testing.expectEqual(native.BlockCause.worker_failed, b.cause);
                     try testing.expectEqualStrings(c.err_text, b.detail);
                 },
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1609,7 +1685,7 @@ test "native workflow: wip commit failure blocks with wip_commit_failed without 
                     try testing.expectEqual(native.BlockCause.wip_commit_failed, b.cause);
                     try testing.expectEqualStrings("merge conflict in worktree", b.detail);
                 },
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1653,7 +1729,7 @@ test "native workflow: wip commit failure blocks with wip_commit_failed without 
                     native.BlockCause.wip_commit_failed,
                     b.cause,
                 ),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1799,7 +1875,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
                             try testing.expectEqual(native.BlockCause.quota_exhausted, b.cause);
                             try testing.expectEqualStrings("quota r1", b.detail);
                         },
-                        .passed => return error.TestUnexpectedResult,
+                        .passed, .reviewed => return error.TestUnexpectedResult,
                     },
                     else => return error.TestUnexpectedResult,
                 }
@@ -1888,7 +1964,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
                             native.BlockCause.quota_exhausted,
                             b.cause,
                         ),
-                        .passed => return error.TestUnexpectedResult,
+                        .passed, .reviewed => return error.TestUnexpectedResult,
                     },
                     else => return error.TestUnexpectedResult,
                 }

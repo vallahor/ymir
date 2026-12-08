@@ -1,4 +1,5 @@
-//! Native Zig durable workflows (`plain`, `solo`, and `lane`) backed by `workflow_step`.
+//! Native Zig durable workflows (`plain`, `solo`, `lane`, `review`, `review_panel`, `finding`,
+//! `finding_fan`, `design`, and `docs`) backed by `workflow_step`.
 //!
 //! Each step replays from the top against `journal.zig`. Done steps return their journaled
 //! records with zero callback re-invocation. Running child steps suspend with `runtime.Wait`
@@ -14,6 +15,7 @@ const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
 const native_lane = @import("native_lane.zig");
+const native_strategies = @import("native_strategies.zig");
 const runtime = @import("runtime.zig");
 
 /// Maximum quota reset timer waits after a configured route list is spent before blocking.
@@ -31,14 +33,60 @@ pub const DEFAULT_TURN_BUDGET: u32 = 25;
 /// Percentage of `turn_budget` at which `lane` sends one wrap-up steer mail.
 pub const TURN_BUDGET_WARN_PERCENT: u32 = 80;
 
+/// Maximum concurrent read-only reviewers in a `review_panel` fan-out.
+pub const MAX_REVIEW_PANEL_MEMBERS: usize = 3;
+
+/// Maximum concurrent read-only sub-question workers in a `finding_fan` fan-out.
+pub const MAX_FINDING_FAN_MEMBERS: usize = 4;
+
+/// Closed supervision policy governing member failure handling in fan-out strategies.
+pub const GroupPolicy = enum {
+    none,
+    one_for_all,
+    rest_for_one,
+};
+
+/// Closed set of review panel scopes (at most 3 reviewers at the same tip).
+pub const ReviewScope = enum {
+    policy,
+    tests,
+    behavior,
+
+    pub fn parse(name: []const u8) ?ReviewScope {
+        return std.meta.stringToEnum(ReviewScope, name);
+    }
+};
+
+/// Default scopes used by `review_panel` when `Options.review_scopes` is empty.
+pub const DEFAULT_REVIEW_PANEL_SCOPES: [MAX_REVIEW_PANEL_MEMBERS]ReviewScope = .{
+    .policy,
+    .tests,
+    .behavior,
+};
+
 /// Built-in native workflows implemented directly in Zig.
 pub const NativeWorkflow = enum {
     plain,
     solo,
     lane,
+    review,
+    review_panel,
+    finding,
+    finding_fan,
+    design,
+    docs,
 
     pub fn parse(name: []const u8) ?NativeWorkflow {
         return std.meta.stringToEnum(NativeWorkflow, name);
+    }
+
+    /// Returns the closed supervision `GroupPolicy` for this workflow.
+    pub fn group_policy(self: NativeWorkflow) GroupPolicy {
+        return switch (self) {
+            .review_panel => .one_for_all,
+            .finding_fan => .rest_for_one,
+            .plain, .solo, .lane, .review, .finding, .design, .docs => .none,
+        };
     }
 };
 
@@ -57,6 +105,10 @@ pub const BlockCause = enum {
     review_changes_requested,
     review_failed,
     rework_exhausted,
+    panel_member_failed,
+    fan_member_failed,
+    synthesis_failed,
+    invalid_config,
 };
 
 /// Closed set of stages traversed by the `lane` workflow.
@@ -83,6 +135,10 @@ pub const LaneOutcome = enum {
 pub fn lane_outcome(outcome: Outcome) LaneOutcome {
     return switch (outcome) {
         .passed => .ready,
+        .reviewed => |rev| switch (rev.verdict) {
+            .approve => .ready,
+            .changes => .blocked,
+        },
         .blocked => .blocked,
     };
 }
@@ -256,6 +312,27 @@ pub const CheckResult = union(enum) {
     missing_config: void,
 };
 
+/// Typed request for a deterministic verifier command pinned on a `finding` workflow.
+pub const VerifierRequest = struct {
+    command: []const u8,
+    child_id: []const u8 = "",
+    branch: []const u8 = "",
+    head: []const u8 = "",
+};
+
+/// Typed result of running a deterministic verifier command.
+pub const VerifierResult = struct {
+    exit_code: i32,
+    tail: []const u8 = "",
+};
+
+/// Typed review outcome produced by `review` and `review_panel`.
+pub const ReviewOutcome = struct {
+    verdict: branch_ledger.Verdict,
+    blockers: []const []const u8 = &.{},
+    summary: []const u8 = "",
+};
+
 /// Typed outcome of committing work in progress on a lane branch before route fallback.
 pub const WipCommitResult = union(enum) {
     committed: struct {
@@ -305,12 +382,14 @@ pub const DecodeError = error{
 
 pub const OutcomeTag = enum {
     passed,
+    reviewed,
     blocked,
 };
 
 /// Terminal typed outcome produced by a native workflow.
 pub const Outcome = union(enum) {
     passed: []const u8,
+    reviewed: ReviewOutcome,
     blocked: struct {
         cause: BlockCause,
         detail: []const u8,
@@ -319,6 +398,11 @@ pub const Outcome = union(enum) {
     pub fn deinit(self: *Outcome, gpa: Allocator) void {
         switch (self.*) {
             .passed => |s| gpa.free(s),
+            .reviewed => |rev| {
+                for (rev.blockers) |blocker| gpa.free(blocker);
+                if (rev.blockers.len > 0) gpa.free(rev.blockers);
+                if (rev.summary.len > 0) gpa.free(rev.summary);
+            },
             .blocked => |b| gpa.free(b.detail),
         }
         self.* = undefined;
@@ -330,6 +414,12 @@ pub const Outcome = union(enum) {
             .passed => |summary| std.json.Stringify.valueAlloc(gpa, .{
                 .status = @tagName(OutcomeTag.passed),
                 .summary = summary,
+            }, .{}),
+            .reviewed => |rev| std.json.Stringify.valueAlloc(gpa, .{
+                .status = @tagName(OutcomeTag.reviewed),
+                .verdict = @tagName(rev.verdict),
+                .blockers = rev.blockers,
+                .summary = rev.summary,
             }, .{}),
             .blocked => |b| std.json.Stringify.valueAlloc(gpa, .{
                 .status = @tagName(OutcomeTag.blocked),
@@ -344,6 +434,8 @@ pub const Outcome = union(enum) {
         const Wire = struct {
             status: []const u8 = "",
             summary: []const u8 = "",
+            verdict: []const u8 = "",
+            blockers: []const []const u8 = &.{},
             cause: []const u8 = "",
             detail: []const u8 = "",
         };
@@ -362,6 +454,21 @@ pub const Outcome = union(enum) {
             return error.InvalidOutcome;
         return switch (tag) {
             .passed => .{ .passed = try gpa.dupe(u8, wire.summary) },
+            .reviewed => blk: {
+                const verdict = branch_ledger.Verdict.parse(wire.verdict) catch
+                    return error.InvalidOutcome;
+                const blockers = try dupe_strings(gpa, wire.blockers);
+                errdefer free_strings(gpa, blockers);
+                const summary = if (wire.summary.len > 0)
+                    try gpa.dupe(u8, wire.summary)
+                else
+                    "";
+                break :blk .{ .reviewed = .{
+                    .verdict = verdict,
+                    .blockers = blockers,
+                    .summary = summary,
+                } };
+            },
             .blocked => .{ .blocked = .{
                 .cause = std.meta.stringToEnum(BlockCause, wire.cause) orelse
                     return error.InvalidOutcome,
@@ -370,6 +477,28 @@ pub const Outcome = union(enum) {
         };
     }
 };
+
+/// Duplicates a slice of strings into `gpa`-owned storage.
+pub fn dupe_strings(gpa: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    if (items.len == 0) return &.{};
+    const out = try gpa.alloc([]const u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| gpa.free(s);
+        gpa.free(out);
+    }
+    for (items, 0..) |item, i| {
+        out[i] = try gpa.dupe(u8, item);
+        filled += 1;
+    }
+    return out;
+}
+
+/// Frees a slice of strings returned by `dupe_strings`.
+pub fn free_strings(gpa: Allocator, items: []const []const u8) void {
+    for (items) |item| gpa.free(item);
+    if (items.len > 0) gpa.free(items);
+}
 
 /// Typed result of one replay pass of a native workflow.
 pub const StepResult = union(enum) {
@@ -456,6 +585,22 @@ pub const NativeCallbacks = struct {
         arena: Allocator,
         target: CheckTarget,
     ) runtime.CallbackError!RiskClassification = null,
+    cancel_child: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        id: []const u8,
+        reason: []const u8,
+    ) runtime.CallbackError!void = null,
+    run_verifier: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        req: VerifierRequest,
+    ) runtime.CallbackError!VerifierResult = null,
+    collect_open_decisions: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        target: CheckTarget,
+    ) runtime.CallbackError![]const []const u8 = null,
 
     pub fn from_runtime(
         base: runtime.Callbacks,
@@ -504,6 +649,11 @@ pub const Options = struct {
     group: []const u8 = "",
     rework_max: u32 = DEFAULT_REWORK_MAX,
     turn_budget: u32 = DEFAULT_TURN_BUDGET,
+    review_scopes: []const ReviewScope = &.{},
+    review_tip: []const u8 = "",
+    verifier_command: []const u8 = "",
+    sub_questions: []const []const u8 = &.{},
+    open_decisions: []const []const u8 = &.{},
     now_ms: i64,
     callbacks: NativeCallbacks,
 };
@@ -582,6 +732,12 @@ pub fn step(gpa: Allocator, opts: Options) Allocator.Error!StepResult {
         .plain => runner.run_plain(),
         .solo => runner.run_solo(),
         .lane => native_lane.run(&runner),
+        .review => native_strategies.run_review(&runner),
+        .review_panel => native_strategies.run_review_panel(&runner),
+        .finding => native_strategies.run_finding(&runner),
+        .finding_fan => native_strategies.run_finding_fan(&runner),
+        .design => native_strategies.run_design(&runner),
+        .docs => native_strategies.run_docs(&runner),
     };
 }
 
@@ -1681,6 +1837,10 @@ pub const Runner = struct {
         };
         return switch (tag) {
             .passed => .{ .done = .{ .passed = try r.gpa.dupe(u8, rec.detail) } },
+            .reviewed => .{ .failed = try r.gpa.dupe(
+                u8,
+                "workflow: unexpected reviewed status in check step record",
+            ) },
             .blocked => blk: {
                 const cause = std.meta.stringToEnum(BlockCause, rec.cause) orelse {
                     return .{ .failed = try r.gpa.dupe(

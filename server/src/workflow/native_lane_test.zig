@@ -540,7 +540,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
                         native.BlockCause.missing_red_green,
                         b.cause,
                     ),
-                    .passed => return error.TestUnexpectedResult,
+                    .passed, .reviewed => return error.TestUnexpectedResult,
                 }
             },
             else => return error.TestUnexpectedResult,
@@ -594,7 +594,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
                     native.BlockCause.missing_red_green,
                     b.cause,
                 ),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -652,7 +652,7 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
                     try testing.expect(std.mem.indexOf(u8, summary, "ready") != null);
                     try testing.expect(std.mem.indexOf(u8, summary, "cafe1234") != null);
                 },
-                .blocked => return error.TestUnexpectedResult,
+                .blocked, .reviewed => return error.TestUnexpectedResult,
             }
         },
         else => return error.TestUnexpectedResult,
@@ -716,7 +716,7 @@ test "native workflow: lane code allows explicit not_checked reason when no name
     switch (r2) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expect(std.mem.indexOf(u8, summary, "doc777") != null),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -789,7 +789,7 @@ test "native workflow: lane risky deleted test starts think reviewer and approve
             .passed => |summary| try testing.expect(
                 std.mem.indexOf(u8, summary, "deadbeef01") != null,
             ),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -950,7 +950,7 @@ test "native workflow: lane reviewer changes resumes same worker then re-checks 
     switch (r5) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expect(std.mem.indexOf(u8, summary, "tip_v2") != null),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -1013,7 +1013,7 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
                     native.BlockCause.review_changes_requested,
                     b.cause,
                 ),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1069,7 +1069,7 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
         switch (r3) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(native.BlockCause.review_failed, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1132,7 +1132,7 @@ test "native workflow: lane issues twice and check fail twice rework once then b
                     native.BlockCause.rework_exhausted,
                     b.cause,
                 ),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1198,7 +1198,7 @@ test "native workflow: lane issues twice and check fail twice rework once then b
         switch (r3) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(native.BlockCause.check_failed, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1267,7 +1267,7 @@ test "native workflow: lane issues twice and check fail twice rework once then b
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| try testing.expectEqual(tc.expected, b.cause),
-                .passed => return error.TestUnexpectedResult,
+                .passed, .reviewed => return error.TestUnexpectedResult,
             },
             else => return error.TestUnexpectedResult,
         }
@@ -1403,7 +1403,7 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
             .passed => |summary| try testing.expect(
                 std.mem.indexOf(u8, summary, "steer99") != null,
             ),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -1512,7 +1512,7 @@ test "native workflow: lane work and review support S4 route fallback on quota" 
     switch (r5) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expect(std.mem.indexOf(u8, summary, "fb_tip") != null),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
@@ -1650,7 +1650,7 @@ test "native workflow: lane crash recovery at every checkpoint converges cleanly
             .passed => |summary| try testing.expect(
                 std.mem.indexOf(u8, summary, "crash_v2") != null,
             ),
-            .blocked => return error.TestUnexpectedResult,
+            .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
