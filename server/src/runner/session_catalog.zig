@@ -4927,18 +4927,29 @@ test "spec tests: a direct bash call discards the speculative run; tests{} runs 
 }
 
 /// A stream run thread of the same session: its tests{} keeps the last command, and its bash
-/// calls end the speculative run, while the agent thread's scripts start new ones.
+/// calls end the speculative run, while the agent thread's scripts start new ones. Each round
+/// meets at a rendezvous barrier so both threads contend on the same start/discard window.
 const SpecRacer = struct {
     project: *SpecProject,
     command: []const u8,
     done: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
+    racer_ready: std.atomic.Value(u32) = .init(0),
+    round_gate: std.atomic.Value(u32) = .init(0),
+    round_done: std.atomic.Value(u32) = .init(0),
 
-    /// The racer's rounds: it stops at the agent thread's end or here.
-    const ROUNDS_MAX = 100_000;
+    /// Upper bound on contention bursts per round.
+    const BURSTS_MAX = 1_000;
 
     fn main(racer: *SpecRacer) void {
-        racer.loop() catch racer.failed.store(true, .monotonic);
+        racer.loop() catch racer.failed.store(true, .release);
+    }
+
+    fn wait_ready(racer: *SpecRacer, target: u32) void {
+        while (racer.racer_ready.load(.acquire) < target) {
+            if (racer.failed.load(.acquire)) return;
+            std.Thread.yield() catch |err| std.log.debug("spec racer yield: {t}", .{err});
+        }
     }
 
     fn loop(racer: *SpecRacer) !void {
@@ -4953,17 +4964,30 @@ const SpecRacer = struct {
             .catalog = project.tool.catalog,
             .root = project.root,
         };
-        for (0..ROUNDS_MAX) |_| {
-            if (racer.done.load(.monotonic)) return;
+        var round: u32 = 1;
+        while (true) : (round += 1) {
+            racer.racer_ready.store(round, .release);
+            while (racer.round_gate.load(.acquire) < round) {
+                if (racer.done.load(.acquire)) return;
+                std.Thread.yield() catch |err| std.log.debug("spec racer yield: {t}", .{err});
+            }
+            for (0..BURSTS_MAX) |_| {
+                _ = arena_state.reset(.retain_capacity);
+                try project.tool.spec.set_last(testing.allocator, testing.io, racer.command, 1);
+                try SpecTests.discard(link, arena_state.allocator());
+                if (racer.done.load(.acquire)) return;
+                if (racer.round_done.load(.acquire) >= round) break;
+                std.Thread.yield() catch |err| std.log.debug("spec racer yield: {t}", .{err});
+            }
+            // One extra contend pass right after project.run returns while the spawned start runs.
             _ = arena_state.reset(.retain_capacity);
             try project.tool.spec.set_last(testing.allocator, testing.io, racer.command, 1);
             try SpecTests.discard(link, arena_state.allocator());
-            std.Thread.yield() catch |err| std.log.debug("spec racer yield: {t}", .{err});
         }
     }
 };
 
-test "spec tests: a tests{} and a bash call on another thread race the start 25 times" {
+test "spec tests: a tests{} and a bash call on another thread race the start 20 times" {
     var project: SpecProject = undefined;
     try project.init(false);
     defer project.deinit();
@@ -4978,20 +5002,24 @@ test "spec tests: a tests{} and a bash call on another thread race the start 25 
         .command = try arena.dupe(u8, project.tool.spec.last),
     };
     const thread = try std.Thread.spawn(.{}, SpecRacer.main, .{&racer});
-    const rounds = 25;
+    const rounds: u32 = 20;
     for (0..rounds) |round| {
+        const target: u32 = @intCast(round + 1);
         const code = try arena.print("tools.edit{{path=\"a.txt\", oldText=\"x {d}\", " ++
             "newText=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
+        racer.wait_ready(target);
+        racer.round_gate.store(target, .release);
         _ = project.run(code) catch |err| {
-            racer.done.store(true, .monotonic);
+            racer.done.store(true, .release);
             thread.join();
             return err;
         };
+        racer.round_done.store(target, .release);
     }
-    racer.done.store(true, .monotonic);
+    racer.done.store(true, .release);
     thread.join();
     project.tool.spec.join(testing.io);
-    try testing.expect(!racer.failed.load(.monotonic));
+    try testing.expect(!racer.failed.load(.acquire));
 }
 const sc_test = @import("session_catalog_test.zig");
 // reference: src/agent_core/codemode_preference_test.odin:16

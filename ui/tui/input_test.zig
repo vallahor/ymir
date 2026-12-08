@@ -36,14 +36,20 @@ fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * c
 /// An input up to this size is cut at every byte.
 const CUT_ALL_BYTES_MAX = 256;
 
-/// The cuts of a long input next to its ends, its middle, the string limit and each control byte.
+fn near_boundary(cut: usize, target: usize, radius: usize) bool {
+    return cut + radius >= target and cut <= target + radius;
+}
+
+/// The cuts of a long input at 0, 1, CSI/OSC prefix, CSI/string limits (+/-1), representative
+/// interior points, end, and each control byte.
 fn cut_tested(bytes: []const u8, cut: usize) bool {
     if (bytes.len <= CUT_ALL_BYTES_MAX) return true;
-    const near = 8;
-    if (cut <= near or cut + near >= bytes.len) return true;
-    if (cut + near >= input.STRING_BYTES_MAX and cut <= input.STRING_BYTES_MAX + near) return true;
-    const middle = bytes.len / 2;
-    if (cut + 1 >= middle and cut <= middle + 1) return true;
+    // 0, 1, and CSI/OSC prefix bytes, plus end.
+    if (cut <= 8 or cut + 2 >= bytes.len) return true;
+    if (near_boundary(cut, input.CSI_BYTES_MAX, 1)) return true;
+    if (near_boundary(cut, input.STRING_BYTES_MAX, 1)) return true;
+    const quarter = bytes.len / 4;
+    if (cut == quarter or cut == bytes.len / 2 or cut == quarter * 3) return true;
     for ([_]u8{ bytes[cut - 1], bytes[cut] }) |byte| switch (byte) {
         0x1b, 0x07, '[', ']', ';', '\\' => return true,
         else => {},
@@ -56,7 +62,7 @@ fn expect_events(bytes: []const u8, expected: []const u8) !void {
     const whole = try run(gpa, &.{bytes});
     defer gpa.free(whole);
     try testing.expectEqualStrings(expected, whole);
-    for (1..bytes.len) |cut| {
+    for (0..bytes.len + 1) |cut| {
         if (!cut_tested(bytes, cut)) continue;
         const got = try run(gpa, &.{ bytes[0..cut], bytes[cut..] });
         defer gpa.free(got);

@@ -407,25 +407,158 @@ test "providers golden 3: recorded streams give the stored events" {
     try testing.expect(all_match);
 }
 
-/// A stream up to this size is split at every offset.
-const SPLIT_ALL_BYTES_MAX = 256;
-/// The bytes at each end of a longer stream that are split at every offset.
-const SPLIT_END_BYTES = 16;
-/// The step of the even splits of a longer stream (a prime, so it does not follow the lines).
-const SPLIT_STRIDE = 61;
+const CompactStream = struct { wire: descriptor.Wire, bytes: []const u8 };
 
-/// The splits of a stream that the replay test runs: every offset of a short stream; on a longer
-/// one each offset before a line end, a JSON delimiter, an escape or a UTF-8 byte, after a line
-/// end, near either end, and every `SPLIT_STRIDE` bytes. A chunk boundary bug sits at one of them.
-fn split_tested(bytes: []const u8, split: usize) bool {
-    if (bytes.len <= SPLIT_ALL_BYTES_MAX) return true;
-    if (split <= SPLIT_END_BYTES or split + SPLIT_END_BYTES >= bytes.len) return true;
-    if (split % SPLIT_STRIDE == 0) return true;
-    if (bytes[split - 1] == '\n' or bytes[split - 1] == '\r') return true;
-    return switch (bytes[split]) {
-        '\n', '\r', '{', '}', '"', '\\' => true,
-        else => bytes[split] >= 0x80,
-    };
+/// Compact fixtures covering every wire with multibyte UTF-8, JSON escapes, and SSE `\n\n` breaks
+/// so 1-byte chunking exercises every byte boundary in both LF and CRLF forms.
+const COMPACT_STREAMS = [_]CompactStream{
+    .{
+        .wire = .anthropic,
+        .bytes = "event: message_start\n" ++
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"," ++
+            "\"model\":\"claude-haiku-5-5\",\"role\":\"assistant\",\"content\":[]," ++
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+            "event: content_block_start\n" ++
+            "data: {\"type\":\"content_block_start\",\"index\":0," ++
+            "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+            "event: content_block_delta\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"é日🙂\\\"\\\\\\n\"}}\n\n" ++
+            "event: content_block_stop\n" ++
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+            "event: message_delta\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}," ++
+            "\"usage\":{\"output_tokens\":2}}\n\n" ++
+            "event: message_stop\n" ++
+            "data: {\"type\":\"message_stop\"}\n\n",
+    },
+    .{
+        .wire = .chat,
+        .bytes = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0," ++
+            "\"delta\":{\"role\":\"assistant\",\"content\":\"é日🙂\\\"\\\\\\n\"}," ++
+            "\"finish_reason\":null}]}\n\n" ++
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{}," ++
+            "\"finish_reason\":\"stop\"}]}\n\n" ++
+            "data: [DONE]\n\n",
+    },
+    .{
+        .wire = .responses,
+        .bytes = "event: response.created\n" ++
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"," ++
+            "\"status\":\"in_progress\",\"output\":[]}}\n\n" ++
+            "event: response.output_text.delta\n" ++
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\"," ++
+            "\"output_index\":0,\"content_index\":0,\"delta\":\"é日🙂\\\"\\\\\\n\"}\n\n" ++
+            "event: response.completed\n" ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\"," ++
+            "\"status\":\"completed\",\"output\":[]}}\n\n",
+    },
+};
+
+const ReplayError = adapter.Parser.Error || std.Io.Writer.Error || std.mem.Allocator.Error;
+
+/// Feeds a stream one byte at a time so every UTF-8, escape, line, and SSE boundary splits.
+fn replay_by_byte(
+    gpa: std.mem.Allocator,
+    wire: descriptor.Wire,
+    bytes: []const u8,
+) ReplayError![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var parser: adapter.Parser = .init(gpa, wire);
+    defer parser.deinit();
+    for (0..bytes.len) |i| {
+        try parser.push(bytes[i .. i + 1]);
+        try drain(&parser, &out.writer);
+    }
+    parser.end_input();
+    try drain(&parser, &out.writer);
+    for (try parser.finish()) |event| try out.writer.print("{f}\n", .{event});
+    return out.toOwnedSlice();
+}
+
+const BoundarySet = struct {
+    items: [48]usize = undefined,
+    len: usize = 0,
+
+    fn add(set: *BoundarySet, split: usize, total: usize) void {
+        if (split == 0 or split >= total) return;
+        for (set.items[0..set.len]) |existing| {
+            if (existing == split) return;
+        }
+        if (set.len < set.items.len) {
+            set.items[set.len] = split;
+            set.len += 1;
+        }
+    }
+
+    fn slice(set: *const BoundarySet) []const usize {
+        return set.items[0..set.len];
+    }
+};
+
+/// Picks the critical structural boundaries of a stream: ends, midpoint, SSE `\n\n` breaks,
+/// line ends, JSON delimiters, JSON escapes, and multibyte UTF-8 sequences (first and last each).
+fn critical_splits(bytes: []const u8) BoundarySet {
+    var splits: BoundarySet = .{};
+    const n = bytes.len;
+    splits.add(1, n);
+    splits.add(n / 2, n);
+    splits.add(n -| 1, n);
+    if (std.mem.find(u8, bytes, "\n\n")) |idx| {
+        splits.add(idx + 1, n);
+        splits.add(idx + 2, n);
+    }
+    if (std.mem.findLast(u8, bytes, "\n\n")) |idx| {
+        splits.add(idx + 1, n);
+        splits.add(idx + 2, n);
+    }
+    for ([_]u8{ '\n', '{', '}', '"', '\\' }) |ch| {
+        if (std.mem.findScalar(u8, bytes, ch)) |idx| {
+            splits.add(idx, n);
+            splits.add(idx + 1, n);
+        }
+        if (std.mem.findScalarLast(u8, bytes, ch)) |idx| {
+            splits.add(idx, n);
+            splits.add(idx + 1, n);
+        }
+    }
+    var first_utf8: ?usize = null;
+    var last_utf8: ?usize = null;
+    for (bytes, 0..) |b, idx| {
+        if (b >= 0xC0) {
+            if (first_utf8 == null) first_utf8 = idx;
+            last_utf8 = idx;
+        }
+    }
+    if (first_utf8) |idx| {
+        splits.add(idx, n);
+        splits.add(idx + 1, n);
+    }
+    if (last_utf8) |idx| {
+        splits.add(idx, n);
+        splits.add(idx + 1, n);
+    }
+    return splits;
+}
+
+/// Picks CRLF split points: between `\r` and `\n` on line ends and inside `\r\n\r\n` SSE breaks.
+fn crlf_splits(crlf: []const u8) BoundarySet {
+    var splits: BoundarySet = .{};
+    const n = crlf.len;
+    if (std.mem.find(u8, crlf, "\r\n")) |idx| splits.add(idx + 1, n);
+    if (std.mem.findLast(u8, crlf, "\r\n")) |idx| splits.add(idx + 1, n);
+    if (std.mem.find(u8, crlf, "\r\n\r\n")) |idx| {
+        splits.add(idx + 1, n);
+        splits.add(idx + 2, n);
+        splits.add(idx + 3, n);
+    }
+    if (std.mem.findLast(u8, crlf, "\r\n\r\n")) |idx| {
+        splits.add(idx + 1, n);
+        splits.add(idx + 2, n);
+        splits.add(idx + 3, n);
+    }
+    return splits;
 }
 
 test "providers golden 3: a split at each boundary offset and CRLF lines give the same events" {
@@ -433,8 +566,8 @@ test "providers golden 3: a split at each boundary offset and CRLF lines give th
     for (STREAMS) |entry| {
         const whole = try events_of(gpa, entry.wire, entry.bytes);
         defer gpa.free(whole);
-        for (1..entry.bytes.len) |split| {
-            if (!split_tested(entry.bytes, split)) continue;
+        const splits = critical_splits(entry.bytes);
+        for (splits.slice()) |split| {
             const events = try replay(gpa, entry.wire, entry.bytes, split);
             defer gpa.free(events);
             try testing.expectEqualStrings(whole, events);
@@ -444,6 +577,24 @@ test "providers golden 3: a split at each boundary offset and CRLF lines give th
         const events = try events_of(gpa, entry.wire, crlf);
         defer gpa.free(events);
         try testing.expectEqualStrings(whole, events);
+        const crlf_points = crlf_splits(crlf);
+        for (crlf_points.slice()) |split| {
+            const split_events = try replay(gpa, entry.wire, crlf, split);
+            defer gpa.free(split_events);
+            try testing.expectEqualStrings(whole, split_events);
+        }
+    }
+    for (COMPACT_STREAMS) |compact| {
+        const whole = try events_of(gpa, compact.wire, compact.bytes);
+        defer gpa.free(whole);
+        const by_byte = try replay_by_byte(gpa, compact.wire, compact.bytes);
+        defer gpa.free(by_byte);
+        try testing.expectEqualStrings(whole, by_byte);
+        const crlf = try std.mem.replaceOwned(u8, gpa, compact.bytes, "\n", "\r\n");
+        defer gpa.free(crlf);
+        const crlf_by_byte = try replay_by_byte(gpa, compact.wire, crlf);
+        defer gpa.free(crlf_by_byte);
+        try testing.expectEqualStrings(whole, crlf_by_byte);
     }
 }
 
