@@ -3674,3 +3674,215 @@ test "link: switching subagent tabs or active session clears stale failure notic
     try app.leave_session();
     try testing.expectEqualStrings("", app.composer.notice());
 }
+
+test "link: 1-shot subscribe snapshot applies model, settings, and stats without session/read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "snapshot-1shot-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe", .@"session/read",   .@"settings/read",
+        .@"model/list",        .@"subagents/list",
+    }) |method| client.served.insert(method);
+
+    // Single subscribe reply carries settings (model, mode, thinking) + stats (with tree_cost).
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":3,\"snapshot\":{" ++
+            "\"snapshot_seq\":3,\"session\":{\"id\":\"s_1\",\"title\":\"Fast open\"," ++
+            "\"status\":\"idle\",\"last_seq\":3}," ++
+            "\"settings\":[" ++
+            "{\"key\":\"model\",\"value\":\"anthropic/claude-opus-4-7\",\"scope\":\"session\"}," ++
+            "{\"key\":\"mode\",\"value\":\"auto\",\"scope\":\"session\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"high\",\"scope\":\"session\"}]," ++
+            "\"stats\":{\"tokens\":155,\"input\":100,\"output\":40," ++
+            "\"cache_read\":10,\"cache_write\":5,\"cost\":0.30,\"context_window\":200000," ++
+            "\"cost_accounting\":{\"reported\":0.30,\"estimated\":0,\"known\":1," ++
+            "\"estimates\":0,\"unknown\":0,\"input_usd\":0,\"output_usd\":0," ++
+            "\"cache_read_usd\":0,\"cache_write_usd\":0}," ++
+            "\"tree_cost\":{\"main\":0.30,\"subagents\":0.45,\"total\":0.75,\"unknown\":0}}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"workers\":[]}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    // open_sidebar applies settings and stats immediately on frame 1!
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_1");
+    try testing.expectEqualStrings("anthropic/claude-opus-4-7", app.status.model());
+    try testing.expectEqual(@as(?u8, 2), app.status.current[@import("status.zig").MODE_SETTING]);
+    try testing.expectEqual(@as(i64, 100), app.status.input);
+    try testing.expectEqual(@as(i64, 40), app.status.output);
+    try testing.expectEqual(@as(i64, 200_000), app.status.context_window);
+    try testing.expectApproxEqAbs(@as(f64, 0.30), app.status.cost.?, 1e-6);
+
+    // Next frame finishes open with catalog and subagents/list only.
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (client.catalog_wait_ms() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expect(app.open_details == null);
+
+    client.close_link();
+    var rbuf: [2048]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const l1 = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+    const l2 = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+    const l3 = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, l1, "\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, l2, "\"model/list\"") != null);
+    try testing.expect(std.mem.find(u8, l3, "\"subagents/list\"") != null);
+    try testing.expectEqual(@as(?[]u8, null), try reader.interface.takeDelimiter('\n'));
+}
+
+test "link: poll_subagent_diffs dispatches non-blockingly and completes in read_connected" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "async-subagent-diff",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    app.wall_ms = 1_800_000_000_000;
+    try app.workers.update(.{ .session = "w_async", .state = "running" });
+
+    // Peer has not written a reply yet: poll_subagent_diffs returns without blocking.
+    try link.poll_subagent_diffs(&app, &client, arena.allocator());
+    try testing.expect(client.has_async(.subagent_diff));
+    try testing.expect(app.subagent_diff.shown("w_async", false) == null);
+
+    // Verify request was sent with stats_only = true.
+    var rbuf: [512]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req_line = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, req_line, "\"vcs/diff\"") != null);
+    try testing.expect(std.mem.find(u8, req_line, "\"stats_only\":true") != null);
+
+    // Calling poll_subagent_diffs again while in flight does not send a duplicate request.
+    try link.poll_subagent_diffs(&app, &client, arena.allocator());
+    try testing.expect(client.has_async(.subagent_diff));
+
+    // Now the peer replies; read_connected drains the completed async reply and updates counts.
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"diff\":\"\",\"files\":[" ++
+            "{\"path\":\"x.zig\",\"status\":\"modified\",\"added\":12,\"deleted\":4}]}}\n",
+    );
+    var updated = false;
+    for (0..50) |_| {
+        if (try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" })) {
+            updated = true;
+            break;
+        }
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(updated);
+    try testing.expect(!client.has_async(.subagent_diff));
+    const shown = app.subagent_diff.shown("w_async", false) orelse return error.TestExpectedCounts;
+    try testing.expectEqual(@as(u32, 12), shown.added);
+    try testing.expectEqual(@as(u32, 4), shown.deleted);
+}
+
+test "link: finish_open dispatches secondary hydration asynchronously and completes out-of-order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "async-finish-open",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe", .@"session/read",   .@"settings/read",
+        .@"model/list",        .@"subagents/list",
+    }) |method| client.served.insert(method);
+
+    // Older-style snapshot without settings/stats: finish_open must dispatch session/read,
+    // settings/read, and subagents/list asynchronously without blocking for their replies.
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_old\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_old");
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (client.catalog_wait_ms() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+
+    // finish_open returns immediately without waiting for ids 3, 4, 5!
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expect(app.open_details == null);
+    try testing.expect(client.has_async(.session_read));
+    try testing.expect(client.has_async(.settings_read));
+    try testing.expect(client.has_async(.subagents_list));
+
+    // Now peer replies OUT OF ORDER: subagents/list (5), settings/read (4), session/read (3).
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"workers\":[" ++
+            "{\"session\":\"w_9\",\"state\":\"done\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"settings\":[" ++
+            "{\"key\":\"mode\",\"value\":\"full\",\"scope\":\"session\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"session\":{" ++
+            "\"id\":\"s_old\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"settings\":[{\"key\":\"model\",\"value\":\"openai-chatgpt/gpt-5\"," ++
+            "\"scope\":\"session\"}],\"stats\":{\"tokens\":99,\"input\":70," ++
+            "\"output\":29,\"cost\":0.05,\"context_window\":128000}}}\n",
+    );
+
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (!client.has_async(.session_read) and
+            !client.has_async(.settings_read) and
+            !client.has_async(.subagents_list)) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(!client.has_async(.session_read));
+    try testing.expect(!client.has_async(.settings_read));
+    try testing.expect(!client.has_async(.subagents_list));
+    try testing.expectEqualStrings("openai-chatgpt/gpt-5", app.status.model());
+    try testing.expectEqual(@as(?u8, 3), app.status.current[@import("status.zig").MODE_SETTING]);
+    try testing.expectEqual(@as(i64, 70), app.status.input);
+    try testing.expectEqual(@as(i64, 29), app.status.output);
+    try testing.expectEqual(@as(i64, 128_000), app.status.context_window);
+    try testing.expect(app.workers.find("w_9") != null);
+}

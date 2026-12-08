@@ -99,6 +99,7 @@ pub fn deinit(connection: *HostConnection) void {
 pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u32 {
     if (connection.future != null) return POLL_MS;
     if (app.host_status.state == .retrying) return @intCast(connection.retry_at_ms -| now);
+    if (online(app)) return connection.client.async_wait_ms();
     return null;
 }
 
