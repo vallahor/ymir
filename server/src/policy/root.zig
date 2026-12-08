@@ -35,6 +35,7 @@ test {
     _ = bash;
     _ = inline_code;
     _ = check;
+    _ = @import("check_test.zig");
     _ = prerun;
     _ = section;
     _ = PolicyGate;
