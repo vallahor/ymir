@@ -321,7 +321,7 @@ const ymir = [_]Object{
         "\tPRIMARY KEY(provider,model,kind,source_url),\n" ++
         "\tCHECK((kind='manual' AND source_url='') OR (kind='fetched' AND source_url!='')))" },
     .{ .name = "usage_ledger", .sql = "CREATE TABLE usage_ledger (\n" ++
-        "\tid INTEGER PRIMARY KEY AUTOINCREMENT,\n" ++
+        "\tid INTEGER PRIMARY KEY,\n" ++
         "\tts_ms INTEGER NOT NULL,\n" ++
         "\tproject_id TEXT NOT NULL DEFAULT '',\n" ++
         "\tproject_path TEXT NOT NULL DEFAULT '',\n" ++
@@ -331,15 +331,16 @@ const ymir = [_]Object{
         "\tprovider TEXT NOT NULL,\n" ++
         "\tmodel TEXT NOT NULL,\n" ++
         "\trate_model TEXT NOT NULL DEFAULT '',\n" ++
-        "\tkind TEXT NOT NULL,\n" ++
-        "\tspeed TEXT NOT NULL DEFAULT 'standard',\n" ++
-        "\tmodel_calls INTEGER NOT NULL DEFAULT 1,\n" ++
-        "\tinput_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
-        "\tcache_read_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
-        "\tcache_write_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
-        "\tcache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
-        "\toutput_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
-        "\treasoning_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\tkind TEXT NOT NULL CHECK(kind IN ('conversation','summary','keepwarm','tool')),\n" ++
+        "\tspeed TEXT NOT NULL DEFAULT 'standard' " ++
+        "CHECK(speed IN ('standard','fast','ultrafast')),\n" ++
+        "\tmodel_calls INTEGER NOT NULL DEFAULT 1 CHECK(model_calls >= 0),\n" ++
+        "\tinput_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens >= 0),\n" ++
+        "\tcache_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_read_tokens >= 0),\n" ++
+        "\tcache_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_tokens >= 0),\n" ++
+        "\tcache_write_1h_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_1h_tokens >= 0),\n" ++
+        "\toutput_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens >= 0),\n" ++
+        "\treasoning_tokens INTEGER NOT NULL DEFAULT 0 CHECK(reasoning_tokens >= 0),\n" ++
         "\treported_cost_usd REAL,\n" ++
         "\tdedupe_key TEXT\n" ++
         ")" },
@@ -358,7 +359,7 @@ const ymir = [_]Object{
 };
 
 /// Objects added when migrating `ymir.db` from version 4 to version 5.
-pub const ymir_v5: []const Object = ymir[6..];
+pub const ymir_v5: []const Object = ymir[6..13];
 
 const planner = [_]Object{
     .{ .name = "plan", .sql =

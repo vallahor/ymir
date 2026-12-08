@@ -449,7 +449,7 @@ test "spend prices: freshness TTL, prune_stale keeps manual rows, and 128k tier 
         \\  "output_cost_per_token_above_200k_tokens": 0.000012
         \\}}
     ;
-    const parsed = try prices.parse_litellm(arena, sample_128k, 1_000);
+    const parsed = try prices.parse_secondary_catalog(arena, sample_128k, 1_000);
     try testing.expectEqual(@as(usize, 1), parsed.rows.len);
     const bd_150k = try prices.breakdown_of(arena, parsed.rows[0].snapshot, .{
         .tokens = .{ .input = 150_000, .output = 10_000 },
@@ -460,7 +460,7 @@ test "spend prices: freshness TTL, prune_stale keeps manual rows, and 128k tier 
     });
     try testing.expectApproxEqAbs(@as(f64, 0.75 + 0.12), bd_250k.total, 1e-9);
 
-    try prices.replace_fetched(db, arena, prices.LITELLM_SOURCE_URL, parsed.rows, null);
+    try prices.replace_fetched(db, arena, prices.SECONDARY_SOURCE_URL, parsed.rows, null);
     try prices.put_manual(db, testing.allocator, .{
         .provider = "prov",
         .model = "manual-m",
@@ -469,10 +469,12 @@ test "spend prices: freshness TTL, prune_stale keeps manual rows, and 128k tier 
         .fetched_at = 0,
         .snapshot = "{\"rates\":{\"input\":5,\"output\":10}}",
     });
-    try testing.expect(!(try prices.needs_refresh(db, prices.LITELLM_SOURCE_URL, 1_000 + HOUR_MS)));
+    try testing.expect(
+        !(try prices.needs_refresh(db, prices.SECONDARY_SOURCE_URL, 1_000 + HOUR_MS)),
+    );
     try testing.expect(try prices.needs_refresh(
         db,
-        prices.LITELLM_SOURCE_URL,
+        prices.SECONDARY_SOURCE_URL,
         1_000 + prices.REFRESH_TTL_MS,
     ));
     const pruned = try prices.prune_stale(db, 1_000 + prices.STALE_TTL_MS + 1);
@@ -482,4 +484,67 @@ test "spend prices: freshness TTL, prune_stale keeps manual rows, and 128k tier 
         try prices.get(db, arena, "prov", "tiered-m"),
     );
     try testing.expect((try prices.get(db, arena, "prov", "manual-m")) != null);
+}
+
+test "spend usage_summary: empty project or session scope ID returns empty summary" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+    // Insert unattributed row (empty project_id, session_id, root_session_id) and attributed row.
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 100_000, .output = 10_000 },
+    });
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .project_id = "proj-a",
+        .session_id = "sess-a",
+        .root_session_id = "sess-a",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 50_000, .output = 5_000 },
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const empty_proj = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .project = "" },
+        .window = .all,
+        .now_ms = BASE_TS + HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 0), empty_proj.totals.records);
+    try testing.expectEqual(@as(usize, 0), empty_proj.rows.len);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), empty_proj.cost.total, 1e-9);
+
+    const empty_sess = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .session = .{ .session_id = "", .include_subagents = false } },
+        .window = .all,
+        .now_ms = BASE_TS + HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 0), empty_sess.totals.records);
+    try testing.expectEqual(@as(usize, 0), empty_sess.rows.len);
+
+    const empty_sess_sub = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .session = .{ .session_id = "", .include_subagents = true } },
+        .window = .all,
+        .now_ms = BASE_TS + HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 0), empty_sess_sub.totals.records);
+    try testing.expectEqual(@as(usize, 0), empty_sess_sub.rows.len);
+
+    // Global scope still includes both the unattributed and attributed rows.
+    const global = try summary.summarize(db, arena, pricer, .{
+        .scope = .global,
+        .window = .all,
+        .now_ms = BASE_TS + HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 2), global.totals.records);
 }

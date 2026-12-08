@@ -21,13 +21,15 @@ const Db = sqlite.Db;
 /// The public price list: provider map, each with a `models` map, each with a `cost` object.
 pub const SOURCE_URL = "https://models.dev/api.json";
 /// The secondary flat per-token public price catalog.
-pub const LITELLM_SOURCE_URL =
+pub const SECONDARY_SOURCE_URL =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/" ++
     "model_prices_and_context_window.json";
 /// Freshness window for fetched price catalogs (24 hours).
 pub const REFRESH_TTL_MS: i64 = 24 * 3600 * 1000;
 /// Retention window for stale cached price rows (15 days).
 pub const STALE_TTL_MS: i64 = 15 * 24 * 3600 * 1000;
+/// Maximum accepted rate in USD per million tokens; guards against remote catalog overflow.
+pub const MAX_RATE_PER_MILLION: f64 = 1_000_000.0;
 /// The most priced models one refresh keeps.
 pub const ROWS_MAX: u32 = 50_000;
 /// The most tiers of one price.
@@ -164,7 +166,7 @@ pub fn refresh(db: Db, arena: Allocator, source: Source, now_ms: i64) Error!?[]c
     return outcome.failure;
 }
 
-/// Refreshes `SOURCE_URL` and `LITELLM_SOURCE_URL` independently. Any fetch, parse, or
+/// Refreshes `SOURCE_URL` and `SECONDARY_SOURCE_URL` independently. Any fetch, parse, or
 /// validation failure on one source leaves its cached rows intact; manual rows always stay.
 pub fn refresh_all(db: Db, arena: Allocator, source: Source, now_ms: i64) Error!RefreshReport {
     return .{
@@ -173,8 +175,8 @@ pub fn refresh_all(db: Db, arena: Allocator, source: Source, now_ms: i64) Error!
             db,
             arena,
             source,
-            LITELLM_SOURCE_URL,
-            parse_litellm,
+            SECONDARY_SOURCE_URL,
+            parse_secondary_catalog,
             now_ms,
         ),
     };
@@ -286,7 +288,7 @@ pub fn parse(arena: Allocator, text: []const u8, fetched_at: i64) Allocator.Erro
     return .{ .rows = rows.items };
 }
 
-const LitellmTierSpec = struct {
+const SecondaryTierSpec = struct {
     above_tokens: i64,
     input_key: []const u8,
     output_key: []const u8,
@@ -295,7 +297,7 @@ const LitellmTierSpec = struct {
     cache_write_1h_key: []const u8,
 };
 
-const LITELLM_TIERS = [_]LitellmTierSpec{
+const SECONDARY_TIERS = [_]SecondaryTierSpec{
     .{
         .above_tokens = 128_000,
         .input_key = "input_cost_per_token_above_128k_tokens",
@@ -330,7 +332,11 @@ const ParsedRates = struct {
 
 /// Reads the secondary flat per-token JSON price catalog, converting per-token USD rates to
 /// USD-per-million-tokens snapshots. Malformed, non-finite, or unpriced entries are skipped.
-pub fn parse_litellm(arena: Allocator, text: []const u8, fetched_at: i64) Allocator.Error!Parsed {
+pub fn parse_secondary_catalog(
+    arena: Allocator,
+    text: []const u8,
+    fetched_at: i64,
+) Allocator.Error!Parsed {
     if (text.len > RESPONSE_BYTES_MAX) return .{ .failure = "the price list is too large" };
     if (fetched_at <= 0) return .{ .failure = "the price list time is invalid" };
     const root = std.json.parseFromSliceLeaky(
@@ -350,8 +356,8 @@ pub fn parse_litellm(arena: Allocator, text: []const u8, fetched_at: i64) Alloca
     while (entries.next()) |entry| {
         if (entry.value_ptr.* != .object) continue;
         const obj = entry.value_ptr.*;
-        const identity = litellm_identity(entry.key_ptr.*, obj) orelse continue;
-        const snapshot = (try litellm_snapshot_of(arena, obj)) orelse continue;
+        const identity = secondary_identity(entry.key_ptr.*, obj) orelse continue;
+        const snapshot = (try secondary_snapshot_of(arena, obj)) orelse continue;
         const dedupe_key = try std.mem.concat(
             arena,
             u8,
@@ -364,7 +370,7 @@ pub fn parse_litellm(arena: Allocator, text: []const u8, fetched_at: i64) Alloca
             .provider = identity.provider,
             .model = identity.model,
             .kind = .fetched,
-            .source_url = LITELLM_SOURCE_URL,
+            .source_url = SECONDARY_SOURCE_URL,
             .fetched_at = fetched_at,
             .snapshot = snapshot,
         });
@@ -378,7 +384,7 @@ const ModelIdentity = struct {
     model: []const u8,
 };
 
-fn litellm_identity(raw_key: []const u8, obj: std.json.Value) ?ModelIdentity {
+fn secondary_identity(raw_key: []const u8, obj: std.json.Value) ?ModelIdentity {
     const trimmed = std.mem.trim(u8, raw_key, " \t\r\n");
     if (!identity_valid(trimmed)) return null;
     const declared_provider: []const u8 = if (member(obj, "litellm_provider")) |v|
@@ -427,11 +433,28 @@ fn per_million_opt(obj: std.json.Value, name: []const u8) RateRead {
     if (value == .null) return .absent;
     const per_token = number_of(value) orelse return .invalid;
     const scaled = per_token * 1_000_000.0;
-    if (!std.math.isFinite(scaled) or scaled < 0.0) return .invalid;
+    if (!std.math.isFinite(scaled) or scaled < 0.0 or scaled > MAX_RATE_PER_MILLION) {
+        return .invalid;
+    }
     return .{ .ok = scaled };
 }
 
-fn litellm_snapshot_of(arena: Allocator, obj: std.json.Value) Allocator.Error!?[]const u8 {
+fn inherit_tier_cache(
+    explicit: ?f64,
+    base_cache: ?f64,
+    base_input: f64,
+    tier_input: f64,
+) ??f64 {
+    if (explicit) |v| return v;
+    const bc = base_cache orelse return @as(?f64, null);
+    const inherited = if (base_input > 0.0) bc * (tier_input / base_input) else bc;
+    if (!std.math.isFinite(inherited) or inherited < 0.0 or inherited > MAX_RATE_PER_MILLION) {
+        return null;
+    }
+    return inherited;
+}
+
+fn secondary_snapshot_of(arena: Allocator, obj: std.json.Value) Allocator.Error!?[]const u8 {
     const input = switch (per_million_opt(obj, "input_cost_per_token")) {
         .ok => |v| v,
         .absent, .invalid => return null,
@@ -455,9 +478,9 @@ fn litellm_snapshot_of(arena: Allocator, obj: std.json.Value) Allocator.Error!?[
         .cache_write_1h = cache_write_1h,
     };
 
-    var tiers: [LITELLM_TIERS.len]ParsedTier = undefined;
+    var tiers: [SECONDARY_TIERS.len]ParsedTier = undefined;
     var tier_count: usize = 0;
-    for (LITELLM_TIERS) |spec| {
+    for (SECONDARY_TIERS) |spec| {
         const ti = per_million_opt(obj, spec.input_key);
         const to = per_million_opt(obj, spec.output_key);
         const tcr = per_million_opt(obj, spec.cache_read_key);
@@ -473,14 +496,34 @@ fn litellm_snapshot_of(arena: Allocator, obj: std.json.Value) Allocator.Error!?[
         {
             continue;
         }
+        const tier_input = rate_or(ti, base.input);
+        const tier_output = rate_or(to, base.output);
+        const tier_cache_read = inherit_tier_cache(
+            opt_rate(tcr).?,
+            base.cache_read,
+            base.input,
+            tier_input,
+        ) orelse return null;
+        const tier_cache_write = inherit_tier_cache(
+            opt_rate(tcw).?,
+            base.cache_write,
+            base.input,
+            tier_input,
+        ) orelse return null;
+        const tier_cache_write_1h = inherit_tier_cache(
+            opt_rate(tcw1h).?,
+            base.cache_write_1h,
+            base.input,
+            tier_input,
+        ) orelse return null;
         tiers[tier_count] = .{
             .above_tokens = spec.above_tokens,
             .rates = .{
-                .input = rate_or(ti, base.input),
-                .output = rate_or(to, base.output),
-                .cache_read = opt_rate(tcr).?,
-                .cache_write = opt_rate(tcw).?,
-                .cache_write_1h = opt_rate(tcw1h).?,
+                .input = tier_input,
+                .output = tier_output,
+                .cache_read = tier_cache_read,
+                .cache_write = tier_cache_write,
+                .cache_write_1h = tier_cache_write_1h,
             },
         };
         tier_count += 1;
@@ -488,7 +531,7 @@ fn litellm_snapshot_of(arena: Allocator, obj: std.json.Value) Allocator.Error!?[
 
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_litellm_snapshot(w, base, tiers[0..tier_count]) catch return error.OutOfMemory;
+    write_secondary_snapshot(w, base, tiers[0..tier_count]) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -497,7 +540,7 @@ const ParsedTier = struct {
     rates: ParsedRates,
 };
 
-fn write_litellm_snapshot(
+fn write_secondary_snapshot(
     w: *std.Io.Writer,
     base: ParsedRates,
     tiers: []const ParsedTier,
@@ -562,7 +605,7 @@ fn number_of(value: std.json.Value) ?f64 {
         .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
         else => return null,
     };
-    if (!std.math.isFinite(n) or n < 0) return null;
+    if (!std.math.isFinite(n) or n < 0 or n > MAX_RATE_PER_MILLION) return null;
     return n;
 }
 
@@ -1069,15 +1112,27 @@ pub const DbPricer = struct {
         add_candidate(&candidates, &count, model);
         add_candidate(&candidates, &count, strip_rate_suffixes(model));
         add_candidate(&candidates, &count, normalize_rate_key(model));
-        if (lookup_for_provider(db, arena, provider, candidates[0..count])) |found| {
-            return found;
-        }
+        var providers: [2][]const u8 = undefined;
+        var provider_count: usize = 1;
+        providers[0] = provider;
         if (fallback_provider(provider)) |alternative| {
-            if (lookup_for_provider(db, arena, alternative, candidates[0..count])) |found| {
-                return found;
+            if (!std.mem.eql(u8, alternative, provider)) {
+                providers[1] = alternative;
+                provider_count = 2;
             }
         }
-        return null;
+        // A manual override on any candidate key beats fetched rows on earlier keys.
+        var first_fetched: ?Price = null;
+        for (providers[0..provider_count]) |prov| {
+            for (candidates[0..count]) |key| {
+                const found = read(db, arena, prov, key) orelse return null;
+                if (found) |price| {
+                    if (price.kind == .manual) return price;
+                    if (first_fetched == null) first_fetched = price;
+                }
+            }
+        }
+        return first_fetched;
     }
 
     fn add_candidate(candidates: *[6][]const u8, count: *usize, key: []const u8) void {
@@ -1087,19 +1142,6 @@ pub const DbPricer = struct {
         }
         candidates[count.*] = key;
         count.* += 1;
-    }
-
-    fn lookup_for_provider(
-        db: Db,
-        arena: Allocator,
-        provider: []const u8,
-        keys: []const []const u8,
-    ) ?Price {
-        for (keys) |key| {
-            const found = read(db, arena, provider, key) orelse return null;
-            if (found) |price| return price;
-        }
-        return null;
     }
 
     /// The row of `provider` and `model` (null inside: no row); null when the read failed.
@@ -1151,7 +1193,7 @@ pub fn cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator
         const rate = number_of(member(rates, name) orelse return null) orelse return null;
         total += rate * @as(f64, @floatFromInt(count)) / 1_000_000.0;
     }
-    assert(std.math.isFinite(total));
+    if (!std.math.isFinite(total)) return null;
     return total;
 }
 
@@ -1262,17 +1304,32 @@ pub fn breakdown_of(
     else
         0.0;
     const rate_sum = input_cost + cache_read_cost + cache_write_cost + output_cost;
-    assert(std.math.isFinite(rate_sum));
+    if (!std.math.isFinite(input_cost) or !std.math.isFinite(output_cost) or
+        !std.math.isFinite(cache_read_cost) or !std.math.isFinite(cache_write_cost) or
+        !std.math.isFinite(cache_savings) or !std.math.isFinite(rate_sum))
+    {
+        return fallback_breakdown(reported);
+    }
 
     if (reported) |rep| {
         if (rate_sum > 0.0) {
             const scale = rep / rate_sum;
+            const scaled_input = input_cost * scale;
+            const scaled_cache_read = cache_read_cost * scale;
+            const scaled_cache_write = cache_write_cost * scale;
+            const scaled_output = output_cost * scale;
+            if (!std.math.isFinite(scale) or !std.math.isFinite(scaled_input) or
+                !std.math.isFinite(scaled_cache_read) or !std.math.isFinite(scaled_cache_write) or
+                !std.math.isFinite(scaled_output))
+            {
+                return fallback_breakdown(reported);
+            }
             return .{
                 .total = rep,
-                .input = input_cost * scale,
-                .cache_read = cache_read_cost * scale,
-                .cache_write = cache_write_cost * scale,
-                .output = output_cost * scale,
+                .input = scaled_input,
+                .cache_read = scaled_cache_read,
+                .cache_write = scaled_cache_write,
+                .output = scaled_output,
                 .other = 0.0,
                 .cache_savings = cache_savings,
                 .speed_premium = 0.0,
@@ -1836,7 +1893,7 @@ test "spend prices: an invalid, repeated or cancelled set keeps the last rows" {
     try expect_price(initial, rows[0]);
 }
 
-const LITELLM_SAMPLE =
+const SECONDARY_SAMPLE =
     \\{
     \\  "sample_spec": {"input_cost_per_token": "docs"},
     \\  "acme/model-a": {
@@ -1851,20 +1908,21 @@ const LITELLM_SAMPLE =
     \\    "cache_read_input_token_cost_above_200k_tokens": 0.0000006
     \\  },
     \\  "beta/bad-neg": {"input_cost_per_token": -0.001, "output_cost_per_token": 0.002},
-    \\  "beta/bad-str": {"input_cost_per_token": "NaN", "output_cost_per_token": 0.002}
+    \\  "beta/bad-str": {"input_cost_per_token": "NaN", "output_cost_per_token": 0.002},
+    \\  "beta/bad-huge": {"input_cost_per_token": 1e300, "output_cost_per_token": 0.002}
     \\}
 ;
 
-test "spend prices: parse_litellm converts per-token rates, 1h cache, tiers and skips malformed" {
+test "spend prices: parse_secondary_catalog converts rates, 1h cache, tiers and skips bad rows" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const parsed = try parse_litellm(a, LITELLM_SAMPLE, 5_000);
+    const parsed = try parse_secondary_catalog(a, SECONDARY_SAMPLE, 5_000);
     try testing.expectEqual(@as(usize, 1), parsed.rows.len);
     const row = parsed.rows[0];
     try testing.expectEqualStrings("acme", row.provider);
     try testing.expectEqualStrings("model-a", row.model);
-    try testing.expectEqualStrings(LITELLM_SOURCE_URL, row.source_url);
+    try testing.expectEqualStrings(SECONDARY_SOURCE_URL, row.source_url);
     const bd_base = try breakdown_of(a, row.snapshot, .{
         .tokens = .{
             .input = 100_000,
@@ -1956,7 +2014,7 @@ test "spend prices: manual override helpers, normalization and refresh_all stale
         }
     };
 
-    var both_ok: MultiSource = .{ .primary = LIST, .secondary = LITELLM_SAMPLE };
+    var both_ok: MultiSource = .{ .primary = LIST, .secondary = SECONDARY_SAMPLE };
     const rep1 = try refresh_all(db, a, both_ok.src(), 10_000);
     try testing.expect(rep1.primary.failure == null and rep1.secondary.failure == null);
     try testing.expectEqual(@as(u32, 1), rep1.secondary.rows_written);
@@ -1992,4 +2050,153 @@ test "spend prices: manual override helpers, normalization and refresh_all stale
     });
     try testing.expectEqual(CostSource.model_priced, bd.source);
     try testing.expectApproxEqAbs(@as(f64, 0.3), bd.total, 1e-9);
+}
+
+test "spend prices: remote rate upper bound and breakdown finite guards prevent overflow crashes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Primary parser rejects rates above MAX_RATE_PER_MILLION.
+    const huge_primary =
+        \\{"acme":{"models":{"m":{"cost":{"input":1e300,"output":1}}}}}
+    ;
+    try testing.expect((try parse(a, huge_primary, 1_000)) == .failure);
+
+    // Secondary parser rejects entries whose per-million rate exceeds MAX_RATE_PER_MILLION.
+    const huge_secondary =
+        \\{"acme/m":{"input_cost_per_token":2.0,"output_cost_per_token":0.001}}
+    ;
+    try testing.expect((try parse_secondary_catalog(a, huge_secondary, 1_000)) == .failure);
+
+    // breakdown_of never panics on huge rates in a snapshot; falls back cleanly.
+    const huge_snap = "{\"rates\":{\"input\":1e300,\"output\":1e300}}";
+    const bd_unpriced = try breakdown_of(a, huge_snap, .{
+        .tokens = .{ .input = 1_000_000_000, .output = 1_000_000_000 },
+    });
+    try testing.expectEqual(CostSource.unpriced, bd_unpriced.source);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), bd_unpriced.total, 1e-9);
+
+    const bd_reported = try breakdown_of(a, huge_snap, .{
+        .tokens = .{ .input = 1_000_000_000, .output = 1_000_000_000 },
+        .reported_cost_usd = 2.5,
+    });
+    try testing.expectEqual(CostSource.provider_reported, bd_reported.source);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), bd_reported.total, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), bd_reported.other, 1e-9);
+
+    // Reconciliation scale overflow (tiny subnormal rate + huge reported cost) falls back safely.
+    const tiny_snap = "{\"rates\":{\"input\":1e-320,\"output\":0}}";
+    const bd_scale_ovf = try breakdown_of(a, tiny_snap, .{
+        .tokens = .{ .input = 1, .output = 0 },
+        .reported_cost_usd = 1e100,
+    });
+    try testing.expectEqual(CostSource.provider_reported, bd_scale_ovf.source);
+    try testing.expect(std.math.isFinite(bd_scale_ovf.total));
+    try testing.expect(std.math.isFinite(bd_scale_ovf.input));
+    try testing.expectApproxEqAbs(@as(f64, 1e100), bd_scale_ovf.other, 1e90);
+}
+
+test "spend prices: manual override on normalized or fallback key beats fetched row on raw key" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    // Fetched row exists on the exact raw key ("acme/m:thinking").
+    try replace_fetched(db, testing.allocator, CATALOG, &.{
+        .{
+            .provider = "openai-chatgpt",
+            .model = "acme/m:thinking",
+            .kind = .fetched,
+            .source_url = CATALOG,
+            .fetched_at = 100,
+            .snapshot = "{\"rates\":{\"input\":10,\"output\":20}}",
+        },
+        .{
+            .provider = "acme",
+            .model = "acme/m:thinking",
+            .kind = .fetched,
+            .source_url = CATALOG,
+            .fetched_at = 100,
+            .snapshot = "{\"rates\":{\"input\":10,\"output\":20}}",
+        },
+    }, null);
+
+    // Manual override on the normalized bare model key ("m") beats the fetched raw key.
+    try put_manual(db, testing.allocator, .{
+        .provider = "acme",
+        .model = "m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":2,\"output\":4}}",
+    });
+    // Manual override on the fallback provider ("openai") + normalized key beats primary fetched.
+    try put_manual(db, testing.allocator, .{
+        .provider = "openai",
+        .model = "m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":1,\"output\":3}}",
+    });
+
+    var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+
+    const bd_norm = pricer.breakdown("acme", "acme/m:thinking", .{
+        .tokens = .{ .input = 1_000_000, .output = 1_000_000 },
+    });
+    try testing.expectEqual(CostSource.model_priced, bd_norm.source);
+    try testing.expectApproxEqAbs(@as(f64, 6.0), bd_norm.total, 1e-9);
+
+    const bd_fb = pricer.breakdown("openai-chatgpt", "acme/m:thinking", .{
+        .tokens = .{ .input = 1_000_000, .output = 1_000_000 },
+    });
+    try testing.expectEqual(CostSource.model_priced, bd_fb.source);
+    try testing.expectApproxEqAbs(@as(f64, 4.0), bd_fb.total, 1e-9);
+}
+
+test "spend prices: secondary tier omitting cache fields inherits scaled base cache rates" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Base input = $3/M, cache_read = $0.3/M, cache_write = $3.75/M, cache_write_1h = $6/M.
+    // >200k tier doubles input ($6/M) and omits all cache fields -> scales cache rates by 2x.
+    const sample =
+        \\{"acme/tiered-cache":{
+        \\  "input_cost_per_token": 0.000003,
+        \\  "output_cost_per_token": 0.000015,
+        \\  "cache_read_input_token_cost": 0.0000003,
+        \\  "cache_creation_input_token_cost": 0.00000375,
+        \\  "cache_creation_input_token_cost_above_1hr": 0.000006,
+        \\  "input_cost_per_token_above_200k_tokens": 0.000006,
+        \\  "output_cost_per_token_above_200k_tokens": 0.0000225
+        \\}}
+    ;
+    const parsed = try parse_secondary_catalog(a, sample, 1_000);
+    try testing.expectEqual(@as(usize, 1), parsed.rows.len);
+    const bd = try breakdown_of(a, parsed.rows[0].snapshot, .{
+        .tokens = .{
+            .input = 200_000,
+            .output = 10_000,
+            .cache_read = 50_000,
+            .cache_write = 10_000,
+            .cache_write_1h = 4_000,
+        },
+        .model_calls = 1,
+    });
+    try testing.expectEqual(CostSource.model_priced, bd.source);
+    // Tier rates: input=6, output=22.5, cache_read=0.6, cache_write=7.5, cache_write_1h=12.0.
+    try testing.expectApproxEqAbs(@as(f64, 1.2), bd.input, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.225), bd.output, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.03), bd.cache_read, 1e-9);
+    try testing.expectApproxEqAbs(
+        @as(f64, (6_000.0 * 7.5 + 4_000.0 * 12.0) / 1_000_000.0),
+        bd.cache_write,
+        1e-9,
+    );
+    try testing.expectApproxEqAbs(@as(f64, 0.05 * (6.0 - 0.6)), bd.cache_savings, 1e-9);
 }

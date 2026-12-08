@@ -147,6 +147,11 @@ pub fn summarize(
     pricer: prices.Pricer,
     query: Query,
 ) Error!Summary {
+    switch (query.scope) {
+        .global => {},
+        .project => |project_id| if (project_id.len == 0) return .{},
+        .session => |s| if (s.session_id.len == 0) return .{},
+    }
     const cutoff = query.window.cutoff_ms(query.now_ms);
     var sql: std.ArrayList(u8) = .empty;
     try sql.appendSlice(

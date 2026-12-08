@@ -697,7 +697,7 @@ test "ymir db: a private HOME gets ymir.db with all v5 tables and usage_ledger" 
     try testing.expectEqualStrings(
         "ask_log,ask_log_key,kv,model_price,queue,queue_image,sqlite_autoindex_kv_1," ++
             "sqlite_autoindex_model_price_1,sqlite_autoindex_queue_1," ++
-            "sqlite_autoindex_queue_image_1,sqlite_sequence,usage_ledger,usage_ledger_dedupe," ++
+            "sqlite_autoindex_queue_image_1,usage_ledger,usage_ledger_dedupe," ++
             "usage_ledger_project_ts,usage_ledger_provider_ts,usage_ledger_root_session_ts," ++
             "usage_ledger_session_ts,usage_ledger_ts",
         statement.column_text(0),
@@ -991,6 +991,15 @@ test "ymir db: v4 file migrates to v5 with usage_ledger and preserves rows" {
         "INSERT INTO usage_ledger (ts_ms, provider, model, kind, input_tokens, output_tokens) " ++
             "VALUES (1000, 'acme', 'm1', 'conversation', 100, 50)",
     );
+    inline for ([_][:0]const u8{
+        "INSERT INTO usage_ledger (ts_ms, provider, model, kind) VALUES (1, 'a', 'm', 'bogus')",
+        "INSERT INTO usage_ledger (ts_ms, provider, model, kind, speed) " ++
+            "VALUES (1, 'a', 'm', 'conversation', 'warp')",
+        "INSERT INTO usage_ledger (ts_ms, provider, model, kind, input_tokens) " ++
+            "VALUES (1, 'a', 'm', 'conversation', -1)",
+        "INSERT INTO usage_ledger (ts_ms, provider, model, kind, model_calls) " ++
+            "VALUES (1, 'a', 'm', 'conversation', -1)",
+    }) |bad_sql| try testing.expectError(error.Constraint, db.exec(bad_sql));
     var cnt = try db.prepare("SELECT count(*) FROM usage_ledger");
     defer cnt.finalize();
     try testing.expect(try cnt.step());
