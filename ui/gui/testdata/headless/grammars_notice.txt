@@ -33,6 +33,7 @@ wait-gone "Away: offline"
 size 1400 1800
 click "<Oct_Gear>"
 click "=About"
+click "=Grammars"
 wait "=Installed grammars"
 expect "=Fixture · 1 · MIT"
 expect "=github.com/ymir-fixture/tree-sitter-fixture"
