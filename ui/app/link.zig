@@ -761,6 +761,8 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
         client.cancel_catalog();
         return false;
     }
+    // A prompt goes out now; the catalog, session read and roster finish on a later frame.
+    if (intent == .submit or intent == .send_prompt) return false;
     if (client.catalog_wait_ms()) |delay| {
         if (delay != 0) {
             if (intent == .palette_load) app.open_palette_due = true;
@@ -1183,8 +1185,22 @@ fn create(
     };
     const created = try client.call(arena, .@"session/create", params);
     try app.add_session(created.session.id);
-    try load_sessions(app, client, arena, project);
-    try open_session(app, client, arena, created.session.id, .created, .connected);
+    try list_sessions(app, client, arena, project);
+    // The catalog, the session read and the roster come after the new session shows.
+    try open_session(app, client, arena, created.session.id, .created, .background);
+}
+
+/// The first page of the project's sessions without a subagents/list per session: the rows
+/// keep the rosters already read; only the rosters of sessions no group lists go.
+fn list_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    if (!client.serves(.@"project/sessions")) return;
+    const listed = project_sessions(client, arena, project, SESSIONS_PAGE, null) catch |err|
+        return report(app, client, "project/sessions", err);
+    const group = sidebar.current_project(app);
+    try app.set_project_sessions(listed.sessions, group);
+    app.side.set_next_cursor(listed.next);
+    app.side.next_group = group;
+    drop_group_rosters(app, &.{ .sessions = &.{} });
 }
 
 /// Start chat on the start view (lesson 128): the session and its runner start here, with the

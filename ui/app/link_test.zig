@@ -2569,6 +2569,119 @@ test "diff comment prompt: send_prompt submits turn/start without altering compo
     try testing.expectEqualStrings("", app.direct_prompt_text());
 }
 
+// no reference test: the first prompt of a new session must not wait for the catalog
+test "link: a first prompt sends turn/start before the catalog, the read and the roster" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "first-prompt-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/create", .@"session/subscribe", .@"project/sessions",
+        .@"subagents/list", .@"model/list",        .@"session/read",
+        .@"turn/start",
+    }) |method| client.served.insert(method);
+
+    // The model/list reply comes before the turn/start reply: the call keeps it for later.
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"s_1\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessions\":[" ++
+            "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":0}," ++
+            "{\"id\":\"s_0\",\"status\":\"idle\",\"last_seq\":0}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
+            "\"snapshot_seq\":0,\"session\":{\"id\":\"s_1\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"models\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":" ++
+            "{\"item\":\"i_1\",\"queued\":false,\"seq\":1}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"session\":{\"id\":\"s_1\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"workers\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
+            "\"snapshot_seq\":0,\"session\":{\"id\":\"s_0\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"models\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":" ++
+            "{\"item\":\"i_2\",\"queued\":false,\"seq\":1}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"session\":{\"id\":\"s_0\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"workers\":[]}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    // The sidebar already shows s_0 with a worker.
+    const listed = [_]ymir_client.wire.SessionSummary{.{ .id = "s_0", .status = .idle }};
+    const roster = [_]ymir_client.wire.SubagentInfo{.{ .session = "w_0", .state = "running" }};
+    var page: link.SessionPage = .{ .sessions = &listed };
+    page.rosters[0] = &roster;
+    page.received[0] = true;
+    try link.install_sessions(&app, &page);
+    try testing.expectEqual(1, app.side.background.owner_count);
+
+    try app.direct_prompt.appendSlice(gpa, "first");
+    app.intent = .send_prompt;
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqualStrings("s_1", app.current().?);
+    try testing.expect(app.open_details != null);
+    try testing.expectEqualStrings("", app.composer.notice());
+    // The listing reads no roster per session, and s_0 keeps its worker row.
+    try testing.expectEqual(1, app.side.background.owner_count);
+    try testing.expectEqualStrings("s_0", app.side.background.owners[0].get());
+
+    // A frame with no intent finishes the open: the catalog, the session read, the roster.
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqual(null, app.open_details);
+
+    // A prompt during a sidebar open whose catalog is ready also goes out first.
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_0");
+    try testing.expect(app.open_details != null);
+    try app.direct_prompt.appendSlice(gpa, "second");
+    app.intent = .send_prompt;
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expect(app.open_details != null);
+    try testing.expectEqual(0, client.catalog_wait_ms().?);
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqual(null, app.open_details);
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    client.close_link();
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const methods = [_][]const u8{
+        "\"session/create\"",
+        "\"project/sessions\"",
+        "\"session/subscribe\"",
+        "\"model/list\"",
+        "\"turn/start\"",
+        "\"session/read\"",
+        "\"subagents/list\"",
+        "\"session/subscribe\"",
+        "\"model/list\"",
+        "\"turn/start\"",
+        "\"session/read\"",
+        "\"subagents/list\"",
+    };
+    for (methods) |method| {
+        const line = (try reader.interface.takeDelimiter('\n')) orelse
+            return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, line, method) != null);
+    }
+    try testing.expectEqual(null, try reader.interface.takeDelimiter('\n'));
+}
+
 // Lesson sidebar-git-counts (the old app's docs/lessons/worker-view/sidebar-git-counts.md): a
 // worker row counts the worker's Diff view read (`vcs/diff` with the worker), not its
 // transcript, and a refresh that fails keeps the count, marked pending.
