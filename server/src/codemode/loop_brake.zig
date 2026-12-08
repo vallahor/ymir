@@ -37,7 +37,7 @@ pub const Outcome = struct {
     /// result_key of the run's text.
     result: u64,
     failed: bool,
-    /// A call with an effect ran: the state changed.
+    /// A call with an effect ended without failure or refusal: the state changed.
     effect: bool,
     /// The tool calls of the run. A run of no call reads no state: it gives the same result
     /// each time by design and costs no tool time, so it is not a loop.
@@ -65,6 +65,12 @@ pub const Brake = struct {
         if (brake.repeats < REFUSE_AT - 1 or key != brake.script) return .allow;
         if (now_ms - brake.last_ms >= RETRY_AFTER_MS) return .allow;
         return .{ .refuse = brake.info() };
+    }
+
+    /// The next identical call of the last script would be refused: a streamed call runs no
+    /// statement before its script is whole, so the check comes before any effect.
+    pub fn armed(brake: *const Brake, now_ms: i64) bool {
+        return brake.repeats >= REFUSE_AT - 1 and now_ms - brake.last_ms < RETRY_AFTER_MS;
     }
 
     /// Notes a finished run; warn: the next identical call would be refused.

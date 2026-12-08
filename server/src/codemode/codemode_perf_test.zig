@@ -10,6 +10,10 @@ const hint = @import("hint.zig");
 const discovery = @import("discovery.zig");
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
+const AgentTool = @import("agent_tool.zig");
+const agent_tools = @import("../agent/tools.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
+const cap = @import("../harness/cap.zig");
 
 /// The envelope of `json`, parsed: every cut output is valid JSON.
 fn envelope_of(arena: std.mem.Allocator, json: []const u8) !std.json.ObjectMap {
@@ -40,7 +44,7 @@ test "codemode trim: a result that fits stays the same" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const input = "[1,2,3]";
-    const got = try trim.fit(state.allocator(), input, 100, "");
+    const got = try trim.fit(state.allocator(), input, .{ .bytes = 100 }, "");
     try testing.expectEqualStrings(input, got.whole);
 }
 
@@ -50,7 +54,7 @@ test "codemode trim: a large array keeps the largest prefix of whole items" {
     const arena = state.allocator();
     const input = try big_array(arena, 1000);
     const max = 2000;
-    const got = (try trim.fit_json(arena, input, max, "/spill/x.txt")).?;
+    const got = (try trim.fit_json(arena, input, .{ .bytes = max }, "/spill/x.txt")).?;
     const cut = got.cut;
     try testing.expect(cut.json.len <= max);
     try testing.expectEqual(trim.TruncatedKind.array, cut.envelope.kind);
@@ -84,10 +88,14 @@ test "codemode trim: a small array over a tiny budget keeps 0 items and stays va
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const got = try trim.fit(arena, "[\"aaaaaaaaaa\",\"bbbbbbbbbb\"]", 10, "");
+    const got = try trim.fit(arena, "[\"aaaaaaaaaa\",\"bbbbbbbbbb\"]", .{ .bytes = 10 }, "");
     const object = try envelope_of(arena, got.cut.json);
     try testing.expectEqual(@as(usize, 0), object.get("value").?.array.items.len);
     try testing.expectEqual(@as(usize, 2), int_field(object, "total_items"));
+    // No item fits: the note names 0 of N and no slice from item 1 to 0.
+    const note = object.get("note").?.string;
+    try testing.expect(std.mem.startsWith(u8, note, "kept 0 of 2 items"));
+    try testing.expect(std.mem.find(u8, note, "items 1 to") == null);
 }
 
 test "codemode trim: every budget gives valid JSON within it" {
@@ -97,7 +105,7 @@ test "codemode trim: every budget gives valid JSON within it" {
     const input = try big_array(arena, 40);
     var max: usize = 400;
     while (max < input.len) : (max += 97) {
-        const got = try trim.fit(arena, input, max, "");
+        const got = try trim.fit(arena, input, .{ .bytes = max }, "");
         try testing.expect(got.cut.json.len <= max);
         _ = try envelope_of(arena, got.cut.json);
     }
@@ -108,7 +116,7 @@ test "codemode trim: a pretty array whose compact form fits is whole, not cut" {
     defer state.deinit();
     const arena = state.allocator();
     const input = "[\n    1,\n    2,\n    3\n]";
-    const got = try trim.fit(arena, input, 10, "");
+    const got = try trim.fit(arena, input, .{ .bytes = 10 }, "");
     try testing.expectEqualStrings("[1,2,3]", got.whole);
 }
 
@@ -127,7 +135,7 @@ test "codemode trim: an object keeps whole fields, nested values unchanged" {
     );
     const max = 420;
     try testing.expect(input.len > max);
-    const got = (try trim.fit_json(arena, input, max, "")).?;
+    const got = (try trim.fit_json(arena, input, .{ .bytes = max }, "")).?;
     try testing.expect(got.cut.json.len <= max);
     try testing.expectEqual(trim.TruncatedKind.object, got.cut.envelope.kind);
     const object = try envelope_of(arena, got.cut.json);
@@ -154,7 +162,7 @@ test "codemode trim: a string is cut at a character, never inside UTF-8" {
     const input = try std.json.Stringify.valueAlloc(arena, text.items, .{});
     var max: usize = 380;
     while (max < 420) : (max += 1) {
-        const got = (try trim.fit_json(arena, input, max, "")).?;
+        const got = (try trim.fit_json(arena, input, .{ .bytes = max }, "")).?;
         try testing.expect(got.cut.json.len <= max);
         try testing.expectEqual(trim.TruncatedKind.string, got.cut.envelope.kind);
         const object = try envelope_of(arena, got.cut.json);
@@ -173,11 +181,12 @@ test "codemode trim: plain text and invalid UTF-8 become a valid text envelope" 
     for (0..20) |_| try text.appendSlice(arena, "line one\n\xff\xfe broken bytes ");
     const input = text.items;
     // fit_json leaves plain text to the caller; fit cuts it as text.
-    try testing.expect(try trim.fit_json(arena, input, 100, "") == null);
-    try testing.expect(try trim.fit_json(arena, "12345678901234567890", 5, "") == null);
+    try testing.expect(try trim.fit_json(arena, input, .{ .bytes = 100 }, "") == null);
+    const digits = "12345678901234567890";
+    try testing.expect(try trim.fit_json(arena, digits, .{ .bytes = 5 }, "") == null);
     const max = 400;
     try testing.expect(input.len > max);
-    const got = try trim.fit(arena, input, max, "");
+    const got = try trim.fit(arena, input, .{ .bytes = max }, "");
     try testing.expectEqual(trim.TruncatedKind.text, got.cut.envelope.kind);
     try testing.expect(got.cut.json.len <= max);
     const object = try envelope_of(arena, got.cut.json);
@@ -336,16 +345,16 @@ test "codemode timeout: compute, hop and wall clock give distinct next steps" {
 test "codemode discovery: the first lookup is full, a later run's is compact, a fold resets" {
     var dedup: discovery.DiscoveryDedup = .{};
     const first = dedup.begin_run();
-    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", first));
+    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", "T", first));
     // A repeat in the same run stays full: a script may compare the texts.
-    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", first));
+    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", "T", first));
     const second = dedup.begin_run();
-    try testing.expectEqual(discovery.Verdict.seen, dedup.lookup(.signature, "read", second));
+    try testing.expectEqual(discovery.Verdict.seen, dedup.lookup(.signature, "read", "T", second));
     // signature and contract are separate lookups.
-    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.contract, "read", second));
+    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.contract, "read", "T", second));
     dedup.reset_on_fold();
     const third = dedup.begin_run();
-    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", third));
+    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", "T", third));
     const ref = try discovery.compact_ref(testing.allocator, .signature, "read");
     defer testing.allocator.free(ref);
     try testing.expect(std.mem.find(u8, ref, "{full=true}") != null);
@@ -446,4 +455,371 @@ test "codemode discovery: a run without a session gives the full signature each 
     try testing.expect(std.mem.find(u8, one.text, "unchanged") == null);
     // Without a session the recorded text stays: no example line.
     try testing.expect(std.mem.find(u8, one.text, "Example:") == null);
+}
+
+/// A catalog of read, edit, write and consult (an untimed wait). A call with fail=true fails;
+/// the call named `slow` takes SLOW_MS. The result text is "NAME ARGS".
+const Calls = struct {
+    gpa: std.mem.Allocator,
+    calls: std.ArrayList([]const u8) = .empty,
+    slow: []const u8 = "",
+    /// The schema of read; a test changes it to change signature('read').
+    read_schema: []const u8 =
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+    list_buf: [4]catalog_module.Tool = undefined,
+
+    const SLOW_MS = 1100;
+
+    fn deinit(c: *Calls) void {
+        for (c.calls.items) |call| c.gpa.free(call);
+        c.calls.deinit(c.gpa);
+    }
+
+    fn catalog(c: *Calls) catalog_module.Catalog {
+        return .{ .context = c, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn count(c: *const Calls, name: []const u8) usize {
+        var n: usize = 0;
+        for (c.calls.items) |call| {
+            if (std.mem.startsWith(u8, call, name) and call.len > name.len and
+                call[name.len] == ' ') n += 1;
+        }
+        return n;
+    }
+
+    fn list(context: *anyopaque) []const catalog_module.Tool {
+        const c: *Calls = @ptrCast(@alignCast(context));
+        c.list_buf = .{
+            .{ .name = "read", .description = "", .schema_json = c.read_schema, .effect = .read },
+            .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
+            .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+            .{ .name = "consult", .description = "", .schema_json = "{}", .effect = .read },
+        };
+        return &c.list_buf;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
+        const c: *Calls = @ptrCast(@alignCast(context));
+        const call = try std.fmt.allocPrint(c.gpa, "{s} {s}", .{ name, args_json });
+        errdefer c.gpa.free(call);
+        try c.calls.append(c.gpa, call);
+        return @fromBackingInt(@intCast(c.calls.items.len - 1));
+    }
+
+    fn wait(
+        context: *anyopaque,
+        id: catalog_module.CallId,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}!catalog_module.Result {
+        const c: *Calls = @ptrCast(@alignCast(context));
+        const call = c.calls.items[@backingInt(id)];
+        const name = call[0..std.mem.findScalar(u8, call, ' ').?];
+        if (c.slow.len > 0 and std.mem.eql(u8, name, c.slow)) {
+            testing.io.sleep(.fromMilliseconds(SLOW_MS), .awake) catch |err| switch (err) {
+                error.Canceled => {},
+            };
+        }
+        return .{
+            .text = try arena.dupe(u8, call),
+            .failed = std.mem.find(u8, call, "\"fail\":true") != null,
+        };
+    }
+};
+
+fn stream_in_pieces(tools: agent_tools.Tools, id: []const u8, args: []const u8) void {
+    var index: usize = 0;
+    while (index < args.len) : (index += 4) {
+        _ = tools.stream(
+            .{ .id = id, .name = "codemode", .args_json = args[index..@min(args.len, index + 4)] },
+        );
+    }
+}
+
+test "codemode loop brake: streamed runs count calls and 3rd identical runs nothing" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"tools.write{path='b.txt', content='x', fail=true}\\nprint(1)\\n\"}";
+    const ids = [_][]const u8{ "s1", "s2", "s3" };
+    var texts: [3][]const u8 = undefined;
+    for (ids, &texts, 0..) |id, *text, i| {
+        stream_in_pieces(tools, id, args);
+        const result = tools.run(
+            state.allocator(),
+            .{ .id = id, .name = "codemode", .args_json = args },
+            &stop,
+        );
+        try testing.expect(result.is_error);
+        text.* = result.text;
+        // The first two calls are the streamed runs; their counts reach the brake.
+        if (i < 2) try testing.expect(result.streamed);
+    }
+    try testing.expectEqualStrings(texts[0], texts[1]);
+    try testing.expect(std.mem.find(u8, texts[2], loop_brake.REFUSED_HEAD) != null);
+    try testing.expect(std.mem.find(u8, texts[2], "identical_error_loop") != null);
+    try testing.expect(std.mem.find(u8, texts[2], "\nNext step: ") != null);
+    // The brake armed before the 3rd call streamed: its write did not run early.
+    try testing.expectEqual(@as(usize, 2), calls.count("write"));
+}
+
+test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an error loop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    // The run's own result: an edit that failed changed no state.
+    const failing = "tools.edit{path='a', oldText='x', newText='y', fail=true}";
+    const ran = try codemode.run(testing.allocator, state.allocator(), calls.catalog(), failing, .{
+        .stop = &stop,
+    });
+    try testing.expect(ran.failed);
+    try testing.expect(!ran.state_changed);
+    try testing.expectEqual(@as(u32, 1), ran.tool_calls);
+    const edited = try codemode.run(
+        testing.allocator,
+        state.allocator(),
+        calls.catalog(),
+        "tools.edit{path='a', oldText='x', newText='y'}",
+        .{ .stop = &stop },
+    );
+    try testing.expect(edited.state_changed);
+    // The agent tool: 2 identical failures, then the refusal.
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+        .mode = .off,
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"tools.edit{path='a', oldText='x', newText='y', fail=true}\"}";
+    const before = calls.count("edit");
+    var last: agent_tools.Result = undefined;
+    for ([_][]const u8{ "e1", "e2", "e3" }) |id| {
+        const call: agent_tools.Call = .{ .id = id, .name = "codemode", .args_json = args };
+        last = tools.run(state.allocator(), call, &stop);
+        try testing.expect(last.is_error);
+    }
+    try testing.expect(std.mem.find(u8, last.text, "identical_error_loop") != null);
+    try testing.expectEqual(before + 2, calls.count("edit"));
+}
+
+test "codemode timeout: an untimed wait past the deadline is no tool_hop; a timed one is" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator, .slow = "consult" };
+    defer calls.deinit();
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .timeout_ms = 1000 };
+    // consult waits past the first deadline; the deadline moves by its wait; the Lua loop
+    // then times out on its own: compute_lua, the one line.
+    const untimed = try codemode.run(
+        testing.allocator,
+        state.allocator(),
+        calls.catalog(),
+        "tools.consult{}\nwhile true do end",
+        options,
+    );
+    try testing.expect(std.mem.startsWith(u8, untimed.text, "[stopped]\ntimed out after 1 s"));
+    try testing.expect(std.mem.find(u8, untimed.text, "(tool_hop)") == null);
+    // A timed call that ends past the deadline is the call's.
+    calls.slow = "read";
+    const timed = try codemode.run(
+        testing.allocator,
+        state.allocator(),
+        calls.catalog(),
+        "tools.read{path='a'}\nwhile true do end",
+        options,
+    );
+    try testing.expect(std.mem.find(u8, timed.text, "(tool_hop)") != null);
+}
+
+test "codemode trim: a secret in a cut JSON string is masked whole and the cut stays JSON" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const secret = "Zq7xK9pLmW3vT8rYb2Nc";
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, secret, "TEST_TOKEN");
+    known.sort();
+    // One JSON string of many secrets, over the tool limit: any cut lands near one.
+    var text: std.ArrayList(u8) = .empty;
+    while (text.items.len < 2 * cap.CAP) try text.appendSlice(arena, "x " ++ secret ++ " y\n");
+    const input = try std.json.Stringify.valueAlloc(arena, text.items, .{});
+    const shown = try AgentTool.fit_shown(arena, input, &known, "");
+    try testing.expect(!shown.complete);
+    try testing.expect(shown.text.len <= cap.CAP);
+    _ = try envelope_of(arena, shown.text);
+    // No part of the secret stays: not the whole, not a prefix at the cut.
+    try testing.expect(std.mem.find(u8, shown.text, secret[0..4]) == null);
+    // The agent's mask finds nothing more: no count line ends the JSON.
+    const again = try secret_mask.mask(arena, shown.text, &known);
+    try testing.expectEqual(@as(u32, 0), again.count);
+    // An array of such strings keeps whole items, masked.
+    var items: std.ArrayList(u8) = .empty;
+    try items.append(arena, '[');
+    var i: usize = 0;
+    while (items.items.len < 2 * cap.CAP) : (i += 1) {
+        if (i > 0) try items.append(arena, ',');
+        try items.print(arena, "\"{d} {s}\"", .{ i, secret });
+    }
+    try items.append(arena, ']');
+    const array = try AgentTool.fit_shown(arena, items.items, &known, "");
+    try testing.expect(std.mem.find(u8, array.text, secret[0..4]) == null);
+    const object = try envelope_of(arena, array.text);
+    try testing.expectEqualStrings("array", object.get("kind").?.string);
+}
+
+test "codemode trim: pretty JSON within the bytes but over the lines shows whole and compact" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var pretty: std.ArrayList(u8) = .empty;
+    try pretty.appendSlice(arena, "[\n");
+    for (0..cap.OUT_LINES + 10) |i| {
+        try pretty.print(arena, "{s}{d}\n", .{ if (i > 0) "," else "", i });
+    }
+    try pretty.append(arena, ']');
+    try testing.expect(pretty.items.len < cap.CAP);
+    const shown = try AgentTool.fit_shown(arena, pretty.items, null, "");
+    try testing.expect(shown.complete);
+    try testing.expect(std.mem.findScalar(u8, shown.text, '\n') == null);
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, shown.text, .{});
+    try testing.expectEqual(@as(usize, cap.OUT_LINES + 10), value.array.items.len);
+}
+
+test "codemode trim: JSON nested deeper than DEPTH_MAX is cut as text, without a parse" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_]usize{ trim.DEPTH_MAX + 1, 200, 50_000 }) |depth| {
+        const input = try arena.alloc(u8, 2 * depth);
+        @memset(input[0..depth], '[');
+        @memset(input[depth..], ']');
+        try testing.expect(!trim.maybe_json(input));
+        try testing.expect(try trim.fit_json(arena, input, .{ .bytes = 1000 }, "") == null);
+        const got = try trim.fit(arena, input, .{ .bytes = 1000 }, "");
+        switch (got) {
+            // A short input fits as it is.
+            .whole => |whole| try testing.expectEqualStrings(input, whole),
+            .cut => |cut| {
+                try testing.expect(input.len > 1000);
+                try testing.expectEqual(trim.TruncatedKind.text, cut.envelope.kind);
+                try testing.expect(cut.json.len <= 1000);
+                _ = try envelope_of(arena, cut.json);
+            },
+        }
+        const shown = try AgentTool.fit_shown(arena, input, null, "");
+        try testing.expect(shown.text.len > 0);
+    }
+    // At DEPTH_MAX the input is JSON; brackets inside a string do not count.
+    const at_max = try arena.alloc(u8, 2 * trim.DEPTH_MAX);
+    @memset(at_max[0..trim.DEPTH_MAX], '[');
+    @memset(at_max[trim.DEPTH_MAX..], ']');
+    try testing.expect(trim.maybe_json(at_max));
+    const quoted_brackets =
+        "[\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"]";
+    try testing.expect(trim.maybe_json(quoted_brackets));
+}
+
+test "codemode discovery: a changed text is full again; tools.read and read are one lookup" {
+    var dedup: discovery.DiscoveryDedup = .{};
+    const first = dedup.begin_run();
+    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", "A", first));
+    const second = dedup.begin_run();
+    try testing.expectEqual(discovery.Verdict.seen, dedup.lookup(.signature, "read", "A", second));
+    // The schema changed: the new text shows in full, then it is the one seen.
+    try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", "B", second));
+    const third = dedup.begin_run();
+    try testing.expectEqual(discovery.Verdict.seen, dedup.lookup(.signature, "read", "B", third));
+
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .session_store = &store,
+        .store_allocator = testing.allocator,
+    };
+    // tools.read and read share the example and the lookup.
+    const native_source = "return signature('tools.read')";
+    const bare_source = "return signature('read')";
+    const unchanged_msg = "signature(\"read\"): unchanged";
+    const native = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        native_source,
+        options,
+    );
+    try testing.expect(std.mem.find(u8, native.text, "\nExample: text(tools.read{") != null);
+    const native_again = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        native_source,
+        options,
+    );
+    try testing.expect(std.mem.find(u8, native_again.text, unchanged_msg) != null);
+    store.on_fold(testing.io);
+    const bare = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        bare_source,
+        options,
+    );
+    try testing.expect(std.mem.find(u8, bare.text, "\nExample: text(tools.read{") != null);
+    // The same lookup: the text that differs from the one seen shows in full, the same is
+    // compact.
+    const after_bare = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        native_source,
+        options,
+    );
+    if (std.mem.eql(u8, bare.text, native.text)) {
+        try testing.expect(std.mem.find(u8, after_bare.text, unchanged_msg) != null);
+    } else {
+        try testing.expectEqualStrings(native.text, after_bare.text);
+    }
+
+    // The schema changed mid-session: signature() is full again.
+    calls.read_schema =
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+        "\"limit\":{\"type\":\"integer\"}}}";
+    const changed = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        bare_source,
+        options,
+    );
+    try testing.expect(std.mem.find(u8, changed.text, "unchanged") == null);
+    try testing.expect(std.mem.find(u8, changed.text, "limit") != null);
 }

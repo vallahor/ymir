@@ -1,8 +1,9 @@
 //! Per-session dedup of signature() and contract(). The first lookup of a name in a session
 //! gives the full text; the same lookup in a later run of the session, before a fold, gives a
-//! one-line reference to the earlier text. Repeats in one run give the full text: a script may
-//! compare them. A fold drops the history the earlier text was in: reset_on_fold() makes the
-//! next lookups full again.
+//! one-line reference to the earlier text. A lookup is known by its kind, its name and the hash
+//! of the text it gave: a text that changed (a new schema, a new refusal) is full again. Repeats
+//! in one run give the full text: a script may compare them. A fold drops the history the
+//! earlier text was in: reset_on_fold() makes the next lookups full again.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,6 +25,8 @@ pub const DiscoveryDedup = struct {
     /// The run that looks up now; 0: no run began.
     generation: u32 = 0,
     keys: [ENTRIES_MAX]u64 = @splat(0),
+    /// The hash of the text each lookup gave last.
+    contents: [ENTRIES_MAX]u64 = @splat(0),
     generations: [ENTRIES_MAX]u32 = @splat(0),
     len: u32 = 0,
     next: u32 = 0,
@@ -35,14 +38,29 @@ pub const DiscoveryDedup = struct {
         return dedup.generation;
     }
 
-    /// The lookup of `name` in the run `generation`.
-    pub fn lookup(dedup: *DiscoveryDedup, kind: Lookup, name: []const u8, generation: u32) Verdict {
+    /// The lookup of `name` that gives `text`, in the run `generation`.
+    pub fn lookup(
+        dedup: *DiscoveryDedup,
+        kind: Lookup,
+        name: []const u8,
+        text: []const u8,
+        generation: u32,
+    ) Verdict {
         assert(generation != 0);
         const key = key_of(kind, name);
-        for (dedup.keys[0..dedup.len], dedup.generations[0..dedup.len]) |k, g| {
-            if (k == key) return if (g == generation) .full else .seen;
+        const content = std.hash.Wyhash.hash(0, text);
+        for (0..dedup.len) |i| {
+            if (dedup.keys[i] != key) continue;
+            if (dedup.contents[i] != content) {
+                // The text changed: the earlier one is stale.
+                dedup.contents[i] = content;
+                dedup.generations[i] = generation;
+                return .full;
+            }
+            return if (dedup.generations[i] == generation) .full else .seen;
         }
         dedup.keys[dedup.next] = key;
+        dedup.contents[dedup.next] = content;
         dedup.generations[dedup.next] = generation;
         dedup.next = (dedup.next + 1) % ENTRIES_MAX;
         dedup.len = @min(dedup.len + 1, ENTRIES_MAX);
@@ -66,10 +84,10 @@ pub const Link = struct {
     dedup: *DiscoveryDedup,
     generation: u32,
 
-    pub fn lookup(link: Link, kind: Lookup, name: []const u8) Verdict {
+    pub fn lookup(link: Link, kind: Lookup, name: []const u8, text: []const u8) Verdict {
         link.mutex.lockUncancelable(link.io);
         defer link.mutex.unlock(link.io);
-        return link.dedup.lookup(kind, name, link.generation);
+        return link.dedup.lookup(kind, name, text, link.generation);
     }
 };
 

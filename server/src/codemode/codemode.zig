@@ -77,6 +77,16 @@ const NIL = value.NIL;
 pub const Catalog = catalog_module.Catalog;
 pub const Tool = catalog_module.Tool;
 pub const Result = catalog_module.Result;
+
+/// What a script's run did, as the session's loop brake counts it.
+pub fn brake_outcome(result: Result) loop_brake.Outcome {
+    return .{
+        .result = loop_brake.result_key(result.text),
+        .failed = result.failed,
+        .effect = result.state_changed,
+        .tool_calls = result.tool_calls,
+    };
+}
 const RetainedPatches = @import("RetainedPatches.zig");
 pub const Nested = catalog_module.Nested;
 const NestedOp = catalog_module.NestedOp;
@@ -507,7 +517,11 @@ const Runner = struct {
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
     /// A call ended after the run's deadline had passed: a timeout is the call's (tool_hop).
+    /// An untimed call that moved the deadline past its own end clears what it set.
     hop_overran: bool = false,
+    /// A call with an effect ended without failure or refusal: the loop brake's state change.
+    /// effect_ran is set before the call runs, for the reads after it.
+    state_changed: bool = false,
     /// A catalog call started, a text went out or a shared store changed. A cancelled attempt
     /// does not count.
     stream_effects: bool = false,
@@ -3258,6 +3272,8 @@ const NestedCall = struct {
     helper_query: bool,
     change: ?u32,
     untimed_from: i64,
+    /// Runner.hop_overran before the call: an untimed call's wait does not set it.
+    hop_overran_before: bool,
     op_slot: ?u32,
     started_ms: i64,
     refused: bool,
@@ -3437,6 +3453,7 @@ fn begin_nested(
             },
         .change = change,
         .untimed_from = untimed_from,
+        .hop_overran_before = runner.hop_overran,
         .op_slot = op_slot,
         .started_ms = switch (job) {
             .started => |j| j.prefetched_ms orelse started_ms,
@@ -3617,6 +3634,10 @@ fn record_nested(
     }
     if (UNTIMED.has(name)) {
         runner.clock.add_untimed(runner.clock.untimed_mark() - call.untimed_from);
+        if (!runner.clock.passed()) runner.hop_overran = call.hop_overran_before;
+    }
+    if (call.effect != .read and !result.failed and !call.refused and !original.refused) {
+        runner.state_changed = true;
     }
     // A call that the cancel ended takes no result, as the host's wait gives none after a cancel:
     // its trace row stays open (not finished) and the guide's record does not keep it.
@@ -4893,6 +4914,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         null;
     const wait_wall_from = if (wait_clock) |source| source.wall_ms() else null;
     const untimed_from = runner.clock.untimed_mark();
+    const hop_overran_before = runner.hop_overran;
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
     const result = if (native_wait)
@@ -4912,6 +4934,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const took_ms = runner.clock.untimed_mark() - untimed_from;
     if (!native_wait and (UNTIMED.has(name) or helper == .subagent_wait)) {
         runner.clock.add_untimed(took_ms);
+        if (!runner.clock.passed()) runner.hop_overran = hop_overran_before;
     }
     if (waits) {
         // Native waits expire on coordination's wall_ms clock; sub-ms phase skew against awake
@@ -7207,7 +7230,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         .text = text,
         .details_json = details,
         .failed = end != .done,
-        .effect_ran = runner.effect_ran,
+        .state_changed = runner.state_changed,
         .tool_calls = @intCast(runner.calls.items.len),
         .nested = runner.nested.items,
         .ops = try arena.dupe(NestedOp, runner.ops[0..runner.ops_len]),

@@ -400,7 +400,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
         .env = tool.env,
-        .mode = tool.mode,
+        .mode = tool.stream_mode(),
         .steered = call.steered,
         .gate = tool.gate,
         .call_id = pick.id[0..id.len],
@@ -437,6 +437,16 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
     tool.serial += 1;
     pick.serial = tool.serial;
     return pick;
+}
+
+/// The mode of a new stream: `on` gives way to `reads` while the session's loop brake is
+/// armed, so no statement runs before the brake has seen the whole script.
+fn stream_mode(tool: *AgentTool) Stream.Mode {
+    if (tool.mode != .on) return tool.mode;
+    const store = &tool.session_store;
+    store.mutex.lockUncancelable(tool.io);
+    defer store.mutex.unlock(tool.io);
+    return if (store.brake.armed(now_ms(tool.io))) .reads else .on;
 }
 
 fn files(tool: *AgentTool) ?trace_module.Files {
@@ -648,9 +658,26 @@ fn run_script(
         },
     };
     const brake_key = loop_brake.canonical_key(args.code);
+    const braked = tool.brake_refusal(arena, brake_key) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    };
     // A resume call never runs while it streams (stream.zig): it runs whole here.
     if (streamed) |slot| {
         const s = slot.stream.?;
+        // The brake armed while this call streamed: drop the streamed run; the effects that
+        // already ran show, else the refusal.
+        if (braked) |refused| {
+            if (s.config.mode != .on) return refused;
+            admit_owner(slot, call, false, stop);
+            const cut = s.finish(arena, null, stop) catch return .{
+                .text = OUT_OF_MEMORY,
+                .is_error = true,
+            };
+            const result = cut orelse return refused;
+            tool.note_run(brake_key, result);
+            return tool.stream_result(arena, call, s, result);
+        }
         // `on` mode: the statements ran while the arguments streamed; take that run.
         if (s.config.mode == .on) {
             // A different final script must not admit the streamed script's owner calls.
@@ -668,10 +695,6 @@ fn run_script(
     }
     // Only the direct entry selects a language from the arguments.
     _ = args.selected_language() orelse return .{ .text = LUA_ONLY, .is_error = true };
-    const braked = tool.brake_refusal(arena, brake_key) catch return .{
-        .text = OUT_OF_MEMORY,
-        .is_error = true,
-    };
     if (braked) |refused| return refused;
     var rewind: seam.RewindCatalog = undefined;
     const catalog = if (call.rewind) |owner| joined: {
@@ -759,12 +782,7 @@ fn note_run(tool: *AgentTool, key: u64, result: codemode.Result) void {
     const store = &tool.session_store;
     store.mutex.lockUncancelable(tool.io);
     defer store.mutex.unlock(tool.io);
-    _ = store.brake.record(key, .{
-        .result = loop_brake.result_key(result.text),
-        .failed = result.failed,
-        .effect = result.effect_ran,
-        .tool_calls = result.tool_calls,
-    }, now_ms(tool.io));
+    _ = store.brake.record(key, codemode.brake_outcome(result), now_ms(tool.io));
 }
 
 fn now_ms(io: std.Io) i64 {
@@ -811,11 +829,12 @@ fn result_with_details(
     result: codemode.Result,
     ms: i64,
 ) Allocator.Error!agent_tools.Result {
-    const text = try tool.capped(arena, id, result.text);
+    const shown = try tool.capped(arena, id, result.text);
+    const text = shown.text;
     const base = result.details_json;
     const details = if (base.len >= 2 and base[base.len - 1] == '}') try arena.print(
         "{s},\"ms\":{d},\"preview_bytes\":{d},\"output_complete\":{s}}}",
-        .{ base[0 .. base.len - 1], ms, text.len, if (text.len == result.text.len) "true" else "false" },
+        .{ base[0 .. base.len - 1], ms, text.len, if (shown.complete) "true" else "false" },
     ) else base;
     return .{
         .text = text,
@@ -837,15 +856,43 @@ fn capped(
     arena: Allocator,
     id: []const u8,
     text: []const u8,
-) Allocator.Error![]const u8 {
-    if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) return text;
+) Allocator.Error!Shown {
+    if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) {
+        return .{ .text = text, .complete = true };
+    }
     const path = try tool.write_spill(arena, id, text);
-    // A JSON result keeps whole items in a valid envelope (trim.zig), not a cut mid-value.
-    if (try trim.fit_json(arena, text, cap.CAP, path)) |trimmed| switch (trimmed) {
-        .whole => |whole| if (!cap.over(.of_text(whole), cap.CAP, cap.OUT_LINES)) return whole,
-        .cut => |cut| return cut.json,
-    };
-    return cap.cap_text(arena, text, path);
+    return fit_shown(arena, text, tool.secrets, path);
+}
+
+/// The text a result shows.
+pub const Shown = struct {
+    text: []const u8,
+    /// The text holds all of the result: as it is, or as compact JSON.
+    complete: bool,
+};
+
+/// `text`, over the tool limit, fit to it; `spill_path` names the whole text ("" none). A JSON
+/// result keeps whole items in a valid envelope (trim.zig), or shows whole as compact JSON.
+/// Its secrets are masked inside its strings first: a cut never keeps part of a secret, and
+/// the agent's mask finds nothing to add a line to, which would end the JSON. Other text is
+/// cut by cap.zig.
+pub fn fit_shown(
+    arena: Allocator,
+    text: []const u8,
+    secrets: ?*secret_mask.Known,
+    spill_path: []const u8,
+) Allocator.Error!Shown {
+    if (trim.maybe_json(text)) {
+        const masked = try secret_mask.mask_json(arena, text, secrets);
+        const budget: trim.Budget = .{ .bytes = cap.CAP, .lines = cap.OUT_LINES };
+        if (try trim.fit_json(arena, masked.text, budget, spill_path)) |trimmed| switch (trimmed) {
+            .whole => |whole| if (!cap.over(.of_text(whole), cap.CAP, cap.OUT_LINES)) {
+                return .{ .text = whole, .complete = true };
+            },
+            .cut => |cut| return .{ .text = cut.json, .complete = false },
+        };
+    }
+    return .{ .text = try cap.cap_text(arena, text, spill_path), .complete = false };
 }
 
 /// Writes `text` to `<log_dir>/<call id>-<hex>.txt`. The path, in `arena`; "" when there is

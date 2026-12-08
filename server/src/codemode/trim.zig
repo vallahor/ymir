@@ -1,7 +1,8 @@
 //! Fits a result into a byte budget without cutting inside a JSON value. A JSON array keeps
 //! the longest prefix of whole items that fits, an object the longest prefix of whole fields,
 //! a string or plain text the longest prefix cut at a character. The cut result is one valid
-//! JSON object: the envelope fields, then `value`, the part kept.
+//! JSON object: the envelope fields, then `value`, the part kept. A JSON input nested deeper
+//! than DEPTH_MAX is cut as text: its values are never parsed or written again.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -31,6 +32,17 @@ pub const Cut = struct {
     json: []const u8,
 };
 
+/// The deepest JSON nesting that is parsed; a deeper input is text. Writing a JSON value
+/// recurses once per level.
+pub const DEPTH_MAX = 64;
+
+/// The size a result may have.
+pub const Budget = struct {
+    bytes: usize,
+    /// The lines (a line feed starts the next); compact JSON is one line.
+    lines: usize = std.math.maxInt(usize),
+};
+
 pub const Trimmed = union(enum) {
     /// The input fits: the input itself, or its compact JSON form when only that fits.
     whole: []const u8,
@@ -40,15 +52,24 @@ pub const Trimmed = union(enum) {
 /// The parts the binary search counts: whole items of an array or an object, or the bytes of
 /// a text.
 const Parts = union(enum) {
-    /// The JSON text of each element or of each `"key":value` field.
-    items: struct { kind: TruncatedKind, texts: []const []const u8 },
+    /// The JSON text of each element or of each `"key":value` field, as far as the budget can
+    /// hold them; `total` counts all.
+    items: struct { kind: TruncatedKind, texts: []const []const u8, total: usize },
     /// Valid UTF-8 text, cut at a character.
     bytes: struct { kind: TruncatedKind, text: []const u8 },
 
     fn total(parts: Parts) usize {
         return switch (parts) {
-            .items => |i| i.texts.len,
+            .items => |i| i.total,
             .bytes => |b| b.text.len,
+        };
+    }
+
+    /// The most parts that may fit: the binary search's upper end.
+    fn most(parts: Parts, max_bytes: usize) usize {
+        return switch (parts) {
+            .items => |i| i.texts.len,
+            .bytes => |b| @min(b.text.len, max_bytes),
         };
     }
 
@@ -59,38 +80,95 @@ const Parts = union(enum) {
     }
 };
 
-/// `input` within `max_bytes`. `spill_path` ("" for none) names the file with the whole
-/// input; the note points to it.
+/// `input` within `budget`. `spill_path` ("" for none) names the file with the whole input;
+/// the note points to it.
 pub fn fit(
     arena: Allocator,
     input: []const u8,
-    max_bytes: usize,
+    budget: Budget,
     spill_path: []const u8,
 ) Allocator.Error!Trimmed {
-    if (input.len <= max_bytes) return .{ .whole = input };
-    const parsed = try parse(arena, input);
-    if (parsed) |v| {
-        const compact = try std.json.Stringify.valueAlloc(arena, v, .{});
-        if (compact.len <= max_bytes) return .{ .whole = compact };
-    }
-    const parts = try parts_of(arena, input, parsed);
-    return .{ .cut = try search(arena, parts, input.len, max_bytes, spill_path) };
+    const parsed = if (depth_within(input)) try parse(arena, input) else null;
+    return fit_parsed(arena, input, parsed, budget, spill_path);
 }
 
 /// The same as `fit` for a JSON array, object or string only; null: the input is no such JSON
-/// value, and the caller cuts it as text its own way.
+/// value or nests deeper than DEPTH_MAX, and the caller cuts it as text its own way.
 pub fn fit_json(
     arena: Allocator,
     input: []const u8,
-    max_bytes: usize,
+    budget: Budget,
     spill_path: []const u8,
 ) Allocator.Error!?Trimmed {
+    if (!maybe_json(input)) return null;
     const parsed = try parse(arena, input) orelse return null;
     switch (parsed) {
         .array, .object, .string => {},
         else => return null,
     }
-    return try fit(arena, input, max_bytes, spill_path);
+    return try fit_parsed(arena, input, parsed, budget, spill_path);
+}
+
+/// The input may be a JSON array, object or string that fit_json takes: its first byte that is
+/// no white space opens one, and it nests at most DEPTH_MAX deep. No allocation.
+pub fn maybe_json(input: []const u8) bool {
+    const start = std.mem.trimStart(u8, input, " \t\r\n");
+    if (start.len == 0) return false;
+    switch (start[0]) {
+        '[', '{', '"' => {},
+        else => return false,
+    }
+    return depth_within(input);
+}
+
+/// The brackets of `input` outside its strings nest at most DEPTH_MAX deep.
+fn depth_within(input: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (input) |byte| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (byte == '\\') {
+                escaped = true;
+            } else if (byte == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (byte) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > DEPTH_MAX) return false;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn fit_parsed(
+    arena: Allocator,
+    input: []const u8,
+    parsed: ?std.json.Value,
+    budget: Budget,
+    spill_path: []const u8,
+) Allocator.Error!Trimmed {
+    if (input.len <= budget.bytes and line_count(input) <= budget.lines) return .{ .whole = input };
+    if (parsed) |v| {
+        // Compact JSON is one line.
+        const compact = try std.json.Stringify.valueAlloc(arena, v, .{});
+        if (compact.len <= budget.bytes) return .{ .whole = compact };
+    }
+    const parts = try parts_of(arena, input, parsed, budget.bytes);
+    return .{ .cut = try search(arena, parts, input.len, budget.bytes, spill_path) };
+}
+
+fn line_count(text: []const u8) usize {
+    return std.mem.countScalar(u8, text, '\n') + 1;
 }
 
 fn parse(arena: Allocator, input: []const u8) Allocator.Error!?std.json.Value {
@@ -100,30 +178,52 @@ fn parse(arena: Allocator, input: []const u8) Allocator.Error!?std.json.Value {
     };
 }
 
-fn parts_of(arena: Allocator, input: []const u8, parsed: ?std.json.Value) Allocator.Error!Parts {
+/// The parts of `parsed`, or of `input` as text. Items are written only while their sum,
+/// with a comma each, stays within `max_bytes`: more can never fit.
+fn parts_of(
+    arena: Allocator,
+    input: []const u8,
+    parsed: ?std.json.Value,
+    max_bytes: usize,
+) Allocator.Error!Parts {
     const v = parsed orelse return .{
         .bytes = .{ .kind = .text, .text = try valid_utf8(arena, input) },
     };
     switch (v) {
         .array => |list| {
-            const texts = try arena.alloc([]const u8, list.items.len);
-            for (list.items, texts) |item, *t| {
-                t.* = try std.json.Stringify.valueAlloc(arena, item, .{});
+            var texts: std.ArrayList([]const u8) = .empty;
+            var sum: usize = 0;
+            for (list.items) |item| {
+                const t = try std.json.Stringify.valueAlloc(arena, item, .{});
+                sum += t.len + 1;
+                if (sum > max_bytes) break;
+                try texts.append(arena, t);
             }
-            return .{ .items = .{ .kind = .array, .texts = texts } };
+            return .{ .items = .{
+                .kind = .array,
+                .texts = texts.items,
+                .total = list.items.len,
+            } };
         },
         .object => |map| {
-            const texts = try arena.alloc([]const u8, map.count());
+            var texts: std.ArrayList([]const u8) = .empty;
+            var sum: usize = 0;
             var it = map.iterator();
-            var i: usize = 0;
-            while (it.next()) |entry| : (i += 1) {
-                texts[i] = try std.fmt.allocPrint(arena, "{f}:{s}", .{
+            while (it.next()) |entry| {
+                const t = try std.fmt.allocPrint(arena, "{f}:{s}", .{
                     std.json.fmt(entry.key_ptr.*, .{}),
                     try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{}),
                 });
+                sum += t.len + 1;
+                if (sum > max_bytes) break;
+                try texts.append(arena, t);
             }
-            assert(i == texts.len);
-            return .{ .items = .{ .kind = .object, .texts = texts } };
+            assert(texts.items.len <= map.count());
+            return .{ .items = .{
+                .kind = .object,
+                .texts = texts.items,
+                .total = map.count(),
+            } };
         },
         .string => |s| return .{ .bytes = .{ .kind = .string, .text = s } },
         // A number, a boolean or null that does not fit: its JSON text, as text.
@@ -141,7 +241,7 @@ fn search(
     spill_path: []const u8,
 ) Allocator.Error!Cut {
     var lo: usize = 0;
-    var hi: usize = parts.total();
+    var hi: usize = parts.most(max_bytes);
     while (lo < hi) {
         const mid = lo + (hi - lo + 1) / 2;
         const cut = try render(arena, parts, mid, total_bytes, spill_path);
@@ -212,7 +312,13 @@ pub fn note(
     spill_path: []const u8,
 ) Allocator.Error![]const u8 {
     const head = switch (kind) {
-        .array => try std.fmt.allocPrint(
+        .array => if (returned == 0) try std.fmt.allocPrint(
+            arena,
+            "kept 0 of {d} items: the first item alone is over the budget. Next step: project " ++
+                "in Lua before you return, e.g. pick(r, {{\"path\", \"line\"}}), or return " ++
+                "fewer fields of each item",
+            .{total},
+        ) else try std.fmt.allocPrint(
             arena,
             "kept the first {d} of {d} items whole. Next step: project in Lua before you " ++
                 "return, e.g. pick(r, {{\"path\", \"line\"}}), or return a slice such as " ++

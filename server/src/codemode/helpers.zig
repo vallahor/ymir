@@ -3057,13 +3057,14 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         .text => |text| text,
         .missing => |why| return eval.throw(ev, why),
     };
-    if (try discovery_ref(ev, c.context, .signature, name, args)) |ref| {
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ref));
-    }
-    const example = session_example(c.context, name) orelse
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
-    const full = try with_example(ev.arena, name, text, example);
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, full));
+    // tools.NAME and NAME give the same example and are the same lookup.
+    const bare = tool_part(name);
+    const full = if (session_example(c.context, bare)) |example|
+        try with_example(ev.arena, name, text, example)
+    else
+        text;
+    const ref = try discovery_ref(ev, c.context, .signature, bare, full, args);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ref orelse full));
 }
 
 /// The copy-paste call of a bare tool name (help.EXAMPLES) in a run of an agent session; a run
@@ -3086,13 +3087,15 @@ fn with_example(
     return std.mem.concat(arena, u8, &.{ body, "\nExample: ", example, root_line });
 }
 
-/// The compact reference of a lookup an earlier run of the session gave in full; null: give
-/// the full text (no session, the first lookup, a repeat in this run, or {full=true}).
+/// The compact reference of a lookup whose full `text` an earlier run of the session gave; null:
+/// give the full text (no session, the first lookup, a changed text, a repeat in this run, or
+/// {full=true}).
 fn discovery_ref(
     ev: *Eval,
     context: *const Context,
     kind: discovery.Lookup,
     name: []const u8,
+    text: []const u8,
     args: []const Value,
 ) LuaFailure!?[]const u8 {
     const link = context.discovery orelse return null;
@@ -3100,7 +3103,7 @@ fn discovery_ref(
     if (options.kind == .table and value.truthy(value.raw_get_str(&ev.o, options.u.t, "full"))) {
         return null;
     }
-    return switch (link.lookup(kind, name)) {
+    return switch (link.lookup(kind, name, text)) {
         .full => null,
         .seen => try discovery.compact_ref(ev.arena, kind, name),
     };
@@ -3231,7 +3234,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         try put_text(ev, out, "example", example);
         try report.print(ev.arena, "\nExample: {s}", .{example});
     }
-    const ref = try discovery_ref(ev, c.context, .contract, full_name, args);
+    const ref = try discovery_ref(ev, c.context, .contract, name, report.items, args);
     try put_text(ev, out, "text", ref orelse report.items);
     return lib.ret1(ev, text_result(ev, out));
 }
