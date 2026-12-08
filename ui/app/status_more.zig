@@ -4,11 +4,71 @@ const std = @import("std");
 const skills_menu = @import("skills_menu.zig");
 const Palette = @import("palette.zig").Palette;
 const native_subscription = @import("settings_providers.zig").native_subscription;
+const ymir_client = @import("ymir_client");
+const wire = ymir_client.wire;
+const format = ymir_client.usage_format;
 const ymui = @import("ymui");
 const elements = ymui.elements;
 const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
+
+/// The scope shown in the status Usage popover.
+pub const UsageScope = enum(u8) { session, project };
+/// The fetch state of the status Usage popover.
+pub const UsageFetch = enum(u8) { idle, requested, loading, ready, failed, no_session };
+/// Top models displayed in the status Usage popover.
+pub const USAGE_MODELS_MAX = 4;
+
+fn Text(comptime capacity: u16) type {
+    return struct {
+        const Self = @This();
+        bytes: [capacity]u8 = undefined,
+        len: u16 = 0,
+
+        fn set(text: *Self, value: []const u8) void {
+            const n = @min(value.len, capacity);
+            @memcpy(text.bytes[0..n], value[0..n]);
+            text.len = @intCast(n);
+        }
+
+        fn print(text: *Self, comptime fmt_str: []const u8, args: anytype) void {
+            var writer: std.Io.Writer = .fixed(&text.bytes);
+            writer.print(fmt_str, args) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+            text.len = @intCast(writer.end);
+        }
+
+        pub fn get(text: *const Self) []const u8 {
+            return text.bytes[0..text.len];
+        }
+    };
+}
+
+pub const UsageModel = struct {
+    name: Text(64) = .{},
+    provider: Text(32) = .{},
+    cost_usd: f64 = 0,
+    total_tokens: u64 = 0,
+    model_calls: u64 = 0,
+};
+
+pub const UsageSnapshot = struct {
+    cost_total: f64 = 0,
+    cost_reported: f64 = 0,
+    cost_estimated: f64 = 0,
+    cache_savings: f64 = 0,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    model_calls: u64 = 0,
+    sessions_count: u64 = 0,
+    models: [USAGE_MODELS_MAX]UsageModel = @splat(.{}),
+    models_len: u8 = 0,
+};
 
 opener: ymui.Id = .none,
 card: ymui.Id = .none,
@@ -19,6 +79,14 @@ skill_card: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
 plugins_open: bool = false,
+usage_open: bool = false,
+usage_scope: UsageScope = .session,
+usage_fetch: UsageFetch = .idle,
+usage_data: UsageSnapshot = .{},
+usage_error: Text(160) = .{},
+usage_session_hash: u64 = 0,
+usage_height: f32 = 0,
+open_usage_settings: ?UsageScope = null,
 requested: bool = false,
 
 pub const Action = enum {
@@ -61,6 +129,15 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                 if (!key.mods.is_none() or key.action != .press) continue;
                 const activate = key.code == .enter or (key.code == .codepoint and
                     key.codepoint == ' ');
+                if (menu.usage_open) {
+                    if (key.code == .escape) {
+                        menu.usage_open = false;
+                        menu.list = .none;
+                        ctx.focus_from_keyboard(menu.opener, @src());
+                        ctx.refresh(@src());
+                    }
+                    continue;
+                }
                 if (menu.plugins_open) {
                     if (activate) {
                         ctx.drop_presses(@src());
@@ -109,6 +186,83 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
 
 pub fn close(menu: *StatusMore) void {
     menu.* = .{ .opener = menu.opener };
+}
+
+/// Returns the scope to fetch once when the Usage popover needs fresh data.
+pub fn take_usage_fetch(menu: *StatusMore) ?UsageScope {
+    if (menu.usage_fetch != .requested) return null;
+    menu.usage_fetch = .loading;
+    return menu.usage_scope;
+}
+
+/// Stores a summary reply for the Usage popover without heap allocations.
+pub fn set_usage_summary(menu: *StatusMore, summary: wire.XUsageSummaryResult) void {
+    var snap: UsageSnapshot = .{
+        .cost_total = summary.cost.total,
+        .cost_reported = summary.cost.provider_reported_usd,
+        .cost_estimated = summary.cost.estimated_usd,
+        .cache_savings = summary.cost.cache_savings,
+        .input_tokens = summary.totals.input_tokens,
+        .output_tokens = summary.totals.output_tokens,
+        .cache_read_tokens = summary.totals.cache_read_tokens,
+        .cache_write_tokens = summary.totals.cache_write_tokens,
+        .total_tokens = summary.totals.total_tokens,
+        .model_calls = summary.totals.model_calls,
+        .sessions_count = summary.totals.sessions_count,
+    };
+    const rows = summary.rows;
+    var used_mask: [64]bool = @splat(false);
+    const limit = @min(rows.len, used_mask.len);
+    var out_len: u8 = 0;
+    while (out_len < USAGE_MODELS_MAX and out_len < limit) {
+        var best: ?usize = null;
+        for (0..limit) |i| {
+            if (used_mask[i]) continue;
+            if (best) |b| {
+                const a_row = rows[i];
+                const b_row = rows[b];
+                const better = if (a_row.cost.total != b_row.cost.total)
+                    a_row.cost.total > b_row.cost.total
+                else
+                    a_row.totals.total_tokens > b_row.totals.total_tokens;
+                if (better) best = i;
+            } else {
+                best = i;
+            }
+        }
+        const idx = best orelse break;
+        used_mask[idx] = true;
+        const row = rows[idx];
+        var item: UsageModel = .{
+            .cost_usd = row.cost.total,
+            .total_tokens = row.totals.total_tokens,
+            .model_calls = row.totals.model_calls,
+        };
+        item.name.set(if (row.label.len > 0) row.label else row.key);
+        item.provider.set(row.provider);
+        snap.models[out_len] = item;
+        out_len += 1;
+    }
+    snap.models_len = out_len;
+    menu.usage_data = snap;
+    menu.usage_error.len = 0;
+    menu.usage_fetch = .ready;
+}
+
+pub fn set_usage_failed(menu: *StatusMore, message: []const u8) void {
+    menu.usage_fetch = .failed;
+    menu.usage_error.set(if (message.len > 0) message else "The host did not send usage");
+}
+
+pub fn set_usage_no_session(menu: *StatusMore) void {
+    menu.usage_fetch = .no_session;
+}
+
+/// Returns the scope when the user clicked "Open full Usage" inside the popover.
+pub fn take_open_usage_settings(menu: *StatusMore) ?UsageScope {
+    const scope = menu.open_usage_settings;
+    menu.open_usage_settings = null;
+    return scope;
 }
 
 const MORE_TAB_TOP = 32;
@@ -332,13 +486,15 @@ fn draw_gap(ctx: *Context, gap: f32) Error!void {
     try tree.lower(ctx, div().at(@src()).w(.{ .fixed = gap }));
 }
 
-const Tab = enum { skills, plugins, payload, profiler };
+const Tab = enum { skills, plugins, payload, usage };
 /// The bar's height and its gap above the status row; the Skills list has the same gap
 /// above the bar.
 const BAR_HEIGHT = 30;
 const BAR_GAP = 4;
+const USAGE_SCOPE_LABELS = [_][]const u8{ "Session", "Project" };
 
-/// Skills uses the session catalog. Plugins lists built-in integrations.
+/// Skills uses the session catalog. Plugins lists built-in integrations. Usage shows quick
+/// session or project cost and token metrics.
 pub fn draw_bar(
     menu: *StatusMore,
     ctx: *Context,
@@ -362,7 +518,7 @@ pub fn draw_bar(
     const scale = ctx.metrics.line / 20;
     var buffer: [32]u8 = undefined;
     const skills = std.mem.print(&buffer, "Skills ({d})", .{loaded}) catch unreachable;
-    const labels = [_][]const u8{ skills, "Plugins", "Payload", "Profiler" };
+    const labels = [_][]const u8{ skills, "Plugins", "Payload", "Usage" };
     var widths: [labels.len]f32 = undefined;
     var width = 6 * scale;
     for (labels, &widths) |label, *extent| {
@@ -394,26 +550,36 @@ pub fn draw_bar(
     var choice: ?Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
         const id = try ctx.make_id(@src(), .{ .number = i });
-        const usable = tab == .plugins or (tab == .skills and availability == .ready);
+        const usable = tab == .plugins or tab == .usage or
+            (tab == .skills and availability == .ready);
         const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = !usable });
         if (hit.fired()) {
             switch (tab) {
                 .skills => {
                     menu.plugins_open = false;
+                    menu.usage_open = false;
                     if (picker.shown) picker.close() else picker.open();
                 },
                 .plugins => {
                     picker.close();
+                    menu.usage_open = false;
                     menu.plugins_open = !menu.plugins_open;
                 },
-                .payload, .profiler => unreachable,
+                .usage => {
+                    picker.close();
+                    menu.plugins_open = false;
+                    menu.usage_open = !menu.usage_open;
+                    if (menu.usage_open) menu.usage_fetch = .requested;
+                },
+                .payload => unreachable,
             }
             ctx.refresh(@src());
         }
         const selected = switch (tab) {
             .skills => picker.shown,
             .plugins => menu.plugins_open,
-            .payload, .profiler => false,
+            .usage => menu.usage_open,
+            .payload => false,
         };
         const hot = hit.hovered or hit.ring;
         const chip_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
@@ -430,9 +596,8 @@ pub fn draw_bar(
                     "Loading skills…"
                 else
                     "No skills found for this project (Settings → Skills)",
-                .plugins => unreachable,
+                .plugins, .usage => unreachable,
                 .payload => "Payload inspection is not available in this client",
-                .profiler => "Profiling is not available in this client",
             })
             .side(.above)
             .show(ctx);
@@ -450,11 +615,14 @@ pub fn draw_bar(
         }
         chip_box.end(ctx);
     }
+    const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
     if (menu.plugins_open) {
-        const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
         if (try menu.draw_plugins(ctx, row, x + width / 2, bar_top, scale)) {
             return .subscription;
         }
+    }
+    if (menu.usage_open) {
+        try menu.draw_usage(ctx, row, x + width / 2, bar_top);
     }
     return choice;
 }
@@ -498,4 +666,231 @@ fn draw_plugins(
         .overflow_x_hidden().bg(if (hit.hovered or hit.ring) .hover else .none).rounded(.inner)
         .child(elements.text(name).whitespace_nowrap()));
     return hit.fired();
+}
+
+/// Anchored Usage popover above the More bar with Session/Project scope toggle, KPIs, top
+/// models, and a button to open full Usage in Settings.
+fn draw_usage(
+    menu: *StatusMore,
+    ctx: *Context,
+    row: ymui.metrics.Rect,
+    center_x: f32,
+    bar_top: f32,
+) Error!void {
+    const Rule = ymui.components.Rule;
+    const width = @min(row.width, ctx.metrics.line * 16);
+    const est_height: f32 = if (menu.usage_height > 0)
+        menu.usage_height
+    else if (menu.usage_fetch == .ready)
+        ctx.metrics.line * 11
+    else
+        ctx.metrics.line * 6;
+    const x = std.math.clamp(center_x - width / 2, row.x, @max(row.x, row.x + row.width - width));
+    const y = @max(0, bar_top - ctx.metrics.gap(.sm) - est_height);
+    const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .anchored().left(x).top(y).layer(.menu).popup_shadow().semantic(.group)
+        .tag("status_usage").flex_col().w(.{ .fixed = width }).p(.md).gap(.sm)
+        .bg(.surface).border(.thin).border_color(.border_focus).rounded(.card));
+    defer card.end(ctx);
+    menu.list = card.id;
+
+    if (ctx.box_of(menu.list)) |solved| {
+        if (solved.height > 0 and @abs(menu.usage_height - solved.height) > 0.5) {
+            menu.usage_height = solved.height;
+            ctx.refresh(@src());
+        }
+    } else ctx.refresh(@src());
+
+    // Header: title + Session/Project segmented selector.
+    {
+        const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w(.grow).items_center().gap(.sm));
+        defer hdr.end(ctx);
+        _ = try ymui.label(ctx, @src(), "Usage", .{ .role = .bold, .color = .strong });
+        try ymui.spacer(ctx, @src(), .none);
+        var selected: u32 = @backingInt(menu.usage_scope);
+        if (try ymui.Segmented.new(&selected, &USAGE_SCOPE_LABELS)
+            .tag("status_usage_scope")
+            .accessible_label("Usage scope")
+            .show(ctx, @src()))
+        {
+            const next_scope = std.enums.values(UsageScope)[selected];
+            if (next_scope != menu.usage_scope) {
+                menu.usage_scope = next_scope;
+                menu.usage_fetch = .requested;
+                ctx.refresh(@src());
+            }
+        }
+    }
+
+    try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+
+    switch (menu.usage_fetch) {
+        .idle, .requested, .loading => {
+            _ = try ymui.label(ctx, @src(), "Reading usage…", .{
+                .tag = "status_usage_loading",
+                .role = .small,
+                .color = .muted,
+            });
+        },
+        .no_session => {
+            _ = try ymui.label(ctx, @src(), "Open a session to see usage", .{
+                .tag = "status_usage_no_session",
+                .role = .small,
+                .color = .muted,
+            });
+        },
+        .failed => {
+            _ = try ymui.label(ctx, @src(), menu.usage_error.get(), .{
+                .tag = "status_usage_error",
+                .role = .small,
+                .color = .danger,
+            });
+        },
+        .ready => {
+            const d = menu.usage_data;
+            var a: [format.TEXT_MAX]u8 = undefined;
+            var b: [format.TEXT_MAX]u8 = undefined;
+            var c: [format.TEXT_MAX]u8 = undefined;
+            var note: Text(160) = .{};
+
+            // Cost KPI
+            try draw_usage_kv(
+                ctx,
+                @src(),
+                "Total cost",
+                format.money(&a, d.cost_total),
+                "status_usage_cost",
+                .strong,
+            );
+            note.print("Reported {s} · Estimated {s}", .{
+                format.money(&a, d.cost_reported),
+                format.money(&b, d.cost_estimated),
+            });
+            _ = try ymui.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
+
+            // Tokens KPI
+            try draw_usage_kv(
+                ctx,
+                @src(),
+                "Tokens",
+                format.tokens(&a, d.total_tokens),
+                "status_usage_tokens",
+                .strong,
+            );
+            const cached = d.cache_read_tokens + d.cache_write_tokens;
+            note.print("In {s} · Out {s} · Cached {s}", .{
+                format.tokens(&a, d.input_tokens),
+                format.tokens(&b, d.output_tokens),
+                format.tokens(&c, cached),
+            });
+            _ = try ymui.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
+
+            // Cache savings KPI
+            note.print("{s} saved", .{format.money(&a, d.cache_savings)});
+            try draw_usage_kv(
+                ctx,
+                @src(),
+                "Cache savings",
+                note.get(),
+                "status_usage_savings",
+                if (d.cache_savings > 0) .success else .muted,
+            );
+            if (menu.usage_scope == .project) {
+                note.print("{d} model calls · {d} sessions", .{ d.model_calls, d.sessions_count });
+            } else {
+                note.print("{d} model calls", .{d.model_calls});
+            }
+            _ = try ymui.label(ctx, @src(), note.get(), .{ .role = .small, .color = .muted });
+
+            if (d.models_len > 0) {
+                try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+                _ = try ymui.label(ctx, @src(), "Top models", .{
+                    .role = .small,
+                    .color = .muted,
+                });
+                const top_cost = d.models[0].cost_usd;
+                const top_tokens: f64 = @floatFromInt(d.models[0].total_tokens);
+                for (d.models[0..d.models_len], 0..) |model, at| {
+                    var tag_buf: Text(32) = .{};
+                    tag_buf.print("status_usage_model_{d}", .{at});
+                    var val_buf: Text(64) = .{};
+                    val_buf.print("{s} · {s}", .{
+                        format.money(&a, model.cost_usd),
+                        format.tokens(&b, model.total_tokens),
+                    });
+                    const key: ymui.id.Key = .{ .number = at };
+                    const item_col = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                        .key(at).tag(tag_buf.get()).flex_col().w(.grow).gap(.xs));
+                    {
+                        var row_tree = elements.open(ctx);
+                        const item_row = try row_tree.begin_and_close(
+                            ctx,
+                            div().at(@src()).key(at).flex_row().w(.grow).items_center().gap(.sm),
+                        );
+                        defer item_row.end(ctx);
+                        _ = try ymui.label(ctx, @src(), model.name.get(), .{
+                            .key = key,
+                            .role = .small,
+                            .color = .text,
+                            .wrap = .none,
+                        });
+                        try ymui.spacer(ctx, @src(), key);
+                        _ = try ymui.label(ctx, @src(), val_buf.get(), .{
+                            .key = key,
+                            .role = .small,
+                            .color = .muted,
+                            .wrap = .none,
+                        });
+                    }
+                    const share: f64 = if (top_cost > 0)
+                        model.cost_usd / top_cost
+                    else if (top_tokens > 0)
+                        @as(f64, @floatFromInt(model.total_tokens)) / top_tokens
+                    else
+                        0;
+                    try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(share, 0, 1)), .{
+                        .key = key,
+                        .tone = .accent,
+                    });
+                    item_col.end(ctx);
+                }
+            } else if (d.model_calls == 0) {
+                _ = try ymui.label(ctx, @src(), "No model calls yet", .{
+                    .tag = "status_usage_empty",
+                    .role = .small,
+                    .color = .muted,
+                });
+            }
+        },
+    }
+
+    try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+    if (try ymui.Button.wide(ctx, @src(), "Open full Usage", .{
+        .tag = "status_usage_open_settings",
+        .variant = .secondary,
+    })) {
+        menu.open_usage_settings = menu.usage_scope;
+        ctx.refresh(@src());
+    }
+}
+
+fn draw_usage_kv(
+    ctx: *Context,
+    comptime src: std.lang.SourceLocation,
+    title: []const u8,
+    value: []const u8,
+    value_tag: []const u8,
+    value_color: ymui.command.ColorToken,
+) Error!void {
+    const kv = try elements.open(ctx).begin_and_close(ctx, div().at(src)
+        .flex_row().w(.grow).items_center().gap(.sm));
+    defer kv.end(ctx);
+    _ = try ymui.label(ctx, @src(), title, .{ .role = .small, .color = .muted });
+    try ymui.spacer(ctx, @src(), .none);
+    _ = try ymui.label(ctx, @src(), value, .{
+        .tag = value_tag,
+        .role = .bold,
+        .color = value_color,
+    });
 }

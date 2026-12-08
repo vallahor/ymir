@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
 const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const ask_file = @import("ask.zig");
@@ -1863,6 +1864,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
 /// Draw the deferred hovered Worker or Oracle card above all columns
 /// (sidebar_post, worker_card, src/gui/app_sidebar.odin:1242-1260).
 pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
+    sync_status_more_usage(app, ctx);
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
     if (!app.side.hover_card.active or app.side.ctx_menu.open) return;
@@ -2076,7 +2078,45 @@ fn search_build(
     }
 }
 
-/// The settings gear at the bottom left: it shows or hides Settings.
+/// Opens Settings → Usage on `scope` and requests a fresh usage summary.
+fn open_usage_settings(app: *App, ctx: *Context, scope: ymir_client.wire.UsageScope) void {
+    app.status.more.close();
+    app.skills.close();
+    app.palette.close();
+    app.usage_page.open_scope(scope, ctx);
+    app.settings_window.open_page(.usage);
+    if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
+    ctx.focus = .none;
+    ctx.refresh(@src());
+}
+
+/// Bridges the status More Usage popover's fetch requests and "Open full Usage" button to
+/// `UsagePage` and `SettingsWindow`.
+fn sync_status_more_usage(app: *App, ctx: *Context) void {
+    const more = &app.status.more;
+    if (more.usage_open and more.usage_scope == .session) {
+        const cur = app.current() orelse "";
+        const hash = std.hash.Wyhash.hash(0, cur);
+        if (more.usage_session_hash != hash) {
+            const had_hash = more.usage_session_hash != 0;
+            more.usage_session_hash = hash;
+            if (had_hash and more.usage_fetch == .ready) {
+                more.usage_fetch = .requested;
+                ctx.refresh(@src());
+            }
+        }
+    }
+    app.usage_page.popover_requested = (more.usage_fetch == .requested);
+    if (more.take_open_usage_settings()) |scope| {
+        const wire_scope: ymir_client.wire.UsageScope = switch (scope) {
+            .session => .session,
+            .project => .project,
+        };
+        open_usage_settings(app, ctx, wire_scope);
+    }
+}
+
+/// The footer of the sidebar: the settings gear at the bottom left and Global Usage on the right.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("side_foot")
         .flex_row().w(.grow).h(.{ .fixed = sizes.foot }).items_center());
@@ -2089,6 +2129,46 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     };
     if (try kit.IconButton.button(ctx, @src(), .oct_gear, look)) {
         app.toggle_settings_window(ctx);
+    }
+    if (ctx.metrics.unit == .pixel) {
+        try ymui.spacer(ctx, @src(), .none);
+        const has_global_cost = app.usage_page.summary_arena != null and
+            app.usage_page.scope == .global and app.usage_page.summary.cost.total > 0;
+        if (has_global_cost) {
+            var cost_buf: [ymir_client.usage_format.TEXT_MAX]u8 = undefined;
+            const cost_text = ymir_client.usage_format.money(
+                &cost_buf,
+                app.usage_page.summary.cost.total,
+            );
+            const id = try ctx.make_id(@src(), .none);
+            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 0 });
+            const hot = hit.hovered or hit.ring;
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().with_id(id).hit(hit).tag("side_usage").semantic(.button)
+                .accessible_label("Global usage").flex_row().h(.{ .fixed = button }).px(.sm)
+                .gap(.xs).items_center().rounded(.pill)
+                .bg(if (hot) .hover else .none)
+                .child(ymui.components.Icon.new(.timer).icon_size(.small)
+                    .text_color(if (hot) .strong else .muted))
+                .child(elements.text(cost_text).text_role(.small)
+                .text_color(if (hot) .strong else .muted).whitespace_nowrap()));
+            if (hit.hovered) {
+                try kit.Tooltip.new(id).text("Global usage").side(.above).show(ctx);
+            }
+            if (hit.fired()) open_usage_settings(app, ctx, .global);
+        } else {
+            const usage_look: kit.IconButton.Options = .{
+                .shape = .action,
+                .side = button,
+                .tag = "side_usage",
+                .tooltip_text = "Global usage",
+                .accessible_label = "Global usage",
+            };
+            if (try kit.IconButton.button(ctx, @src(), .timer, usage_look)) {
+                open_usage_settings(app, ctx, .global);
+            }
+        }
     }
     row.end(ctx);
 }
