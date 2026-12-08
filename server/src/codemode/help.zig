@@ -438,6 +438,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "null. Bad JSON raises." },
     .{ "json.array", "json.array(t?) -> t marked as a JSON array (json.encode(json.array{}) is [])." },
     .{ "json.object", "json.object(t?) -> t marked as a JSON object (json.encode(json.object{}) is {})." },
+    .{ "stat", "stat{path:string} -> {path, exists:boolean, kind?:\"file\"|\"dir\"|" ++
+        "\"symlink\"|\"other\", size?:integer, mtime_ns?:integer, is_dir:boolean, " ++
+        "is_file:boolean, text}: facts of the path itself (a link is not followed) under the " ++
+        "read policy; a missing path is exists=false, a refused path raises." },
+    .{ "disk_free", "disk_free{path?:string (the workspace root)} -> {path, " ++
+        "free_bytes:integer, total_bytes:integer, text}: the space of the path's volume " ++
+        "under the list policy; raises where statvfs is not available." },
+    .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
+        "or scalar), decoded to Lua before the code runs; nil without one." },
     .{ "signature", "signature(name:string) -> string: the call form of a tool or helper, its fields and " ++
         "what it returns. \"-> 2 values\" means several values, not a table: local a, b = " ++
         "f{...}." },
@@ -870,6 +879,18 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"ref"},
         },
     } } },
+    .{ "stat", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"path"},
+            .required = &.{"path"},
+        },
+    } } },
+    .{ "disk_free", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"path"},
+            .required = &.{},
+        },
+    } } },
 });
 
 // Return descriptions are JSON data so contract() can expose the same lists to Lua.
@@ -992,6 +1013,17 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "workflow.resume",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "stat",
+        "[{\"mode\":\"data\",\"optional\":[\"kind\",\"size\",\"mtime_ns\"]," ++
+            "\"required\":[\"path\",\"exists\",\"is_dir\",\"is_file\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "disk_free",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"path\",\"free_bytes\"," ++
+            "\"total_bytes\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
     },
 });
 

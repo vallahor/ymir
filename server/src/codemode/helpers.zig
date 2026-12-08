@@ -27,6 +27,7 @@ const steps_lane = @import("steps_lane.zig");
 const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
+const os_tag = @import("builtin").os.tag;
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -957,6 +958,16 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_patch.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "patch", wf_patch);
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(wf_tbl));
+    }
+    // The file facts helpers: globals with the helpers' context, outside the Helper set.
+    const facts = [_]struct { []const u8, value.Builtin }{
+        .{ "stat", lua_stat },
+        .{ "disk_free", lua_disk_free },
+    };
+    for (facts) |entry| {
+        const f = try lib.builtin(ev, entry[0], entry[1]);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, ev.globals, entry[0], f);
     }
     for (TOOL_ALIASES) |name| {
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
@@ -7349,6 +7360,157 @@ fn lua_disk(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     }
     return lib.ret1(ev, text_result(ev, out));
 }
+
+const STAT_USAGE = "stat{path=\"src/main.zig\"}";
+const DISK_FREE_USAGE = "disk_free{path?=\".\"}";
+
+/// The `path` of a facts helper's argument: `NAME{path=...}` or `NAME("...")`; "" when the
+/// helper may go without one (`optional`).
+fn facts_path(
+    ev: *Eval,
+    args: []const Value,
+    usage: []const u8,
+    optional: bool,
+) LuaFailure![]const u8 {
+    const given = lib.arg(args, 0);
+    const path_value = switch (given.kind) {
+        .string => given,
+        .table => get(ev, given.u.t, "path"),
+        .nil => NIL,
+        else => return eval.throw(ev, try ev.arena.print("usage: {s}", .{usage})),
+    };
+    if (path_value.kind == .nil and optional) return "";
+    if (path_value.kind != .string or path_value.n == 0) {
+        return eval.throw(ev, try ev.arena.print("{s}: a path string is required", .{usage}));
+    }
+    return ev.arena.dupe(u8, value.as_str(&ev.o, path_value));
+}
+
+/// The path `tool_name` may open for `raw` after the policy gate: the gate's own path when it
+/// gave one, else `raw` from the workspace root. A refusal ends the call.
+fn facts_resolved(
+    ev: *Eval,
+    context: *const Context,
+    tool_name: []const u8,
+    raw: []const u8,
+) LuaFailure![]const u8 {
+    const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(raw, .{})});
+    const checked = try codemode.gate_check_path(ev, tool_name, gate_args);
+    if (checked.refused) |why| return eval.throw(ev, why);
+    if (checked.resolved_path.len > 0) return checked.resolved_path;
+    return platform_paths.tool_path(ev.arena, context.root, context.home_env, raw);
+}
+
+fn int_of(n: i128) Value {
+    return value.int_value(std.math.cast(i64, n) orelse std.math.maxInt(i64));
+}
+
+/// stat{path=...}: {path, exists, kind, size, mtime_ns, is_dir, is_file, text} of the path
+/// itself (a link is not followed), after the read policy check. A missing path is
+/// exists=false; a refused path raises.
+fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const context = context_of(ev, f);
+    const raw = try facts_path(ev, args, STAT_USAGE, false);
+    const io = context.io orelse return eval.throw(ev, "stat: no file access in this run");
+    const resolved = try facts_resolved(ev, context, "read", raw);
+    const out = try new_table(ev);
+    try put_text(ev, out, "path", raw);
+    const info = std.Io.Dir.cwd().statFile(io, resolved, .{ .follow_symlinks = false }) catch |e|
+        switch (e) {
+            error.FileNotFound, error.NotDir => {
+                try put(ev, out, "exists", bool_value(false));
+                try put(ev, out, "is_dir", bool_value(false));
+                try put(ev, out, "is_file", bool_value(false));
+                try put_text(ev, out, "text", try ev.arena.print("{s}: no such path", .{raw}));
+                return lib.ret1(ev, text_result(ev, out));
+            },
+            else => return eval.throw(
+                ev,
+                try ev.arena.print("stat({s}): {s}", .{ raw, @errorName(e) }),
+            ),
+        };
+    const kind: []const u8 = switch (info.kind) {
+        .file => "file",
+        .directory => "dir",
+        .sym_link => "symlink",
+        else => "other",
+    };
+    try put(ev, out, "exists", bool_value(true));
+    try put_text(ev, out, "kind", kind);
+    try put(ev, out, "size", int_of(info.size));
+    try put(ev, out, "mtime_ns", int_of(info.mtime.nanoseconds));
+    try put(ev, out, "is_dir", bool_value(info.kind == .directory));
+    try put(ev, out, "is_file", bool_value(info.kind == .file));
+    const line = try ev.arena.print("{s}: {s}, {d} bytes", .{ raw, kind, info.size });
+    try put_text(ev, out, "text", line);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// disk_free{path?}: {path, free_bytes, total_bytes, text} of the volume of `path` (the
+/// workspace root by default), after the list policy check. POSIX statvfs only.
+fn lua_disk_free(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const context = context_of(ev, f);
+    const given = try facts_path(ev, args, DISK_FREE_USAGE, true);
+    if (VolumeFacts == void) return eval.throw(ev, "disk_free: not supported on this system");
+    if (given.len == 0 and context.root.len == 0) {
+        return eval.throw(ev, "disk_free: workspace root is unavailable");
+    }
+    const raw = if (given.len > 0) given else ".";
+    const resolved = try facts_resolved(ev, context, "ls", raw);
+    const volume = volume_of(resolved) orelse
+        return eval.throw(ev, try ev.arena.print("disk_free: cannot stat {s}", .{raw}));
+    const out = try new_table(ev);
+    try put_text(ev, out, "path", resolved);
+    try put(ev, out, "free_bytes", int_of(volume.free));
+    try put(ev, out, "total_bytes", int_of(volume.total));
+    const line = try ev.arena.print(
+        "{s}: {d} of {d} bytes free",
+        .{ resolved, volume.free, volume.total },
+    );
+    try put_text(ev, out, "text", line);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+const Volume = struct { free: u64, total: u64 };
+
+/// The free (for the user) and total bytes of the volume of `path`; null: not measured.
+fn volume_of(path: []const u8) ?Volume {
+    if (VolumeFacts == void) return null;
+    var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len == 0 or path.len > std.fs.max_path_bytes) return null;
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = 0;
+    var facts: VolumeFacts = undefined;
+    if (statvfs(buffer[0..path.len :0], &facts) != 0) return null;
+    const max = std.math.maxInt(u64);
+    return .{
+        .free = std.math.mul(u64, facts.bavail, facts.frsize) catch max,
+        .total = std.math.mul(u64, facts.blocks, facts.frsize) catch max,
+    };
+}
+
+/// The head of the C library's `struct statvfs`; `rest` covers the fields after it.
+const VolumeFacts = switch (os_tag) {
+    .linux => if (@sizeOf(c_ulong) == 8) extern struct {
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        rest: [16]u64,
+    } else void,
+    .macos => extern struct {
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: c_uint,
+        bfree: c_uint,
+        bavail: c_uint,
+        rest: [16]u64,
+    },
+    else => void,
+};
+
+extern "c" fn statvfs(path: [*:0]const u8, facts: *VolumeFacts) c_int;
 
 const RemoveTarget = struct {
     cache: build_gate.CacheDir,

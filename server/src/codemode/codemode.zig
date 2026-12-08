@@ -307,6 +307,9 @@ pub const Options = struct {
     test_reuse: ?*@import("../harness/TestReuse.zig") = null,
     /// External MCP call budget in ms (`0` = unlimited, native mode untouched).
     mcp_call_budget_ms: u32 = 0,
+    /// JSON text of the call's `params`: the script's global `params`, decoded before the
+    /// script runs. "": no global.
+    params: []const u8 = "",
 };
 
 threadlocal var thread_mcp_call_budget_ms: u32 = 0;
@@ -2114,6 +2117,17 @@ fn setup(ev: *Eval) LuaFailure!void {
     // Seed package.loaded with the installed tables, including io and os.
     try lua_load.setup_files(ev);
     ev.at_end = io_lib.end;
+    try setup_params(ev, runner.options.params);
+}
+
+/// The global `params`: the call's `params` JSON decoded to a Lua value; "" sets none.
+fn setup_params(ev: *Eval, params: []const u8) LuaFailure!void {
+    if (params.len == 0) return;
+    const s = try value.str_copy(&ev.o, ev.arena, params);
+    switch (try json.decode_text(ev, s, s.n)) {
+        .ok => |v| try value.raw_set_str(&ev.o, ev.arena, ev.globals, "params", v),
+        .err => |m| return eval.throw(ev, try ev.arena.print("params: {s}", .{m})),
+    }
 }
 
 /// The script's file effects: each one is a catalog call that the calls list shows.

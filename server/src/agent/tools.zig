@@ -147,7 +147,7 @@ pub const Tools = struct {
         call: Call,
         stop: *const std.atomic.Value(bool),
     ) Result {
-        return tools.vtable.run(tools.context, arena, call, stop);
+        return shaped(arena, tools.vtable.run(tools.context, arena, call, stop), null, "");
     }
 
     pub fn stream(tools: Tools, call: Call) bool {
@@ -208,6 +208,25 @@ fn none_run(_: *anyopaque, _: std.mem.Allocator, _: Call, _: *const std.atomic.V
 /// The codemode tool (codemode/agent_tool.zig): the agent registers `codemode{code}` through
 /// `codemode.tools`, which gives its schema, its lane (bash) and its run.
 pub const codemode = @import("../codemode/agent_tool.zig");
+const secret_mask = @import("secret_mask.zig");
+const trim = @import("../codemode/trim.zig");
+
+/// `result` with its JSON text over the tool limit fit as a script's result is: a valid
+/// envelope of whole items with its secrets masked (`spill_path` names the whole text, ""
+/// none). Other text keeps its own tool's cut; details (media, images) and flags stay.
+pub fn shaped(
+    arena: std.mem.Allocator,
+    result: Result,
+    secrets: ?*secret_mask.Known,
+    spill_path: []const u8,
+) Result {
+    if (!trim.maybe_json(result.text)) return result;
+    const shown = codemode.shape_text(arena, result.text, secrets, spill_path) catch
+        return result;
+    var out = result;
+    out.text = shown.text;
+    return out;
+}
 
 /// The points where later layers (file undo, secret masking) attach. Each gets the calls of
 /// its batch; none changes the order. `idle` runs after the turn's end went out, on the turn's

@@ -306,6 +306,7 @@ const ArgsDecodeError = std.json.ParseError(std.json.Scanner);
 // declines to run incrementally. Reference: src/agent_core/cm_stream.odin:180–192.
 const StreamArgs = struct {
     code: []const u8,
+    params: ?std.json.Value = null,
 
     fn decode(arena: Allocator, json: []const u8) ArgsDecodeError!StreamArgs {
         return std.json.parseFromSliceLeaky(StreamArgs, arena, json, .{
@@ -317,12 +318,23 @@ const StreamArgs = struct {
 const Args = struct {
     code: []const u8,
     language: std.json.Value = .{ .string = @tagName(Language.lua) },
+    /// Data for the script: the Lua global `params` (codemode.Options.params). Null: none.
+    params: ?std.json.Value = null,
 
     fn decode(arena: Allocator, json: []const u8, source: ArgsSource) ArgsDecodeError!Args {
         return switch (source) {
             .direct => std.json.parseFromSliceLeaky(Args, arena, json, .{}),
-            .streamed => .{ .code = (try StreamArgs.decode(arena, json)).code },
+            .streamed => streamed: {
+                const s = try StreamArgs.decode(arena, json);
+                break :streamed .{ .code = s.code, .params = s.params };
+            },
         };
+    }
+
+    /// The `params` value as compact JSON text; "": none.
+    fn params_json(args: Args, arena: Allocator) Allocator.Error![]const u8 {
+        const params = args.params orelse return "";
+        return std.json.Stringify.valueAlloc(arena, params, .{});
     }
 
     fn selected_language(args: Args) ?Language {
@@ -680,8 +692,10 @@ fn run_script(
         }
         // `on` mode: the statements ran while the arguments streamed; take that run.
         if (s.config.mode == .on) {
-            // A different final script must not admit the streamed script's owner calls.
-            const source = if (resume_module.is_resume(args.code)) null else args.code;
+            // A different final script must not admit the streamed script's owner calls. The
+            // streamed run had no `params`: a call with params runs whole.
+            const whole = resume_module.is_resume(args.code) or args.params != null;
+            const source = if (whole) null else args.code;
             admit_owner(slot, call, if (source) |code| s.matches(code) else false, stop);
             const done = s.finish(arena, source, stop) catch return .{
                 .text = OUT_OF_MEMORY,
@@ -713,8 +727,13 @@ fn run_script(
         .stop = stop,
         .approval = call.approval,
     };
+    const params = args.params_json(arena) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    };
     const started = std.Io.Timestamp.now(tool.io, .awake);
     const result = codemode.run(tool.gpa, arena, catalog, args.code, .{
+        .params = params,
         .stop = stop,
         .steered = call.steered,
         .observer = call.observer,
@@ -893,6 +912,21 @@ pub fn fit_shown(
         };
     }
     return .{ .text = try cap.cap_text(arena, text, spill_path), .complete = false };
+}
+
+/// A result text with the shaping of a script's result: within the tool limit it stays as it
+/// is; over it, `fit_shown` fits it (`spill_path` names the whole text, "" none). Standalone
+/// tool results use it too (agent/tools.zig).
+pub fn shape_text(
+    arena: Allocator,
+    text: []const u8,
+    secrets: ?*secret_mask.Known,
+    spill_path: []const u8,
+) Allocator.Error!Shown {
+    if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) {
+        return .{ .text = text, .complete = true };
+    }
+    return fit_shown(arena, text, secrets, spill_path);
 }
 
 /// Writes `text` to `<log_dir>/<call id>-<hex>.txt`. The path, in `arena`; "" when there is

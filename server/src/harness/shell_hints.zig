@@ -18,8 +18,32 @@ pub const LOG_BYTES_MAX: u32 = 256;
 /// The segments, pipeline parts and words of one command the hints look at.
 const PARTS_MAX: u32 = 256;
 
-const ShellCommand = enum { tail, head, cat, grep, less, wc, sed, awk, echo, git, other };
+const ShellCommand = enum {
+    tail,
+    head,
+    cat,
+    grep,
+    less,
+    wc,
+    sed,
+    awk,
+    echo,
+    git,
+    find,
+    fd,
+    rg,
+    jq,
+    stat,
+    df,
+    other,
+};
 const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
+    .{ "find", .find },
+    .{ "fd", .fd },
+    .{ "rg", .rg },
+    .{ "jq", .jq },
+    .{ "stat", .stat },
+    .{ "df", .df },
     .{ "tail", .tail },
     .{ "head", .head },
     .{ "cat", .cat },
@@ -83,6 +107,20 @@ pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
     .blame = "hint: git{blame={path=...}} gives blame with enclosing symbols without bash",
 });
 
+/// A shell wrapper a native call or helper covers without bash.
+pub const NativeRead = enum { find, grep, json, stat, disk };
+
+pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
+    .find = "hint: tools.find{path=..., pattern=\"*.zig\"} lists files without bash " ++
+        "(structured=true gives r.items)",
+    .grep = "hint: tools.grep{pattern=..., path=..., glob=...} searches without bash; " ++
+        "expand=\"definition\" names each hit's definition",
+    .json = "hint: read_json(path) or json.decode(text) gives the JSON as a Lua table " ++
+        "without bash",
+    .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without bash",
+    .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without bash",
+});
+
 pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
 
 pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
@@ -108,6 +146,8 @@ pub const Shell = struct {
     shown: std.EnumSet(Habit) = .empty,
     /// Read-only git helper hints already shown in this shell.
     git_read_shown: std.EnumSet(GitRead) = .empty,
+    /// Native helper hints already shown in this shell.
+    native_read_shown: std.EnumSet(NativeRead) = .empty,
     /// The runner line was shown.
     runner_shown: bool = false,
 
@@ -126,6 +166,7 @@ pub const Shell = struct {
         if (line.len == 0) line = try shell.runner_once(io, arena, command, checks);
         var nav = try bash_nav(arena, command);
         if (nav.len == 0) nav = try shell.git_read_once(io, arena, command);
+        if (nav.len == 0) nav = try shell.native_read_once(io, arena, command);
         if (line.len == 0) return nav;
         if (nav.len == 0) return line;
         return std.mem.concat(arena, u8, &.{ line, "\n", nav });
@@ -201,6 +242,21 @@ pub const Shell = struct {
         if (shell.git_read_shown.contains(kind)) return "";
         shell.git_read_shown.insert(kind);
         return GIT_READ_TEXT.get(kind);
+    }
+
+    /// The native helper hint for `command`, at most once per kind per shell.
+    fn native_read_once(
+        shell: *Shell,
+        io: Io,
+        arena: Allocator,
+        command: []const u8,
+    ) Allocator.Error![]const u8 {
+        const kind = try native_read_of(arena, command) orelse return "";
+        shell.mutex.lockUncancelable(io);
+        defer shell.mutex.unlock(io);
+        if (shell.native_read_shown.contains(kind)) return "";
+        shell.native_read_shown.insert(kind);
+        return NATIVE_READ_TEXT.get(kind);
     }
 };
 
@@ -369,8 +425,29 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
-        .less, .wc, .awk, .echo, .git, .other => return "",
+        .less, .wc, .awk, .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .other => return "",
     }
+}
+
+/// The first shell wrapper in `command` that a native call or helper covers; null: none.
+pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?NativeRead {
+    var start: usize = 0;
+    var segments: u32 = 0;
+    while (segments < PARTS_MAX) : (segments += 1) {
+        const segment = split_end(command, start);
+        const w = try nav_words(arena, command[start..segment.end]);
+        if (w.len > 0) switch (SHELL_COMMANDS.get(w[0]) orelse .other) {
+            .find, .fd => return .find,
+            .rg => return .grep,
+            .jq => return .json,
+            .stat => return .stat,
+            .df => return .disk,
+            .tail, .head, .cat, .grep, .less, .wc, .sed, .awk, .echo, .git, .other => {},
+        };
+        if (segment.width == 0) break;
+        start = segment.end + segment.width;
+    }
+    return null;
 }
 
 /// The first read-only git subcommand in `command` that codemode's `git{}` / `git_data{}` helpers
@@ -564,7 +641,7 @@ pub fn habit_of(
                             }
                         }
                     },
-                    .echo, .git, .other => {},
+                    .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .other => {},
                 }
             }
             if (habit == .log_file) continue;
@@ -1002,6 +1079,42 @@ test "shell hints: the runner line comes once per shell, for a call that worked 
         "",
         try shell.hint(testing.io, arena, "zig build test", false, checks),
     );
+}
+
+test "shell hints: find, fd, rg, jq, stat and df name their native call once per kind" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var shell: Shell = .{};
+    const cases = [_]struct { command: []const u8, want: []const u8 }{
+        .{ .command = "find . -name '*.txt'", .want = NATIVE_READ_TEXT.get(.find) },
+        .{ .command = "fd -e txt", .want = "" },
+        .{ .command = "rg -n foo docs", .want = NATIVE_READ_TEXT.get(.grep) },
+        .{ .command = "rg bar", .want = "" },
+        .{ .command = "cd x && jq .name package.json", .want = NATIVE_READ_TEXT.get(.json) },
+        .{ .command = "jq -r .a b.json", .want = "" },
+        .{ .command = "stat -f %z a.txt", .want = NATIVE_READ_TEXT.get(.stat) },
+        .{ .command = "stat a.txt", .want = "" },
+        .{ .command = "df -h .", .want = NATIVE_READ_TEXT.get(.disk) },
+        .{ .command = "df -k", .want = "" },
+        .{ .command = "make build", .want = "" },
+    };
+    for (cases) |case| {
+        const got = try shell.hint(io, arena, case.command, false, .{});
+        errdefer std.debug.print("{s}: wanted {q}, got {q}\n", .{ case.command, case.want, got });
+        try testing.expectEqualStrings(case.want, got);
+    }
+    // fd shares the find kind: a fresh shell shows it once for fd.
+    var fresh: Shell = .{};
+    try testing.expectEqualStrings("", try fresh.hint(io, arena, "fd -e txt", true, .{}));
+    try testing.expectEqualStrings(
+        NATIVE_READ_TEXT.get(.find),
+        try fresh.hint(io, arena, "fd -e txt", false, .{}),
+    );
+    try testing.expectEqualStrings("", try fresh.hint(io, arena, "find src", false, .{}));
+    // A word after the command is no command.
+    try testing.expectEqual(@as(?NativeRead, null), try native_read_of(arena, "echo find rg"));
 }
 
 test "shell hints: read-only git commands suggest git{} helpers once per subcommand" {

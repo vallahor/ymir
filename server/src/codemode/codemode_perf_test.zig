@@ -823,3 +823,191 @@ test "codemode discovery: a changed text is full again; tools.read and read are 
     try testing.expect(std.mem.find(u8, changed.text, "unchanged") == null);
     try testing.expect(std.mem.find(u8, changed.text, "limit") != null);
 }
+
+fn codemode_call(id: []const u8, args_json: []const u8) agent_tools.Call {
+    return .{ .id = id, .name = "codemode", .args_json = args_json };
+}
+
+test "codemode params: the call's params JSON is the Lua global params before the code runs" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+        .mode = .off,
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const code =
+        \\text(params.o.list[2] .. ' ' .. params.o.inner.name .. ' ' ..
+        \\ math.type(params.n) .. ' ' .. params.n .. ' ' .. params.x .. ' ' ..
+        \\ tostring(params.yes) .. ' ' .. tostring(params.no) .. ' ' .. #params.o.list)
+    ;
+    const nested = try arena.print(
+        "{{\"code\":{f},\"params\":{{\"o\":{{\"list\":[1,\"two\",3]," ++
+            "\"inner\":{{\"name\":\"deep\"}}}},\"n\":42,\"x\":1.5,\"yes\":true,\"no\":false}}}}",
+        .{std.json.fmt(code, .{})},
+    );
+    const object = tools.run(arena, codemode_call("p1", nested), &stop);
+    try testing.expect(!object.is_error);
+    try testing.expectEqualStrings("two deep integer 42 1.5 true false 3", object.text);
+    // An array and a string are params too.
+    const array_args =
+        "{\"code\":\"text(#params .. ' ' .. params[3])\",\"params\":[\"a\",\"b\",7]}";
+    const array = tools.run(arena, codemode_call("p2", array_args), &stop);
+    try testing.expectEqualStrings("3 7", array.text);
+    const text_args = "{\"code\":\"text(params)\",\"params\":\"plain\"}";
+    const plain = tools.run(arena, codemode_call("p3", text_args), &stop);
+    try testing.expectEqualStrings("plain", plain.text);
+    // A code-only call has no params.
+    const bare = "{\"code\":\"text(tostring(params))\"}";
+    const none = tools.run(arena, codemode_call("p4", bare), &stop);
+    try testing.expectEqualStrings("nil", none.text);
+}
+
+/// A read gate that refuses every path under `secret/`.
+fn gate_secret(
+    _: *anyopaque,
+    _: std.mem.Allocator,
+    _: []const u8,
+    args_json: []const u8,
+    _: u32,
+) std.mem.Allocator.Error!codemode.GateCheck {
+    const refused = std.mem.find(u8, args_json, "secret/") != null;
+    return .{ .refused = if (refused) "refused by rule \"deny read secret/*\"" else "" };
+}
+
+test "codemode facts: stat of a file, a folder, a missing and a refused path; disk_free" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.createDirPath(testing.io, "secret");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.txt", .data = "hello" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret/x", .data = "k" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var context: u8 = 0;
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .root = root,
+        .gate = .{ .context = &context, .check = gate_secret },
+    };
+    const script =
+        \\local f = stat{path='src/a.txt'}
+        \\local d = stat('src')
+        \\local m = stat{path='src/gone.txt'}
+        \\local ok, e = pcall(stat, {path='secret/x'})
+        \\text(f.kind .. ' ' .. f.size .. ' ' .. tostring(f.is_file) .. ' ' ..
+        \\  tostring(f.mtime_ns > 0) .. ' ' .. d.kind .. ' ' .. tostring(d.is_dir) .. ' ' ..
+        \\  tostring(m.exists) .. ' ' .. tostring(m.is_file) .. ' ' .. tostring(ok) .. ' ' ..
+        \\  tostring(string.find(tostring(e), 'deny read', 1, true) ~= nil))
+    ;
+    const facts = try codemode.run(testing.allocator, arena, calls.catalog(), script, options);
+    try testing.expect(!facts.failed);
+    try testing.expectEqualStrings("file 5 true true dir true false false false true", facts.text);
+    const disk =
+        \\local df = disk_free{}
+        \\local sub = disk_free('src')
+        \\text(tostring(df.free_bytes > 0) .. ' ' .. tostring(df.total_bytes >= df.free_bytes)
+        \\  .. ' ' .. tostring(sub.total_bytes > 0))
+    ;
+    const free = try codemode.run(testing.allocator, arena, calls.catalog(), disk, options);
+    try testing.expect(!free.failed);
+    try testing.expectEqualStrings("true true true", free.text);
+    const refused = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        "disk_free{path='secret/x'}",
+        options,
+    );
+    try testing.expect(refused.failed);
+}
+
+test "codemode facts: signature and contract know stat and disk_free" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    const script =
+        \\local c = contract('disk_free')
+        \\text(tostring(string.find(signature('stat'), 'mtime_ns', 1, true) ~= nil) .. ' ' ..
+        \\  tostring(c ~= nil))
+    ;
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io };
+    const result = try codemode.run(testing.allocator, arena, calls.catalog(), script, options);
+    try testing.expectEqualStrings("true true", result.text);
+}
+
+/// A standalone tool whose result is JSON over the tool limit, with an image in its details.
+const BigJson = struct {
+    const DETAILS = "{\"images\":[{\"mime\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]}";
+
+    fn run(
+        _: *anyopaque,
+        arena: std.mem.Allocator,
+        call: agent_tools.Call,
+        _: *const std.atomic.Value(bool),
+    ) agent_tools.Result {
+        if (std.mem.eql(u8, call.name, "plain")) {
+            const text = arena.alloc(u8, 2 * cap.CAP) catch return .{ .text = "oom" };
+            @memset(text, 'x');
+            return .{ .text = text, .details = DETAILS };
+        }
+        const json = big_array(arena, 2 * cap.CAP / ITEM.len) catch return .{ .text = "oom" };
+        return .{ .text = json, .details = DETAILS };
+    }
+};
+
+test "codemode trim: a standalone tool's JSON over the limit is a masked envelope; media stay" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var vtable = agent_tools.Tools.none.vtable.*;
+    vtable.run = BigJson.run;
+    var context: u8 = 0;
+    const tools: agent_tools.Tools = .{ .context = &context, .vtable = &vtable };
+    const result = tools.run(arena, .{ .id = "t1", .name = "find", .args_json = "{}" }, &stop);
+    try testing.expect(result.text.len <= cap.CAP);
+    const object = try envelope_of(arena, result.text);
+    try testing.expectEqualStrings("array", object.get("kind").?.string);
+    try testing.expectEqualStrings(BigJson.DETAILS, result.details);
+    try testing.expect(!result.is_error);
+    // Plain text keeps its own tool's cut: the shaper leaves it as it is.
+    const plain = tools.run(arena, .{ .id = "t2", .name = "plain", .args_json = "{}" }, &stop);
+    try testing.expectEqual(@as(usize, 2 * cap.CAP), plain.text.len);
+    try testing.expectEqualStrings(BigJson.DETAILS, plain.details);
+    // Known secrets are masked whole inside the envelope.
+    const secret = "Zq7xK9pLmW3vT8rYb2Nc";
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, secret, "TEST_TOKEN");
+    known.sort();
+    var items: std.ArrayList(u8) = .empty;
+    try items.append(arena, '[');
+    var i: usize = 0;
+    while (items.items.len < 2 * cap.CAP) : (i += 1) {
+        if (i > 0) try items.append(arena, ',');
+        try items.print(arena, "\"{d} {s}\"", .{ i, secret });
+    }
+    try items.append(arena, ']');
+    const raw: agent_tools.Result = .{ .text = items.items, .details = BigJson.DETAILS };
+    const masked = agent_tools.shaped(arena, raw, &known, "");
+    try testing.expect(std.mem.find(u8, masked.text, secret[0..4]) == null);
+    _ = try envelope_of(arena, masked.text);
+    try testing.expectEqualStrings(BigJson.DETAILS, masked.details);
+}
