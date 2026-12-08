@@ -891,3 +891,241 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
     try testing.expect(std.mem.find(u8, res_merged.text, "in_base: true") != null);
     try testing.expect(std.mem.find(u8, res_merged.text, "already in base: clean up") != null);
 }
+
+test "strategies: query from strategies aggregates run_summary by kind and strategy" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_strat", .session = "s_strat", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const run_summary = @import("../subagent/run_summary.zig");
+
+    // Arm 1: (code, lane) — 3 runs (2 passed, 1 failed; 1 false_pass; turns 10, 20, 30).
+    try run_summary.record(coordination.db, .{
+        .run = "yw_c_l_1",
+        .project_id = "p1",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 11_000,
+        .input = 100,
+        .output = 50,
+        .cost = 0.10,
+        .kind = .code,
+        .strategy_name = "lane",
+        .source = .baked_default,
+        .turns = 10,
+        .stall_ms = 1_000,
+        .false_pass = false,
+    });
+    try run_summary.record(coordination.db, .{
+        .run = "yw_c_l_2",
+        .project_id = "p1",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 21_000,
+        .input = 200,
+        .output = 50,
+        .cache_read = 50,
+        .cost = 0.20,
+        .kind = .code,
+        .strategy_name = "lane",
+        .source = .baked_default,
+        .turns = 20,
+        .stall_ms = 3_000,
+        .false_pass = true,
+    });
+    try run_summary.record(coordination.db, .{
+        .run = "yw_c_l_3",
+        .project_id = "p1",
+        .state = .failed,
+        .result = "blocked",
+        .started_ms = 1_000,
+        .ended_ms = 31_000,
+        .input = 300,
+        .output = 50,
+        .cache_write = 50,
+        .cost = 0.30,
+        .kind = .code,
+        .strategy_name = "lane",
+        .source = .baked_default,
+        .turns = 30,
+        .stall_ms = 5_000,
+        .false_pass = null,
+    });
+
+    // Arm 2: (code, plain) — 20 runs so ready_for_comparison == true (>= 20 per section 7.3).
+    for (0..20) |i| {
+        const id = try std.fmt.allocPrint(arena, "yw_c_p_{d}", .{i});
+        try run_summary.record(coordination.db, .{
+            .run = id,
+            .project_id = "p1",
+            .state = .done,
+            .result = "pass",
+            .started_ms = 1_000,
+            .ended_ms = 6_000,
+            .input = 50,
+            .output = 10,
+            .cost = 0.05,
+            .kind = .code,
+            .strategy_name = "plain",
+            .source = .trial,
+            .turns = 8,
+            .stall_ms = 500,
+            .false_pass = false,
+        });
+    }
+
+    // Arm 3: (fix, lane) — 2 runs with even median (turns 4 and 10 -> median 7.0, mean 7.0).
+    try run_summary.record(coordination.db, .{
+        .run = "yw_f_l_1",
+        .project_id = "p1",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 5_000,
+        .input = 100,
+        .output = 20,
+        .cost = 0.04,
+        .kind = .fix,
+        .strategy_name = "lane",
+        .source = .project_mapping,
+        .turns = 4,
+        .stall_ms = 200,
+        .false_pass = false,
+    });
+    try run_summary.record(coordination.db, .{
+        .run = "yw_f_l_2",
+        .project_id = "p1",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 9_000,
+        .input = 200,
+        .output = 40,
+        .cost = 0.06,
+        .kind = .fix,
+        .strategy_name = "lane",
+        .source = .project_mapping,
+        .turns = 10,
+        .stall_ms = 600,
+        .false_pass = false,
+    });
+
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    };
+
+    const res = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "local r = query{from='strategies'}; return json.encode(r.rows)",
+        options,
+    );
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.text, .{});
+    const rows = parsed.array.items;
+    try testing.expectEqual(@as(usize, 3), rows.len);
+
+    const json_num = struct {
+        fn of(v: std.json.Value) !f64 {
+            return switch (v) {
+                .float => |f| f,
+                .integer => |i| @floatFromInt(i),
+                else => error.UnexpectedJsonType,
+            };
+        }
+    }.of;
+
+    // Row 0: (code, lane)
+    const r0 = rows[0].object;
+    try testing.expectEqualStrings("code", r0.get("kind").?.string);
+    try testing.expectEqualStrings("lane", r0.get("strategy").?.string);
+    try testing.expectEqual(@as(i64, 3), r0.get("runs").?.integer);
+    try testing.expectEqual(@as(i64, 2), r0.get("passed").?.integer);
+    try testing.expectEqual(@as(i64, 1), r0.get("false_passes").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), try json_num(r0.get("false_pass_rate").?), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), try json_num(r0.get("median_turns").?), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), try json_num(r0.get("mean_turns").?), 1e-9);
+    try testing.expectApproxEqAbs(
+        @as(f64, 20_000.0),
+        try json_num(r0.get("median_wall_ms").?),
+        1e-9,
+    );
+    try testing.expectApproxEqAbs(@as(f64, 20_000.0), try json_num(r0.get("mean_wall_ms").?), 1e-9);
+    try testing.expectApproxEqAbs(
+        @as(f64, 3_000.0),
+        try json_num(r0.get("median_stall_ms").?),
+        1e-9,
+    );
+    try testing.expectApproxEqAbs(@as(f64, 3_000.0), try json_num(r0.get("mean_stall_ms").?), 1e-9);
+    try testing.expectEqual(@as(i64, 850), r0.get("tokens").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.6), try json_num(r0.get("cost").?), 1e-9);
+    try testing.expect(!r0.get("ready_for_comparison").?.bool);
+
+    // Row 1: (code, plain) — 20 runs -> ready_for_comparison == true.
+    const r1 = rows[1].object;
+    try testing.expectEqualStrings("code", r1.get("kind").?.string);
+    try testing.expectEqualStrings("plain", r1.get("strategy").?.string);
+    try testing.expectEqual(@as(i64, 20), r1.get("runs").?.integer);
+    try testing.expectEqual(@as(i64, 20), r1.get("passed").?.integer);
+    try testing.expectEqual(@as(i64, 0), r1.get("false_passes").?.integer);
+    try testing.expect(r1.get("ready_for_comparison").?.bool);
+    try testing.expectEqual(@as(i64, 1_200), r1.get("tokens").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), try json_num(r1.get("cost").?), 1e-9);
+
+    // Row 2: (fix, lane) — even-count median = 7.0, median_stall_ms = 400.0.
+    const r2 = rows[2].object;
+    try testing.expectEqualStrings("fix", r2.get("kind").?.string);
+    try testing.expectEqualStrings("lane", r2.get("strategy").?.string);
+    try testing.expectEqual(@as(i64, 2), r2.get("runs").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 7.0), try json_num(r2.get("median_turns").?), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 7.0), try json_num(r2.get("mean_turns").?), 1e-9);
+    try testing.expectApproxEqAbs(
+        @as(f64, 6_000.0),
+        try json_num(r2.get("median_wall_ms").?),
+        1e-9,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 400.0),
+        try json_num(r2.get("median_stall_ms").?),
+        1e-9,
+    );
+    try testing.expect(!r2.get("ready_for_comparison").?.bool);
+
+    // Filtering via where={kind="fix"} returns only the fix arm.
+    const filtered = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "local r = query{from='strategies', where={kind='fix'}}; return tostring(r.count)",
+        options,
+    );
+    try testing.expectEqualStrings("1", filtered.text);
+}

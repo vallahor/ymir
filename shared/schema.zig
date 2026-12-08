@@ -166,7 +166,10 @@ const project = [_]Object{
     \\ landed_commit TEXT NOT NULL DEFAULT '', commits_json TEXT NOT NULL DEFAULT '[]', retained_ref TEXT NOT NULL DEFAULT '',
     \\ verdicts_json TEXT NOT NULL DEFAULT '[]', files_changed INTEGER NOT NULL DEFAULT 0, insertions INTEGER NOT NULL DEFAULT 0,
     \\ deletions INTEGER NOT NULL DEFAULT 0, lessons_json TEXT NOT NULL DEFAULT '[]', cleanup_outcome TEXT NOT NULL DEFAULT '',
-    \\ cleanup_why TEXT NOT NULL DEFAULT '')
+    \\ cleanup_why TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '',
+    \\ strategy TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+    \\ turns INTEGER NOT NULL DEFAULT 0, stall_ms INTEGER NOT NULL DEFAULT 0,
+    \\ false_pass INTEGER)
     },
     .{ .name = "run", .sql =
     \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,

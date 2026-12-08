@@ -8,6 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const run = @import("run.zig");
+const sqlite = @import("../store/sqlite.zig");
 const provider_types = @import("../providers/types.zig");
 
 pub const TaskKind = run.TaskKind;
@@ -122,6 +123,7 @@ pub const ResolutionSource = enum {
     session_mapping,
     project_mapping,
     skill_choice,
+    trial,
     baked_default,
 
     pub fn label(source: ResolutionSource) []const u8 {
@@ -130,6 +132,7 @@ pub const ResolutionSource = enum {
             .session_mapping => "session mapping",
             .project_mapping => "project mapping",
             .skill_choice => "skill choice",
+            .trial => "trial",
             .baked_default => "baked default",
         };
     }
@@ -514,11 +517,57 @@ fn contains_sonnet_ci(text: []const u8) bool {
     return false;
 }
 
-/// Per-kind strategy map for a single settings layer.
+/// Per-kind strategy map from one settings layer.
 pub const KindMap = std.EnumArray(TaskKind, ?StrategyRef);
 
 pub fn empty_kind_map() KindMap {
     return .initFill(null);
+}
+
+/// One per-kind entry of the project-only `strategy_trial` setting.
+pub const TrialConfig = struct {
+    candidate: StrategyRef,
+    /// Positive cadence (>= 1): every Nth start without explicit `strategy=` runs `candidate`.
+    every: u32,
+};
+
+/// Per-kind trial configuration map from the `.project` settings layer.
+pub const TrialMap = std.EnumArray(TaskKind, ?TrialConfig);
+
+pub fn empty_trial_map() TrialMap {
+    return .initFill(null);
+}
+
+/// Maximum byte length of a persisted trial counter key in `kv`.
+pub const TRIAL_KEY_BYTES_MAX: usize = 512;
+
+pub const TrialCounterError = sqlite.Error || error{KeyTooLong};
+
+/// Atomically increments and persists the per-`(project_id, kind)` start counter in SQLite `kv`.
+/// Returns the new 1-based start count so restarts preserve the trial cadence.
+pub fn next_trial_count(
+    db: sqlite.Db,
+    project_id: []const u8,
+    kind: TaskKind,
+) TrialCounterError!u64 {
+    var key_buf: [TRIAL_KEY_BYTES_MAX]u8 = undefined;
+    const key = std.fmt.bufPrint(
+        &key_buf,
+        "strategy_trial:{s}:{t}",
+        .{ project_id, kind },
+    ) catch return error.KeyTooLong;
+    var stmt = try db.prepare(
+        "INSERT INTO kv (key, value) VALUES (?1, '1') " ++
+            "ON CONFLICT(key) DO UPDATE SET " ++
+            "value = CAST(MAX(0, CAST(value AS INTEGER)) + 1 AS TEXT) " ++
+            "RETURNING CAST(value AS INTEGER)",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, key);
+    if (!try stmt.step()) return error.Sqlite;
+    const raw = stmt.column_int(0);
+    assert(raw >= 1);
+    return @intCast(raw);
 }
 
 /// Where a strategy name's definition lives, in lookup order.
@@ -605,9 +654,18 @@ pub const ResolveInput = struct {
     project_strategies: KindMap = empty_kind_map(),
     session_strategy_skill: ?[]const u8 = null,
     project_strategy_skill: ?[]const u8 = null,
+    project_trials: TrialMap = empty_trial_map(),
+    /// Project SQLite handle used to persist per-`(project_id, kind)` trial counters in `kv`.
+    trial_db: ?sqlite.Db = null,
+    /// Project identifier scoping the persisted trial counter key.
+    project_id: []const u8 = "",
+    /// Optional caller-supplied 1-based start count when no `trial_db` is attached.
+    trial_count: ?u64 = null,
     catalog: NameCatalog = .{},
     skill_reader: ?SkillReader = null,
 };
+
+pub const ResolveError = Allocator.Error || TrialCounterError;
 
 /// A resolved strategy ready to run.
 pub const Resolved = struct {
@@ -650,21 +708,37 @@ pub const Resolution = union(enum) {
 };
 
 /// Resolves the strategy for a start in the canonical lookup order:
-/// 1. explicit `strategy=` argument
-/// 2. session setting `strategies[kind]`
-/// 3. project setting `strategies[kind]`
-/// 4. `strategy_skill` (session, then project): returns `.needs_skill` without starting a run
-/// 5. baked default `BakedStrategy.default_for(kind)`
+/// 1. explicit `strategy=` argument (never increments or runs `strategy_trial`)
+/// 2. project `strategy_trial[kind]` on every `every`-th start (`.trial`, `from trial`)
+/// 3. session setting `strategies[kind]`
+/// 4. project setting `strategies[kind]`
+/// 5. `strategy_skill` (session, then project): returns `.needs_skill` without starting a run
+/// 6. baked default `BakedStrategy.default_for(kind)`
 ///
-/// Once a strategy reference is chosen (steps 1-3 or 5), resolves its name across
+/// Once a strategy reference is chosen, resolves its name across
 /// session -> project -> plugin -> baked, returning `.unknown_strategy` if absent.
-pub fn resolve(arena: Allocator, input: ResolveInput) Allocator.Error!Resolution {
+pub fn resolve(arena: Allocator, input: ResolveInput) ResolveError!Resolution {
     const chosen: struct { ref: StrategyRef, source: ResolutionSource } = blk: {
         if (input.explicit) |ref| {
             break :blk .{
                 .ref = ref,
                 .source = if (input.from_skill_choice) .skill_choice else .explicit,
             };
+        }
+        if (input.project_trials.get(input.kind)) |trial| {
+            if (trial.every >= 1) {
+                const count: ?u64 = if (input.trial_count) |c|
+                    c
+                else if (input.trial_db) |db|
+                    try next_trial_count(db, input.project_id, input.kind)
+                else
+                    null;
+                if (count) |n| {
+                    if (n > 0 and (n % trial.every == 0)) {
+                        break :blk .{ .ref = trial.candidate, .source = .trial };
+                    }
+                }
+            }
         }
         if (input.session_strategies.get(input.kind)) |ref| {
             break :blk .{ .ref = ref, .source = .session_mapping };

@@ -123,6 +123,7 @@ pub fn open_with_timeout(
                 if (kind == .project) {
                     try extend_project_mail(db, refusal);
                     try extend_project_run(db, refusal);
+                    try extend_project_run_summary(db, refusal);
                 }
                 return db;
             }
@@ -136,6 +137,7 @@ pub fn open_with_timeout(
             try migrate_project(db, s, refusal);
             try extend_project_mail(db, refusal);
             try extend_project_run(db, refusal);
+            try extend_project_run_summary(db, refusal);
             try drop_legacy_net_tables(db);
             return db;
         } else if (kind == .session and found >= 1 and found < s.version) {
@@ -153,6 +155,9 @@ pub fn open_with_timeout(
         if (kind == .project and found == s.version) {
             try extend_project_mail(db, refusal);
             try extend_project_run(db, refusal);
+        }
+        if (kind == .project and (found == s.version or found == TYPED_PROJECT_VERSION)) {
+            try extend_project_run_summary(db, refusal);
         }
         if (kind == .project) try drop_legacy_net_tables(db);
         if (kind == .planner and found == s.version) try extend_planner_step(db, refusal);
@@ -281,6 +286,55 @@ fn extend_project_run(db: Db, refusal: *Refusal) OpenError!void {
             "UPDATE run SET cost_reported = coalesce(json_extract(data, '$.cost'), 0) " ++
                 "WHERE cost_reported = 0 AND coalesce(json_extract(data, '$.cost'), 0) > 0",
         );
+    }
+    try db.commit();
+}
+
+const RunSummaryColumn = enum { kind, strategy, source, turns, stall_ms, false_pass };
+const RunSummaryColumns = std.EnumSet(RunSummaryColumn);
+const RUN_SUMMARY_COLUMNS = std.enums.values(RunSummaryColumn);
+
+fn run_summary_columns(db: Db) OpenError!RunSummaryColumns {
+    var statement = try db.prepare(
+        "SELECT name FROM pragma_table_info('run_summary') WHERE " ++
+            "name IN ('kind','strategy','source','turns','stall_ms','false_pass')",
+    );
+    defer statement.finalize();
+    var found: RunSummaryColumns = .empty;
+    for (RUN_SUMMARY_COLUMNS) |_| {
+        if (!try statement.step()) break;
+        const column = std.meta.stringToEnum(RunSummaryColumn, statement.column_text(0)) orelse
+            return error.Mismatch;
+        found.insert(column);
+    }
+    return found;
+}
+
+fn extend_project_run_summary(db: Db, refusal: *Refusal) OpenError!void {
+    if (!try table_exists(db, "run_summary")) return;
+    if ((try run_summary_columns(db)).count() == RUN_SUMMARY_COLUMNS.len) return;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    if (version != TYPED_PROJECT_VERSION) {
+        try check_version(schema.of(.project), version);
+    }
+    const found = try run_summary_columns(db);
+    inline for (RUN_SUMMARY_COLUMNS) |column| {
+        if (!found.contains(column)) {
+            const ddl = switch (column) {
+                .kind => "ALTER TABLE run_summary ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
+                .strategy => "ALTER TABLE run_summary ADD COLUMN " ++
+                    "strategy TEXT NOT NULL DEFAULT ''",
+                .source => "ALTER TABLE run_summary ADD COLUMN source TEXT NOT NULL DEFAULT ''",
+                .turns => "ALTER TABLE run_summary ADD COLUMN turns INTEGER NOT NULL DEFAULT 0",
+                .stall_ms => "ALTER TABLE run_summary ADD COLUMN " ++
+                    "stall_ms INTEGER NOT NULL DEFAULT 0",
+                .false_pass => "ALTER TABLE run_summary ADD COLUMN false_pass INTEGER",
+            };
+            try db.exec(ddl);
+        }
     }
     try db.commit();
 }

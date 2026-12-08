@@ -73,6 +73,8 @@ pub const Kind = enum {
     strategies,
     /// A non-empty skill name consulted when no strategy mapping matches.
     strategy_skill,
+    /// An object of task kind to `{candidate, every}` trial cadence configuration.
+    strategy_trial,
     /// An object of route role to a non-empty array of `provider/model@effort` strings.
     subagent_routes,
 };
@@ -118,6 +120,8 @@ pub const Setting = struct {
             .strategies => "an object of task kind (" ++ strategy.TaskKind.NAMES ++
                 ") to a strategy reference",
             .strategy_skill => "a non-empty skill name string",
+            .strategy_trial => "an object of task kind (" ++ strategy.TaskKind.NAMES ++
+                ") to {\"candidate\": <strategy ref>, \"every\": <integer >= 1>}",
             .subagent_routes => "an object of route role (" ++ strategy.RouteRole.NAMES ++
                 ") to a non-empty array of \"provider/model@effort\" strings (no Sonnet models)",
         };
@@ -130,6 +134,7 @@ const NO_SESSION: Layers = .initMany(&.{ .global, .project });
 /// The shared project file too, in a trusted working tree only (`layers.shared_narrow`).
 const NO_SESSION_TRUSTED: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_TOO: Layers = .initMany(&.{ .global, .project_shared, .project });
+const PROJECT_ONLY: Layers = .initMany(&.{.project});
 const PROJECT_AND_SESSION: Layers = .initMany(&.{ .project, .session });
 const NO_PROJECT_SHARED: Layers = .initMany(&.{ .global, .project, .session });
 
@@ -304,6 +309,7 @@ pub const Key = enum(u8) {
     handoff_on_resume,
     strategies,
     strategy_skill,
+    strategy_trial,
     subagent_routes,
 };
 
@@ -662,6 +668,12 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .kind = .strategy_skill,
             .layers = PROJECT_AND_SESSION,
             .effect = "Skill name consulted when a task kind has no entry in strategies.",
+        },
+        .strategy_trial = .{
+            .kind = .strategy_trial,
+            .layers = PROJECT_ONLY,
+            .effect = "Candidate strategy and cadence ({candidate, every}) per task kind; " ++
+                "every Nth start without explicit strategy= runs the candidate from trial.",
         },
         .subagent_routes = .{
             .kind = .subagent_routes,

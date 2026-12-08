@@ -4,6 +4,7 @@ const strategy = @import("strategy.zig");
 const subagent = @import("subagent.zig");
 const table = @import("../settings/table.zig");
 const layers = @import("../settings/layers.zig");
+const store = @import("../store/store.zig");
 
 const BakedStrategy = strategy.BakedStrategy;
 const StrategyRef = strategy.StrategyRef;
@@ -846,5 +847,202 @@ test "strategy test 13: default_routes_for_available uses only available catalog
         try testing.expectEqual(@as(usize, 0), reparsed_empty.exec.len);
         try testing.expectEqual(@as(usize, 0), reparsed_empty.think.len);
         try testing.expectEqual(@as(usize, 0), reparsed_empty.urgent.len);
+    }
+}
+
+test "strategy_trial: settings validation accepts valid project config and refuses bad values" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Valid config passes in .project layer.
+    const valid_json =
+        \\{"code":{"candidate":"plain","every":2},"fix":{"candidate":"solo","every":1}}
+    ;
+    try testing.expectEqual(
+        layers.WriteCheck.ok,
+        try layers.write_check(gpa, .project, "strategy_trial", valid_json),
+    );
+    const stack = try make_stack(arena, &.{
+        .{ .layer = .project, .key = "strategy_trial", .value = valid_json },
+    });
+    const trials = try layers.strategy_trial_of_layer(arena, &stack, .project);
+    const code_trial = trials.get(.code).?;
+    try testing.expectEqual(StrategyRef{ .baked = .plain }, code_trial.candidate);
+    try testing.expectEqual(@as(u32, 2), code_trial.every);
+    const fix_trial = trials.get(.fix).?;
+    try testing.expectEqual(StrategyRef{ .baked = .solo }, fix_trial.candidate);
+    try testing.expectEqual(@as(u32, 1), fix_trial.every);
+    try testing.expect(trials.get(.docs) == null);
+
+    // Layer restriction: project only (not global, not project_shared, not session).
+    for ([_]layers.Layer{ .global, .project_shared, .session }) |bad_layer| {
+        try testing.expectEqual(
+            layers.WriteCheck.scope,
+            try layers.write_check(gpa, bad_layer, "strategy_trial", valid_json),
+        );
+        const disallowed_stack = try make_stack(arena, &.{
+            .{ .layer = bad_layer, .key = "strategy_trial", .value = valid_json },
+        });
+        const empty_trials = try layers.strategy_trial_of_layer(
+            arena,
+            &disallowed_stack,
+            bad_layer,
+        );
+        try testing.expect(empty_trials.get(.code) == null);
+    }
+
+    // Invalid task kind is refused and refusal text names valid TaskKind values.
+    try testing.expectEqual(
+        layers.WriteCheck.bad_value,
+        try layers.write_check(
+            gpa,
+            .project,
+            "strategy_trial",
+            "{\"bogus_kind\":{\"candidate\":\"plain\",\"every\":2}}",
+        ),
+    );
+    var refusal_out: std.Io.Writer.Allocating = .init(arena);
+    try layers.write_refusal(&refusal_out.writer, .project, "strategy_trial", .bad_value);
+    try testing.expect(std.mem.find(u8, refusal_out.written(), TaskKind.NAMES) != null);
+
+    // Invalid candidate refs are refused.
+    for ([_][]const u8{
+        "{\"code\":{\"candidate\":\"\",\"every\":2}}",
+        "{\"code\":{\"candidate\":\"bad name\",\"every\":2}}",
+        "{\"code\":{\"candidate\":123,\"every\":2}}",
+    }) |bad_candidate| {
+        try testing.expectEqual(
+            layers.WriteCheck.bad_value,
+            try layers.write_check(gpa, .project, "strategy_trial", bad_candidate),
+        );
+    }
+
+    // every <= 0, non-integer every, missing fields, and extra fields are refused.
+    for ([_][]const u8{
+        "{\"code\":{\"candidate\":\"plain\",\"every\":0}}",
+        "{\"code\":{\"candidate\":\"plain\",\"every\":-1}}",
+        "{\"code\":{\"candidate\":\"plain\",\"every\":-10}}",
+        "{\"code\":{\"candidate\":\"plain\",\"every\":1.5}}",
+        "{\"code\":{\"candidate\":\"plain\"}}",
+        "{\"code\":{\"every\":2}}",
+        "{\"code\":{\"candidate\":\"plain\",\"every\":2,\"extra\":1}}",
+    }) |bad_every| {
+        try testing.expectEqual(
+            layers.WriteCheck.bad_value,
+            try layers.write_check(gpa, .project, "strategy_trial", bad_every),
+        );
+    }
+}
+
+test "strategy_trial: every 2 runs candidate on 2 and 4, persists, and yields to explicit" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const db_path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+
+    const stack = try make_stack(arena, &.{
+        .{
+            .layer = .project,
+            .key = "strategy_trial",
+            .value = "{\"code\":{\"candidate\":\"plain\",\"every\":2}}",
+        },
+    });
+    const trials = try layers.strategy_trial_of_layer(arena, &stack, .project);
+
+    // Phase 1: starts 1, 2, explicit override, and start 3 before restart.
+    {
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.project, db_path, .read_write, &refusal);
+        defer db.close();
+
+        // Start 1 -> normal baked default (lane).
+        const r1 = try strategy.resolve(arena, .{
+            .kind = .code,
+            .project_trials = trials,
+            .trial_db = db,
+            .project_id = "proj-a",
+        });
+        try testing.expectEqual(ResolutionSource.baked_default, r1.resolved.source);
+        try testing.expectEqual(StrategyRef{ .baked = .lane }, r1.resolved.ref);
+
+        // Explicit strategy= bypasses trial and does NOT advance the counter.
+        const r_exp = try strategy.resolve(arena, .{
+            .kind = .code,
+            .explicit = .{ .baked = .solo },
+            .project_trials = trials,
+            .trial_db = db,
+            .project_id = "proj-a",
+        });
+        try testing.expectEqual(ResolutionSource.explicit, r_exp.resolved.source);
+        try testing.expectEqual(StrategyRef{ .baked = .solo }, r_exp.resolved.ref);
+
+        // Start 2 -> runs candidate `plain` with source `.trial` (`from trial`).
+        const r2 = try strategy.resolve(arena, .{
+            .kind = .code,
+            .project_trials = trials,
+            .trial_db = db,
+            .project_id = "proj-a",
+        });
+        try testing.expectEqual(ResolutionSource.trial, r2.resolved.source);
+        try testing.expectEqual(StrategyRef{ .baked = .plain }, r2.resolved.ref);
+        try testing.expectEqualStrings("trial", ResolutionSource.trial.label());
+        const line2 = try format_resolved(arena, r2.resolved);
+        try testing.expectEqualStrings(
+            "strategy plain \xc2\xb7 kind code \xc2\xb7 from trial",
+            line2,
+        );
+
+        // Start 3 -> normal baked default (lane).
+        const r3 = try strategy.resolve(arena, .{
+            .kind = .code,
+            .project_trials = trials,
+            .trial_db = db,
+            .project_id = "proj-a",
+        });
+        try testing.expectEqual(ResolutionSource.baked_default, r3.resolved.source);
+        try testing.expectEqual(StrategyRef{ .baked = .lane }, r3.resolved.ref);
+    }
+
+    // Phase 2: reopen DB (simulating server restart). Counter persists -> start 4 runs trial.
+    {
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.project, db_path, .read_write, &refusal);
+        defer db.close();
+
+        const r4 = try strategy.resolve(arena, .{
+            .kind = .code,
+            .project_trials = trials,
+            .trial_db = db,
+            .project_id = "proj-a",
+        });
+        try testing.expectEqual(ResolutionSource.trial, r4.resolved.source);
+        try testing.expectEqual(StrategyRef{ .baked = .plain }, r4.resolved.ref);
+        const line4 = try format_resolved(arena, r4.resolved);
+        try testing.expectEqualStrings(
+            "strategy plain \xc2\xb7 kind code \xc2\xb7 from trial",
+            line4,
+        );
+
+        // Different project_id starts at its own counter (start 1 -> normal default).
+        const r_other_proj = try strategy.resolve(arena, .{
+            .kind = .code,
+            .project_trials = trials,
+            .trial_db = db,
+            .project_id = "proj-b",
+        });
+        try testing.expectEqual(ResolutionSource.baked_default, r_other_proj.resolved.source);
+        try testing.expectEqual(StrategyRef{ .baked = .lane }, r_other_proj.resolved.ref);
     }
 }

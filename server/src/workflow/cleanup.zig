@@ -10,6 +10,7 @@ const Io = std.Io;
 const sqlite = @import("../store/sqlite.zig");
 const workers_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
+const run_summary = @import("../subagent/run_summary.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const cleanup_module = @import("../subagent/cleanup.zig");
 const artifacts = @import("../subagent/cleanup_artifacts.zig");
@@ -560,6 +561,272 @@ pub fn run_cleanup(
 
     const json = try encode_response(arena, true, removed.items, kept.items, "");
     return .{ .done = json };
+}
+
+/// Outcome of `cleanup_merged_lane`.
+pub const MergedLaneOutcome = enum {
+    cleaned,
+    kept_unmerged,
+    refused,
+};
+
+pub const MergedLaneCleanupOptions = struct {
+    db: sqlite.Db,
+    io: Io,
+    project_root: []const u8,
+    project_id: []const u8 = "",
+    run_id: []const u8,
+    /// Optional explicit archive root; empty uses `<project_root>/.ymir/local/archive/runs`.
+    archive_root: []const u8 = "",
+    now_ms: i64 = 0,
+    stats: run_summary.StrategyStats = .{},
+};
+
+pub const MergedLaneCleanupResult = struct {
+    outcome: MergedLaneOutcome,
+    summary_written: bool = false,
+    archive_path: []const u8 = "",
+    archived_files: u32 = 0,
+    worktree_removed: bool = false,
+    branch_removed: bool = false,
+    run_row_removed: bool = false,
+    reason: []const u8 = "",
+};
+
+pub const MergedLaneCleanupError = Allocator.Error || workers_db.Error || run_summary.ArchiveError;
+
+/// S7 post-merge lane cleanup:
+/// 1. Verifies the run is terminal and its branch is merged into its base; an unmerged branch
+///    keeps its worktree and `run` row untouched (`.kept_unmerged`).
+/// 2. Writes the typed `run_summary` stats row FIRST.
+/// 3. Archives a durable copy of the run folder BEFORE removing ephemeral artifacts.
+/// 4. Removes regenerable build outputs, the worktree, and the merged branch without `--force`.
+/// 5. Deletes the ephemeral `run` row ONLY after summary, archive, and worktree removal succeed.
+pub fn cleanup_merged_lane(
+    arena: Allocator,
+    opts: MergedLaneCleanupOptions,
+) MergedLaneCleanupError!MergedLaneCleanupResult {
+    var target = (try workers_db.run_get(opts.db, arena, opts.run_id)) orelse {
+        return .{ .outcome = .refused, .reason = REFUSE_NOT_CHILD };
+    };
+    defer target.deinit(arena);
+    if (!target.state.terminal()) {
+        return .{ .outcome = .refused, .reason = REFUSE_LIVE };
+    }
+
+    const project_root = if (opts.project_root.len > 0) opts.project_root else target.cwd;
+    const open = created_paths.list_open(opts.db, arena, opts.run_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{
+            .outcome = .refused,
+            .reason = "cleanup refused: created_path read failed",
+        },
+    };
+
+    var wt_row: ?created_paths.Row = null;
+    var br_row: ?created_paths.Row = null;
+    for (open) |row| {
+        switch (row.kind) {
+            .worktree => if (wt_row == null) {
+                wt_row = row;
+            },
+            .branch => if (br_row == null) {
+                br_row = row;
+            },
+            else => {},
+        }
+    }
+
+    const wt_path = if (wt_row) |w| w.path else target.wt_path;
+    const br_name = if (br_row) |b| b.path else target.wt_branch;
+    const base_ref = if (target.wt_base.len > 0)
+        target.wt_base
+    else if (target.worktree_base.len > 0)
+        target.worktree_base
+    else
+        "HEAD";
+
+    const mem = try arena.alloc(u8, 64 * 1024);
+
+    // Step 1: check merged status. Unmerged branches MUST keep their worktree and run row.
+    const ledger = branch_ledger.get(opts.db, arena, opts.run_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (ledger) |row| {
+        if (row.disposition == .held_for_user) {
+            return .{ .outcome = .kept_unmerged, .reason = REFUSE_HELD };
+        }
+    }
+    const merged_by_ledger = if (ledger) |row| row.disposition == .merged else false;
+    if (!merged_by_ledger and br_name.len > 0) {
+        const merged = cleanup_module.merged_of(
+            opts.io,
+            mem,
+            project_root,
+            br_name,
+            base_ref,
+        ) catch return .{ .outcome = .refused, .reason = REFUSE_GIT };
+        if (!merged) {
+            return .{ .outcome = .kept_unmerged, .reason = REFUSE_UNMERGED };
+        }
+    }
+
+    // Step 2: write the durable `run_summary` stats row BEFORE removing any ephemeral state.
+    var stats = opts.stats;
+    if (stats.cleanup_outcome.len == 0) stats.cleanup_outcome = "merged_cleaned";
+    const summary = try run_summary.RunSummaryRecord.from_run(
+        arena,
+        &target,
+        opts.project_id,
+        stats,
+    );
+    try run_summary.record(opts.db, summary);
+
+    // Step 3: archive/copy the run folder BEFORE removing the worktree and run row.
+    const archived = try run_summary.archive_run_folder(
+        opts.io,
+        arena,
+        project_root,
+        wt_path,
+        opts.run_id,
+        opts.archive_root,
+    );
+
+    // Step 4: remove worktree and merged branch (never `--force`).
+    var did_remove_wt = false;
+    var did_remove_br = false;
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, project_root, opts.run_id) orelse
+        return .{
+            .outcome = .refused,
+            .summary_written = true,
+            .archive_path = archived.archive_path,
+            .archived_files = archived.files_copied,
+            .reason = REFUSE_BAD_BUNDLE_PATH,
+        };
+    const bundle_opts: branch_ledger.BundleOptions = .{ .base = base_ref };
+
+    if (wt_path.len > 0) {
+        var wt_dir_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+        if (cleanup_module.worktrees_of(&wt_dir_buf, project_root)) |worktrees_dir| {
+            _ = artifacts.delete_regenerable(opts.io, mem, worktrees_dir, wt_path) catch |err| {
+                std.log.warn("merged lane cleanup: delete_regenerable for {s} failed: {t}", .{
+                    opts.run_id, err,
+                });
+            };
+        }
+        var ev_moved: cleanup_module.EvidenceMoved = .{};
+        const out = cleanup_module.remove_for_run(
+            opts.io,
+            mem,
+            project_root,
+            wt_path,
+            br_name,
+            bundle_path,
+            bundle_opts,
+            opts.run_id,
+            false,
+            &ev_moved,
+        ) catch |err| {
+            const msg = try std.fmt.allocPrint(arena, "cleanup refused: {t}", .{err});
+            return .{
+                .outcome = .refused,
+                .summary_written = true,
+                .archive_path = archived.archive_path,
+                .archived_files = archived.files_copied,
+                .reason = msg,
+            };
+        };
+        switch (out) {
+            .refused => |why| {
+                var why_buf: [cleanup_module.ERROR_MAX]u8 = undefined;
+                return .{
+                    .outcome = .refused,
+                    .summary_written = true,
+                    .archive_path = archived.archive_path,
+                    .archived_files = archived.files_copied,
+                    .reason = try arena.dupe(u8, why.text(&why_buf)),
+                };
+            },
+            .removed => |branch_deleted| {
+                did_remove_wt = true;
+                did_remove_br = branch_deleted and br_name.len > 0;
+                _ = created_paths.mark_removed(
+                    opts.db,
+                    opts.run_id,
+                    .worktree,
+                    wt_path,
+                    opts.now_ms,
+                ) catch |err| {
+                    std.log.warn("merged lane cleanup: mark worktree removed failed: {t}", .{err});
+                };
+                if (did_remove_br) {
+                    _ = created_paths.mark_removed(
+                        opts.db,
+                        opts.run_id,
+                        .branch,
+                        br_name,
+                        opts.now_ms,
+                    ) catch |err| {
+                        std.log.warn(
+                            "merged lane cleanup: mark branch removed failed: {t}",
+                            .{err},
+                        );
+                    };
+                }
+                _ = branch_ledger.mark_merged(
+                    opts.db,
+                    opts.io,
+                    opts.run_id,
+                    opts.now_ms,
+                ) catch |err| {
+                    std.log.warn("merged lane cleanup: mark_merged failed: {t}", .{err});
+                };
+            },
+        }
+    } else if (br_name.len > 0) {
+        _ = branch_ledger.delete_branch_with_bundle(
+            opts.io,
+            mem,
+            project_root,
+            br_name,
+            bundle_path,
+            bundle_opts,
+            false,
+        ) catch |err| {
+            return .{
+                .outcome = .refused,
+                .summary_written = true,
+                .archive_path = archived.archive_path,
+                .archived_files = archived.files_copied,
+                .reason = branch_ledger.bundle_refusal_text(err),
+            };
+        };
+        did_remove_br = true;
+        _ = created_paths.mark_removed(
+            opts.db,
+            opts.run_id,
+            .branch,
+            br_name,
+            opts.now_ms,
+        ) catch |err| {
+            std.log.warn("merged lane cleanup: mark branch removed failed: {t}", .{err});
+        };
+    }
+
+    // Step 5: delete the ephemeral `run` row ONLY after stats, archive, and worktree removal.
+    const removed_row = try run_summary.delete_ephemeral_run(opts.db, opts.run_id);
+
+    return .{
+        .outcome = .cleaned,
+        .summary_written = true,
+        .archive_path = archived.archive_path,
+        .archived_files = archived.files_copied,
+        .worktree_removed = did_remove_wt,
+        .branch_removed = did_remove_br,
+        .run_row_removed = removed_row,
+    };
 }
 
 pub const RebuildError = error{

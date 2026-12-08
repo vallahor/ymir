@@ -7896,6 +7896,7 @@ fn api_type(kind: table.Kind) protocol.SettingType {
         .backends,
         .verb_models,
         .strategies,
+        .strategy_trial,
         .subagent_routes,
         => .object,
         .paths, .grants, .languages, .hosts => .array,
@@ -8646,7 +8647,7 @@ fn settings_write(
                         .{value},
                     ),
                 ),
-                .strategies, .subagent_routes => {
+                .strategies, .strategy_trial, .subagent_routes => {
                     var refusal: std.Io.Writer.Allocating = .init(arena);
                     try layers.write_refusal(&refusal.writer, layer, pair.key, check);
                     return runner.reply_kind(message.id, .invalid_params, refusal.written());

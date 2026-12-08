@@ -153,6 +153,7 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
         .verb_models => return valid_verb_models(document),
         .strategies => return valid_strategies(document),
         .strategy_skill => return valid_strategy_skill(document),
+        .strategy_trial => return valid_strategy_trial(document),
         .subagent_routes => return valid_subagent_routes(document),
     }
 }
@@ -218,6 +219,42 @@ fn valid_strategies(document: *const Document) bool {
         _ = strategy.TaskKind.parse(entry.name) catch return false;
         if (document.tag(entry.value) != .string) return false;
         _ = strategy.StrategyRef.parse(document.string(entry.value)) catch return false;
+    }
+    return true;
+}
+
+const StrategyTrialField = enum { candidate, every };
+
+/// An object of `TaskKind` to `{"candidate": <StrategyRef>, "every": <positive integer>}`.
+fn valid_strategy_trial(document: *const Document) bool {
+    if (document.tag(.root) != .object) return false;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        _ = std.meta.stringToEnum(strategy.TaskKind, entry.name) orelse return false;
+        if (document.tag(entry.value) != .object) return false;
+        var has_candidate = false;
+        var has_every = false;
+        for (0..document.len(entry.value)) |field_pos| {
+            const field = document.member(entry.value, @intCast(field_pos));
+            const tag = std.meta.stringToEnum(StrategyTrialField, field.name) orelse return false;
+            switch (tag) {
+                .candidate => {
+                    if (has_candidate) return false;
+                    if (document.tag(field.value) != .string) return false;
+                    _ = strategy.StrategyRef.parse(document.string(field.value)) catch
+                        return false;
+                    has_candidate = true;
+                },
+                .every => {
+                    if (has_every) return false;
+                    if (document.tag(field.value) != .integer) return false;
+                    const every = document.integer(field.value);
+                    if (every < 1 or std.math.cast(u32, every) == null) return false;
+                    has_every = true;
+                },
+            }
+        }
+        if (!has_candidate or !has_every) return false;
     }
     return true;
 }
@@ -1067,6 +1104,51 @@ pub fn strategy_skill_of_layer(
     return try arena.dupe(u8, document.string(.root));
 }
 
+/// Parses the project-only `strategy_trial` setting from a single layer.
+/// Returns an empty map if the layer is disallowed, unset, or holds an invalid value.
+pub fn strategy_trial_of_layer(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    layer: Layer,
+) std.mem.Allocator.Error!strategy.TrialMap {
+    var out = strategy.empty_trial_map();
+    const setting = table.find(@tagName(table.Key.strategy_trial)).?;
+    if (!setting.layers.contains(layer)) return out;
+    const raw = stack.get(layer).get(@tagName(table.Key.strategy_trial)) orelse return out;
+    var document = Document.parse(arena, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return out,
+    };
+    defer document.deinit(arena);
+    if (!valid_strategy_trial(&document)) return out;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        const kind = std.meta.stringToEnum(strategy.TaskKind, entry.name) orelse unreachable;
+        var candidate: ?strategy.StrategyRef = null;
+        var every: u32 = 0;
+        for (0..document.len(entry.value)) |field_pos| {
+            const field = document.member(entry.value, @intCast(field_pos));
+            const tag = std.meta.stringToEnum(StrategyTrialField, field.name) orelse unreachable;
+            switch (tag) {
+                .candidate => {
+                    const parsed = strategy.StrategyRef.parse(document.string(field.value)) catch
+                        unreachable;
+                    candidate = switch (parsed) {
+                        .baked => |b| .{ .baked = b },
+                        .named => |n| .{ .named = try arena.dupe(u8, n) },
+                        .file => |p| .{ .file = try arena.dupe(u8, p) },
+                    };
+                },
+                .every => {
+                    every = @intCast(document.integer(field.value));
+                },
+            }
+        }
+        out.set(kind, .{ .candidate = candidate.?, .every = every });
+    }
+    return out;
+}
+
 /// Reads the merged `subagent_routes` table across allowed layers
 /// (session over project over global, merged per role).
 pub fn subagent_routes_table(
@@ -1625,7 +1707,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
         .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
-        .verb_models, .strategies, .strategy_skill, .subagent_routes => null,
+        .verb_models, .strategies, .strategy_skill, .strategy_trial, .subagent_routes => null,
     };
 }
 

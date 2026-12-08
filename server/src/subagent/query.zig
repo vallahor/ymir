@@ -121,6 +121,7 @@ const From = enum {
     requests,
     commitments,
     commitment_parts,
+    strategies,
 };
 const Field = enum {
     id,
@@ -229,6 +230,18 @@ const Field = enum {
     @"test",
     by_user,
     commitment,
+    strategy,
+    runs,
+    false_passes,
+    false_pass_rate,
+    median_turns,
+    mean_turns,
+    median_wall_ms,
+    mean_wall_ms,
+    median_stall_ms,
+    mean_stall_ms,
+    tokens,
+    ready_for_comparison,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -743,6 +756,45 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .run, .target = .runs },
         },
     },
+    .strategies = .{
+        .database = .temp,
+        .table = "strategies",
+        .fields = &.{
+            .{ .name = .kind, .kind = .text },
+            .{ .name = .strategy, .kind = .text },
+            .{ .name = .runs, .kind = .integer },
+            .{ .name = .passed, .kind = .integer },
+            .{ .name = .false_passes, .kind = .integer },
+            .{ .name = .false_pass_rate, .kind = .real },
+            .{ .name = .median_turns, .kind = .real },
+            .{ .name = .mean_turns, .kind = .real },
+            .{ .name = .median_wall_ms, .kind = .real },
+            .{ .name = .mean_wall_ms, .kind = .real },
+            .{ .name = .median_stall_ms, .kind = .real },
+            .{ .name = .mean_stall_ms, .kind = .real },
+            .{ .name = .tokens, .kind = .integer },
+            .{ .name = .cost, .kind = .real },
+            .{ .name = .ready_for_comparison, .kind = .boolean },
+        },
+        .shown = &.{
+            .kind,
+            .strategy,
+            .runs,
+            .passed,
+            .false_passes,
+            .false_pass_rate,
+            .median_turns,
+            .mean_turns,
+            .median_wall_ms,
+            .mean_wall_ms,
+            .median_stall_ms,
+            .mean_stall_ms,
+            .tokens,
+            .cost,
+            .ready_for_comparison,
+        },
+        .order = .{ .field = .kind },
+    },
 });
 pub const Args = struct {
     from: ?Value = null,
@@ -832,6 +884,7 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         .backlog,
         .commitments,
         .commitment_parts,
+        .strategies,
         => null,
         .requests => try arena.print(
             "{s}.kind IN ('request', 'said', 'constraint')",
@@ -1314,6 +1367,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
         .created,
         .commitments,
         .commitment_parts,
+        .strategies,
         => {},
     }
 }
@@ -1351,14 +1405,14 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         selection.len = @intCast(entity.shown.len);
     }
     var sql: Writer.Allocating = .init(arena);
-    if (builder.project_unlocked) {
+    if (entity.database == .temp) {
+        try sql.writer.writeAll("SELECT ");
+    } else if (builder.project_unlocked) {
         try sql.writer.writeAll(
             "WITH tree(id) AS (SELECT id FROM temp.ymir_unlocked UNION " ++
                 "SELECT id FROM main.run WHERE supervisor IN " ++
                 "(SELECT id FROM temp.ymir_unlocked)) SELECT ",
         );
-    } else if (entity.database == .temp) {
-        try sql.writer.writeAll("SELECT ");
     } else {
         try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
             "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
@@ -1398,6 +1452,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .requests,
         .commitments,
         .commitment_parts,
+        .strategies,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
             database_name(entity.database), entity.table,
         }),
@@ -1858,6 +1913,7 @@ fn read(
             .sessions,
             .backlog,
             .requests,
+            .strategies,
             => "",
         };
         const table = entities.get(builder.from).table;
@@ -2051,6 +2107,174 @@ fn query_temp_sessions(
     return read_sql(db, builder, sql, limit);
 }
 
+/// Minimum instances per `(kind, strategy)` arm before comparison (design section 7.3).
+pub const STRATEGY_COMPARISON_MIN: u32 = 20;
+/// Maximum `run_summary` rows scanned in one `query{from="strategies"}` call.
+pub const STRATEGY_SUMMARY_ROWS_MAX: u32 = 100_000;
+/// Maximum distinct `(kind, strategy)` arms aggregated in one `query{from="strategies"}` call.
+pub const STRATEGY_ARMS_MAX: usize = 4_096;
+
+const SummaryState = enum { done, passed, ready };
+const SummaryPassResult = enum { pass, passed, ready };
+
+fn is_summary_passed(state_text: []const u8, result_text: []const u8) bool {
+    const state = std.meta.stringToEnum(SummaryState, state_text) orelse return false;
+    return switch (state) {
+        .passed, .ready => true,
+        .done => result_text.len == 0 or
+            std.meta.stringToEnum(SummaryPassResult, result_text) != null,
+    };
+}
+
+const StrategyArmAccum = struct {
+    kind: []const u8,
+    strategy: []const u8,
+    runs: u32 = 0,
+    passed: u32 = 0,
+    false_passes: u32 = 0,
+    turns_sum: i128 = 0,
+    wall_sum: i128 = 0,
+    stall_sum: i128 = 0,
+    tokens: i64 = 0,
+    cost: f64 = 0,
+    turns: std.ArrayList(i64) = .empty,
+    wall_ms: std.ArrayList(i64) = .empty,
+    stall_ms: std.ArrayList(i64) = .empty,
+};
+
+fn median_i64(values: []i64) f64 {
+    if (values.len == 0) return 0;
+    std.mem.sort(i64, values, {}, std.sort.asc(i64));
+    const mid = values.len / 2;
+    if (values.len % 2 == 1) {
+        return @floatFromInt(values[mid]);
+    }
+    const lo: f64 = @floatFromInt(values[mid - 1]);
+    const hi: f64 = @floatFromInt(values[mid]);
+    return (lo + hi) / 2.0;
+}
+
+fn mean_i128(sum: i128, count: u32) f64 {
+    if (count == 0) return 0;
+    return @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(count));
+}
+
+fn query_temp_strategies(
+    project_db: sqlite.Db,
+    builder: *Builder,
+    sql: []const u8,
+    limit: u32,
+) ReadError!Result {
+    const arena = builder.arena;
+    var arms: std.ArrayList(StrategyArmAccum) = .empty;
+    var by_key: std.StringHashMapUnmanaged(usize) = .empty;
+
+    var scan = try project_db.prepare(
+        "SELECT kind, strategy, state, result, created_ms, started_ms, ended_ms, " ++
+            "input, output, cache_read, cache_write, cost, turns, stall_ms, false_pass " ++
+            "FROM run_summary ORDER BY kind, strategy",
+    );
+    defer scan.finalize();
+
+    var row_count: u32 = 0;
+    while (try scan.step()) {
+        if (row_count >= STRATEGY_SUMMARY_ROWS_MAX) return error.TooBig;
+        row_count += 1;
+
+        const row_kind = scan.column_text(0);
+        const strategy_text = scan.column_text(1);
+        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ row_kind, strategy_text });
+        const idx = if (by_key.get(key)) |existing| existing else blk: {
+            if (arms.items.len >= STRATEGY_ARMS_MAX) return error.TooBig;
+            const new_idx = arms.items.len;
+            try arms.append(arena, .{
+                .kind = try arena.dupe(u8, row_kind),
+                .strategy = try arena.dupe(u8, strategy_text),
+            });
+            try by_key.put(arena, key, new_idx);
+            break :blk new_idx;
+        };
+        const arm = &arms.items[idx];
+        arm.runs += 1;
+        if (is_summary_passed(scan.column_text(2), scan.column_text(3))) {
+            arm.passed += 1;
+        }
+        if (scan.column_type(14) != .null and scan.column_int(14) != 0) {
+            arm.false_passes += 1;
+        }
+        const created_ms = scan.column_int(4);
+        const started_ms = scan.column_int(5);
+        const ended_ms = scan.column_int(6);
+        const start = if (started_ms > 0) started_ms else created_ms;
+        const wall_ms: i64 = if (start > 0 and ended_ms > start) ended_ms - start else 0;
+
+        const turns: i64 = @max(0, scan.column_int(12));
+        const stall_ms: i64 = @max(0, scan.column_int(13));
+        const tokens_row: i64 = @max(0, scan.column_int(7)) +|
+            @max(0, scan.column_int(8)) +|
+            @max(0, scan.column_int(9)) +|
+            @max(0, scan.column_int(10));
+
+        arm.turns_sum += turns;
+        arm.wall_sum += wall_ms;
+        arm.stall_sum += stall_ms;
+        arm.tokens +|= tokens_row;
+        arm.cost += scan.column_float(11);
+        try arm.turns.append(arena, turns);
+        try arm.wall_ms.append(arena, wall_ms);
+        try arm.stall_ms.append(arena, stall_ms);
+    }
+
+    var db = try sqlite.Db.open_workspace();
+    defer db.close();
+    try db.exec(
+        "CREATE TEMP TABLE strategies(" ++
+            "kind TEXT, strategy TEXT, runs INTEGER, passed INTEGER, " ++
+            "false_passes INTEGER, false_pass_rate REAL, " ++
+            "median_turns REAL, mean_turns REAL, " ++
+            "median_wall_ms REAL, mean_wall_ms REAL, " ++
+            "median_stall_ms REAL, mean_stall_ms REAL, " ++
+            "tokens INTEGER, cost REAL, ready_for_comparison INTEGER)",
+    );
+    var ins = try db.prepare(
+        "INSERT INTO temp.strategies VALUES (" ++
+            "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+    );
+    defer ins.finalize();
+    for (arms.items) |*arm| {
+        const denom: f64 = if (arm.passed > 0)
+            @floatFromInt(arm.passed)
+        else if (arm.runs > 0)
+            @floatFromInt(arm.runs)
+        else
+            1.0;
+        const fp_rate: f64 = if (arm.false_passes == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(arm.false_passes)) / denom;
+        const ready = arm.runs >= STRATEGY_COMPARISON_MIN;
+
+        try ins.bind_text(1, arm.kind);
+        try ins.bind_text(2, arm.strategy);
+        try ins.bind_int(3, arm.runs);
+        try ins.bind_int(4, arm.passed);
+        try ins.bind_int(5, arm.false_passes);
+        try ins.bind_float(6, fp_rate);
+        try ins.bind_float(7, median_i64(arm.turns.items));
+        try ins.bind_float(8, mean_i128(arm.turns_sum, arm.runs));
+        try ins.bind_float(9, median_i64(arm.wall_ms.items));
+        try ins.bind_float(10, mean_i128(arm.wall_sum, arm.runs));
+        try ins.bind_float(11, median_i64(arm.stall_ms.items));
+        try ins.bind_float(12, mean_i128(arm.stall_sum, arm.runs));
+        try ins.bind_int(13, arm.tokens);
+        try ins.bind_float(14, arm.cost);
+        try ins.bind_int(15, @intFromBool(ready));
+        _ = try ins.step();
+        ins.reset();
+    }
+    return read_sql(db, builder, sql, limit);
+}
+
 /// Parsed key kind at the `kv` db edge for cross-session and cross-project filtering.
 /// Unknown key kinds are excluded on cross reads.
 pub const KvKey = union(enum) {
@@ -2228,6 +2452,12 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
             .text = "query: from=\"sessions\" takes project=, not of=",
         };
         return run_sessions(place, &builder, args, project_hint, limit);
+    }
+    if (from == .strategies and args.of != null) {
+        return .{
+            .failed = true,
+            .text = "query: from=\"strategies\" takes project=, not of=",
+        };
     }
 
     var target_place = place;
@@ -2584,17 +2814,23 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         error.InvalidQuery => return .{ .failed = true, .text = builder.problem },
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
-    var result = read(
-        target_place,
-        &builder,
-        args,
-        sql,
-        limit,
-        unlocked_sessions.items,
-    ) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        else => return read_failure(arena, err),
-    };
+    var result = if (from == .strategies)
+        query_temp_strategies(target_place.project, &builder, sql, limit) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return read_failure(arena, err),
+        }
+    else
+        read(
+            target_place,
+            &builder,
+            args,
+            sql,
+            limit,
+            unlocked_sessions.items,
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return read_failure(arena, err),
+        };
     if (mask_target) |mt| {
         if (place.io) |io| {
             peer.mask_target_result(io, arena, mt, &result) catch |err| switch (err) {
@@ -2740,8 +2976,9 @@ fn render_rows(
         if (source == .messages and std.meta.stringToEnum(Field, header[index]) == .ops) {
             ops_column = index;
         }
-        if ((source == .projects or source == .sessions) and
-            std.meta.stringToEnum(Field, header[index]) == .locked)
+        const field_tag = std.meta.stringToEnum(Field, header[index]);
+        if (((source == .projects or source == .sessions) and field_tag == .locked) or
+            (source == .strategies and field_tag == .ready_for_comparison))
         {
             locked_column = index;
         }
@@ -3263,6 +3500,7 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .backlog,
             .commitments,
             .commitment_parts,
+            .strategies,
             => {
                 try testing.expect(try scope(from, "t", arena) == null);
                 try testing.expect(std.mem.find(u8, built.sql, " WHERE 1 ORDER BY") != null);

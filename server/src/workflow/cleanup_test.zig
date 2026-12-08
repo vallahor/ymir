@@ -5,8 +5,10 @@ const std = @import("std");
 const testing = std.testing;
 const Io = std.Io;
 const clock_module = @import("../clock.zig");
+const store = @import("../store/store.zig");
 const workers_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
+const run_summary = @import("../subagent/run_summary.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const requests = @import("../subagent/requests.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
@@ -1425,4 +1427,200 @@ test "workflow cleanup B6: cleans actor-ended child and refuses approved/NEEDS_Y
     try testing.expectEqualStrings("", s.actor.get(c_phys_idx).wt_path);
     try testing.expectEqual(run_module.Cleanup.deleted, s.actor.get(c_waits_idx).cleanup);
     try testing.expectEqualStrings("", s.actor.get(c_waits_idx).wt_path);
+}
+
+test "run_summary: merged lane cleanup saves stats, archives folder, removes tree and run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    var db_buf: [512]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_buf, "{s}/project.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const child_id = "yw_s7_merged_0001";
+    const branch = "ymir/yw_s7_merged_0001";
+    const wt_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_id },
+    );
+    try make_worktree_commit(io, gpa, root, wt_path, branch, "feature.zig", "// merged\n");
+
+    // Merge the branch into main so cleanup is eligible.
+    try git_run(io, gpa, root, &.{ "merge", "--no-ff", branch, "-m", "Merge S7 lane" });
+
+    // Create durable logs in BOTH the project run folder and the worktree run folder.
+    const proj_run_dir = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "runs", child_id },
+    );
+    try Io.Dir.cwd().createDirPath(io, proj_run_dir);
+    const proj_log = try std.fs.path.join(arena, &.{ proj_run_dir, "events.log" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = proj_log, .data = "turn 1 ok\n" });
+
+    const wt_run_dir = try std.fs.path.join(
+        arena,
+        &.{ wt_path, ".ymir", "local", "runs", child_id },
+    );
+    try Io.Dir.cwd().createDirPath(io, wt_run_dir);
+    const wt_art = try std.fs.path.join(arena, &.{ wt_run_dir, "report.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = wt_art, .data = "verified green\n" });
+
+    // Record the run row and created_paths.
+    const child_run: Run = .{
+        .id = child_id,
+        .parent = "sup:s1",
+        .name = "s7-merged",
+        .cwd = wt_path,
+        .task = "Implement feature",
+        .kind = .code,
+        .role = .worker,
+        .model = "test/model-1",
+        .worktree = true,
+        .worktree_base = "main",
+        .wt_path = wt_path,
+        .wt_branch = branch,
+        .wt_base = "main",
+        .wt_tip = "111222333",
+        .state = .done,
+        .cause = .done,
+        .report = .pass,
+        .created_ms = 1_000,
+        .started_ms = 2_000,
+        .ended_ms = 22_000,
+        .active_ms = 16_000,
+        .turns = 11,
+        .input = 4_000,
+        .output = 800,
+        .cache_read = 1_200,
+        .cache_write = 300,
+        .cost_reported = 0.25,
+    };
+    try workers_db.run_put(db, gpa, &child_run, "s1", "done");
+    try created_paths.record(db, child_id, .worktree, wt_path, 1_000);
+    try created_paths.record(db, child_id, .branch, branch, 1_000);
+
+    const res = try workflow_cleanup.cleanup_merged_lane(arena, .{
+        .db = db,
+        .io = io,
+        .project_root = root,
+        .project_id = "proj-s7",
+        .run_id = child_id,
+        .now_ms = 30_000,
+        .stats = .{
+            .kind = .code,
+            .strategy_name = "lane",
+            .source = .trial,
+            .turns = 11,
+            .stall_ms = 6_000,
+            .landed_commit = "999888777",
+            .verdicts_json = "[{\"verdict\":\"approve\"}]",
+        },
+    });
+    try testing.expectEqual(workflow_cleanup.MergedLaneOutcome.cleaned, res.outcome);
+    try testing.expect(res.summary_written);
+    try testing.expect(res.worktree_removed);
+    try testing.expect(res.branch_removed);
+    try testing.expect(res.run_row_removed);
+    try testing.expectEqual(@as(u32, 2), res.archived_files);
+
+    // 1. run_summary stats row exists with all S7 fields.
+    const saved = (try run_summary.get(db, arena, child_id)).?;
+    try testing.expectEqual(run_module.TaskKind.code, saved.kind);
+    try testing.expectEqualStrings("lane", saved.strategy_name);
+    const strategy_mod = @import("../subagent/strategy.zig");
+    try testing.expectEqual(strategy_mod.ResolutionSource.trial, saved.source);
+    try testing.expectEqual(@as(u32, 11), saved.turns);
+    try testing.expectEqual(@as(i64, 6_000), saved.stall_ms);
+    try testing.expectEqual(@as(?bool, null), saved.false_pass);
+    try testing.expectEqualStrings("999888777", saved.landed_commit);
+
+    // 2. Ephemeral run row and worktree are removed.
+    try testing.expect((try workers_db.run_get(db, gpa, child_id)) == null);
+    try testing.expect(!path_exists(io, wt_path));
+    try testing.expect(!try git_branch_exists(io, gpa, root, branch));
+
+    // 3. Archived run folder copy exists with both project logs and worktree output.
+    const archived_log = try std.fs.path.join(arena, &.{ res.archive_path, "events.log" });
+    const archived_out = try std.fs.path.join(arena, &.{ res.archive_path, "out", "report.txt" });
+    try testing.expect(path_exists(io, archived_log));
+    try testing.expect(path_exists(io, archived_out));
+}
+
+test "run_summary: unmerged lane cleanup keeps worktree and run row intact" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    var db_buf: [512]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_buf, "{s}/project.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const child_id = "yw_s7_unmerged_0001";
+    const branch = "ymir/yw_s7_unmerged_0001";
+    const wt_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_id },
+    );
+    try make_worktree_commit(io, gpa, root, wt_path, branch, "unmerged.zig", "// keep me\n");
+
+    const child_run: Run = .{
+        .id = child_id,
+        .parent = "sup:s1",
+        .name = "s7-unmerged",
+        .cwd = wt_path,
+        .task = "Unmerged work",
+        .kind = .fix,
+        .role = .worker,
+        .worktree = true,
+        .worktree_base = "main",
+        .wt_path = wt_path,
+        .wt_branch = branch,
+        .wt_base = "main",
+        .state = .done,
+        .cause = .done,
+        .report = .pass,
+    };
+    try workers_db.run_put(db, gpa, &child_run, "s1", "done");
+    try created_paths.record(db, child_id, .worktree, wt_path, 1_000);
+    try created_paths.record(db, child_id, .branch, branch, 1_000);
+
+    const res = try workflow_cleanup.cleanup_merged_lane(arena, .{
+        .db = db,
+        .io = io,
+        .project_root = root,
+        .project_id = "proj-s7",
+        .run_id = child_id,
+        .now_ms = 10_000,
+        .stats = .{ .kind = .fix, .strategy_name = "lane" },
+    });
+    try testing.expectEqual(workflow_cleanup.MergedLaneOutcome.kept_unmerged, res.outcome);
+    try testing.expect(!res.summary_written);
+    try testing.expect(!res.worktree_removed);
+    try testing.expect(!res.run_row_removed);
+
+    // Worktree, branch, and run row remain intact; no run_summary row was prematurely written.
+    try testing.expect(path_exists(io, wt_path));
+    try testing.expect(try git_branch_exists(io, gpa, root, branch));
+    var still_there = (try workers_db.run_get(db, gpa, child_id)).?;
+    defer still_there.deinit(gpa);
+    try testing.expect((try run_summary.get(db, arena, child_id)) == null);
 }
