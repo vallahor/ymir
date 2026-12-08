@@ -595,11 +595,17 @@ test "app: a real host: at start each saved project loads into its own group" {
     for (first.ui_state.projects.items) |key| {
         try state_file.add_pin(gpa, &app.ui_state.projects, key);
     }
+    var home_path_buffer: [256]u8 = undefined;
+    const home_path = try std.mem.print(&home_path_buffer, "{s}/h", .{fixture.root()});
+    var refused_buffer: [256]u8 = undefined;
+    const refused = try ymir_client.discover.real_folder(io, home_path, &refused_buffer);
+    try state_file.add_project(gpa, &app.ui_state, refused);
     try state_file.add_project(gpa, &app.ui_state, gone);
     try state_file.seed_projects(gpa, &app.ui_state, root);
     try link.load_project_groups(&app, &client, arena);
     try link.start_sessions(&app, &client, arena, launch);
     try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expect(!state_file.is_pinned(app.ui_state.projects.items, refused));
     try testing.expectEqual(2, app.session_count());
 
     sidebar.plan(&app);

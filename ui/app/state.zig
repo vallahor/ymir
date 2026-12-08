@@ -516,6 +516,13 @@ pub fn add_project(gpa: Allocator, state: *State, cwd: []const u8) Allocator.Err
     try state.projects.insert(gpa, at, owned);
 }
 
+/// Removes project cwd from the saved projects list when present.
+pub fn remove_project(gpa: Allocator, state: *State, cwd: []const u8) bool {
+    const index = index_of(state.projects.items, cwd) orelse return false;
+    gpa.free(state.projects.orderedRemove(index));
+    return true;
+}
+
 /// Moves project cwd just before project before ("" or not listed: the end); one not listed yet
 /// joins. False when nothing moved.
 pub fn move_project(
