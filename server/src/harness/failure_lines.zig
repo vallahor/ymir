@@ -9,6 +9,16 @@ const Allocator = std.mem.Allocator;
 pub const FAILURE_LINES_MAX: usize = 40;
 /// Most input lines scanned when extracting failure lines.
 pub const SCAN_LINES_MAX: usize = 100_000;
+/// Context lines included before and after a failing source line (`±8` lines).
+pub const SNIPPET_CONTEXT_LINES: u32 = 8;
+/// Most unique source locations rendered with inline context per diagnostic report.
+pub const SNIPPET_MAX: usize = 4;
+/// Total byte cap across all attached source snippets so failure reports stay lean.
+pub const SNIPPET_BYTES_MAX: usize = 3584;
+/// Largest project file read when extracting an inline failure snippet.
+pub const SNIPPET_FILE_BYTES_MAX: usize = 512 * 1024;
+/// Longest rendered source line inside a snippet before UTF-8-safe clipping.
+pub const SNIPPET_LINE_BYTES_MAX: usize = 240;
 
 /// Extracted compiler errors (with attached notes) and failed test names.
 pub const Block = struct {
@@ -22,6 +32,180 @@ pub const FileLine = struct {
     path: []const u8,
     line: u32,
 };
+
+const RenderedWindow = struct {
+    path: []const u8,
+    from: u32,
+    to: u32,
+};
+
+/// Returns `raw_path` relative to `clean_root`, or null if outside checkout or unsafe.
+fn checkout_rel_path(clean_root: []const u8, raw_path: []const u8) ?[]const u8 {
+    if (clean_root.len == 0 or raw_path.len == 0) return null;
+    if (std.mem.findScalar(u8, raw_path, 0) != null) return null;
+    if (std.mem.findScalar(u8, raw_path, '\\') != null) return null;
+    var rel = raw_path;
+    if (std.fs.path.isAbsolute(rel)) {
+        if (!std.mem.startsWith(u8, rel, clean_root)) return null;
+        if (rel.len <= clean_root.len or rel[clean_root.len] != '/') return null;
+        rel = rel[clean_root.len + 1 ..];
+    }
+    while (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
+    if (rel.len == 0 or rel[0] == '/') return null;
+    var parts = std.mem.splitScalar(u8, rel, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return null;
+    }
+    return rel;
+}
+
+fn within_root(real_root: []const u8, real_file: []const u8) bool {
+    if (!std.mem.startsWith(u8, real_file, real_root)) return false;
+    if (real_file.len <= real_root.len) return false;
+    if (std.mem.eql(u8, real_root, "/")) return true;
+    return real_file[real_root.len] == '/';
+}
+
+fn clip_utf8(line: []const u8, max_bytes: usize) []const u8 {
+    if (line.len <= max_bytes) return line;
+    var k = max_bytes;
+    while (k > 0 and (line[k] & 0xC0) == 0x80) k -= 1;
+    return line[0..k];
+}
+
+/// Formats bounded `±SNIPPET_CONTEXT_LINES` source snippets for project-checkout `locations`.
+/// Deduplicates overlapping windows and caps total emitted bytes at `SNIPPET_BYTES_MAX`.
+pub fn format_snippets(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    locations: []const FileLine,
+) Allocator.Error![]const u8 {
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0 or locations.len == 0) return "";
+    var root_dir = std.Io.Dir.cwd().openDir(io, clean_root, .{}) catch return "";
+    defer root_dir.close(io);
+    const real_root_raw = root_dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    const real_root = if (real_root_raw.len > 1)
+        std.mem.trimEnd(u8, real_root_raw, "/")
+    else
+        real_root_raw;
+
+    var out: std.ArrayList(u8) = .empty;
+    var windows: [SNIPPET_MAX]RenderedWindow = undefined;
+    var window_count: usize = 0;
+
+    for (locations) |loc| {
+        if (window_count >= SNIPPET_MAX or out.items.len >= SNIPPET_BYTES_MAX) break;
+        if (loc.line == 0) continue;
+        const rel = checkout_rel_path(clean_root, loc.path) orelse continue;
+
+        var covered = false;
+        for (windows[0..window_count]) |w| {
+            if (std.mem.eql(u8, w.path, rel) and loc.line >= w.from and loc.line <= w.to) {
+                covered = true;
+                break;
+            }
+        }
+        if (covered) continue;
+
+        const real_file = root_dir.realPathFileAlloc(io, rel, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (!within_root(real_root, real_file)) continue;
+
+        const data = root_dir.readFileAlloc(
+            io,
+            rel,
+            arena,
+            .limited(SNIPPET_FILE_BYTES_MAX),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (data.len == 0) continue;
+        // Skip binary files.
+        const probe = data[0..@min(data.len, 1024)];
+        if (std.mem.findScalar(u8, probe, 0) != null) continue;
+
+        const from: u32 = if (loc.line > SNIPPET_CONTEXT_LINES)
+            loc.line - SNIPPET_CONTEXT_LINES
+        else
+            1;
+        const to: u32 = loc.line +| SNIPPET_CONTEXT_LINES;
+
+        var block: std.ArrayList(u8) = .empty;
+        var line_no: u32 = 0;
+        var first_kept: u32 = 0;
+        var last_kept: u32 = 0;
+        const body = if (data.len > 0 and data[data.len - 1] == '\n')
+            data[0 .. data.len - 1]
+        else
+            data;
+        var it = std.mem.splitScalar(u8, body, '\n');
+        while (it.next()) |raw_line| {
+            line_no += 1;
+            if (line_no < from) continue;
+            if (line_no > to) break;
+            const trimmed_cr = std.mem.trimEnd(u8, raw_line, "\r");
+            const shown = clip_utf8(trimmed_cr, SNIPPET_LINE_BYTES_MAX);
+            const marker: u8 = if (line_no == loc.line) '>' else ' ';
+            try block.print(arena, "\n{c}{d:>5} | {s}", .{ marker, line_no, shown });
+            if (shown.len < trimmed_cr.len) try block.appendSlice(arena, "...");
+            if (first_kept == 0) first_kept = line_no;
+            last_kept = line_no;
+        }
+        if (first_kept == 0 or loc.line > last_kept) continue;
+
+        const header = try arena.print(
+            "{s}--- {s}:{d} (lines {d}-{d}) ---",
+            .{ if (out.items.len > 0) "\n" else "", rel, loc.line, first_kept, last_kept },
+        );
+        if (out.items.len + header.len + block.items.len > SNIPPET_BYTES_MAX) {
+            if (out.items.len > 0) break;
+            // Even a single snippet exceeds the total cap: trim cleanly at a line break.
+            const avail = SNIPPET_BYTES_MAX -| header.len;
+            var cut = @min(block.items.len, avail);
+            if (std.mem.findScalarLast(u8, block.items[0..cut], '\n')) |nl| cut = nl;
+            if (cut == 0) break;
+            try out.appendSlice(arena, header);
+            try out.appendSlice(arena, block.items[0..cut]);
+            windows[window_count] = .{ .path = rel, .from = first_kept, .to = last_kept };
+            window_count += 1;
+            break;
+        }
+        try out.appendSlice(arena, header);
+        try out.appendSlice(arena, block.items);
+        windows[window_count] = .{ .path = rel, .from = first_kept, .to = last_kept };
+        window_count += 1;
+    }
+    return out.items;
+}
+
+/// Extracts `path:line` locations from failure text and formats bounded checkout snippets.
+pub fn snippets_of_text(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    text: []const u8,
+) Allocator.Error![]const u8 {
+    const lines = try failure_lines_of_text(arena, text);
+    var locs: [FAILURE_LINES_MAX]FileLine = undefined;
+    var count: usize = 0;
+    for (lines) |line| {
+        if (count >= FAILURE_LINES_MAX) break;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (parse_file_line(trimmed)) |loc| {
+            locs[count] = loc;
+            count += 1;
+        }
+    }
+    return format_snippets(arena, io, root, locs[0..count]);
+}
 
 const LocKind = enum { err, note };
 
@@ -421,4 +605,38 @@ test "failure_lines: parse_file_line extracts compiler and stack trace locations
 
     try testing.expectEqual(@as(?FileLine, null), parse_file_line("Build Summary: 0/1"));
     try testing.expectEqual(@as(?FileLine, null), parse_file_line("src/foo.zig:0: error: x"));
+}
+
+test "failure_lines: format_snippets attaches bounded context and rejects outside paths" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var content: std.ArrayList(u8) = .empty;
+    for (1..31) |i| {
+        try content.print(arena, "const line_{d} = {d};\n", .{ i, i });
+    }
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = content.items });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    // Renders ±8 lines around line 15, deduplicates line 17 inside the same window, and
+    // ignores paths escaping the project checkout.
+    const rendered = try format_snippets(arena, testing.io, root, &.{
+        .{ .path = "../outside.zig", .line = 1 },
+        .{ .path = "/etc/passwd", .line = 1 },
+        .{ .path = "src/a.zig", .line = 15 },
+        .{ .path = "src/a.zig", .line = 17 },
+    });
+    try testing.expect(std.mem.find(u8, rendered, "--- src/a.zig:15 (lines 7-23) ---") != null);
+    try testing.expect(std.mem.find(u8, rendered, ">   15 | const line_15 = 15;") != null);
+    try testing.expect(std.mem.find(u8, rendered, "     7 | const line_7 = 7;") != null);
+    try testing.expect(std.mem.find(u8, rendered, "    23 | const line_23 = 23;") != null);
+    try testing.expect(std.mem.find(u8, rendered, "src/a.zig:17") == null);
+    try testing.expect(std.mem.find(u8, rendered, "outside") == null);
+    try testing.expect(std.mem.find(u8, rendered, "passwd") == null);
+    try testing.expect(rendered.len <= SNIPPET_BYTES_MAX);
 }

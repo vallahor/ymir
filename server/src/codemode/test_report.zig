@@ -14,6 +14,7 @@ const Writer = std.Io.Writer;
 const outcome = @import("../harness/outcome.zig");
 const model_text = @import("../harness/model_text.zig");
 const checks_config = @import("checks_config.zig");
+const failure_lines = @import("../harness/failure_lines.zig");
 const test_parsers = @import("test_parsers.zig");
 
 /// The failures a report keeps; the counts still count the others.
@@ -904,6 +905,38 @@ pub fn report_text(
     return out.written();
 }
 
+/// Appends bounded checkout source snippets (`±8` lines) for failing test locations.
+pub fn attach_snippets(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    text: []const u8,
+    report: Report,
+    count: u32,
+) Allocator.Error![]const u8 {
+    if (root.len == 0 or report.failures.len == 0) return text;
+    const shown = report.failures[0..@min(count, report.failures.len)];
+    var locs: std.ArrayList(failure_lines.FileLine) = .empty;
+    for (shown) |f| {
+        if (locs.items.len >= failure_lines.FAILURE_LINES_MAX) break;
+        const row = row_of(f);
+        if (row.path.len > 0 and row.line > 0) {
+            try locs.append(arena, .{ .path = row.path, .line = row.line });
+            continue;
+        }
+        if (f.path.len > 0 and f.line > 0) {
+            try locs.append(arena, .{ .path = f.path, .line = f.line });
+            continue;
+        }
+        if (failure_lines.parse_file_line(std.mem.trim(u8, f.message, " \t\r\n"))) |loc| {
+            try locs.append(arena, loc);
+        }
+    }
+    const snippets = try failure_lines.format_snippets(arena, io, root, locs.items);
+    if (snippets.len == 0) return text;
+    return std.mem.concat(arena, u8, &.{ text, "\n", snippets });
+}
+
 fn write_report(
     w: *Writer,
     report: Report,
@@ -1627,4 +1660,32 @@ test "test_report text: a run that did not run names why, its command and its la
         try testing.expect(std.mem.find(u8, text, "0 errors") == null);
         try testing.expect(std.mem.find(u8, text, "no problems") == null);
     }
+}
+
+test "test_report: attach_snippets adds bounded source context for failing test locations" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/calc_test.zig",
+        .data = "test \"add\" {\n    const got = 2 + 2;\n    try expectEqual(5, got);\n}\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const failures = [_]Failure{.{
+        .name = "add",
+        .path = "src/calc_test.zig",
+        .line = 3,
+        .message = "expected 5, found 4",
+    }};
+    const rep: Report = .{ .failed = 1, .failures = &failures };
+    const base = try report_text(arena, rep, false, .tests, 1, FAILURES_SHOWN_MAX);
+    const with_ctx = try attach_snippets(arena, testing.io, root, base, rep, FAILURES_SHOWN_MAX);
+    try testing.expect(std.mem.find(u8, with_ctx, "--- src/calc_test.zig:3") != null);
+    try testing.expect(
+        std.mem.find(u8, with_ctx, ">    3 |     try expectEqual(5, got);") != null,
+    );
 }

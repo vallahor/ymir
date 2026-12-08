@@ -3480,12 +3480,25 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         "no check for: ",
     ) and outcome != .diagnostics and std.mem.find(u8, report, "; not a clean result)") == null;
     const ok = answered and (outcome == .clean or uncovered);
+    const parsed_items = try check_items.parse(ev.arena, report);
+    var report_value = text;
+    if (!ok) {
+        if (c.context.checks.io) |io| {
+            const enriched = try check_items.attach_snippets(
+                ev.arena,
+                io,
+                c.context.root,
+                report,
+                parsed_items,
+            );
+            if (enriched.ptr != report.ptr) {
+                report_value = try value.str_copy(&ev.o, ev.arena, enriched);
+            }
+        }
+    }
     var items = try get_field(ev, r, "items");
-    if (!is_table(ev, items)) items = try check_items_value(
-        ev,
-        try check_items.parse(ev.arena, report),
-    );
-    return lib.ret3(ev, bool_value(ok), text, items);
+    if (!is_table(ev, items)) items = try check_items_value(ev, parsed_items);
+    return lib.ret3(ev, bool_value(ok), report_value, items);
 }
 
 /// The items of a check report as a list of tables.
@@ -4140,19 +4153,27 @@ fn runner_report(
     }
     try put(ev, out, "leaks", value.table_value(leaks));
     if (timed_out) try put_text(ev, out, "error", try text_of(ev, try get_field(ev, b, "text")));
-    try put_text(
-        ev,
-        out,
-        "text",
-        try test_report.report_text(
-            arena,
-            report,
-            ok,
-            kind,
-            exit_code,
-            test_report.FAILURES_SHOWN_MAX,
-        ),
+    var summary_text = try test_report.report_text(
+        arena,
+        report,
+        ok,
+        kind,
+        exit_code,
+        test_report.FAILURES_SHOWN_MAX,
     );
+    if (!ok) {
+        if (c.context.checks.io) |io| {
+            summary_text = try test_report.attach_snippets(
+                arena,
+                io,
+                c.context.root,
+                summary_text,
+                report,
+                test_report.FAILURES_SHOWN_MAX,
+            );
+        }
+    }
+    try put_text(ev, out, "text", summary_text);
     return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
 }
 

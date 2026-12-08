@@ -1113,6 +1113,32 @@ fn parse_priority(source: *const Source, name: []const u8) ParsePriority {
     return .mention;
 }
 
+/// Fast literal byte pre-filter for named-symbol queries (`definition`, `references`,
+/// `symbols` with a name filter). Returns false when `data` cannot contain a matching definition
+/// so Tree-sitter parsing is skipped without exhausting `parses_max`.
+fn literal_symbol_present(
+    data: []const u8,
+    names: []const []const u8,
+    target_name: []const u8,
+) bool {
+    if (target_name.len > 0) {
+        const key = name_key(target_name);
+        if (key.len > 0 and std.mem.find(u8, data, key) == null) return false;
+    }
+    if (names.len > 0) {
+        var present = false;
+        for (names) |name| {
+            const key = name_key(name);
+            if (key.len == 0 or std.mem.find(u8, data, key) != null) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) return false;
+    }
+    return true;
+}
+
 // Fill the remaining budget by likelihood only when the literal candidates cannot all fit.
 // The query still walks the original order for rows, coverage and retained targets.
 fn parse_definition_first(
@@ -1121,11 +1147,16 @@ fn parse_definition_first(
     sources: []Source,
     scratch: Allocator,
 ) Allocator.Error!void {
-    if (q.op != .definition or q.from.len > 0 or q.symbol.len == 0) return;
+    const named_op = switch (q.op) {
+        .definition, .references, .symbols => true,
+        .orient, .files, .body, .occurrences => false,
+    };
+    const requested = if (q.symbol.len > 0) q.symbol else q.target.name;
+    if (!named_op or q.from.len > 0 or requested.len == 0) return;
     const remaining = scan.bounds.parses_max - scan.parses;
     if (remaining == 0 or sources.len <= remaining) return;
-    const name = name_key(q.symbol);
-    if (name.len != q.symbol.len) return;
+    const name = name_key(requested);
+    if (name.len != requested.len) return;
 
     if (sources.len > std.math.maxInt(u32)) return;
     var picks: std.ArrayList(ParsePick) = .empty;
@@ -1133,6 +1164,7 @@ fn parse_definition_first(
     for (sources, 0..) |*source, index| {
         if (source.kind != .file or !source.measured or source.parsed) continue;
         if (q.path.len > 0 and !under(source.path, q.path)) continue;
+        if (q.target.path.len > 0 and !std.mem.eql(u8, q.target.path, source.path)) continue;
         if (std.mem.find(u8, source.data, name) == null) continue;
         try picks.append(scratch, .{ .index = @fromBackingInt(@as(u32, @intCast(index))) });
     }
@@ -1366,6 +1398,17 @@ fn run_query(
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (old.groups.items) |g| for (g.ranges.items) |span| {
                 const index = find_source(sources, span.path) orelse continue;
+                if (q.target.path.len > 0 and
+                    !std.mem.eql(u8, q.target.path, span.path)) continue;
+                const req_names: []const []const u8 = if (q.symbol.len > 0)
+                    &.{q.symbol}
+                else
+                    &.{};
+                if (sources[index].measured and (req_names.len > 0 or q.target.name.len > 0) and
+                    !literal_symbol_present(sources[index].data, req_names, q.target.name))
+                {
+                    continue;
+                }
                 try parse_source(scan, &sources[index]);
                 if (sources[index].parse_skipped) parse_skipped = true;
                 const d = Finder.enclosing(
@@ -1570,15 +1613,13 @@ fn run_query(
             for (candidates.items) |c| selected = selected or std.mem.eql(u8, c.path, source.path);
             if (!selected) continue;
         }
-        if (source.measured and names.items.len > 0) {
+        if (q.target.path.len > 0 and !std.mem.eql(u8, q.target.path, source.path)) {
+            searched += 1;
+            continue;
+        }
+        if (source.measured and (names.items.len > 0 or q.target.name.len > 0)) {
             // A definition matches by exact name, so a file without the name cannot match.
-            var present = false;
-            for (names.items) |name| present = present or std.mem.find(
-                u8,
-                source.data,
-                name_key(name),
-            ) != null;
-            if (!present) {
+            if (!literal_symbol_present(source.data, names.items, q.target.name)) {
                 searched += 1;
                 continue;
             }

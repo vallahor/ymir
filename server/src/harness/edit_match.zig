@@ -25,6 +25,14 @@ const AMBIGUITY_FOOTER_BYTES: usize = 160;
 const SHORT_BYTES: usize = 100;
 /// The shortest common start (indentation ignored) that makes a file line the nearest.
 const PREFIX_BYTES_MIN: usize = 4;
+/// Fuzzy/line-overlap snippet bounds on missed oldText: ~10-12 exact numbered lines.
+pub const FUZZY_SNIPPET_LINES: usize = 12;
+const FUZZY_CONTEXT_BEFORE: usize = 4;
+const FUZZY_CONTEXT_AFTER: usize = 6;
+const FUZZY_FILE_LINES_MAX: usize = 4096;
+const FUZZY_WANT_LINES_MAX: usize = 32;
+const FUZZY_TOKENS_MAX: usize = 32;
+const FUZZY_SCORE_MIN: u32 = 50;
 /// A file or oldText with more lines gets no miss hint, near text or retry: the search
 /// keeps one slice per line.
 pub const HINT_LINES_MAX: usize = 1 << 20;
@@ -72,6 +80,8 @@ pub fn missing(
             near = try near_text(arena, file, want.len, place, shown_path);
             if (options.offer_retry)
                 retry_text = try retry(arena, file, want.len, place, old, new, path);
+        } else if (fuzzy_place(file, want)) |place| {
+            near = try fuzzy_text(arena, file, want.len, place, shown_path);
         }
     };
     const exact = if (options.exact_span) |span|
@@ -358,6 +368,9 @@ fn near_place(
         for (file, 0..) |f, n| {
             if (equal_squashed(f, w)) return .{ .k = k, .at = n };
         }
+        if (want.len >= 2) {
+            if (overlap_place(file, want, k)) |aligned| return aligned;
+        }
         const tw = std.mem.trimStart(u8, w, SPACE);
         var best: usize = PREFIX_BYTES_MIN - 1;
         var found: ?usize = null;
@@ -377,6 +390,188 @@ fn near_place(
         if (std.mem.eql(u8, std.mem.trimEnd(u8, f, "\r"), first)) return .{ .k = 0, .at = n };
     }
     return null;
+}
+
+/// Best multi-line alignment when at least two non-blank lines of `want` match (ignoring
+/// whitespace) at the same offset in `file`, or when a single non-blank line matches and the
+/// mismatched line `mismatch_k` has no prefix match of its own.
+fn overlap_place(file: []const []const u8, want: []const []const u8, mismatch_k: usize) ?Place {
+    if (file.len == 0 or file.len > FUZZY_FILE_LINES_MAX) return null;
+    const want_len = @min(want.len, FUZZY_WANT_LINES_MAX);
+    var best_hits: usize = 0;
+    var best_start: usize = 0;
+    for (0..file.len) |start| {
+        var hits: usize = 0;
+        var j: usize = 0;
+        while (j < want_len and start + j < file.len) : (j += 1) {
+            const w = trim(want[j]);
+            if (w.len == 0) continue;
+            if (equal_squashed(file[start + j], w)) hits += 1;
+        }
+        if (hits > best_hits) {
+            best_hits = hits;
+            best_start = start;
+        }
+    }
+    if (best_hits == 0) return null;
+    // Prefer an existing prefix match when only one line matched without an adjacent miss.
+    if (best_hits == 1) {
+        const at = best_start + mismatch_k;
+        if (at >= file.len) return null;
+        const w = std.mem.trimStart(u8, std.mem.trimEnd(u8, want[mismatch_k], "\r"), SPACE);
+        const f = std.mem.trimStart(u8, file[at], SPACE);
+        if (prefix_length(f, w) < PREFIX_BYTES_MIN) return .{ .k = mismatch_k, .at = at };
+        return null;
+    }
+    const at = @min(best_start + mismatch_k, file.len - 1);
+    return .{ .k = mismatch_k, .at = at };
+}
+
+fn is_token_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// Extracts up to `FUZZY_TOKENS_MAX` identifier/word tokens of length >= 2 from `line`.
+fn line_tokens(line: []const u8, out: *[FUZZY_TOKENS_MAX][]const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < line.len and count < FUZZY_TOKENS_MAX) {
+        while (i < line.len and !is_token_byte(line[i])) : (i += 1) {}
+        const start = i;
+        while (i < line.len and is_token_byte(line[i])) : (i += 1) {}
+        if (i - start >= 2) {
+            out[count] = line[start..i];
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Similarity score 0..100 between two trimmed non-blank lines using token and trigram overlap.
+fn line_similarity(file_line: []const u8, want_line: []const u8) u32 {
+    const f = trim(file_line);
+    const w = trim(want_line);
+    if (f.len == 0 or w.len == 0) return 0;
+    if (std.mem.eql(u8, f, w)) return 100;
+    if (equal_squashed(f, w)) return 95;
+
+    var w_toks: [FUZZY_TOKENS_MAX][]const u8 = undefined;
+    var f_toks: [FUZZY_TOKENS_MAX][]const u8 = undefined;
+    const wn = line_tokens(w, &w_toks);
+    const fn_count = line_tokens(f, &f_toks);
+    var tok_score: u32 = 0;
+    if (wn > 0 and fn_count > 0) {
+        var matched_bytes: usize = 0;
+        var matched_tokens: usize = 0;
+        var total_bytes: usize = 0;
+        for (w_toks[0..wn]) |wt| {
+            total_bytes += wt.len;
+            for (f_toks[0..fn_count]) |ft| {
+                if (std.mem.eql(u8, wt, ft)) {
+                    matched_bytes += wt.len;
+                    matched_tokens += 1;
+                    break;
+                }
+            }
+        }
+        if ((matched_bytes >= 5 or matched_tokens >= 2) and total_bytes > 0) {
+            const denom = @max(total_bytes, f.len / 2);
+            tok_score = @intCast(@min(90, (matched_bytes * 90) / denom));
+        }
+    }
+
+    var tri_score: u32 = 0;
+    if (w.len >= 4 and f.len >= 4) {
+        const cap_w = @min(w.len, 160);
+        var hits: usize = 0;
+        var total: usize = 0;
+        var i: usize = 0;
+        while (i + 3 <= cap_w) : (i += 1) {
+            const tri = w[i .. i + 3];
+            if (is_space(tri[0]) and is_space(tri[1]) and is_space(tri[2])) continue;
+            total += 1;
+            if (std.mem.find(u8, f, tri) != null) hits += 1;
+        }
+        if (hits >= 2 and total > 0) {
+            tri_score = @intCast(@min(85, (hits * 85) / total));
+        }
+    }
+    return @max(tok_score, tri_score);
+}
+
+/// Best fuzzy/line-overlap candidate when exact, squashed, and prefix matching found none.
+fn fuzzy_place(file: []const []const u8, want: []const []const u8) ?Place {
+    if (file.len == 0 or want.len == 0 or file.len > FUZZY_FILE_LINES_MAX) return null;
+    const want_len = @min(want.len, FUZZY_WANT_LINES_MAX);
+    var non_blank: usize = 0;
+    var first_k: usize = 0;
+    for (want[0..want_len], 0..) |line, k| {
+        if (trim(line).len == 0) continue;
+        if (non_blank == 0) first_k = k;
+        non_blank += 1;
+    }
+    if (non_blank == 0) return null;
+
+    var best_score: u32 = 0;
+    var best_place: ?Place = null;
+    for (0..file.len) |start| {
+        var sum: u32 = 0;
+        var max_line: u32 = 0;
+        var best_k: usize = first_k;
+        var j: usize = 0;
+        while (j < want_len and start + j < file.len) : (j += 1) {
+            const s = line_similarity(file[start + j], want[j]);
+            sum += s;
+            if (s > max_line) {
+                max_line = s;
+                best_k = j;
+            }
+        }
+        const avg = sum / @as(u32, @intCast(non_blank));
+        if (max_line >= FUZZY_SCORE_MIN and (avg >= FUZZY_SCORE_MIN or max_line >= 55)) {
+            if (sum > best_score) {
+                best_score = sum;
+                best_place = .{ .k = best_k, .at = start + best_k };
+            }
+        }
+    }
+    return best_place;
+}
+
+/// Bounded exact numbered snippet (~10-12 lines) around a fuzzy/line-overlap candidate.
+fn fuzzy_text(
+    arena: Allocator,
+    file: []const []const u8,
+    count: usize,
+    place: Place,
+    shown_path: []const u8,
+) Allocator.Error![]const u8 {
+    assert(place.k < count);
+    assert(place.at < file.len);
+    var out: std.ArrayList(u8) = .empty;
+    const anchor = place.at -| place.k;
+    const from = anchor -| FUZZY_CONTEXT_BEFORE;
+    const desired_to = @max(
+        anchor + count + FUZZY_CONTEXT_AFTER,
+        place.at + FUZZY_CONTEXT_AFTER + 1,
+    );
+    const to = @min(desired_to, file.len, from + FUZZY_SNIPPET_LINES);
+    try out.print(
+        arena,
+        "\nclosest match near {s}:{d}-{d} (copy exact oldText from it):",
+        .{ shown_path, from + 1, to },
+    );
+    var size: usize = 0;
+    for (from..to) |i| {
+        const start = out.items.len;
+        try out.print(arena, "\n{d:>6}\t{s}", .{ i + 1, file[i] });
+        size += out.items.len - start;
+        if (size > NEAR_BYTES and i > place.at) {
+            out.shrinkRetainingCapacity(start);
+            break;
+        }
+    }
+    return out.items;
 }
 
 /// The file where oldText (of `count` lines) would be: from the line before its first line to
@@ -911,4 +1106,75 @@ test "harness edit match: a staged span merges the earlier spans its oldText tou
     try testing.expectEqual(10, staged_at("a\nx = 1\nb\n", "x = 1\n", 0, spans.items));
     // A match that overlaps a span is none.
     try testing.expectEqual(null, staged_at("a\nx = 1\nb\n", "a\nx", 0, spans.items));
+}
+
+test "harness edit match: fuzzy line-overlap snippet handles changed prefixes and bounds lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var file_buf: std.ArrayList(u8) = .empty;
+    for (1..41) |i| {
+        if (i == 22) {
+            try file_buf.appendSlice(arena, "    const result = compute_metric(alpha, beta);\n");
+        } else {
+            try file_buf.print(arena, "    // filler line {d}\n", .{i});
+        }
+    }
+    const msg = try missing(
+        arena,
+        file_buf.items,
+        "    return compute_metric(alpha, beta);",
+        "    return compute_metric(alpha, gamma);",
+        1,
+        "src/m.zig",
+        "src/m.zig",
+        .{ .offer_retry = true, .exact_span = null },
+    );
+    // Fuzzy match finds line 22 even when the line prefix changed ("return" vs "const").
+    try testing.expect(std.mem.find(u8, msg, "closest match near src/m.zig:") != null);
+    try testing.expect(
+        std.mem.find(u8, msg, "22\t    const result = compute_metric(alpha, beta);") != null,
+    );
+    // Bounded to at most FUZZY_SNIPPET_LINES lines.
+    const idx = std.mem.find(u8, msg, "closest match near").?;
+    const snippet_lines = std.mem.countScalar(u8, msg[idx..], '\n');
+    try testing.expect(snippet_lines >= 8 and snippet_lines <= FUZZY_SNIPPET_LINES);
+    // Fuzzy match never offers an automatic filled retry.
+    try testing.expect(std.mem.find(u8, msg, "If the file lines at") == null);
+
+    // Multi-line overlap beats an unrelated 4-byte prefix match earlier in the file.
+    const multi_file =
+        "const unrelated = 0;\n" ++
+        "a();\n" ++
+        "b();\n" ++
+        "var target_x = 1;\n" ++
+        "unique_alpha();\n" ++
+        "unique_beta();\n";
+    const multi_msg = try missing(
+        arena,
+        multi_file,
+        "const target_x = 1;\nunique_alpha();\nunique_beta();",
+        "var target_x = 2;\nunique_alpha();\nunique_beta();",
+        1,
+        "src/t.zig",
+        "src/t.zig",
+        .{ .offer_retry = false, .exact_span = null },
+    );
+    try testing.expect(std.mem.find(u8, multi_msg, "src/t.zig:4;") != null);
+    try testing.expect(std.mem.find(u8, multi_msg, "4\tvar target_x = 1;") != null);
+
+    // Completely unrelated text produces no misleading snippet.
+    const none_msg = try missing(
+        arena,
+        multi_file,
+        "completely_different_xyz_999()",
+        "replacement()",
+        1,
+        "src/t.zig",
+        "src/t.zig",
+        .{ .offer_retry = false, .exact_span = null },
+    );
+    try testing.expect(std.mem.find(u8, none_msg, "closest match near") == null);
+    try testing.expect(std.mem.find(u8, none_msg, "nearest to oldText") == null);
 }

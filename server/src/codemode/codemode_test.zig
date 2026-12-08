@@ -6410,3 +6410,239 @@ test "codemode trim: context_window scales inline budgets and separates raw bash
     try testing.expect(parsed.object.get("truncated").?.bool);
     try testing.expect(parsed.object.get("returned_items").?.integer > 0);
 }
+
+test "codemode edit aliases: file, old_text, and new_text work when canonical is absent" {
+    const strict_tools = [_]Tool{
+        .{
+            .name = "read",
+            .description = "",
+            .schema_json = "{\"properties\":{\"path\":{\"type\":\"string\"}}," ++
+                "\"required\":[\"path\"]}",
+            .effect = .read,
+            .strict = true,
+        },
+        .{
+            .name = "edit",
+            .description = "",
+            .schema_json = "{\"properties\":{\"path\":{\"type\":\"string\"}," ++
+                "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}," ++
+                "\"edits\":{\"type\":\"array\"}},\"required\":[\"path\"]}",
+            .effect = .write,
+            .strict = true,
+        },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &strict_tools;
+
+    // Safe aliases succeed when canonical fields are absent.
+    const ok_res = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        "text(tools.read{file=\"a.zig\"})\n" ++
+            "text(tools.edit{file=\"a.zig\", old_text=\"a\", new_text=\"b\"})\n" ++
+            "text(tools.edit{path=\"a.zig\", edits={{old_text=\"c\", new_text=\"d\"}}})",
+        .{ .stop = &r.stop },
+    );
+    try testing.expect(!ok_res.failed);
+    try testing.expect(std.mem.find(u8, ok_res.text, "read {\"path\":\"a.zig\"}") != null);
+    try testing.expect(
+        std.mem.find(u8, ok_res.text, "\"oldText\":\"a\"") != null and
+            std.mem.find(u8, ok_res.text, "\"newText\":\"b\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, ok_res.text, "\"oldText\":\"c\"") != null and
+            std.mem.find(u8, ok_res.text, "\"newText\":\"d\"") != null,
+    );
+
+    // Passing both alias and canonical is rejected for file/path, old_text/oldText, and edits.
+    const conflict_cases = [_][]const u8{
+        "tools.read{file=\"a.zig\", path=\"b.zig\"}",
+        "tools.edit{path=\"a.zig\", old_text=\"a\", oldText=\"b\", newText=\"c\"}",
+        "tools.edit{path=\"a.zig\", oldText=\"a\", new_text=\"b\", newText=\"c\"}",
+        "tools.edit{path=\"a.zig\", edits={{old_text=\"a\", oldText=\"b\", newText=\"c\"}}}",
+    };
+    for (conflict_cases) |script| {
+        const bad = try codemode.run(
+            testing.allocator,
+            r.arena.allocator(),
+            r.fake.catalog(),
+            script,
+            .{ .stop = &r.stop },
+        );
+        try testing.expect(bad.failed);
+        try testing.expect(std.mem.find(u8, bad.text, "it is given too") != null);
+    }
+}
+
+test "codemode slip and inline refusal: runtime len() hint and blocked python Lua snippet" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    const len_err = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        "local xs = {1, 2, 3}\nlocal n = len(xs)\ntext(n)",
+        .{ .stop = &r.stop },
+    );
+    try testing.expect(len_err.failed);
+    try testing.expect(
+        std.mem.find(u8, len_err.text, "Lua uses # for length, not len(): local n = #xs") != null,
+    );
+
+    const Refuse = struct {
+        fn check(
+            _: *anyopaque,
+            arena: std.mem.Allocator,
+            calls: []const prerun_module.LiteralCall,
+            _: []const u8,
+        ) std.mem.Allocator.Error![]const u8 {
+            _ = calls;
+            return arena.dupe(u8, "inline Python is blocked in bash");
+        }
+    };
+    var dummy: u8 = 0;
+    const refused = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        "tools.bash{command=\"python3 -c 'import json; print(json.load(open(\\\"a.json\\\")))'\"}",
+        .{
+            .stop = &r.stop,
+            .prerun = .{ .context = &dummy, .check = Refuse.check, .parent_id = "p1" },
+        },
+    );
+    try testing.expect(refused.failed);
+    try testing.expect(std.mem.find(u8, refused.text, "json.decode(read_all(") != null);
+}
+
+test "codemode run prefetch: parallelizes independent reads, stops at writes, drains unused" {
+    const Probe = struct {
+        gpa: std.mem.Allocator,
+        tools: []const Tool = &Fake.WIDE,
+        in_flight: u32 = 0,
+        max_in_flight: u32 = 0,
+        starts: std.ArrayList([]const u8) = .empty,
+        pending: std.ArrayList(Result) = .empty,
+
+        fn deinit(p: *@This()) void {
+            for (p.starts.items) |s| p.gpa.free(s);
+            p.starts.deinit(p.gpa);
+            for (p.pending.items) |res| p.gpa.free(res.text);
+            p.pending.deinit(p.gpa);
+        }
+
+        fn catalog(p: *@This()) catalog_module.Catalog {
+            return .{ .context = p, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+        }
+
+        fn list(ctx: *anyopaque) []const Tool {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            return p.tools;
+        }
+
+        fn start(
+            ctx: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.in_flight += 1;
+            if (p.in_flight > p.max_in_flight) p.max_in_flight = p.in_flight;
+            const label = try p.gpa.print("{s} {s}", .{ name, args_json });
+            errdefer p.gpa.free(label);
+            try p.starts.append(p.gpa, label);
+            const id: u32 = @intCast(p.pending.items.len + 1);
+            const body = try p.gpa.dupe(u8, label);
+            errdefer p.gpa.free(body);
+            try p.pending.append(p.gpa, .{
+                .text = body,
+                .failed = std.mem.find(u8, args_json, "\"fail\":true") != null,
+            });
+            return @fromBackingInt(id);
+        }
+
+        fn wait(ctx: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.in_flight -= 1;
+            const res = p.pending.items[@intCast(@backingInt(id) - 1)];
+            return .{ .text = try arena.dupe(u8, res.text), .failed = res.failed };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // Three independent reads before a write start concurrently, while the read after the write
+    // waits until after the write executes.
+    var p1: Probe = .{ .gpa = testing.allocator };
+    defer p1.deinit();
+    const res1 = try codemode.run(
+        testing.allocator,
+        arena,
+        p1.catalog(),
+        "local a = tools.read{path=\"a.zig\"}\n" ++
+            "local b = tools.grep{pattern=\"foo\", path=\"src\"}\n" ++
+            "local c = tools.find{path=\"src\", pattern=\"*.zig\"}\n" ++
+            "tools.write{path=\"a.zig\", content=\"ok\"}\n" ++
+            "local d = tools.read{path=\"after.zig\"}\n" ++
+            "text(a .. \"|\" .. b .. \"|\" .. c .. \"|\" .. d)",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!res1.failed);
+    try testing.expectEqual(@as(u32, 3), p1.max_in_flight);
+    try testing.expectEqual(@as(u32, 0), p1.in_flight);
+    try testing.expectEqual(@as(usize, 5), p1.starts.items.len);
+    try testing.expect(std.mem.startsWith(u8, p1.starts.items[3], "write "));
+    try testing.expect(std.mem.startsWith(u8, p1.starts.items[4], "read "));
+
+    // Early error before consuming the second prelaunched read drains every started handle.
+    var p2: Probe = .{ .gpa = testing.allocator };
+    defer p2.deinit();
+    const res2 = try codemode.run(
+        testing.allocator,
+        arena,
+        p2.catalog(),
+        "local a = tools.read{path=\"a.zig\", fail=true}\n" ++
+            "local b = tools.read{path=\"b.zig\"}\n" ++
+            "text(a .. b)",
+        .{ .stop = &stop },
+    );
+    try testing.expect(res2.failed);
+    try testing.expectEqual(@as(u32, 2), p2.max_in_flight);
+    try testing.expectEqual(@as(u32, 0), p2.in_flight);
+
+    // Required policy gate prevents speculative prelaunch before gate admission.
+    const DenyGate = struct {
+        fn check(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+        ) std.mem.Allocator.Error!codemode.GateCheck {
+            return .{ .refused = "denied by policy" };
+        }
+    };
+    var p3: Probe = .{ .gpa = testing.allocator };
+    defer p3.deinit();
+    var dummy: u8 = 0;
+    const res3 = try codemode.run(
+        testing.allocator,
+        arena,
+        p3.catalog(),
+        "local a = tools.read{path=\"a.zig\"}\nlocal b = tools.read{path=\"b.zig\"}\n",
+        .{
+            .stop = &stop,
+            .gate = .{ .context = &dummy, .check = DenyGate.check, .bound_mode = .required },
+        },
+    );
+    try testing.expect(res3.failed);
+    try testing.expectEqual(@as(usize, 0), p3.starts.items.len);
+}

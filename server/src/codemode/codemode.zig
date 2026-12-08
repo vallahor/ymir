@@ -52,6 +52,8 @@ const discovery = @import("discovery.zig");
 const recent_text = @import("recent_text.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
+const prefetch_module = @import("prefetch.zig");
+const shell_hints = @import("../harness/shell_hints.zig");
 const repair = @import("repair.zig");
 const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
@@ -809,6 +811,181 @@ pub fn run(
     return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), &options);
 }
 
+/// Most independent read-only calls prelaunched in parallel by ordinary `codemode.run`.
+const RUN_PREFETCH_MAX: usize = 16;
+
+/// Appends a copy-paste Lua equivalent hint when a refused script attempted an inline Python,
+/// jq, sed, or awk shell command.
+fn attach_inline_shell_hint(
+    arena: Allocator,
+    ast: *const ast_module.Ast,
+    refused: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.find(u8, refused, "\nhint: ") != null) return refused;
+    const calls = try prerun_module.literal_calls(arena, ast);
+    for (calls) |call| {
+        const kind = harness_catalog.kind_of(call.name) orelse continue;
+        if (harness_catalog.lane_of(kind) != .bash) continue;
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            call.args,
+            .{},
+        ) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (parsed != .object) continue;
+        const cmd_val = parsed.object.get("command") orelse continue;
+        if (cmd_val != .string) continue;
+        const snippet = try shell_hints.inline_lua_snippet(arena, cmd_val.string);
+        if (snippet.len > 0) {
+            return arena.print("{s}\nhint: {s}", .{ refused, snippet });
+        }
+    }
+    return refused;
+}
+
+/// Extracts an inline Lua equivalent hint from a script whose failed bash call ran an inline
+/// Python, jq, sed, or awk command.
+fn failed_inline_shell_hint(
+    arena: Allocator,
+    code: []const u8,
+    failed_tool: []const u8,
+    err_text: []const u8,
+) Allocator.Error![]const u8 {
+    if (code.len == 0) return "";
+    const is_shell = if (harness_catalog.kind_of(failed_tool)) |kind|
+        harness_catalog.lane_of(kind) == .bash
+    else
+        false;
+    const mentions_inline = std.mem.find(u8, err_text, "inline Python") != null or
+        std.mem.find(u8, err_text, "inline interpreter") != null;
+    if (!is_shell and !mentions_inline) return "";
+    var parser: Parser = undefined;
+    parser.init(arena);
+    defer parser.deinit();
+    if (!try parser.parse(code, .{})) return "";
+    const calls = try prerun_module.literal_calls(arena, &parser.ast);
+    for (calls) |call| {
+        const kind = harness_catalog.kind_of(call.name) orelse continue;
+        if (harness_catalog.lane_of(kind) != .bash) continue;
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            call.args,
+            .{},
+        ) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (parsed != .object) continue;
+        const cmd_val = parsed.object.get("command") orelse continue;
+        if (cmd_val != .string) continue;
+        const snippet = try shell_hints.inline_lua_snippet(arena, cmd_val.string);
+        if (snippet.len > 0) return snippet;
+    }
+    return "";
+}
+
+fn may_have_prefetch_reads(source: []const u8) bool {
+    return std.mem.find(u8, source, "tools.") != null or
+        std.mem.find(u8, source, "read_all") != null or
+        std.mem.find(u8, source, "read_json") != null or
+        std.mem.find(u8, source, "outline") != null or
+        std.mem.find(u8, source, "around") != null;
+}
+
+/// Prelaunches independent read-only calls (`read`, `grep`, `find`, `ls`) before the first
+/// effect barrier when at least two unique reads are present in the straight-line prefix.
+fn start_run_prefetch(
+    gpa: Allocator,
+    arena: Allocator,
+    catalog: Catalog,
+    source: []const u8,
+    options: *const Options,
+) Allocator.Error![]Prefetched {
+    if (source.len == 0 or source.len > prefetch_module.SOURCE_BYTES_MAX) return &.{};
+    if (options.stop.load(.acquire)) return &.{};
+    if (!may_have_prefetch_reads(source)) return &.{};
+
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (!try parser.parse(source, .{ .preserve_expressions = true })) return &.{};
+
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const extracted = try prefetch_module.sites(scratch.allocator(), &parser.ast, catalog);
+    if (extracted.len < 2) return &.{};
+
+    var unique: [RUN_PREFETCH_MAX]prefetch_module.Site = undefined;
+    var count: usize = 0;
+    for (extracted) |site| {
+        if (count >= RUN_PREFETCH_MAX) break;
+        const eligible = switch (site.tool) {
+            .read, .grep, .find, .ls => true,
+            .git_state, .code_outline, .search_index => false,
+        };
+        if (!eligible) continue;
+        var dup = false;
+        for (unique[0..count]) |prev| {
+            if (prev.tool == site.tool and std.mem.eql(u8, prev.args, site.args)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        unique[count] = site;
+        count += 1;
+    }
+    if (count < 2) return &.{};
+
+    var started: std.ArrayList(Prefetched) = try .initCapacity(arena, count);
+    errdefer drain_prefetched(gpa, catalog, started.items);
+    for (unique[0..count]) |site| {
+        if (options.stop.load(.acquire)) break;
+        const name = @tagName(site.tool);
+        const args = try arena.dupe(u8, site.args);
+        const started_ms: ?i64 = if (options.io) |io|
+            std.Io.Timestamp.now(io, .awake).toMilliseconds()
+        else
+            null;
+        const id = catalog.start_with(
+            name,
+            args,
+            .{ .structured = true, .script = true },
+            options.stop,
+        ) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownTool => continue,
+        };
+        started.appendAssumeCapacity(.{
+            .name = name,
+            .args_json = args,
+            .id = id,
+            .started_ms = started_ms,
+        });
+    }
+    return started.items;
+}
+
+/// Waits for any prelaunched reads that the script did not consume so every started catalog
+/// call is waited for exactly once.
+fn drain_prefetched(gpa: Allocator, catalog: Catalog, calls: []Prefetched) void {
+    if (calls.len == 0) return;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    for (calls) |*call| {
+        if (call.used) continue;
+        call.used = true;
+        _ = catalog.wait(call.id, scratch.allocator()) catch |e| switch (e) {
+            error.OutOfMemory => continue,
+        };
+        _ = scratch.reset(.retain_capacity);
+    }
+}
+
 /// The pre-run check of the literal calls that can run: a call of a tool the catalog does not
 /// have fails at its call, and the name check before the run names it.
 fn normalize_prerun_bash(
@@ -1021,7 +1198,8 @@ fn run_parsed(
         };
         // Retain the error text, but tell the guide that the policy ran no call.
         if (refused.len > 0) {
-            var result = try refusal(arena, "script error", refused, source.len);
+            const with_hint = try attach_inline_shell_hint(arena, &parser.ast, refused);
+            var result = try refusal(arena, "script error", with_hint, source.len);
             result.refused = true;
             return read_ahead(arena, result, &options);
         }
@@ -1033,6 +1211,15 @@ fn run_parsed(
     if (run_opts.context_window == 0) {
         run_opts.context_window = context_budget.active_window();
     }
+    var local_prefetched: []Prefetched = &.{};
+    const prefetch_allowed = run_opts.prefetched.len == 0 and
+        (run_opts.gate == null or
+            (run_opts.gate.?.bound_mode == .optional and run_opts.prerun != null));
+    if (prefetch_allowed) {
+        local_prefetched = try start_run_prefetch(gpa, arena, catalog, source, &run_opts);
+        if (local_prefetched.len > 0) run_opts.prefetched = local_prefetched;
+    }
+    defer drain_prefetched(gpa, catalog, local_prefetched);
     var runner: Runner = .{
         .arena = arena,
         .catalog = catalog,
@@ -7126,7 +7313,18 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
             // A note of the error may hold its own hint and quote its line already.
             if (std.mem.find(u8, runner.err, "\nhint: ") == null) {
                 const catalog_names = try tool_names(arena, runner.catalog);
-                const hint = try hint_module.hint_for(arena, code, runner.err, catalog_names);
+                var hint = try slip.runtime_hint(arena, code, runner.err);
+                if (hint.len == 0) {
+                    hint = try failed_inline_shell_hint(
+                        arena,
+                        code,
+                        runner.failed_tool,
+                        runner.err,
+                    );
+                }
+                if (hint.len == 0) {
+                    hint = try hint_module.hint_for(arena, code, runner.err, catalog_names);
+                }
                 if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
             }
             const quoted = try arena.print("\n> {d:>4} | ", .{line});

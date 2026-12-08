@@ -57,6 +57,33 @@ const BEHAVIOR = [_][]const u8{
 /// The tools whose intent is fixed before the field check.
 pub const Intent = enum { msg, plan, claim };
 
+/// Tools with codemode-specific field handling outside the coordination intents.
+const SpecialTool = enum { bash, edit };
+
+/// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
+const FieldAlias = enum {
+    old_text,
+    new_text,
+    file,
+
+    fn canonical(alias: FieldAlias) []const u8 {
+        return switch (alias) {
+            .old_text => "oldText",
+            .new_text => "newText",
+            .file => "path",
+        };
+    }
+};
+
+const FIELD_ALIASES = std.StaticStringMap(FieldAlias).initComptime(.{
+    .{ "old_text", .old_text },
+    .{ "new_text", .new_text },
+    .{ "file", .file },
+});
+
+/// Most batch edit entries inspected for nested old_text/new_text aliases.
+const EDITS_ALIAS_MAX: usize = 1024;
+
 /// The call options every tool takes besides its schema fields.
 pub const CallOption = enum { expect, always };
 
@@ -128,8 +155,9 @@ const Fields = struct {
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
     const intent_tool = std.meta.stringToEnum(Intent, name);
     var schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
+    const special = std.meta.stringToEnum(SpecialTool, name);
     // Codemode tools.bash accepts dir and env without changing the direct bash tool schema.
-    if (std.mem.eql(u8, name, "bash")) {
+    if (special == .bash) {
         var extra: std.ArrayList([]const u8) = try .initCapacity(ev.arena, schema.names.len + 2);
         extra.appendSliceAssumeCapacity(schema.names);
         if (!contains(schema.names, "dir")) extra.appendAssumeCapacity("dir");
@@ -176,6 +204,9 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     var ignored: std.ArrayList([]const u8) = .empty;
     const lenient = intent_tool != .plan;
     try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
+    if (special == .edit) {
+        try normalize_edit_items(ev, &fields, &problems, &taken);
+    }
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
@@ -316,12 +347,58 @@ pub fn choices_of(
 
 /// The field k is a typo of (oldtext, comand, pth), or "". any: every field may be the one
 /// meant; else only the required and behavior fields.
+/// Normalize safe aliases (`old_text` -> `oldText`, `new_text` -> `newText`) inside each
+/// entry of `tools.edit{edits={...}}`, rejecting when both alias and canonical are passed.
+fn normalize_edit_items(
+    ev: *Eval,
+    fields: *const Fields,
+    problems: *std.ArrayList([]const u8),
+    taken: *std.ArrayList([]const u8),
+) LuaFailure!void {
+    const edits_val = fields.get("edits");
+    if (edits_val.kind != .table) return;
+    const edits_t = edits_val.u.t;
+    var index: usize = 1;
+    while (index <= EDITS_ALIAS_MAX) : (index += 1) {
+        const item = value.raw_get(&ev.o, edits_t, value.int_value(@intCast(index)));
+        if (item.kind == .nil) break;
+        if (item.kind != .table) continue;
+        const item_t = item.u.t;
+        for ([_]FieldAlias{ .old_text, .new_text }) |alias| {
+            const alias_name = @tagName(alias);
+            const canon = alias.canonical();
+            const alias_val = value.raw_get_str(&ev.o, item_t, alias_name);
+            if (alias_val.kind == .nil) continue;
+            if (value.raw_get_str(&ev.o, item_t, canon).kind != .nil) {
+                try problems.append(
+                    ev.arena,
+                    try ev.arena.print(
+                        "edits[{d}]: unknown field {s} (did you mean {s}? it is given too)",
+                        .{ index, alias_name, canon },
+                    ),
+                );
+            } else {
+                try value.raw_set_str(&ev.o, ev.arena, item_t, canon, alias_val);
+                try value.raw_set_str(&ev.o, ev.arena, item_t, alias_name, NIL);
+                try taken.append(
+                    ev.arena,
+                    try ev.arena.print("edits[{d}].{s} as {s}", .{ index, alias_name, canon }),
+                );
+            }
+        }
+    }
+}
+
 pub fn typo_of(
     k: []const u8,
     valid: []const []const u8,
     required: []const []const u8,
     any: bool,
 ) []const u8 {
+    if (FIELD_ALIASES.get(k)) |alias| {
+        const canon = alias.canonical();
+        if (!contains(valid, k) and contains(valid, canon)) return canon;
+    }
     if (k.len > TYPO_LEN_MAX) return "";
     var lower_k: [TYPO_LEN_MAX]u8 = undefined;
     const lk = std.ascii.lowerString(&lower_k, k);

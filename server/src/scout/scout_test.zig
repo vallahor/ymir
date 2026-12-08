@@ -5144,3 +5144,63 @@ test "scout tool: missing path error suggests close names from nearest existing 
     try testing.expect(missing_deep.failed);
     try expect_contains(missing_deep.text, "Nearest folder that exists: ui/app.");
 }
+
+test "scout query: literal byte pre-filter skips unrelated files for named-symbol queries" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Create 12 files, only the last one contains `needle_fn`, with parses_max = 2.
+    var files: [12]File = undefined;
+    for (0..11) |i| {
+        files[i] = .{
+            .path = try arena.print("src/noise_{d:0>2}.zig", .{i}),
+            .data = try arena.print("pub fn other_{d}() void {{}}\n", .{i}),
+        };
+    }
+    files[11] = .{
+        .path = "src/target.zig",
+        .data = "pub fn needle_fn() u32 {\n    return 42;\n}\n",
+    };
+
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    fixture.scout.bounds.parses_max = 2;
+
+    // 1. definition query skips all 11 unrelated files before Tree-sitter parse (not partial!).
+    const def_res = try fixture.scout.call(
+        arena,
+        "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"d\",\"op\":\"definition\"," ++
+            "\"symbol\":\"needle_fn\"}]}",
+        false,
+    );
+    try testing.expect(!def_res.failed);
+    try expect_contains(def_res.text, "\"partial\":false");
+    try expect_contains(def_res.text, "src/target.zig");
+    try expect_contains(def_res.text, "needle_fn");
+
+    // 2. symbols query with target.name filter also pre-filters by literal bytes.
+    const sym_res = try fixture.scout.call(
+        arena,
+        "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"," ++
+            "\"target\":{\"name\":\"needle_fn\"}}]}",
+        false,
+    );
+    try testing.expect(!sym_res.failed);
+    try expect_contains(sym_res.text, "\"partial\":false");
+    try expect_contains(sym_res.text, "src/target.zig");
+    try expect_contains(sym_res.text, "needle_fn");
+
+    // 3. references query pre-filters files and finds the unique definition without exhausting
+    //    the parse budget (reports semantic_unavailable only because fixture has no LSP).
+    const ref_res = try fixture.scout.call(
+        arena,
+        "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"r\",\"op\":\"references\"," ++
+            "\"symbol\":\"needle_fn\"}]}",
+        false,
+    );
+    try testing.expect(!ref_res.failed);
+    try expect_contains(ref_res.text, "\"partial\":false");
+    try expect_contains(ref_res.text, "src/target.zig");
+}

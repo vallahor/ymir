@@ -438,20 +438,60 @@ pub fn state(
     var log_h: ?Git.Handle = null;
     var ns_h: ?Git.Handle = null;
     var ck_h: ?Git.Handle = null;
+    var rev_verify_h: ?Git.Handle = null;
+    var base_mb_h: ?Git.Handle = null;
+    var base_lr_h: ?Git.Handle = null;
+    var range_a_h: ?Git.Handle = null;
+    var range_b_h: ?Git.Handle = null;
+    var range_mb_h: ?Git.Handle = null;
+    var range_lr_h: ?Git.Handle = null;
     if (plain) {
         try log_args.appendSlice(arena, spec);
         log_h = try git.start(arena, log_args.items);
-        ns_h = try git.start(arena, try diff_args(arena, with_patch, false, context, "HEAD", "", spec));
-        ck_h = try git.start(arena, try diff_args(arena, with_patch, true, context, "HEAD", "", spec));
+        ns_h = try git.start(
+            arena,
+            try diff_args(arena, with_patch, false, context, "HEAD", "", spec),
+        );
+        ck_h = try git.start(
+            arena,
+            try diff_args(arena, with_patch, true, context, "HEAD", "", spec),
+        );
     }
     var st_args: std.ArrayList([]const u8) = .empty;
     try st_args.appendSlice(arena, &.{
         "status", "--porcelain=v2", "--branch", "--untracked-files=normal",
     });
     try st_args.appendSlice(arena, spec);
-    const st = try run_git(Git, git, arena, st_args.items);
+    var st_h: ?Git.Handle = try git.start(arena, st_args.items);
+    if (o.rev.len > 0) {
+        const verify = try std.mem.concat(arena, u8, &.{ o.rev, "^{commit}" });
+        rev_verify_h = try git.start(arena, &.{ "rev-parse", "--verify", "--quiet", verify });
+    } else if (o.base.len > 0) {
+        base_mb_h = try git.start(arena, &.{ "merge-base", o.base, "HEAD" });
+        base_lr_h = try git.start(arena, &.{
+            "rev-list",                                             "--left-right", "--count",
+            try std.mem.concat(arena, u8, &.{ o.base, "...HEAD" }),
+        });
+    } else if (o.range.len > 0) {
+        const va = try std.mem.concat(arena, u8, &.{ range_a, "^{commit}" });
+        const vb = try std.mem.concat(arena, u8, &.{ range_b, "^{commit}" });
+        range_a_h = try git.start(arena, &.{ "rev-parse", "--verify", "--quiet", va });
+        range_b_h = try git.start(arena, &.{ "rev-parse", "--verify", "--quiet", vb });
+        if (three) {
+            range_mb_h = try git.start(arena, &.{ "merge-base", range_a, range_b });
+        }
+        range_lr_h = try git.start(arena, &.{
+            "rev-list",                                                   "--left-right", "--count",
+            try std.mem.concat(arena, u8, &.{ range_a, "...", range_b }),
+        });
+    }
+    const st = try wait_git(Git, git, arena, &st_h);
     if (st.code != 0) {
-        for ([_]*?Git.Handle{ &log_h, &ns_h, &ck_h }) |h| _ = try wait_git(Git, git, arena, h);
+        for ([_]*?Git.Handle{
+            &log_h,      &ns_h,       &ck_h,      &rev_verify_h,
+            &base_mb_h,  &base_lr_h,  &range_a_h, &range_b_h,
+            &range_mb_h, &range_lr_h,
+        }) |h| _ = try wait_git(Git, git, arena, h);
         return .{ .refused = try arena.print(
             "git status failed in {s} (exit {d}): not a git repository?",
             .{ dir, st.code },
@@ -533,74 +573,110 @@ pub fn state(
     var fork: []const u8 = "";
     var message: []const u8 = "";
     var to: []const u8 = "";
+    var rev_msg_h: ?Git.Handle = null;
     if (o.rev.len > 0) {
-        const verify = try std.mem.concat(arena, u8, &.{ o.rev, "^{commit}" });
-        const full_r = try run_git(Git, git, arena, &.{ "rev-parse", "--verify", "--quiet", verify });
+        const full_r = try wait_git(Git, git, arena, &rev_verify_h);
         if (full_r.code != 0) return .{ .refused = try arena.print(
             "unknown commit {f}",
             .{std.json.fmt(o.rev, .{})},
         ) };
         const full = trimmed(full_r.output);
-        message = trimmed((try run_git(Git, git, arena, &.{
+        rev_msg_h = try git.start(arena, &.{
             "log", "-1", "--format=%h %an %ad%n%n%B", "--date=short", full,
-        })).output);
+        });
         const parent = try std.mem.concat(arena, u8, &.{ full, "^" });
-        const pc = try run_git(Git, git, arena, &.{ "rev-parse", "--verify", "--quiet", parent });
+        var pc_h: ?Git.Handle = try git.start(
+            arena,
+            &.{ "rev-parse", "--verify", "--quiet", parent },
+        );
+        const pc = try wait_git(Git, git, arena, &pc_h);
         from = if (pc.code == 0) parent else EMPTY_TREE;
         to = full;
         nlog = 0;
     } else if (o.base.len > 0) {
-        const mb = try run_git(Git, git, arena, &.{ "merge-base", o.base, "HEAD" });
-        if (mb.code != 0) return .{ .refused = try arena.print(
-            "no fork point of {f} and HEAD (unknown ref?)",
-            .{std.json.fmt(o.base, .{})},
-        ) };
+        const mb = try wait_git(Git, git, arena, &base_mb_h);
+        if (mb.code != 0) {
+            _ = try wait_git(Git, git, arena, &base_lr_h);
+            return .{ .refused = try arena.print(
+                "no fork point of {f} and HEAD (unknown ref?)",
+                .{std.json.fmt(o.base, .{})},
+            ) };
+        }
         fork = trimmed(mb.output);
         from = fork;
-        const lr = try run_git(Git, git, arena, &.{
-            "rev-list", "--left-right", "--count", try std.mem.concat(arena, u8, &.{ o.base, "...HEAD" }),
-        });
-        left_right(lr.output, &behind, &ahead);
         try log_args.append(arena, try std.mem.concat(arena, u8, &.{ fork, "..HEAD" }));
     } else if (o.range.len > 0) {
-        for ([_][]const u8{ range_a, range_b }) |r| {
-            const verify = try std.mem.concat(arena, u8, &.{ r, "^{commit}" });
-            const rc = try run_git(Git, git, arena, &.{ "rev-parse", "--verify", "--quiet", verify });
-            if (rc.code != 0) return .{ .refused = try arena.print(
+        const ra = try wait_git(Git, git, arena, &range_a_h);
+        if (ra.code != 0) {
+            for ([_]*?Git.Handle{ &range_b_h, &range_mb_h, &range_lr_h }) |h| {
+                _ = try wait_git(Git, git, arena, h);
+            }
+            return .{ .refused = try arena.print(
                 "unknown commit {f}",
-                .{std.json.fmt(r, .{})},
+                .{std.json.fmt(range_a, .{})},
+            ) };
+        }
+        const rb = try wait_git(Git, git, arena, &range_b_h);
+        if (rb.code != 0) {
+            for ([_]*?Git.Handle{ &range_mb_h, &range_lr_h }) |h| {
+                _ = try wait_git(Git, git, arena, h);
+            }
+            return .{ .refused = try arena.print(
+                "unknown commit {f}",
+                .{std.json.fmt(range_b, .{})},
             ) };
         }
         from = range_a;
         to = range_b;
         if (three) {
-            const mb = try run_git(Git, git, arena, &.{ "merge-base", range_a, range_b });
-            if (mb.code != 0) return .{ .refused = try arena.print(
-                "no fork point of {f} and {f}",
-                .{ std.json.fmt(range_a, .{}), std.json.fmt(range_b, .{}) },
-            ) };
+            const mb = try wait_git(Git, git, arena, &range_mb_h);
+            if (mb.code != 0) {
+                _ = try wait_git(Git, git, arena, &range_lr_h);
+                return .{ .refused = try arena.print(
+                    "no fork point of {f} and {f}",
+                    .{ std.json.fmt(range_a, .{}), std.json.fmt(range_b, .{}) },
+                ) };
+            }
             fork = trimmed(mb.output);
             from = fork;
         }
-        const lr = try run_git(Git, git, arena, &.{
-            "rev-list",                                                   "--left-right", "--count",
-            try std.mem.concat(arena, u8, &.{ range_a, "...", range_b }),
-        });
-        left_right(lr.output, &behind, &ahead);
         try log_args.append(arena, try std.mem.concat(arena, u8, &.{ range_a, "..", range_b }));
     }
     if (plain and oid.len == 0) {
         _ = try wait_git(Git, git, arena, &ns_h);
         _ = try wait_git(Git, git, arena, &ck_h);
-        ns_h = try git.start(arena, try diff_args(arena, with_patch, false, context, from, to, spec));
-        ck_h = try git.start(arena, try diff_args(arena, with_patch, true, context, from, to, spec));
+        ns_h = try git.start(
+            arena,
+            try diff_args(arena, with_patch, false, context, from, to, spec),
+        );
+        ck_h = try git.start(
+            arena,
+            try diff_args(arena, with_patch, true, context, from, to, spec),
+        );
     } else if (!plain) {
         if (nlog > 0 and oid.len > 0) {
             try log_args.appendSlice(arena, spec);
             log_h = try git.start(arena, log_args.items);
         }
-        ns_h = try git.start(arena, try diff_args(arena, with_patch, false, context, from, to, spec));
-        ck_h = try git.start(arena, try diff_args(arena, with_patch, true, context, from, to, spec));
+        ns_h = try git.start(
+            arena,
+            try diff_args(arena, with_patch, false, context, from, to, spec),
+        );
+        ck_h = try git.start(
+            arena,
+            try diff_args(arena, with_patch, true, context, from, to, spec),
+        );
+    }
+    if (rev_msg_h != null) {
+        message = trimmed((try wait_git(Git, git, arena, &rev_msg_h)).output);
+    }
+    if (base_lr_h != null) {
+        const lr = try wait_git(Git, git, arena, &base_lr_h);
+        left_right(lr.output, &behind, &ahead);
+    }
+    if (range_lr_h != null) {
+        const lr = try wait_git(Git, git, arena, &range_lr_h);
+        left_right(lr.output, &behind, &ahead);
     }
     const lg = (try wait_git(Git, git, arena, &log_h)).output;
     var commits: std.ArrayList(StateCommit) = .empty;
@@ -1055,24 +1131,34 @@ const FakeGit = struct {
     numstat: []const u8 = "",
     check: []const u8 = "",
     show: []const u8 = "",
+    merge_base: []const u8 = "",
+    rev_list: []const u8 = "",
+    rev_parse: []const u8 = "",
     launches: std.ArrayList(u8) = .empty,
     count: u32 = 0,
+    in_flight: u32 = 0,
+    max_in_flight: u32 = 0,
 
     pub const Handle = struct { output: []const u8 };
 
     pub fn start(git: *FakeGit, arena: Allocator, args: []const []const u8) Allocator.Error!Handle {
         git.count += 1;
+        git.in_flight += 1;
+        if (git.in_flight > git.max_in_flight) git.max_in_flight = git.in_flight;
         for (args, 0..) |arg, i| {
             if (i > 0) try git.launches.append(arena, ' ');
             try git.launches.appendSlice(arena, arg);
         }
         try git.launches.append(arena, '\n');
-        const Sub = enum { status, log, diff, show };
+        const Sub = enum { status, log, diff, show, @"merge-base", @"rev-list", @"rev-parse" };
         const sub = std.meta.stringToEnum(Sub, args[0]) orelse return .{ .output = "" };
         return .{ .output = switch (sub) {
             .status => git.status,
             .log => git.log,
             .show => git.show,
+            .@"merge-base" => git.merge_base,
+            .@"rev-list" => git.rev_list,
+            .@"rev-parse" => git.rev_parse,
             .diff => for (args) |arg| {
                 if (std.mem.eql(u8, arg, "--check")) break git.check;
             } else git.numstat,
@@ -1080,8 +1166,8 @@ const FakeGit = struct {
     }
 
     pub fn wait(git: *FakeGit, arena: Allocator, h: *Handle) Allocator.Error!git_run.Result {
-        _ = git;
         _ = arena;
+        git.in_flight -= 1;
         return .{ .output = h.output, .success = true, .code = 0 };
     }
 };
@@ -1203,4 +1289,51 @@ test "git state: an option-like ref is refused before any launch; paths go after
         if (line.len == 0) continue;
         try std.testing.expect(std.mem.endsWith(u8, line, " -- --output=x"));
     }
+}
+
+test "git_report: base, range, and rev overlap git subprocesses and drain all handles" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // base mode starts status, merge-base, and rev-list concurrently (>= 3 in flight).
+    var base_git: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n# branch.head feat\n",
+        .merge_base = "b000000\n",
+        .rev_list = "2\t3\n",
+        .log = "\x01a111111\tfeat commit\n",
+        .numstat = "4\t1\tsrc/a.zig\n",
+    };
+    const base_ans = try state(FakeGit, &base_git, arena, "/repo", .{ .base = "main" });
+    try std.testing.expect(base_ans == .report);
+    try std.testing.expect(base_git.max_in_flight >= 3);
+    try std.testing.expectEqual(@as(u32, 0), base_git.in_flight);
+    try std.testing.expect(
+        std.mem.find(u8, base_ans.report.text, "base main (fork b000000): 3 ahead, 2 behind") !=
+            null,
+    );
+
+    // range ... mode starts status, rev-parse x2, merge-base, and rev-list concurrently (>= 5).
+    var range_git: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n# branch.head feat\n",
+        .rev_parse = "c222222\n",
+        .merge_base = "b000000\n",
+        .rev_list = "1\t2\n",
+        .log = "\x01a111111\trange commit\n",
+    };
+    const range_ans = try state(FakeGit, &range_git, arena, "/repo", .{ .range = "main...HEAD" });
+    try std.testing.expect(range_ans == .report);
+    try std.testing.expect(range_git.max_in_flight >= 5);
+    try std.testing.expectEqual(@as(u32, 0), range_git.in_flight);
+
+    // rev mode starts status + rev-parse concurrently, then log + parent rev-parse concurrently.
+    var rev_git: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n# branch.head feat\n",
+        .rev_parse = "deadbeef\n",
+        .log = "deadbee Author 2026-12-08\n\nFix bug\n",
+    };
+    const rev_ans = try state(FakeGit, &rev_git, arena, "/repo", .{ .rev = "deadbeef" });
+    try std.testing.expect(rev_ans == .report);
+    try std.testing.expect(rev_git.max_in_flight >= 2);
+    try std.testing.expectEqual(@as(u32, 0), rev_git.in_flight);
 }

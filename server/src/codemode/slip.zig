@@ -55,6 +55,10 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
     if (try parser.parse(src, .{})) return "";
     const failure = parser.err();
     if (failure.kind != .syntax) return "";
+    if (std.mem.find(u8, failure.message, "invalid escape sequence") != null) {
+        const err_msg = try arena.dupe(u8, failure.message);
+        if (try invalid_escape_slip(arena, &parser, src, err_msg)) |text| return text;
+    }
     const at = parser.error_token() orelse {
         if (std.mem.find(u8, failure.message, ": unfinished long string") != null) {
             return syntax_hint.long_hint(arena, src);
@@ -292,6 +296,44 @@ fn operator_slip(slip: *Slip) Allocator.Error!?[]const u8 {
             try arena.print(
                 "line {d}: Lua has no {s}=: write {s} = {s} {s} {s}",
                 .{ at.line, op, target, target, op, try operand_after(arena, src, at.end + 1) },
+            ),
+        );
+    }
+    // In Lua 5.4, single '&' and '|' are valid bitwise operators, so the syntax error lands
+    // on the second byte of '&&' or '||'.
+    if (at.kind == ch('&') and slip.scan.prev.kind == ch('&') and
+        slip.scan.prev.end == at.start)
+    {
+        return fixed(
+            slip,
+            slip.scan.prev.start,
+            at.end,
+            " and ",
+            try arena.print(
+                "line {d}: && is and in Lua: {s} and {s}",
+                .{
+                    at.line,
+                    try operand_before(arena, src, slip.scan.prev.start),
+                    try operand_after(arena, src, at.end),
+                },
+            ),
+        );
+    }
+    if (at.kind == ch('|') and slip.scan.prev.kind == ch('|') and
+        slip.scan.prev.end == at.start)
+    {
+        return fixed(
+            slip,
+            slip.scan.prev.start,
+            at.end,
+            " or ",
+            try arena.print(
+                "line {d}: || is or in Lua: {s} or {s}",
+                .{
+                    at.line,
+                    try operand_before(arena, src, slip.scan.prev.start),
+                    try operand_after(arena, src, at.end),
+                },
             ),
         );
     }
@@ -545,6 +587,15 @@ fn item_end(src: []const u8, from: usize) usize {
     return from + e;
 }
 
+/// The operand immediately before `end` on its line.
+fn operand_before(arena: Allocator, src: []const u8, end: usize) Allocator.Error![]const u8 {
+    var j = end;
+    while (j > 0 and (src[j - 1] == ' ' or src[j - 1] == '\t')) j -= 1;
+    var i = j;
+    while (i > 0 and std.mem.findScalar(u8, " \t\n,;({[", src[i - 1]) == null) i -= 1;
+    return show(arena, src[i..j]);
+}
+
 /// The operand that follows `from` on its line, up to the next space, bracket or separator.
 fn operand_after(arena: Allocator, src: []const u8, from: usize) Allocator.Error![]const u8 {
     var i = from;
@@ -573,6 +624,207 @@ fn fix_view(
     while (start < from and !code_point_start(src[start])) start += 1;
     const lead = if (start > 0 and src[start - 1] != '\n') "…" else "";
     return arena.print("write {s}{s}{s}", .{ lead, src[start..from], with });
+}
+
+/// Suggests long brackets `[=[...]=]` when a quoted string fails on an invalid backslash
+/// escape such as `"\d+"` or `"C:\path"`.
+fn invalid_escape_slip(
+    arena: Allocator,
+    parser: *Parser,
+    src: []const u8,
+    message: []const u8,
+) Allocator.Error!?[]const u8 {
+    const line_no = message_line(message);
+    var line_start: usize = 0;
+    var cur_line: u32 = 1;
+    while (cur_line < line_no and line_start < src.len) {
+        const nl = std.mem.findScalarPos(u8, src, line_start, '\n') orelse return null;
+        line_start = nl + 1;
+        cur_line += 1;
+    }
+    const eol = line_end(src, line_start);
+    var pos: usize = line_start;
+    while (pos < eol) : (pos += 1) {
+        const q = src[pos];
+        if (q != '"' and q != '\'') continue;
+        var i: usize = pos + 1;
+        var has_backslash = false;
+        var escaped = false;
+        var close: ?usize = null;
+        while (i < eol) : (i += 1) {
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (src[i] == '\\') {
+                has_backslash = true;
+                escaped = true;
+                continue;
+            }
+            if (src[i] == q) {
+                close = i;
+                break;
+            }
+        }
+        const end_quote = close orelse return null;
+        if (!has_backslash) {
+            pos = end_quote;
+            continue;
+        }
+        const body = src[pos + 1 .. end_quote];
+        const eq = try long_eq(arena, body, 1);
+        const replacement = try arena.print("[{s}[{s}]{s}]", .{ eq, body, eq });
+        const whole = try std.mem.concat(
+            arena,
+            u8,
+            &.{ src[0..pos], replacement, src[end_quote + 1 ..] },
+        );
+        const ok = try parser.parse(whole, .{});
+        if (!ok) {
+            const err_tok = parser.error_token() orelse {
+                pos = end_quote;
+                continue;
+            };
+            const end_after = pos + replacement.len;
+            const line_after = std.mem.findScalar(u8, whole[end_after..], '\n') orelse {
+                pos = end_quote;
+                continue;
+            };
+            if (err_tok.start <= end_after + line_after or err_tok.kind == .eos) {
+                pos = end_quote;
+                continue;
+            }
+        }
+        const text = try arena.print(
+            "line {d}: invalid backslash escape in quoted string; use long brackets: {s}",
+            .{ line_no, try show(arena, replacement) },
+        );
+        return text;
+    }
+    return null;
+}
+
+const RuntimeSlip = enum { len, null_kw, none_kw };
+
+/// One-line runtime hint for common JS/Python/Go habits that parse as valid Lua (`len(x)`,
+/// `null`, `None`). Returns "" when none applies.
+pub fn runtime_hint(
+    arena: Allocator,
+    src: []const u8,
+    message: []const u8,
+) Allocator.Error![]const u8 {
+    if (src.len == 0 or message.len == 0) return "";
+    const kind: RuntimeSlip = if (std.mem.find(u8, message, "global 'len'") != null)
+        .len
+    else if (std.mem.find(u8, message, "global 'null'") != null)
+        .null_kw
+    else if (std.mem.find(u8, message, "global 'None'") != null)
+        .none_kw
+    else
+        return "";
+
+    const line_no = message_line(message);
+    const line_text = source_line(src, line_no) orelse return "";
+    const trimmed = std.mem.trim(u8, line_text, " \t\r");
+    if (trimmed.len == 0) return "";
+
+    switch (kind) {
+        .len => {
+            const fixed_line = try rewrite_len_call(arena, trimmed) orelse return "";
+            return arena.print(
+                "line {d}: Lua uses # for length, not len(): {s}",
+                .{ line_no, try show(arena, fixed_line) },
+            );
+        },
+        .null_kw, .none_kw => {
+            const bad = if (kind == .null_kw) "null" else "None";
+            const fixed_line = try replace_word(arena, trimmed, bad, "nil") orelse return "";
+            return arena.print(
+                "line {d}: {s} is nil in Lua: {s}",
+                .{ line_no, bad, try show(arena, fixed_line) },
+            );
+        },
+    }
+}
+
+fn message_line(message: []const u8) u32 {
+    const marker = "]:";
+    const at = std.mem.find(u8, message, marker) orelse return 1;
+    const rest = message[at + marker.len ..];
+    const end = std.mem.findScalar(u8, rest, ':') orelse return 1;
+    return std.fmt.parseInt(u32, rest[0..end], 10) catch 1;
+}
+
+fn source_line(src: []const u8, want_line: u32) ?[]const u8 {
+    if (want_line == 0) return null;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var n: u32 = 0;
+    while (it.next()) |line| {
+        n += 1;
+        if (n == want_line) return line;
+    }
+    return null;
+}
+
+fn is_ident_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// Rewrites the first standalone `len(<arg>)` on `line` to `#<arg>`.
+fn rewrite_len_call(arena: Allocator, line: []const u8) Allocator.Error!?[]const u8 {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, line, pos, "len(")) |at| : (pos = at + 4) {
+        if (at > 0 and (is_ident_byte(line[at - 1]) or line[at - 1] == '.' or
+            line[at - 1] == ':')) continue;
+        var depth: u32 = 1;
+        var i: usize = at + 4;
+        while (i < line.len and depth > 0) : (i += 1) {
+            if (line[i] == '(') {
+                depth += 1;
+            } else if (line[i] == ')') {
+                depth -= 1;
+            }
+        }
+        if (depth != 0) return null;
+        const inner = std.mem.trim(u8, line[at + 4 .. i - 1], " \t");
+        if (inner.len == 0) return null;
+        const needs_parens = std.mem.findAny(u8, inner, " \t+-*/^") != null;
+        if (needs_parens) {
+            const out = try arena.print("{s}#({s}){s}", .{ line[0..at], inner, line[i..] });
+            return out;
+        }
+        const out = try arena.print("{s}#{s}{s}", .{ line[0..at], inner, line[i..] });
+        return out;
+    }
+    return null;
+}
+
+/// Replaces standalone identifier occurrences of `word` in `line` with `with`.
+fn replace_word(
+    arena: Allocator,
+    line: []const u8,
+    word: []const u8,
+    with: []const u8,
+) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    var changed = false;
+    while (std.mem.findPos(u8, line, pos, word)) |at| {
+        const left_ok = at == 0 or (!is_ident_byte(line[at - 1]) and line[at - 1] != '.');
+        const end = at + word.len;
+        const right_ok = end == line.len or !is_ident_byte(line[end]);
+        if (left_ok and right_ok) {
+            try out.appendSlice(arena, line[pos..at]);
+            try out.appendSlice(arena, with);
+            changed = true;
+        } else {
+            try out.appendSlice(arena, line[pos..end]);
+        }
+        pos = end;
+    }
+    if (!changed) return null;
+    try out.appendSlice(arena, line[pos..]);
+    return out.items;
 }
 
 /// `s`, or its ends around … when longer than SHOW_MAX bytes.
@@ -672,6 +924,13 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         .{ "for i = 1 do end", "" },
         .{ "x = [[a]]\ny = 1 +\nz = t[a[1]]", "" },
         .{ "x = [=[a]=]\ny = 1 +\nz = [=[b]=]", "" },
+        .{ "if a && b then end", "line 1: && is and in Lua: a and b" },
+        .{ "if a || b then end", "line 1: || is or in Lua: a or b" },
+        .{
+            "local p = \"\\d+\"",
+            "line 1: invalid backslash escape in quoted string; " ++
+                "use long brackets: [=[\x5cd+]=]",
+        },
         // no error: no hint
         .{ "text(\"a\" .. \"b\")", "" },
     };
@@ -683,4 +942,47 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         if (!ok) std.debug.print("slip {s}:\n  want {s}\n  got  {s}\n", .{ c[0], c[1], got });
         try testing.expect(ok);
     }
+}
+
+test "codemode slip: runtime_hint rewrites len(x), null, and None on 1 line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const len_h = try runtime_hint(
+        arena,
+        "local t = {1, 2}\nlocal n = len(t)\n",
+        "[string \"codemode\"]:2: attempt to call a nil value (global 'len')",
+    );
+    try testing.expectEqualStrings(
+        "line 2: Lua uses # for length, not len(): local n = #t",
+        len_h,
+    );
+
+    const null_h = try runtime_hint(
+        arena,
+        "if x == null then end",
+        "[string \"codemode\"]:1: attempt to index a nil value (global 'null')",
+    );
+    try testing.expectEqualStrings(
+        "line 1: null is nil in Lua: if x == nil then end",
+        null_h,
+    );
+
+    const none_h = try runtime_hint(
+        arena,
+        "local y = None",
+        "[string \"codemode\"]:1: attempt to index a nil value (global 'None')",
+    );
+    try testing.expectEqualStrings(
+        "line 1: None is nil in Lua: local y = nil",
+        none_h,
+    );
+
+    const unrelated = try runtime_hint(
+        arena,
+        "local y = foo()",
+        "[string \"codemode\"]:1: attempt to call a nil value (global 'foo')",
+    );
+    try testing.expectEqualStrings("", unrelated);
 }

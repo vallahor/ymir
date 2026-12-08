@@ -4,6 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const failure_lines = @import("../harness/failure_lines.zig");
 
 /// The most items one report gives; the lines past it are not read.
 pub const ITEMS_MAX = 10_000;
@@ -21,6 +22,32 @@ pub const Item = struct {
     /// "": no section header before the line.
     source: []const u8 = "",
 };
+
+/// Attaches bounded checkout source snippets (`±8` lines) for failing `check` items.
+pub fn attach_snippets(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    report: []const u8,
+    items: []const Item,
+) Allocator.Error![]const u8 {
+    if (items.len == 0 or root.len == 0) return report;
+    var locs: std.ArrayList(failure_lines.FileLine) = .empty;
+    // Prioritize error-severity items before warnings and notes.
+    for ([_]bool{ true, false }) |errors_only| {
+        for (items) |it| {
+            if (locs.items.len >= failure_lines.FAILURE_LINES_MAX) break;
+            const is_err = std.ascii.eqlIgnoreCase(it.severity, "error");
+            if (errors_only != is_err) continue;
+            const line_i = it.line orelse continue;
+            if (line_i <= 0 or line_i > std.math.maxInt(u32)) continue;
+            try locs.append(arena, .{ .path = it.path, .line = @intCast(line_i) });
+        }
+    }
+    const snippets = try failure_lines.format_snippets(arena, io, root, locs.items);
+    if (snippets.len == 0) return report;
+    return std.mem.concat(arena, u8, &.{ report, "\n", snippets });
+}
 
 /// The items of `text`, in the arena; they point into `text`.
 pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Item {
@@ -157,4 +184,25 @@ test "check_items: items, sources, symbols and the lines that are no item" {
     try std.testing.expectEqualStrings("ruff", items[2].source);
     try std.testing.expectEqual(@as(?i64, null), items[3].line);
     try std.testing.expectEqualStrings("big", items[3].message);
+}
+
+test "check_items: attach_snippets appends bounded context for project failures" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/bad.zig",
+        .data = "const a = 1;\nconst b = broken_ident;\nconst c = 3;\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const report = "zig src: 1 errors, 0 warnings\nsrc/bad.zig:2:11: error: undeclared";
+    const items = try parse(arena, report);
+    const enriched = try attach_snippets(arena, testing.io, root, report, items);
+    try testing.expect(std.mem.find(u8, enriched, "--- src/bad.zig:2 (lines 1-3) ---") != null);
+    try testing.expect(std.mem.find(u8, enriched, ">    2 | const b = broken_ident;") != null);
 }
