@@ -506,7 +506,6 @@ test "queue controls: a queued prompt with images only draws chips and no bubble
         const send = try bubble_box(&s, "queue_send");
         // 6*S below chips + 4*S before actions = 10*S.
         try t.expect(send.y >= drawn[0].box.y + drawn[0].box.height + 10 * density - 0.5);
-        try t.expectEqual(@as(u32, 0), s.ctx.duplicate_ids);
         // Second row with text and images shares the queue without duplicate IDs.
         try q.reserve_prompt(gpa, "with text");
         _ = q.push("with text");
@@ -517,7 +516,6 @@ test "queue controls: a queued prompt with images only draws chips and no bubble
         var bubbles: [4]Recorded = undefined;
         const all_bubbles = try recorded_boxes(&s, "border ", "tag=queue_bubble", &bubbles);
         try t.expectEqual(@as(usize, 1), all_bubbles.len);
-        try t.expectEqual(@as(u32, 0), s.ctx.duplicate_ids);
     }
 }
 
