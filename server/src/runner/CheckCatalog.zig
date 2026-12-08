@@ -32,7 +32,7 @@ check_mutex: std.Io.Mutex = .init,
 notes_mutex: std.Io.Mutex = .init,
 /// Absolute path -> the format-on-edit note of its last check (`checks/format_note.zig`).
 /// Keys and values are owned by gpa.
-notes: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+notes: std.array_hash_map.String([]const u8) = .empty,
 watched: [WATCHED_MAX]Watched = @splat(.{}),
 
 /// The tools whose result reads or clears a note.

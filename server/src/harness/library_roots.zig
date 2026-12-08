@@ -480,7 +480,7 @@ fn same_stamps(a: [2]Stamp, b: [2]Stamp) bool {
     return true;
 }
 
-const Entries = std.StringArrayHashMapUnmanaged(Entry);
+const Entries = std.array_hash_map.String(Entry);
 const Entry = struct {
     from: []const u8 = "",
     path: []const u8 = "",

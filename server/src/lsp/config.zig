@@ -161,7 +161,7 @@ const CheckServer = struct {
 };
 
 fn check_servers(arena: Allocator, io: Io, files: ChecksFiles) Allocator.Error![]const CheckServer {
-    var servers: std.StringArrayHashMapUnmanaged(CheckServer) = .empty;
+    var servers: std.array_hash_map.String(CheckServer) = .empty;
     for (files) |file| {
         if (file.len == 0) continue;
         const data = Io.Dir.cwd().readFileAlloc(

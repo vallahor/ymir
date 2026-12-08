@@ -535,8 +535,8 @@ fn write_rule_summary(
     var ask_count: usize = 0;
     var commands: [8][]const u8 = undefined;
     var command_count: usize = 0;
-    var changed: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var counts: std.StringArrayHashMapUnmanaged(u32) = .empty;
+    var changed: std.array_hash_map.String(void) = .empty;
+    var counts: std.array_hash_map.String(u32) = .empty;
     var failures: usize = 0;
     var answer: []const u8 = "";
     for (span) |message| {

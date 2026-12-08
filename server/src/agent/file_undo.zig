@@ -44,7 +44,7 @@ checkpoint_tree: ?TreeId = null,
 /// changed since changed outside ymir. It outlives the turn.
 known: ?TreeId = null,
 /// The files the turn changed; the keys are owned.
-turn: std.StringArrayHashMapUnmanaged(TurnFile) = .empty,
+turn: std.array_hash_map.String(TurnFile) = .empty,
 taken: u32 = 0,
 failures: u32 = 0,
 failure_logged: bool = false,
@@ -801,7 +801,7 @@ fn turn_files(
     return files;
 }
 
-const FileMap = std.StringArrayHashMapUnmanaged(TurnFile);
+const FileMap = std.array_hash_map.String(TurnFile);
 
 /// The refs of one group.
 const Group = struct {
@@ -892,7 +892,7 @@ fn status_byte(status: Status) u8 {
 /// sorted by path.
 fn files_text(
     arena: std.mem.Allocator,
-    turn: *const std.StringArrayHashMapUnmanaged(TurnFile),
+    turn: *const std.array_hash_map.String(TurnFile),
 ) error{OutOfMemory}![]const u8 {
     const keys = try arena.dupe([]const u8, turn.keys());
     std.mem.sort([]const u8, keys, {}, path_less);

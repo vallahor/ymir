@@ -3868,7 +3868,7 @@ test "codemode notes: a script that rewrote 2 existing files whole gets no note"
 /// `rm -f -- 'PATH'` and `fail`; the trace and the reverts read them. "d" is a folder.
 const Disk = struct {
     gpa: std.mem.Allocator,
-    files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    files: std.array_hash_map.String([]const u8) = .empty,
     snapshot_reads: u32 = 0,
     pending: std.ArrayList(Result) = .empty,
 

@@ -462,7 +462,7 @@ const Tally = struct { files: u32, bytes: u64 };
 /// first bytes. A language counts with MIN_FILES files or 1 % of the bytes of the files.
 fn count_files(arena: std.mem.Allocator, files: []const File) error{OutOfMemory}!Census {
     const counted: u32 = @intCast(@min(files.len, FILES_MAX));
-    var names: std.StringArrayHashMapUnmanaged(Tally) = .empty;
+    var names: std.array_hash_map.String(Tally) = .empty;
     var total: u64 = 0;
     for (files[0..counted]) |file| {
         total += file.bytes;

@@ -34,7 +34,7 @@ pub const State = struct {
     bad: bool = false,
     shown: u32 = 0,
     diagnostics: usize = 0,
-    clean: std.StringArrayHashMapUnmanaged(u32) = .empty,
+    clean: std.array_hash_map.String(u32) = .empty,
     definitions: std.StringHashMapUnmanaged([]const Finder.Def) = .empty,
     missing: []const u8 = "",
     /// The top-level names near `missing`, as the hint shows them; "" when none.

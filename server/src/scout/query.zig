@@ -1227,7 +1227,7 @@ fn excerpt(
     return .{ .text = out.items, .last = @max(kept, first) };
 }
 
-const Counts = std.StringArrayHashMapUnmanaged(u32);
+const Counts = std.array_hash_map.String(u32);
 
 fn add_count(arena: Allocator, counts: *Counts, key: []const u8, n: u32) Allocator.Error!void {
     const slot = try counts.getOrPut(arena, key);

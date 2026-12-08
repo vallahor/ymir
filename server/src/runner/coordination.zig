@@ -2144,7 +2144,7 @@ fn wait_helper(
     const admitted_ms = coordination.clock.wall_ms();
     const deadline = if (scope) |native| native.deadline_ms else null;
     const active_until = if (scope) |native| native.active_until_ms else null;
-    var entries: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    var entries: std.array_hash_map.String([]const u8) = .empty;
     for (ids) |item| {
         const id = switch (item) {
             .string => |s| s,

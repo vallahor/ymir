@@ -83,7 +83,7 @@ const Mark = struct {
     /// The named files and folders that are kept.
     roots: []const []const u8,
     /// Each file of the roots as it was at the mark.
-    snap: std.StringArrayHashMapUnmanaged(State) = .empty,
+    snap: std.array_hash_map.String(State) = .empty,
 };
 
 /// What a revert restores one file to.

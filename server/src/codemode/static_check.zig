@@ -250,7 +250,7 @@ fn options_problem(
     }
     const fields = try table_fields(arena, tree, args[1], true) orelse return null;
     // The key in its first place, with its last value.
-    var last: std.StringArrayHashMapUnmanaged(NodeId) = .empty;
+    var last: std.array_hash_map.String(NodeId) = .empty;
     for (fields) |field| try last.put(arena, field.key, field.value);
     if (args.len == 3) {
         if (try table_fields(arena, tree, args[2], true)) |more| {
