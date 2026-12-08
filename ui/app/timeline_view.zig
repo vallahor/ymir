@@ -436,6 +436,40 @@ fn shift_blocks(
     map.* = moved;
 }
 
+/// Stable scroll anchor across session switches and `.auto` tail reloads.
+pub const ScrollAnchor = struct {
+    /// Stable `row_open_key` of the top visible row; 0 when unanchored.
+    item_id: u64 = 0,
+    /// Line offset within the anchored row (from `line_starts[row]`).
+    line_offset: u32 = 0,
+    /// True when the viewport is following the tail of the timeline.
+    follow_tail: bool = true,
+};
+
+/// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
+const RowFlags = packed struct(u16) {
+    open: bool = false,
+    groups_open: bool = false,
+    groups_touched: bool = false,
+    calls_closed: bool = false,
+    output_closed: bool = false,
+    output_full: bool = false,
+    output_wrap: bool = false,
+    output_wrap_set: bool = false,
+    input_executed: bool = false,
+    diff_full: bool = false,
+    notice_details_open: bool = false,
+    _pad: u5 = 0,
+
+    fn is_empty(flags: RowFlags) bool {
+        return @as(u16, @bitCast(flags)) == 0;
+    }
+
+    fn merge(a: RowFlags, b: RowFlags) RowFlags {
+        return @bitCast(@as(u16, @bitCast(a)) | @as(u16, @bitCast(b)));
+    }
+};
+
 /// User choices only. Never retain a transcript or a layout cache with a closed tab.
 pub const Choices = struct {
     query: @FieldType(Find, "query") = undefined,
@@ -444,18 +478,23 @@ pub const Choices = struct {
     has_vbar: bool = false,
     away: bool = false,
     last_first: u32 = 0,
+    scroll_anchor: ScrollAnchor = .{},
     cursor: ?u32 = null,
+    cursor_id: u64 = 0,
     cursor_pointed: bool = false,
     shift: u32 = 0,
     rows_seen: u32 = 0,
     working_since_ms: ?u64 = null,
     working_turn_hash: u64 = 0,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    open_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    open_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    row_flags_by_id: std.AutoHashMapUnmanaged(u64, RowFlags) = .empty,
+    flags_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    last_row_ids: std.ArrayList(u64) = .empty,
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     groups_touched: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     turn_folds_open: turn_fold.OpenSet = .empty,
+    turn_fold_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    last_turn_ids: std.ArrayList(u64) = .empty,
     calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -481,7 +520,10 @@ pub const Choices = struct {
     }
 
     pub fn deinit(choices: *Choices, gpa: Allocator) void {
-        choices.open_ids.deinit(gpa);
+        choices.row_flags_by_id.deinit(gpa);
+        choices.last_row_ids.deinit(gpa);
+        choices.turn_fold_ids.deinit(gpa);
+        choices.last_turn_ids.deinit(gpa);
         choices.user_folds.deinit(gpa);
         choices.notice_open.deinit(gpa);
         choices.card_folds.deinit(gpa);
@@ -498,6 +540,8 @@ pub const View = struct {
     selected: ?struct { SelectionPosition, SelectionPosition } = null,
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
+    /// Stable `row_open_key` of `cursor`, for remapping across `.auto` tail reloads.
+    cursor_id: u64 = 0,
     /// A press in the text put the cursor: the list does not reveal its row, so the pressed
     /// line stays under the pointer. A key that moves the cursor reveals again.
     cursor_pointed: bool = false,
@@ -507,14 +551,18 @@ pub const View = struct {
     groups_touched: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Finished turns whose turn fold the user opened (keyed by 1-based turn).
     turn_folds_open: turn_fold.OpenSet = .empty,
+    /// Stable prompt `row_open_key` of finished turns whose fold the user opened.
+    turn_fold_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// 1-based turn -> prompt `row_open_key` from the previous build (index 0 is unused).
+    last_turn_ids: std.ArrayList(u64) = .empty,
     /// Per-row finished-turn fold state (`turn_fold.compute`).
     folds: std.ArrayList(turn_fold.Fold) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    /// Item-id keys (`row_open_key`) of open rows, independent of row index.
-    open_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    /// Rows toggled via `set_open` since the last `sync_open`.
-    open_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    /// `row_open_key` of each row from the previous `build_with`, for resolving `open_toggled`.
+    /// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
+    row_flags_by_id: std.AutoHashMapUnmanaged(u64, RowFlags) = .empty,
+    /// Rows whose flags changed since the last `sync_row_flags`.
+    flags_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// `row_open_key` of each row from the previous `build_with`, for resolving row flags.
     last_row_ids: std.ArrayList(u64) = .empty,
     /// The scripts whose 'Executed calls' or 'Output' section the user closed, the tools
     /// whose whole output shows (Show all), and the tools whose output wraps (Wrap).
@@ -596,6 +644,8 @@ pub const View = struct {
     /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
     retry_seen: u32 = 0,
     restore_top: bool = false,
+    /// When `restore_top` is set by `restore_scroll_anchor`, resolve `scroll_anchor` by item id.
+    restore_anchor: bool = false,
     /// Next frame ignores stale wheel state left in the shared list scroll slot by another tab.
     scroll_reset: bool = false,
     /// Rows `prepend_rows` put before the first row since the last frame: the next frame
@@ -622,6 +672,8 @@ pub const View = struct {
     last_list: ymui.Id = .none,
     last_outer: ymui.Id = .none,
     last_first: u32 = 0,
+    /// Stable viewport anchor (item id, line offset within item, and tail-follow state).
+    scroll_anchor: ScrollAnchor = .{},
     /// True while the timeline overflows vertically in pixel mode and reserves the right gutter.
     has_vbar: bool = false,
     /// Full relayout on the immediate redo frame when `has_vbar` flips so no rows stay stale.
@@ -860,6 +912,7 @@ pub const View = struct {
             if (!view.groups_open.isSet(head)) {
                 view.groups_open.set(head);
                 view.groups_touched.set(head);
+                view.flags_toggled.set(head);
                 view.starts_valid = @min(view.starts_valid, head);
                 ctx.refresh(@src());
                 return null;
@@ -900,6 +953,7 @@ pub const View = struct {
             for (lines) |line| {
                 if (line.kind != .output_bar or line.len == 0) continue;
                 view.output_full.set(target.row);
+                view.flags_toggled.set(target.row);
                 view.check_from = @min(view.check_from, target.row);
                 ctx.refresh(@src());
                 return null;
@@ -1151,8 +1205,10 @@ pub const View = struct {
         view.line_starts.deinit(gpa);
         view.cached.deinit(gpa);
         view.pieces.deinit(gpa);
-        view.open_ids.deinit(gpa);
+        view.row_flags_by_id.deinit(gpa);
         view.last_row_ids.deinit(gpa);
+        view.turn_fold_ids.deinit(gpa);
+        view.last_turn_ids.deinit(gpa);
         view.card_folds.deinit(gpa);
         view.folds.deinit(gpa);
         view.* = undefined;
@@ -1168,11 +1224,11 @@ pub const View = struct {
 
     /// Re-anchors the shared scroll list after restoring a tab's `Choices`.
     pub fn restore_scroll_anchor(view: *View) void {
-        const keep_pos = view.away or view.find.shown or
-            (view.cursor != null and view.cursor_pointed);
+        const keep_pos = view.away or view.find.shown or !view.scroll_anchor.follow_tail;
         view.restore_top = keep_pos;
+        view.restore_anchor = keep_pos and view.scroll_anchor.item_id != 0;
         view.scroll_reset = true;
-        if (!keep_pos and view.cursor == null) {
+        if (!keep_pos and (view.cursor == null or view.cursor_pointed)) {
             view.follow_requested = true;
         }
     }
@@ -1183,6 +1239,12 @@ pub const View = struct {
         view.vbar_redo_pending = false;
         view.selection.reset();
         view.cursor = null;
+        view.cursor_id = 0;
+        view.cursor_pointed = false;
+        view.last_first = 0;
+        view.scroll_anchor = .{};
+        view.restore_top = false;
+        view.restore_anchor = false;
         view.fence_wrap.clearRetainingCapacity();
         view.code_scrolls.clearRetainingCapacity();
         view.output_scrolls.clearRetainingCapacity();
@@ -1190,12 +1252,18 @@ pub const View = struct {
         view.cite_len = 0;
         view.cite_action = .cite;
         view.open = .empty;
-        view.open_toggled = .empty;
-        view.open_ids.clearRetainingCapacity();
+        view.flags_toggled = .empty;
+        view.row_flags_by_id.clearRetainingCapacity();
         view.last_row_ids.clearRetainingCapacity();
         view.groups_open = .empty;
         view.groups_touched = .empty;
         view.turn_folds_open = .empty;
+        view.turn_fold_ids.clearRetainingCapacity();
+        view.last_turn_ids.clearRetainingCapacity();
+        view.calls_closed = .empty;
+        view.output_closed = .empty;
+        view.output_full = .empty;
+        view.output_wrap = .empty;
         view.output_wrap_set = .empty;
         view.input_executed = .empty;
         view.diff_full = .empty;
@@ -1254,8 +1322,10 @@ pub const View = struct {
         try shift_map(usize, void, gpa, &view.user_folds.opened, added);
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
         try shift_blocks(markdown.CodeScroll, gpa, &view.code_scrolls, added);
-        try view.flush_open_toggled(gpa, null);
+        try view.flush_all_row_flags(gpa, null);
+        try view.flush_turn_folds(gpa);
         view.last_row_ids.clearRetainingCapacity();
+        view.last_turn_ids.clearRetainingCapacity();
         const sets = [_]*RowSet{
             &view.open,         &view.groups_open,         &view.groups_touched,
             &view.calls_closed, &view.output_closed,       &view.output_full,
@@ -1337,7 +1407,7 @@ pub const View = struct {
     pub fn set_open(view: *View, row: u32, value: bool) void {
         assert(row < timeline_file.ROWS_MAX);
         view.open.setValue(row, value);
-        view.open_toggled.set(row);
+        view.flags_toggled.set(row);
         if (!value) view.diff_full.unset(row);
         view.check_from = @min(view.check_from, row);
     }
@@ -1351,12 +1421,100 @@ pub const View = struct {
         return if (h == 0) 1 else h;
     }
 
-    fn flush_open_toggled(
+    fn find_row_by_id(view: *const View, timeline: *const Timeline, item_id: u64) ?u32 {
+        if (item_id == 0) return null;
+        const count = timeline.row_count();
+        if (view.last_row_ids.items.len == count) {
+            for (view.last_row_ids.items, 0..) |id, i| {
+                if (id == item_id) return @intCast(i);
+            }
+            return null;
+        }
+        for (0..count) |i| {
+            const row: u32 = @intCast(i);
+            if (row_open_key(timeline.row(row)) == item_id) return row;
+        }
+        return null;
+    }
+
+    fn resolve_restore_top(view: *const View, timeline: *const Timeline, count: u32) u32 {
+        if (view.restore_anchor and view.scroll_anchor.item_id != 0) {
+            if (view.find_row_by_id(timeline, view.scroll_anchor.item_id)) |row| {
+                if (row + 1 < view.line_starts.items.len) {
+                    const row_start = view.line_starts.items[row];
+                    const row_end = view.line_starts.items[row + 1];
+                    const line_span = row_end -| row_start;
+                    const off = if (line_span > 0)
+                        @min(view.scroll_anchor.line_offset, line_span - 1)
+                    else
+                        0;
+                    return @min(row_start +| off, count - 1);
+                }
+            }
+            // Anchored row fell out of the loaded window (e.g. trimmed above `.auto` tail).
+            return 0;
+        }
+        return @min(view.last_first, count - 1);
+    }
+
+    fn read_row_flags(view: *const View, row: u32) RowFlags {
+        return .{
+            .open = view.open.isSet(row),
+            .groups_open = view.groups_open.isSet(row),
+            .groups_touched = view.groups_touched.isSet(row),
+            .calls_closed = view.calls_closed.isSet(row),
+            .output_closed = view.output_closed.isSet(row),
+            .output_full = view.output_full.isSet(row),
+            .output_wrap = view.output_wrap.isSet(row),
+            .output_wrap_set = view.output_wrap_set.isSet(row),
+            .input_executed = view.input_executed.isSet(row),
+            .diff_full = view.diff_full.isSet(row),
+            .notice_details_open = view.notice_details_open.isSet(row),
+        };
+    }
+
+    fn apply_row_flags(view: *View, row: u32, flags: RowFlags) bool {
+        const before = view.read_row_flags(row);
+        if (before == flags) return false;
+        view.open.setValue(row, flags.open);
+        view.groups_open.setValue(row, flags.groups_open);
+        view.groups_touched.setValue(row, flags.groups_touched);
+        view.calls_closed.setValue(row, flags.calls_closed);
+        view.output_closed.setValue(row, flags.output_closed);
+        view.output_full.setValue(row, flags.output_full);
+        view.output_wrap.setValue(row, flags.output_wrap);
+        view.output_wrap_set.setValue(row, flags.output_wrap_set);
+        view.input_executed.setValue(row, flags.input_executed);
+        view.diff_full.setValue(row, flags.diff_full);
+        view.notice_details_open.setValue(row, flags.notice_details_open);
+        if (before.groups_open != flags.groups_open or
+            before.groups_touched != flags.groups_touched)
+        {
+            view.starts_valid = @min(view.starts_valid, row);
+        }
+        return true;
+    }
+
+    fn put_row_flags(
+        view: *View,
+        gpa: Allocator,
+        id_key: u64,
+        flags: RowFlags,
+    ) Allocator.Error!void {
+        if (id_key == 0) return;
+        if (flags.is_empty()) {
+            _ = view.row_flags_by_id.remove(id_key);
+        } else {
+            try view.row_flags_by_id.put(gpa, id_key, flags);
+        }
+    }
+
+    fn flush_flags_toggled(
         view: *View,
         gpa: Allocator,
         timeline: ?*const Timeline,
     ) Allocator.Error!void {
-        var it = view.open_toggled.iterator(.{});
+        var it = view.flags_toggled.iterator(.{});
         while (it.next()) |idx| {
             const row: u32 = @intCast(idx);
             const id_key: u64 = if (row < view.last_row_ids.items.len and
@@ -1366,54 +1524,232 @@ pub const View = struct {
                 if (row < tl.row_count()) row_open_key(tl.row(row)) else 0
             else
                 0;
-            if (id_key != 0) {
-                if (view.open.isSet(row)) {
-                    try view.open_ids.put(gpa, id_key, {});
-                } else {
-                    _ = view.open_ids.remove(id_key);
-                }
-            }
+            try view.put_row_flags(gpa, id_key, view.read_row_flags(row));
         }
-        view.open_toggled = .empty;
+        view.flags_toggled = .empty;
     }
 
-    fn sync_open(
+    fn flush_all_row_flags(
+        view: *View,
+        gpa: Allocator,
+        timeline: ?*const Timeline,
+    ) Allocator.Error!void {
+        const prev_len: u32 = @intCast(view.last_row_ids.items.len);
+        if (prev_len > 0) {
+            if (view.cursor) |c| {
+                if (c < prev_len and view.last_row_ids.items[c] != 0) {
+                    view.cursor_id = view.last_row_ids.items[c];
+                }
+            } else {
+                view.cursor_id = 0;
+            }
+            for (view.last_row_ids.items, 0..) |id_key, i| {
+                if (id_key == 0) continue;
+                const row: u32 = @intCast(i);
+                const cur = view.read_row_flags(row);
+                if (!cur.is_empty()) {
+                    try view.row_flags_by_id.put(gpa, id_key, cur);
+                } else if (view.row_flags_by_id.count() > 0) {
+                    _ = view.row_flags_by_id.remove(id_key);
+                }
+            }
+            if (view.flags_toggled.count() > 0) {
+                var it = view.flags_toggled.iterator(.{});
+                while (it.next()) |idx| {
+                    const row: u32 = @intCast(idx);
+                    if (row < prev_len) continue;
+                    const id_key: u64 = if (timeline) |tl|
+                        if (row < tl.row_count()) row_open_key(tl.row(row)) else 0
+                    else
+                        0;
+                    try view.put_row_flags(gpa, id_key, view.read_row_flags(row));
+                }
+                view.flags_toggled = .empty;
+            }
+            return;
+        }
+        if (view.flags_toggled.count() > 0) {
+            try view.flush_flags_toggled(gpa, timeline);
+        }
+        const tl = timeline orelse return;
+        const count = tl.row_count();
+        if (view.cursor) |c| {
+            if (c < count and view.cursor_id == 0) {
+                view.cursor_id = row_open_key(tl.row(c));
+            }
+        }
+        const sets = [_]*const RowSet{
+            &view.open,         &view.groups_open,         &view.groups_touched,
+            &view.calls_closed, &view.output_closed,       &view.output_full,
+            &view.output_wrap,  &view.output_wrap_set,     &view.input_executed,
+            &view.diff_full,    &view.notice_details_open,
+        };
+        for (sets) |set| {
+            var it = set.iterator(.{});
+            while (it.next()) |idx| {
+                const row: u32 = @intCast(idx);
+                if (row >= count) break;
+                const id_key = row_open_key(tl.row(row));
+                if (id_key == 0) continue;
+                const existing = view.row_flags_by_id.get(id_key) orelse RowFlags{};
+                try view.row_flags_by_id.put(gpa, id_key, existing.merge(view.read_row_flags(row)));
+            }
+        }
+    }
+
+    fn sync_row_flags(
         view: *View,
         gpa: Allocator,
         timeline: *const Timeline,
         full_resync: bool,
     ) Allocator.Error!void {
-        if (view.open_toggled.count() > 0) {
-            try view.flush_open_toggled(gpa, timeline);
-        }
         const count = timeline.row_count();
+        if (count == 0) return;
         const prev_len: u32 = @intCast(view.last_row_ids.items.len);
-        if (!full_resync and prev_len == count) return;
+        if (!full_resync and prev_len == count) {
+            if (view.flags_toggled.count() > 0) {
+                try view.flush_flags_toggled(gpa, timeline);
+            }
+            if (view.cursor) |c| {
+                if (c < prev_len and view.last_row_ids.items[c] != 0) {
+                    view.cursor_id = view.last_row_ids.items[c];
+                }
+            } else {
+                view.cursor_id = 0;
+            }
+            return;
+        }
         if (!full_resync and count > prev_len) {
+            if (view.flags_toggled.count() > 0) {
+                try view.flush_flags_toggled(gpa, timeline);
+            }
+            if (view.cursor) |c| {
+                if (c < prev_len and view.last_row_ids.items[c] != 0) {
+                    view.cursor_id = view.last_row_ids.items[c];
+                }
+            } else {
+                view.cursor_id = 0;
+            }
             try view.last_row_ids.ensureTotalCapacity(gpa, count);
             for (prev_len..count) |i| {
                 const row: u32 = @intCast(i);
                 const id_key = row_open_key(timeline.row(row));
                 view.last_row_ids.appendAssumeCapacity(id_key);
-                const should_open = id_key != 0 and view.open_ids.contains(id_key);
-                if (view.open.isSet(row) != should_open) {
-                    view.open.setValue(row, should_open);
+                const flags = if (id_key != 0)
+                    view.row_flags_by_id.get(id_key) orelse RowFlags{}
+                else
+                    RowFlags{};
+                if (view.apply_row_flags(row, flags)) {
                     view.check_from = @min(view.check_from, row);
                 }
             }
             return;
         }
-        try view.last_row_ids.resize(gpa, count);
-        var next_open: RowSet = .empty;
+        try view.flush_all_row_flags(gpa, timeline);
+        try view.last_row_ids.ensureTotalCapacity(gpa, count);
+        var remapped_cursor: ?u32 = null;
+        var any_changed = false;
         for (0..count) |i| {
             const row: u32 = @intCast(i);
             const id_key = row_open_key(timeline.row(row));
-            view.last_row_ids.items[row] = id_key;
-            if (id_key != 0 and view.open_ids.contains(id_key)) next_open.set(row);
+            const was_idless = prev_len == 0 or
+                (row < prev_len and view.last_row_ids.items[row] == 0);
+            const flags: RowFlags = if (id_key != 0)
+                view.row_flags_by_id.get(id_key) orelse RowFlags{}
+            else if (was_idless)
+                view.read_row_flags(row)
+            else
+                RowFlags{};
+            if (row < view.last_row_ids.items.len) {
+                view.last_row_ids.items[row] = id_key;
+            } else {
+                view.last_row_ids.appendAssumeCapacity(id_key);
+            }
+            if (view.cursor_id != 0 and id_key == view.cursor_id) remapped_cursor = row;
+            if (view.apply_row_flags(row, flags)) any_changed = true;
         }
-        if (!view.open.eql(next_open)) {
-            view.open = next_open;
-            view.check_from = 0;
+        view.last_row_ids.items.len = count;
+        if (prev_len > count) {
+            for (count..prev_len) |i| {
+                if (view.apply_row_flags(@intCast(i), .{})) any_changed = true;
+            }
+        }
+        if (view.cursor_id != 0) {
+            if (remapped_cursor) |row| {
+                view.cursor = row;
+            } else {
+                view.cursor = null;
+                view.cursor_pointed = false;
+                view.cursor_id = 0;
+            }
+        } else if (view.cursor) |row| {
+            if (row >= count) {
+                view.cursor = null;
+                view.cursor_pointed = false;
+            }
+        }
+        if (any_changed) view.check_from = 0;
+    }
+
+    fn flush_turn_folds(view: *View, gpa: Allocator) Allocator.Error!void {
+        if (view.last_turn_ids.items.len <= 1) return;
+        for (1..view.last_turn_ids.items.len) |turn| {
+            const anchor_id = view.last_turn_ids.items[turn];
+            if (anchor_id == 0) continue;
+            if (turn < turn_fold.ROWS_MAX and view.turn_folds_open.isSet(turn)) {
+                try view.turn_fold_ids.put(gpa, anchor_id, {});
+            } else if (view.turn_fold_ids.count() > 0) {
+                _ = view.turn_fold_ids.remove(anchor_id);
+            }
+        }
+    }
+
+    fn sync_turn_folds(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+    ) Allocator.Error!void {
+        const count = timeline.row_count();
+        if (count == 0) return;
+        const had_prev = view.last_turn_ids.items.len > 1;
+        if (had_prev) try view.flush_turn_folds(gpa);
+        const old_turns = view.last_turn_ids.items.len;
+        if (view.last_turn_ids.items.len == 0) {
+            try view.last_turn_ids.append(gpa, 0);
+        } else {
+            view.last_turn_ids.items[0] = 0;
+        }
+        var turn: u32 = 0;
+        for (0..count) |i| {
+            const row = timeline.row(@intCast(i));
+            if (!turn_fold.is_user_prompt(row)) continue;
+            turn += 1;
+            const anchor_id = row_open_key(row);
+            if (turn < view.last_turn_ids.items.len) {
+                view.last_turn_ids.items[turn] = anchor_id;
+            } else {
+                try view.last_turn_ids.append(gpa, anchor_id);
+            }
+            if (turn < turn_fold.ROWS_MAX) {
+                if (anchor_id != 0) {
+                    if (!had_prev and view.turn_folds_open.isSet(turn)) {
+                        try view.turn_fold_ids.put(gpa, anchor_id, {});
+                    } else {
+                        view.turn_folds_open.setValue(turn, view.turn_fold_ids.contains(anchor_id));
+                    }
+                } else if (had_prev and turn >= old_turns) {
+                    view.turn_folds_open.unset(turn);
+                }
+            }
+        }
+        view.last_turn_ids.items.len = @as(usize, turn) + 1;
+        if (had_prev) {
+            const clear_start = @as(usize, turn) + 1;
+            if (clear_start < old_turns) {
+                for (clear_start..@min(old_turns, turn_fold.ROWS_MAX)) |t| {
+                    view.turn_folds_open.unset(t);
+                }
+            }
         }
     }
 
@@ -1436,6 +1772,7 @@ pub const View = struct {
             .output_wrap => view.output_wrap.toggle(row),
             .input_executed => view.input_executed.toggle(row),
         }
+        view.flags_toggled.set(row);
         view.check_from = @min(view.check_from, row);
     }
 
@@ -1521,6 +1858,7 @@ pub const View = struct {
         const next = !view.out_wraps(row, default_wrap);
         view.output_wrap_set.set(row);
         view.output_wrap.setValue(row, next);
+        view.flags_toggled.set(row);
         view.check_from = @min(view.check_from, row);
     }
 
@@ -1826,7 +2164,7 @@ pub const View = struct {
             view.width_settle_next = 0;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
-        try view.sync_open(gpa, timeline, hard_reset or changes == null);
+        try view.sync_row_flags(gpa, timeline, hard_reset or changes == null);
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
         const old_count: u32 = @intCast(view.rows.items.len);
         // A new row or the end of the run can end the turn of the last row: its card shows.
@@ -1850,6 +2188,7 @@ pub const View = struct {
         const folds_dirty = count != old_count or busy_changed or
             view.starts_valid < count or changes == null;
         if (folds_dirty) {
+            try view.sync_turn_folds(gpa, timeline);
             turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
             turn_fold.clear_tool_turns(timeline, view.folds.items, &view.groups_touched);
             view.starts_valid = 0;
@@ -2920,6 +3259,7 @@ pub const View = struct {
         assert(view.rows.items[head].group.get() == head);
         view.groups_open.toggle(head);
         view.groups_touched.set(head);
+        view.flags_toggled.set(head);
         view.starts_valid = @min(view.starts_valid, head);
         view.width_settle_next = @min(view.width_settle_next, head);
         view.cursor = head;
@@ -4574,7 +4914,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (options.session) |sid| {
         if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
     }
-    if (rows_now > view.rows_seen) {
+    if (!view.restore_top and rows_now > view.rows_seen) {
         // A sent prompt shows: the view goes to the end and follows it again.
         for (view.rows_seen..rows_now) |index| {
             const r = timeline.row(@intCast(index));
@@ -4650,12 +4990,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             target_row = anc.row;
         } else if (view.rail_go) |r_row| {
             target_row = @min(r_row, rows_now - 1);
-        } else if (view.unseen_reveal and view.unseen_at != null and view.unseen_at.? > 0) {
+        } else if (view.unseen_reveal and !view.follow_requested and !view.restore_top and
+            view.unseen_at != null and view.unseen_at.? > 0)
+        {
             target_row = @min(@as(u32, @intCast(view.unseen_at.? - 1)), rows_now - 1);
         } else if (find_row) |f_row| {
             target_row = @min(f_row, rows_now - 1);
         } else if (view.goto_pending) |g| {
             target_row = @min(g.row, rows_now - 1);
+        } else if (view.restore_anchor and view.scroll_anchor.item_id != 0) {
+            target_row = view.find_row_by_id(timeline, view.scroll_anchor.item_id) orelse 0;
         } else if (view.cursor != null and !view.cursor_pointed) {
             target_row = @min(view.cursor.?, rows_now - 1);
         } else if (view.away and !view.follow_requested and view.last_first < message_count) {
@@ -4740,6 +5084,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else null;
     const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
         if (!vbar_changed) view.unseen_reveal = false;
+        if (view.follow_requested or view.restore_top) break :blk null;
         if (view.unseen_at) |unseen_idx| {
             const u_row = unseen_idx - 1;
             if (u_row < view.line_starts.items.len) {
@@ -4752,7 +5097,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else null;
     // A loading worker can draw an empty frame before its snapshot arrives.
     const kept_top: ?u32 = if (view.restore_top and rows_now != 0)
-        @min(view.last_first, count - 1)
+        view.resolve_restore_top(timeline, count)
     else
         null;
     const unseen_jump = kept_top orelse unseen_line orelse rail_jump;
@@ -4792,6 +5137,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         top_line
     else if (resize_top) |r_line|
         r_line
+    else if (view.follow_requested)
+        count - 1
     else if (finding)
         null
     else if (view.cursor == null and view.away)
@@ -4818,7 +5165,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .last_first = last_first,
                 .reveal_first = if (unseen_jump) |u_line|
                     u_line
-                else if (rail_tail)
+                else if (rail_tail or view.follow_requested)
                     last_first
                 else if (find_top) |top_line|
                     top_line
@@ -4888,7 +5235,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // `window.first`, pin the last line flush to the bottom so scrolling back down or row height
     // changes never leave an empty band below the last row.
     var pin: f32 = 0;
-    const following = reveal != null and reveal.? + 1 == count and view.cursor == null;
+    const following = reveal != null and reveal.? + 1 == count and
+        (view.cursor == null or view.cursor_pointed or view.follow_requested);
     if (!cells and measured_rows) {
         var used: f32 = 0;
         var index = window.first;
@@ -4986,9 +5334,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             content);
     }
-    if (!vbar_changed) {
+    if (!vbar_changed and rows_now != 0) {
         view.follow_requested = false;
-        if (rows_now != 0) view.scroll_reset = false;
+        view.scroll_reset = false;
     }
     var below: f32 = 0;
     if (measured_rows) {
@@ -5056,9 +5404,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else
         "";
     // Scrolled to near the end, the view follows the end again; farther up it stays.
-    if (!vbar_changed and view.cursor == null and !(view.restore_top and rows_now == 0))
-        view.away = window.end < count and
-            (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
+    const at_tail = !(window.end < count and
+        (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx)));
+    if (!vbar_changed and (view.cursor == null or view.cursor_pointed) and
+        !(view.restore_top and rows_now == 0))
+        view.away = !at_tail;
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
@@ -5421,6 +5771,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (!vbar_changed and (!view.restore_top or rows_now != 0)) {
         view.last_first = window.first;
         view.restore_top = false;
+        view.restore_anchor = false;
+        if (rows_now > 0 and message_count > 0) {
+            const top_line = @min(window.first, message_count - 1);
+            const top_row = view.row_of_line(top_line);
+            const row_start = view.line_starts.items[top_row];
+            view.scroll_anchor = .{
+                .item_id = View.row_open_key(timeline.row(top_row)),
+                .line_offset = top_line -| row_start,
+                .follow_tail = at_tail and !view.away,
+            };
+        }
     }
     // The first line came into view: the page before the first row comes in a later frame.
     const at_top = window.first == 0;
@@ -5743,6 +6104,7 @@ fn list_press(
             // The count of a diff's hidden lines shows them; the row stays as it was.
             if (mouse.clicks == 1) {
                 view.diff_full.set(line.row);
+                view.flags_toggled.set(line.row);
                 view.check_from = @min(view.check_from, line.row);
             }
             ctx.refresh(@src());
@@ -7978,6 +8340,7 @@ fn draw_line(
             var is_open = view.notice_details_open.isSet(row.index);
             if (try timeline_layout.draw_system_details(ctx, row.index, row.body, &is_open)) {
                 view.notice_details_open.setValue(row.index, is_open);
+                view.flags_toggled.set(row.index);
                 view.check_from = @min(view.check_from, row.index);
                 ctx.refresh(@src());
             }

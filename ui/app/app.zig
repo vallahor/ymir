@@ -2369,16 +2369,45 @@ pub const App = struct {
         return null;
     }
 
-    /// The keep of view `id`, made when it has none. The oldest goes at the limit. Null: the
-    /// id does not fit, or no memory for a new keep (the view's choices are then not kept).
+    /// Promotes `id`'s keep entry to the MRU end (tail) of `session_panel_keeps`.
+    fn touch_session_panel_keep(app: *App, id: []const u8) ?usize {
+        const idx = app.find_session_panel_keep(id) orelse return null;
+        const last = app.session_panel_keeps.items.len - 1;
+        if (idx != last) {
+            const entry = app.session_panel_keeps.orderedRemove(idx);
+            app.session_panel_keeps.appendAssumeCapacity(entry);
+        }
+        return last;
+    }
+
+    fn is_active_root_keep(app: *const App, id: []const u8) bool {
+        const cur = app.current() orelse return false;
+        if (std.mem.eql(u8, id, cur)) return true;
+        return std.mem.eql(u8, id, app.btw.parent_of(cur));
+    }
+
+    fn evict_session_panel_keep(app: *App) void {
+        var victim: usize = 0;
+        for (app.session_panel_keeps.items, 0..) |*entry, i| {
+            if (!app.is_active_root_keep(entry.session.text())) {
+                victim = i;
+                break;
+            }
+        }
+        var oldest = app.session_panel_keeps.orderedRemove(victim);
+        oldest.choices.deinit(app.gpa);
+    }
+
+    /// The keep of view `id`, made when it has none. Reused entries promote to the MRU end;
+    /// eviction drops the least recently used entry other than the active root session. Null:
+    /// the id does not fit, or no memory for a new keep (the view's choices are then not kept).
     pub fn panel_keep_entry(app: *App, id: []const u8) ?*SessionPanelKeep {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return null;
-        if (app.find_session_panel_keep(id)) |idx| return &app.session_panel_keeps.items[idx];
+        if (app.touch_session_panel_keep(id)) |idx| return &app.session_panel_keeps.items[idx];
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
             app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1) catch return null;
         } else {
-            var oldest = app.session_panel_keeps.orderedRemove(0);
-            oldest.choices.deinit(app.gpa);
+            app.evict_session_panel_keep();
         }
         app.session_panel_keeps.appendAssumeCapacity(.{ .session = .of(id) });
         return &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
@@ -2497,7 +2526,7 @@ pub const App = struct {
     fn restore_choices(app: *App, id: []const u8) void {
         const view = app.timeline_of(id);
         view.reset();
-        if (app.find_session_panel_keep(id)) |i| {
+        if (app.touch_session_panel_keep(id)) |i| {
             app.session_panel_keeps.items[i].choices.exchange(view);
         }
         view.restore_scroll_anchor();
@@ -2536,7 +2565,7 @@ pub const App = struct {
 
     fn load_session_panel_keep(app: *App, id: []const u8) void {
         app.restore_surface(id);
-        if (app.find_session_panel_keep(id)) |idx| {
+        if (app.touch_session_panel_keep(id)) |idx| {
             const entry = &app.session_panel_keeps.items[idx];
             app.diff.load_keep(&entry.diff);
             if (entry.diff.seen) app.diff_put = .{ .view = entry.session, .keep = entry.diff };

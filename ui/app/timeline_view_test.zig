@@ -6759,3 +6759,187 @@ test "timeline vbar: outer scrollbar sits at pane right edge clear of content an
         try testing.expect(f.view.last_first > before_drag);
     }
 }
+
+test "timeline scroll: Choices.exchange keeps script flags and folds across shift" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    f.lines = 24;
+    const arena = f.arena.allocator();
+
+    const make_turns = struct {
+        fn build(alloc: std.mem.Allocator, from_turn: u32, to_turn: u32) ![]const u8 {
+            var items: std.ArrayList(u8) = .empty;
+            var out_lines: std.ArrayList(u8) = .empty;
+            for (1..25) |n| {
+                if (n > 1) try out_lines.append(alloc, '\n');
+                try out_lines.print(alloc, "script out line {d:0>2}", .{n});
+            }
+            for (from_turn..to_turn + 1) |t| {
+                if (items.items.len > 0) try items.append(alloc, ',');
+                try items.print(
+                    alloc,
+                    "{{\"id\":\"u_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                        "\"data\":{{\"text\":\"Prompt for turn {d}\"}}}}" ++
+                        ",{{\"id\":\"s_{d}\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                        "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"text({d})\"}}," ++
+                        "\"output\":{f},\"x-ymir/call_id\":\"c_{d}\"}}}}" ++
+                        ",{{\"id\":\"a_{d}\",\"kind\":\"agent_message\"," ++
+                        "\"status\":\"completed\",\"data\":{{\"text\":\"Answer for turn {d}\"}}}}",
+                    .{ t, t, t, t, std.json.fmt(out_lines.items, .{}), t, t, t },
+                );
+            }
+            return alloc.print(
+                "{{\"snapshot_seq\":1,\"session\":" ++
+                    "{{\"id\":\"main\",\"status\":\"idle\",\"last_seq\":1}},\"items\":[{s}]}}",
+                .{items.items},
+            );
+        }
+    }.build;
+
+    // Initial load: turns 1..3 (indices: turn1=0..2, turn2=3..5, turn3=6..8).
+    try f.load(try make_turns(arena, 1, 3));
+    _ = try f.frame();
+    _ = try f.frame();
+
+    // Finished turns 1..3 start folded; open turn 2's fold (head at row 5: a_2).
+    try testing.expect(f.view.folds.items[5].head);
+    try testing.expect(f.view.folds.items[4].hidden);
+    f.view.toggle_turn_fold(5);
+    _ = try f.frame();
+    try testing.expect(!f.view.folds.items[4].hidden);
+    try testing.expect(f.view.folds.items[7].hidden);
+
+    // Expand script s_2 (row 4) and toggle script flags with no frame before exchange.
+    f.view.set_open(4, true);
+    f.view.output_full.set(4);
+    f.view.calls_closed.set(4);
+    f.view.output_closed.set(4);
+    f.view.input_executed.set(4);
+
+    // Exchange choices out (simulating switch away), reset live view, then restore.
+    var saved: timeline_view.Choices = .{};
+    defer saved.deinit(gpa);
+    saved.exchange(&f.view);
+    f.view.reset();
+    saved.exchange(&f.view);
+    f.view.restore_scroll_anchor();
+
+    // Reload shifted `.auto` tail: turns 2..4 (turn 1 dropped, turn 4 added).
+    // Now u_2=0, s_2=1, a_2=2 (relative turn 1); u_3=3, s_3=4, a_3=5 (relative turn 2).
+    try f.load(try make_turns(arena, 2, 4));
+    _ = try f.frame();
+    _ = try f.frame();
+
+    // Turn 2 stays open at relative turn 1; turn 3 (relative turn 2) stays folded.
+    try testing.expect(f.view.turn_folds_open.isSet(1));
+    try testing.expect(!f.view.turn_folds_open.isSet(2));
+    try testing.expect(!f.view.folds.items[1].hidden);
+    try testing.expect(f.view.folds.items[4].hidden);
+
+    // Script s_2's expanded/show flags remapped to row 1 and cleared from stale row 4.
+    try testing.expect(f.view.open.isSet(1));
+    try testing.expect(f.view.output_full.isSet(1));
+    try testing.expect(f.view.calls_closed.isSet(1));
+    try testing.expect(f.view.output_closed.isSet(1));
+    try testing.expect(f.view.input_executed.isSet(1));
+    try testing.expect(!f.view.open.isSet(4));
+    try testing.expect(!f.view.output_full.isSet(4));
+    try testing.expect(!f.view.calls_closed.isSet(4));
+    try testing.expect(!f.view.output_closed.isSet(4));
+    try testing.expect(!f.view.input_executed.isSet(4));
+
+    // Prepending older turn 1 shifts turn 2 back to relative turn 2 and s_2 back to row 4.
+    try f.load(try make_turns(arena, 1, 4));
+    try f.view.prepend_rows(gpa, 3);
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(!f.view.turn_folds_open.isSet(1));
+    try testing.expect(f.view.turn_folds_open.isSet(2));
+    try testing.expect(!f.view.folds.items[4].hidden);
+    try testing.expect(f.view.open.isSet(4));
+    try testing.expect(f.view.output_full.isSet(4));
+    try testing.expect(!f.view.open.isSet(1));
+}
+
+test "timeline scroll: mid-history anchor survives tail shift and evicts cleanly" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    f.lines = 18;
+    const arena = f.arena.allocator();
+
+    const make_msgs = struct {
+        fn build(alloc: std.mem.Allocator, from_idx: u32, count: u32) ![]const u8 {
+            var items: std.ArrayList(u8) = .empty;
+            for (0..count) |k| {
+                const n = from_idx + @as(u32, @intCast(k));
+                if (k > 0) try items.append(alloc, ',');
+                const kind = if (n % 2 == 0) "user_message" else "agent_message";
+                try items.print(
+                    alloc,
+                    "{{\"id\":\"m_{d}\",\"kind\":\"{s}\",\"status\":\"completed\"," ++
+                        "\"data\":{{\"text\":\"History item {d} with enough words to wrap " ++
+                        "across multiple lines in the timeline viewport.\"}}}}",
+                    .{ n, kind, n },
+                );
+            }
+            return alloc.print(
+                "{{\"snapshot_seq\":1,\"session\":" ++
+                    "{{\"id\":\"main\",\"status\":\"idle\",\"last_seq\":1}},\"items\":[{s}]}}",
+                .{items.items},
+            );
+        }
+    }.build;
+
+    try f.load(try make_msgs(arena, 0, 60));
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(!f.view.away);
+    try testing.expect(f.view.scroll_anchor.follow_tail);
+
+    // Scroll up into mid-history using wheel events.
+    const box = try tag_box(&f, "timeline");
+    try f.renderer.push(.{ .wheel = .{
+        .position = box.center(),
+        .delta = .{ .x = 0, .y = -35 },
+    } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expect(f.view.away);
+    try testing.expect(!f.view.scroll_anchor.follow_tail);
+    try testing.expect(f.view.scroll_anchor.item_id != 0);
+
+    const anchor_id = f.view.scroll_anchor.item_id;
+    const anchor_offset = f.view.scroll_anchor.line_offset;
+    const old_top_row = f.view.line_at(f.view.last_first).row;
+    try testing.expect(old_top_row >= 15 and old_top_row <= 50);
+
+    // Switch away (exchange Choices), then reload after `.auto` tail shifts by 10 items.
+    var saved: timeline_view.Choices = .{};
+    defer saved.deinit(gpa);
+    saved.exchange(&f.view);
+    f.view.reset();
+    saved.exchange(&f.view);
+    f.view.restore_scroll_anchor();
+
+    try f.load(try make_msgs(arena, 10, 60));
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const new_top_row = f.view.line_at(f.view.last_first).row;
+    try testing.expect(f.view.away);
+    try testing.expect(!f.view.scroll_anchor.follow_tail);
+    try testing.expectEqual(old_top_row - 10, new_top_row);
+    try testing.expectEqual(anchor_id, f.view.scroll_anchor.item_id);
+    try testing.expectEqual(anchor_offset, f.view.scroll_anchor.line_offset);
+
+    // Negative case: if anchored item fell off the top of the `.auto` tail, clamp cleanly to row 0.
+    saved.exchange(&f.view);
+    f.view.reset();
+    saved.exchange(&f.view);
+    f.view.restore_scroll_anchor();
+
+    try f.load(try make_msgs(arena, old_top_row + 5, 60));
+    _ = try f.frame();
+    _ = try f.frame();
+    try testing.expectEqual(@as(u32, 0), f.view.last_first);
+}
