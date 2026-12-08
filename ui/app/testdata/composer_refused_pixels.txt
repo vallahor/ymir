@@ -1,8 +1,8 @@
 frame pixel 900x300
 rectangle 0,0 900x300 color=tab_bar radius=none tag=app
 rectangle 2,2 896x30 color=title_bar radius=none tag=title
-scissor_start 378.5,5 122x24
-text 382.5,9 112x16 role=ui color=strong "Fix the parser"
+scissor_start 380.5,5 122x24
+text 384.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
 text 506.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 849,5 46x24 color=surface radius=group tag=panel_pair
@@ -11,11 +11,11 @@ text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x266
 rectangle 2,34 256x264 color=surface radius=card
-rectangle 14,46 130x32 color=title_bar radius=round tag=side_search
+rectangle 14,46 160x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 48,54 48x16 role=ui color=muted "Search"
-text 155,55 14x14 role=ui color=muted "◉" icon=eye
-text 189,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 179,55 14x14 role=ui color=muted "◉" icon=eye
+text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x170
 rectangle 10,84 240x66 color=background radius=card
@@ -31,15 +31,15 @@ text 58,123 112x16 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
 text 210,124 28x14 role=small color=faint "idle"
 scissor_end 0,0 0x0
-text 19,269 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 227,269 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+text 13,269 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 233,269 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x32 color=tab_bar radius=none tag=center_tabs
 rectangle 260,34 48x30 color=tab_active radius=round tag=main_tab
 text 270,41.5 28x14 role=small color=text "Main"
 rectangle 260,63 48x1 color=accent radius=none tag=active_tab_line
-text 316,41.5 14x14 role=ui color=muted "+" icon=plus
+text 314,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x234 color=background radius=card
 text 491,106 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 280,148 572x16

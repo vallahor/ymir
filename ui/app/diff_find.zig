@@ -299,7 +299,6 @@ fn draw_bar(
     var closed = false;
     for (buttons, 0..) |button, i| {
         const clicked = try ymui.IconButton.button(ctx, @src(), button.icon, .{
-            .size = .medium,
             .key = .{ .number = i },
             .tag = button.tag,
             .tooltip_text = button.tip,

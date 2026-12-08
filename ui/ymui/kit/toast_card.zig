@@ -48,7 +48,7 @@ pub fn action(ctx: *const Context, name: []const u8, label: []const u8) Element 
 
 /// The close button of a card.
 pub fn close(ctx: *const Context, name: []const u8) Element {
-    if (ctx.metrics.unit == .cell) return IconButton.new(name, .close).size(.md).tag(name);
+    if (ctx.metrics.unit == .cell) return IconButton.new(name, .close).tag(name);
     return pixel_button(name).accessible_label("Close").w(.{ .fixed = ctx.metrics.line })
         .text_color(.faint).hover(.{ .text = .text }).child(close_glyph());
 }

@@ -352,7 +352,6 @@ pub fn draw(
             .child(div().flex_col().w(.grow).overflow_x_hidden().child(title_text)));
         defer head.end(ctx);
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
-            .size = .medium,
             .tag = "quit_close",
             .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",

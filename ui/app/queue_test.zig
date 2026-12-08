@@ -1527,7 +1527,7 @@ test "queue bubble: action row draws only the reference Send now, Edit and Remov
         try t.expect(send.x + send.width < edit.x);
         try t.expect(edit.x + edit.width < remove.x);
         try t.expectApproxEqAbs(list.x + list.width, remove.x + remove.width, 0.5);
-        try t.expectEqual(send.height, edit.height);
+        try t.expectEqual(ymui.IconButton.side_of(&s.ctx.metrics, .default), edit.height);
         try t.expectEqual(edit.height, remove.height);
         // Only the Remove button draws an X inside the queue list at rest.
         var closes: [8]Recorded = undefined;

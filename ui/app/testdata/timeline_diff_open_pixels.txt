@@ -1,8 +1,8 @@
 frame pixel 800x800
 rectangle 0,0 800x800 color=tab_bar radius=none tag=app
 rectangle 2,2 796x30 color=title_bar radius=none tag=title
-scissor_start 340.5,5 98x24
-text 344.5,9 88x16 role=ui color=strong "New session"
+scissor_start 342.5,5 98x24
+text 346.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
 text 444.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
@@ -11,11 +11,12 @@ text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x766
 rectangle 2,34 160x764 color=surface radius=card
-rectangle 14,46 42x32 color=title_bar radius=round tag=side_search
+rectangle 14,46 64x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
-text 67,55 14x14 role=ui color=muted "◉" icon=eye
-text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 135,55 14x14 role=ui color=muted "✎" icon=square_pen
+text 48,54 16x16 role=ui color=muted "S…"
+text 83,55 14x14 role=ui color=muted "◉" icon=eye
+text 105,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 127,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 144x670
 rectangle 10,84 144x126 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
@@ -37,14 +38,14 @@ scissor_start 58,183 84x16
 text 58,183 80x16 role=medium color=text "Write the…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 19,769 14x14 role=ui color=muted "⚙" icon=oct_gear
-text 131,769 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+text 13,769 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 137,769 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
 scissor_end 0,0 0x0
 scissor_start 164,32 634x766
 rectangle 164,32 634x32 color=tab_bar radius=none tag=center_tabs
 rectangle 164,34 48x30 color=tab_active radius=round tag=main_tab
 text 174,41.5 28x14 role=small color=text "Main"
-text 220,41.5 14x14 role=ui color=muted "+" icon=plus
+text 218,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x734 color=background radius=card
 scissor_start 188,80 586x590
 rectangle 660,80 114x37.5 color=title_bar radius=bubble tag=user_bubble

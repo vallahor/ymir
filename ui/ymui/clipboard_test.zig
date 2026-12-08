@@ -6,6 +6,7 @@ const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
 const Clipboard = @import("kit/clipboard.zig");
+const IconButton = @import("kit/icon_button.zig");
 const renderer = @import("renderer.zig");
 
 const Screen = struct {
@@ -32,7 +33,7 @@ test "ymui clipboard: click, Enter and Space copy; check feedback expires and re
         _ = try view.settle(ctx, Screen{});
         const id = ctx.find_tag("copy").?;
         const box = ctx.box_of(id).?;
-        try std.testing.expectEqual(frame_metrics.control_height(.compact), box.width);
+        try std.testing.expectEqual(IconButton.side_of(&frame_metrics, .default), box.width);
         try std.testing.expectEqual(box.width, box.height);
         try view.click_tag(ctx, "copy");
         view.clock_ms = 100;

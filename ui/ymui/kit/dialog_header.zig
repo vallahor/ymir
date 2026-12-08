@@ -35,7 +35,7 @@ pub fn new(title: []const u8, look: Look) Element {
 
 /// The close button of the row, as an element with its own listener.
 pub fn close(name: []const u8) Element {
-    return IconButton.new(name, .close).size(.medium).tooltip(CLOSE_TOOLTIP)
+    return IconButton.new(name, .close).tooltip(CLOSE_TOOLTIP)
         .accessible_label(CLOSE_LABEL);
 }
 
@@ -50,7 +50,6 @@ pub fn show(ctx: *Context, comptime src: SourceLocation, title: []const u8, look
     const row = try elements.open(ctx).begin_and_close(ctx, new(title, look).at(src));
     defer row.end(ctx);
     return IconButton.button(ctx, @src(), .close, .{
-        .size = .medium,
         .tag = look.close_tag,
         .tooltip_text = CLOSE_TOOLTIP,
         .accessible_label = CLOSE_LABEL,

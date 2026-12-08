@@ -1,6 +1,6 @@
 //! IconButton: a square button with one icon, an optional tooltip and a loading spinner.
-//! `IconButton.new(name, icon)` takes the control sizes (Compact 18 / Default 22 / Medium 28 /
-//! Large 32); `fixed(name, icon, side)` an exact side (a toolbar control); `row(name, icon,
+//! `IconButton.new(name, icon)` takes the icon button sizes (Compact 18 / Default 20 / Medium 24 /
+//! Large 28); `fixed(name, icon, side)` an exact side (a toolbar control); `row(name, icon,
 //! side)` the action of a list row: no fill at rest, the hover fill under the pointer, a faint
 //! icon that turns to text on hover and to the success color while selected; `action(name,
 //! icon, side)` a round action shown on a row under the pointer: a muted icon at rest, a strong
@@ -28,6 +28,25 @@ const Id = id_file.Id;
 const Key = id_file.Key;
 const SourceLocation = std.lang.SourceLocation;
 const Window = elements.Window;
+
+/// Default logical pixel side of a square icon button at UI scale 1 (`metrics.line == 20`),
+/// matching the diff toolbar stacked/split segment.
+pub const DEFAULT_SIDE: f32 = 20;
+
+/// The side of a control-shaped icon button for `size` in the frame's unit.
+/// Follows `metrics.line` (the UI scale) in pixels and stays one line in cells.
+pub fn side_of(frame_metrics: *const metrics.Metrics, size: metrics.ControlSize) f32 {
+    const pixels_at_line_20: f32 = switch (size) {
+        .compact => 18,
+        .default => DEFAULT_SIDE,
+        .medium => 24,
+        .large => 28,
+    };
+    return switch (frame_metrics.unit) {
+        .cell => frame_metrics.line,
+        .pixel => pixels_at_line_20 * frame_metrics.line / 20,
+    };
+}
 
 /// The box of the button.
 pub const Shape = enum(u8) {
@@ -217,10 +236,10 @@ pub fn draw(
             const states = hit.states(options.on, disabled_look);
             const style_id = options.variant.style();
             resolved = try element.resolve_hover(ctx, @src(), id, style_id, states);
-            const height = ctx.metrics.control_height(options.size);
+            const side = side_of(&ctx.metrics, options.size);
             if (box.accessible_label.len == 0) box.accessible_label = @tagName(icon);
-            box.width = if (pixel) .{ .fixed = height } else .fit;
-            box.height = if (pixel) .{ .fixed = height } else .fit;
+            box.width = if (pixel) .{ .fixed = side } else .fit;
+            box.height = if (pixel) .{ .fixed = side } else .fit;
             box.padding = if (pixel) .none else .xs;
             box.gap = .xs;
             box.overlay_border = true;

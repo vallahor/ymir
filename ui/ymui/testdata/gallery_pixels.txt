@@ -1,8 +1,8 @@
 frame pixel 720x560
 rectangle 0,0 720x560 color=background radius=none tag=gallery
 text 24,34 70x20 role=h2 color=text "Gallery"
-text 637,37 14x14 role=ui color=muted "≡" icon=menu
-text 675,37 14x14 role=ui color=muted "×" icon=close
+text 643,37 14x14 role=ui color=muted "≡" icon=menu
+text 677,37 14x14 role=ui color=muted "×" icon=close
 text 24,88 64x16 role=bold color=strong "Controls"
 border 24,108 672x1 color=border kind=thin radius=none width=0,0,1,0
 rectangle 24,122 56x28 color=input radius=round tag=save
@@ -12,7 +12,7 @@ text 102,128 48x16 role=ui color=text "Cancel"
 rectangle 172,122 48x28 color=input radius=round tag=off
 text 184,128 24x16 role=ui color=faint "Off"
 border 172,122 48x28 color=border kind=thin radius=round width=1,1,1,1 tag=off
-text 237,129 14x14 role=ui color=muted "+" icon=plus
+text 235,129 14x14 role=ui color=muted "+" icon=plus
 rectangle 24,168 36x20 color=accent radius=bubble
 rectangle 42,170 16x16 color=strong radius=card
 text 68,170 80x16 role=ui color=text "Wrap lines"

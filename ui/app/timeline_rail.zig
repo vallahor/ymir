@@ -33,7 +33,7 @@ const HIT_OPEN: f32 = 352;
 /// Narrower pointer area: no previous / next turn buttons (app_rail.odin:20).
 const NAV_REACH: f32 = 14;
 /// Side of the previous / next turn chevron buttons (app_rail.odin:21).
-const NAV: f32 = 20;
+const NAV: f32 = ymui.IconButton.DEFAULT_SIDE;
 /// The card's left edge, from the strip box's.
 const CARD_X: f32 = 32;
 const CARD_W: f32 = 320;

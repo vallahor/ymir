@@ -166,7 +166,6 @@ fn header(
     var result: Result = .{};
     if (options.retryable and options.state == .failed) {
         result.retried = try IconButton.button(ctx, @src(), .refresh, .{
-            .size = .medium,
             .tag = "attachment_retry",
             .accessible_label = "Retry attachment",
             .disabled = options.disabled,
@@ -189,7 +188,6 @@ fn remove_action(ctx: *context.Context, options: AttachmentOptions) context.Erro
         });
     }
     return IconButton.button(ctx, @src(), .close, .{
-        .size = .medium,
         .tag = "attachment_remove",
         .accessible_label = "Remove attachment",
         .align_x = if (upload_rows(options) or media_card(options) or failed_card(options))

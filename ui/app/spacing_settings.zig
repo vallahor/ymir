@@ -109,7 +109,6 @@ fn number_row(
     if (row.reset) value.* = range.default;
     const less = if (range.interface_font)
         try ymui.IconButton.button(ctx, @src(), .chevron_down, .{
-            .size = .medium,
             .accessible_label = "Decrease interface font size",
             .tooltip_text = "Decrease interface font size",
             .tag = "interface_font_less",
@@ -132,7 +131,6 @@ fn number_row(
     }
     const more = if (range.interface_font)
         try ymui.IconButton.button(ctx, @src(), .chevron_up, .{
-            .size = .medium,
             .accessible_label = "Increase interface font size",
             .tooltip_text = "Increase interface font size",
             .tag = "interface_font_more",

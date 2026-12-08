@@ -245,6 +245,39 @@ test "kit: IconButton action is muted at rest, strong on a hover fill, and fires
     try expect(line_has(&t, "color=faint", "icon=oct_folder"));
 }
 
+test "kit: IconButton default side is 20 px in pixels and 1 cell in cells" {
+    try expect_equal(@as(f32, 20), IconButton.DEFAULT_SIDE);
+    const DefaultScreen = struct {
+        pub fn render(_: *@This(), _: *elements.Window, _: *elements.Cx(@This())) elements.Element {
+            return div().p(.sm).child(IconButton.new("default_ib", .refresh).tag("default_ib"));
+        }
+    };
+    // Pixel mode: 20x20 square.
+    {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, PIXELS);
+        defer t.deinit();
+        var view: DefaultScreen = .{};
+        _ = try t.settle(ctx, elements.Root(DefaultScreen){ .view = &view });
+        const box = try box_of(ctx, "default_ib");
+        try expect_equal(IconButton.DEFAULT_SIDE, box.width);
+        try expect_equal(IconButton.DEFAULT_SIDE, box.height);
+    }
+    // Cell mode: 1x1 cell preserved.
+    {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, CELLS);
+        defer t.deinit();
+        var view: DefaultScreen = .{};
+        _ = try t.settle(ctx, elements.Root(DefaultScreen){ .view = &view });
+        const box = try box_of(ctx, "default_ib");
+        try expect_equal(@as(f32, 1), box.width);
+        try expect_equal(@as(f32, 1), box.height);
+    }
+}
+
 // no reference test: git grep a0301b53d -- src/ has no element FoldSummary; a folded project
 // header of src/gui/app_sidebar.odin shows a status dot and its session count.
 test "kit: FoldSummary shows the dot only for a color and the count only above 0" {

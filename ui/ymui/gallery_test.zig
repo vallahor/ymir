@@ -52,7 +52,7 @@ test "ymui gallery: both text button hit boxes contain the full horizontal inset
         const Target = struct { []const u8, f32, f32, f32, f32 };
         const controls = [_]Target{
             .{ "save", 24, 122, 56, 28 },  .{ "cancel", 90, 122, 72, 28 },
-            .{ "off", 172, 122, 48, 28 },  .{ "add", 230, 122, 28, 28 },
+            .{ "off", 172, 122, 48, 28 },  .{ "add", 230, 124, 24, 24 },
             .{ "wrap", 24, 168, 124, 20 }, .{ "compact", 158, 171, 69, 14 },
             .{ "mode", 24, 202, 160, 28 },
         };

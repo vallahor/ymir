@@ -91,7 +91,7 @@ const TitleBar = struct {
         }
         if (bar.restore_shown) {
             const restore = if (bar.sizes.narrow)
-                ymui.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON).size(.md)
+                ymui.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON)
                     .tooltip_with("Restore defaults", .{ .side = .below })
             else
                 ymui.components.Button.new("settings_restore").label("Restore defaults");
