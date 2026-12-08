@@ -3186,3 +3186,105 @@ test "link: an opened folder keeps the worker rows of the left session" {
     try testing.expectEqual(2, app.worker_rows(row).count);
     try testing.expectEqual(0, app.worker_counts(row).more);
 }
+
+test "link: load_project_draft starts async model/list with full timeout and applies on read" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "draft-async", .timeout_ms = 30_000 });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"settings/read");
+    client.served.insert(.@"model/list");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"settings\":[" ++
+            "{\"key\":\"model\",\"value\":\"antigravity/gemini-4-neon-high\"," ++
+            "\"scope\":\"global\"}]}}\n",
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    // Simulate HostConnection.activate's short 5 s attach deadline: load_project_draft must
+    // not block on model/list or give the async catalog the short attach deadline.
+    client.deadline = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
+    client.deadline = client.deadline.?.toDeadline(io);
+    defer client.deadline = null;
+
+    try link.load_project_draft(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expect(client.catalog_id != null);
+    const wait_ms = client.catalog_wait_ms() orelse return error.TestUnexpectedResult;
+    try testing.expect(wait_ms > 1_000);
+
+    // Reply arrives later; read_connected installs the catalog without timing out.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[" ++
+            "{\"provider\":\"antigravity\",\"id\":\"gemini-4-neon-high\"," ++
+            "\"name\":\"Gemini 4 Neon (High)\",\"context_window\":1000000}]}}\n",
+    );
+    client.deadline = null;
+    try testing.expect(try link.read_connected(&app, &client, arena, .{ .id = "p_1" }));
+    try testing.expect(client.catalog_id == null);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings("Gemini 4 Neon (High)", app.status.model_chip_name());
+}
+
+test "link: palette_load reuses an in-flight project model/list without sending a duplicate" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "draft-dedup", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"settings/read");
+    client.served.insert(.@"model/list");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"settings\":[" ++
+            "{\"key\":\"model\",\"value\":\"fake/one\",\"scope\":\"global\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[" ++
+            "{\"provider\":\"fake\",\"id\":\"one\"," ++
+            "\"name\":\"Fake One\",\"context_window\":200000}]}}\n",
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.load_project_draft(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(client.catalog_id != null);
+
+    // Palette opens while the project catalog is still in flight: waits for id 2, sends no id 3.
+    app.intent = .palette_load;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(client.catalog_id == null);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings("Fake One", app.status.model_chip_name());
+
+    var req_buf: [2048]u8 = undefined;
+    var reader = peer.reader(io, &req_buf);
+    const req1 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req2 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"settings/read\"") != null);
+    try testing.expect(std.mem.find(u8, req2, "\"method\":\"model/list\"") != null);
+    try testing.expectEqual(@as(i64, 3), client.next_id);
+}
