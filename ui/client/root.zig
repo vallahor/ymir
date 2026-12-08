@@ -7,6 +7,7 @@ const std = @import("std");
 pub const diff = @import("diff.zig");
 pub const time = @import("time.zig");
 pub const provider_usage = @import("provider_usage.zig");
+pub const usage_format = @import("usage_format.zig");
 pub const wire = @import("wire.zig");
 pub const client = @import("client.zig");
 pub const discover = @import("discover.zig");
@@ -21,4 +22,5 @@ pub const Message = client.Message;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("client_test.zig");
+    _ = @import("usage_wire_test.zig");
 }

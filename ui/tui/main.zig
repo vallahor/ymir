@@ -37,6 +37,7 @@ const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
 
 const USAGE = "usage: ymir-tui [FOLDER]\n" ++
     "       ymir-tui (--inspect-events | --gallery | --bench | -p PROMPT ...)\n" ++
+    "       ymir-tui usage [--scope S] [--window W] [--provider NAME] [--group G] [--json]\n" ++
     "FOLDER: the project folder; the working folder by default.\n";
 const READ_BYTES_MAX = 4096;
 /// The working folder and the server binary's path.
@@ -49,6 +50,7 @@ const BENCH_ROWS = 60;
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
+    if (tui.usage_cli.wanted(args[1..])) return tui.usage_cli.main_run(init, args[2..]);
     if (args.len == 1) return app_screen(init, ".");
     if (args.len == 2 and !std.mem.startsWith(u8, args[1], "-")) {
         return app_screen(init, args[1]);

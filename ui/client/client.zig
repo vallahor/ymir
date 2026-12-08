@@ -157,6 +157,9 @@ fn served_of(names: []const []const u8) std.EnumSet(wire.Method) {
         legacy.remove(usage.METHOD);
         legacy.remove(.@"x-ymir/session/trash");
         legacy.remove(.@"x-ymir/session/untrash");
+        legacy.remove(.@"x-ymir/usage.summary");
+        legacy.remove(.@"x-ymir/usage.price_override");
+        legacy.remove(.@"x-ymir/usage.price_refresh");
         return legacy;
     }
     var served: std.EnumSet(wire.Method) = .initOne(.initialize);
@@ -419,6 +422,33 @@ pub const Client = struct {
             return client.decode_reply(arena, method, line);
         }
         return error.Backlog;
+    }
+
+    /// Token and cost totals, daily points, breakdown rows and provider limits.
+    pub fn usage_summary(
+        client: *Client,
+        arena: Allocator,
+        params: wire.XUsageSummaryParams,
+    ) Error!wire.XUsageSummaryResult {
+        return client.call(arena, .@"x-ymir/usage.summary", params);
+    }
+
+    /// Lists, sets or deletes a manual model price.
+    pub fn usage_price_override(
+        client: *Client,
+        arena: Allocator,
+        params: wire.XUsagePriceOverrideParams,
+    ) Error!wire.XUsagePriceOverrideResult {
+        return client.call(arena, .@"x-ymir/usage.price_override", params);
+    }
+
+    /// Fetches the model price lists again.
+    pub fn usage_price_refresh(
+        client: *Client,
+        arena: Allocator,
+        params: wire.XUsagePriceRefreshParams,
+    ) Error!wire.XUsagePriceRefreshResult {
+        return client.call(arena, .@"x-ymir/usage.price_refresh", params);
     }
 
     /// The next event or server request: a line that waited, else the next line read. A

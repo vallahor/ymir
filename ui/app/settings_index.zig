@@ -40,6 +40,7 @@ pub const Page = enum(u8) {
     status_bar,
     github,
     storage,
+    usage,
     advanced,
 
     pub fn title(page: Page) []const u8 {
@@ -61,6 +62,7 @@ pub const Page = enum(u8) {
             .status_bar => "Status bar",
             .github => "GitHub",
             .storage => "Storage",
+            .usage => "Usage",
             .advanced => "Advanced",
         };
     }
@@ -84,6 +86,7 @@ pub const Page = enum(u8) {
             .status_bar => .stacked, // rows_3
             .github => .git_pull_request,
             .storage => .archive,
+            .usage => .timer,
             .advanced => .wrench,
         };
     }
@@ -101,7 +104,7 @@ pub const Page = enum(u8) {
             .voice,
             .context,
             => .agent,
-            .projects, .status_bar, .github, .storage => .workspace,
+            .projects, .status_bar, .github, .storage, .usage => .workspace,
             .advanced => .system,
         };
     }
@@ -440,6 +443,7 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .status_bar, .title = "Status bar", .key = "" },
     .{ .page = .github, .title = "GitHub", .key = "" },
     .{ .page = .storage, .title = "Storage", .key = "" },
+    .{ .page = .usage, .title = "Usage", .key = "" },
     .{ .page = .advanced, .title = "Advanced", .key = "" },
     .{ .page = null, .title = "About", .key = "" },
     .{ .page = .general, .title = "Start at", .key = "row:Start at" },
@@ -468,6 +472,8 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .status_bar, .title = "Default status row", .key = "row:Default status row" },
     .{ .page = .github, .title = "GitHub token", .key = "row:GitHub token" },
     .{ .page = .storage, .title = "Worktrees", .key = "Worktrees" },
+    .{ .page = .usage, .title = "Cost and tokens", .key = "" },
+    .{ .page = .usage, .title = "Manual price overrides", .key = "" },
     .{ .page = null, .title = "ymir", .key = "row:ymir" },
 };
 
@@ -532,7 +538,7 @@ pub fn fuzzy_score(query: []const u8, candidate: []const u8) ?i32 {
 }
 
 // reference: src/gui/app_settings_nav.odin:145
-test "settings index: static index covers all 19 pages and fuzzy search ranks title over page" {
+test "settings index: static index covers all 20 pages and fuzzy search ranks title over page" {
     var out: [STATIC_ENTRIES.len]StaticHit = undefined;
     const hits = search_static("models", &out);
     try std.testing.expect(hits.len >= 2);

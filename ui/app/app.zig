@@ -427,6 +427,7 @@ pub const App = struct {
     subagent_profiles: @import("SubagentProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
+    usage_page: @import("UsagePage.zig") = .{},
     start_worktree: start_view.WorktreePrompt = .{},
     /// Optional fixed timezone offset (seconds) for ask_who / message times;
     /// null with local_time uses local timezone.
@@ -737,6 +738,7 @@ pub const App = struct {
         app.requests.deinit(app.gpa);
         app.plan_popup.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
+        app.usage_page.deinit();
         app.install_skills.deinit(app.gpa);
         state_file.free_list(app.gpa, &app.hidden_projects);
         state_file.free_list(app.gpa, &app.hidden_status);
@@ -6505,6 +6507,7 @@ pub const App = struct {
             &app.sandbox_view,
             &app.code_checks,
             &app.storage_page,
+            &app.usage_page,
             &app.install_skills,
             &app.pulls,
             &app.client_settings,

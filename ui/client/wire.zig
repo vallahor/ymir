@@ -165,6 +165,9 @@ pub const Method = enum {
     @"x-ymir/subagents/limits",
     @"x-ymir/worktree/create",
     @"x-ymir/backlog/list",
+    @"x-ymir/usage.summary",
+    @"x-ymir/usage.price_override",
+    @"x-ymir/usage.price_refresh",
 };
 
 /// The methods the server sends to this client.
@@ -1367,6 +1370,195 @@ pub const PluginsResult = struct {
     value: struct { plugins: []const PluginInfo = &.{} },
 };
 
+/// The records a usage summary reads: all projects, one project, or one session.
+pub const UsageScope = enum { global, project, session };
+
+/// The time window of a usage summary. The wire names start with a digit.
+pub const UsageWindow = enum {
+    h24,
+    d7,
+    d30,
+    d90,
+    all,
+
+    pub fn wire_name(window: UsageWindow) []const u8 {
+        return switch (window) {
+            .h24 => "24h",
+            .d7 => "7d",
+            .d30 => "30d",
+            .d90 => "90d",
+            .all => "all",
+        };
+    }
+
+    /// The window of a wire name, or null for an unknown name.
+    pub fn of_wire_name(name: []const u8) ?UsageWindow {
+        const NAMES = std.StaticStringMap(UsageWindow).initComptime(.{
+            .{ "24h", .h24 },
+            .{ "7d", .d7 },
+            .{ "30d", .d30 },
+            .{ "90d", .d90 },
+            .{ "all", .all },
+        });
+        return NAMES.get(name);
+    }
+
+    pub fn jsonStringify(window: UsageWindow, jws: anytype) !void {
+        try jws.write(window.wire_name());
+    }
+};
+
+/// The key of the breakdown rows of a usage summary.
+pub const UsageGroupBy = enum { model, day, project, session, provider };
+
+/// The params of `x-ymir/usage.summary`. `session` routes the call to a live runner.
+pub const XUsageSummaryParams = struct {
+    session: []const u8,
+    scope: UsageScope = .global,
+    project_id: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    include_subagents: bool = true,
+    window: UsageWindow = .d30,
+    provider: ?[]const u8 = null,
+    group_by: UsageGroupBy = .model,
+    include_summaries: bool = true,
+    tz_offset_min: i32 = 0,
+};
+
+pub const XUsageTokenTotals = struct {
+    input_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
+    cache_write_1h_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    reasoning_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    model_calls: u64 = 0,
+    records: u64 = 0,
+    unpriced_records: u64 = 0,
+    unpriced_tokens: u64 = 0,
+    sessions_count: u64 = 0,
+    projects_count: u64 = 0,
+};
+
+/// Costs in US dollars.
+pub const XUsageCostTotals = struct {
+    total: f64 = 0,
+    input: f64 = 0,
+    cache_read: f64 = 0,
+    cache_write: f64 = 0,
+    output: f64 = 0,
+    other: f64 = 0,
+    cache_savings: f64 = 0,
+    speed_premium: f64 = 0,
+    provider_reported_usd: f64 = 0,
+    estimated_usd: f64 = 0,
+    summary_cost_usd: f64 = 0,
+};
+
+/// One provider on one local day.
+pub const XUsageDailyPoint = struct {
+    day_ymd: []const u8 = "",
+    provider: []const u8 = "",
+    total_tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    cache_savings_usd: f64 = 0,
+    records: u64 = 0,
+};
+
+pub const XUsageBreakdownRow = struct {
+    key: []const u8 = "",
+    label: []const u8 = "",
+    provider: []const u8 = "",
+    totals: XUsageTokenTotals = .{},
+    cost: XUsageCostTotals = .{},
+    records: u64 = 0,
+    sessions_count: u64 = 0,
+};
+
+pub const XUsageLimitWindow = struct {
+    kind: []const u8 = "",
+    label: []const u8 = "",
+    used_fraction: ?f64 = null,
+    resets_at_ms: ?i64 = null,
+    period_ms: ?i64 = null,
+    amount: ?f64 = null,
+    unit: ?[]const u8 = null,
+};
+
+pub const XUsageLimit = struct {
+    provider: []const u8 = "",
+    state: []const u8 = "",
+    updated_at_ms: ?i64 = null,
+    windows: []const XUsageLimitWindow = &.{},
+    @"error": ?[]const u8 = null,
+    failure: ?[]const u8 = null,
+    retry_in_ms: ?u32 = null,
+};
+
+/// The reply of `x-ymir/usage.summary`.
+pub const XUsageSummaryResult = struct {
+    totals: XUsageTokenTotals = .{},
+    cost: XUsageCostTotals = .{},
+    daily: []const XUsageDailyPoint = &.{},
+    rows: []const XUsageBreakdownRow = &.{},
+    providers: []const []const u8 = &.{},
+    unlisted_models: []const []const u8 = &.{},
+    limits: []const XUsageLimit = &.{},
+};
+
+pub const XPriceOverrideAction = enum { list, set, delete };
+
+/// The params of `x-ymir/usage.price_override`. Rates are US dollars per million tokens.
+pub const XUsagePriceOverrideParams = struct {
+    session: []const u8,
+    action: XPriceOverrideAction,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    input: ?f64 = null,
+    output: ?f64 = null,
+    cache_read: ?f64 = null,
+    cache_write: ?f64 = null,
+    cache_write_1h: ?f64 = null,
+};
+
+/// One manual price. `snapshot` holds the rates as JSON (`{"rates":{...}}`).
+pub const XPriceOverrideRow = struct {
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    currency: []const u8 = "",
+    unit: []const u8 = "",
+    fetched_at: i64 = 0,
+    snapshot: Value = .null,
+};
+
+/// The reply of `x-ymir/usage.price_override`.
+pub const XUsagePriceOverrideResult = struct {
+    action: XPriceOverrideAction = .list,
+    overrides: []const XPriceOverrideRow = &.{},
+    deleted: bool = false,
+};
+
+/// The params of `x-ymir/usage.price_refresh`.
+pub const XUsagePriceRefreshParams = struct {
+    session: []const u8,
+    force: bool = false,
+};
+
+pub const XPriceSourceRefresh = struct {
+    source_url: []const u8 = "",
+    rows_written: u32 = 0,
+    failure: ?[]const u8 = null,
+};
+
+/// The reply of `x-ymir/usage.price_refresh`.
+pub const XUsagePriceRefreshResult = struct {
+    skipped: bool = false,
+    any_ok: bool = false,
+    primary: ?XPriceSourceRefresh = null,
+    secondary: ?XPriceSourceRefresh = null,
+};
+
 /// The params type of a method.
 pub fn Params(comptime method: Method) type {
     return switch (method) {
@@ -1435,6 +1627,9 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/subagents/cleanup" => XSubagentCleanupParams,
         .@"x-ymir/subagents/limits" => XSubagentLimitsParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
+        .@"x-ymir/usage.summary" => XUsageSummaryParams,
+        .@"x-ymir/usage.price_override" => XUsagePriceOverrideParams,
+        .@"x-ymir/usage.price_refresh" => XUsagePriceRefreshParams,
     };
 }
 
@@ -1502,6 +1697,9 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/subagents/cleanup" => XSubagentCleanupResult,
         .@"x-ymir/subagents/limits" => Empty,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
+        .@"x-ymir/usage.summary" => XUsageSummaryResult,
+        .@"x-ymir/usage.price_override" => XUsagePriceOverrideResult,
+        .@"x-ymir/usage.price_refresh" => XUsagePriceRefreshResult,
     };
 }
 
