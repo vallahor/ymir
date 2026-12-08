@@ -404,7 +404,7 @@ test "palette paint: search opens under the tabs and close and session rows rece
         const close = try box(ctx, "palette_close");
         try std.testing.expectEqual(72, palette.y);
         try std.testing.expectEqual(560, palette.width);
-        try std.testing.expectEqual(28, close.height);
+        try std.testing.expectEqual(20, close.height);
         const selected = try box(ctx, "palette_selected");
         try std.testing.expectEqual(28, selected.height);
         try std.testing.expectEqual(4, selected.x - palette.x);
