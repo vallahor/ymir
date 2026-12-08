@@ -7412,10 +7412,11 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const context = context_of(ev, f);
     const raw = try facts_path(ev, args, STAT_USAGE, false);
     const io = context.io orelse return eval.throw(ev, "stat: no file access in this run");
-    const resolved = try facts_resolved(ev, context, "read", raw);
+    const checked = try facts_resolved(ev, context, "read", raw);
+    const target = try stat_target(ev, context, io, raw, checked);
     const out = try new_table(ev);
     try put_text(ev, out, "path", raw);
-    const info = std.Io.Dir.cwd().statFile(io, resolved, .{ .follow_symlinks = false }) catch |e|
+    const info = std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false }) catch |e|
         switch (e) {
             error.FileNotFound, error.NotDir => {
                 try put(ev, out, "exists", bool_value(false));
@@ -7444,6 +7445,33 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const line = try ev.arena.print("{s}: {s}, {d} bytes", .{ raw, kind, info.size });
     try put_text(ev, out, "text", line);
     return lib.ret1(ev, text_result(ev, out));
+}
+
+/// The path `stat` looks at for `raw` after the read check gave `checked` (which follows links):
+/// the real folder of its parent with its last name, so a link at the end is not followed. A
+/// root, `.`, `..` or a trailing slash names a folder: `checked`. A missing parent: `checked`,
+/// which is missing too.
+fn stat_target(
+    ev: *Eval,
+    context: *const Context,
+    io: std.Io,
+    raw: []const u8,
+    checked: []const u8,
+) LuaFailure![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n\x0b\x0c");
+    if (trimmed.len == 0 or std.fs.path.isSep(trimmed[trimmed.len - 1])) return checked;
+    const lexical = try platform_paths.tool_path(ev.arena, context.root, context.home_env, raw);
+    const parent = std.fs.path.dirname(lexical) orelse return checked;
+    const leaf = std.fs.path.basename(lexical);
+    // `.` and `..` resolve away: the last name given is not the last name of the path.
+    const last = std.fs.path.basename(trimmed);
+    if (leaf.len == 0 or !std.mem.eql(u8, last, leaf)) return checked;
+    const real_parent = std.Io.Dir.realPathFileAbsoluteAlloc(io, parent, ev.arena) catch |e|
+        switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return checked,
+        };
+    return std.fs.path.join(ev.arena, &.{ real_parent, leaf });
 }
 
 /// disk_free{path?}: {path, free_bytes, total_bytes, text} of the volume of `path` (the
@@ -7483,9 +7511,11 @@ fn volume_of(path: []const u8) ?Volume {
     var facts: VolumeFacts = undefined;
     if (statvfs(buffer[0..path.len :0], &facts) != 0) return null;
     const max = std.math.maxInt(u64);
+    // Some virtual file systems give no fragment size: the block size counts then.
+    const unit: u64 = if (facts.frsize != 0) facts.frsize else facts.bsize;
     return .{
-        .free = std.math.mul(u64, facts.bavail, facts.frsize) catch max,
-        .total = std.math.mul(u64, facts.blocks, facts.frsize) catch max,
+        .free = std.math.mul(u64, facts.bavail, unit) catch max,
+        .total = std.math.mul(u64, facts.blocks, unit) catch max,
     };
 }
 

@@ -122,7 +122,7 @@ pub fn maybe_json(input: []const u8) bool {
 }
 
 /// The brackets of `input` outside its strings nest at most DEPTH_MAX deep.
-fn depth_within(input: []const u8) bool {
+pub fn depth_within(input: []const u8) bool {
     var depth: usize = 0;
     var in_string = false;
     var escaped = false;

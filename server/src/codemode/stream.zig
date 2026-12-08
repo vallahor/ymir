@@ -860,17 +860,40 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     }
     // Only this thread writes `code`, in the capacity reserved at the start: it never moves.
     stream.code.appendSliceAssumeCapacity(stream.pending.items);
-    if (stream.decoder.state == .done) return;
+    // After the code, more members (`params`) may follow: the rest waits for `join`.
+    switch (stream.decoder.state) {
+        .done, .tail => return,
+        else => {},
+    }
     const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
     // A resume call waits for its whole arguments: none of it runs here (the call runs
-    // whole at its end).
-    const waits = resume_module.is_resume(stream.code.items);
+    // whole at its end). A script that names `params` waits too: they come after the code.
+    const waits = resume_module.is_resume(stream.code.items) or names_params(stream.code.items);
     const end: u32 = if (waits) stream.published else @intCast(line_end);
     const io = stream.io;
     stream.mutex.lockUncancelable(io);
     defer stream.mutex.unlock(io);
     if (end > stream.published) stream.published = end;
     stream.changed.broadcast(io);
+}
+
+/// The script names `params` as a whole name (a string that holds it counts too): its run needs
+/// the call's `params`, which come after the code.
+pub fn names_params(code: []const u8) bool {
+    const word = "params";
+    var from: usize = 0;
+    while (std.mem.findPos(u8, code, from, word)) |at| {
+        const end = at + word.len;
+        const starts = at == 0 or !is_name_byte(code[at - 1]);
+        const ends = end == code.len or !is_name_byte(code[end]);
+        if (starts and ends) return true;
+        from = end;
+    }
+    return false;
+}
+
+fn is_name_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 /// Starts literal reads up to the latest complete line, if this delta added one.

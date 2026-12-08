@@ -108,6 +108,11 @@ pub const SCHEMA =
 
 /// The text of a call whose arguments are not `{code}` (with an optional `language` of "lua").
 pub const ARGS_ERROR = "codemode takes one argument: code, the Lua source as a string";
+/// The text of a call whose arguments (its `params`) nest deeper than trim.DEPTH_MAX.
+pub const PARAMS_TOO_DEEP = std.fmt.comptimePrint(
+    "codemode params nest too deep: at most {d} levels",
+    .{trim.DEPTH_MAX},
+);
 
 /// The script languages of a call: Lua only.
 const Language = enum { lua };
@@ -309,6 +314,8 @@ const StreamArgs = struct {
     params: ?std.json.Value = null,
 
     fn decode(arena: Allocator, json: []const u8) ArgsDecodeError!StreamArgs {
+        // A deep `params` could exhaust the parser's stack.
+        if (!trim.depth_within(json)) return error.SyntaxError;
         return std.json.parseFromSliceLeaky(StreamArgs, arena, json, .{
             .ignore_unknown_fields = true,
         });
@@ -323,7 +330,11 @@ const Args = struct {
 
     fn decode(arena: Allocator, json: []const u8, source: ArgsSource) ArgsDecodeError!Args {
         return switch (source) {
-            .direct => std.json.parseFromSliceLeaky(Args, arena, json, .{}),
+            .direct => direct: {
+                // A deep `params` could exhaust the parser's stack.
+                if (!trim.depth_within(json)) return error.SyntaxError;
+                break :direct std.json.parseFromSliceLeaky(Args, arena, json, .{});
+            },
             .streamed => streamed: {
                 const s = try StreamArgs.decode(arena, json);
                 break :streamed .{ .code = s.code, .params = s.params };
@@ -359,7 +370,8 @@ fn settle_stream(
         if (s.config.mode == .on) {
             const args = StreamArgs.decode(arena, call.args_json) catch null;
             const same = if (args) |parsed|
-                !resume_module.is_resume(parsed.code) and s.matches(parsed.code)
+                !resume_module.is_resume(parsed.code) and s.matches(parsed.code) and
+                    !waits_params(parsed.params != null, parsed.code)
             else
                 false;
             admit_owner(slot, call, same, stop);
@@ -666,10 +678,15 @@ fn run_script(
                     if (cut) |result| return tool.stream_result(arena, call, s, result);
                 }
             }
-            return .{ .text = ARGS_ERROR, .is_error = true };
+            const deep = !trim.depth_within(call.args_json);
+            return .{ .text = if (deep) PARAMS_TOO_DEEP else ARGS_ERROR, .is_error = true };
         },
     };
-    const brake_key = loop_brake.canonical_key(args.code);
+    const params = args.params_json(arena) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    };
+    const brake_key = brake_key_of(args.code, params);
     const braked = tool.brake_refusal(arena, brake_key) catch return .{
         .text = OUT_OF_MEMORY,
         .is_error = true,
@@ -693,8 +710,9 @@ fn run_script(
         // `on` mode: the statements ran while the arguments streamed; take that run.
         if (s.config.mode == .on) {
             // A different final script must not admit the streamed script's owner calls. The
-            // streamed run had no `params`: a call with params runs whole.
-            const whole = resume_module.is_resume(args.code) or args.params != null;
+            // streamed run has no `params`: a script that names them runs whole.
+            const whole = resume_module.is_resume(args.code) or
+                waits_params(args.params != null, args.code);
             const source = if (whole) null else args.code;
             admit_owner(slot, call, if (source) |code| s.matches(code) else false, stop);
             const done = s.finish(arena, source, stop) catch return .{
@@ -726,10 +744,6 @@ fn run_script(
         .call_id = call.id,
         .stop = stop,
         .approval = call.approval,
-    };
-    const params = args.params_json(arena) catch return .{
-        .text = OUT_OF_MEMORY,
-        .is_error = true,
     };
     const started = std.Io.Timestamp.now(tool.io, .awake);
     const result = codemode.run(tool.gpa, arena, catalog, args.code, .{
@@ -768,6 +782,20 @@ fn run_script(
         result,
         started.untilNow(tool.io, .awake).toMilliseconds(),
     ) catch .{ .text = OUT_OF_MEMORY, .is_error = true };
+}
+
+/// The loop brake key of a call: its canonical script, and its `params` JSON when it has one, so
+/// the same script with other params is another call.
+fn brake_key_of(code: []const u8, params: []const u8) u64 {
+    const key = loop_brake.canonical_key(code);
+    if (params.len == 0) return key;
+    return std.hash.Wyhash.hash(key, params);
+}
+
+/// A call with `params` whose script names them: its streamed run (which has no params) must
+/// not run it; the call runs whole at its end.
+fn waits_params(has_params: bool, code: []const u8) bool {
+    return has_params and Stream.names_params(code);
 }
 
 /// The refusal of a script that the session's loop brake stops (loop_brake.zig); null: the
@@ -914,19 +942,25 @@ pub fn fit_shown(
     return .{ .text = try cap.cap_text(arena, text, spill_path), .complete = false };
 }
 
-/// A result text with the shaping of a script's result: within the tool limit it stays as it
-/// is; over it, `fit_shown` fits it (`spill_path` names the whole text, "" none). Standalone
-/// tool results use it too (agent/tools.zig).
-pub fn shape_text(
+/// A standalone tool's result text over the tool limit, fit as a script's JSON result is: a
+/// valid envelope of whole items, or the whole compact JSON, with its secrets masked
+/// (`spill_path` names the whole text, "" none). Null: the text fits, or it is no JSON that
+/// fits; the tool's own cut stays (agent/tools.zig).
+pub fn shape_json(
     arena: Allocator,
     text: []const u8,
     secrets: ?*secret_mask.Known,
     spill_path: []const u8,
-) Allocator.Error!Shown {
-    if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) {
-        return .{ .text = text, .complete = true };
-    }
-    return fit_shown(arena, text, secrets, spill_path);
+) Allocator.Error!?[]const u8 {
+    if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) return null;
+    if (!trim.maybe_json(text)) return null;
+    const masked = try secret_mask.mask_json(arena, text, secrets);
+    const budget: trim.Budget = .{ .bytes = cap.CAP, .lines = cap.OUT_LINES };
+    const trimmed = try trim.fit_json(arena, masked.text, budget, spill_path) orelse return null;
+    return switch (trimmed) {
+        .whole => |whole| if (cap.over(.of_text(whole), cap.CAP, cap.OUT_LINES)) null else whole,
+        .cut => |cut| cut.json,
+    };
 }
 
 /// Writes `text` to `<log_dir>/<call id>-<hex>.txt`. The path, in `arena`; "" when there is

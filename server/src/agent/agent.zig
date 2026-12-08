@@ -4257,6 +4257,7 @@ fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_mo
     var status: ToolStatus = .{ .native = native, .call_id = call.id };
     nested.status = .{ .context = &status, .publish = ToolStatus.publish };
     if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
+    nested.secrets = native.config.secrets;
     return native.tools.run(arena, nested, &native.stop);
 }
 

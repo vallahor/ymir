@@ -870,6 +870,67 @@ test "codemode params: the call's params JSON is the Lua global params before th
     try testing.expectEqualStrings("nil", none.text);
 }
 
+test "codemode params: params nested past the depth limit are refused before a parse" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+        .mode = .off,
+    };
+    defer tool.deinit();
+    const depth = 50_000;
+    var args: std.ArrayList(u8) = .empty;
+    try args.appendSlice(arena, "{\"code\":\"text('x')\",\"params\":");
+    try args.appendNTimes(arena, '[', depth);
+    try args.appendNTimes(arena, ']', depth);
+    try args.append(arena, '}');
+    const result = tool.tools().run(arena, codemode_call("d1", args.items), &stop);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings(AgentTool.PARAMS_TOO_DEEP, result.text);
+    try testing.expectEqual(@as(usize, 0), calls.calls.items.len);
+}
+
+test "codemode loop brake: the same script with other params is another call" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+        .mode = .off,
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const code = "text(tools.read{path='a'})";
+    // The same result 3 times, each with other params: all run.
+    for ([_][]const u8{ "1", "2", "3" }) |n| {
+        const args = try arena.print("{{\"code\":\"{s}\",\"params\":{{\"i\":{s}}}}}", .{ code, n });
+        const result = tools.run(arena, codemode_call("b1", args), &stop);
+        try testing.expect(!result.is_error);
+    }
+    try testing.expectEqual(@as(usize, 3), calls.count("read"));
+    // The same script with the same params: the 3rd call is refused and runs nothing.
+    const same = "{\"code\":\"" ++ code ++ "\",\"params\":{\"i\":9}}";
+    for (0..2) |_| {
+        const result = tools.run(arena, codemode_call("b2", same), &stop);
+        try testing.expect(!result.is_error);
+    }
+    const refused = tools.run(arena, codemode_call("b3", same), &stop);
+    try testing.expect(refused.is_error);
+    try testing.expect(std.mem.startsWith(u8, refused.text, "[" ++ loop_brake.REFUSED_HEAD));
+    try testing.expectEqual(@as(usize, 5), calls.count("read"));
+}
+
 /// A read gate that refuses every path under `secret/`.
 fn gate_secret(
     _: *anyopaque,
@@ -1010,4 +1071,83 @@ test "codemode trim: a standalone tool's JSON over the limit is a masked envelop
     try testing.expect(std.mem.find(u8, masked.text, secret[0..4]) == null);
     _ = try envelope_of(arena, masked.text);
     try testing.expectEqualStrings(BigJson.DETAILS, masked.details);
+}
+
+/// Standalone tools for the cut: `straddle` gives one JSON string with a known secret across
+/// the tool limit; `info` gives log text that starts with `[`; `codemode` gives big JSON.
+const Standalone = struct {
+    const SECRET = "Zq7xK9pLmW3vT8rYb2Nc";
+
+    fn run(
+        _: *anyopaque,
+        arena: std.mem.Allocator,
+        call: agent_tools.Call,
+        _: *const std.atomic.Value(bool),
+    ) agent_tools.Result {
+        return .{ .text = text_of(arena, call.name) catch "oom", .details = BigJson.DETAILS };
+    }
+
+    fn text_of(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+        if (std.mem.eql(u8, name, "info")) {
+            const text = try arena.alloc(u8, 2 * cap.CAP);
+            @memset(text, 'x');
+            @memcpy(text[0..7], "[INFO] ");
+            return text;
+        }
+        if (std.mem.eql(u8, name, "codemode")) return big_array(arena, 2 * cap.CAP / ITEM.len);
+        // ["xx…<secret>…xx"]: the secret starts a few bytes before the tool limit.
+        const text = try arena.alloc(u8, 2 * cap.CAP);
+        @memset(text, 'x');
+        text[0] = '[';
+        text[1] = '"';
+        @memcpy(text[cap.CAP - 6 ..][0..SECRET.len], SECRET);
+        text[text.len - 2] = '"';
+        text[text.len - 1] = ']';
+        return text;
+    }
+};
+
+test "codemode trim: a standalone call masks its known secrets whole before the cut" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var vtable = agent_tools.Tools.none.vtable.*;
+    vtable.run = Standalone.run;
+    var context: u8 = 0;
+    const tools: agent_tools.Tools = .{ .context = &context, .vtable = &vtable };
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, Standalone.SECRET, "TEST_TOKEN");
+    known.sort();
+    const call: agent_tools.Call = .{
+        .id = "s1",
+        .name = "find",
+        .args_json = "{}",
+        .secrets = &known,
+    };
+    const result = tools.run(arena, call, &stop);
+    try testing.expect(result.text.len <= cap.CAP);
+    try testing.expect(std.mem.find(u8, result.text, Standalone.SECRET[0..4]) == null);
+    _ = try envelope_of(arena, result.text);
+    try testing.expectEqualStrings(BigJson.DETAILS, result.details);
+}
+
+test "codemode trim: standalone text that is no JSON, and codemode's own result, stay as given" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var vtable = agent_tools.Tools.none.vtable.*;
+    vtable.run = Standalone.run;
+    var context: u8 = 0;
+    const tools: agent_tools.Tools = .{ .context = &context, .vtable = &vtable };
+    const info = tools.run(arena, .{ .id = "i1", .name = "info", .args_json = "{}" }, &stop);
+    try testing.expectEqual(@as(usize, 2 * cap.CAP), info.text.len);
+    try testing.expect(std.mem.startsWith(u8, info.text, "[INFO] xxx"));
+    const direct = agent_tools.shaped(arena, .{ .text = info.text }, null, "");
+    try testing.expectEqualStrings(info.text, direct.text);
+    const own = tools.run(arena, .{ .id = "c1", .name = "codemode", .args_json = "{}" }, &stop);
+    try testing.expect(own.text.len > cap.CAP);
+    try testing.expectEqual('[', own.text[0]);
 }

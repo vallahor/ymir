@@ -62,6 +62,9 @@ pub const Call = struct {
     write_target: ?seam.WriteTarget = null,
     /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
     bound_mode: seam.BoundMode = .optional,
+    /// The values known to be secret: a standalone JSON result is masked with them before
+    /// its cut (`shaped`). Null: only the key shapes.
+    secrets: ?*secret_mask.Known = null,
 };
 
 /// Sends a call's start to the client. False: it did not show.
@@ -147,7 +150,12 @@ pub const Tools = struct {
         call: Call,
         stop: *const std.atomic.Value(bool),
     ) Result {
-        return shaped(arena, tools.vtable.run(tools.context, arena, call, stop), null, "");
+        const result = tools.vtable.run(tools.context, arena, call, stop);
+        // Codemode shapes its own result, with its spill path; an eager mention read keeps
+        // its own source budget.
+        if (std.mem.eql(u8, call.name, codemode.NAME)) return result;
+        if (call.mention_source_left != null) return result;
+        return shaped(arena, result, call.secrets, "");
     }
 
     pub fn stream(tools: Tools, call: Call) bool {
@@ -209,22 +217,21 @@ fn none_run(_: *anyopaque, _: std.mem.Allocator, _: Call, _: *const std.atomic.V
 /// `codemode.tools`, which gives its schema, its lane (bash) and its run.
 pub const codemode = @import("../codemode/agent_tool.zig");
 const secret_mask = @import("secret_mask.zig");
-const trim = @import("../codemode/trim.zig");
 
 /// `result` with its JSON text over the tool limit fit as a script's result is: a valid
 /// envelope of whole items with its secrets masked (`spill_path` names the whole text, ""
-/// none). Other text keeps its own tool's cut; details (media, images) and flags stay.
+/// none). Other text, and JSON that does not fit, keeps its own tool's cut; details (media,
+/// images) and flags stay.
 pub fn shaped(
     arena: std.mem.Allocator,
     result: Result,
     secrets: ?*secret_mask.Known,
     spill_path: []const u8,
 ) Result {
-    if (!trim.maybe_json(result.text)) return result;
-    const shown = codemode.shape_text(arena, result.text, secrets, spill_path) catch
+    const text = codemode.shape_json(arena, result.text, secrets, spill_path) catch
         return result;
     var out = result;
-    out.text = shown.text;
+    out.text = text orelse return result;
     return out;
 }
 

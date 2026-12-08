@@ -2504,6 +2504,60 @@ test "codemode stream on: a write runs before the arguments end, once" {
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
 }
 
+test "codemode stream on: a script that names params waits for the params after its code" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"tools.write{path='b.txt', content=params.c}\\n" ++
+        "local n = params.x\\nprint(n)\\n\",\"params\":{\"x\":1,\"c\":\"x\"}}";
+    stream_in_pieces(tools, "q1", args);
+    // No statement ran with params == nil while the arguments streamed.
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    const result = tools.run(
+        r.arena.allocator(),
+        .{ .id = "q1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1", result.text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
+test "codemode stream on: a script that does not name params still runs early with params" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "local n = 1\\nprint(n)\\n\"," ++
+        "\"params\":{\"x\":1}}";
+    const first = std.mem.find(u8, args, "print").?;
+    stream_in_pieces(tools, "q2", args[0..first]);
+    r.fake.started.waitUncancelable(testing.io);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    stream_in_pieces(tools, "q2", args[first..]);
+    const result = tools.run(
+        r.arena.allocator(),
+        .{ .id = "q2", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1", result.text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
 // no reference test: cm_stream_test and cm_prefetch_test; no delayed observer
 test "codemode stream on: the calls that ran while the arguments streamed reach the observer at the call's end" {
     var r: Run = .init();
@@ -5247,6 +5301,73 @@ test "disk: free GiB and the floor" {
     );
     try testing.expect(!r5.is_error);
     try testing.expect(std.mem.find(u8, r5.text, "deny file.read blocked/**") != null);
+}
+
+test "codemode stat: a link is a symlink under the real gate; a denied target is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try tmp.dir.createDirPath(io, "ws/src");
+    try tmp.dir.createDirPath(io, "ws/blocked");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/src/a.txt", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/blocked/s.txt", .data = "secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/s.txt", .data = "secret" });
+    try tmp.dir.symLink(io, "src/a.txt", "ws/link_ok", .{});
+    try tmp.dir.symLink(io, "gone.txt", "ws/link_dangling", .{});
+    try tmp.dir.symLink(io, "blocked/s.txt", "ws/link_denied", .{});
+    const top = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try std.fs.path.join(arena, &.{ top, "outside", "s.txt" });
+    try tmp.dir.symLink(io, outside, "ws/link_out", .{});
+    const root = try std.fs.path.join(arena, &.{ top, "ws" });
+
+    var clock = SystemClock.init(io);
+    const rules = try std.fmt.allocPrint(
+        arena,
+        "{{\"mode\":\"auto\",\"rules\":[{{\"deny\":\"file.read blocked/**\"}}," ++
+            "{{\"deny\":\"file.read {s}/**\"}}]}}",
+        .{try std.fs.path.join(arena, &.{ top, "outside" })},
+    );
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, rules,
+    }, .{ .workspace = root, .project = root }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // (a) A link to a file and (b) a dangling link are symlinks that exist.
+    const links = try run_session_cm(arena, tools, &stop,
+        \\local a = stat('link_ok')
+        \\local d = stat{path='link_dangling'}
+        \\local f = stat('src/a.txt')
+        \\return a.kind .. ' ' .. tostring(a.exists) .. ' ' .. tostring(a.is_file) .. ' ' ..
+        \\  d.kind .. ' ' .. tostring(d.exists) .. ' ' .. f.kind .. ' ' .. f.size
+    );
+    try testing.expect(!links.is_error);
+    try testing.expectEqualStrings("symlink true false symlink true file 5", links.text);
+    // (c) A link to a denied path, inside or outside the workspace, is refused: no facts.
+    const denied = try run_session_cm(arena, tools, &stop,
+        \\local ok, e = pcall(stat, 'link_denied')
+        \\local ok2, e2 = pcall(stat, {path='link_out'})
+        \\return tostring(ok) .. ' ' .. tostring(ok2) .. '\n' .. tostring(e) .. '\n' ..
+        \\  tostring(e2)
+    );
+    try testing.expect(!denied.is_error);
+    try testing.expect(std.mem.startsWith(u8, denied.text, "false false\n"));
+    try testing.expect(std.mem.find(u8, denied.text, "deny file.read blocked/**") != null);
+    try testing.expect(std.mem.find(u8, denied.text, "bytes") == null);
+    try testing.expect(std.mem.find(u8, denied.text, "symlink") == null);
 }
 
 test "disk and remove: link/.. uses the gate lexical path" {
