@@ -1818,18 +1818,7 @@ fn read(
         try attach(db, "ATTACH DATABASE ? AS planner", planner_path);
     }
     if (builder.project_unlocked) {
-        try db.exec("CREATE TEMP TABLE ymir_unlocked(id TEXT PRIMARY KEY)");
-        var ins = try db.prepare("INSERT OR IGNORE INTO temp.ymir_unlocked VALUES (?1)");
-        defer ins.finalize();
-        for (unlocked_sessions) |sid| {
-            try ins.bind_text(1, sid);
-            _ = try ins.step();
-            ins.reset();
-            const sup = try arena.print("sup:{s}", .{sid});
-            try ins.bind_text(1, sup);
-            _ = try ins.step();
-            ins.reset();
-        }
+        try populate_unlocked(db, arena, unlocked_sessions);
     }
     var in_txn = false;
     if (entities.get(builder.from).database == .session) {
@@ -2159,22 +2148,81 @@ fn mean_i128(sum: i128, count: u32) f64 {
     return @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(count));
 }
 
+fn populate_unlocked(
+    db: sqlite.Db,
+    arena: Allocator,
+    unlocked_sessions: []const []const u8,
+) ReadError!void {
+    try db.exec("CREATE TEMP TABLE ymir_unlocked(id TEXT PRIMARY KEY)");
+    var ins = try db.prepare("INSERT OR IGNORE INTO temp.ymir_unlocked VALUES (?1)");
+    defer ins.finalize();
+    for (unlocked_sessions) |sid| {
+        try ins.bind_text(1, sid);
+        _ = try ins.step();
+        ins.reset();
+        const sup = try arena.print("sup:{s}", .{sid});
+        try ins.bind_text(1, sup);
+        _ = try ins.step();
+        ins.reset();
+    }
+}
+
 fn query_temp_strategies(
-    project_db: sqlite.Db,
+    place: Place,
     builder: *Builder,
     sql: []const u8,
     limit: u32,
+    unlocked_sessions: []const []const u8,
 ) ReadError!Result {
     const arena = builder.arena;
     var arms: std.ArrayList(StrategyArmAccum) = .empty;
     var by_key: std.StringHashMapUnmanaged(usize) = .empty;
 
-    var scan = try project_db.prepare(
-        "SELECT kind, strategy, state, result, created_ms, started_ms, ended_ms, " ++
-            "input, output, cache_read, cache_write, cost, turns, stall_ms, false_pass " ++
-            "FROM run_summary ORDER BY kind, strategy",
+    var src_db = try open_checked(
+        if (builder.cross_read) place.io else null,
+        arena,
+        place.project.filename(),
     );
+    defer src_db.close();
+    if (builder.project_unlocked) {
+        try populate_unlocked(src_db, arena, unlocked_sessions);
+    }
+    if (builder.cross_read) {
+        try src_db.exec("BEGIN");
+    }
+
+    const scan_sql: [:0]const u8 = if (builder.project_unlocked)
+        "WITH tree(id) AS (" ++
+            "SELECT id FROM temp.ymir_unlocked UNION " ++
+            "SELECT id FROM main.run WHERE supervisor IN " ++
+            "(SELECT id FROM temp.ymir_unlocked)" ++
+            ") SELECT rs.kind, rs.strategy, rs.state, rs.result, rs.created_ms, " ++
+            "rs.started_ms, rs.ended_ms, rs.input, rs.output, rs.cache_read, " ++
+            "rs.cache_write, rs.cost, rs.turns, rs.stall_ms, rs.false_pass " ++
+            "FROM main.run_summary rs " ++
+            "WHERE rs.run IN (SELECT id FROM tree) " ++
+            "OR (rs.parent_session <> '' AND rs.parent_session IN (SELECT id FROM tree)) " ++
+            "ORDER BY rs.kind, rs.strategy"
+    else
+        "WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++ "), " ++
+            "tree(id) AS (" ++
+            "SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
+            "SELECT id FROM main.run WHERE supervisor IN root UNION " ++
+            "SELECT ?1 UNION SELECT ?2" ++
+            ") SELECT rs.kind, rs.strategy, rs.state, rs.result, rs.created_ms, " ++
+            "rs.started_ms, rs.ended_ms, rs.input, rs.output, rs.cache_read, " ++
+            "rs.cache_write, rs.cost, rs.turns, rs.stall_ms, rs.false_pass " ++
+            "FROM main.run_summary rs " ++
+            "WHERE rs.run IN (SELECT id FROM tree) " ++
+            "OR (rs.parent_session <> '' AND rs.parent_session IN (SELECT id FROM tree)) " ++
+            "ORDER BY rs.kind, rs.strategy";
+
+    var scan = try src_db.prepare(scan_sql);
     defer scan.finalize();
+    if (!builder.project_unlocked) {
+        try scan.bind_text(1, builder.caller.id);
+        try scan.bind_text(2, builder.caller.session);
+    }
 
     var row_count: u32 = 0;
     while (try scan.step()) {
@@ -2453,13 +2501,6 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         };
         return run_sessions(place, &builder, args, project_hint, limit);
     }
-    if (from == .strategies and args.of != null) {
-        return .{
-            .failed = true,
-            .text = "query: from=\"strategies\" takes project=, not of=",
-        };
-    }
-
     var target_place = place;
     var opened_project: ?sqlite.Db = null;
     defer if (opened_project) |*d| d.close();
@@ -2799,6 +2840,8 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         mask_target = target_info;
     } else if (entities.get(from).database == .session) {
         builder.scope_text = "your session";
+    } else if (from == .strategies) {
+        builder.scope_text = "your session tree";
     }
 
     if (!builder.cross_read) {
@@ -2815,7 +2858,13 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     var result = if (from == .strategies)
-        query_temp_strategies(target_place.project, &builder, sql, limit) catch |err| switch (err) {
+        query_temp_strategies(
+            target_place,
+            &builder,
+            sql,
+            limit,
+            unlocked_sessions.items,
+        ) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             else => return read_failure(arena, err),
         }

@@ -1624,3 +1624,82 @@ test "run_summary: unmerged lane cleanup keeps worktree and run row intact" {
     defer still_there.deinit(gpa);
     try testing.expect((try run_summary.get(db, arena, child_id)) == null);
 }
+
+test "run_summary: detached HEAD unmerged worktree and corrupt ledger fail closed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    var db_buf: [512]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_buf, "{s}/project.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    // 1. Detached HEAD worktree with an unmerged commit MUST NOT skip the merge check.
+    const detached_id = "yw_s7_detached_01";
+    const wt_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", detached_id },
+    );
+    const tmp_branch = "ymir/tmp_detach_seed";
+    try make_worktree_commit(io, gpa, root, wt_path, tmp_branch, "detached.zig", "// keep\n");
+    try git_run(io, gpa, wt_path, &.{ "checkout", "--detach", "HEAD" });
+    try git_run(io, gpa, root, &.{ "branch", "-D", tmp_branch });
+
+    const detached_run: Run = .{
+        .id = detached_id,
+        .parent = "sup:s1",
+        .name = "s7-detached",
+        .cwd = wt_path,
+        .task = "Detached unmerged work",
+        .kind = .fix,
+        .role = .worker,
+        .worktree = true,
+        .worktree_base = "main",
+        .wt_path = wt_path,
+        .wt_branch = "",
+        .wt_base = "main",
+        .state = .done,
+        .cause = .done,
+        .report = .pass,
+    };
+    try workers_db.run_put(db, gpa, &detached_run, "s1", "done");
+    try created_paths.record(db, detached_id, .worktree, wt_path, 1_000);
+
+    const detached_res = try workflow_cleanup.cleanup_merged_lane(arena, .{
+        .db = db,
+        .io = io,
+        .project_root = root,
+        .project_id = "proj-s7",
+        .run_id = detached_id,
+        .now_ms = 10_000,
+    });
+    try testing.expectEqual(workflow_cleanup.MergedLaneOutcome.kept_unmerged, detached_res.outcome);
+    try testing.expect(path_exists(io, wt_path));
+    var detached_row = (try workers_db.run_get(db, gpa, detached_id)).?;
+    defer detached_row.deinit(gpa);
+    try testing.expect((try run_summary.get(db, arena, detached_id)) == null);
+
+    // 2. Corrupt branch ledger table MUST fail closed (refuse cleanup, keep worktree and run).
+    try db.exec("CREATE TABLE branch (broken INTEGER);");
+    const corrupt_res = try workflow_cleanup.cleanup_merged_lane(arena, .{
+        .db = db,
+        .io = io,
+        .project_root = root,
+        .project_id = "proj-s7",
+        .run_id = detached_id,
+        .now_ms = 11_000,
+    });
+    try testing.expectEqual(workflow_cleanup.MergedLaneOutcome.refused, corrupt_res.outcome);
+    try testing.expect(path_exists(io, wt_path));
+    var still_present = (try workers_db.run_get(db, gpa, detached_id)).?;
+    defer still_present.deinit(gpa);
+}

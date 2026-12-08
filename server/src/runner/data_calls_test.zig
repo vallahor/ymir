@@ -922,6 +922,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
     try run_summary.record(coordination.db, .{
         .run = "yw_c_l_1",
         .project_id = "p1",
+        .parent_session = "sup:s_strat",
         .state = .done,
         .result = "pass",
         .started_ms = 1_000,
@@ -939,6 +940,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
     try run_summary.record(coordination.db, .{
         .run = "yw_c_l_2",
         .project_id = "p1",
+        .parent_session = "s_strat",
         .state = .done,
         .result = "pass",
         .started_ms = 1_000,
@@ -957,6 +959,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
     try run_summary.record(coordination.db, .{
         .run = "yw_c_l_3",
         .project_id = "p1",
+        .parent_session = "sup:s_strat",
         .state = .failed,
         .result = "blocked",
         .started_ms = 1_000,
@@ -972,6 +975,24 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         .stall_ms = 5_000,
         .false_pass = null,
     });
+    // Out-of-tree session row MUST be excluded from normal session-tree query{from="strategies"}.
+    try run_summary.record(coordination.db, .{
+        .run = "yw_other_tree",
+        .project_id = "p1",
+        .parent_session = "sup:s_other",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 99_000,
+        .input = 9_999,
+        .cost = 99.0,
+        .kind = .code,
+        .strategy_name = "lane",
+        .source = .baked_default,
+        .turns = 999,
+        .stall_ms = 99_000,
+        .false_pass = true,
+    });
 
     // Arm 2: (code, plain) — 20 runs so ready_for_comparison == true (>= 20 per section 7.3).
     for (0..20) |i| {
@@ -979,6 +1000,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         try run_summary.record(coordination.db, .{
             .run = id,
             .project_id = "p1",
+            .parent_session = "sup:s_strat",
             .state = .done,
             .result = "pass",
             .started_ms = 1_000,
@@ -999,6 +1021,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
     try run_summary.record(coordination.db, .{
         .run = "yw_f_l_1",
         .project_id = "p1",
+        .parent_session = "sup:s_strat",
         .state = .done,
         .result = "pass",
         .started_ms = 1_000,
@@ -1016,6 +1039,7 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
     try run_summary.record(coordination.db, .{
         .run = "yw_f_l_2",
         .project_id = "p1",
+        .parent_session = "sup:s_strat",
         .state = .done,
         .result = "pass",
         .started_ms = 1_000,
@@ -1128,4 +1152,195 @@ test "strategies: query from strategies aggregates run_summary by kind and strat
         options,
     );
     try testing.expectEqualStrings("1", filtered.text);
+}
+
+test "strategies: query from strategies excludes locked sessions on project read" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const peer = @import("../policy/peer.zig");
+    const query_mod = @import("../subagent/query.zig");
+    const run_summary = @import("../subagent/run_summary.zig");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const local_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local" });
+    try std.Io.Dir.cwd().createDirPath(io, local_dir);
+
+    const proj_path = try std.fs.path.join(arena, &.{ local_dir, "project.db" });
+    const proj_path_z = try arena.dupeSentinel(u8, proj_path, 0);
+    const plan_path = try std.fs.path.join(arena, &.{ local_dir, "planner.db" });
+    const plan_path_z = try arena.dupeSentinel(u8, plan_path, 0);
+
+    var refusal: store.Refusal = .{};
+    var proj_db = try store.open(.project, proj_path_z, .read_write, &refusal);
+    defer proj_db.close();
+    var plan_db = try store.open(.planner, plan_path_z, .read_write, &refusal);
+    defer plan_db.close();
+
+    // Unlocked session rows: one with live run row, one cleaned up (run_summary only).
+    try proj_db.exec(
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
+        \\ VALUES ('yw_open_live', 'sup:s_open', 'open', 'done', 1, 2, '{}', 's_open', 's_open');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
+        \\ VALUES ('yw_lock_live', 'sup:s_locked', 'lock', 'done', 1, 2, '{}',
+        \\  's_locked', 's_locked');
+    );
+    try run_summary.record(proj_db, .{
+        .run = "yw_open_live",
+        .project_id = "proj-lock",
+        .parent_session = "sup:s_open",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 5_000,
+        .input = 100,
+        .cost = 0.10,
+        .kind = .code,
+        .strategy_name = "lane",
+        .turns = 6,
+        .stall_ms = 500,
+        .false_pass = false,
+    });
+    try run_summary.record(proj_db, .{
+        .run = "yw_open_cleaned",
+        .project_id = "proj-lock",
+        .parent_session = "s_open",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 7_000,
+        .input = 200,
+        .cost = 0.20,
+        .kind = .code,
+        .strategy_name = "lane",
+        .turns = 10,
+        .stall_ms = 700,
+        .false_pass = false,
+    });
+    // Locked session rows (both live and cleaned-up) MUST be excluded on project= read.
+    try run_summary.record(proj_db, .{
+        .run = "yw_lock_live",
+        .project_id = "proj-lock",
+        .parent_session = "sup:s_locked",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 99_000,
+        .input = 5_000,
+        .cost = 50.0,
+        .kind = .code,
+        .strategy_name = "lane",
+        .turns = 500,
+        .stall_ms = 50_000,
+        .false_pass = true,
+    });
+    try run_summary.record(proj_db, .{
+        .run = "yw_lock_cleaned",
+        .project_id = "proj-lock",
+        .parent_session = "sup:s_locked",
+        .state = .done,
+        .result = "pass",
+        .started_ms = 1_000,
+        .ended_ms = 99_000,
+        .input = 5_000,
+        .cost = 50.0,
+        .kind = .fix,
+        .strategy_name = "secret_arm",
+        .turns = 999,
+        .stall_ms = 90_000,
+        .false_pass = true,
+    });
+
+    const FakeResolver = struct {
+        root: []const u8,
+        project_id: []const u8,
+
+        fn resolve_fn(
+            ctx: *anyopaque,
+            a: std.mem.Allocator,
+            id: []const u8,
+            project: []const u8,
+        ) std.mem.Allocator.Error!peer.ResolveResult {
+            _ = a;
+            _ = id;
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, project, self.project_id)) {
+                return .{ .status = .ok, .project = self.project_id, .root = self.root };
+            }
+            return .{ .status = .unregistered_project };
+        }
+
+        fn projects_fn(
+            ctx: *anyopaque,
+            a: std.mem.Allocator,
+        ) std.mem.Allocator.Error![]const peer.ProjectRow {
+            _ = ctx;
+            _ = a;
+            return &.{};
+        }
+
+        fn sessions_fn(
+            ctx: *anyopaque,
+            a: std.mem.Allocator,
+            project: []const u8,
+        ) std.mem.Allocator.Error!peer.SessionsResult {
+            _ = ctx;
+            const rows = try a.alloc(peer.SessionRow, 2);
+            rows[0] = .{ .id = "s_open", .project = project, .locked = false };
+            rows[1] = .{ .id = "s_locked", .project = project, .locked = true };
+            return .{ .status = .ok, .rows = rows };
+        }
+    };
+
+    var fake: FakeResolver = .{ .root = root, .project_id = "proj-lock" };
+    const resolver: peer.Resolver = .{
+        .context = &fake,
+        .resolve_fn = FakeResolver.resolve_fn,
+        .projects_fn = FakeResolver.projects_fn,
+        .sessions_fn = FakeResolver.sessions_fn,
+    };
+
+    const place: query_mod.Place = .{
+        .project = proj_db,
+        .planner = plan_db,
+        .session = "",
+        .caller = .{ .id = "sup:s_caller", .session = "s_caller", .cwd = root, .role = .main },
+        .io = io,
+        .root = root,
+        .peer_resolver = resolver,
+        .project_id = "proj-lock",
+    };
+
+    const args = try std.json.parseFromSliceLeaky(
+        query_mod.Args,
+        arena,
+        "{\"from\":\"strategies\",\"project\":\"proj-lock\"}",
+        .{},
+    );
+    const out = try query_mod.run(place, arena, args);
+    try testing.expect(!out.failed);
+    try testing.expect(std.mem.find(u8, out.text, "1 locked session left out") != null);
+    try testing.expect(std.mem.find(u8, out.text, "secret_arm") == null);
+
+    const details = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        out.details_json,
+        .{},
+    );
+    const rows = details.object.get("rows").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    const arm = rows[0].object;
+    try testing.expectEqualStrings("code", arm.get("kind").?.string);
+    try testing.expectEqualStrings("lane", arm.get("strategy").?.string);
+    try testing.expectEqual(@as(i64, 2), arm.get("runs").?.integer);
+    try testing.expectEqual(@as(i64, 2), arm.get("passed").?.integer);
+    try testing.expectEqual(@as(i64, 0), arm.get("false_passes").?.integer);
+    try testing.expectEqual(@as(i64, 300), arm.get("tokens").?.integer);
 }

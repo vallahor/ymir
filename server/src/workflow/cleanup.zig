@@ -593,7 +593,8 @@ pub const MergedLaneCleanupResult = struct {
     reason: []const u8 = "",
 };
 
-pub const MergedLaneCleanupError = Allocator.Error || workers_db.Error || run_summary.ArchiveError;
+pub const MergedLaneCleanupError = Allocator.Error || workers_db.Error ||
+    run_summary.ArchiveError || run_summary.DeleteError;
 
 /// S7 post-merge lane cleanup:
 /// 1. Verifies the run is terminal and its branch is merged into its base; an unmerged branch
@@ -612,6 +613,9 @@ pub fn cleanup_merged_lane(
     defer target.deinit(arena);
     if (!target.state.terminal()) {
         return .{ .outcome = .refused, .reason = REFUSE_LIVE };
+    }
+    if (target.retry_at != 0) {
+        return .{ .outcome = .refused, .reason = REFUSE_RETRY_PENDING };
     }
 
     const project_root = if (opts.project_root.len > 0) opts.project_root else target.cwd;
@@ -639,6 +643,7 @@ pub fn cleanup_merged_lane(
 
     const wt_path = if (wt_row) |w| w.path else target.wt_path;
     const br_name = if (br_row) |b| b.path else target.wt_branch;
+    const has_explicit_base = target.wt_base.len > 0 or target.worktree_base.len > 0;
     const base_ref = if (target.wt_base.len > 0)
         target.wt_base
     else if (target.worktree_base.len > 0)
@@ -648,10 +653,13 @@ pub fn cleanup_merged_lane(
 
     const mem = try arena.alloc(u8, 64 * 1024);
 
-    // Step 1: check merged status. Unmerged branches MUST keep their worktree and run row.
+    // Step 1: check merged status. Fail closed on ledger read errors and detached/unmerged trees.
     const ledger = branch_ledger.get(opts.db, arena, opts.run_id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => null,
+        else => return .{
+            .outcome = .refused,
+            .reason = "cleanup refused: branch ledger read failed",
+        },
     };
     if (ledger) |row| {
         if (row.disposition == .held_for_user) {
@@ -659,28 +667,53 @@ pub fn cleanup_merged_lane(
         }
     }
     const merged_by_ledger = if (ledger) |row| row.disposition == .merged else false;
-    if (!merged_by_ledger and br_name.len > 0) {
-        const merged = cleanup_module.merged_of(
-            opts.io,
-            mem,
-            project_root,
-            br_name,
-            base_ref,
-        ) catch return .{ .outcome = .refused, .reason = REFUSE_GIT };
-        if (!merged) {
-            return .{ .outcome = .kept_unmerged, .reason = REFUSE_UNMERGED };
+    if (!merged_by_ledger) {
+        if (br_name.len > 0) {
+            const merged = cleanup_module.merged_of(
+                opts.io,
+                mem,
+                project_root,
+                br_name,
+                base_ref,
+            ) catch return .{ .outcome = .refused, .reason = REFUSE_GIT };
+            if (!merged) {
+                return .{ .outcome = .kept_unmerged, .reason = REFUSE_UNMERGED };
+            }
+        } else if (wt_path.len > 0) {
+            if (!has_explicit_base) {
+                return .{ .outcome = .kept_unmerged, .reason = REFUSE_UNMERGED };
+            }
+            const merged = cleanup_module.merged_of(
+                opts.io,
+                mem,
+                wt_path,
+                "HEAD",
+                base_ref,
+            ) catch return .{ .outcome = .refused, .reason = REFUSE_GIT };
+            if (!merged) {
+                return .{ .outcome = .kept_unmerged, .reason = REFUSE_UNMERGED };
+            }
         }
     }
 
     // Step 2: write the durable `run_summary` stats row BEFORE removing any ephemeral state.
     var stats = opts.stats;
     if (stats.cleanup_outcome.len == 0) stats.cleanup_outcome = "merged_cleaned";
-    const summary = try run_summary.RunSummaryRecord.from_run(
+    var summary = try run_summary.RunSummaryRecord.from_run(
         arena,
         &target,
         opts.project_id,
         stats,
     );
+    {
+        var sup_stmt = try opts.db.prepare("SELECT supervisor FROM run WHERE id = ?1 LIMIT 1");
+        defer sup_stmt.finalize();
+        try sup_stmt.bind_text(1, opts.run_id);
+        if (try sup_stmt.step()) {
+            const sup = sup_stmt.column_text(0);
+            if (sup.len > 0) summary.parent_session = try arena.dupe(u8, sup);
+        }
+    }
     try run_summary.record(opts.db, summary);
 
     // Step 3: archive/copy the run folder BEFORE removing the worktree and run row.

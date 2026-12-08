@@ -2163,7 +2163,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
             "restarts, input, output, cache_read, cache_write, cost, branch, base, " ++
             "base_commit, tip, landed_commit, commits_json, retained_ref, verdicts_json, " ++
             "files_changed, insertions, deletions, lessons_json, cleanup_outcome, " ++
-            "cleanup_why" ++
+            "cleanup_why, kind, strategy, source, turns, stall_ms, false_pass" ++
             "\nsearch_doc: id, source, unit, path, line, title, body" ++
             "\nsearch_unit: source, unit, stamp" ++
             "\nsession: id, kind, title, parent, backend, created, last_seq, last_active" ++
