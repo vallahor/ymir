@@ -52,8 +52,8 @@ scissor_end 0,0 0x0
 border 1,11 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 0,15 80x1
-text 0,15 6x1 role=small color=muted "-/200k"
-text 7,15 1x1 role=small color=muted "…"
+text 0,15 15x1 role=small color=muted "◔ 0% · 101/200k"
+text 16,15 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 caret 2,12 1x1 shape=bar
