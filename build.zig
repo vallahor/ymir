@@ -202,7 +202,7 @@ pub fn build(b: *std.Build) void {
     link_sqlite(b, &.{sqlite}, target);
     for (modules) |module| module.addImport("sqlite", sqlite);
     link_tree_sitter(b, &modules, target);
-    link_stb_png(b, &modules, target, optimize);
+    const stb_png = link_stb_png(b, &modules, target, optimize);
     // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
     const custom_wire_native = b.addLibrary(.{
         .name = "custom_wire_native",
@@ -607,6 +607,7 @@ pub fn build(b: *std.Build) void {
         native_subscription,
         pty,
         fff_install,
+        stb_png,
     );
     // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server.
     const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
@@ -939,6 +940,7 @@ fn add_ui(
     native_subscription: *std.Build.Module,
     pty: *std.Build.Module,
     fff_install: ?*std.Build.Step,
+    stb_png: StbPng,
 ) ?*std.Build.Step.Compile {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -996,8 +998,10 @@ fn add_ui(
             .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_client", .module = client },
             .{ .name = "native_subscription", .module = native_subscription },
+            .{ .name = "stb_png", .module = stb_png.module },
         },
     });
+    app.linkLibrary(stb_png.library);
     const app_test = b.createModule(.{
         .root_source_file = b.path("ui/app/root.zig"),
         .target = target,
@@ -1006,8 +1010,10 @@ fn add_ui(
             .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_client", .module = client_test },
             .{ .name = "native_subscription", .module = native_subscription },
+            .{ .name = "stb_png", .module = stb_png.module },
         },
     });
+    app_test.linkLibrary(stb_png.library);
     ui_test.dependOn(
         &b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step,
     );
@@ -2136,15 +2142,20 @@ fn link_tree_sitter(
     }
 }
 
-/// The PNG codec of read_image (server/src/agent/image_shrink.zig): stb_image v2.32,
+const StbPng = struct {
+    module: *std.Build.Module,
+    library: *std.Build.Step.Compile,
+};
+
+/// The image codec shared by server read_image and ui/app Images: stb_image v2.32,
 /// stb_image_resize2 v2.50 and stb_image_write v1.18 (server/vendor/stb/ORIGIN.md), in one
-/// static library with the PNG decoder only. The server reads the header's own translation.
+/// static library with PNG and JPEG decoders only.
 fn link_stb_png(
     b: *std.Build,
     modules: []const *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) void {
+) StbPng {
     const header = b.addTranslateC(.{
         .root_source_file = b.path("server/src/agent/stb_png.h"),
         .target = target,
@@ -2162,6 +2173,7 @@ fn link_stb_png(
         module.addImport("stb_png", stb_png);
         module.linkLibrary(library);
     }
+    return .{ .module = stb_png, .library = library };
 }
 
 fn c_library(

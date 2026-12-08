@@ -5,6 +5,7 @@ const app_file = @import("app.zig");
 const composer_file = @import("composer.zig");
 const Images = @import("Images.zig");
 const queue_file = @import("queue.zig");
+const stb = @import("stb_png");
 
 const testing = std.testing;
 const App = app_file.App;
@@ -273,4 +274,71 @@ test "attach: attach_blocked blocks drops while dialog, modal or settings is ope
     try testing.expect(app.attach_blocked());
     app.settings_window.shown = false;
     try testing.expect(!app.attach_blocked());
+}
+
+fn collect_png_bytes(context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void {
+    const out: *std.ArrayList(u8) = @ptrCast(@alignCast(context.?));
+    if (size <= 0) return;
+    const bytes: [*]const u8 = @ptrCast(data.?);
+    out.appendSlice(testing.allocator, bytes[0..@intCast(size)]) catch
+        @panic("OOM in test PNG encode");
+}
+
+test "attach: attach_paths accepts a Retina PNG file over 2 MiB and shrinks it cleanly" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const w: c_int = 2800;
+    const h: c_int = 1800;
+    const pixels = try alloc.alloc(u8, @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4);
+    var state: u32 = 0xabcdef01;
+    const words = std.mem.bytesAsSlice(u32, pixels);
+    for (words, 0..) |*word, i| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        const x = i % @as(usize, @intCast(w));
+        const y = i / @as(usize, @intCast(w));
+        const r: u8 = @truncate((x / 8) *% 17 +% (state & 0x3f));
+        const g: u8 = @truncate((y / 8) *% 23 +% ((state >> 8) & 0x3f));
+        const b: u8 = @truncate(((x + y) / 10) *% 13 +% ((state >> 16) & 0x3f));
+        word.* = std.mem.readInt(u32, &.{ r, g, b, 255 }, .little);
+    }
+    var raw_png: std.ArrayList(u8) = .empty;
+    defer raw_png.deinit(gpa);
+    try testing.expect(stb.stbi_write_png_to_func(
+        collect_png_bytes,
+        &raw_png,
+        w,
+        h,
+        4,
+        pixels.ptr,
+        w * 4,
+    ) != 0);
+    try testing.expect(raw_png.items.len > Images.PROMPT_BYTES_MAX);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Screenshot.png", .data = raw_png.items });
+    const shot_path = try tmp.dir.realPathFileAlloc(io, "Screenshot.png", gpa);
+    defer gpa.free(shot_path);
+
+    var composer: Composer = .{};
+    defer composer.deinit(gpa);
+    composer.image_io = io;
+
+    const paths = [_][]const u8{shot_path};
+    const added = try composer.attach_paths(gpa, &paths, 100);
+    try testing.expectEqual(@as(u32, 1), added);
+    try testing.expectEqualStrings("", composer.notice());
+    try testing.expect(composer.images.has_chip(composer.text()));
+
+    const input = try composer.input_for(alloc, composer.text());
+    const imgs = input.images orelse return error.ExpectedImages;
+    try testing.expectEqual(@as(usize, 1), imgs.len);
+    const id = composer.images.image_id(std.mem.trim(u8, composer.text(), " ")).?;
+    try testing.expect(composer.images.content(id).len <= Images.PROMPT_BYTES_MAX);
 }
