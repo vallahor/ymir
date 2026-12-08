@@ -365,8 +365,8 @@ pub fn load_project_draft(
     if (app.status.model().len == 0 and last.len > 0) {
         app.take_setting(.{ .key = "model", .value = .{ .string = last } });
     }
-    if (app.status.model().len == 0) return;
-    load_project_catalog(app, client, arena, project) catch |err|
+    if (app.status.model().len == 0 or !client.serves(.@"model/list")) return;
+    client.begin_catalog_params(project_catalog_params(project)) catch |err|
         return report(app, client, "model/list", err);
 }
 
@@ -2055,6 +2055,13 @@ fn pin_draft_settings(
     try read_session(app, client, arena, id);
 }
 
+fn project_catalog_params(project: Project) wire.ModelListParams {
+    return switch (project) {
+        .id => |id| .{ .session = "", .project = id },
+        .root => |root| .{ .session = "", .root = root },
+    };
+}
+
 /// The real catalog is available on the project before there is a runner.
 fn load_project_catalog(
     app: *App,
@@ -2062,16 +2069,35 @@ fn load_project_catalog(
     arena: Allocator,
     project: Project,
 ) Error!void {
-    const params: wire.ModelListParams = switch (project) {
-        .id => |id| .{ .session = "", .project = id },
-        .root => |root| .{ .session = "", .root = root },
-    };
-    const models = client.call(arena, .@"model/list", params) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
-        else => |other| return other,
-    };
+    const models = (if (app.open_details == null and client.catalog_id != null)
+        client.wait_catalog(arena)
+    else
+        client.call(arena, .@"model/list", project_catalog_params(project))) catch |err|
+        switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
     app.status.set_model_catalog(models.models);
     try app.palette.fill(app.gpa, .{}, models, &.{});
+}
+
+fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bool {
+    if (app.open_details != null or client.catalog_id == null) return false;
+    if (client.catalog_wait_ms() != 0) return false;
+    const models = client.take_catalog(arena) catch |err| switch (err) {
+        error.Remote => {
+            app.composer.refused(&client.last_error);
+            return true;
+        },
+        else => |other| {
+            try report(app, client, "model/list", other);
+            return true;
+        },
+    };
+    if (app.current() != null) return false;
+    app.status.set_model_catalog(models.models);
+    try app.palette.fill(app.gpa, .{}, models, &.{});
+    return true;
 }
 
 /// The palette's lists of the open session: its commands and skills, the models, the settings
@@ -3449,6 +3475,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
         const message = polled orelse {
             if (app.open_details != null)
                 return changed or client.catalog_id == null or client.catalog_wait_ms() == 0;
+            if (try finish_project_catalog(app, client, arena)) return true;
             if (!app.status.model_catalog_due or app.turn_running()) return changed;
             const id = try arena.dupe(u8, app.current() orelse return changed);
             app.status.model_catalog_due = false;

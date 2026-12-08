@@ -115,7 +115,7 @@ fn codex_row(id: []const u8, name: []const u8) agent_module.Model {
 /// option, so a listed `<model>-<effort>` is one `<model>` row for the effort selector.
 const AntigravityEffort = enum { low, medium, high, xhigh };
 const ANTIGRAVITY_MODELS_MAX = 64;
-const ANTIGRAVITY_MODELS_TIMEOUT_MS = 15_000;
+pub const ANTIGRAVITY_MODELS_TIMEOUT_MS: u32 = 5_000;
 
 /// The `agy models` rows, read once per cache; the fixed table when the read gives no row.
 fn antigravity_models(
@@ -124,8 +124,10 @@ fn antigravity_models(
     cache: *descriptor.DiscoveryCache,
     exe: []const u8,
     environ: *const std.process.Environ.Map,
+    timeout_ms: u32,
 ) Allocator.Error![]const agent_module.Model {
     if (cache.antigravity_models == null) {
+        if (timeout_ms == 0) return &ANTIGRAVITY_MODELS;
         var memory: std.heap.ArenaAllocator = .init(cache.gpa);
         defer memory.deinit();
         const text = backend.usage.list_models(
@@ -133,7 +135,7 @@ fn antigravity_models(
             io,
             exe,
             environ,
-            ANTIGRAVITY_MODELS_TIMEOUT_MS,
+            timeout_ms,
         ) catch "";
         cache.antigravity_models = try cache.gpa.dupe(u8, text);
     }
@@ -255,6 +257,26 @@ pub fn discovered_models(
     environ: *const std.process.Environ.Map,
     overrides: BackendOverrides,
 ) Allocator.Error![]const agent_module.Model {
+    return discovered_models_with_timeout(
+        arena,
+        io,
+        clock,
+        cache,
+        environ,
+        overrides,
+        ANTIGRAVITY_MODELS_TIMEOUT_MS,
+    );
+}
+
+pub fn discovered_models_with_timeout(
+    arena: Allocator,
+    io: std.Io,
+    clock: Clock,
+    cache: *descriptor.DiscoveryCache,
+    environ: *const std.process.Environ.Map,
+    overrides: BackendOverrides,
+    antigravity_timeout_ms: u32,
+) Allocator.Error![]const agent_module.Model {
     const probe_guard = guard_module.detect(arena, io, guard_module.Kind.native());
     var list: std.ArrayList(agent_module.Model) = .empty;
     for ([_]products.ProductId{ .@"claude-code", .antigravity, .codex }) |id| {
@@ -266,7 +288,14 @@ pub fn discovered_models(
                 .@"claude-code", .codex => try list.appendSlice(arena, models_for(id)),
                 .antigravity => try list.appendSlice(
                     arena,
-                    try antigravity_models(arena, io, cache, ready.exe_path, environ),
+                    try antigravity_models(
+                        arena,
+                        io,
+                        cache,
+                        ready.exe_path,
+                        environ,
+                        antigravity_timeout_ms,
+                    ),
                 ),
             },
             .not_found, .too_old, .probe_failed => {},

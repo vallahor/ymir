@@ -23,6 +23,24 @@ pub fn read(
     provider: descriptor.Provider,
     credential: []const u8,
 ) Error![]const descriptor.Model {
+    return read_with_timeout(
+        arena,
+        link,
+        transport,
+        provider,
+        credential,
+        service.CATALOG_TIMEOUT_MS,
+    );
+}
+
+pub fn read_with_timeout(
+    arena: Allocator,
+    link: hook.Link,
+    transport: service.Transport,
+    provider: descriptor.Provider,
+    credential: []const u8,
+    timeout_ms: u32,
+) Error![]const descriptor.Model {
     const origin = provider.models_origin orelse return error.HookWrongHook;
     if (credential.len > 0) service.check_credential(credential) catch
         return error.HookMismatch;
@@ -72,7 +90,7 @@ pub fn read(
         .headers = list.items,
         .body = null,
         .authorization = authorization,
-        .timeout_ms = service.CATALOG_TIMEOUT_MS,
+        .timeout_ms = if (timeout_ms > 0) timeout_ms else service.CATALOG_TIMEOUT_MS,
         .usage_body_bytes_max = BODY_BYTES_MAX,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -161,9 +179,37 @@ pub const Cache = struct {
             provider: descriptor.Provider,
             secret: []const u8,
         ) Allocator.Error!void {
+            return slot.refresh_with_timeout(
+                gpa,
+                now,
+                link,
+                transport,
+                provider,
+                secret,
+                service.CATALOG_TIMEOUT_MS,
+            );
+        }
+
+        pub fn refresh_with_timeout(
+            slot: *Slot,
+            gpa: Allocator,
+            now: i64,
+            link: hook.Link,
+            transport: service.Transport,
+            provider: descriptor.Provider,
+            secret: []const u8,
+            timeout_ms: u32,
+        ) Allocator.Error!void {
             var memory: std.heap.ArenaAllocator = .init(gpa);
             defer memory.deinit();
-            const fresh = read(memory.allocator(), link, transport, provider, secret) catch |err|
+            const fresh = read_with_timeout(
+                memory.allocator(),
+                link,
+                transport,
+                provider,
+                secret,
+                timeout_ms,
+            ) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
@@ -315,4 +361,33 @@ test "provider catalog: a model list over 1 MiB is refused" {
     const arena = arena_state.allocator();
     var fake: FakeTransport = .{ .body = try codex_list(arena, (1 << 20) + 1) };
     try std.testing.expectError(error.HookTooLarge, read_fake(arena, &fake));
+}
+
+test "provider catalog: read_with_timeout forwards bounded timeout and defaults zero" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeTransport = .{ .body = try codex_list(arena, 4096) };
+    var unused: u8 = 0;
+    const link: hook.Link = .{
+        .context = &unused,
+        .owner = .{ .entry = @fromBackingInt(0), .generation = 0 },
+        .invoke_fn = fake_invoke,
+    };
+    const transport: service.Transport = .{
+        .context = &fake,
+        .send_fn = FakeTransport.send,
+        .exchange_fn = FakeTransport.exchange,
+    };
+    const provider: descriptor.Provider = .{
+        .id = "openai-codex",
+        .wire = .responses,
+        .base = "https://chatgpt.com/backend-api/codex",
+        .models_origin = "https://chatgpt.com",
+    };
+    const bounded = try read_with_timeout(arena, link, transport, provider, "", 4_000);
+    try std.testing.expectEqual(8, bounded.len);
+    try std.testing.expectEqual(@as(u32, 4_000), fake.timeout_ms);
+    _ = try read_with_timeout(arena, link, transport, provider, "", 0);
+    try std.testing.expectEqual(service.CATALOG_TIMEOUT_MS, fake.timeout_ms);
 }

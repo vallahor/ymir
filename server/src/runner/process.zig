@@ -4302,6 +4302,15 @@ const Models = struct {
     }
 
     const CATALOG_READS_MAX: u8 = 2;
+    const MODEL_ROWS_BUDGET_MS: u32 = 8_000;
+    const CATALOG_READ_TIMEOUT_MS: u32 = 4_000;
+
+    fn remaining_budget_ms(models: *const Models, budget_end_ns: u64) u32 {
+        const now = models.clock.monotonic_ns();
+        if (now >= budget_end_ns) return 0;
+        const left_ms = (budget_end_ns - now) / std.time.ns_per_ms;
+        return @intCast(@min(left_ms, std.math.maxInt(u32)));
+    }
 
     fn vt_models(
         context: *anyopaque,
@@ -4317,6 +4326,8 @@ const Models = struct {
         arena: std.mem.Allocator,
         scope: CatalogScope,
     ) error{OutOfMemory}![]const agent_module.Model {
+        const budget_end_ns = models.clock.monotonic_ns() +|
+            @as(u64, MODEL_ROWS_BUDGET_MS) * std.time.ns_per_ms;
         const builtins = try listed_models(arena, models.env);
         var list: std.ArrayList(agent_module.Model) = .empty;
         if (models.fold_plugins) |host| {
@@ -4324,7 +4335,7 @@ const Models = struct {
                 if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
                 try list.append(arena, row);
             }
-            // Both subscription catalogs can be cold on the first call. Each read is timed.
+            // Both subscription catalogs can be cold on the first call; reads share the budget.
             var budget = CATALOG_READS_MAX;
             for (host.registry.entries, 0..) |entry, index| {
                 if (entry.descriptor != .provider) continue;
@@ -4332,7 +4343,17 @@ const Models = struct {
                 if (provider.wire == .custom) continue;
                 const link = host.provider_link(index);
                 if (!host.provider_available(link.owner)) continue;
-                const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse blk: {
+                const timeout_ms = @min(
+                    models.remaining_budget_ms(budget_end_ns),
+                    CATALOG_READ_TIMEOUT_MS,
+                );
+                const rows = (try models.live_catalog(
+                    arena,
+                    provider,
+                    link,
+                    &budget,
+                    timeout_ms,
+                )) orelse blk: {
                     if (scope == .project and is_subscription(provider.id)) continue;
                     break :blk provider.models;
                 };
@@ -4346,19 +4367,33 @@ const Models = struct {
             try list.appendSlice(arena, builtins);
         }
         if (models.backend_discovery) |cache| {
-            const backend_rows = try BackendDriver.discovered_models(
+            const agy_timeout_ms = @min(
+                models.remaining_budget_ms(budget_end_ns),
+                BackendDriver.ANTIGRAVITY_MODELS_TIMEOUT_MS,
+            );
+            const backend_rows = try BackendDriver.discovered_models_with_timeout(
                 arena,
                 models.io,
                 models.clock,
                 cache,
                 models.env,
                 models.backend_overrides,
+                agy_timeout_ms,
             );
             var claude_ok: ?bool = null;
             for (backend_rows) |row| {
                 if (std.mem.eql(u8, row.provider, @import("claude.zig").PROVIDER)) {
                     const ready = claude_ok orelse blk: {
-                        const checked = try claude_backend_ready(arena, models.io, models.env);
+                        const claude_timeout_ms = @min(
+                            models.remaining_budget_ms(budget_end_ns),
+                            provider_check.CLAUDE_STATUS_TIMEOUT_MS,
+                        );
+                        const checked = try claude_backend_ready(
+                            arena,
+                            models.io,
+                            models.env,
+                            claude_timeout_ms,
+                        );
                         claude_ok = checked;
                         break :blk checked;
                     };
@@ -4452,6 +4487,7 @@ const Models = struct {
         provider: plugin.descriptor.Provider,
         link: provider_hook.Link,
         budget: *u8,
+        timeout_ms: u32,
     ) error{OutOfMemory}!?[]const plugin.descriptor.Model {
         if (models.fake_only or provider.models_origin == null) return null;
         const services = models.fold_plugins.?.services orelse return null;
@@ -4482,9 +4518,17 @@ const Models = struct {
         const cache = provider_catalog.Cache.Slot.prepare(slot, link.owner, generation, credential);
         if (config.descriptor.key_env.len > 0 and credential.len == 0) return null;
         const now = models.clock.wall_ms();
-        if (now >= cache.due_ms and budget.* > 0) {
+        if (now >= cache.due_ms and budget.* > 0 and timeout_ms > 0) {
             budget.* -= 1;
-            try cache.refresh(models.gpa, now, link, services.transport, provider, credential);
+            try cache.refresh_with_timeout(
+                models.gpa,
+                now,
+                link,
+                services.transport,
+                provider,
+                credential,
+                timeout_ms,
+            );
         }
         return cache.rows;
     }
@@ -7167,11 +7211,12 @@ fn claude_backend_ready(
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
+    timeout_ms: u32,
 ) error{OutOfMemory}!bool {
     if (env.get(CLAUDE_TOKEN_ENV)) |tok| {
         if (tok.len > 0) return true;
     }
-    const status = try provider_check.claude_status(arena, io, env);
+    const status = try provider_check.claude_status_with_timeout(arena, io, env, timeout_ms);
     return status.logged_in;
 }
 
@@ -7184,9 +7229,42 @@ test "runner process: claude_backend_ready requires OAuth token or Claude login"
     const arena = arena_state.allocator();
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    try testing.expect(!try claude_backend_ready(arena, testing.io, &env));
+    try testing.expect(!try claude_backend_ready(
+        arena,
+        testing.io,
+        &env,
+        provider_check.CLAUDE_STATUS_TIMEOUT_MS,
+    ));
+    try testing.expect(!try claude_backend_ready(arena, testing.io, &env, 0));
     try env.put(CLAUDE_TOKEN_ENV, "tok");
-    try testing.expect(try claude_backend_ready(arena, testing.io, &env));
+    try testing.expect(try claude_backend_ready(arena, testing.io, &env, 0));
+}
+
+test "runner process: model_rows remaining_budget_ms caps at zero after deadline" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var fake_clock: @import("../clock.zig").FakeClock = .{
+        .monotonic = 1_000 * std.time.ns_per_ms,
+    };
+    var models: Models = .init(
+        testing.allocator,
+        testing.io,
+        fake_clock.clock(),
+        &env,
+        false,
+        undefined,
+    );
+    defer models.deinit();
+    const budget_end_ns = fake_clock.monotonic +|
+        @as(u64, Models.MODEL_ROWS_BUDGET_MS) * std.time.ns_per_ms;
+    try testing.expectEqual(Models.MODEL_ROWS_BUDGET_MS, models.remaining_budget_ms(budget_end_ns));
+    fake_clock.advance_ns(4_500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 3_500), models.remaining_budget_ms(budget_end_ns));
+    fake_clock.advance_ns(3_500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), models.remaining_budget_ms(budget_end_ns));
+    fake_clock.advance_ns(500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), models.remaining_budget_ms(budget_end_ns));
 }
 
 // no reference test: git grep -nE 'YMIR_PROVIDER_(OPENAI|ANTHROPIC)[A-Z_]*_URL' a0301b53d

@@ -188,7 +188,7 @@ pub fn secret_ok(text: []const u8) bool {
 /// Claude Code's own token: the status run goes without it, so that a token of ymir's does not
 /// make Claude Code say "logged in" (src/gui/app_providers.odin:299-300).
 const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
-const CLAUDE_STATUS_TIMEOUT_MS = 30_000;
+pub const CLAUDE_STATUS_TIMEOUT_MS: u32 = 5_000;
 const CLAUDE_OUTPUT_BYTES_MAX = 64 * 1024;
 
 /// The status runs that a test build refused.
@@ -228,6 +228,16 @@ pub fn claude_status(
     io: std.Io,
     env: *const std.process.Environ.Map,
 ) error{OutOfMemory}!protocol.XClaudeLogin {
+    return claude_status_with_timeout(arena, io, env, CLAUDE_STATUS_TIMEOUT_MS);
+}
+
+pub fn claude_status_with_timeout(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    timeout_ms: u32,
+) error{OutOfMemory}!protocol.XClaudeLogin {
+    if (timeout_ms == 0) return .{ .known = true };
     const exe = try claude_login.which(arena, io, env.get("PATH") orelse "", "claude");
     if (exe.len == 0) return .{ .known = true };
     if (builtin.is_test) {
@@ -237,7 +247,7 @@ pub fn claude_status(
     var child_env = try env.clone(arena);
     _ = child_env.swapRemove(CLAUDE_TOKEN_ENV);
     const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(CLAUDE_STATUS_TIMEOUT_MS),
+        .raw = .fromMilliseconds(timeout_ms),
         .clock = .awake,
     } };
     const result = std.process.run(arena, io, .{

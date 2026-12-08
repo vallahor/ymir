@@ -530,9 +530,14 @@ pub const Client = struct {
 
     /// Start the model connection without making the frame thread wait for it.
     pub fn begin_catalog(client: *Client, session: []const u8) Error!void {
+        return client.begin_catalog_params(.{ .session = session });
+    }
+
+    /// Start any `model/list` request asynchronously with the client's full reply timeout.
+    pub fn begin_catalog_params(client: *Client, params: wire.ModelListParams) Error!void {
         client.cancel_catalog();
-        client.catalog_id = try client.start_request(.@"model/list", .{ .session = session });
-        client.catalog_deadline = client.deadline_from_now();
+        client.catalog_id = try client.start_request(.@"model/list", params);
+        client.catalog_deadline = client.catalog_deadline_from_now();
     }
 
     pub fn cancel_catalog(client: *Client) void {
@@ -559,6 +564,36 @@ pub const Client = struct {
         defer client.cancel_catalog();
         if (client.catalog_line.items.len == 0) return error.Timeout;
         return client.decode_reply(arena, .@"model/list", client.catalog_line.items);
+    }
+
+    /// Wait for the in-flight `begin_catalog*` reply using its own deadline.
+    pub fn wait_catalog(client: *Client, arena: Allocator) Error!wire.ModelListResult {
+        const id = client.catalog_id orelse return error.NotConnected;
+        const deadline = client.catalog_deadline;
+        defer client.cancel_catalog();
+        if (client.catalog_line.items.len != 0) {
+            return client.decode_reply(arena, .@"model/list", client.catalog_line.items);
+        }
+        var stale: u32 = 0;
+        while (stale <= STALE_REPLIES_MAX) {
+            const line = try client.read_line(deadline);
+            const head = client.decode_head(line) catch return error.BadMessage;
+            if (head.method != null) {
+                try client.push_pending(line);
+                continue;
+            }
+            const reply_id = integer_id(head);
+            if (client.provider_usage.receive(reply_id, client.scratch.allocator(), line)) {
+                continue;
+            }
+            if (try client.receive_diff(reply_id, line)) continue;
+            if (reply_id != id) {
+                stale += 1;
+                continue;
+            }
+            return client.decode_reply(arena, .@"model/list", line);
+        }
+        return error.Backlog;
     }
 
     pub fn begin_diff(client: *Client, params: wire.Params(.@"vcs/diff")) Error!i64 {
@@ -606,6 +641,16 @@ pub const Client = struct {
 
     fn deadline_from_now(client: *const Client) Io.Timeout {
         if (client.deadline) |deadline| return deadline;
+        const timeout: Io.Timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(client.config.timeout_ms),
+            .clock = .awake,
+        } };
+        return timeout.toDeadline(client.io);
+    }
+
+    /// Async catalog reads outlive the short attach deadline and use `config.timeout_ms`.
+    fn catalog_deadline_from_now(client: *const Client) Io.Timeout {
+        if (client.config.timeout_ms == 0) return client.deadline_from_now();
         const timeout: Io.Timeout = .{ .duration = .{
             .raw = .fromMilliseconds(client.config.timeout_ms),
             .clock = .awake,
