@@ -72,6 +72,8 @@ test {
     _ = @import("turn_card.zig");
     _ = @import("rich_block_test.zig");
     _ = @import("rich_block_view_test.zig");
+    _ = @import("UsagePage.zig");
+    _ = @import("usage_page_test.zig");
     _ = @import("composer_test.zig");
     _ = @import("pointer_test.zig");
     _ = @import("dock_test.zig");

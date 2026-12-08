@@ -735,6 +735,7 @@ pub fn has_pending_work(app: *const App) bool {
         app.palette.providers.wanted != null or
         app.settings_window.plugins.wanted != null or
         app.pending_undo != null or
+        app.usage_page.wants_call() or
         (app.current() != null and app.settings_window.fff.wanted != null);
 }
 
@@ -951,6 +952,7 @@ fn perform_intent(
     try paths_exist(app, client, arena, app.current());
     try read_ask_excerpts(app, client, arena);
     try sync_storage_worktrees(app, client, arena, project);
+    try sync_usage_page(app, client, arena, project);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
     }
@@ -1239,6 +1241,88 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
 /// Storage -> Worktrees: reads host worktree summaries and discards requested finished/clean
 /// worktrees via `x-ymir/host/summary` and `x-ymir/subagents/cleanup`.
 /// reference: src/gui/app_storage.odin:53-103 (storage_worktrees)
+/// The calls of Settings → Usage: the price update, the manual prices, then the summary. The
+/// host serves usage through a runner: the calls go through the current session, else the
+/// first one.
+fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const page = &app.usage_page;
+    if (!page.wants_call()) return;
+    const listed = app.current() orelse if (app.session_count() > 0) app.session_id(0) else {
+        _ = page.take_fetch();
+        _ = page.take_override_call();
+        _ = page.take_price_refresh();
+        page.set_no_session();
+        return;
+    };
+    const session = try arena.dupe(u8, listed);
+    if (!client.serves(.@"x-ymir/usage.summary")) {
+        _ = page.take_fetch();
+        _ = page.take_override_call();
+        _ = page.take_price_refresh();
+        page.set_failed("This host does not report usage");
+        return;
+    }
+    if (page.take_price_refresh()) {
+        if (client.usage_price_refresh(arena, .{ .session = session })) |result| {
+            page.prices_refreshed(result);
+        } else |err| switch (err) {
+            error.Remote => page.price_refresh_failed(client.last_error.message()),
+            else => |rest| return rest,
+        }
+    }
+    if (page.take_override_call()) |call| {
+        var params = call;
+        params.session = session;
+        var next: std.heap.ArenaAllocator = .init(app.gpa);
+        if (client.usage_price_override(next.allocator(), params)) |result| switch (params.action) {
+            .list => page.set_overrides(next, result.overrides),
+            .set, .delete => {
+                next.deinit();
+                page.override_done(params.action, result.deleted);
+            },
+        } else |err| {
+            next.deinit();
+            switch (err) {
+                error.Remote => page.override_failed(client.last_error.message()),
+                else => |rest| return rest,
+            }
+        }
+    }
+    const query = page.take_fetch() orelse return;
+    const offset_s = ymir_client.time.local_offset_s(@divTrunc(app.wall_ms, 1000));
+    const params: wire.XUsageSummaryParams = .{
+        .session = session,
+        .scope = query.scope,
+        .project_id = switch (query.scope) {
+            .project => switch (project) {
+                .id => |id| id,
+                // A folder the host did not list: the runner's own project.
+                .root => null,
+            },
+            .global, .session => null,
+        },
+        .session_id = switch (query.scope) {
+            .session => session,
+            .global, .project => null,
+        },
+        .include_subagents = query.include_subagents,
+        .window = query.window,
+        .provider = query.provider,
+        .group_by = query.group_by,
+        .tz_offset_min = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840)),
+    };
+    var next: std.heap.ArenaAllocator = .init(app.gpa);
+    if (client.usage_summary(next.allocator(), params)) |result| {
+        page.set_summary(next, result, app.wall_ms);
+    } else |err| {
+        next.deinit();
+        switch (err) {
+            error.Remote => page.set_failed(client.last_error.message()),
+            else => |rest| return rest,
+        }
+    }
+}
+
 fn sync_storage_worktrees(
     app: *App,
     client: *Client,

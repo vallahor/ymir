@@ -25,6 +25,7 @@ const SubagentProfiles = @import("SubagentProfiles.zig");
 const SandboxView = @import("SandboxView.zig");
 const CodeChecks = @import("CodeChecks.zig");
 const StoragePage = @import("StoragePage.zig");
+const UsagePage = @import("UsagePage.zig");
 const SettingsPages = @import("SettingsPages.zig");
 const state_file = @import("state.zig");
 const toasts_file = @import("toasts.zig");
@@ -472,6 +473,7 @@ pub const Window = struct {
         sandbox_view: *const SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
+        usage_page: *UsagePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
         client_settings: *SettingsPages.ClientSettings,
@@ -733,6 +735,7 @@ pub const Window = struct {
             sandbox_view,
             code_checks,
             storage_page,
+            usage_page,
             install_skills,
             pulls,
             client_settings,
@@ -1079,6 +1082,7 @@ pub const Window = struct {
         sandbox_view: *const SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
+        usage_page: *UsagePage,
         install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
         client_settings: *SettingsPages.ClientSettings,
@@ -1188,6 +1192,10 @@ pub const Window = struct {
         }
         if (page == .storage and pixel) {
             try storage_page.draw(ctx);
+            return null;
+        }
+        if (page == .usage and pixel) {
+            try usage_page.draw(ctx);
             return null;
         }
         if (page == .skills and pixel) {
