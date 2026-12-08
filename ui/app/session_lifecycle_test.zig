@@ -405,3 +405,45 @@ test "sessions: auto_skills_tick, kickoff_tick, and send_holds / held_tick" {
     app.session_up = true;
     try testing.expectEqual(@as(?wire.TurnMode, null), app.held_tick());
 }
+
+// PERF-2 trace: the app keeps no timeline of an inactive session. A switch back loads only
+// the snapshot that the subscribe reply carries (the `auto` tail), so a replay stays bounded.
+test "sessions: a switch back loads only its snapshot; no inactive history stays" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const first = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":3,"session":{"id":"s_a","status":"idle","last_seq":3},"items":[
+        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one"}},
+        \\ {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"two"}},
+        \\ {"id":"i_3","kind":"user_message","status":"completed","data":{"text":"three"}}]}
+    , .{});
+    try app.load_current(scratch, "s_a", &first, .existing);
+    try testing.expectEqual(@as(u32, 3), app.timeline.row_count());
+
+    const other = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":1,"session":{"id":"s_b","status":"idle","last_seq":1},"items":[
+        \\ {"id":"b_1","kind":"user_message","status":"completed","data":{"text":"b"}}]}
+    , .{});
+    try app.load_current(scratch, "s_b", &other, .existing);
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    try testing.expectEqual(@as(?u32, null), app.timeline.find("i_1"));
+    try testing.expect(app.find_open("s_a") != null);
+
+    // The tail of a longer history: the older rows come back by page, not with the switch.
+    const tail = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":4,"session":{"id":"s_a","status":"idle","last_seq":4},"items":[
+        \\ {"id":"i_3","kind":"user_message","status":"completed","data":{"text":"three"}},
+        \\ {"id":"i_4","kind":"agent_message","status":"completed","data":{"text":"four"}}],
+        \\ "history_cursor":"3"}
+    , .{});
+    try app.load_current(scratch, "s_a", &tail, .existing);
+    try testing.expectEqual(@as(u32, 2), app.timeline.row_count());
+    try testing.expectEqual(@as(?u32, null), app.timeline.find("i_1"));
+    try testing.expectEqual(@as(?u32, null), app.timeline.find("b_1"));
+    try testing.expectEqualStrings("four", app.timeline.row(1).body);
+    try testing.expectEqual(@as(i64, 4), app.timeline.last_seq);
+    try testing.expectEqualStrings("3", app.timeline.history_cursor().?);
+}
