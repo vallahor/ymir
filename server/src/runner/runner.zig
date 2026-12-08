@@ -550,7 +550,7 @@ pub const Options = struct {
     ymir_db: ?sqlite.Db = null,
     /// Pricer backed by `ymir_db`; `.none` when unavailable.
     pricer: prices.Pricer = .none,
-    /// Optional price catalog source override for tests; null uses `prices.HttpSource`.
+    /// Optional rate catalog source; defaults to live HTTP when null.
     price_source: ?prices.Source = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
@@ -712,6 +712,11 @@ const Caller = struct {
 
     fn admin(caller: Caller) bool {
         return caller.level == null or caller.level.? == .admin;
+    }
+
+    /// True when the caller is local (direct runner pipe or host-authenticated `"local"`).
+    fn local(caller: Caller) bool {
+        return std.mem.eql(u8, caller.author.via, "local");
     }
 
     /// The host lets a drive client call the admin methods: a local drive client is the
@@ -4192,7 +4197,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"files/undo" => runner.files_undo(arena, message),
         .@"x-ymir/payload" => runner.payload(arena, message),
         .@"x-ymir/usage" => runner.provider_usage(arena, message),
-        .@"x-ymir/usage.summary" => runner.usage_summary_rpc(arena, message),
+        .@"x-ymir/usage.summary" => runner.usage_summary_rpc(arena, message, caller),
         .@"x-ymir/usage.price_override" => runner.usage_price_override(arena, message, caller),
         .@"x-ymir/usage.price_refresh" => runner.usage_price_refresh(arena, message, caller),
         .@"x-ymir/continuation" => runner.continuation_rpc(arena, message, caller),
@@ -4727,12 +4732,11 @@ fn pull_provider_limit(
 fn collect_summary_limits(
     runner: *Runner,
     arena: std.mem.Allocator,
+    caller: Caller,
     params: protocol.XUsageSummaryParams,
     summary_providers: []const []const u8,
 ) std.mem.Allocator.Error![]const protocol.XUsageLimit {
-    if (params.author) |author| {
-        if (!std.mem.eql(u8, author.via, "local")) return &.{};
-    }
+    if (!caller.local()) return &.{};
     const reader = runner.usage_reader orelse return &.{};
     const selected = try runner.current_selected_provider(arena);
     var candidates: std.ArrayList([]const u8) = .empty;
@@ -4765,6 +4769,7 @@ fn usage_summary_rpc(
     runner: *Runner,
     arena: std.mem.Allocator,
     message: envelope.Message,
+    caller: Caller,
 ) (std.mem.Allocator.Error || codec.EncodeError)!void {
     const params = try runner.params_of(protocol.XUsageSummaryParams, arena, message) orelse return;
     if (params.tz_offset_min < -840 or params.tz_offset_min > 840) {
@@ -4774,12 +4779,39 @@ fn usage_summary_rpc(
             "tz_offset_min must be between -840 and 840",
         );
     }
+    const default_project = if (runner.project_id.len > 0) runner.project_id else runner.root;
+    if (!caller.local()) {
+        switch (params.scope) {
+            .global => return runner.reply_kind(
+                message.id,
+                .forbidden,
+                "global usage summary is local only",
+            ),
+            .project => if (params.project_id) |pid| {
+                if (pid.len > 0 and !std.mem.eql(u8, pid, default_project)) {
+                    return runner.reply_kind(
+                        message.id,
+                        .forbidden,
+                        "cross-project usage summary is local only",
+                    );
+                }
+            },
+            .session => if (params.session_id) |sid| {
+                if (sid.len > 0 and !std.mem.eql(u8, sid, runner.session_id)) {
+                    return runner.reply_kind(
+                        message.id,
+                        .forbidden,
+                        "cross-session usage summary is local only",
+                    );
+                }
+            },
+        }
+    }
     const db = runner.ymir_db orelse return runner.reply_unsupported(
         message.id,
         message.method,
         "ymir.db is not available",
     );
-    const default_project = if (runner.project_id.len > 0) runner.project_id else runner.root;
     const scope: usage_summary.Scope = switch (params.scope) {
         .global => .global,
         .project => .{ .project = if (params.project_id) |pid|
@@ -4848,7 +4880,7 @@ fn usage_summary_rpc(
             .sessions_count = row.sessions_count,
         };
     }
-    const limits = try runner.collect_summary_limits(arena, params, summary.providers);
+    const limits = try runner.collect_summary_limits(arena, caller, params, summary.providers);
     try runner.reply(message.id, protocol.XUsageSummaryResult{
         .totals = convert_token_totals(summary.totals),
         .cost = convert_cost_totals(summary.cost),
@@ -9673,13 +9705,62 @@ test "runner: usage.summary aggregates scopes, refuses bad enums, and includes l
     );
     try t.expect(std.mem.find(u8, out.written(), "\"records\":2") != null);
 
-    // Remote caller gets empty limits array (local account usage is never exposed remotely).
+    // Local caller can inspect another project or session explicitly.
     out.clearRetainingCapacity();
     try runner.handle_line(
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/usage.summary\"," ++
+        "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"project\"," ++
+            "\"project_id\":\"/other/project\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":1") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\"," ++
+            "\"session_id\":\"s_other\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":1") != null);
+
+    // Remote caller is refused global scope (both default and explicit) and foreign ids.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"x-ymir/usage.summary\"," ++
             "\"params\":{\"session\":\"s_1\",\"author\":{\"id\":\"u\",\"name\":\"U\"," ++
             "\"via\":\"link:remote\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"global\"," ++
+            "\"author\":{\"id\":\"u\",\"name\":\"U\",\"via\":\"link:remote\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"project\"," ++
+            "\"project_id\":\"/other/project\"," ++
+            "\"author\":{\"id\":\"u\",\"name\":\"U\",\"via\":\"link:remote\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\"," ++
+            "\"session_id\":\"s_other\"," ++
+            "\"author\":{\"id\":\"u\",\"name\":\"U\",\"via\":\"link:remote\"}}}",
+    }) |req| {
+        out.clearRetainingCapacity();
+        try runner.handle_line(req);
+        try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
+    }
+
+    // Remote caller can read its own session and project scopes with empty limits.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":54,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\"," ++
+            "\"author\":{\"id\":\"u\",\"name\":\"U\",\"via\":\"link:remote\"}}}",
     );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":2") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"limits\":[]") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"project\"," ++
+            "\"author\":{\"id\":\"u\",\"name\":\"U\",\"via\":\"link:remote\"}}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":2") != null);
     try t.expect(std.mem.find(u8, out.written(), "\"limits\":[]") != null);
 
     // Invalid closed enum tags are rejected cleanly.

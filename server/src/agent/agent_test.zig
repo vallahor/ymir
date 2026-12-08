@@ -12183,6 +12183,7 @@ test "agent core: usage_recorder records conversation, summary, and keepwarm cal
         defer h.close();
         h.native.config.usage_recorder = capture.recorder();
         h.native.config.usage_run_id = "run_7";
+        const nonce = h.native.usage_nonce;
         h.native.set_fold_at(12);
         h.native.set_fold_keep(9);
 
@@ -12199,22 +12200,44 @@ test "agent core: usage_recorder records conversation, summary, and keepwarm cal
         const e1 = capture.events.items[1];
         const e2 = capture.events.items[2];
         try testing.expectEqual(usage_ledger.RecordKind.conversation, e0.kind);
+        var key_buf: [128]u8 = undefined;
         try testing.expectEqual(@as(u64, 120), e0.input);
         try testing.expectEqual(@as(u64, 3), e0.output);
         try testing.expectApproxEqAbs(@as(f64, 0.005), e0.reported_cost_usd.?, 1e-9);
-        try testing.expectEqualStrings("s_test:run_7:1:1:conversation", e0.dedupe_key);
+        try testing.expectEqualStrings(
+            try std.fmt.bufPrint(
+                &key_buf,
+                "s_test:run_7:{x:0>16}:1:1:conversation",
+                .{nonce},
+            ),
+            e0.dedupe_key,
+        );
 
         try testing.expectEqual(usage_ledger.RecordKind.summary, e1.kind);
         try testing.expectEqual(@as(u64, 80), e1.input);
         try testing.expectEqual(@as(u64, 2), e1.output);
         try testing.expectApproxEqAbs(@as(f64, 0.001), e1.reported_cost_usd.?, 1e-9);
-        try testing.expectEqualStrings("s_test:run_7:2:2:summary", e1.dedupe_key);
+        try testing.expectEqualStrings(
+            try std.fmt.bufPrint(
+                &key_buf,
+                "s_test:run_7:{x:0>16}:2:2:summary",
+                .{nonce},
+            ),
+            e1.dedupe_key,
+        );
 
         try testing.expectEqual(usage_ledger.RecordKind.conversation, e2.kind);
         try testing.expectEqual(@as(u64, 90), e2.input);
         try testing.expectEqual(@as(u64, 4), e2.output);
         try testing.expectApproxEqAbs(@as(f64, 0.004), e2.reported_cost_usd.?, 1e-9);
-        try testing.expectEqualStrings("s_test:run_7:2:3:conversation", e2.dedupe_key);
+        try testing.expectEqualStrings(
+            try std.fmt.bufPrint(
+                &key_buf,
+                "s_test:run_7:{x:0>16}:2:3:conversation",
+                .{nonce},
+            ),
+            e2.dedupe_key,
+        );
     }
 
     // Part 2: keepwarm ping records a `.keepwarm` entry with accurate cache tokens and dedupe key.
@@ -12275,4 +12298,168 @@ test "agent core: usage_recorder records conversation, summary, and keepwarm cal
         try testing.expectEqual(@as(usize, 1), keepwarm_count);
         try testing.expectEqual(@as(usize, 2), conv_count);
     }
+}
+
+test "agent core: resumed sessions emit distinct usage_ledger rows and preserve exact dedupe" {
+    const usage_ledger = @import("../spend/usage_ledger.zig");
+    const usage_summary = @import("../spend/usage_summary.zig");
+    const wire_ids = @import("../wire/ids.zig");
+
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+
+    // Full 128-byte session ids differing only at the final byte must never truncate or collide.
+    var long_session_a: [wire_ids.SESSION_ID_BYTES_MAX]u8 = @splat('a');
+    var long_session_b: [wire_ids.SESSION_ID_BYTES_MAX]u8 = @splat('a');
+    long_session_b[long_session_b.len - 1] = 'b';
+
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "ok", .deltas = 2, .prompt_tokens = 100, .cost = 0.01 } },
+    };
+
+    // Case 1: main/oracle session resume (usage_run_id = "") across two separate Native instances.
+    for (0..2) |_| {
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var recorder: usage_ledger.DbUsageRecorder = .{
+            .db = db,
+            .project_id = "proj_resume",
+            .project_path = "/work/proj_resume",
+            .session_id = &long_session_a,
+            .root_session_id = &long_session_a,
+            .run_id = "",
+        };
+        h.native.config.session = &long_session_a;
+        h.native.config.usage_run_id = "";
+        h.native.config.usage_recorder = recorder.recorder();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "turn" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+    }
+
+    // Case 2: crash-restarted worker (same session_id and same non-empty usage_run_id).
+    for (0..2) |_| {
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var recorder: usage_ledger.DbUsageRecorder = .{
+            .db = db,
+            .project_id = "proj_resume",
+            .project_path = "/work/proj_resume",
+            .session_id = "s_worker_1",
+            .root_session_id = &long_session_a,
+            .run_id = "yw_resume_1",
+        };
+        h.native.config.session = "s_worker_1";
+        h.native.config.usage_run_id = "yw_resume_1";
+        h.native.config.usage_recorder = recorder.recorder();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "retry" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+    }
+
+    // Case 3: second 128-byte session id differing only at byte 127 records cleanly too.
+    {
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var recorder: usage_ledger.DbUsageRecorder = .{
+            .db = db,
+            .project_id = "proj_resume",
+            .project_path = "/work/proj_resume",
+            .session_id = &long_session_b,
+            .root_session_id = &long_session_b,
+            .run_id = "",
+        };
+        h.native.config.session = &long_session_b;
+        h.native.config.usage_run_id = "";
+        h.native.config.usage_recorder = recorder.recorder();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "turn b" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+    }
+
+    // Case 4: exact duplicate dedupe_key still deduplicates to a single row.
+    {
+        var recorder: usage_ledger.DbUsageRecorder = .{
+            .db = db,
+            .project_id = "proj_resume",
+            .project_path = "/work/proj_resume",
+            .session_id = "s_exact_dedupe",
+            .root_session_id = "s_exact_dedupe",
+            .run_id = "",
+        };
+        const event: usage_ledger.CallEvent = .{
+            .ts_ms = 1_800_000_000_000,
+            .provider = "prov_a",
+            .model = "model_1",
+            .kind = .conversation,
+            .tokens = .{ .input = 50, .output = 10 },
+            .dedupe_key = "s_exact_dedupe::deadbeefcafebabe:1:1:conversation",
+        };
+        recorder.recorder().record(event);
+        recorder.recorder().record(event);
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const now_ms: i64 = 1_800_000_000_000;
+    const main_only = try usage_summary.summarize(db, arena, .none, .{
+        .scope = .{ .session = .{ .session_id = &long_session_a, .include_subagents = false } },
+        .window = .all,
+        .now_ms = now_ms,
+    });
+    try testing.expectEqual(@as(u64, 2), main_only.totals.records);
+
+    const worker_only = try usage_summary.summarize(db, arena, .none, .{
+        .scope = .{ .session = .{ .session_id = "s_worker_1", .include_subagents = false } },
+        .window = .all,
+        .now_ms = now_ms,
+    });
+    try testing.expectEqual(@as(u64, 2), worker_only.totals.records);
+
+    const subtree = try usage_summary.summarize(db, arena, .none, .{
+        .scope = .{ .session = .{ .session_id = &long_session_a, .include_subagents = true } },
+        .window = .all,
+        .now_ms = now_ms,
+    });
+    try testing.expectEqual(@as(u64, 4), subtree.totals.records);
+
+    const session_b = try usage_summary.summarize(db, arena, .none, .{
+        .scope = .{ .session = .{ .session_id = &long_session_b, .include_subagents = false } },
+        .window = .all,
+        .now_ms = now_ms,
+    });
+    try testing.expectEqual(@as(u64, 1), session_b.totals.records);
+
+    const dedupe_only = try usage_summary.summarize(db, arena, .none, .{
+        .scope = .{ .session = .{ .session_id = "s_exact_dedupe", .include_subagents = false } },
+        .window = .all,
+        .now_ms = now_ms,
+    });
+    try testing.expectEqual(@as(u64, 1), dedupe_only.totals.records);
+
+    // Verify stored dedupe_key preserved the full 128-byte session id without truncation.
+    var stmt = try db.prepare(
+        "SELECT dedupe_key FROM usage_ledger WHERE session_id = ? LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, &long_session_b);
+    try testing.expect(try stmt.step());
+    const stored_key = stmt.column_text(0);
+    try testing.expect(std.mem.startsWith(u8, stored_key, &long_session_b));
 }

@@ -31,6 +31,7 @@ const anthropic_wire = @import("../providers/anthropic.zig");
 const tool_args = @import("../providers/tool_args.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
+const wire_ids = @import("../wire/ids.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const clock_module = @import("../clock.zig");
@@ -220,6 +221,8 @@ run_stats: telemetry.RunStats = .{},
 rules: rules_module.Set,
 /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
 emit_ns: std.atomic.Value(u64) = .init(0),
+/// Per-instance nonce so resumed or restarted sessions never collide in `dedupe_key`.
+usage_nonce: u64 = 0,
 /// Monotonic counters for deterministic `usage_ledger` dedupe keys across threads.
 usage_turn_seq: std.atomic.Value(u64) = .init(0),
 usage_call_seq: std.atomic.Value(u64) = .init(0),
@@ -684,11 +687,14 @@ pub fn mask_result(
 }
 
 pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
+    var nonce_bytes: [8]u8 = undefined;
+    io.random(&nonce_bytes);
     var native: Native = .{
         .gpa = gpa,
         .io = io,
         .clock = clock,
         .config = config,
+        .usage_nonce = std.mem.readInt(u64, &nonce_bytes, .little),
         .policy_now = config.policy_block,
         .client = .{ .allocator = gpa, .io = io },
         .history = .init(gpa),
@@ -2924,16 +2930,22 @@ fn record_usage(
     if (native.config.usage_recorder.record_fn == null) return;
     const turn_seq = native.usage_turn_seq.load(.monotonic);
     const call_seq = native.usage_call_seq.fetchAdd(1, .monotonic) + 1;
-    var dedupe_buf: [256]u8 = undefined;
-    const session_part = native.config.session[0..@min(native.config.session.len, 96)];
-    const run_part = native.config.usage_run_id[0..@min(native.config.usage_run_id.len, 96)];
-    const dedupe_key: ?[]const u8 = std.fmt.bufPrint(&dedupe_buf, "{s}:{s}:{d}:{d}:{s}", .{
-        session_part,
-        run_part,
-        turn_seq,
-        call_seq,
-        @tagName(kind),
-    }) catch null;
+    var dedupe_buf: [384]u8 = undefined;
+    const id_max: usize = wire_ids.SESSION_ID_BYTES_MAX;
+    const session_part = native.config.session[0..@min(native.config.session.len, id_max)];
+    const run_part = native.config.usage_run_id[0..@min(native.config.usage_run_id.len, id_max)];
+    const dedupe_key: ?[]const u8 = std.fmt.bufPrint(
+        &dedupe_buf,
+        "{s}:{s}:{x:0>16}:{d}:{d}:{s}",
+        .{
+            session_part,
+            run_part,
+            native.usage_nonce,
+            turn_seq,
+            call_seq,
+            @tagName(kind),
+        },
+    ) catch null;
     native.config.usage_recorder.record(.{
         .ts_ms = ts_ms,
         .provider = native.config.descriptor.id,

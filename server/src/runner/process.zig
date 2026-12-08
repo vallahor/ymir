@@ -47,7 +47,9 @@ const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
+const wire_ids = @import("../wire/ids.zig");
 const protocol = @import("../wire/protocol.zig");
+const subagent_actor = @import("../subagent/actor.zig");
 const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
 const Loop = @import("../loop/loop.zig");
@@ -293,10 +295,10 @@ fn resolve_root_session_id(
     if (worker_run) |run_row| {
         if (env_root) |val| {
             const trimmed = std.mem.trim(u8, val, " \t\r\n");
-            if (trimmed.len > 0) return trimmed;
+            if (wire_ids.valid_session_id(trimmed)) return trimmed;
         }
         if (std.mem.cutPrefix(u8, run_row.parent, "sup:")) |sup| {
-            if (sup.len > 0) return sup;
+            if (wire_ids.valid_session_id(sup)) return sup;
         }
         const path = paths.project_file(arena, paths.Os.native, root, .project_db) catch
             return session_id;
@@ -308,9 +310,9 @@ fn resolve_root_session_id(
             std.log.warn("runner: busy_timeout for root session lookup failed: {t}", .{err});
         };
         var parent = run_row.parent;
-        for (0..32) |_| {
+        for (0..subagent_actor.DEPTH_MAX) |_| {
             if (std.mem.cutPrefix(u8, parent, "sup:")) |sup| {
-                if (sup.len > 0) return sup;
+                if (wire_ids.valid_session_id(sup)) return sup;
             }
             const next = (worker_db.run_get(db, arena, parent) catch return session_id) orelse
                 return session_id;
@@ -319,9 +321,44 @@ fn resolve_root_session_id(
         return session_id;
     }
     if (oracle_source_of(arena, root, session_id)) |source| {
-        if (source.len > 0) return source;
+        if (wire_ids.valid_session_id(source)) return source;
     }
     return session_id;
+}
+
+test "runner process: resolve_root_session_id validates env_root and falls back safely" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const run_row: WorkerRun = .{
+        .id = "yw_child",
+        .created_ms = 1,
+        .worktree = false,
+        .parent = "sup:s_parent_ok",
+    };
+
+    try testing.expectEqualStrings(
+        "s_env_valid_1",
+        resolve_root_session_id(arena, "/nonexistent", "s_worker", run_row, "  s_env_valid_1 \n"),
+    );
+
+    const too_long: [wire_ids.SESSION_ID_BYTES_MAX + 1]u8 = @splat('x');
+    for ([_][]const u8{
+        "",
+        "   ",
+        "../escape",
+        "s_bad\x00nul",
+        "s_bad\x1fctrl",
+        "s_bad space",
+        &too_long,
+    }) |bad_env| {
+        try testing.expectEqualStrings(
+            "s_parent_ok",
+            resolve_root_session_id(arena, "/nonexistent", "s_worker", run_row, bad_env),
+        );
+    }
 }
 
 // no reference test: the Zig runner reads its own run row; this project has more runs than
