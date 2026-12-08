@@ -3,6 +3,7 @@ const Images = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
+const stb = @import("stb_png");
 const mention = @import("mention.zig");
 const markdown = ymui.markdown;
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,19 @@ pub const COUNT_MAX = 8;
 pub const PROMPT_BYTES_MAX = 2 * 1024 * 1024;
 /// Maximum file size probed on attach (reference: `src/attach/attach.odin:14`, 8 * 5 MiB).
 pub const READ_BYTES_MAX: u32 = 40 * 1024 * 1024;
+/// Images over this byte size or long edge shrink on insert so several screenshots fit together.
+const SHRINK_TARGET_BYTES: u32 = 512 * 1024;
+const SHRINK_MAX_SIDE: c_int = 1568;
+const SHRINK_FALLBACK_SIDES = [_]c_int{ 1280, 1024 };
+const SHRINK_PIXELS_MAX: u64 = 64 * 1024 * 1024;
+const RGBA_BYTES: c_int = 4;
+const RGB_BYTES: c_int = 3;
+const JPEG_QUALITY_HIGH: c_int = 85;
+const JPEG_QUALITY_LOW: c_int = 72;
+const JPEG_QUALITY_FALLBACK: c_int = 75;
+const EXIF_SEGMENTS_MAX: usize = 64;
+const EXIF_FILL_MAX: usize = 64;
+const EXIF_ENTRIES_MAX: usize = 256;
 const STORAGE_BYTES_MAX = 64 * 1024 * 1024;
 pub const STORAGE_COUNT_MAX = 512;
 const PATH_BYTES_MAX = 4096;
@@ -153,15 +167,24 @@ pub fn read_file(io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
     defer file.close(io);
     const stat = file.stat(io) catch return error.Unreadable;
     if (stat.kind != .file or stat.size == 0) return error.Unreadable;
-    if (stat.size > READ_BYTES_MAX or stat.size > PROMPT_BYTES_MAX) return error.TooLarge;
+    if (stat.size > READ_BYTES_MAX) return error.TooLarge;
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    return reader.interface.allocRemaining(gpa, .limited(PROMPT_BYTES_MAX + 1)) catch |err|
-        switch (err) {
+    const data = reader.interface.allocRemaining(gpa, .limited(READ_BYTES_MAX + 1)) catch |err|
+        return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ReadFailed => error.Unreadable,
             error.StreamTooLong => error.TooLarge,
         };
+    if (data.len == 0) {
+        gpa.free(data);
+        return error.Unreadable;
+    }
+    if (data.len > READ_BYTES_MAX) {
+        gpa.free(data);
+        return error.TooLarge;
+    }
+    return data;
 }
 
 const Chip = struct {
@@ -183,16 +206,37 @@ pub fn insert(
 ) Error![]const u8 {
     assert(chip.caret <= chip.text.len);
     if (chip.data.len == 0) return error.Unreadable;
-    const mime = Mime.sniff(chip.data) orelse return error.NotImage;
+    const sniffed_mime = Mime.sniff(chip.data) orelse return error.NotImage;
     const active = images.scan(chip.text) catch |err| return err;
     if (active.count == COUNT_MAX) return error.TooMany;
-    if (chip.data.len > READ_BYTES_MAX or chip.data.len > PROMPT_BYTES_MAX) return error.TooLarge;
-    if (chip.data.len > PROMPT_BYTES_MAX - active.bytes) return error.TooMuch;
-    if (images.entries.len == STORAGE_COUNT_MAX or
-        chip.data.len > STORAGE_BYTES_MAX - images.bytes.items.len) return error.StorageFull;
+    if (chip.data.len > READ_BYTES_MAX) return error.TooLarge;
+    if (images.entries.len == STORAGE_COUNT_MAX) return error.StorageFull;
+    const remaining_budget: usize = PROMPT_BYTES_MAX - active.bytes;
+    if (remaining_budget == 0) {
+        return if (chip.data.len > PROMPT_BYTES_MAX) error.TooLarge else error.TooMuch;
+    }
+    var shrunk_bytes: ?[]u8 = null;
+    defer if (shrunk_bytes) |buf| gpa.free(buf);
+    var stored_data: []const u8 = chip.data;
+    var mime: Mime = sniffed_mime;
+    switch (try shrink_for_prompt(gpa, chip.data, sniffed_mime, remaining_budget)) {
+        .keep => {},
+        .shrunk => |s| {
+            shrunk_bytes = s.bytes;
+            stored_data = s.bytes;
+            mime = s.mime;
+        },
+        .too_much => return error.TooMuch,
+    }
+    if (stored_data.len > PROMPT_BYTES_MAX) return error.TooLarge;
+    if (stored_data.len > remaining_budget) return error.TooMuch;
+    if (stored_data.len > STORAGE_BYTES_MAX - images.bytes.items.len) return error.StorageFull;
     var name_buffer: [mention.LABEL_BYTES_MAX - ID_BYTES]u8 = undefined;
-    const filename = if (chip.source) |source| sanitize(&name_buffer, source) else std.mem.print(&name_buffer, "pasted-{d}.{t}", .{ images.pasted + 1, mime }) catch
-        unreachable; // The count never exceeds STORAGE_COUNT_MAX.
+    const filename = if (chip.source) |source|
+        sanitize(&name_buffer, source)
+    else
+        std.mem.print(&name_buffer, "pasted-{d}.{t}", .{ images.pasted + 1, mime }) catch
+            unreachable; // The count never exceeds STORAGE_COUNT_MAX.
     var short: [name_buffer.len]u8 = undefined;
     const name = if (chip.ctx) |ctx| fit_name(ctx, filename, chip.width, &short) else filename;
     const id: ImageId = @fromBackingInt(@as(u16, @intCast(images.entries.len)));
@@ -200,16 +244,314 @@ pub fn insert(
     const value = chip_text(scratch, .{ .lead = lead, .name = name, .id = id }) orelse
         return error.NoRoom;
     try images.entries.ensureUnusedCapacity(gpa, 1);
-    try images.bytes.ensureUnusedCapacity(gpa, chip.data.len);
+    try images.bytes.ensureUnusedCapacity(gpa, stored_data.len);
     errdefer comptime unreachable;
     images.entries.appendAssumeCapacity(.{
         .start = @intCast(images.bytes.items.len),
-        .len = @intCast(chip.data.len),
+        .len = @intCast(stored_data.len),
         .mime = mime,
     });
-    images.bytes.appendSliceAssumeCapacity(chip.data);
+    images.bytes.appendSliceAssumeCapacity(stored_data);
     if (chip.source == null) images.pasted += 1;
     return value;
+}
+
+const ShrinkResult = union(enum) {
+    keep,
+    shrunk: struct { bytes: []u8, mime: Mime },
+    too_much,
+};
+
+const EncodeOutput = struct {
+    arena: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    out_of_memory: bool = false,
+};
+
+fn stb_write_cb(context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void {
+    const output: *EncodeOutput = @ptrCast(@alignCast(context.?));
+    if (output.out_of_memory or size <= 0) return;
+    const bytes: [*]const u8 = @ptrCast(data.?);
+    output.bytes.appendSlice(output.arena, bytes[0..@intCast(size)]) catch |err| switch (err) {
+        error.OutOfMemory => output.out_of_memory = true,
+    };
+}
+
+/// Shrinks oversized PNG or unrotated JPEG images to fit `remaining_budget` (targeting
+/// `SHRINK_TARGET_BYTES` so multiple Retina screenshots fit in one prompt). Small images
+/// (`<= SHRINK_TARGET_BYTES`, `<= remaining_budget`, and long edge `<= SHRINK_MAX_SIDE`) stay
+/// byte-identical.
+fn shrink_for_prompt(
+    gpa: Allocator,
+    data: []const u8,
+    mime: Mime,
+    remaining_budget: usize,
+) Allocator.Error!ShrinkResult {
+    switch (mime) {
+        .png => {},
+        .jpeg => if (jpeg_has_exif_transform(data)) return .keep,
+        .gif, .webp => return .keep,
+    }
+    if (data.len > std.math.maxInt(c_int)) return .keep;
+    const length: c_int = @intCast(data.len);
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var comp: c_int = 0;
+    if (stb.stbi_info_from_memory(data.ptr, length, &w, &h, &comp) == 0) return .keep;
+    if (w <= 0 or h <= 0) return .keep;
+    const long_edge = @max(w, h);
+    const over_size = data.len > SHRINK_TARGET_BYTES or data.len > remaining_budget;
+    if (!over_size and long_edge <= SHRINK_MAX_SIDE) return .keep;
+    const pixel_count = @as(u64, @intCast(w)) * @as(u64, @intCast(h));
+    if (pixel_count > SHRINK_PIXELS_MAX) return .keep;
+
+    const pixels = stb.stbi_load_from_memory(data.ptr, length, &w, &h, &comp, RGBA_BYTES);
+    if (pixels == null) return .keep;
+    defer stb.stbi_image_free(pixels);
+    if (w <= 0 or h <= 0) return .keep;
+
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    const target = @min(@as(usize, SHRINK_TARGET_BYTES), remaining_budget);
+    const base_dims = scaled_dims(w, h, SHRINK_MAX_SIDE);
+    const orig_len = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * RGBA_BYTES;
+    const base_rgba: []const u8 = if (base_dims.w == w and base_dims.h == h)
+        pixels[0..orig_len]
+    else
+        (try resize_rgba(arena, pixels, w, h, base_dims.w, base_dims.h)) orelse return .keep;
+
+    var best_bytes: []const u8 = &.{};
+    var best_mime: Mime = mime;
+
+    // 1. PNG at primary dimensions (<= 1568 px) preserves crisp UI text when it fits.
+    if (mime == .png) {
+        if (try encode_png(arena, base_rgba, base_dims.w, base_dims.h)) |png_bytes| {
+            consider_candidate(&best_bytes, &best_mime, png_bytes, .png);
+            if (best_bytes.len <= target) {
+                return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
+            }
+        }
+    }
+
+    // 2. JPEG quality 85 -> 72 at primary dimensions (alpha composited over white).
+    const base_rgb = try composite_rgb_over_white(arena, base_rgba, base_dims.w, base_dims.h);
+    for ([_]c_int{ JPEG_QUALITY_HIGH, JPEG_QUALITY_LOW }) |quality| {
+        if (try encode_jpeg(arena, base_rgb, base_dims.w, base_dims.h, quality)) |jpg_bytes| {
+            consider_candidate(&best_bytes, &best_mime, jpg_bytes, .jpeg);
+            if (best_bytes.len <= target) {
+                return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
+            }
+        }
+    }
+
+    // 3. Downscale further (1280 -> 1024 px, JPEG quality 75) if still above target.
+    for (SHRINK_FALLBACK_SIDES) |max_side| {
+        if (@max(w, h) <= max_side) continue;
+        const dims = scaled_dims(w, h, max_side);
+        const fb_rgba = (try resize_rgba(arena, pixels, w, h, dims.w, dims.h)) orelse continue;
+        const fb_rgb = try composite_rgb_over_white(arena, fb_rgba, dims.w, dims.h);
+        if (try encode_jpeg(arena, fb_rgb, dims.w, dims.h, JPEG_QUALITY_FALLBACK)) |jpg_bytes| {
+            consider_candidate(&best_bytes, &best_mime, jpg_bytes, .jpeg);
+            if (best_bytes.len <= target) {
+                return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
+            }
+        }
+    }
+
+    return finish_shrink(gpa, data, remaining_budget, target, best_bytes, best_mime);
+}
+
+fn consider_candidate(
+    best_bytes: *[]const u8,
+    best_mime: *Mime,
+    candidate: []const u8,
+    candidate_mime: Mime,
+) void {
+    if (candidate.len == 0) return;
+    if (best_bytes.len == 0 or candidate.len < best_bytes.len) {
+        best_bytes.* = candidate;
+        best_mime.* = candidate_mime;
+    }
+}
+
+fn finish_shrink(
+    gpa: Allocator,
+    original: []const u8,
+    remaining_budget: usize,
+    target: usize,
+    best_bytes: []const u8,
+    best_mime: Mime,
+) Allocator.Error!ShrinkResult {
+    if (best_bytes.len == 0 or best_bytes.len > PROMPT_BYTES_MAX) return .keep;
+    if (best_bytes.len > remaining_budget) return .too_much;
+    if (original.len <= target and best_bytes.len >= original.len) return .keep;
+    if (original.len <= remaining_budget and best_bytes.len >= original.len) return .keep;
+    return .{ .shrunk = .{
+        .bytes = try gpa.dupe(u8, best_bytes),
+        .mime = best_mime,
+    } };
+}
+
+fn scaled_dims(w: c_int, h: c_int, max_side: c_int) struct { w: c_int, h: c_int } {
+    const long_edge = @max(w, h);
+    if (long_edge <= max_side) return .{ .w = w, .h = h };
+    const factor = @as(f64, @floatFromInt(max_side)) / @as(f64, @floatFromInt(long_edge));
+    return .{ .w = scaled_side(w, factor), .h = scaled_side(h, factor) };
+}
+
+fn scaled_side(side: c_int, factor: f64) c_int {
+    const value: c_int = @intFromFloat(@as(f64, @floatFromInt(side)) * factor + 0.5);
+    return @max(value, 1);
+}
+
+fn resize_rgba(
+    arena: Allocator,
+    src: [*]const u8,
+    src_w: c_int,
+    src_h: c_int,
+    dst_w: c_int,
+    dst_h: c_int,
+) Allocator.Error!?[]u8 {
+    const dst_len = @as(usize, @intCast(dst_w)) * @as(usize, @intCast(dst_h)) * RGBA_BYTES;
+    const dst = try arena.alloc(u8, dst_len);
+    const resized = stb.stbir_resize_uint8_srgb(
+        src,
+        src_w,
+        src_h,
+        0,
+        dst.ptr,
+        dst_w,
+        dst_h,
+        0,
+        stb.STBIR_RGBA,
+    );
+    if (resized == null) return null;
+    return dst;
+}
+
+fn composite_rgb_over_white(
+    arena: Allocator,
+    rgba: []const u8,
+    w: c_int,
+    h: c_int,
+) Allocator.Error![]u8 {
+    const count = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
+    const rgb = try arena.alloc(u8, count * RGB_BYTES);
+    for (0..count) |i| {
+        const src = rgba[i * 4 ..][0..4];
+        const dst = rgb[i * 3 ..][0..3];
+        const a: u16 = src[3];
+        if (a == 255) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else {
+            const bg: u16 = 255 * (255 - a);
+            dst[0] = @intCast((@as(u16, src[0]) * a + bg + 127) / 255);
+            dst[1] = @intCast((@as(u16, src[1]) * a + bg + 127) / 255);
+            dst[2] = @intCast((@as(u16, src[2]) * a + bg + 127) / 255);
+        }
+    }
+    return rgb;
+}
+
+fn encode_png(
+    arena: Allocator,
+    rgba: []const u8,
+    w: c_int,
+    h: c_int,
+) Allocator.Error!?[]const u8 {
+    var output: EncodeOutput = .{ .arena = arena };
+    const written = stb.stbi_write_png_to_func(
+        stb_write_cb,
+        &output,
+        w,
+        h,
+        RGBA_BYTES,
+        rgba.ptr,
+        w * RGBA_BYTES,
+    );
+    if (output.out_of_memory) return error.OutOfMemory;
+    if (written == 0 or output.bytes.items.len == 0) return null;
+    return output.bytes.items;
+}
+
+fn encode_jpeg(
+    arena: Allocator,
+    rgb: []const u8,
+    w: c_int,
+    h: c_int,
+    quality: c_int,
+) Allocator.Error!?[]const u8 {
+    var output: EncodeOutput = .{ .arena = arena };
+    const written = stb.stbi_write_jpg_to_func(
+        stb_write_cb,
+        &output,
+        w,
+        h,
+        RGB_BYTES,
+        rgb.ptr,
+        quality,
+    );
+    if (output.out_of_memory) return error.OutOfMemory;
+    if (written == 0 or output.bytes.items.len == 0) return null;
+    return output.bytes.items;
+}
+
+/// Returns true when a JPEG carries an EXIF Orientation tag other than 1 (normal), so we avoid
+/// re-encoding and stripping orientation metadata from rotated camera photos.
+fn jpeg_has_exif_transform(data: []const u8) bool {
+    if (data.len < 4 or data[0] != 0xff or data[1] != 0xd8) return false;
+    var pos: usize = 2;
+    for (0..EXIF_SEGMENTS_MAX) |_| {
+        if (pos >= data.len or data[pos] != 0xff) return false;
+        for (0..EXIF_FILL_MAX) |_| {
+            if (pos >= data.len or data[pos] != 0xff) break;
+            pos += 1;
+        }
+        if (pos >= data.len or data[pos] == 0xff) return false;
+        const marker = data[pos];
+        pos += 1;
+        if (marker == 0xda or marker == 0xd9 or marker == 0x00) return false;
+        if ((marker >= 0xd0 and marker <= 0xd8) or marker == 0x01) continue;
+        if (data.len - pos < 2) return false;
+        const seg_len: usize = std.mem.readInt(u16, data[pos..][0..2], .big);
+        if (seg_len < 2 or seg_len > data.len - pos) return false;
+        const body = data[pos + 2 .. pos + seg_len];
+        if (marker == 0xe1 and std.mem.startsWith(u8, body, "Exif\x00\x00")) {
+            if (exif_orientation_rotated(body[6..])) return true;
+        }
+        pos += seg_len;
+    }
+    return false;
+}
+
+fn exif_orientation_rotated(tiff: []const u8) bool {
+    if (tiff.len < 8) return false;
+    const endian: std.builtin.Endian = if (tiff[0] == 'I' and tiff[1] == 'I')
+        .little
+    else if (tiff[0] == 'M' and tiff[1] == 'M')
+        .big
+    else
+        return false;
+    if (std.mem.readInt(u16, tiff[2..4], endian) != 42) return false;
+    const ifd_offset: usize = std.mem.readInt(u32, tiff[4..8], endian);
+    if (ifd_offset > tiff.len or tiff.len - ifd_offset < 2) return false;
+    const raw_count: usize = std.mem.readInt(u16, tiff[ifd_offset..][0..2], endian);
+    const count = @min(raw_count, EXIF_ENTRIES_MAX);
+    const table_start = ifd_offset + 2;
+    for (0..count) |i| {
+        const off = table_start + i * 12;
+        if (off > tiff.len or tiff.len - off < 12) break;
+        const tag = std.mem.readInt(u16, tiff[off..][0..2], endian);
+        if (tag == 0x0112) {
+            const orient = std.mem.readInt(u16, tiff[off + 8 ..][0..2], endian);
+            return orient != 1;
+        }
+    }
+    return false;
 }
 
 fn sanitize(buffer: []u8, name: []const u8) []const u8 {
@@ -996,4 +1338,268 @@ test "composer images: a persisted text draft does not refer to an in-memory ima
     });
     try testing.expectEqualStrings(" after", draft.text);
     try testing.expectEqual(5, draft.caret);
+}
+
+fn make_test_png(
+    arena: Allocator,
+    w: c_int,
+    h: c_int,
+    seed: u32,
+    noisy: bool,
+) ![]const u8 {
+    const count = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
+    const pixels = try arena.alloc(u8, count * RGBA_BYTES);
+    var state: u32 = seed;
+    const width: usize = @intCast(w);
+    const words = std.mem.bytesAsSlice(u32, pixels);
+    for (words, 0..) |*word, i| {
+        if (noisy) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            const x = i % width;
+            const y = i / width;
+            // Structured bands plus fine texture so PNG stays > 2 MiB while JPEG shrinks cleanly.
+            const r: u8 = @truncate(((x / 8) *% 17 +% (y / 8) *% 31 +% (state & 0x3f)));
+            const g: u8 = @truncate(((x / 6) *% 23 +% (y / 10) *% 13 +% ((state >> 8) & 0x3f)));
+            const b: u8 = @truncate(((x / 12) *% 11 +% (y / 6) *% 29 +% ((state >> 16) & 0x3f)));
+            const a: u8 = if (y < 16) 128 else 255;
+            word.* = std.mem.readInt(u32, &.{ r, g, b, a }, .little);
+        } else {
+            const x = i % width;
+            const y = i / width;
+            const band: u8 = if ((y / 32) % 2 == 0) 240 else 32;
+            const accent: u8 = if ((x / 64) % 4 == 0) 96 else band;
+            word.* = std.mem.readInt(u32, &.{ band, accent, band, 255 }, .little);
+        }
+    }
+    return (try encode_png(arena, pixels, w, h)) orelse error.EncodeFailed;
+}
+
+fn make_test_jpeg(arena: Allocator, w: c_int, h: c_int, seed: u32) ![]const u8 {
+    const count = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
+    const rgb = try arena.alloc(u8, count * RGB_BYTES);
+    var state: u32 = seed;
+    const width: usize = @intCast(w);
+    for (0..count) |i| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        const x = i % width;
+        const y = i / width;
+        rgb[i * 3 + 0] = @truncate((x / 8) *% 19 +% (state & 0x3f));
+        rgb[i * 3 + 1] = @truncate((y / 8) *% 23 +% ((state >> 8) & 0x3f));
+        rgb[i * 3 + 2] = @truncate(((x + y) / 10) *% 13 +% ((state >> 16) & 0x3f));
+    }
+    return (try encode_jpeg(arena, rgb, w, h, 95)) orelse error.EncodeFailed;
+}
+
+fn expect_decodable_image(data: []const u8, max_side: c_int) !struct { w: c_int, h: c_int } {
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var comp: c_int = 0;
+    const len: c_int = @intCast(data.len);
+    try testing.expect(stb.stbi_info_from_memory(data.ptr, len, &w, &h, &comp) != 0);
+    try testing.expect(w > 0 and h > 0);
+    try testing.expect(@max(w, h) <= max_side);
+    return .{ .w = w, .h = h };
+}
+
+test "composer images: oversized retina PNG reads, shrinks, updates mime and fits wire cap" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const raw_png = try make_test_png(alloc, 2800, 1800, 0x9e3779b9, true);
+    try testing.expect(raw_png.len > PROMPT_BYTES_MAX);
+    try testing.expect(raw_png.len <= READ_BYTES_MAX);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "retina.png", .data = raw_png });
+    const abs_path = try tmp.dir.realPathFileAlloc(testing.io, "retina.png", alloc);
+
+    const disk_bytes = try read_file(testing.io, testing.allocator, abs_path);
+    defer testing.allocator.free(disk_bytes);
+    try testing.expectEqualSlices(u8, raw_png, disk_bytes);
+
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const chip = try images.insert(testing.allocator, &scratch, .{
+        .source = "Screenshot.png",
+        .data = disk_bytes,
+        .text = "",
+        .caret = 0,
+    });
+
+    const id = images.image_id(std.mem.trim(u8, chip, " ")).?;
+    const stored = images.content(id);
+    try testing.expect(stored.len <= PROMPT_BYTES_MAX);
+    const sniffed = Mime.sniff(stored).?;
+    try testing.expect(sniffed == .png or sniffed == .jpeg);
+    _ = try expect_decodable_image(stored, SHRINK_MAX_SIDE);
+
+    const input = try images.payload(alloc, chip);
+    const imgs = input.images orelse return error.ExpectedImages;
+    try testing.expectEqual(@as(usize, 1), imgs.len);
+    try testing.expectEqualStrings(sniffed.name(), imgs[0].mime_type);
+    try testing.expect(imgs[0].base64.len + 64 * 1024 < wire.MESSAGE_BYTES_MAX);
+}
+
+test "composer images: four retina screenshots over 1 MiB each fit in one prompt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+
+    const seeds = [_]u32{ 0x13579bdf, 0x2468ace1, 0x369cf258, 0x7fedcba9 };
+    for (seeds) |seed| {
+        const raw_png = try make_test_png(alloc, 2800, 1800, seed, true);
+        try testing.expect(raw_png.len > 1024 * 1024);
+        const chip = try images.insert(testing.allocator, &scratch, .{
+            .source = null,
+            .data = raw_png,
+            .text = prompt.items,
+            .caret = @intCast(prompt.items.len),
+        });
+        try prompt.appendSlice(testing.allocator, chip);
+    }
+
+    const scanned = try images.scan(prompt.items);
+    try testing.expectEqual(@as(u8, 4), scanned.count);
+    try testing.expect(scanned.bytes <= PROMPT_BYTES_MAX);
+
+    const input = try images.payload(alloc, prompt.items);
+    const imgs = input.images orelse return error.ExpectedImages;
+    try testing.expectEqual(@as(usize, 4), imgs.len);
+    var total_base64: usize = 0;
+    for (imgs, 0..) |img, idx| {
+        const stored = images.content(scanned.ids[idx]);
+        const sniffed = Mime.sniff(stored).?;
+        try testing.expectEqualStrings(sniffed.name(), img.mime_type);
+        _ = try expect_decodable_image(stored, SHRINK_MAX_SIDE);
+        total_base64 += img.base64.len;
+    }
+    try testing.expect(total_base64 + 64 * 1024 < wire.MESSAGE_BYTES_MAX);
+}
+
+test "composer images: crisp retina UI PNG stays PNG when scaled PNG fits budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const ui_png = try make_test_png(alloc, 2800, 1800, 1, false);
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const chip = try images.insert(testing.allocator, &scratch, .{
+        .source = "ui.png",
+        .data = ui_png,
+        .text = "",
+        .caret = 0,
+    });
+
+    const id = images.image_id(std.mem.trim(u8, chip, " ")).?;
+    const stored = images.content(id);
+    try testing.expectEqual(Mime.png, Mime.sniff(stored).?);
+    const dims = try expect_decodable_image(stored, SHRINK_MAX_SIDE);
+    try testing.expectEqual(SHRINK_MAX_SIDE, dims.w);
+    try testing.expect(stored.len <= SHRINK_TARGET_BYTES);
+}
+
+test "composer images: small valid PNG stays lossless and byte-identical" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const small_png = try make_test_png(alloc, 64, 48, 0x42424242, true);
+    try testing.expect(small_png.len <= SHRINK_TARGET_BYTES);
+
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const chip = try images.insert(testing.allocator, &scratch, .{
+        .source = "small.png",
+        .data = small_png,
+        .text = "",
+        .caret = 0,
+    });
+    const id = images.image_id(std.mem.trim(u8, chip, " ")).?;
+    try testing.expectEqualSlices(u8, small_png, images.content(id));
+}
+
+test "composer images: payloads over 40 MiB fail read_file and insert with TooLarge" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(testing.io, "huge.png", .{});
+    defer file.close(testing.io);
+    try file.setLength(testing.io, @as(u64, READ_BYTES_MAX) + 1);
+    const abs_path = try tmp.dir.realPathFileAlloc(testing.io, "huge.png", testing.allocator);
+    defer testing.allocator.free(abs_path);
+    try testing.expectError(error.TooLarge, read_file(testing.io, testing.allocator, abs_path));
+
+    const huge = try testing.allocator.alloc(u8, @as(usize, READ_BYTES_MAX) + 1);
+    defer testing.allocator.free(huge);
+    @memcpy(huge[0..PNG_TEST.len], PNG_TEST);
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    try testing.expectError(error.TooLarge, test_chip(&images, &scratch, huge));
+}
+
+test "composer images: unrotated large JPEG shrinks; EXIF-rotated JPEG is left untouched" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const big_jpg = try make_test_jpeg(alloc, 2400, 1600, 0x55aa33cc);
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const chip = try images.insert(testing.allocator, &scratch, .{
+        .source = "photo.jpg",
+        .data = big_jpg,
+        .text = "",
+        .caret = 0,
+    });
+    const id = images.image_id(std.mem.trim(u8, chip, " ")).?;
+    const stored = images.content(id);
+    try testing.expectEqual(Mime.jpeg, Mime.sniff(stored).?);
+    _ = try expect_decodable_image(stored, SHRINK_MAX_SIDE);
+
+    // Minimal JPEG APP1 Exif header with Orientation tag (0x0112): 6 = rotated, 1 = normal.
+    const exif_rot6 = [_]u8{
+        0xff, 0xd8, 0xff, 0xe1, 0x00, 0x22,
+        'E',  'x',  'i',  'f',  0x00, 0x00,
+        'I',  'I',  0x2a, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x12, 0x01,
+        0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    };
+    var exif_rot1 = exif_rot6;
+    exif_rot1[30] = 0x01;
+    try testing.expect(jpeg_has_exif_transform(&exif_rot6));
+    try testing.expect(!jpeg_has_exif_transform(&exif_rot1));
+
+    const small_jpg = try make_test_jpeg(alloc, 1800, 1200, 0x11223344);
+    const rotated = try std.mem.concat(alloc, u8, &.{ &exif_rot6, small_jpg[2..] });
+    if (rotated.len <= PROMPT_BYTES_MAX) {
+        var rot_images: Images = .empty;
+        defer rot_images.deinit(testing.allocator);
+        const rot_chip = try rot_images.insert(testing.allocator, &scratch, .{
+            .source = "rotated.jpg",
+            .data = rotated,
+            .text = "",
+            .caret = 0,
+        });
+        const rot_id = rot_images.image_id(std.mem.trim(u8, rot_chip, " ")).?;
+        try testing.expectEqualSlices(u8, rotated, rot_images.content(rot_id));
+    }
 }
