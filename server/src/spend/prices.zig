@@ -586,6 +586,7 @@ const COST_RATE_NAMES = RATE_NAMES ++ [_][]const u8{"cache_write_1h"};
 const FALLBACK_PROVIDERS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "claude-code", "anthropic" },
     .{ "claude-subscription", "anthropic" },
+    .{ "codex", "openai" },
     .{ "openai-chatgpt", "openai" },
     .{ "openai-codex", "openai" },
     .{ "kimi-coding", "moonshotai" },
@@ -928,6 +929,23 @@ pub fn get(db: Db, arena: Allocator, provider: []const u8, model: []const u8) Er
     return try row_read(statement, arena);
 }
 
+/// The best price row for `model` across all providers: manual before fetched, primary
+/// `SOURCE_URL` ahead of secondary, newest `fetched_at` first, direct first-party provider
+/// IDs (no `-` or `/`) ahead of hyphenated or reseller IDs, then `provider ASC`.
+pub fn get_by_model(db: Db, arena: Allocator, model: []const u8) Error!?Price {
+    var statement = try db.prepare(SELECT_SQL ++ " WHERE model = ? " ++
+        "ORDER BY CASE kind WHEN 'manual' THEN 0 ELSE 1 END, " ++
+        "CASE WHEN source_url = ? THEN 0 ELSE 1 END, " ++
+        "fetched_at DESC, " ++
+        "CASE WHEN instr(provider, '-') = 0 AND instr(provider, '/') = 0 THEN 0 ELSE 1 END, " ++
+        "provider ASC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, model);
+    try statement.bind_text(2, SOURCE_URL);
+    if (!try statement.step()) return null;
+    return try row_read(statement, arena);
+}
+
 /// Every row in `arena`, the fetched rows that a manual or newer row hides too, by provider,
 /// model, kind and source. A stored row that is not valid is BadValue.
 pub fn list(db: Db, arena: Allocator) Error![]Price {
@@ -1121,6 +1139,7 @@ pub const DbPricer = struct {
                 provider_count = 2;
             }
         }
+        // Steps 1 & 2: own provider, then canonical fallback provider.
         // A manual override on any candidate key beats fetched rows on earlier keys.
         var first_fetched: ?Price = null;
         for (providers[0..provider_count]) |prov| {
@@ -1132,7 +1151,19 @@ pub const DbPricer = struct {
                 }
             }
         }
-        return first_fetched;
+        if (first_fetched) |price| return price;
+
+        // Step 3: data-driven cross-provider lookup by model name for multi-vendor and unlisted
+        // providers. A manual row on any candidate key beats fetched rows on earlier keys.
+        var any_fetched: ?Price = null;
+        for (candidates[0..count]) |key| {
+            const found = read_by_model(db, arena, key) orelse return null;
+            if (found) |price| {
+                if (price.kind == .manual) return price;
+                if (any_fetched == null) any_fetched = price;
+            }
+        }
+        return any_fetched;
     }
 
     fn add_candidate(candidates: *[6][]const u8, count: *usize, key: []const u8) void {
@@ -1150,6 +1181,17 @@ pub const DbPricer = struct {
             std.log.warn(
                 "prices: the price of {s}/{s} did not read: {t}",
                 .{ provider, model, err },
+            );
+            return null;
+        };
+    }
+
+    /// The best cross-provider row for `model` (null inside: no row); null when the read failed.
+    fn read_by_model(db: Db, arena: Allocator, model: []const u8) ??Price {
+        return get_by_model(db, arena, model) catch |err| {
+            std.log.warn(
+                "prices: the cross-provider price of {s} did not read: {t}",
+                .{ model, err },
             );
             return null;
         };
@@ -1609,11 +1651,152 @@ test "spend prices: a call is priced with its own provider first, then the fallb
         pricer.cost("claude-code", "claude-x", tokens).?,
         1e-12,
     );
-    // A provider with no fallback and no row stays unknown.
+    // An unlisted provider has no static fallback mapping, yet resolves known models by model
+    // name across providers (preferring first-party `anthropic` over hyphenated `claude-code`);
+    // a model absent from every provider still stays unknown.
     try testing.expectEqual(@as(?[]const u8, null), fallback_provider("glm"));
-    try testing.expectEqual(@as(?f64, null), pricer.cost("glm", "claude-x", tokens));
-    // A fallback that has no row stays unknown too.
+    try testing.expectApproxEqAbs(
+        @as(f64, 3),
+        pricer.cost("glm", "claude-x", tokens).?,
+        1e-12,
+    );
+    try testing.expectEqual(@as(?f64, null), pricer.cost("glm", "claude-z", tokens));
     try testing.expectEqual(@as(?f64, null), pricer.cost("claude-code", "claude-z", tokens));
+}
+
+test "spend prices: codex fallback and cross-provider model lookup order deterministically" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    try replace_fetched(db, testing.allocator, SOURCE_URL, &.{
+        .{
+            .provider = "openai",
+            .model = "gpt-5.4",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":2,\"output\":8}}",
+        },
+        .{
+            .provider = "amazon-bedrock",
+            .model = "claude-opus-4-6",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":6,\"output\":30}}",
+        },
+        .{
+            .provider = "anthropic",
+            .model = "claude-opus-4-6",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":5,\"output\":25}}",
+        },
+        .{
+            .provider = "google-vertex",
+            .model = "gemini-4-neon",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":2.5,\"output\":10}}",
+        },
+        .{
+            .provider = "google",
+            .model = "gemini-4-neon",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":1.5,\"output\":6}}",
+        },
+        .{
+            .provider = "deepseek",
+            .model = "deepseek-r1",
+            .kind = .fetched,
+            .source_url = SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":0.55,\"output\":2.19}}",
+        },
+    }, null);
+    // Secondary source row with a higher timestamp loses to primary SOURCE_URL.
+    try replace_fetched(db, testing.allocator, SECONDARY_SOURCE_URL, &.{
+        .{
+            .provider = "google",
+            .model = "gemini-4-neon",
+            .kind = .fetched,
+            .source_url = SECONDARY_SOURCE_URL,
+            .fetched_at = 999,
+            .snapshot = "{\"rates\":{\"input\":99,\"output\":99}}",
+        },
+    }, null);
+
+    try testing.expectEqualStrings("openai", fallback_provider("codex").?);
+
+    var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    const tokens: Tokens = .{ .input = 1_000_000 };
+
+    // Static fallback for codex -> openai.
+    try testing.expectApproxEqAbs(
+        @as(f64, 2),
+        pricer.cost("codex", "gpt-5.4", tokens).?,
+        1e-12,
+    );
+    // Data-driven cross-provider lookup for antigravity and unlisted providers:
+    // direct first-party IDs (`google`, `anthropic`, `deepseek`) beat hyphenated resellers
+    // (`google-vertex`, `amazon-bedrock`) and primary SOURCE_URL beats secondary.
+    try testing.expectApproxEqAbs(
+        @as(f64, 1.5),
+        pricer.cost("antigravity", "gemini-4-neon", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 5),
+        pricer.cost("antigravity", "claude-opus-4-6", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.55),
+        pricer.cost("openrouter", "deepseek-r1", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 2),
+        pricer.cost("some-new-provider", "gpt-5.4", tokens).?,
+        1e-12,
+    );
+    // Truly unknown model still returns null.
+    try testing.expectEqual(@as(?f64, null), pricer.cost("antigravity", "no-such-model", tokens));
+
+    // Own-provider manual override wins over cross-provider and fallback rows.
+    try put_manual(db, testing.allocator, .{
+        .provider = "antigravity",
+        .model = "gemini-4-neon",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":9,\"output\":18}}",
+    });
+    try put_manual(db, testing.allocator, .{
+        .provider = "codex",
+        .model = "gpt-5.4",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":7,\"output\":14}}",
+    });
+    try testing.expectApproxEqAbs(
+        @as(f64, 9),
+        pricer.cost("antigravity", "gemini-4-neon", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 7),
+        pricer.cost("codex", "gpt-5.4", tokens).?,
+        1e-12,
+    );
 }
 
 test "spend prices: the ymir.db pricer prices each token class from model_price" {

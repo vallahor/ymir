@@ -12,10 +12,11 @@
 //!   When a codemode Lua script invoked over L2 `McpServer` calls a nested tool that triggers
 //!   an `ask` rule in Ymir's `Gate`, `NestedPolicy` waits on this driver's `ApprovalWait`, which
 //!   emits ONE `Output.approval` to `Runner` and blocks until `answer`/`deny`/`abort`.
-//! - Rate limits & subscription cost: `limit` rejected events and turn errors stop the turn
-//!   with the product text (no retry, no account switch). Usage records subscription cost as
-//!   included (`cost = 0`, `unknown = 0`); `reported` counts updates that carry new tokens,
-//!   or 1 call per settled prompt when the backend gives no token counts.
+//! - Rate limits & usage pricing: `limit` rejected events and turn errors stop the turn with
+//!   the product text (no retry, no account switch). Token-bearing calls are recorded to
+//!   `usage_ledger` and estimated via `pricer` outside `mu`; explicit backend USD cost updates
+//!   `cost`/`reported`, priced calls update `estimated`/`estimates`, and unpriced calls update
+//!   `unknown`. Settled prompts with no token counts still count 1 call in `reported`.
 
 const BackendDriver = @This();
 
@@ -40,6 +41,9 @@ const agent_module = @import("agent.zig");
 const Output = agent_module.Output;
 const claude_module = @import("claude.zig");
 const protocol = @import("../wire/protocol.zig");
+const wire_ids = @import("../wire/ids.zig");
+const prices = @import("../spend/prices.zig");
+const usage_ledger = @import("../spend/usage_ledger.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
 const thinking_module = @import("../agent/thinking.zig");
@@ -354,6 +358,12 @@ pub const Config = struct {
     notes: ?notes_module.Sources = null,
     /// Bounded wait (ms) for an in-browser ACP sign-in before failing the turn.
     auth_wait_ms: u64 = AcpAdapter.AUTH_WAIT_MS,
+    /// Optional pricer for estimating USD cost of backend model calls from `model_price`.
+    pricer: prices.Pricer = .none,
+    /// Optional recorder for persisting backend model call usage into `usage_ledger`.
+    usage_recorder: usage_ledger.UsageRecorder = .none,
+    /// Optional subagent run id included in `usage_ledger` dedupe keys.
+    usage_run_id: []const u8 = "",
     /// Optional L4 child seam override for deterministic unit/integration tests.
     test_child_ops: ?Session.ChildOps = null,
     /// Optional codemode execution hook for deterministic tests.
@@ -414,6 +424,21 @@ const PendingApproval = struct {
     nonce: agent_module.ApprovalNonce,
     decided: bool = false,
     outcome: agent_module.ApprovalWait.Outcome = .deny,
+};
+
+const PendingUsage = struct {
+    ts_ms: i64,
+    model: []u8,
+    tokens: prices.Tokens,
+    reasoning_tokens: u64 = 0,
+    reported_cost_usd: ?f64 = null,
+    turn_seq: u64,
+    call_seq: u64,
+
+    fn deinit(self: *PendingUsage, gpa: Allocator) void {
+        gpa.free(self.model);
+        self.* = undefined;
+    }
 };
 
 const PendingToolCall = struct {
@@ -575,8 +600,23 @@ pending_call: PendingCall = .{},
 prompt_seq: u64 = 0,
 next_approval_nonce: u64 = 1,
 pending_approval: ?PendingApproval = null,
-/// Count of backend turns/calls with subscription usage reported (keeps cost accounting known $0).
-usage_reports: i64 = 0,
+/// Per-driver random nonce so resumed or restarted sessions never collide in `dedupe_key`.
+usage_nonce: u64 = 0,
+/// Turn counter incremented on each `.agent_start` for `usage_ledger` dedupe keys.
+usage_turn_seq: u64 = 0,
+/// Monotonic per-driver call counter for `usage_ledger` dedupe keys.
+usage_call_seq: u64 = 0,
+/// Cumulative tokens and reported USD cost already queued for ledger recording and pricing.
+recorded_input: u64 = 0,
+recorded_output: u64 = 0,
+recorded_cache_read: u64 = 0,
+recorded_cache_write: u64 = 0,
+recorded_thought: u64 = 0,
+recorded_cost: f64 = 0,
+/// Number of per-call `.model_call_end` usage records queued during the active turn.
+recorded_in_turn_calls: u64 = 0,
+/// Queued usage items drained and executed (ledger + pricer) outside `mu`.
+pending_usage: std.ArrayList(PendingUsage) = .empty,
 /// True once the active prompt has counted a token-bearing usage update.
 turn_usage_reported: bool = false,
 
@@ -619,12 +659,15 @@ pub fn init(
     config: Config,
 ) BackendDriver {
     const desc = products.descriptor_for(config.product);
+    var nonce_bytes: [8]u8 = undefined;
+    io.random(&nonce_bytes);
     return .{
         .gpa = gpa,
         .io = io,
         .clock = clock,
         .desc = desc,
         .config = config,
+        .usage_nonce = std.mem.readInt(u64, &nonce_bytes, .little),
         // The probe results go with the model catalogs: the next runner does not run them.
         .discovery = .{ .gpa = gpa, .store_dir = config.catalogs_dir },
         .stats_snapshot = .{
@@ -715,12 +758,15 @@ pub fn open(self: *BackendDriver) Allocator.Error!void {
         try self.start_child_thread();
     }
 
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    self.session.open() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    _ = try self.drain_session_events_locked();
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.session.open() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        _ = try self.drain_session_events_locked();
+    }
+    self.flush_pending_usage();
 }
 
 /// Opens the backend on a background thread (MCP server, discovery, child start and
@@ -803,15 +849,18 @@ pub fn set_thinking(
     level: thinking_module.Level,
 ) Allocator.Error!void {
     const level_name = normalize_backend_effort(@tagName(level));
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    self.thinking_level_buf.clearRetainingCapacity();
-    try self.thinking_level_buf.appendSlice(self.gpa, level_name);
-    self.config.thinking_level = self.thinking_level_buf.items;
-    if (self.initialized) {
-        try self.session.set_level(level_name);
-        _ = try self.drain_session_events_locked();
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.thinking_level_buf.clearRetainingCapacity();
+        try self.thinking_level_buf.appendSlice(self.gpa, level_name);
+        self.config.thinking_level = self.thinking_level_buf.items;
+        if (self.initialized) {
+            try self.session.set_level(level_name);
+            _ = try self.drain_session_events_locked();
+        }
     }
+    self.flush_pending_usage();
 }
 
 pub fn close(self: *BackendDriver) void {
@@ -877,6 +926,8 @@ pub fn deinit(self: *BackendDriver) void {
     self.catalog_warned.deinit(self.gpa);
     self.clear_codemode_details_locked();
     self.codemode_details.deinit(self.gpa);
+    for (self.pending_usage.items) |*item| item.deinit(self.gpa);
+    self.pending_usage.deinit(self.gpa);
     self.pending_call.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
@@ -902,6 +953,7 @@ pub fn feed_line(self: *BackendDriver, line: []const u8) Allocator.Error!void {
         try self.fold_ctrl.on_line(line);
         should_wake = try self.drain_session_events_locked();
     }
+    self.flush_pending_usage();
     if (should_wake) self.notify_wake();
 }
 
@@ -914,6 +966,7 @@ pub fn feed_stderr_line(self: *BackendDriver, line: []const u8) Allocator.Error!
         try self.session.on_stderr_line(line);
         should_wake = try self.drain_session_events_locked();
     }
+    self.flush_pending_usage();
     if (should_wake) self.notify_wake();
 }
 
@@ -926,6 +979,7 @@ pub fn feed_exit(self: *BackendDriver, info: BackendChild.ExitInfo) Allocator.Er
         try self.fold_ctrl.on_exit(info.code, info.signal, info.stop_reason);
         should_wake = try self.drain_session_events_locked();
     }
+    self.flush_pending_usage();
     if (should_wake) self.notify_wake();
 }
 
@@ -961,6 +1015,7 @@ pub fn fire_cancel_timeout(self: *BackendDriver) Allocator.Error!void {
         try self.session.on_cancel_timeout();
         should_wake = try self.drain_session_events_locked();
     }
+    self.flush_pending_usage();
     if (should_wake) self.notify_wake();
 }
 
@@ -1019,6 +1074,7 @@ pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
         }
         should_wake = try self.drain_session_events_locked();
     }
+    self.flush_pending_usage();
     if (should_wake) self.notify_wake();
     return delivered;
 }
@@ -1074,19 +1130,23 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
     defer arena_state.deinit();
     const blocks = try input_to_blocks(arena_state.allocator(), input);
 
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    try self.prepare_handoff_from_log_locked();
-    try self.record_user_log_locked(input);
-    self.disarm_auth_wait_locked();
-    self.turn_active = true;
-    self.turn_terminal_emitted = false;
-    self.turn_usage_reported = false;
-    self.prompt_seq += 1;
-    var id_buf: [32]u8 = undefined;
-    const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
-    try self.session.prompt(pid, blocks);
-    _ = try self.drain_session_events_locked();
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.prepare_handoff_from_log_locked();
+        try self.record_user_log_locked(input);
+        self.disarm_auth_wait_locked();
+        self.turn_active = true;
+        self.turn_terminal_emitted = false;
+        self.turn_usage_reported = false;
+        self.recorded_in_turn_calls = 0;
+        self.prompt_seq += 1;
+        var id_buf: [32]u8 = undefined;
+        const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
+        try self.session.prompt(pid, blocks);
+        _ = try self.drain_session_events_locked();
+    }
+    self.flush_pending_usage();
 }
 
 fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
@@ -1095,15 +1155,18 @@ fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
     defer arena_state.deinit();
     const blocks = try input_to_blocks(arena_state.allocator(), input);
 
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    if (!self.initialized or !self.turn_active) return false;
-    try self.record_user_log_locked(input);
-    self.prompt_seq += 1;
-    var id_buf: [32]u8 = undefined;
-    const pid = std.fmt.bufPrint(&id_buf, "s-{d}", .{self.prompt_seq}) catch "s";
-    try self.session.steer(pid, blocks);
-    _ = try self.drain_session_events_locked();
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.initialized or !self.turn_active) return false;
+        try self.record_user_log_locked(input);
+        self.prompt_seq += 1;
+        var id_buf: [32]u8 = undefined;
+        const pid = std.fmt.bufPrint(&id_buf, "s-{d}", .{self.prompt_seq}) catch "s";
+        try self.session.steer(pid, blocks);
+        _ = try self.drain_session_events_locked();
+    }
+    self.flush_pending_usage();
     return true;
 }
 
@@ -1124,27 +1187,30 @@ fn vt_abort(context: *anyopaque) bool {
         if (self.mcp) |*srv| srv.set_abort(true);
     }
 
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    if (self.pending_approval) |*pending| {
-        pending.outcome = .stopped;
-        pending.decided = true;
-        self.approval_cond.broadcast(self.io);
-    }
-    const was_auth_wait = self.auth_wait_deadline_ns != null;
-    self.disarm_auth_wait_locked();
-    if (!self.initialized or !self.turn_active) return false;
-    self.fold_ctrl.cancel() catch |err| {
-        std.log.warn("backend_driver: cancel failed: {t}", .{err});
-    };
-    if (was_auth_wait and self.session.state == .starting) {
-        self.session.reset_after_auth_stop() catch |err| {
-            std.log.warn("backend_driver: auth abort reset failed: {t}", .{err});
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.pending_approval) |*pending| {
+            pending.outcome = .stopped;
+            pending.decided = true;
+            self.approval_cond.broadcast(self.io);
+        }
+        const was_auth_wait = self.auth_wait_deadline_ns != null;
+        self.disarm_auth_wait_locked();
+        if (!self.initialized or !self.turn_active) return false;
+        self.fold_ctrl.cancel() catch |err| {
+            std.log.warn("backend_driver: cancel failed: {t}", .{err});
+        };
+        if (was_auth_wait and self.session.state == .starting) {
+            self.session.reset_after_auth_stop() catch |err| {
+                std.log.warn("backend_driver: auth abort reset failed: {t}", .{err});
+            };
+        }
+        _ = self.drain_session_events_locked() catch |err| {
+            std.log.warn("backend_driver: drain on abort failed: {t}", .{err});
         };
     }
-    _ = self.drain_session_events_locked() catch |err| {
-        std.log.warn("backend_driver: drain on abort failed: {t}", .{err});
-    };
+    self.flush_pending_usage();
     return true;
 }
 
@@ -1201,26 +1267,29 @@ fn vt_stats(context: *anyopaque) agent_module.Stats {
 fn vt_select_model(context: *anyopaque, model: []const u8) Allocator.Error!void {
     const self = from(context);
     try self.prepare();
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    self.selected_model.clearRetainingCapacity();
-    if (model.len > 0) try self.selected_model.appendSlice(self.gpa, model);
-    const bare = strip_provider(self.desc.id, model);
-    if (bare.len > 0) {
-        const model_changed = !std.mem.eql(u8, self.session.model, bare);
-        if (model_changed) {
-            try self.session.set_model(bare);
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.selected_model.clearRetainingCapacity();
+        if (model.len > 0) try self.selected_model.appendSlice(self.gpa, model);
+        const bare = strip_provider(self.desc.id, model);
+        if (bare.len > 0) {
+            const model_changed = !std.mem.eql(u8, self.session.model, bare);
+            if (model_changed) {
+                try self.session.set_model(bare);
+            }
+            if (!std.mem.eql(u8, self.stats_model_buf.items, bare)) {
+                self.stats_model_buf.clearRetainingCapacity();
+                try self.stats_model_buf.appendSlice(self.gpa, bare);
+                self.stats_snapshot.model = self.stats_model_buf.items;
+            }
+            if (model_changed) {
+                _ = try self.drain_session_events_locked();
+            }
+            try self.catalog_warn_locked(bare);
         }
-        if (!std.mem.eql(u8, self.stats_model_buf.items, bare)) {
-            self.stats_model_buf.clearRetainingCapacity();
-            try self.stats_model_buf.appendSlice(self.gpa, bare);
-            self.stats_snapshot.model = self.stats_model_buf.items;
-        }
-        if (model_changed) {
-            _ = try self.drain_session_events_locked();
-        }
-        try self.catalog_warn_locked(bare);
     }
+    self.flush_pending_usage();
 }
 
 fn vt_models(
@@ -1536,11 +1605,14 @@ fn vt_compact(
     _: Allocator,
 ) Allocator.Error!agent_module.Compact {
     const self = from(context);
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    if (!self.initialized) return .none;
-    try self.fold_ctrl.request_manual_fold();
-    _ = try self.drain_session_events_locked();
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.initialized) return .none;
+        try self.fold_ctrl.request_manual_fold();
+        _ = try self.drain_session_events_locked();
+    }
+    self.flush_pending_usage();
     return .none;
 }
 
@@ -1577,6 +1649,8 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.turn_active = true;
                 self.turn_terminal_emitted = false;
                 self.turn_usage_reported = false;
+                self.recorded_in_turn_calls = 0;
+                self.usage_turn_seq += 1;
                 self.runner_message_open = false;
                 self.clear_codemode_details_locked();
                 self.pending_call.reset(self.gpa);
@@ -1650,7 +1724,48 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             .model_call_end => |mc| {
                 if (!self.pending_call.active) self.begin_pending_call_locked();
                 self.pending_call.stop = map_message_stop(mc.stop);
-                if (mc.usage) |u| self.pending_call.usage = u;
+                if (mc.usage) |u| {
+                    self.pending_call.usage = u;
+                    if (u.any_reported()) {
+                        const reported_cost = valid_reported_cost(u.cost);
+                        try self.queue_usage_locked(
+                            mc.model,
+                            .{
+                                .input = u.input,
+                                .output = u.output,
+                                .cache_read = u.cache_read,
+                                .cache_write = u.cache_write,
+                                .cache_write_1h = @min(u.cache_write_1h, u.cache_write),
+                            },
+                            u.thought,
+                            reported_cost,
+                        );
+                        self.recorded_input += u.input;
+                        self.recorded_output += u.output;
+                        self.recorded_cache_read += u.cache_read;
+                        self.recorded_cache_write += u.cache_write;
+                        self.recorded_thought += u.thought;
+                        if (reported_cost) |c| self.recorded_cost += c;
+                        self.recorded_in_turn_calls += 1;
+                        self.turn_usage_reported = true;
+                        self.stats_snapshot.input = @max(
+                            self.stats_snapshot.input,
+                            @as(i64, @intCast(self.recorded_input)),
+                        );
+                        self.stats_snapshot.output = @max(
+                            self.stats_snapshot.output,
+                            @as(i64, @intCast(self.recorded_output)),
+                        );
+                        self.stats_snapshot.cache_read = @max(
+                            self.stats_snapshot.cache_read,
+                            @as(i64, @intCast(self.recorded_cache_read)),
+                        );
+                        self.stats_snapshot.cache_write = @max(
+                            self.stats_snapshot.cache_write,
+                            @as(i64, @intCast(self.recorded_cache_write)),
+                        );
+                    }
+                }
                 if (mc.model.len > 0) {
                     self.pending_call.model.clearRetainingCapacity();
                     try self.pending_call.model.appendSlice(self.gpa, mc.model);
@@ -1765,40 +1880,39 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     self.stats_model_buf.clearRetainingCapacity();
                     try self.stats_model_buf.appendSlice(self.gpa, s.model);
                 }
-                const input: i64 = @intCast(s.input);
-                const output: i64 = @intCast(s.output);
-                const cache_read: i64 = @intCast(s.cache_read);
-                const cache_write: i64 = @intCast(s.cache_write);
-                const has_new_tokens = input > self.stats_snapshot.input or
-                    output > self.stats_snapshot.output or
-                    cache_read > self.stats_snapshot.cache_read or
-                    cache_write > self.stats_snapshot.cache_write;
-                if (has_new_tokens) {
-                    self.usage_reports += 1;
-                    self.turn_usage_reported = true;
+                self.stats_snapshot.provider = self.desc.id;
+                self.stats_snapshot.model = self.stats_model_buf.items;
+                self.stats_snapshot.context_window = @intCast(if (s.context_size > 0)
+                    s.context_size
+                else
+                    self.desc.window_default);
+                self.stats_snapshot.streaming = self.turn_active;
+                self.stats_snapshot.context_tokens = if (s.context_used > 0)
+                    @intCast(s.context_used)
+                else
+                    null;
+                self.stats_snapshot.input = @intCast(s.input);
+                self.stats_snapshot.output = @intCast(s.output);
+                self.stats_snapshot.cache_read = @intCast(s.cache_read);
+                self.stats_snapshot.cache_write = @intCast(s.cache_write);
+
+                const stream_msg_open = self.initialized and
+                    self.wire_storage == .stream_json and
+                    self.wire_storage.stream_json.message_open;
+                if (self.recorded_in_turn_calls > 0) {
+                    // Per-call `.model_call_end` already recorded this turn's calls; advance the
+                    // cumulative baseline so subsequent turns never double-count aggregate echoes.
+                    self.recorded_input = @max(self.recorded_input, s.input);
+                    self.recorded_output = @max(self.recorded_output, s.output);
+                    self.recorded_cache_read = @max(self.recorded_cache_read, s.cache_read);
+                    self.recorded_cache_write = @max(self.recorded_cache_write, s.cache_write);
+                    self.recorded_thought = @max(self.recorded_thought, s.thought);
+                    if (std.math.isFinite(s.cost) and s.cost > self.recorded_cost) {
+                        self.recorded_cost = s.cost;
+                    }
+                } else if (!stream_msg_open) {
+                    try self.queue_stats_delta_locked(s);
                 }
-                // Subscription backend: cost is included ($0 known, never reported as unknown).
-                // A context-only update is no model call: counting it as one hides the tokens
-                // that come later, because the runner reports only a change of the call count.
-                self.stats_snapshot = .{
-                    .provider = self.desc.id,
-                    .model = self.stats_model_buf.items,
-                    .context_window = @intCast(if (s.context_size > 0)
-                        s.context_size
-                    else
-                        self.desc.window_default),
-                    .streaming = self.turn_active,
-                    .context_tokens = if (s.context_used > 0) @intCast(s.context_used) else null,
-                    .input = input,
-                    .output = output,
-                    .cache_read = cache_read,
-                    .cache_write = cache_write,
-                    .cost = 0,
-                    .estimated = 0,
-                    .reported = self.usage_reports,
-                    .estimates = 0,
-                    .unknown = 0,
-                };
             },
             .notice => |n| {
                 var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -1902,12 +2016,14 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.turn_active = false;
                 self.runner_message_open = false;
                 self.stats_snapshot.streaming = false;
+                if (self.recorded_in_turn_calls == 0) {
+                    try self.queue_stats_delta_locked(self.session.stats);
+                }
                 if (!self.turn_terminal_emitted) {
                     self.turn_terminal_emitted = true;
                     if (!s.aborted and !self.turn_usage_reported) {
-                        self.usage_reports += 1;
                         self.turn_usage_reported = true;
-                        self.stats_snapshot.reported = self.usage_reports;
+                        self.stats_snapshot.reported += 1;
                     }
                     if (s.aborted) {
                         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -1927,6 +2043,176 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
         }
     }
     return emitted;
+}
+
+fn valid_reported_cost(cost: f64) ?f64 {
+    if (std.math.isFinite(cost) and cost > 0) return cost;
+    return null;
+}
+
+fn strip_any_provider(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.findScalarLast(u8, trimmed, '/')) |slash| {
+        const tail = std.mem.trim(u8, trimmed[slash + 1 ..], " \t\r\n");
+        if (tail.len > 0) return tail;
+    }
+    return trimmed;
+}
+
+fn resolve_usage_model_locked(self: *const BackendDriver, event_model: []const u8) []const u8 {
+    const raw = if (event_model.len > 0)
+        event_model
+    else if (self.stats_model_buf.items.len > 0)
+        self.stats_model_buf.items
+    else if (self.selected_model.items.len > 0)
+        self.selected_model.items
+    else if (self.initialized and self.session.model.len > 0)
+        self.session.model
+    else
+        self.config.default_model;
+    return strip_any_provider(raw);
+}
+
+fn queue_usage_locked(
+    self: *BackendDriver,
+    event_model: []const u8,
+    tokens: prices.Tokens,
+    reasoning_tokens: u64,
+    reported_cost_usd: ?f64,
+) Allocator.Error!void {
+    const bare_model = self.resolve_usage_model_locked(event_model);
+    const model_copy = try self.gpa.dupe(u8, bare_model);
+    errdefer self.gpa.free(model_copy);
+    self.usage_call_seq += 1;
+    try self.pending_usage.append(self.gpa, .{
+        .ts_ms = self.clock.wall_ms(),
+        .model = model_copy,
+        .tokens = tokens,
+        .reasoning_tokens = reasoning_tokens,
+        .reported_cost_usd = reported_cost_usd,
+        .turn_seq = self.usage_turn_seq,
+        .call_seq = self.usage_call_seq,
+    });
+}
+
+fn queue_stats_delta_locked(self: *BackendDriver, s: Session.Stats) Allocator.Error!void {
+    const rem_input = s.input -| self.recorded_input;
+    const rem_output = s.output -| self.recorded_output;
+    const rem_cache_read = s.cache_read -| self.recorded_cache_read;
+    const rem_cache_write = s.cache_write -| self.recorded_cache_write;
+    const rem_thought = s.thought -| self.recorded_thought;
+    if (rem_input == 0 and rem_output == 0 and rem_cache_read == 0 and
+        rem_cache_write == 0 and rem_thought == 0)
+    {
+        return;
+    }
+    const rem_cost: ?f64 = if (std.math.isFinite(s.cost) and s.cost > self.recorded_cost)
+        s.cost - self.recorded_cost
+    else
+        null;
+    try self.queue_usage_locked(
+        s.model,
+        .{
+            .input = rem_input,
+            .output = rem_output,
+            .cache_read = rem_cache_read,
+            .cache_write = rem_cache_write,
+        },
+        rem_thought,
+        rem_cost,
+    );
+    self.recorded_input += rem_input;
+    self.recorded_output += rem_output;
+    self.recorded_cache_read += rem_cache_read;
+    self.recorded_cache_write += rem_cache_write;
+    self.recorded_thought += rem_thought;
+    if (rem_cost) |c| self.recorded_cost += c;
+    self.turn_usage_reported = true;
+}
+
+/// Drains queued usage items and runs `usage_recorder.record` and `pricer.cost` OUTSIDE `mu`
+/// (both may touch `ymir.db`), then folds the cost accounting deltas back into `stats_snapshot`.
+fn flush_pending_usage(self: *BackendDriver) void {
+    var batch: std.ArrayList(PendingUsage) = .empty;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.pending_usage.items.len == 0) return;
+        batch = self.pending_usage;
+        self.pending_usage = .empty;
+    }
+    defer {
+        for (batch.items) |*item| item.deinit(self.gpa);
+        batch.deinit(self.gpa);
+    }
+
+    var add_cost: f64 = 0;
+    var add_estimated: f64 = 0;
+    var add_cost_estimate: f64 = 0;
+    var add_reported: i64 = 0;
+    var add_estimates: i64 = 0;
+    var add_cost_estimates: i64 = 0;
+    var add_unknown: i64 = 0;
+
+    for (batch.items) |item| {
+        const model = item.model;
+        if (self.config.usage_recorder.record_fn != null and model.len > 0) {
+            var dedupe_buf: [384]u8 = undefined;
+            const id_max: usize = wire_ids.SESSION_ID_BYTES_MAX;
+            const sess = self.config.session_id;
+            const run = self.config.usage_run_id;
+            const session_part = sess[0..@min(sess.len, id_max)];
+            const run_part = run[0..@min(run.len, id_max)];
+            const dedupe_key: ?[]const u8 = std.fmt.bufPrint(
+                &dedupe_buf,
+                "{s}:{s}:{x:0>16}:{d}:{d}:conversation",
+                .{
+                    session_part,
+                    run_part,
+                    self.usage_nonce,
+                    item.turn_seq,
+                    item.call_seq,
+                },
+            ) catch null;
+            self.config.usage_recorder.record(.{
+                .ts_ms = item.ts_ms,
+                .provider = self.desc.id,
+                .model = model,
+                .kind = .conversation,
+                .tokens = item.tokens,
+                .reasoning_tokens = item.reasoning_tokens,
+                .reported_cost_usd = item.reported_cost_usd,
+                .dedupe_key = dedupe_key,
+            });
+        }
+        const estimate: ?f64 = if (model.len > 0)
+            self.config.pricer.cost(self.desc.id, model, item.tokens)
+        else
+            null;
+        if (estimate) |est| {
+            add_cost_estimate += est;
+            add_cost_estimates += 1;
+        }
+        if (item.reported_cost_usd) |rep| {
+            add_cost += rep;
+            add_reported += 1;
+        } else if (estimate) |est| {
+            add_estimated += est;
+            add_estimates += 1;
+        } else {
+            add_unknown += 1;
+        }
+    }
+
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.stats_snapshot.cost += add_cost;
+    self.stats_snapshot.estimated += add_estimated;
+    self.stats_snapshot.cost_estimate += add_cost_estimate;
+    self.stats_snapshot.reported += add_reported;
+    self.stats_snapshot.estimates += add_estimates;
+    self.stats_snapshot.cost_estimates += add_cost_estimates;
+    self.stats_snapshot.unknown += add_unknown;
 }
 
 fn push_simple_output_locked(self: *BackendDriver, out: Output) Allocator.Error!void {

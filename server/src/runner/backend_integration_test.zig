@@ -21,6 +21,9 @@ const thinking_module = @import("../agent/thinking.zig");
 const transcript = @import("../agent/transcript.zig");
 const types = @import("../providers/types.zig");
 const protocol = @import("../wire/protocol.zig");
+const prices = @import("../spend/prices.zig");
+const usage_ledger = @import("../spend/usage_ledger.zig");
+const ymir_db = @import("../store/ymir_db.zig");
 const Runner = @import("runner.zig");
 const MessageLog = @import("message_log.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
@@ -1235,7 +1238,7 @@ test "backend_integration: rate limit stops turn without retry and subscription 
     );
     const starts_before = fake_child.start_count;
 
-    // Emit usage update first to verify subscription cost = included ($0 known, not unknown).
+    // Emit usage update with pricer = .none: no reported USD cost and no price table -> unknown.
     try driver.feed_line(
         "{\"type\":\"assistant\",\"message\":{\"content\":" ++
             "[{\"type\":\"text\",\"text\":\"Working...\"}]," ++
@@ -1249,8 +1252,9 @@ test "backend_integration: rate limit stops turn without retry and subscription 
     try testing.expectEqual(@as(i64, 100), st.cache_read);
     try testing.expectEqual(@as(f64, 0), st.cost);
     try testing.expectEqual(@as(f64, 0), st.estimated);
-    try testing.expect(st.reported >= 1);
-    try testing.expectEqual(@as(i64, 0), st.unknown);
+    try testing.expectEqual(@as(i64, 0), st.reported);
+    try testing.expectEqual(@as(i64, 0), st.estimates);
+    try testing.expectEqual(@as(i64, 1), st.unknown);
 
     // Emit rejected rate-limit event: MUST stop turn immediately with product text, NO retry!
     try driver.feed_line(
@@ -2546,21 +2550,23 @@ test "backend_integration: no-usage prompts count 1 call on claude-code and afte
         try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":" ++
             "\"end_turn\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20}}}");
         Drain.all(&driver);
-        try testing.expectEqual(@as(i64, 1), driver.agent().stats().reported);
+        try testing.expectEqual(@as(i64, 1), driver.agent().stats().unknown);
+        try testing.expectEqual(@as(i64, 0), driver.agent().stats().reported);
 
-        // Prompt 2: context-only update mid-turn must leave reported at 1 until tokens arrive.
+        // Prompt 2: context-only update mid-turn must leave call count at 1 until tokens arrive.
         try driver.agent().prompt(.{ .text = "second with ctx then usage" });
         try driver.feed_line(head ++
             "\"sessionUpdate\":\"usage_update\",\"used\":5000,\"size\":1048576}}}");
         Drain.all(&driver);
-        try testing.expectEqual(@as(i64, 1), driver.agent().stats().reported);
+        try testing.expectEqual(@as(i64, 1), driver.agent().stats().unknown);
         try driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
             "\"content\":{\"type\":\"text\",\"text\":\"ok2\"}}}}");
         try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":" ++
             "\"end_turn\",\"usage\":{\"inputTokens\":200,\"outputTokens\":30}}}");
         Drain.all(&driver);
         const st = driver.agent().stats();
-        try testing.expectEqual(@as(i64, 2), st.reported);
+        try testing.expectEqual(@as(i64, 2), st.unknown);
+        try testing.expectEqual(@as(i64, 0), st.reported);
         try testing.expectEqual(@as(i64, 300), st.input);
         try testing.expectEqual(@as(i64, 50), st.output);
     }
@@ -3488,4 +3494,384 @@ test "backend_integration: codex refuses session and kills child on extra MCP se
         }
     }
     try testing.expect(saw_refusal);
+}
+
+test "backend_integration: usage recorder and pricer record calls without double-counting" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const CapturedEvent = struct {
+        ts_ms: i64,
+        provider: []u8,
+        model: []u8,
+        kind: usage_ledger.RecordKind,
+        tokens: prices.Tokens,
+        reasoning_tokens: u64,
+        reported_cost_usd: ?f64,
+        dedupe_key: ?[]u8,
+        mu_unlocked: bool,
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            alloc.free(self.provider);
+            alloc.free(self.model);
+            if (self.dedupe_key) |k| alloc.free(k);
+        }
+    };
+
+    const Capture = struct {
+        gpa: Allocator,
+        io: std.Io,
+        driver: ?*BackendDriver = null,
+        items: std.ArrayList(CapturedEvent) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.items.items) |*item| item.deinit(self.gpa);
+            self.items.deinit(self.gpa);
+        }
+
+        fn recorder(self: *@This()) usage_ledger.UsageRecorder {
+            return .{ .context = self, .record_fn = record_cb };
+        }
+
+        fn record_cb(context: *anyopaque, event: usage_ledger.CallEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            var unlocked = true;
+            if (self.driver) |drv| {
+                unlocked = drv.mu.tryLock();
+                if (unlocked) drv.mu.unlock(self.io);
+            }
+            const prov = self.gpa.dupe(u8, event.provider) catch unreachable;
+            const mdl = self.gpa.dupe(u8, event.model) catch unreachable;
+            const key = if (event.dedupe_key) |k| self.gpa.dupe(u8, k) catch unreachable else null;
+            self.items.append(self.gpa, .{
+                .ts_ms = event.ts_ms,
+                .provider = prov,
+                .model = mdl,
+                .kind = event.kind,
+                .tokens = event.tokens,
+                .reasoning_tokens = event.reasoning_tokens,
+                .reported_cost_usd = event.reported_cost_usd,
+                .dedupe_key = key,
+                .mu_unlocked = unlocked,
+            }) catch unreachable;
+        }
+    };
+
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    try prices.replace_fetched(db, gpa, prices.SOURCE_URL, &.{
+        .{
+            .provider = "anthropic",
+            .model = "claude-sonnet-5-5",
+            .kind = .fetched,
+            .source_url = prices.SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":3,\"output\":15," ++
+                "\"cache_read\":0.3,\"cache_write\":3.75}}",
+        },
+        .{
+            .provider = "google",
+            .model = "gemini-4-neon",
+            .kind = .fetched,
+            .source_url = prices.SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":2,\"output\":10,\"cache_read\":0.2}}",
+        },
+        .{
+            .provider = "openai",
+            .model = "gpt-5.4",
+            .kind = .fetched,
+            .source_url = prices.SOURCE_URL,
+            .fetched_at = 10,
+            .snapshot = "{\"rates\":{\"input\":2.5,\"output\":10,\"cache_read\":0.25}}",
+        },
+    }, null);
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = gpa };
+    const pricer = db_pricer.pricer();
+
+    const Drain = struct {
+        fn all(d: *BackendDriver) void {
+            var n: u32 = 0;
+            while (n < 64) : (n += 1) {
+                const ev = d.agent().next() orelse break;
+                if (ev == .pending) break;
+            }
+        }
+    };
+
+    // Part A: claude-code streaming with both `.model_call_end` and `.stats_updated` (`assistant`
+    // + `result`) records each call once outside `mu` with unique `dedupe_key` and an estimate.
+    {
+        var clock_state: FakeClock = .{ .wall = 1_800_000_000_000, .monotonic = 1_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+        var capture: Capture = .{ .gpa = gpa, .io = io };
+        defer capture.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .@"claude-code",
+            .cwd = "/workspace",
+            .session_id = "sess-cc",
+            .default_model = "claude-code/claude-sonnet-5-5",
+            .pricer = pricer,
+            .usage_recorder = capture.recorder(),
+            .usage_run_id = "yw_run_cc",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        capture.driver = &driver;
+
+        try driver.open();
+        try driver.feed_line(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cc-usage\"," ++
+                "\"model\":\"claude-sonnet-5-5\",\"tools\":[\"mcp__ymir__codemode\"]," ++
+                "\"mcp_servers\":[{\"name\":\"ymir\",\"status\":\"connected\"}]}",
+        );
+        try driver.agent().prompt(.{ .text = "check usage" });
+
+        // Call 1: message_start -> assistant (partial stats) -> message_delta -> message_stop.
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"," ++
+                "\"message\":{\"model\":\"claude-code/claude-sonnet-5-5\"," ++
+                "\"role\":\"assistant\",\"content\":[]," ++
+                "\"usage\":{\"input_tokens\":1000,\"output_tokens\":200," ++
+                "\"cache_read_input_tokens\":10000,\"cache_creation_input_tokens\":500}}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-code/claude-sonnet-5-5\"," ++
+                "\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\"," ++
+                "\"name\":\"mcp__ymir__codemode\",\"input\":{\"code\":\"return 1\"}}]," ++
+                "\"usage\":{\"input_tokens\":1000,\"output_tokens\":200," ++
+                "\"cache_read_input_tokens\":10000,\"cache_creation_input_tokens\":500}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":1000," ++
+                "\"output_tokens\":500,\"cache_read_input_tokens\":10000," ++
+                "\"cache_creation_input_tokens\":500}}}",
+        );
+        try driver.feed_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}");
+        try driver.feed_line(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{" ++
+                "\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\"," ++
+                "\"content\":[{\"type\":\"text\",\"text\":\"1\"}]}]}}",
+        );
+
+        // Call 2 + aggregate result line (must NOT double-count either call!).
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"," ++
+                "\"message\":{\"model\":\"claude-sonnet-5-5\",\"role\":\"assistant\"," ++
+                "\"content\":[],\"usage\":{\"input_tokens\":2000,\"output_tokens\":100}}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-5-5\"," ++
+                "\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]," ++
+                "\"usage\":{\"input_tokens\":2000,\"output_tokens\":100}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":2000," ++
+                "\"output_tokens\":400}}}",
+        );
+        try driver.feed_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}");
+        try driver.feed_line(
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+                "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":3000," ++
+                "\"output_tokens\":900,\"cache_read_input_tokens\":10000," ++
+                "\"cache_creation_input_tokens\":500}}",
+        );
+        Drain.all(&driver);
+
+        try testing.expectEqual(@as(usize, 2), capture.items.items.len);
+        const r0 = capture.items.items[0];
+        const r1 = capture.items.items[1];
+        try testing.expect(r0.mu_unlocked);
+        try testing.expect(r1.mu_unlocked);
+        try testing.expectEqualStrings("claude-code", r0.provider);
+        try testing.expectEqualStrings("claude-sonnet-5-5", r0.model);
+        try testing.expectEqual(usage_ledger.RecordKind.conversation, r0.kind);
+        try testing.expectEqual(@as(u64, 1000), r0.tokens.input);
+        try testing.expectEqual(@as(u64, 500), r0.tokens.output);
+        try testing.expectEqual(@as(u64, 10000), r0.tokens.cache_read);
+        try testing.expectEqual(@as(u64, 500), r0.tokens.cache_write);
+        try testing.expectEqual(@as(?f64, null), r0.reported_cost_usd);
+
+        try testing.expectEqualStrings("claude-code", r1.provider);
+        try testing.expectEqualStrings("claude-sonnet-5-5", r1.model);
+        try testing.expectEqual(@as(u64, 2000), r1.tokens.input);
+        try testing.expectEqual(@as(u64, 400), r1.tokens.output);
+        try testing.expect(r0.dedupe_key != null and r1.dedupe_key != null);
+        try testing.expect(!std.mem.eql(u8, r0.dedupe_key.?, r1.dedupe_key.?));
+        try testing.expect(std.mem.find(u8, r0.dedupe_key.?, "yw_run_cc") != null);
+
+        // Call 1: (1000*3 + 500*15 + 10000*0.3 + 500*3.75) / 1e6 = 0.015375
+        // Call 2: (2000*3 + 400*15) / 1e6 = 0.012
+        const expected_usd = 0.015375 + 0.012;
+        const st = driver.agent().stats();
+        try testing.expectEqual(@as(f64, 0), st.cost);
+        try testing.expectApproxEqAbs(expected_usd, st.estimated, 1e-12);
+        try testing.expectApproxEqAbs(expected_usd, st.cost_estimate, 1e-12);
+        try testing.expectEqual(@as(i64, 2), st.estimates);
+        try testing.expectEqual(@as(i64, 2), st.cost_estimates);
+        try testing.expectEqual(@as(i64, 0), st.reported);
+        try testing.expectEqual(@as(i64, 0), st.unknown);
+    }
+
+    // Part B: antigravity ACP `.stats`-only token updates record & price once per delta,
+    // strip the `"antigravity/"` prefix, skip context-only updates, and resolve via `DbPricer`.
+    {
+        var clock_state: FakeClock = .{ .wall = 1_800_000_100_000, .monotonic = 5_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+        var capture: Capture = .{ .gpa = gpa, .io = io };
+        defer capture.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .antigravity,
+            .cwd = "/workspace",
+            .session_id = "sess-agy",
+            .default_model = "antigravity/gemini-4-neon",
+            .pricer = pricer,
+            .usage_recorder = capture.recorder(),
+            .usage_run_id = "yw_run_agy",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        capture.driver = &driver;
+
+        try driver.open();
+        try driver.feed_line(
+            \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy-u\"," ++
+                "\"models\":{\"currentModelId\":\"antigravity/gemini-4-neon\"}}}",
+        );
+        const head = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-u\",\"update\":{";
+
+        // Acknowledge the `session/set_model` sent because `currentModelId` differed from bare.
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}");
+
+        // Turn 1: tokens arrive on prompt result -> `.stats_updated` only.
+        try driver.agent().prompt(.{ .text = "first" });
+        try driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}");
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":" ++
+            "\"end_turn\",\"usage\":{\"inputTokens\":1000,\"outputTokens\":200," ++
+            "\"cachedReadTokens\":5000}}}");
+        Drain.all(&driver);
+
+        // Turn 2: context-only update (no new tokens) followed by real turn usage.
+        try driver.agent().prompt(.{ .text = "second" });
+        try driver.feed_line(head ++
+            "\"sessionUpdate\":\"usage_update\",\"used\":6200,\"size\":1048576}}}");
+        Drain.all(&driver);
+        try testing.expectEqual(@as(usize, 1), capture.items.items.len);
+
+        try driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"hi2\"}}}}");
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":" ++
+            "\"end_turn\",\"usage\":{\"inputTokens\":2000,\"outputTokens\":300}}}");
+        Drain.all(&driver);
+
+        try testing.expectEqual(@as(usize, 2), capture.items.items.len);
+        const a0 = capture.items.items[0];
+        const a1 = capture.items.items[1];
+        try testing.expect(a0.mu_unlocked and a1.mu_unlocked);
+        try testing.expectEqualStrings("antigravity", a0.provider);
+        try testing.expectEqualStrings("gemini-4-neon", a0.model);
+        try testing.expectEqual(@as(u64, 1000), a0.tokens.input);
+        try testing.expectEqual(@as(u64, 200), a0.tokens.output);
+        try testing.expectEqual(@as(u64, 5000), a0.tokens.cache_read);
+        try testing.expectEqualStrings("antigravity", a1.provider);
+        try testing.expectEqualStrings("gemini-4-neon", a1.model);
+        try testing.expectEqual(@as(u64, 2000), a1.tokens.input);
+        try testing.expectEqual(@as(u64, 300), a1.tokens.output);
+        try testing.expect(!std.mem.eql(u8, a0.dedupe_key.?, a1.dedupe_key.?));
+
+        // Turn 1: (1000*2 + 200*10 + 5000*0.2) / 1e6 = 0.005
+        // Turn 2: (2000*2 + 300*10) / 1e6 = 0.007
+        const st = driver.agent().stats();
+        try testing.expectEqual(@as(f64, 0), st.cost);
+        try testing.expectApproxEqAbs(@as(f64, 0.012), st.estimated, 1e-12);
+        try testing.expectApproxEqAbs(@as(f64, 0.012), st.cost_estimate, 1e-12);
+        try testing.expectEqual(@as(i64, 2), st.estimates);
+        try testing.expectEqual(@as(i64, 0), st.reported);
+        try testing.expectEqual(@as(i64, 0), st.unknown);
+    }
+
+    // Part C: codex `.stats`-only token updates resolve via `"codex" -> "openai"` fallback.
+    {
+        var clock_state: FakeClock = .{ .wall = 1_800_000_200_000, .monotonic = 9_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+        var capture: Capture = .{ .gpa = gpa, .io = io };
+        defer capture.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .codex,
+            .cwd = "/workspace",
+            .session_id = "sess-codex",
+            .default_model = "codex/gpt-5.4",
+            .pricer = pricer,
+            .usage_recorder = capture.recorder(),
+            .usage_run_id = "yw_run_codex",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        capture.driver = &driver;
+
+        try driver.open();
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"fake-codex/0.174.0\"}}",
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+                "{\"thread\":{\"id\":\"thr-u\"},\"model\":\"gpt-5.4\"}}",
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+                "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+                "\"resources\":[],\"resourceTemplates\":[]}]}}",
+        );
+        try driver.agent().prompt(.{ .text = "hello codex" });
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":" ++
+                "{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\",\"items\":[]}}}",
+        );
+        try driver.feed_line(
+            "{\"method\":\"thread/tokenUsage/updated\",\"params\":" ++
+                "{\"threadId\":\"thr-u\",\"turnId\":\"turn-1\",\"tokenUsage\":{" ++
+                "\"total\":{\"inputTokens\":5000,\"cachedInputTokens\":1000," ++
+                "\"cacheWriteInputTokens\":0,\"outputTokens\":600," ++
+                "\"reasoningOutputTokens\":100,\"totalTokens\":5600}," ++
+                "\"modelContextWindow\":272000}}}",
+        );
+        Drain.all(&driver);
+
+        try testing.expectEqual(@as(usize, 1), capture.items.items.len);
+        const c0 = capture.items.items[0];
+        try testing.expect(c0.mu_unlocked);
+        try testing.expectEqualStrings("codex", c0.provider);
+        try testing.expectEqualStrings("gpt-5.4", c0.model);
+        // 5000-1000=4000 uncached input, 1000 cache_read, 600-100=500 visible output, 100 thought.
+        try testing.expectEqual(@as(u64, 4000), c0.tokens.input);
+        try testing.expectEqual(@as(u64, 1000), c0.tokens.cache_read);
+        try testing.expectEqual(@as(u64, 500), c0.tokens.output);
+        try testing.expectEqual(@as(u64, 100), c0.reasoning_tokens);
+        try testing.expect(c0.dedupe_key != null);
+
+        // (4000*2.5 + 1000*0.25 + 500*10) / 1e6 = 0.01525
+        const st = driver.agent().stats();
+        try testing.expectEqual(@as(f64, 0), st.cost);
+        try testing.expectApproxEqAbs(@as(f64, 0.01525), st.estimated, 1e-12);
+        try testing.expectApproxEqAbs(@as(f64, 0.01525), st.cost_estimate, 1e-12);
+        try testing.expectEqual(@as(i64, 1), st.estimates);
+        try testing.expectEqual(@as(i64, 0), st.reported);
+        try testing.expectEqual(@as(i64, 0), st.unknown);
+    }
 }

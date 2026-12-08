@@ -1601,6 +1601,9 @@ pub fn run(
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
+        .pricer = if (global_db != null) db_pricer.pricer() else .none,
+        .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
+        .usage_run_id = worker_run_id,
     });
     defer claude_driver.deinit();
 
@@ -1625,6 +1628,9 @@ pub fn run(
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
+        .pricer = if (global_db != null) db_pricer.pricer() else .none,
+        .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
+        .usage_run_id = worker_run_id,
     });
     defer antigravity_driver.deinit();
     antigravity_driver.discovery.store_dir = catalogs_dir;
@@ -1650,6 +1656,9 @@ pub fn run(
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
+        .pricer = if (global_db != null) db_pricer.pricer() else .none,
+        .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
+        .usage_run_id = worker_run_id,
     });
     defer codex_driver.deinit();
     codex_driver.discovery.store_dir = catalogs_dir;
