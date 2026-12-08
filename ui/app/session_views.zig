@@ -20,7 +20,8 @@ pub const Id = struct {
     }
 };
 
-/// Inactive sessions not viewed for this long release history (app_sessions.odin:303).
+/// `release_tick` marks inactive views not viewed for this long (app_sessions.odin:303). The
+/// app keeps no timeline of an inactive session: a switch back loads the subscribe snapshot.
 pub const RELEASE_IDLE_MS: u64 = 10 * 60 * 1000;
 /// Most recently viewed open sessions kept warm (including the current one).
 pub const RELEASE_KEEP: u32 = 8;
@@ -36,7 +37,7 @@ pub const View = struct {
     /// Per-session right-panel visibility saved on leave and restored on return.
     panel_seen: bool = false,
     panel_hidden: bool = false,
-    /// True once inactive history was released by `release_tick`.
+    /// True once `release_tick` marked this inactive view. The view holds no timeline.
     released: bool = false,
     /// Per-session Full-access warning highlight timer.
     mode_highlight: @import("status.zig").ModeHighlight = .{},
