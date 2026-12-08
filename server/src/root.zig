@@ -366,6 +366,7 @@ test {
     _ = agent.tools;
     _ = agent.keepwarm;
     _ = agent.guide;
+    _ = @import("agent/guide_test.zig");
     _ = agent.guide_phase;
     _ = agent.guide_composite;
     _ = agent.effort_escalate;

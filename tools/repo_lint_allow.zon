@@ -6,7 +6,6 @@
     .{ .path = "server/src/agent/agent_test.zig", .forbidden_word = 49 },
     .{ .path = "server/src/agent/fold_outline.zig", .forbidden_word = 1 },
     .{ .path = "server/src/agent/fold_regions.zig", .forbidden_word = 2 },
-    .{ .path = "server/src/agent/guide.zig", .forbidden_word = 25 },
     .{ .path = "server/src/agent/guide_composite.zig", .forbidden_word = 1 },
     .{ .path = "server/src/agent/guide_phase.zig", .forbidden_word = 3 },
     .{ .path = "server/src/agent/keepwarm.zig", .forbidden_word = 2 },
