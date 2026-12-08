@@ -204,7 +204,8 @@ policy_pinned: bool = false,
 tooling: tooling_module.Block = .{},
 /// Gives the tooling block again at a request, at most every `tooling_module.RECHECK_NS`.
 tooling_source: ?tooling_module.Source = null,
-tooling_checked_ns: u64 = 0,
+tooling_checked_ns: ?u64 = null,
+tooling_has_block: bool = false,
 /// The session's live scout records; the tools and the fold use these on the same thread.
 fold_scout_store: ?*const ScoutStore = null,
 watch_scout: ?*@import("../scout/tool.zig").Scout = null,
@@ -548,9 +549,18 @@ const Kind = enum {
 };
 
 /// One queued output; its texts are owned by the agent's allocator.
+/// Initial capacity of a coalesced stream delta buffer in the output queue.
+const STREAM_DELTA_INIT_CAP: usize = 256;
+
+/// Retained request-arena capacity across turns so steady-state turns reuse pages without OS
+/// page churn while oversized outlier requests release memory back to the OS.
+const REQUEST_ARENA_RETAIN_BYTES_MAX: usize = 4 * 1024 * 1024;
+
 const Item = struct {
     kind: Kind,
     a: []u8 = &.{},
+    /// Backing capacity for `a` when grown as a coalesced `ArrayList(u8)`; 0: exact slice.
+    a_cap: usize = 0,
     b: []u8 = &.{},
     c: []u8 = &.{},
     d: []u8 = &.{},
@@ -574,7 +584,14 @@ const Item = struct {
     fn free(item: *Item, gpa: Allocator) void {
         if (item.user_input) |*input| input.deinit(gpa);
         if (!item.borrowed) {
-            gpa.free(item.a);
+            if (item.a_cap > 0) {
+                var buf: std.ArrayList(u8) = .empty;
+                buf.items = item.a;
+                buf.capacity = item.a_cap;
+                buf.deinit(gpa);
+            } else {
+                gpa.free(item.a);
+            }
             gpa.free(item.b);
             gpa.free(item.c);
             gpa.free(item.d);
@@ -1202,6 +1219,7 @@ pub fn set_tooling_block(native: *Native, text: []const u8) error{OutOfMemory}!v
     native.lock();
     defer native.unlock();
     try native.tooling.set(native.gpa, text);
+    native.tooling_has_block = true;
 }
 
 /// The per-session parts of the system text from now on: the user trusted the working
@@ -1213,17 +1231,24 @@ pub fn set_parts(native: *Native, parts: prompt.Parts) void {
     native.config.parts = parts;
 }
 
-/// The source of the tooling recheck; the block set now counts as checked now.
+/// The source of the tooling recheck; when a block is already loaded it counts as checked now,
+/// otherwise the first request loads the deferred initial census before pinning the prompt.
 pub fn set_tooling_source(native: *Native, source: tooling_module.Source) void {
     native.tooling_source = source;
-    native.tooling_checked_ns = native.clock.monotonic_ns();
+    native.tooling_checked_ns = if (native.tooling_has_block)
+        native.clock.monotonic_ns()
+    else
+        null;
 }
 
-/// Checks the code tooling again when `tooling_module.RECHECK_NS` passed since the last check.
+/// Checks the code tooling again when `tooling_module.RECHECK_NS` passed since the last check,
+/// or on the first request when startup deferred the initial census.
 fn tooling_recheck(native: *Native, arena: Allocator) error{OutOfMemory}!void {
     const source = native.tooling_source orelse return;
     const now = native.clock.monotonic_ns();
-    if (now -| native.tooling_checked_ns < tooling_module.RECHECK_NS) return;
+    if (native.tooling_checked_ns) |checked_ns| {
+        if (now -| checked_ns < tooling_module.RECHECK_NS) return;
+    }
     native.tooling_checked_ns = now;
     try native.set_tooling_block(try source.block(source.context, arena));
 }
@@ -1512,7 +1537,9 @@ fn run_task(native: *Native) void {
             const turned = native.turn();
             // The idle agent keeps no request for pings.
             native.keepwarm.forget();
-            _ = native.request_arena.reset(.free_all);
+            _ = native.request_arena.reset(.{
+                .retain_with_limit = REQUEST_ARENA_RETAIN_BYTES_MAX,
+            });
             native.lock();
             native.accepting_steers = false;
             native.unlock();
@@ -2611,7 +2638,7 @@ fn request_answer(
     // The request stays in its arena until the next one: a tool round may ping with it.
     assert(native.ping_thread == null);
     native.keepwarm.forget();
-    _ = native.request_arena.reset(.free_all);
+    _ = native.request_arena.reset(.{ .retain_with_limit = REQUEST_ARENA_RETAIN_BYTES_MAX });
     const arena = native.request_arena.allocator();
     try native.refresh_scout(arena);
     try native.tooling_recheck(arena);
@@ -4866,6 +4893,68 @@ fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, 
     native.wake.call();
 }
 
+/// Coalesces a streamed text or thinking delta directly into the tail queue item without
+/// per-delta duplication or redundant wakes when an unread delta of the same kind is already
+/// queued. When `open_message` is true, enqueues `.message_start` before `.delta` atomically.
+fn push_stream_text(
+    native: *Native,
+    kind: Kind,
+    text: []const u8,
+    open_message: bool,
+) error{ OutOfMemory, QueueFull }!void {
+    assert(kind == .delta or kind == .thinking);
+    assert(!open_message or kind == .delta);
+    const entered_ns = native.clock.monotonic_ns();
+    var should_wake = false;
+    {
+        native.lock();
+        defer native.unlock();
+        const queue = &native.queue;
+        if (open_message) {
+            if (queue.items.len + 2 > QUEUE_MAX - native.queue_reserved) return error.QueueFull;
+            try queue.ensureUnusedCapacity(native.gpa, native.queue_reserved + 2);
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(native.gpa);
+            if (text.len > 0) {
+                try buf.ensureTotalCapacity(native.gpa, @max(text.len, STREAM_DELTA_INIT_CAP));
+                buf.appendSliceAssumeCapacity(text);
+            }
+            queue.appendAssumeCapacity(.{ .kind = .message_start });
+            queue.appendAssumeCapacity(.{
+                .kind = .delta,
+                .a = buf.items,
+                .a_cap = buf.capacity,
+            });
+            should_wake = true;
+        } else if (queue.items.len > 0 and queue.items[queue.items.len - 1].kind == kind) {
+            const last = &queue.items[queue.items.len - 1];
+            var buf: std.ArrayList(u8) = .empty;
+            buf.items = last.a;
+            buf.capacity = if (last.a_cap > 0) last.a_cap else last.a.len;
+            try buf.appendSlice(native.gpa, text);
+            last.a = buf.items;
+            last.a_cap = buf.capacity;
+        } else {
+            if (queue.items.len >= QUEUE_MAX - native.queue_reserved) return error.QueueFull;
+            try queue.ensureUnusedCapacity(native.gpa, native.queue_reserved + 1);
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(native.gpa);
+            if (text.len > 0) {
+                try buf.ensureTotalCapacity(native.gpa, @max(text.len, STREAM_DELTA_INIT_CAP));
+                buf.appendSliceAssumeCapacity(text);
+            }
+            queue.appendAssumeCapacity(.{
+                .kind = kind,
+                .a = buf.items,
+                .a_cap = buf.capacity,
+            });
+            should_wake = true;
+        }
+    }
+    _ = native.emit_ns.fetchAdd(native.clock.monotonic_ns() -| entered_ns, .monotonic);
+    if (should_wake) native.wake.call();
+}
+
 /// Takes the item's texts; a delta after a delta joins it.
 fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
     const entered_ns = native.clock.monotonic_ns();
@@ -4877,12 +4966,15 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
     const joins = owned.kind == .delta or owned.kind == .thinking;
     if (joins and queue.items.len > 0 and queue.items[queue.items.len - 1].kind == owned.kind) {
         const last = &queue.items[queue.items.len - 1];
-        const joined = native.gpa.realloc(last.a, last.a.len + owned.a.len) catch |err| {
+        var buf: std.ArrayList(u8) = .empty;
+        buf.items = last.a;
+        buf.capacity = if (last.a_cap > 0) last.a_cap else last.a.len;
+        buf.appendSlice(native.gpa, owned.a) catch |err| {
             owned.free(native.gpa);
             return err;
         };
-        @memcpy(joined[last.a.len..], owned.a);
-        last.a = joined;
+        last.a = buf.items;
+        last.a_cap = buf.capacity;
         owned.free(native.gpa);
         return;
     }
@@ -5324,12 +5416,9 @@ const Collect = struct {
                 try collect.text.appendSlice(arena, text);
                 if (!collect.stream) return;
                 const native = collect.native;
-                if (!collect.started) {
-                    collect.started = true;
-                    try native.push(.{ .kind = .message_start });
-                }
-                try native.push(.{ .kind = .delta, .a = try native.gpa.dupe(u8, text) });
-                native.wake.call();
+                const open_message = !collect.started;
+                try native.push_stream_text(.delta, text, open_message);
+                if (open_message) collect.started = true;
                 try collect.watch(collect.text.items, false);
             },
             .thinking_start => try collect.end_thinking(),
@@ -5338,9 +5427,7 @@ const Collect = struct {
                 collect.in_thinking = true;
                 try collect.thought.appendSlice(arena, text);
                 if (!collect.stream) return;
-                const native = collect.native;
-                try native.push(.{ .kind = .thinking, .a = try native.gpa.dupe(u8, text) });
-                native.wake.call();
+                try collect.native.push_stream_text(.thinking, text, false);
             },
             .signature => |text| {
                 collect.in_thinking = true;
@@ -7193,4 +7280,158 @@ test "codemode retention: keeps an earlier patch after failure and cancel" {
         try testing.expect(std.mem.find(u8, end.output, message) != null);
         native.clear_queue();
     }
+}
+
+test "agent G26: stream deltas coalesce without redundant wakes and preserve boundaries" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+
+    const Counter = struct {
+        wakes: std.atomic.Value(u32) = .init(0),
+        fn wake(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.wakes.fetchAdd(1, .monotonic);
+        }
+    };
+    var counter: Counter = .{};
+    const native = &project.native;
+    native.wake = .{ .context = &counter, .function = Counter.wake };
+    native.running = true;
+
+    var collect_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer collect_arena.deinit();
+    var collect: Collect = .{
+        .native = native,
+        .arena = collect_arena.allocator(),
+        .stream = true,
+    };
+
+    // Contiguous text deltas coalesce into one queue item with one wake.
+    for ([_][]const u8{ "hel", "lo", " ", "wo", "rld", "!" }) |chunk| {
+        try collect.take(.{ .text_delta = chunk });
+    }
+    try testing.expectEqual(@as(u32, 1), counter.wakes.load(.monotonic));
+    try testing.expectEqual(@as(usize, 2), native.queue.items.len);
+    try testing.expectEqual(Kind.message_start, native.queue.items[0].kind);
+    try testing.expectEqual(Kind.delta, native.queue.items[1].kind);
+    try testing.expectEqualStrings("hello world!", native.queue.items[1].a);
+
+    // Thinking deltas form a distinct boundary and coalesce with one additional wake.
+    for ([_][]const u8{ "step", " ", "1" }) |chunk| {
+        try collect.take(.{ .thinking_delta = chunk });
+    }
+    try testing.expectEqual(@as(u32, 2), counter.wakes.load(.monotonic));
+    try testing.expectEqual(@as(usize, 3), native.queue.items.len);
+    try testing.expectEqual(Kind.thinking, native.queue.items[2].kind);
+    try testing.expectEqualStrings("step 1", native.queue.items[2].a);
+
+    // Resumed text deltas start a new delta item after the thinking boundary.
+    for ([_][]const u8{ " next", " part" }) |chunk| {
+        try collect.take(.{ .text_delta = chunk });
+    }
+    try testing.expectEqual(@as(u32, 3), counter.wakes.load(.monotonic));
+    try testing.expectEqual(@as(usize, 4), native.queue.items.len);
+    try testing.expectEqual(Kind.delta, native.queue.items[3].kind);
+    try testing.expectEqualStrings(" next part", native.queue.items[3].a);
+
+    // Drain through vt_next to verify exact ordering and leak-free cleanup.
+    try testing.expect(vt_next(native).? == .message_start);
+    try testing.expectEqualStrings("hello world!", vt_next(native).?.delta);
+    try testing.expectEqualStrings("step 1", vt_next(native).?.thinking);
+    try testing.expectEqualStrings(" next part", vt_next(native).?.delta);
+    try testing.expect(vt_next(native).? == .pending);
+    if (native.current) |*item| item.free(native.gpa);
+    native.current = null;
+    native.running = false;
+}
+
+test "agent G17: request arena retains steady capacity and shrinks oversized outliers" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const native = &project.native;
+
+    // Steady-state allocation (< 4 MiB) is retained across reset.
+    const steady = try native.request_arena.allocator().alloc(u8, 128 * 1024);
+    @memset(steady, 0x5a);
+    _ = native.request_arena.reset(.{ .retain_with_limit = REQUEST_ARENA_RETAIN_BYTES_MAX });
+    const retained = native.request_arena.queryCapacity();
+    try testing.expect(retained >= 128 * 1024);
+    try testing.expect(retained <= REQUEST_ARENA_RETAIN_BYTES_MAX);
+
+    // Oversized outlier (> 4 MiB) releases excess pages back to the allocator.
+    const outlier = try native.request_arena.allocator().alloc(
+        u8,
+        REQUEST_ARENA_RETAIN_BYTES_MAX + 512 * 1024,
+    );
+    @memset(outlier, 0xa5);
+    _ = native.request_arena.reset(.{ .retain_with_limit = REQUEST_ARENA_RETAIN_BYTES_MAX });
+    try testing.expect(native.request_arena.queryCapacity() <= REQUEST_ARENA_RETAIN_BYTES_MAX);
+}
+
+test "agent H30: deferred tooling census runs off startup and populates on first request" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    defer project.deinit();
+    const io = testing.io;
+    const arena = project.memory.allocator();
+    const root = project.harness.context.root;
+    const native = &project.native;
+
+    try project.fixture.dir.writeFile(io, .{ .sub_path = "main.zig", .data = "const x = 1;\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "-C", root, "init", "-q" },
+        &.{ "git", "-C", root, "add", "main.zig" },
+    }) |argv| {
+        const run = try std.process.run(arena, io, .{ .argv = argv });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    }
+
+    // Start census asynchronously and wire source without blocking on tooling_block.
+    try project.session.start_tooling_census(root);
+    native.set_tooling_source(project.session.tooling_source());
+    try testing.expect(native.tooling_checked_ns == null);
+
+    // First tooling_recheck awaits/reads the cached census even at monotonic time 0.
+    try native.tooling_recheck(arena);
+    try testing.expect(native.tooling_checked_ns != null);
+    try testing.expect(native.tooling_has_block);
+    const block = try project.session.tooling_block(arena, root);
+    try testing.expect(std.mem.find(u8, block, ".zig") != null);
+}
+
+test "agent H30: slow git census does not block startup and deinit cancels cleanly" {
+    const testing = std.testing;
+    var project: OutputFixture = undefined;
+    try project.init();
+    const io = testing.io;
+    const arena = project.memory.allocator();
+
+    // Fake slow git binary in a temporary PATH directory.
+    try project.fixture.dir.createDirPath(io, "slow_bin");
+    try project.fixture.dir.writeFile(io, .{
+        .sub_path = "slow_bin/git",
+        .data = "#!/bin/sh\nsleep 5\n",
+    });
+    const root = project.harness.context.root;
+    const fake_git = try std.fs.path.join(arena, &.{ root, "slow_bin", "git" });
+    const fake_git_z = try std.posix.toPosixPath(fake_git);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(&fake_git_z, 0o755));
+    const path_env = try std.fmt.allocPrint(arena, "PATH={s}/slow_bin:/usr/bin:/bin", .{root});
+    const slow_env = [_][]const u8{path_env};
+    project.session.check.env = &slow_env;
+
+    var clock = @import("../clock.zig").SystemClock.init(io);
+    const started_ns = clock.clock().monotonic_ns();
+    try project.session.start_tooling_census(root);
+    const elapsed_ms = (clock.clock().monotonic_ns() -| started_ns) / std.time.ns_per_ms;
+    // Startup wiring returned without waiting for the 5-second git process.
+    try testing.expect(elapsed_ms < 2000);
+
+    // Immediate teardown cancels the running census and frees everything without leaks.
+    project.deinit();
 }

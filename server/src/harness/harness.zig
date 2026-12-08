@@ -685,6 +685,107 @@ fn run_call(harness: *Harness, index: usize) Result {
     };
 }
 
+/// Maximum slab-to-live ratio allowed when transferring an output node zero-copy to the caller
+/// arena; larger scratch slabs copy only the small output slices and free the slab immediately.
+const OUTPUT_NODE_BLOAT_FACTOR: usize = 4;
+const OUTPUT_NODE_SLACK_BYTES: usize = 64 * 1024;
+
+fn arena_vtable() *const std.mem.Allocator.VTable {
+    var dummy: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    return dummy.allocator().vtable;
+}
+
+fn compatible_arena(
+    arena: std.mem.Allocator,
+    expected_child: std.mem.Allocator,
+) ?*std.heap.ArenaAllocator {
+    if (arena.vtable != arena_vtable()) return null;
+    const dest: *std.heap.ArenaAllocator = @ptrCast(@alignCast(arena.ptr));
+    if (dest.child_allocator.ptr != expected_child.ptr) return null;
+    if (dest.child_allocator.vtable != expected_child.vtable) return null;
+    return dest;
+}
+
+/// Transfers ownership of slot-arena nodes that hold `result`'s output slices directly to `dest`
+/// without copying, while freeing scratch-only and oversized scratch slabs immediately.
+fn transfer_result_to_arena(
+    src: *std.heap.ArenaAllocator,
+    dest: *std.heap.ArenaAllocator,
+    dest_alloc: std.mem.Allocator,
+    result: Result,
+) error{OutOfMemory}!Result {
+    const NodePtr = @TypeOf(src.state.used_list);
+    const Node = @typeInfo(@typeInfo(NodePtr).optional.child).pointer.child;
+
+    while (src.state.free_list) |node| {
+        src.state.free_list = node.next;
+        const node_size = (@as(usize, @bitCast(node.size)) & ~@as(usize, 1));
+        const raw = @as([*]u8, @ptrCast(node))[0..node_size];
+        src.child_allocator.rawFree(raw, .of(Node), @returnAddress());
+    }
+
+    var out: Result = .{
+        .text = result.text,
+        .details_json = result.details_json,
+        .wire_details = result.wire_details,
+        .failed = result.failed,
+        .image = result.image,
+        .outline_read = result.outline_read,
+        .nav = result.nav,
+    };
+    const fields = [_]*[]const u8{
+        &out.text,
+        &out.details_json,
+        &out.wire_details,
+        &out.nav,
+    };
+    var transferred: [fields.len]bool = @splat(false);
+
+    while (src.state.used_list) |node| {
+        const node_size = (@as(usize, @bitCast(node.size)) & ~@as(usize, 1));
+        const node_base = @intFromPtr(node) + @sizeOf(Node);
+        const node_end = @intFromPtr(node) + node_size;
+        var live_bytes: usize = 0;
+        var in_node: [fields.len]bool = @splat(false);
+        for (fields, 0..) |field, i| {
+            if (transferred[i]) continue;
+            const slice = field.*;
+            if (slice.len == 0) continue;
+            const ptr = @intFromPtr(slice.ptr);
+            if (ptr >= node_base and ptr + slice.len <= node_end) {
+                in_node[i] = true;
+                live_bytes += slice.len;
+            }
+        }
+        const keep_node = live_bytes > 0 and
+            node_size <= live_bytes *| OUTPUT_NODE_BLOAT_FACTOR +| OUTPUT_NODE_SLACK_BYTES;
+        if (keep_node) {
+            src.state.used_list = node.next;
+            node.end_index = node_size - @sizeOf(Node);
+            if (dest.state.used_list) |head| {
+                node.next = head.next;
+                head.next = node;
+            } else {
+                node.next = null;
+                dest.state.used_list = node;
+            }
+            for (in_node, 0..) |present, i| {
+                if (present) transferred[i] = true;
+            }
+            continue;
+        }
+        for (fields, 0..) |field, i| {
+            if (!in_node[i]) continue;
+            field.* = try dest_alloc.dupe(u8, field.*);
+            transferred[i] = true;
+        }
+        src.state.used_list = node.next;
+        const raw = @as([*]u8, @ptrCast(node))[0..node_size];
+        src.child_allocator.rawFree(raw, .of(Node), @returnAddress());
+    }
+    return out;
+}
+
 fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error{
     OutOfMemory,
 }!Result {
@@ -697,6 +798,9 @@ fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error
     defer {
         call.arena.deinit();
         harness.free_call(index);
+    }
+    if (compatible_arena(arena, harness.gpa)) |dest| {
+        return try transfer_result_to_arena(&call.arena, dest, arena, result);
     }
     return .{
         .text = try arena.dupe(u8, result.text),
@@ -800,5 +904,136 @@ test "harness script byte cache: dispatch reads once and respects effects and ad
         try t.expect(!result.failed);
         const changed = try cat.wait(try cat.start_with("read", args, opts, &stop), arena);
         try t.expectEqualStrings(row[2], changed.text);
+    }
+}
+
+test "harness H32: await transfers output zero-copy, drops scratch, handles cancel and reuse" {
+    const t = std.testing;
+    const io = t.io;
+
+    // 1. Direct transfer test: output node transfers zero-copy while scratch slabs are freed.
+    {
+        var src: std.heap.ArenaAllocator = .init(t.allocator);
+        defer src.deinit();
+        var dest: std.heap.ArenaAllocator = .init(t.allocator);
+        defer dest.deinit();
+
+        const scratch_a = try src.allocator().alloc(u8, 256 * 1024);
+        @memset(scratch_a, 0xaa);
+        const scratch_b = try src.allocator().alloc(u8, 256 * 1024);
+        @memset(scratch_b, 0xbb);
+        const out_buf = try src.allocator().alloc(u8, 300 * 1024);
+        @memset(out_buf, 'z');
+        const original_ptr = out_buf.ptr;
+        const src_before = src.queryCapacity();
+
+        const transferred = try transfer_result_to_arena(&src, &dest, dest.allocator(), .{
+            .text = out_buf,
+            .nav = "[in test 1-10]",
+        });
+        // Output slice pointer preserved zero-copy; earlier scratch slabs were freed immediately.
+        try t.expectEqual(original_ptr, transferred.text.ptr);
+        try t.expectEqualStrings("[in test 1-10]", transferred.nav);
+        try t.expectEqual(@as(usize, 0), src.queryCapacity());
+        try t.expect(dest.queryCapacity() < src_before);
+        try t.expect(dest.queryCapacity() >= 300 * 1024);
+    }
+
+    // 2. Bloated slab test: tiny output inside a huge scratch slab copies only the tiny output.
+    {
+        var src: std.heap.ArenaAllocator = .init(t.allocator);
+        defer src.deinit();
+        var dest: std.heap.ArenaAllocator = .init(t.allocator);
+        defer dest.deinit();
+
+        // Single huge slab holding both large scratch and tiny result tail.
+        const huge = try src.allocator().alloc(u8, 512 * 1024);
+        @memset(huge, 's');
+        const tiny_tail = huge[huge.len - 24 ..];
+        const tiny_addr = @intFromPtr(tiny_tail.ptr);
+        const transferred = try transfer_result_to_arena(&src, &dest, dest.allocator(), .{
+            .text = tiny_tail,
+        });
+        try t.expectEqualStrings("ssssssssssssssssssssssss", transferred.text);
+        try t.expect(@intFromPtr(transferred.text.ptr) != tiny_addr);
+        try t.expectEqual(@as(usize, 0), src.queryCapacity());
+        try t.expect(dest.queryCapacity() < 64 * 1024);
+    }
+
+    // 3. End-to-end harness catalog: read transfer, cancel, fallback allocator, and slot reuse.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer root_arena.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", root_arena.allocator());
+    var clock = @import("../clock.zig").SystemClock.init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = t.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "",
+    });
+    defer harness.deinit();
+
+    const payload = try root_arena.allocator().alloc(u8, 32 * 1024);
+    @memset(payload, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = payload });
+
+    const cat = harness.tool_catalog();
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    const canceled: std.atomic.Value(bool) = .init(true);
+    const args = "{\"path\":\"big.txt\",\"raw\":true}";
+
+    // Compatible ArenaAllocator receives transferred output and stays valid across later allocs.
+    var caller_arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer caller_arena.deinit();
+    const read_id = try cat.start_with("read", args, .{}, &no_stop);
+    const read_res = try cat.wait(read_id, caller_arena.allocator());
+    try t.expect(!read_res.failed);
+    try t.expectEqualStrings(payload, read_res.text);
+    const extra = try caller_arena.allocator().dupe(u8, "after transfer");
+    try t.expectEqualStrings("after transfer", extra);
+    try t.expectEqualStrings(payload, read_res.text);
+
+    // Cancellation path frees slot cleanly.
+    const cancel_res = try cat.wait(
+        try cat.start_with("read", args, .{}, &canceled),
+        caller_arena.allocator(),
+    );
+    try t.expect(cancel_res.failed);
+    try t.expectEqualStrings(catalog.INTERRUPTED, cancel_res.text);
+
+    // Incompatible backing allocator (FixedBufferAllocator) falls back to dupe cleanly.
+    var stack_buf: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    var fba_arena: std.heap.ArenaAllocator = .init(fba.allocator());
+    defer fba_arena.deinit();
+    const fallback_res = try cat.wait(
+        try cat.start_with("read", args, .{}, &no_stop),
+        fba_arena.allocator(),
+    );
+    try t.expect(!fallback_res.failed);
+    try t.expectEqualStrings(payload, fallback_res.text);
+
+    // Slot reuse past CALLS_MAX succeeds with zero leaks.
+    for (0..CALLS_MAX + 4) |_| {
+        _ = caller_arena.reset(.retain_capacity);
+        const reused = try cat.wait(
+            try cat.start_with(
+                "read",
+                "{\"path\":\"big.txt\",\"offset\":1,\"limit\":1}",
+                .{},
+                &no_stop,
+            ),
+            caller_arena.allocator(),
+        );
+        try t.expect(!reused.failed);
     }
 }

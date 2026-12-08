@@ -142,9 +142,22 @@ pub const SessionCatalog = struct {
     policy_hooks: PolicyHooks,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
-    /// The project's code file types, listed once at the first tooling block.
-    file_types: union(enum) { pending, unavailable, listed: []const tooling.FileType },
+    /// The project's code file types, listed once by the initial tooling census.
+    file_types: FileTypes,
     file_types_arena: std.heap.ArenaAllocator,
+    tooling_mutex: Io.Mutex,
+    tooling_done: Io.Event,
+    tooling_state: ToolingCensusState,
+    tooling_root: []u8,
+    tooling_census: ?Io.Future(void),
+
+    const FileTypes = union(enum) {
+        pending,
+        unavailable,
+        listed: []const tooling.FileType,
+    };
+
+    const ToolingCensusState = enum(u8) { idle, running, ready };
 
     /// The language table until the runner gives the session's (`set_table`).
     const EMPTY_TABLE: languages.Table = .{};
@@ -343,6 +356,11 @@ pub const SessionCatalog = struct {
         session.probe.checks_files = checks_files;
         session.file_types = .pending;
         session.file_types_arena = .init(gpa);
+        session.tooling_mutex = .init;
+        session.tooling_done = .unset;
+        session.tooling_state = .idle;
+        session.tooling_root = &.{};
+        session.tooling_census = null;
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
         // A missing file's recovery search passes the same hard lock as grep.
@@ -400,6 +418,11 @@ pub const SessionCatalog = struct {
 
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
+        if (session.tooling_census) |*future| {
+            future.cancel(session.io);
+            session.tooling_census = null;
+        }
+        session.gpa.free(session.tooling_root);
         session.harness.context.finder = null;
         session.harness.context.policy_gate = null;
         session.harness.context.search_scope = null;
@@ -439,6 +462,112 @@ pub const SessionCatalog = struct {
         session.probe.table = table;
     }
 
+    /// Starts the initial file-type tooling census off the startup path so runner wiring does
+    /// not block on `git ls-files`. Callers of `tooling_block` or `tooling_source` await its
+    /// cached result on demand; `deinit` cancels and joins it cleanly.
+    pub fn start_tooling_census(
+        session: *SessionCatalog,
+        root: []const u8,
+    ) Allocator.Error!void {
+        session.tooling_mutex.lockUncancelable(session.io);
+        if (session.tooling_state != .idle or session.file_types != .pending) {
+            session.tooling_mutex.unlock(session.io);
+            return;
+        }
+        const owned_root = session.gpa.dupe(u8, root) catch |err| {
+            session.tooling_mutex.unlock(session.io);
+            return err;
+        };
+        session.tooling_root = owned_root;
+        session.tooling_state = .running;
+        session.tooling_done.reset();
+        session.tooling_mutex.unlock(session.io);
+        // Spawn outside `tooling_mutex`: `io.async` may run inline if the pool is full.
+        session.tooling_census = session.io.async(run_tooling_census, .{session});
+    }
+
+    fn compute_file_types(
+        session: *SessionCatalog,
+        scratch: Allocator,
+        root: []const u8,
+    ) Allocator.Error!FileTypes {
+        if (try tooling.list_files(scratch, session.io, root, session.check.env)) |listing| {
+            const table = if (session.probe.table.entries.len == 0)
+                try languages.merge(scratch, &.{})
+            else
+                session.probe.table.*;
+            const kept = session.file_types_arena.allocator();
+            return .{ .listed = try tooling.file_types(kept, listing, &table) };
+        }
+        return .unavailable;
+    }
+
+    fn run_tooling_census(session: *SessionCatalog) void {
+        var scratch_state: std.heap.ArenaAllocator = .init(session.gpa);
+        defer scratch_state.deinit();
+        const listed = compute_file_types(
+            session,
+            scratch_state.allocator(),
+            session.tooling_root,
+        ) catch .unavailable;
+        session.tooling_mutex.lockUncancelable(session.io);
+        session.file_types = listed;
+        session.tooling_state = .ready;
+        session.tooling_mutex.unlock(session.io);
+        session.tooling_done.set(session.io);
+    }
+
+    fn ensure_file_types(
+        session: *SessionCatalog,
+        arena: Allocator,
+        root: ?[]const u8,
+    ) Allocator.Error!void {
+        session.tooling_mutex.lockUncancelable(session.io);
+        switch (session.tooling_state) {
+            .ready => {
+                session.tooling_mutex.unlock(session.io);
+                return;
+            },
+            .running => {
+                session.tooling_mutex.unlock(session.io);
+                session.tooling_done.waitUncancelable(session.io);
+                return;
+            },
+            .idle => {
+                if (session.file_types != .pending) {
+                    session.tooling_state = .ready;
+                    session.tooling_mutex.unlock(session.io);
+                    return;
+                }
+                const target = root orelse {
+                    session.tooling_mutex.unlock(session.io);
+                    return;
+                };
+                session.tooling_state = .running;
+                session.tooling_done.reset();
+                session.tooling_mutex.unlock(session.io);
+                const listed = compute_file_types(session, arena, target) catch |err| {
+                    session.tooling_mutex.lockUncancelable(session.io);
+                    session.tooling_state = .idle;
+                    session.tooling_mutex.unlock(session.io);
+                    session.tooling_done.set(session.io);
+                    return err;
+                };
+                session.tooling_mutex.lockUncancelable(session.io);
+                session.file_types = listed;
+                session.tooling_state = .ready;
+                session.tooling_mutex.unlock(session.io);
+                session.tooling_done.set(session.io);
+            },
+        }
+    }
+
+    fn current_file_types(session: *SessionCatalog) FileTypes {
+        session.tooling_mutex.lockUncancelable(session.io);
+        defer session.tooling_mutex.unlock(session.io);
+        return session.file_types;
+    }
+
     /// The code tooling block of the files under `root` now; "" when no tool covers a type.
     /// The files are listed at the first call only; each call checks the tools again.
     pub fn tooling_block(
@@ -446,19 +575,8 @@ pub const SessionCatalog = struct {
         arena: Allocator,
         root: []const u8,
     ) Allocator.Error![]const u8 {
-        if (session.file_types == .pending) {
-            if (try tooling.list_files(arena, session.io, root, session.check.env)) |listing| {
-                const table = if (session.probe.table.entries.len == 0)
-                    try languages.merge(arena, &.{})
-                else
-                    session.probe.table.*;
-                const kept = session.file_types_arena.allocator();
-                session.file_types = .{ .listed = try tooling.file_types(kept, listing, &table) };
-            } else {
-                session.file_types = .unavailable;
-            }
-        }
-        return switch (session.file_types) {
+        try session.ensure_file_types(arena, root);
+        return switch (session.current_file_types()) {
             .pending => unreachable,
             .unavailable => "",
             .listed => |listed| tooling.section(arena, listed, session.probe.probe()),
@@ -519,15 +637,16 @@ pub const SessionCatalog = struct {
     /// it sent; the notice names the lines it lacks (tooling.Block.notice).
     fn tooling_again(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
         const session: *SessionCatalog = @ptrCast(@alignCast(context));
+        try session.ensure_file_types(arena, null);
         try session.agent_tools.retool(session.covers(.lsp), session.covers(.tree_sitter));
-        return switch (session.file_types) {
+        return switch (session.current_file_types()) {
             .pending, .unavailable => "",
             .listed => |listed| tooling.section(arena, listed, session.probe.probe()),
         };
     }
 
     fn covers(session: *SessionCatalog, tool: tooling.Tool) bool {
-        return switch (session.file_types) {
+        return switch (session.current_file_types()) {
             .pending, .unavailable => true,
             .listed => |listed| tooling.covers_any(listed, session.probe.probe(), tool),
         };

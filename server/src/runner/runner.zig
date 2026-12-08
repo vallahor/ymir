@@ -243,6 +243,10 @@ fff_jobs: fff_release.Jobs = .{},
 highlighter: ?*highlight.Highlighter,
 /// When the streaming agent message is highlighted again.
 message_throttle: highlight.Throttle = .{},
+/// Whether `message_text` has seen a fenced-code marker (` ``` ` or `~~~`) in this message.
+message_has_fence: bool = false,
+/// Prefix length already covered by a streaming highlight with no open fence; null otherwise.
+message_highlight_closed_len: ?usize = null,
 /// The user's shell line that waits for its card or runs; null: none.
 user_command: ?UserCommand = null,
 /// The user's ended shell lines that the next turn's prompt starts with; at most
@@ -2118,7 +2122,7 @@ fn publish_agent_item(
     comptime event_type: protocol.EventType,
     status: protocol.ItemStatus,
 ) !void {
-    return runner.publish_agent_item_error(event_type, status, "");
+    return runner.publish_agent_item_text(event_type, status, runner.message_text.items, "");
 }
 
 fn publish_agent_item_error(
@@ -2127,12 +2131,29 @@ fn publish_agent_item_error(
     status: protocol.ItemStatus,
     error_text: []const u8,
 ) !void {
+    return runner.publish_agent_item_text(
+        event_type,
+        status,
+        runner.message_text.items,
+        error_text,
+    );
+}
+
+fn publish_agent_item_text(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+    message_text: []const u8,
+    error_text: []const u8,
+) !void {
     var time_buffer: [24]u8 = undefined;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     // A finished message is highlighted once; a running one gets `item.updated` spans.
-    const message_text = runner.message_text.items;
-    const highlighter = if (event_type == .@"item.completed") runner.highlighter else null;
+    const highlighter = if (event_type == .@"item.completed" and has_fence_marker(message_text))
+        runner.highlighter
+    else
+        null;
     const highlights: []const protocol.Highlight = if (highlighter) |active|
         try highlight.message_highlights(active, arena_state.allocator(), message_text)
     else
@@ -2166,14 +2187,26 @@ fn open_agent_message(runner: *Runner) !void {
     try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
     runner.message_text.clearRetainingCapacity();
     runner.message_throttle = .{};
+    runner.message_has_fence = false;
+    runner.message_highlight_closed_len = null;
     try runner.publish_agent_item(.@"item.started", .running);
 }
 
 fn close_agent_message(runner: *Runner, status: protocol.ItemStatus) !void {
+    return runner.close_agent_message_text(status, runner.message_text.items);
+}
+
+fn close_agent_message_text(
+    runner: *Runner,
+    status: protocol.ItemStatus,
+    message_text: []const u8,
+) !void {
     assert(runner.message_id.items.len > 0);
-    try runner.publish_agent_item(.@"item.completed", status);
+    try runner.publish_agent_item_text(.@"item.completed", status, message_text, "");
     runner.message_id.clearRetainingCapacity();
     runner.message_text.clearRetainingCapacity();
+    runner.message_has_fence = false;
+    runner.message_highlight_closed_len = null;
 }
 
 /// A stop completes the open reasoning and agent message with their streamed text and no
@@ -2235,16 +2268,69 @@ fn publish_reasoning_item(
     _ = try runner.publish(event_type, runner.turn.items, id, null, item, item);
 }
 
+/// Maximum lines scanned when checking whether a streaming message has an open code fence.
+const FENCE_SCAN_LINES_MAX: u32 = 16_384;
+
+fn has_fence_marker(bytes: []const u8) bool {
+    return std.mem.find(u8, bytes, "```") != null or std.mem.find(u8, bytes, "~~~") != null;
+}
+
+/// True when `text` ends inside an unclosed fenced code block (or on a closing fence line that
+/// has not yet received its terminating newline).
+fn has_open_fence(text: []const u8) bool {
+    var fence_open = false;
+    var open_mark: u8 = 0;
+    var open_count: u32 = 0;
+    var position: usize = 0;
+    var lines: u32 = 0;
+    while (position < text.len and lines < FENCE_SCAN_LINES_MAX) : (lines += 1) {
+        const end = std.mem.findScalarPos(u8, text, position, '\n') orelse text.len;
+        const line = text[position..end];
+        const has_newline = end < text.len;
+        position = if (has_newline) end + 1 else end;
+        var at: usize = 0;
+        while (at < line.len and at < 3 and line[at] == ' ') at += 1;
+        if (at == line.len) continue;
+        const mark = line[at];
+        if (mark != '`' and mark != '~') continue;
+        var count: u32 = 0;
+        while (at < line.len and line[at] == mark) : (at += 1) count += 1;
+        if (count < 3) continue;
+        const info = std.mem.trim(u8, line[at..], " \t\r");
+        if (fence_open) {
+            if (mark == open_mark and count >= open_count and info.len == 0 and has_newline) {
+                fence_open = false;
+            }
+        } else {
+            fence_open = true;
+            open_mark = mark;
+            open_count = count;
+        }
+    }
+    if (position < text.len) return false;
+    return fence_open;
+}
+
 /// The spans of the streaming agent message's fenced blocks, at most once per
-/// `highlight.STREAM_INTERVAL_NS`; the text after the last highlight stays plain.
+/// `highlight.STREAM_INTERVAL_NS`; skips full-buffer passes when no fence exists or no new
+/// fence marker arrived after the last closed block.
 fn publish_message_highlights(runner: *Runner) !void {
     const highlighter = runner.highlighter orelse return;
+    if (!runner.message_has_fence) return;
+    const message_text = runner.message_text.items;
+    if (runner.message_highlight_closed_len) |closed_len| {
+        const scan_from = closed_len -| 2;
+        if (!has_fence_marker(message_text[scan_from..])) return;
+        runner.message_highlight_closed_len = null;
+    }
     if (!runner.message_throttle.due(runner.clock.monotonic_ns())) return;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
-    const message_text = runner.message_text.items;
     const scratch = arena_state.allocator();
     const highlights = try highlight.message_highlights(highlighter, scratch, message_text);
+    if (!has_open_fence(message_text)) {
+        runner.message_highlight_closed_len = message_text.len;
+    }
     if (highlights.len == 0) return;
     const id = runner.message_id.items;
     const update: protocol.ItemUpdatedData = .{ .item = id, .@"x-ymir/highlight" = highlights };
@@ -2642,8 +2728,15 @@ pub fn step(runner: *Runner) !void {
             try runner.open_agent_message();
         },
         .delta => |text| {
-            const offset: i64 = @intCast(runner.message_text.items.len);
+            const prev_len = runner.message_text.items.len;
+            const offset: i64 = @intCast(prev_len);
             try runner.message_text.appendSlice(runner.gpa, text);
+            if (!runner.message_has_fence) {
+                const scan_from = prev_len -| 2;
+                if (has_fence_marker(runner.message_text.items[scan_from..])) {
+                    runner.message_has_fence = true;
+                }
+            }
             _ = try runner.publish(.@"item.delta", runner.turn.items, runner.message_id
                 .items, null, protocol.ItemDeltaData{
                 .item = runner.message_id.items,
@@ -2654,11 +2747,13 @@ pub fn step(runner: *Runner) !void {
             try runner.publish_message_highlights();
         },
         .message_end => |text| {
-            runner.last_text.clearRetainingCapacity();
-            try runner.last_text.appendSlice(runner.gpa, text);
-            runner.message_text.clearRetainingCapacity();
-            try runner.message_text.appendSlice(runner.gpa, text);
-            try runner.close_agent_message(.completed);
+            if (std.mem.eql(u8, runner.message_text.items, text)) {
+                std.mem.swap(std.ArrayList(u8), &runner.last_text, &runner.message_text);
+            } else {
+                runner.last_text.clearRetainingCapacity();
+                try runner.last_text.appendSlice(runner.gpa, text);
+            }
+            try runner.close_agent_message_text(.completed, runner.last_text.items);
         },
         .thinking => |text| try runner.reasoning_delta(text),
         .done => {
@@ -2707,6 +2802,8 @@ pub fn step(runner: *Runner) !void {
             try runner.publish_agent_item_error(.@"item.completed", .failed, text);
             runner.message_id.clearRetainingCapacity();
             runner.message_text.clearRetainingCapacity();
+            runner.message_has_fence = false;
+            runner.message_highlight_closed_len = null;
             try runner.publish_run_ended();
             try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
         },

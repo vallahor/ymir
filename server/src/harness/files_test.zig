@@ -4612,3 +4612,119 @@ test "harness files: grep with few hits returns definition bodies under a line c
         "read on with offset=61]";
     try testing.expect(std.mem.find(u8, cut.text, want_cut) != null);
 }
+
+test "files G03+G09: native fallback grep parity, ordering, context, caps, and cancel on 80 files" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+
+    // Populate 80 candidate files (>= 64 parallel threshold) across nested folders:
+    // non-hit, single-hit, dense-hit, UTF-8, case variants, and binary NUL files.
+    for (0..80) |i| {
+        const sub = if (i % 3 == 0) "a" else if (i % 3 == 1) "b" else "c/deep";
+        const path = try std.fmt.allocPrint(arena, "{s}/file_{d:0>3}.txt", .{ sub, i });
+        if (i % 10 == 0) {
+            try fixture.put(path, "bin\x00TOKEN_EXACT\n");
+        } else if (i % 5 == 0) {
+            const content = try std.fmt.allocPrint(
+                arena,
+                "before {d}\nαβγ TOKEN_EXACT mid TOKEN_EXACT\nafter {d}\nTOKEN_EXACT tail\n",
+                .{ i, i },
+            );
+            try fixture.put(path, content);
+        } else if (i % 7 == 0) {
+            const content = try std.fmt.allocPrint(arena, "mixed token_exact {d}\n", .{i});
+            try fixture.put(path, content);
+        } else {
+            const content = try std.fmt.allocPrint(arena, "plain line {d}\nsecond line\n", .{i});
+            try fixture.put(path, content);
+        }
+    }
+
+    // 1. Exact case-sensitive literal (G03 + G09) with context=1 and deterministic path ordering.
+    const lit_res = try fixture.search(
+        grep,
+        "{\"pattern\":\"TOKEN_EXACT\",\"literal\":true,\"context\":1,\"expand\":\"none\"}",
+        true,
+    );
+    try testing.expect(!lit_res.failed);
+    // Binary files (i % 10 == 0) must be skipped; only i % 5 == 0 and i % 10 != 0 match (8 files).
+    try testing.expect(std.mem.find(u8, lit_res.text, "file_000.txt") == null);
+    try testing.expect(std.mem.find(u8, lit_res.text, "file_010.txt") == null);
+    try testing.expect(std.mem.find(u8, lit_res.text, "file_005.txt") != null);
+    try testing.expect(std.mem.find(u8, lit_res.text, "file_075.txt") != null);
+
+    // Verify deterministic sorted file order in structured JSON items across repeated runs.
+    const lit_res_2 = try fixture.search(
+        grep,
+        "{\"pattern\":\"TOKEN_EXACT\",\"literal\":true,\"context\":1,\"expand\":\"none\"}",
+        true,
+    );
+    try testing.expectEqualStrings(lit_res.text, lit_res_2.text);
+    try testing.expectEqualStrings(lit_res.details_json, lit_res_2.details_json);
+
+    // Check UTF-8 column accuracy and deterministic ascending path order in structured output.
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, lit_res.details_json, .{});
+    const items = parsed.value.object.get("items").?.array.items;
+    try testing.expectEqual(@as(usize, 16), items.len);
+    var prev_path: []const u8 = "";
+    for (items) |item| {
+        const item_path = item.object.get("path").?.string;
+        if (prev_path.len > 0) {
+            try testing.expect(std.mem.order(u8, prev_path, item_path) != .gt);
+        }
+        prev_path = item_path;
+        const line_num = item.object.get("line").?.integer;
+        const col_num = item.object.get("col").?.integer;
+        if (line_num == 2) {
+            // "αβγ " is 7 UTF-8 bytes (2+2+2+1), so 1-based column is 8.
+            try testing.expectEqual(@as(i64, 8), col_num);
+        } else {
+            try testing.expectEqual(@as(i64, 4), line_num);
+            try testing.expectEqual(@as(i64, 1), col_num);
+        }
+    }
+
+    // 2. Limit / pagination cap preserves exact leading slice.
+    const capped = try fixture.search(
+        grep,
+        "{\"pattern\":\"TOKEN_EXACT\",\"literal\":true,\"limit\":3,\"expand\":\"none\"}",
+        true,
+    );
+    try testing.expect(!capped.failed);
+    const cap_parsed = try std.json.parseFromSlice(std.json.Value, arena, capped.details_json, .{});
+    try testing.expectEqual(@as(usize, 3), cap_parsed.value.object.get("items").?.array.items.len);
+    try testing.expect(cap_parsed.value.object.get("truncated").?.bool);
+
+    // 3. Case-insensitive literal and regex both work across >= 64 parallel workers.
+    const ci_res = try fixture.search(
+        grep,
+        "{\"pattern\":\"token_exact\",\"literal\":true,\"ignoreCase\":true,\"expand\":\"none\"}",
+        true,
+    );
+    try testing.expect(!ci_res.failed);
+    try testing.expect(std.mem.find(u8, ci_res.text, "file_007.txt") != null);
+    try testing.expect(std.mem.find(u8, ci_res.text, "file_005.txt") != null);
+
+    const re_res = try fixture.search(
+        grep,
+        "{\"pattern\":\"TOKEN_[A-Z]+ tail\",\"expand\":\"none\"}",
+        true,
+    );
+    try testing.expect(!re_res.failed);
+    const re_parsed = try std.json.parseFromSlice(std.json.Value, arena, re_res.details_json, .{});
+    try testing.expectEqual(@as(usize, 8), re_parsed.value.object.get("items").?.array.items.len);
+
+    // 4. Cancellation stops parallel native fallback grep cleanly.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const stop_res = try grep(
+        arena,
+        &fixture.context,
+        files_mod.Args.parse(arena, "{\"pattern\":\"TOKEN_EXACT\",\"literal\":true}"),
+        false,
+        .{ .stop = Stop.after_ms(testing.io, &cancel, files_mod.SEARCH_MS_MAX) },
+    );
+    try testing.expect(stop_res.failed);
+    try testing.expectEqualStrings(files_mod.GREP_CANCELED.text, stop_res.text);
+}

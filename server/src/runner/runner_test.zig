@@ -10723,3 +10723,153 @@ test "runner: vcs/diff and usage_summary close joins in-flight and queued jobs c
     // Close without polling: must cancel, join all worker threads, and leak zero memory.
     runner.close();
 }
+
+test "runner H36: message_end transfers streamed text without double copy or leak" {
+    // Case 1: exact streamed match transfers buffer ownership directly into last_text.
+    {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        const outputs = [_]agent_seam.Output{
+            .message_start,
+            .{ .delta = "alpha " },
+            .{ .delta = "beta " },
+            .{ .delta = "gamma" },
+            .{ .message_end = "alpha beta gamma" },
+            .done,
+        };
+        var script_agent: ScriptCallsAgent = .{
+            .fake = &fixture.fake,
+            .outputs = &outputs,
+            .clock = &fixture.clock,
+            .step_ns = 10 * std.time.ns_per_ms,
+        };
+        var options = fixture.options(fixture.root, null);
+        options.agent = script_agent.agent();
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+        defer runner.close();
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}",
+        );
+        try run_turn(&runner);
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        try testing.expectEqualStrings("alpha beta gamma", runner.last_text.items);
+        try testing.expectEqual(@as(usize, 0), runner.message_text.items.len);
+        try testing.expect(std.mem.find(u8, lines, "\"text\":\"alpha beta gamma\"") != null);
+    }
+
+    // Case 2: divergent message_end text updates last_text and publishes final override.
+    {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        const outputs = [_]agent_seam.Output{
+            .message_start,
+            .{ .delta = "draft" },
+            .{ .message_end = "final override text" },
+            .done,
+        };
+        var script_agent: ScriptCallsAgent = .{
+            .fake = &fixture.fake,
+            .outputs = &outputs,
+            .clock = &fixture.clock,
+            .step_ns = 10 * std.time.ns_per_ms,
+        };
+        var options = fixture.options(fixture.root, null);
+        options.agent = script_agent.agent();
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+        defer runner.close();
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}",
+        );
+        try run_turn(&runner);
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        try testing.expectEqualStrings("final override text", runner.last_text.items);
+        try testing.expectEqual(@as(usize, 0), runner.message_text.items.len);
+        try testing.expect(std.mem.find(u8, lines, "\"text\":\"final override text\"") != null);
+    }
+}
+
+test "runner H26: stream highlights skip plain text and closed-fence trailing prose" {
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    // Case 1: plain prose deltas never emit item.updated highlight passes.
+    {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        const outputs = [_]agent_seam.Output{
+            .message_start,
+            .{ .delta = "Plain sentence one. " },
+            .{ .delta = "Plain sentence two. " },
+            .{ .delta = "Plain sentence three. " },
+            .{ .delta = "Plain sentence four." },
+            .{ .message_end = "Plain sentence one. Plain sentence two. " ++
+                "Plain sentence three. Plain sentence four." },
+            .done,
+        };
+        var script_agent: ScriptCallsAgent = .{
+            .fake = &fixture.fake,
+            .outputs = &outputs,
+            .clock = &fixture.clock,
+            .step_ns = 120 * std.time.ns_per_ms,
+        };
+        var options = fixture.options(fixture.root, null);
+        options.agent = script_agent.agent();
+        options.highlighter = &highlighter;
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+        defer runner.close();
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}",
+        );
+        try run_turn(&runner);
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        try testing.expectEqual(@as(usize, 0), count(lines, "\"type\":\"item.updated\""));
+        try testing.expectEqual(@as(usize, 0), count(lines, "\"x-ymir/highlight\""));
+    }
+
+    // Case 2: closed code block stops redundant re-highlights during trailing plain prose,
+    // then resumes when a second fenced block opens.
+    {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        const outputs = [_]agent_seam.Output{
+            .message_start,
+            .{ .delta = "```lua\nlocal a = 1\n```\n" },
+            .{ .delta = "Trailing prose 1. " },
+            .{ .delta = "Trailing prose 2. " },
+            .{ .delta = "Trailing prose 3.\n" },
+            .{ .delta = "```lua\nlocal b = 2\n```\n" },
+            .{ .message_end = "```lua\nlocal a = 1\n```\n" ++
+                "Trailing prose 1. Trailing prose 2. Trailing prose 3.\n" ++
+                "```lua\nlocal b = 2\n```\n" },
+            .done,
+        };
+        var script_agent: ScriptCallsAgent = .{
+            .fake = &fixture.fake,
+            .outputs = &outputs,
+            .clock = &fixture.clock,
+            .step_ns = 120 * std.time.ns_per_ms,
+        };
+        var options = fixture.options(fixture.root, null);
+        options.agent = script_agent.agent();
+        options.highlighter = &highlighter;
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+        defer runner.close();
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}",
+        );
+        try run_turn(&runner);
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        // Exactly 2 streaming updates: first closed block and second block (0 for trailing prose).
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"item.updated\""));
+        // Final item.completed carries highlights covering both fenced blocks.
+        try testing.expectEqual(@as(usize, 3), count(lines, "\"x-ymir/highlight\""));
+    }
+}

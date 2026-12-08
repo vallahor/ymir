@@ -2961,6 +2961,14 @@ const Matcher = struct {
     unicode: bool = true,
     disabled: bool = false,
 
+    /// Exact case-sensitive single-line literal needle eligible for whole-file pre-scan.
+    fn fast_literal(matcher: *const Matcher) ?[]const u8 {
+        const needle = matcher.literal orelse return null;
+        if (matcher.disabled or matcher.ignore_case or needle.len == 0) return null;
+        if (std.mem.findScalar(u8, needle, '\n') != null) return null;
+        return needle;
+    }
+
     /// The 0-based byte column of the first match in `line`, or null.
     fn find(matcher: *Matcher, arena: std.mem.Allocator, line: []const u8) ?usize {
         if (matcher.disabled) return null;
@@ -3007,6 +3015,281 @@ const GREP_MAP_AT: u32 = 40;
 const GREP_MAP_ALTS: u32 = 3;
 /// Hit texts a map shows per file.
 const GREP_MAP_FIRST: u32 = 3;
+/// Minimum candidate files before native fallback grep splits work across worker threads.
+const NATIVE_GREP_PARALLEL_MIN: usize = 64;
+/// Upper bound on worker threads for parallel native fallback grep.
+const NATIVE_GREP_WORKERS_MAX: usize = 8;
+/// Candidate files claimed per atomic work-stealing batch in parallel native fallback grep.
+const NATIVE_GREP_BATCH_SIZE: usize = 4;
+/// Scratch arena capacity retained per worker across non-matching files.
+const NATIVE_GREP_SCRATCH_RETAIN_MAX: usize = 512 * 1024;
+
+/// Oracle line-by-line scanner: splits `bytes` into up to `LINES_MAX` lines and records the
+/// first match column per matching line using `matcher`.
+fn scan_lines_matcher(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    bytes: []const u8,
+    matcher: *Matcher,
+    source: *std.ArrayList([]const u8),
+    matches: *std.ArrayList(Match),
+) error{OutOfMemory}!void {
+    var rest = bytes;
+    while (rest.len > 0 and source.items.len < LINES_MAX) {
+        const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        const line = rest[0..end];
+        rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
+        if (matcher.find(arena, line)) |column| {
+            try matches.append(scratch, .{
+                .index = @intCast(source.items.len),
+                .column = @intCast(column),
+            });
+        }
+        try source.append(scratch, line);
+    }
+}
+
+/// Fast exact case-sensitive single-line literal scanner: skips non-matching files with a
+/// whole-buffer `std.mem.find` pre-scan before splitting lines, then jumps across hit offsets.
+fn scan_lines_literal(
+    scratch: std.mem.Allocator,
+    bytes: []const u8,
+    needle: []const u8,
+    source: *std.ArrayList([]const u8),
+    matches: *std.ArrayList(Match),
+) error{OutOfMemory}!void {
+    assert(needle.len > 0);
+    assert(std.mem.findScalar(u8, needle, '\n') == null);
+    var next_hit = std.mem.find(u8, bytes, needle) orelse return;
+    var line_start: usize = 0;
+    while (line_start < bytes.len and source.items.len < LINES_MAX) {
+        const end_abs = std.mem.findScalarPos(u8, bytes, line_start, '\n') orelse bytes.len;
+        const line = bytes[line_start..end_abs];
+        if (next_hit >= line_start and next_hit < end_abs) {
+            try matches.append(scratch, .{
+                .index = @intCast(source.items.len),
+                .column = @intCast(next_hit - line_start),
+            });
+            next_hit = if (end_abs < bytes.len)
+                std.mem.findPos(u8, bytes, end_abs + 1, needle) orelse bytes.len
+            else
+                bytes.len;
+        }
+        try source.append(scratch, line);
+        line_start = if (end_abs < bytes.len) end_abs + 1 else bytes.len;
+    }
+}
+
+const NativeScanSlot = struct {
+    outcome: Outcome = .skip,
+
+    const Outcome = union(enum) {
+        skip,
+        matched: Matched,
+        read_error: ReadError,
+    };
+
+    const Matched = struct {
+        file: []const u8,
+        file_full: []const u8,
+        stamp: ?Stamp,
+        bytes: []u8,
+        lines: []const []const u8,
+        matches: []const Match,
+    };
+
+    const ReadError = struct {
+        file_full: []const u8,
+        cause: LoadError,
+    };
+};
+
+const NativeStopKind = enum(u8) { none, canceled, timeout };
+
+const NativeScanWorker = struct {
+    shared: *NativeScanShared,
+    kept: std.heap.ArenaAllocator,
+};
+
+const NativeScanShared = struct {
+    arena: std.mem.Allocator,
+    context: *const Context,
+    roots: ?*const PolicyGate.ReadRoots,
+    full: []const u8,
+    candidates: []const []const u8,
+    template_matcher: *const Matcher,
+    stop: Stop,
+    slots: []NativeScanSlot,
+    next_index: std.atomic.Value(usize) = .init(0),
+    min_error_index: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    oom: std.atomic.Value(bool) = .init(false),
+    stop_kind: std.atomic.Value(u8) = .init(@backingInt(NativeStopKind.none)),
+
+    fn record_stop(shared: *NativeScanShared, err: error{ Canceled, Timeout }) void {
+        const value: u8 = @backingInt(switch (err) {
+            error.Canceled => NativeStopKind.canceled,
+            error.Timeout => NativeStopKind.timeout,
+        });
+        _ = shared.stop_kind.cmpxchgStrong(
+            @backingInt(NativeStopKind.none),
+            value,
+            .release,
+            .monotonic,
+        );
+    }
+
+    fn stopped_now(shared: *const NativeScanShared) bool {
+        return shared.oom.load(.acquire) or
+            shared.stop_kind.load(.acquire) != @backingInt(NativeStopKind.none);
+    }
+
+    fn run(worker: *NativeScanWorker) void {
+        const shared = worker.shared;
+        var parent: SearchParent = .{};
+        defer parent.close(shared.context.io);
+
+        var file_scratch: std.heap.ArenaAllocator = .init(shared.arena);
+        defer file_scratch.deinit();
+
+        var local_matcher: Matcher = .{
+            .literal = shared.template_matcher.literal,
+            .ignore_case = shared.template_matcher.ignore_case,
+            .program = shared.template_matcher.program,
+            .unicode = shared.template_matcher.unicode,
+            .disabled = shared.template_matcher.disabled,
+        };
+        if (local_matcher.literal == null and !local_matcher.disabled) {
+            local_matcher.machine = pike.Machine.init(
+                worker.kept.allocator(),
+                &local_matcher.program,
+                REGEX_BYTES_MAX,
+            ) catch {
+                shared.oom.store(true, .release);
+                return;
+            };
+        }
+        const literal_needle = local_matcher.fast_literal();
+
+        while (!shared.stopped_now()) {
+            const start = shared.next_index.fetchAdd(NATIVE_GREP_BATCH_SIZE, .monotonic);
+            if (start >= shared.candidates.len) break;
+            if (start >= shared.min_error_index.load(.acquire)) break;
+            const end = @min(start + NATIVE_GREP_BATCH_SIZE, shared.candidates.len);
+            for (start..end) |index| {
+                if (shared.stopped_now()) return;
+                if (index >= shared.min_error_index.load(.acquire)) return;
+                shared.stop.check() catch |err| {
+                    shared.record_stop(err);
+                    return;
+                };
+                _ = file_scratch.reset(.{ .retain_with_limit = NATIVE_GREP_SCRATCH_RETAIN_MAX });
+                const scratch = file_scratch.allocator();
+                const file = shared.candidates[index];
+                const file_full = std.fs.path.join(scratch, &.{ shared.full, file }) catch {
+                    shared.oom.store(true, .release);
+                    return;
+                };
+                var stamp: ?Stamp = null;
+                const loaded: SearchOpenError![]u8 = blk: {
+                    const opened = open_search(
+                        scratch,
+                        shared.context,
+                        shared.roots,
+                        file_full,
+                        &parent,
+                    ) catch |e| break :blk e;
+                    defer opened.close(shared.context.io);
+                    break :blk load_opened(
+                        scratch,
+                        shared.context,
+                        file_full,
+                        opened,
+                        GREP_FILE_BYTES_MAX,
+                        &stamp,
+                        null,
+                    );
+                };
+                const data = loaded catch |err| switch (err) {
+                    error.WrongObject, error.FileNotFound, error.StreamTooLong => continue,
+                    error.OutOfMemory => {
+                        shared.oom.store(true, .release);
+                        return;
+                    },
+                    else => |cause| {
+                        if (shared.context.library_root != null or
+                            is_link(shared.context.io, file_full)) continue;
+                        const kept_full = worker.kept.allocator().dupe(u8, file_full) catch {
+                            shared.oom.store(true, .release);
+                            return;
+                        };
+                        shared.slots[index] = .{ .outcome = .{ .read_error = .{
+                            .file_full = kept_full,
+                            .cause = cause,
+                        } } };
+                        _ = shared.min_error_index.fetchMin(index, .release);
+                        return;
+                    },
+                };
+                if (data.len > GREP_FILE_BYTES_MAX) continue;
+                if (has_nul(data)) continue;
+
+                var source: std.ArrayList([]const u8) = .empty;
+                var matches: std.ArrayList(Match) = .empty;
+                if (literal_needle) |needle| {
+                    scan_lines_literal(scratch, data, needle, &source, &matches) catch {
+                        shared.oom.store(true, .release);
+                        return;
+                    };
+                } else {
+                    scan_lines_matcher(
+                        worker.kept.allocator(),
+                        scratch,
+                        data,
+                        &local_matcher,
+                        &source,
+                        &matches,
+                    ) catch {
+                        shared.oom.store(true, .release);
+                        return;
+                    };
+                }
+                if (matches.items.len == 0) continue;
+
+                const kept = worker.kept.allocator();
+                const kept_full = kept.dupe(u8, file_full) catch {
+                    shared.oom.store(true, .release);
+                    return;
+                };
+                const kept_bytes = kept.dupe(u8, data) catch {
+                    shared.oom.store(true, .release);
+                    return;
+                };
+                const kept_lines = kept.alloc([]const u8, source.items.len) catch {
+                    shared.oom.store(true, .release);
+                    return;
+                };
+                const data_base = @intFromPtr(data.ptr);
+                for (source.items, kept_lines) |line, *dst| {
+                    const off = @intFromPtr(line.ptr) - data_base;
+                    dst.* = kept_bytes[off .. off + line.len];
+                }
+                const kept_matches = kept.dupe(Match, matches.items) catch {
+                    shared.oom.store(true, .release);
+                    return;
+                };
+                shared.slots[index] = .{ .outcome = .{ .matched = .{
+                    .file = file,
+                    .file_full = kept_full,
+                    .stamp = stamp,
+                    .bytes = kept_bytes,
+                    .lines = kept_lines,
+                    .matches = kept_matches,
+                } } };
+            }
+        }
+    }
+};
+
 /// Bytes of a hit text the map shows.
 const GREP_MAP_TEXT: usize = 160;
 const NO_MATCHES = "No matches";
@@ -4158,7 +4441,129 @@ pub fn grep(
             !args.boolean("list") and context_lines == 0 and
             (form == .model or form == .plain) and grep_alternatives(pattern) >= GREP_MAP_ALTS,
     };
-    for (files) |file| {
+    const scope_thread_safe = roots != null or
+        (context.search_scope == null and context.library_scope == null);
+    var parallel_candidates: std.ArrayList([]const u8) = .empty;
+    if (route == .walk and kind == .directory and probed == null and scope_thread_safe and
+        files.len >= NATIVE_GREP_PARALLEL_MIN)
+    {
+        try parallel_candidates.ensureTotalCapacity(arena, files.len);
+        for (files) |file| {
+            if (glob) |g| {
+                if (!glob_keeps(g, file)) continue;
+            }
+            parallel_candidates.appendAssumeCapacity(file);
+        }
+    }
+
+    const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+    const worker_count: usize = if (parallel_candidates.items.len >= NATIVE_GREP_PARALLEL_MIN)
+        @min(@min(cpu_count, NATIVE_GREP_WORKERS_MAX), parallel_candidates.items.len / 16)
+    else
+        1;
+
+    if (worker_count > 1) {
+        const candidates = parallel_candidates.items;
+        const slots = try arena.alloc(NativeScanSlot, candidates.len);
+        @memset(slots, .{});
+
+        var shared: NativeScanShared = .{
+            .arena = arena,
+            .context = context,
+            .roots = roots,
+            .full = full,
+            .candidates = candidates,
+            .template_matcher = &matcher,
+            .stop = search.stop,
+            .slots = slots,
+        };
+
+        var workers: [NATIVE_GREP_WORKERS_MAX]NativeScanWorker = undefined;
+        for (0..worker_count) |w| {
+            workers[w] = .{
+                .shared = &shared,
+                .kept = .init(arena),
+            };
+        }
+        defer for (0..worker_count) |w| workers[w].kept.deinit();
+
+        var threads: [NATIVE_GREP_WORKERS_MAX]?std.Thread = @splat(null);
+        for (1..worker_count) |w| {
+            threads[w] = std.Thread.spawn(.{}, NativeScanShared.run, .{&workers[w]}) catch null;
+        }
+        defer for (1..worker_count) |w| {
+            if (threads[w]) |thread| thread.join();
+        };
+
+        NativeScanShared.run(&workers[0]);
+        for (1..worker_count) |w| {
+            if (threads[w]) |thread| {
+                thread.join();
+                threads[w] = null;
+            }
+        }
+
+        if (shared.oom.load(.acquire)) return error.OutOfMemory;
+        switch (@as(NativeStopKind, @fromBackingInt(@intCast(shared.stop_kind.load(.acquire))))) {
+            .none => {},
+            .canceled => return stopped(arena, .grep, error.Canceled),
+            .timeout => return stopped(arena, .grep, error.Timeout),
+        }
+
+        var merge_scratch: std.heap.ArenaAllocator = .init(arena);
+        defer merge_scratch.deinit();
+        for (slots) |slot| {
+            search.stop.check() catch |err| return stopped(arena, .grep, err);
+            switch (slot.outcome) {
+                .skip => continue,
+                .read_error => |read_err| return fail(arena, "cannot read {s}: {s}", .{
+                    read_err.file_full,
+                    missing_path.word(read_err.cause),
+                }),
+                .matched => |matched| {
+                    _ = merge_scratch.reset(.{
+                        .retain_with_limit = NATIVE_GREP_SCRATCH_RETAIN_MAX,
+                    });
+                    const scratch = merge_scratch.allocator();
+                    run.total += matched.matches.len;
+                    run.files += 1;
+                    const shown_path = try std.mem.concat(arena, u8, &.{ prefix, matched.file });
+                    if (form == .definition and !search.refs_scan) {
+                        if (try read_defs.refs_skip(
+                            scratch,
+                            context,
+                            finder,
+                            matched.file_full,
+                        ) != null) {
+                            try run.unparsed.append(arena, shown_path);
+                        }
+                    }
+                    const searched: GrepFile = .{
+                        .stamp = matched.stamp,
+                        .full = matched.file_full,
+                        .shown = shown_path,
+                        .data = matched.bytes,
+                        .lines = matched.lines,
+                        .matches = matched.matches,
+                        .records = null,
+                        .source_lines = matched.lines,
+                        .grammar = finder.language(matched.file_full) != null,
+                    };
+                    if (search.refs_scan) try add_named_refs(
+                        &run,
+                        scratch,
+                        searched,
+                        reference_name,
+                        true,
+                    );
+                    switch (form) {
+                        .model => try run.add_rows(scratch, searched),
+                        .plain, .definition, .body => try run.add_lines(scratch, searched),
+                    }
+                },
+            }
+        }
+    } else for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, .grep, err);
         if (route != .rg and kind == .directory) if (glob) |g| {
             if (!glob_keeps(g, file)) continue;
@@ -4219,23 +4624,21 @@ pub fn grep(
                 });
             }
         }
-        if (records == null or form == .body or
-            (run.auto_bodies != null and !run.auto_targets.rejected))
-        {
+        if (records == null) {
+            if (matcher.fast_literal()) |needle| {
+                try scan_lines_literal(scratch, bytes, needle, &source, &matches);
+            } else {
+                try scan_lines_matcher(arena, scratch, bytes, &matcher, &source, &matches);
+            }
+            lines = source;
+        } else if (form == .body or (run.auto_bodies != null and !run.auto_targets.rejected)) {
             var rest = bytes;
             while (rest.len > 0 and source.items.len < LINES_MAX) {
                 const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
                 const line = rest[0..end];
                 rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
-                if (records == null) if (matcher.find(arena, line)) |column| {
-                    try matches.append(scratch, .{
-                        .index = @intCast(source.items.len),
-                        .column = @intCast(column),
-                    });
-                };
                 try source.append(scratch, line);
             }
-            if (records == null) lines = source;
         }
         if (matches.items.len == 0) continue;
         run.total += matches.items.len;
@@ -5806,4 +6209,79 @@ test "harness files: denied FIFO gets io refusal without opening; 0444 and locke
         .lock_nonblocking = true,
     });
     exclusive.close(testing.io);
+}
+
+test "files G03: fast literal scanner matches line oracle across edge cases and seeded random" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const Cases = struct {
+        fn check(
+            mem: *std.heap.ArenaAllocator,
+            bytes: []const u8,
+            needle: []const u8,
+        ) !void {
+            _ = mem.reset(.retain_capacity);
+            const scratch = mem.allocator();
+            var oracle_matcher: Matcher = .{ .literal = needle, .ignore_case = false };
+            var oracle_lines: std.ArrayList([]const u8) = .empty;
+            var oracle_matches: std.ArrayList(Match) = .empty;
+            try scan_lines_matcher(
+                scratch,
+                scratch,
+                bytes,
+                &oracle_matcher,
+                &oracle_lines,
+                &oracle_matches,
+            );
+
+            var fast_lines: std.ArrayList([]const u8) = .empty;
+            var fast_matches: std.ArrayList(Match) = .empty;
+            try scan_lines_literal(scratch, bytes, needle, &fast_lines, &fast_matches);
+
+            try testing.expectEqual(oracle_matches.items.len, fast_matches.items.len);
+            for (oracle_matches.items, fast_matches.items) |want, got| {
+                try testing.expectEqual(want.index, got.index);
+                try testing.expectEqual(want.column, got.column);
+            }
+            if (oracle_matches.items.len == 0) {
+                // Non-matching files must be skipped before any line splitting.
+                try testing.expectEqual(@as(usize, 0), fast_lines.items.len);
+            } else {
+                try testing.expectEqual(oracle_lines.items.len, fast_lines.items.len);
+                for (oracle_lines.items, fast_lines.items) |want_line, got_line| {
+                    try testing.expectEqualStrings(want_line, got_line);
+                }
+            }
+        }
+    };
+
+    const fixed = [_]struct { bytes: []const u8, needle: []const u8 }{
+        .{ .bytes = "", .needle = "abc" },
+        .{ .bytes = "\n\n\n", .needle = "abc" },
+        .{ .bytes = "no hit here\nsecond line\n", .needle = "needle" },
+        .{ .bytes = "needle", .needle = "needle" },
+        .{ .bytes = "xxneedle yyneedle\nneedle\nzzneedle", .needle = "needle" },
+        .{ .bytes = "line1\r\nhit_crlf\r\nline3\r\n", .needle = "hit_crlf" },
+        .{ .bytes = "prefix café_λ_hit suffix\nplain\ncafé_λ_hit", .needle = "café_λ_hit" },
+        .{ .bytes = "CaseMismatch\nEXACT_MATCH\n", .needle = "EXACT_MATCH" },
+    };
+    for (fixed) |c| try Cases.check(&arena_state, c.bytes, c.needle);
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_603_c0de);
+    const rand = prng.random();
+    const alphabet = "ab\n\rc\xc3\xa9 ";
+    var buf: [512]u8 = undefined;
+    var needle_buf: [6]u8 = undefined;
+    for (0..200) |_| {
+        const doc_len = rand.uintLessThan(usize, buf.len);
+        for (buf[0..doc_len]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        const needle_len = 1 + rand.uintLessThan(usize, needle_buf.len);
+        for (needle_buf[0..needle_len]) |*b| {
+            var ch = alphabet[rand.uintLessThan(usize, alphabet.len)];
+            if (ch == '\n') ch = 'a';
+            b.* = ch;
+        }
+        try Cases.check(&arena_state, buf[0..doc_len], needle_buf[0..needle_len]);
+    }
 }

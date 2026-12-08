@@ -1870,7 +1870,7 @@ pub fn run(
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
-        try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
+        try session_catalog.start_tooling_census(root);
         models.set_tooling_source(session_catalog.tooling_source());
         // The codemode description of this agent's form (docs 03b section 1).
         try session_catalog.describe(.{
@@ -3868,6 +3868,8 @@ const Models = struct {
     policy_text: []u8 = &.{},
     /// The code tooling block (owned); empty: none.
     tooling_text: []u8 = &.{},
+    /// True once `set_tooling_block` installed an explicit initial block.
+    tooling_block_set: bool = false,
     /// The recheck of the tooling block at a request.
     tooling_source: ?tooling.Source = null,
     gate: agent_module.Gate = .none,
@@ -4082,6 +4084,7 @@ const Models = struct {
         const owned = try models.gpa.dupe(u8, text);
         models.gpa.free(models.tooling_text);
         models.tooling_text = owned;
+        models.tooling_block_set = true;
         if (models.native_ready) try models.native.set_tooling_block(owned);
     }
 
@@ -4307,11 +4310,13 @@ const Models = struct {
                 models.native.watch_scout = &catalog.scout;
                 models.native.fold_trees = &catalog.trees;
             }
-            // No memory for the block: the agent runs without it.
-            models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn(
-                "runner: the tooling block is left out: {t}",
-                .{err},
-            );
+            if (models.tooling_block_set) {
+                // No memory for the block: the agent runs without it.
+                models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn(
+                    "runner: the tooling block is left out: {t}",
+                    .{err},
+                );
+            }
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
