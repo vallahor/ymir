@@ -1309,17 +1309,109 @@ test "start view paint: Start chat and Start worktree share height and inner pad
     }
 }
 
-fn field_overflow(ctx: *Context, driver: *Driver, step: []const u8) !u32 {
+/// Layout and system-font measurement renderer without SDL software surface rasterization.
+/// Matches `gui.window.Renderer` metrics, support flags, and font shaping for wrap checks.
+const MeasureRenderer = struct {
+    fonts: gui.font.Fonts,
+    scale: gui.paint.Scale,
+    measure_state: gui.paint.MeasureState,
+    event_list: ymui.EventList = .empty,
+
+    pub const support_mouse = true;
+    pub const support_hover = true;
+    pub const support_images = true;
+    pub const support_ime_rect = true;
+
+    fn init(width: u16, height: u16, density: u8) gui.font.Error!MeasureRenderer {
+        var fonts = try gui.font.Fonts.init_system();
+        const scale: gui.paint.Scale = .{
+            .logical = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) },
+            .density = @floatFromInt(density),
+        };
+        return .{
+            .fonts = fonts,
+            .scale = scale,
+            .measure_state = .of(&fonts, scale),
+        };
+    }
+
+    fn deinit(r: *MeasureRenderer) void {
+        r.event_list.deinit(gpa);
+        r.fonts.deinit();
+    }
+
+    pub fn metrics(r: *const MeasureRenderer) ymui.Metrics {
+        return ymui.Metrics.pixels(r.scale.logical, r.scale.ui).with_density(r.scale.density);
+    }
+
+    pub fn cap_ink(
+        r: *const MeasureRenderer,
+        kind: ymui.metrics.LabelType,
+        slot: Rect,
+    ) ?ymui.context.InkBand {
+        return gui.paint.cap_ink(&r.fonts, kind, slot, r.scale);
+    }
+
+    pub fn measure_text(
+        r: *MeasureRenderer,
+        role: ymui.metrics.TextRole,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
+        return r.measure_label(.{ .role = role }, bytes);
+    }
+
+    pub fn measure_label(
+        r: *MeasureRenderer,
+        kind: ymui.metrics.LabelType,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
+        return gui.paint.measure_label(&r.fonts, kind, bytes, r.scale);
+    }
+
+    pub fn measure_generation(r: *const MeasureRenderer) u32 {
+        return r.measure_state.generation;
+    }
+
+    pub fn begin_frame(r: *MeasureRenderer) error{}!void {
+        r.measure_state.update(&r.fonts, r.scale);
+    }
+
+    pub fn end_frame(_: *MeasureRenderer, _: *const ymui.Frame) error{}!void {}
+
+    pub fn events(r: *const MeasureRenderer) *const ymui.EventList {
+        return &r.event_list;
+    }
+
+    pub fn wait(
+        _: *MeasureRenderer,
+        _: ?u32,
+        _: []const u32,
+    ) error{}!ymui.renderer.Wake {
+        return .timeout;
+    }
+
+    pub fn clipboard_set(_: *MeasureRenderer, _: []const u8) void {}
+    pub fn title_set(_: *MeasureRenderer, _: []const u8) void {}
+};
+
+const MeasureDriver = ymui.testing.Driver(MeasureRenderer);
+
+fn field_overflow(
+    ctx: *Context,
+    fonts: *const gui.font.Fonts,
+    scale: gui.paint.Scale,
+    step: []const u8,
+) !u32 {
     const field = try box(ctx, "prompt");
     var count: u32 = 0;
     for (ctx.commands.items) |c| {
         if (c.kind != .text or !field.contains(c.box.center())) continue;
         const bytes = ctx.event_text(c.kind.text.text);
         const kind = ctx.data.items[@backingInt(c.data)];
-        const size = driver.inner.measure_label(.{
+        const size = gui.paint.measure_label(fonts, .{
             .role = kind.role,
             .style = kind.type_style,
-        }, bytes);
+        }, bytes, scale);
         if (c.box.width + 1 < size.width or c.box.x + c.box.width > field.x + field.width + 0.5) {
             std.debug.print("{s}: field {d}..{d} text x {d} w {d} '{s}'\n", .{
                 step, field.x, field.x + field.width, c.box.x, c.box.width, bytes,
@@ -1338,73 +1430,97 @@ test "composer paint: a narrower window rewraps the text with a cite chip in the
     const typed = "mas isso tudo ficou pronto tao rapido? entao ja insira na main e " ++
         "converta toda a ui pra essa nova versao";
     // Entry 0 types after the chip, 1 adds the chip after the text, 2 pastes after the chip.
-    // Width 0 opens the right pane instead of a resize. Each case starts its own offscreen
-    // renderers, so the cases pair the axes: each density with each entry, each width once,
-    // and the pane at both densities.
-    const Case = struct { density: u8, entry: u8, narrow: u16 };
-    const cases = [_]Case{
-        .{ .density = 1, .entry = 0, .narrow = 0 },
-        .{ .density = 1, .entry = 1, .narrow = 1200 },
-        .{ .density = 1, .entry = 2, .narrow = 800 },
-        .{ .density = 2, .entry = 0, .narrow = 1500 },
-        .{ .density = 2, .entry = 1, .narrow = 1000 },
-        .{ .density = 2, .entry = 2, .narrow = 0 },
-    };
+    // Width 0 opens the right pane instead of a resize. Reuse one system-font renderer across
+    // every density, entry path, and width, then verify one density-2 offscreen SDL paint pass.
     var hits: u32 = 0;
-    for (cases) |case| {
-        const density = case.density;
-        const entry = case.entry;
-        const narrow = case.narrow;
-        const cite_after = entry == 1;
+    var driver: MeasureDriver = .{
+        .inner = try .init(1800, 900, 1),
+        .script = .{ .gpa = gpa },
+        .frame_ms = 16,
+    };
+    defer driver.inner.deinit();
+    defer driver.script.deinit();
+    for ([_]u8{ 1, 2 }) |density| {
+        driver.inner.scale.density = @floatFromInt(density);
+        for ([_]u8{ 0, 1, 2 }) |entry| {
+            const cite_after = entry == 1;
+            for ([_]u16{ 0, 1500, 1200, 1000, 800 }) |narrow| {
+                driver.inner.scale.logical.width = 1800;
+                driver.script.deinit();
+                driver.script = .{ .gpa = gpa };
+                driver.clock_ms = 0;
+                driver.frame_ms = 16;
+                driver.clipboard_len = 0;
+                var app: App = .init(gpa);
+                defer app.deinit();
+                try app.set_current("s_1");
+                const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+                defer ctx.destroy(gpa);
+                _ = try driver.settle(ctx, &app);
+                if (!cite_after) _ = try app.composer.append_cite(gpa, quote, 0);
+                _ = try driver.settle(ctx, &app);
+                try driver.script.click_tag(ctx, "prompt");
+                try driver.script.press_key(.end, .{});
+                if (entry == 2)
+                    try driver.script.paste(typed)
+                else
+                    try driver.script.write_text(typed);
+                _ = try driver.settle(ctx, &app);
+                if (cite_after) {
+                    _ = try app.composer.append_cite(gpa, quote, 0);
+                    ctx.refresh(@src());
+                    _ = try driver.settle(ctx, &app);
+                }
+                hits += try field_overflow(ctx, &driver.inner.fonts, driver.inner.scale, "wide");
+                if (narrow == 0) {
+                    app.panels.toggle(.right);
+                    ctx.refresh(@src());
+                } else {
+                    driver.inner.scale.logical.width = @floatFromInt(narrow);
+                }
+                for (0..4) |frame| {
+                    const result = try ymui.renderer.run_frame(ctx, &driver, &app);
+                    var step_buffer: [64]u8 = undefined;
+                    const step = try std.mem.print(&step_buffer, "d{d} w{d} entry {d} f{d}", .{
+                        density, narrow, entry, frame,
+                    });
+                    hits += try field_overflow(ctx, &driver.inner.fonts, driver.inner.scale, step);
+                    if (result.refresh == null) break;
+                }
+            }
+        }
+    }
+    // End-to-end density-2 offscreen SDL check: verify the real renderer path on a pane narrow.
+    {
         var app: App = .init(gpa);
         defer app.deinit();
         try app.set_current("s_1");
-        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
-        try driver.inner.init(gpa, std.testing.io, .{
-            .width = 1800,
-            .height = 900,
-            .density = density,
+        var sdl: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
+        try sdl.inner.init(gpa, std.testing.io, .{
+            .width = 1200,
+            .height = 500,
+            .density = 2,
             .target = .offscreen,
         });
-        var live = true;
-        defer if (live) driver.inner.deinit();
-        defer driver.script.deinit();
+        defer sdl.inner.deinit();
+        defer sdl.script.deinit();
         const ctx = try Context.create(gpa, .{ .reduce_motion = true });
         defer ctx.destroy(gpa);
-        _ = try driver.settle(ctx, &app);
-        if (!cite_after) _ = try app.composer.append_cite(gpa, quote, 0);
-        _ = try driver.settle(ctx, &app);
-        try driver.script.click_tag(ctx, "prompt");
-        try driver.script.press_key(.end, .{});
-        if (entry == 2) try driver.script.paste(typed) else try driver.script.write_text(typed);
-        _ = try driver.settle(ctx, &app);
-        if (cite_after) {
-            _ = try app.composer.append_cite(gpa, quote, 0);
-            ctx.refresh(@src());
-            _ = try driver.settle(ctx, &app);
-        }
-        hits += try field_overflow(ctx, &driver, "wide");
-        if (narrow == 0) {
-            app.panels.toggle(.right);
-            ctx.refresh(@src());
-        } else {
-            driver.inner.deinit();
-            live = false;
-            try driver.inner.init(gpa, std.testing.io, .{
-                .width = narrow,
-                .height = 900,
-                .density = density,
-                .target = .offscreen,
-            });
-            live = true;
-        }
+        _ = try sdl.settle(ctx, &app);
+        _ = try app.composer.append_cite(gpa, quote, 0);
+        _ = try sdl.settle(ctx, &app);
+        try sdl.script.click_tag(ctx, "prompt");
+        try sdl.script.press_key(.end, .{});
+        try sdl.script.write_text(typed);
+        _ = try sdl.settle(ctx, &app);
+        hits += try field_overflow(ctx, &sdl.inner.fonts, sdl.inner.scale, "sdl-wide");
+        app.panels.toggle(.right);
+        ctx.refresh(@src());
         for (0..4) |frame| {
-            const result = try ymui.renderer.run_frame(ctx, &driver, &app);
+            const result = try ymui.renderer.run_frame(ctx, &sdl, &app);
             var step_buffer: [64]u8 = undefined;
-            const step = try std.mem.print(&step_buffer, "d{d} w{d} entry {d} f{d}", .{
-                density, narrow, entry, frame,
-            });
-            hits += try field_overflow(ctx, &driver, step);
+            const step = try std.mem.print(&step_buffer, "sdl d2 f{d}", .{frame});
+            hits += try field_overflow(ctx, &sdl.inner.fonts, sdl.inner.scale, step);
             if (result.refresh == null) break;
         }
     }
