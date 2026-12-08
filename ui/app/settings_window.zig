@@ -535,6 +535,7 @@ pub const Window = struct {
                 .tabs_wheel_reverse = client_settings.tabs_wheel_reverse,
                 .worker_bar_bottom = client_settings.worker_bar_bottom,
                 .send = client_settings.send != .enter,
+                .word_edit_mode = client_settings.word_edit_mode != .granular,
                 .triggers = !std.meta.eql(client_settings.triggers, state_file.TRIGGERS_DEFAULT),
             },
             .security => .{
@@ -612,6 +613,7 @@ pub const Window = struct {
                     client_settings.tabs_wheel_reverse = false;
                     client_settings.worker_bar_bottom = false;
                     client_settings.send = .enter;
+                    client_settings.word_edit_mode = .granular;
                     client_settings.reset_triggers();
                     ctx.refresh(@src());
                 },
@@ -1251,7 +1253,18 @@ pub const Window = struct {
             return null;
         }
         if (page == .keyboard) {
-            try @import("settings_keyboard.zig").draw(ctx);
+            const keyboard = @import("settings_keyboard.zig");
+            try keyboard.draw_with_options(
+                ctx,
+                switch (client_settings.send) {
+                    .enter => .enter,
+                    .cmd_enter => .cmd_enter,
+                },
+                switch (client_settings.word_edit_mode) {
+                    .granular => .granular,
+                    .default => .default,
+                },
+            );
             return null;
         }
         if (page == .code_checks) {
@@ -2073,6 +2086,7 @@ const LocalDiffs = struct {
     tabs_wheel_reverse: bool = false,
     worker_bar_bottom: bool = false,
     send: bool = false,
+    word_edit_mode: bool = false,
     triggers: bool = false,
     full_access_quiet: bool = false,
     full_access_highlight_s: bool = false,
@@ -2113,6 +2127,7 @@ const LocalDiffs = struct {
         "Reverse wheel on tab bar",
         "Subagent bar at bottom",
         "Send",
+        "Word editing",
         "Triggers",
         "Highlight full access",
         "Highlight duration",
@@ -2137,24 +2152,25 @@ const LocalDiffs = struct {
 
     fn list(diffs: LocalDiffs) [LABELS.len]bool {
         return .{
-            diffs.notify,                  diffs.ask,
-            diffs.chat_width,              diffs.rail_hidden,
-            diffs.ui_scale,                diffs.contrast,
-            diffs.theme_ui,                diffs.theme_code,
-            diffs.shadows,                 diffs.motion,
-            diffs.spacing,                 diffs.font_ui,
-            diffs.font_code,               diffs.ui_font,
-            diffs.code_font,               diffs.images_folded,
-            diffs.wrap_lines,              diffs.tabs_wheel_reverse,
-            diffs.worker_bar_bottom,       diffs.send,
-            diffs.triggers,                diffs.full_access_quiet,
-            diffs.full_access_highlight_s, diffs.projects_last,
-            diffs.status_row,              diffs.workers_max,
-            diffs.workers_max_session,     diffs.workers_extra,
-            diffs.worker_quota,            diffs.workers_cleanup,
-            diffs.quit_workers,            diffs.prewalk,
-            diffs.no_tree_sitter,          diffs.grammars_auto,
-            diffs.vsync_off,               diffs.update_check,
+            diffs.notify,            diffs.ask,
+            diffs.chat_width,        diffs.rail_hidden,
+            diffs.ui_scale,          diffs.contrast,
+            diffs.theme_ui,          diffs.theme_code,
+            diffs.shadows,           diffs.motion,
+            diffs.spacing,           diffs.font_ui,
+            diffs.font_code,         diffs.ui_font,
+            diffs.code_font,         diffs.images_folded,
+            diffs.wrap_lines,        diffs.tabs_wheel_reverse,
+            diffs.worker_bar_bottom, diffs.send,
+            diffs.word_edit_mode,    diffs.triggers,
+            diffs.full_access_quiet, diffs.full_access_highlight_s,
+            diffs.projects_last,     diffs.status_row,
+            diffs.workers_max,       diffs.workers_max_session,
+            diffs.workers_extra,     diffs.worker_quota,
+            diffs.workers_cleanup,   diffs.quit_workers,
+            diffs.prewalk,           diffs.no_tree_sitter,
+            diffs.grammars_auto,     diffs.vsync_off,
+            diffs.update_check,
         };
     }
 };

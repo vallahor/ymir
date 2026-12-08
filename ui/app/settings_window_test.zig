@@ -2925,3 +2925,57 @@ test "settings window: K2 controls use kit Select, NumberInput, and Button with 
         try testing.expectEqualStrings("JetBrains Mono", s.app.fonts.family(.code));
     }
 }
+
+test "settings chat: word editing mode toggles granular vs standard and updates keyboard page" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1600 }, 1);
+    try testing.expectEqual(.granular, s.app.client_settings.word_edit_mode);
+
+    s.app.settings_window.open_page(.chat);
+    try s.settle();
+    try testing.expect(s.shows("Word editing"));
+    try testing.expect(s.has("set_word_edit_mode"));
+    try testing.expect(s.has("set_word_edit_mode.0"));
+    try testing.expect(s.has("set_word_edit_mode.1"));
+
+    // Switch to Standard (.default).
+    try s.click("set_word_edit_mode.1");
+    try testing.expectEqual(.default, s.app.client_settings.word_edit_mode);
+
+    // Keyboard page reflects Standard word/line editing labels.
+    s.app.settings_window.open_page(.keyboard);
+    try s.settle();
+    try testing.expect(try s.scroll_to_wrapped("Previous / next word"));
+    try testing.expect(try s.scroll_to_wrapped("Delete word"));
+
+    // Restore defaults on Chat resets Word editing back to Granular.
+    s.app.settings_window.open_page(.chat);
+    try s.settle();
+    try s.click("settings_restore");
+    try testing.expect(s.shows("\"Restore the defaults of: Word editing?\""));
+    try s.click("restore_ok");
+    try testing.expectEqual(.granular, s.app.client_settings.word_edit_mode);
+
+    s.app.settings_window.open_page(.keyboard);
+    try s.settle();
+    try testing.expect(try s.scroll_to_wrapped("Previous / next sub-word"));
+    try testing.expect(try s.scroll_to_wrapped("Delete sub-word"));
+
+    // Close settings and verify composer applies the active word_edit_mode end to end.
+    s.app.settings_window.shown = false;
+    s.app.focus = .composer;
+    s.app.composer.set_text("foo_bar");
+    try s.settle();
+    try s.renderer.press_key(.backspace, .{ .super = true });
+    try s.settle();
+    try testing.expectEqualStrings("foo_", s.app.composer.text());
+
+    s.app.client_settings.word_edit_mode = .default;
+    s.app.composer.set_text("foo_bar");
+    try s.settle();
+    try s.renderer.press_key(.backspace, .{ .super = true });
+    try s.settle();
+    try testing.expectEqualStrings("", s.app.composer.text());
+}

@@ -5826,6 +5826,10 @@ pub const App = struct {
             .width = width,
             .running = app.turn_running(),
             .stopping = stopping,
+            .word_edit_mode = switch (app.client_settings.word_edit_mode) {
+                .granular => .granular,
+                .default => .default,
+            },
         });
         if (pointer_drop_at_end) |ev_idx| {
             if (ctx.frame_events()[ev_idx].handled and

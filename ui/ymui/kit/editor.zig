@@ -26,6 +26,7 @@ const SourceLocation = std.lang.SourceLocation;
 pub const TextBuffer = TextField.TextBuffer;
 pub const Result = TextField.Result;
 pub const Undo = TextField.Undo;
+pub const WordEditMode = TextField.WordEditMode;
 pub const EnterKey = TextField.EnterKey;
 pub const EscapeKey = TextField.EscapeKey;
 pub const AutoGrow = TextField.AutoGrow;
@@ -253,6 +254,13 @@ pub fn undo(ed: Editor, steps: ?*Undo) Editor {
 pub fn word_scope(ed: Editor, scope: ?text_edit.WordScope) Editor {
     var next = ed;
     next.look.word_scope = scope;
+    return next;
+}
+
+/// How word and line editing keys behave (granular sub-word vs OS standard).
+pub fn word_edit_mode(ed: Editor, mode: WordEditMode) Editor {
+    var next = ed;
+    next.look.word_edit_mode = mode;
     return next;
 }
 

@@ -27,6 +27,7 @@ const Point = metrics.Point;
 const SourceLocation = std.lang.SourceLocation;
 const Direction = text_edit.Direction;
 pub const Undo = text_edit.Undo;
+pub const WordEditMode = text_edit.WordEditMode;
 
 const assert = std.debug.assert;
 
@@ -192,6 +193,13 @@ pub fn undo(field: TextField, steps: ?*Undo) TextField {
 pub fn word_scope(field: TextField, scope: ?text_edit.WordScope) TextField {
     var next = field;
     next.look.word_scope = scope;
+    return next;
+}
+
+/// How word and line editing keys behave (granular sub-word vs OS standard).
+pub fn word_edit_mode(field: TextField, mode: WordEditMode) TextField {
+    var next = field;
+    next.look.word_edit_mode = mode;
     return next;
 }
 
@@ -777,6 +785,8 @@ pub const FieldOptions = struct {
     undo: ?*Undo = null,
     /// Where the word keys step code words (an @mention).
     word_scope: ?text_edit.WordScope = null,
+    /// How word and line editing keys behave (granular sub-word vs OS standard).
+    word_edit_mode: WordEditMode = .default,
     /// The atomic tokens: each shows as a chip, a delete takes one whole, and the caret does not
     /// stop inside one.
     chips: ?text_edit.Chips = null,
@@ -2320,7 +2330,7 @@ fn insert_one_line(buffer: *TextBuffer, edit: *Edit, text: []const u8, max_len: 
 }
 
 /// How far a move or a delete goes.
-const Unit = enum(u8) { grapheme, word, line };
+const Unit = enum(u8) { grapheme, subword, word, line };
 
 /// What an edit key does.
 const Command = union(enum) {
@@ -2355,26 +2365,47 @@ const Binding = struct {
     command: Command,
 };
 
-/// The edit keys. Alt and Ctrl step words, Super (the Command key of macOS) steps to the line
-/// edges; inside a word scope both step code words. Shift with a move extends the selection.
-/// Ctrl or Super with a letter is an edit shortcut (a terminal sends no Super).
-const BINDINGS = [_]Binding{
-    .{ .code = .left, .held = .none, .command = .{ .left = .grapheme } },
+/// Standard OS word/line bindings: Alt and Ctrl step whole words (or code words inside a word
+/// scope), Super (macOS Command) steps to line edges.
+const WORD_BINDINGS_DEFAULT = [_]Binding{
     .{ .code = .left, .held = .alt, .command = .{ .left = .word } },
     .{ .code = .left, .held = .ctrl, .command = .{ .left = .word } },
     .{ .code = .left, .held = .super, .command = .{ .left = .line } },
-    .{ .code = .right, .held = .none, .command = .{ .right = .grapheme } },
     .{ .code = .right, .held = .alt, .command = .{ .right = .word } },
     .{ .code = .right, .held = .ctrl, .command = .{ .right = .word } },
     .{ .code = .right, .held = .super, .command = .{ .right = .line } },
-    .{ .code = .backspace, .held = .none, .command = .{ .delete_back = .grapheme } },
     .{ .code = .backspace, .held = .alt, .command = .{ .delete_back = .word } },
     .{ .code = .backspace, .held = .ctrl, .command = .{ .delete_back = .word } },
     .{ .code = .backspace, .held = .super, .command = .{ .delete_back = .line } },
-    .{ .code = .delete, .held = .none, .command = .{ .delete_forward = .grapheme } },
     .{ .code = .delete, .held = .alt, .command = .{ .delete_forward = .word } },
     .{ .code = .delete, .held = .ctrl, .command = .{ .delete_forward = .word } },
     .{ .code = .delete, .held = .super, .command = .{ .delete_forward = .line } },
+};
+
+/// Granular sub-word bindings: Super (macOS Command) and Ctrl step sub-words across all text;
+/// Alt steps to line edges.
+const WORD_BINDINGS_GRANULAR = [_]Binding{
+    .{ .code = .left, .held = .alt, .command = .{ .left = .line } },
+    .{ .code = .left, .held = .ctrl, .command = .{ .left = .subword } },
+    .{ .code = .left, .held = .super, .command = .{ .left = .subword } },
+    .{ .code = .right, .held = .alt, .command = .{ .right = .line } },
+    .{ .code = .right, .held = .ctrl, .command = .{ .right = .subword } },
+    .{ .code = .right, .held = .super, .command = .{ .right = .subword } },
+    .{ .code = .backspace, .held = .alt, .command = .{ .delete_back = .line } },
+    .{ .code = .backspace, .held = .ctrl, .command = .{ .delete_back = .subword } },
+    .{ .code = .backspace, .held = .super, .command = .{ .delete_back = .subword } },
+    .{ .code = .delete, .held = .alt, .command = .{ .delete_forward = .line } },
+    .{ .code = .delete, .held = .ctrl, .command = .{ .delete_forward = .subword } },
+    .{ .code = .delete, .held = .super, .command = .{ .delete_forward = .subword } },
+};
+
+/// The shared edit keys across both word-edit modes. Shift with a move extends the selection.
+/// Ctrl or Super with a letter is an edit shortcut (a terminal sends no Super).
+const BINDINGS = [_]Binding{
+    .{ .code = .left, .held = .none, .command = .{ .left = .grapheme } },
+    .{ .code = .right, .held = .none, .command = .{ .right = .grapheme } },
+    .{ .code = .backspace, .held = .none, .command = .{ .delete_back = .grapheme } },
+    .{ .code = .delete, .held = .none, .command = .{ .delete_forward = .grapheme } },
     .{ .code = .home, .held = .none, .command = .line_start },
     .{ .code = .end, .held = .none, .command = .line_end },
     .{ .code = .up, .held = .super, .command = .text_start },
@@ -2410,10 +2441,8 @@ fn held_of(mods: event_file.Modifiers) ?Held {
     return .none;
 }
 
-/// The command of a key in BINDINGS, or null.
-fn command_of(key: event_file.Key) ?Command {
-    const held = held_of(key.mods) orelse return null;
-    for (BINDINGS) |binding| {
+fn match_binding(bindings: []const Binding, key: event_file.Key, held: Held) ?Command {
+    for (bindings) |binding| {
         if (binding.code != key.code or binding.held != held) continue;
         if (key.code == .codepoint and binding.codepoint != key.codepoint) continue;
         const shift_ok = switch (binding.shift) {
@@ -2424,6 +2453,16 @@ fn command_of(key: event_file.Key) ?Command {
         if (shift_ok) return binding.command;
     }
     return null;
+}
+
+/// The command of a key in the active word-edit table or BINDINGS, or null.
+fn command_of(key: event_file.Key, mode: WordEditMode) ?Command {
+    const held = held_of(key.mods) orelse return null;
+    const word_bindings: []const Binding = switch (mode) {
+        .default => &WORD_BINDINGS_DEFAULT,
+        .granular => &WORD_BINDINGS_GRANULAR,
+    };
+    return match_binding(word_bindings, key, held) orelse match_binding(&BINDINGS, key, held);
 }
 
 /// One key; true when the input took it.
@@ -2449,7 +2488,7 @@ fn key_edit(
         if (type_text(ctx, buffer, edit, options, "\n")) result.changed = true;
         return true;
     }
-    if (command_of(key)) |key_command| {
+    if (command_of(key, options.word_edit_mode)) |key_command| {
         return run_command(ctx, buffer, edit, key_command, mods.shift, options, result);
     }
     if (mods.alt or mods.ctrl or mods.super) return false;
@@ -2544,7 +2583,8 @@ fn key_edit(
     return true;
 }
 
-/// The code word edge in the input's word scope, for a word or line step; null outside it.
+/// The code word edge in the input's word scope, for a word or line step in `.default` mode;
+/// null outside it or in `.granular` mode (where sub-word and line keys already apply globally).
 fn scoped_target(
     options: FieldOptions,
     text: []const u8,
@@ -2552,7 +2592,7 @@ fn scoped_target(
     unit: Unit,
     direction: Direction,
 ) ?u32 {
-    if (unit == .grapheme) return null;
+    if (options.word_edit_mode != .default or unit == .grapheme) return null;
     return text_edit.scoped_word_target(options.word_scope, text, caret, direction);
 }
 
@@ -2577,6 +2617,7 @@ fn run_command(
             const scoped = scoped_target(options, text, caret, unit, .backward);
             const start, _ = edit.selection();
             const at = if (scoped != null and scoped.? != caret) scoped.? else switch (unit) {
+                .subword => text_edit.code_word_target(text, caret, .backward),
                 .word => text_edit.word_left(text, caret),
                 .line => line_start(text, caret),
                 .grapheme => if (edit.selected() and !extend) start else previous_boundary(
@@ -2591,6 +2632,7 @@ fn run_command(
             const scoped = scoped_target(options, text, caret, unit, .forward);
             _, const end = edit.selection();
             const at = if (scoped != null and scoped.? != caret) scoped.? else switch (unit) {
+                .subword => text_edit.code_word_target(text, caret, .forward),
                 .word => text_edit.word_right(text, caret),
                 .line => line_end(text, caret),
                 .grapheme => if (edit.selected() and !extend) end else next_boundary(text, caret),
@@ -2600,6 +2642,7 @@ fn run_command(
         },
         .delete_back => |unit| {
             var to = scoped_target(options, text, caret, unit, .backward) orelse switch (unit) {
+                .subword => text_edit.code_word_target(text, caret, .backward),
                 .word => text_edit.word_left(text, caret),
                 .line => line_start(text, caret),
                 .grapheme => previous_boundary(text, caret),
@@ -2613,6 +2656,7 @@ fn run_command(
         },
         .delete_forward => |unit| {
             var to = scoped_target(options, text, caret, unit, .forward) orelse switch (unit) {
+                .subword => text_edit.code_word_target(text, caret, .forward),
                 .word => text_edit.word_right(text, caret),
                 .line => line_end(text, caret),
                 .grapheme => next_boundary(text, caret),

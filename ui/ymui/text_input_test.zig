@@ -24,6 +24,7 @@ const Field = struct {
     buffer: *text_input.TextBuffer,
     undo: ?*text_input.Undo = null,
     word_scope: ?text_edit.WordScope = null,
+    word_edit_mode: text_edit.WordEditMode = .default,
     chips: ?text_edit.Chips = null,
 
     pub fn run(screen: Field, ctx: *Context) Error!void {
@@ -36,6 +37,7 @@ const Field = struct {
                 .focus(true)
                 .undo(screen.undo)
                 .word_scope(screen.word_scope)
+                .word_edit_mode(screen.word_edit_mode)
                 .chips(screen.chips)
                 .show(ctx, @src());
         } else {
@@ -44,6 +46,7 @@ const Field = struct {
                 .focus(true)
                 .undo(screen.undo)
                 .word_scope(screen.word_scope)
+                .word_edit_mode(screen.word_edit_mode)
                 .show(ctx, @src());
         }
     }
@@ -58,6 +61,7 @@ const Harness = struct {
     buffer: text_input.TextBuffer,
     undo: text_input.Undo = .{},
     word_scope: ?text_edit.WordScope = null,
+    word_edit_mode: text_edit.WordEditMode = .default,
     chips: ?text_edit.Chips = null,
 
     fn create() !*Harness {
@@ -86,6 +90,7 @@ const Harness = struct {
             .buffer = &harness.buffer,
             .undo = &harness.undo,
             .word_scope = harness.word_scope,
+            .word_edit_mode = harness.word_edit_mode,
             .chips = harness.chips,
             .wrap_width = harness.wrap_width,
         };
@@ -801,4 +806,119 @@ test "ymui text: Escape clears only when enabled and Clear can be undone" {
     try control_key(&setup, 'z');
     _ = try renderer.run_frame(ctx, &setup, probe);
     try testing.expectEqualStrings("ordinary text", buffer.text());
+}
+
+test "ymui text keys: granular mode steps sub-words with Cmd and Ctrl across all text" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    harness.word_edit_mode = .granular;
+
+    // foo_bar| deletes bar -> _ -> foo for both Cmd (.super) and Ctrl (.ctrl).
+    for ([_]Modifiers{ .{ .super = true }, .{ .ctrl = true } }) |mod| {
+        try harness.start("foo_bar", 7);
+        try harness.key(.backspace, 0, mod);
+        try testing.expectEqualStrings("foo_", harness.buffer.text());
+        try harness.key(.backspace, 0, mod);
+        try testing.expectEqualStrings("foo", harness.buffer.text());
+        try harness.key(.backspace, 0, mod);
+        try testing.expectEqualStrings("", harness.buffer.text());
+
+        // Forward delete from start: foo -> _ -> bar.
+        try harness.start("foo_bar", 0);
+        try harness.key(.delete, 0, mod);
+        try testing.expectEqualStrings("_bar", harness.buffer.text());
+        try harness.key(.delete, 0, mod);
+        try testing.expectEqualStrings("bar", harness.buffer.text());
+        try harness.key(.delete, 0, mod);
+        try testing.expectEqualStrings("", harness.buffer.text());
+
+        // camelCase and acronyms: parseHTTPServer navigation left and right.
+        try harness.start("parseHTTPServer", 0);
+        try harness.key(.right, 0, mod);
+        try harness.expect_marked("parse|HTTPServer");
+        try harness.start("parseHTTPServer", 5);
+        try harness.key(.right, 0, mod);
+        try harness.expect_marked("parseHTTP|Server");
+        try harness.start("parseHTTPServer", 15);
+        try harness.key(.left, 0, mod);
+        try harness.expect_marked("parseHTTP|Server");
+        try harness.start("parseHTTPServer", 9);
+        try harness.key(.left, 0, mod);
+        try harness.expect_marked("parse|HTTPServer");
+
+        // Shift + Cmd/Ctrl extends selection by sub-word.
+        var shift_mod = mod;
+        shift_mod.shift = true;
+        try harness.start("camelCase", 9);
+        try harness.key(.left, 0, shift_mod);
+        try harness.expect_marked("camel|");
+        try harness.start("camelCase", 0);
+        try harness.key(.right, 0, shift_mod);
+        try harness.expect_marked("|Case");
+    }
+
+    // Also applies to single-line TextField.
+    harness.multiline = false;
+    try harness.start("foo_bar", 7);
+    try harness.key(.backspace, 0, .{ .super = true });
+    try testing.expectEqualStrings("foo_", harness.buffer.text());
+}
+
+test "ymui text keys: granular mode uses Alt for line navigation, deletion, and selection" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    harness.word_edit_mode = .granular;
+    // Even inside a word scope, Alt still jumps/deletes to the line edge in granular mode.
+    harness.word_scope = mention_scope;
+
+    try harness.start("first\nsee @src/mainLoop.zig", 27);
+    try harness.key(.left, 0, .{ .alt = true });
+    try harness.expect_marked("first\n|see @src/mainLoop.zig");
+
+    try harness.start("first\nsee @src/mainLoop.zig", 6);
+    try harness.key(.right, 0, .{ .alt = true });
+    try harness.expect_marked("first\nsee @src/mainLoop.zig|");
+
+    try harness.start("first\nsee @src/mainLoop.zig", 27);
+    try harness.key(.backspace, 0, .{ .alt = true });
+    try testing.expectEqualStrings("first\n", harness.buffer.text());
+
+    try harness.start("first\nsee @src/mainLoop.zig", 6);
+    try harness.key(.delete, 0, .{ .alt = true });
+    try testing.expectEqualStrings("first\n", harness.buffer.text());
+
+    // Shift + Alt extends selection to line start / end.
+    try harness.start("first\nsecond line", 17);
+    try harness.key(.left, 0, .{ .alt = true, .shift = true });
+    try harness.expect_marked("first\n|");
+
+    try harness.start("first\nsecond line", 6);
+    try harness.key(.right, 0, .{ .alt = true, .shift = true });
+    try harness.expect_marked("first\n|");
+}
+
+test "ymui text keys: default mode keeps OS whole-word and line bindings plus word_scope" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    harness.word_edit_mode = .default;
+    harness.word_scope = mention_scope;
+
+    // Outside @mention: Alt/Ctrl treats snake_case and camelCase as whole words; Super is line.
+    try harness.start("alpha foo_bar parseHTTPServer", 29);
+    try harness.key(.backspace, 0, .{ .alt = true });
+    try testing.expectEqualStrings("alpha foo_bar ", harness.buffer.text());
+    try harness.key(.backspace, 0, .{ .ctrl = true });
+    try testing.expectEqualStrings("alpha ", harness.buffer.text());
+
+    try harness.start("alpha foo_bar", 13);
+    try harness.key(.backspace, 0, .{ .super = true });
+    try testing.expectEqualStrings("", harness.buffer.text());
+
+    // Inside @mention word_scope: Alt and Super still step code words.
+    try harness.start("see @src/mainLoop.zig", 21);
+    try harness.key(.backspace, 0, .{ .alt = true });
+    try testing.expectEqualStrings("see @src/mainLoop.", harness.buffer.text());
+    try harness.start("see @src/mainLoop.zig", 17);
+    try harness.key(.left, 0, .{ .super = true });
+    try harness.expect_marked("see @src/main|Loop.zig");
 }

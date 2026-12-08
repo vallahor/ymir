@@ -449,6 +449,7 @@ test "state: the settings round trip" {
         .ui_scale = 120,
         .code_font = 16,
         .send = .cmd_enter,
+        .word_edit_mode = .default,
         .notify = .system,
         .ask = .prefer,
         .ui_font = 15,
@@ -543,12 +544,14 @@ test "state: an old file keeps the default settings, absurd values are clamped" 
     try testing.expectEqual(300, old.layout.sidebar_w);
     // Absurd values go into range; a project mode that is not a mode is dropped.
     var bad = try parse_text(
-        \\{"version":1,"settings":{"ui_scale":900,"code_font":1,"send":"cmd_enter","default_mode":9},"project_modes":{"/a":"full","/b":7}}
+        \\{"version":1,"settings":{"ui_scale":900,"code_font":1,"send":"cmd_enter",
+        \\"word_edit_mode":"default","default_mode":9},"project_modes":{"/a":"full","/b":7}}
     );
     defer bad.deinit(gpa);
     try testing.expectEqual(state_file.UI_SCALE_MAX, bad.settings.ui_scale);
     try testing.expectEqual(state_file.CODE_FONT_MIN, bad.settings.code_font);
     try testing.expectEqual(.cmd_enter, bad.settings.send);
+    try testing.expectEqual(.default, bad.settings.word_edit_mode);
     try testing.expectEqual(.full, state_file.project_mode(&bad, "/a").?);
     try testing.expectEqual(1, bad.project_modes.count());
 }
@@ -580,10 +583,13 @@ test "state: keys of removed features load and are not saved again" {
 test "state: unknown enum names keep the file" {
     // An unknown name keeps the default (a project's mode: dropped); nothing else is lost.
     var s = try parse_text(
-        \\{"version":1,"pinned_projects":["/p"],"layout":{"sidebar_w":300,"chat_width":"huge"},"settings":{"default_mode":"x","send":"y","notify":"system","ui_scale":110},"project_modes":{"/a":"full","/b":"future_mode"}}
+        \\{"version":1,"pinned_projects":["/p"],"layout":{"sidebar_w":300,"chat_width":"huge"},
+        \\"settings":{"default_mode":"x","send":"y","word_edit_mode":"z","notify":"system",
+        \\"ui_scale":110},"project_modes":{"/a":"full","/b":"future_mode"}}
     );
     defer s.deinit(gpa);
     try testing.expectEqual(.enter, s.settings.send);
+    try testing.expectEqual(.granular, s.settings.word_edit_mode);
     try testing.expectEqual(.system, s.settings.notify);
     try testing.expectEqual(110, s.settings.ui_scale);
     try testing.expectEqual(.comfortable, s.layout.chat_width);

@@ -88,6 +88,7 @@ pub const DrawOptions = struct {
     /// The height available to the editor, footer and notice.
     height: f32,
     visible_lines: u16,
+    word_edit_mode: ymui.text_edit.WordEditMode = .granular,
 };
 
 pub const INTERACTIVE_CHIPS_MAX = 64;
@@ -1917,6 +1918,7 @@ pub const Composer = struct {
                 .min_line_height(composer.min_line_height(ctx))
                 .undo(&composer.undo)
                 .word_scope(mention_file.word_scope)
+                .word_edit_mode(options.word_edit_mode)
                 .chips(composer.chips())
                 .chip_hook(.{
                     .context = &chip_hook_ctx,

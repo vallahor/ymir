@@ -326,6 +326,8 @@ test "GUI state unknown enum is rejected at the JSON edge" {
     for ([_][]const u8{
         \\{"version":1,"settings":{"send":"return"}}
         ,
+        \\{"version":1,"settings":{"word_edit_mode":"bogus"}}
+        ,
         \\{"version":1,"layout":{"chat_width":"narrow"}}
         ,
         \\{"version":1,"project_modes":{"/p":"future"}}

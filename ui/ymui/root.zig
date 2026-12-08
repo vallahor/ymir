@@ -27,6 +27,7 @@ pub const spin_angle = animation.spin_angle;
 pub const component = @import("component.zig");
 pub const Field = @import("field.zig");
 pub const text_edit = @import("text_edit.zig");
+pub const WordEditMode = text_edit.WordEditMode;
 pub const view = @import("view.zig");
 pub const measured_list = @import("measured_list.zig");
 pub const scroll = @import("scroll.zig");

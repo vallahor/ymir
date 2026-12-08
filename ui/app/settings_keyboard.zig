@@ -14,6 +14,7 @@ const Error = ymui.context.Error;
 pub const KEY_TEXT_BYTES_MAX = 64;
 
 pub const SendKey = enum(u8) { enter, cmd_enter };
+pub const WordEditMode = ymui.text_edit.WordEditMode;
 
 const Shortcut = struct { label: []const u8, keys: []const u8 };
 const Group = struct { title: []const u8, keys: []const Shortcut };
@@ -50,28 +51,62 @@ const GROUPS = [_]Group{
         .{ .label = "Dictate (hold to talk)", .keys = "⌘⇧D" },
         .{ .label = "Close a menu, cancel an edit", .keys = "Esc" },
     } },
+    .{ .title = "Editing", .keys = &.{
+        .{ .label = "Previous / next sub-word", .keys = "⌘←  ⌘→" },
+        .{ .label = "Delete sub-word", .keys = "⌘⌫  ⌘⌦" },
+        .{ .label = "Line start / end", .keys = "⌥←  ⌥→" },
+        .{ .label = "Delete to line start / end", .keys = "⌥⌫  ⌥⌦" },
+    } },
 };
 
 pub fn draw(ctx: *Context) Error!void {
-    return draw_with_send(ctx, .enter);
+    return draw_with_options(ctx, .enter, .granular);
 }
 
 /// Draws every shortcut group, adapting Send / Steer / New line to `send_key`.
 /// reference: src/gui/app_settings_nav.odin:464 (settings_keyboard).
 pub fn draw_with_send(ctx: *Context, send_key: SendKey) Error!void {
+    return draw_with_options(ctx, send_key, .granular);
+}
+
+/// Draws every shortcut group, adapting Send / Steer / New line to `send_key` and word/line
+/// editing shortcuts to `word_edit_mode`.
+pub fn draw_with_options(
+    ctx: *Context,
+    send_key: SendKey,
+    word_edit_mode: WordEditMode,
+) Error!void {
     for (GROUPS, 0..) |group, group_index| {
         const section: u32 = @intCast(group_index);
         try SectionHeader.new(group.title).key(.{ .number = section }).show(ctx, @src());
         for (group.keys, 0..) |shortcut, index| {
             const key: ymui.id.Key = .{ .number = section * 100 + @as(u32, @intCast(index)) };
-            _ = try SettingsRow.new(shortcut.label).key(key).begin(ctx, @src());
+            const label = if (group_index == 3 and word_edit_mode == .default) switch (index) {
+                0 => "Previous / next word",
+                1 => "Delete word",
+                else => shortcut.label,
+            } else shortcut.label;
+            _ = try SettingsRow.new(label).key(key).begin(ctx, @src());
             defer SettingsRow.end(ctx);
-            const raw = if (group_index == 2) switch (index) {
-                0 => if (send_key == .cmd_enter) "⌘↩" else "↩",
-                1 => if (send_key == .cmd_enter) "⌘⇧↩" else "⌘↩",
-                2 => if (send_key == .cmd_enter) "↩" else "⇧↩",
+            const raw = switch (group_index) {
+                2 => switch (index) {
+                    0 => if (send_key == .cmd_enter) "⌘↩" else "↩",
+                    1 => if (send_key == .cmd_enter) "⌘⇧↩" else "⌘↩",
+                    2 => if (send_key == .cmd_enter) "↩" else "⇧↩",
+                    else => shortcut.keys,
+                },
+                3 => switch (word_edit_mode) {
+                    .granular => shortcut.keys,
+                    .default => switch (index) {
+                        0 => "⌥←  ⌥→",
+                        1 => "⌥⌫  ⌥⌦",
+                        2 => "⌘←  ⌘→",
+                        3 => "⌘⌫  ⌘⌦",
+                        else => shortcut.keys,
+                    },
+                },
                 else => shortcut.keys,
-            } else shortcut.keys;
+            };
             var buffer: [KEY_TEXT_BYTES_MAX]u8 = undefined;
             try keycap(ctx, key, key_text(&buffer, raw));
         }
@@ -149,4 +184,37 @@ test "settings keyboard: cmd_enter mode flips send, steer, and newline keycaps" 
     const rec = t.recorded();
     try std.testing.expect(std.mem.find(u8, rec, "⌘⇧↩") != null);
     try std.testing.expect(std.mem.find(u8, rec, "Send (queues while working)") != null);
+}
+
+test "settings keyboard: word edit mode adapts Editing labels and keycaps" {
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const Harness = struct {
+        mode: WordEditMode,
+        pub fn run(h: *@This(), c: *Context) Error!void {
+            var tree = ymui.elements.open(c);
+            const box = try tree.begin_free(c, ymui.elements.div().flex_col().size_full());
+            defer box.end(c);
+            try draw_with_options(c, .enter, h.mode);
+        }
+    };
+    {
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
+        defer t.deinit();
+        var h: Harness = .{ .mode = .granular };
+        _ = try t.settle(ctx, &h);
+        const rec = t.recorded();
+        try std.testing.expect(std.mem.find(u8, rec, "Previous / next sub-word") != null);
+        try std.testing.expect(std.mem.find(u8, rec, "Delete sub-word") != null);
+    }
+    {
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
+        defer t.deinit();
+        var h: Harness = .{ .mode = .default };
+        _ = try t.settle(ctx, &h);
+        const rec = t.recorded();
+        try std.testing.expect(std.mem.find(u8, rec, "Previous / next word") != null);
+        try std.testing.expect(std.mem.find(u8, rec, "Delete word") != null);
+    }
 }

@@ -292,6 +292,35 @@ test "GUI state round trip through the kv state entry" {
     try testing.expectEqual(state.layout, (try reopened.load(io, arena)).layout);
 }
 
+test "GUI state persists word_edit_mode and rejects unknown enum values" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var state: State = .{};
+    try testing.expectEqual(.granular, state.settings.word_edit_mode);
+    state.settings.word_edit_mode = .default;
+    {
+        var store = try Store.open(io, path);
+        defer store.close(io);
+        try store.save(io, testing.allocator, &state);
+    }
+    {
+        var reopened = try Store.open(io, path);
+        defer reopened.close(io);
+        const loaded = try reopened.load(io, arena);
+        try testing.expectEqual(.default, loaded.settings.word_edit_mode);
+    }
+    // An older state row without word_edit_mode defaults to .granular; unknown values are rejected.
+    const older = try storage.schema.decode(arena, "{\"version\":1,\"settings\":{}}");
+    try testing.expectEqual(.granular, older.settings.word_edit_mode);
+    const bad_mode = "{\"version\":1,\"settings\":{\"word_edit_mode\":\"invalid\"}}";
+    try testing.expectError(error.UnknownEnum, storage.schema.decode(arena, bad_mode));
+}
+
 test "GUI state imports the loose file before renaming it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

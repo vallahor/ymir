@@ -128,6 +128,10 @@ pub fn restore_with_images(
         .enter => .enter,
         .cmd_enter => .cmd_enter,
     };
+    app.client_settings.word_edit_mode = switch (state.settings.word_edit_mode) {
+        .granular => .granular,
+        .default => .default,
+    };
     for (state.settings.triggers, 0..) |trig, idx| {
         const cp: u21 = if (trig.symbol >= 0 and trig.symbol <= 0x10FFFF)
             @intCast(trig.symbol)
@@ -343,6 +347,10 @@ pub fn capture(
     next.settings.send = switch (app.client_settings.send) {
         .enter => .enter,
         .cmd_enter => .cmd_enter,
+    };
+    next.settings.word_edit_mode = switch (app.client_settings.word_edit_mode) {
+        .granular => .granular,
+        .default => .default,
     };
     for (app.client_settings.triggers, 0..) |trig, idx| {
         next.settings.triggers[idx] = .{
@@ -972,6 +980,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.tabs_wheel_reverse = true;
         app.client_settings.worker_bar_bottom = true;
         app.client_settings.send = .cmd_enter;
+        app.client_settings.word_edit_mode = .default;
         app.client_settings.triggers[0].symbol = '#';
         app.client_settings.full_access_quiet = false;
         app.client_settings.full_access_highlight_s = 25;
@@ -1025,6 +1034,10 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expect(app.client_settings.tabs_wheel_reverse);
     try std.testing.expect(app.client_settings.worker_bar_bottom);
     try std.testing.expectEqual(screens.state.SendKey.cmd_enter, app.client_settings.send);
+    try std.testing.expectEqual(
+        screens.state.WordEditMode.default,
+        app.client_settings.word_edit_mode,
+    );
     try std.testing.expectEqual(@as(u21, '#'), app.client_settings.triggers[0].symbol);
     try std.testing.expect(!app.client_settings.full_access_quiet);
     try std.testing.expectEqual(@as(i32, 25), app.client_settings.full_access_highlight_s);
