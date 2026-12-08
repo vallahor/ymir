@@ -3401,3 +3401,272 @@ test "link: palette_load reuses an in-flight project model/list without sending 
     try testing.expect(std.mem.find(u8, req2, "\"method\":\"model/list\"") != null);
     try testing.expectEqual(@as(i64, 3), client.next_id);
 }
+
+test "link: list_paths retries root session when subagent files/find returns no such session" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "files-retry", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"x-ymir/files/find");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
+            "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"paths\":[\"src/main.zig\"," ++
+            "\"README.md\"],\"backend\":\"builtin\"}}\n",
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try app.set_current("root");
+    _ = app.load_workers(&.{.{ .session = "yw_done", .state = "done", .name = "Reviewer" }});
+    app.open_worker(0);
+    try testing.expectEqualStrings("yw_done", app.files_session().?);
+    app.files.result = .loading;
+    app.intent = .list_paths;
+
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqual(@as(u32, 2), app.files.result.ready);
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    var req_buf: [2048]u8 = undefined;
+    var reader = peer.reader(io, &req_buf);
+    const req1 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req2 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"x-ymir/files/find\"") != null);
+    try testing.expect(std.mem.find(u8, req1, "\"session\":\"yw_done\"") != null);
+    try testing.expect(std.mem.find(u8, req2, "\"method\":\"x-ymir/files/find\"") != null);
+    try testing.expect(std.mem.find(u8, req2, "\"session\":\"root\"") != null);
+}
+
+test "link: list_paths keeps remote refusal local on subagent and root and propagates closed link" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "files-fail", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"x-ymir/files/find");
+    var peer = try host.server.accept(io);
+    var peer_open = true;
+    defer if (peer_open) peer.close(io);
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
+            "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000," ++
+            "\"message\":\"search refused\",\"data\":{\"kind\":\"internal\"}}}\n",
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try app.set_current("root");
+    _ = app.load_workers(&.{.{ .session = "yw_done", .state = "done", .name = "Reviewer" }});
+    app.open_worker(0);
+    app.files.result = .loading;
+    app.intent = .list_paths;
+
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqual(.refused, app.files.result.failed);
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // Lost links still propagate to the loop so reconnect runs.
+    peer.close(io);
+    peer_open = false;
+    app.files.result = .loading;
+    app.intent = .list_paths;
+    try testing.expectError(error.Closed, link.perform(&app, &client, arena, .{ .id = "p_1" }));
+    try testing.expectEqual(.unavailable, app.files.result.failed);
+}
+
+test "link: notice policy hides background errors in release and formats subagent origin" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "notice-policy", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"x-ymir/subagents/limits");
+    client.served.insert(.@"session/create");
+    client.served.insert(.@"session/update");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
+            "\"message\":\"limits unavailable\",\"data\":{\"kind\":\"internal\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000," ++
+            "\"message\":\"session s_1 is busy\",\"data\":{\"kind\":\"busy\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000," ++
+            "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000," ++
+            "\"message\":\"limits unavailable\",\"data\":{\"kind\":\"internal\"}}}\n",
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.composer.notice_policy = .release;
+
+    // 1. Background RPC failure under release policy stays out of the composer banner.
+    try link.sync_limits(&app, &client, arena);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try link.report_with(
+        &app,
+        &client,
+        .background,
+        .main,
+        .{ .method = .@"subagents/list" },
+        error.Remote,
+    );
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // 2. User-action failure under release policy shows readable copy with no raw x-ymir/ prefix.
+    try link.report_with(
+        &app,
+        &client,
+        .user_action,
+        .project,
+        .{ .method = .@"x-ymir/subagents/cleanup" },
+        error.Remote,
+    );
+    try testing.expectEqualStrings(
+        "Clean up subagent failed: limits unavailable",
+        app.composer.notice(),
+    );
+    try testing.expect(std.mem.find(u8, app.composer.notice(), "x-ymir/") == null);
+
+    app.intent = .create;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings(
+        "Create session failed: session s_1 is busy",
+        app.composer.notice(),
+    );
+
+    // 3. User-action failure triggered while viewing a subagent tab attributes the subagent.
+    try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try app.set_current("root");
+    _ = app.load_workers(&.{.{ .session = "yw_sub", .state = "running", .name = "Helper" }});
+    app.open_worker(0);
+    app.pending_rename_id = try .from("yw_sub");
+    @memcpy(app.pending_rename_title[0..5], "Title");
+    app.pending_rename_len = 5;
+    app.intent = .rename_session;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings(
+        "Subagent: Rename session failed: no such session",
+        app.composer.notice(),
+    );
+
+    // 4. QueueSessionsFull preserves its user-facing capacity message as-is.
+    try link.report_with(
+        &app,
+        &client,
+        .user_action,
+        .main,
+        .{ .intent = .open },
+        error.QueueSessionsFull,
+    );
+    try testing.expectEqualStrings(
+        "All queue slots are in use. Open a queued session and recover or remove its rows.",
+        app.composer.notice(),
+    );
+
+    // 5. Under debug policy, background RPC errors remain visible in the composer banner.
+    app.composer.clear_notice();
+    app.composer.notice_policy = .debug;
+    app.limits_sync = .{};
+    try link.sync_limits(&app, &client, arena);
+    try testing.expectEqualStrings(
+        "x-ymir/subagents/limits failed: limits unavailable",
+        app.composer.notice(),
+    );
+
+    // 6. Lost links still propagate under release policy.
+    app.composer.notice_policy = .release;
+    try testing.expectError(
+        error.Closed,
+        link.report_with(
+            &app,
+            &client,
+            .background,
+            .project,
+            .{ .method = .@"subagents/list" },
+            error.Closed,
+        ),
+    );
+}
+
+test "link: switching subagent tabs or active session clears stale failure notices" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "First", .status = .idle },
+        .{ .id = "s_2", .title = "Second", .status = .idle },
+    });
+    try app.set_current("s_1");
+    _ = app.load_workers(&.{.{ .session = "yw_1", .state = "done", .name = "Reviewer" }});
+
+    // Failure notice on main clears when opening a subagent tab.
+    app.composer.set_notice(.failure, "Compact context failed: busy", .{});
+    app.open_worker(0);
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // Failure notice on a subagent tab clears when switching back to main.
+    app.composer.set_notice(.failure, "Subagent: Compact context failed: no such session", .{});
+    app.activate_worker_tab(null);
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // Failure notice on a subagent tab clears when closing that active tab.
+    app.open_worker(0);
+    app.composer.set_notice(.failure, "Subagent: Resume subagent failed: closed", .{});
+    app.close_worker_tab(0);
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    // Informational notices stay across tab switches.
+    app.composer.set_notice(.info, "Subagent list is partial", .{});
+    app.open_worker(0);
+    try testing.expectEqualStrings("Subagent list is partial", app.composer.notice());
+    app.activate_worker_tab(null);
+    try testing.expectEqualStrings("Subagent list is partial", app.composer.notice());
+
+    // Failure notice clears when switching active sessions and when leaving a session.
+    app.composer.set_notice(.failure, "Rename session failed: forbidden", .{});
+    try app.set_current("s_2");
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    app.composer.set_notice(.failure, "Rename session failed: forbidden", .{});
+    try app.leave_session();
+    try testing.expectEqualStrings("", app.composer.notice());
+}

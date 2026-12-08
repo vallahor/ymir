@@ -2341,6 +2341,7 @@ pub const App = struct {
             app.views.insertAssumeCapacity(0, view);
             app.order_pending = view.order.items.len != 0;
             app.shell_item_len = 0;
+            app.composer.clear_failure_notice();
             app.composer.arrive(id);
             if (app.queues.slot_for(id)) |slot| {
                 slot.watching = false;
@@ -2461,7 +2462,10 @@ pub const App = struct {
     /// (src/gui/app_panel_keep.odin:123-160, src/gui/app_worker_git.odin:75-96,
     /// src/gui/app_workers.odin:469-472, 835-847).
     fn switch_diff_view(app: *App, left: ?session_views.Id) void {
-        const shown = app.diff_view_id() orelse return;
+        const shown = app.diff_view_id() orelse {
+            if (left != null) app.composer.clear_failure_notice();
+            return;
+        };
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
             if (app.panel_keep_entry(old.text())) |entry| {
@@ -2473,6 +2477,7 @@ pub const App = struct {
                 app.save_file_keep(&entry.file);
             }
         }
+        app.composer.clear_failure_notice();
         // Never show the previous worker while the new request is pending or fails.
         app.diff.worker.clear();
         app.take_diff(&.{});
@@ -2609,6 +2614,7 @@ pub const App = struct {
         app.order_pending = false;
         app.shell_item_len = 0;
         app.current_len = 0;
+        app.composer.clear_failure_notice();
         app.timeline.clear();
         app.clear_session_view();
         app.diff.surface = .diff;
