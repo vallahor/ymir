@@ -109,7 +109,6 @@ test "ymui frame: rule 1, grow splits in floats and the cell edges meet" {
     }
     try std.testing.expect(fractional > 0);
     try std.testing.expectEqual(10, next_x);
-    try std.testing.expectEqual(0, ctx.duplicate_ids);
 }
 
 const BorderNoPadding = struct {
@@ -406,19 +405,15 @@ test "ymui frame: G1, a call in a loop needs a key" {
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(20, 5));
     defer t.deinit();
-    t.log_duplicate_id = false;
-    try std.testing.expectError(
-        error.DuplicateId,
-        renderer.run_frame(ctx, &t, Loop{ .keyed = false }),
-    );
+    t.allow_duplicate_ids = true;
+    _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = false });
     try std.testing.expectEqualStrings("run", ctx.duplicate_source.?.fn_name);
     try std.testing.expectEqual(2, ctx.duplicate_ids);
     var snapshot = try @import("capture.zig").Capture.take(gpa, ctx);
     defer snapshot.deinit(gpa);
     try std.testing.expect(std.mem.find(u8, snapshot.json, "\"duplicate_ids\":2") != null);
-    t.log_duplicate_id = true;
+    t.allow_duplicate_ids = false;
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
-    try std.testing.expectEqual(0, ctx.duplicate_ids);
 }
 
 test "ymui frame: the testing renderer fails a frame with two equal ids" {
@@ -434,6 +429,45 @@ test "ymui frame: the testing renderer fails a frame with two equal ids" {
     try std.testing.expectEqualStrings("run", ctx.duplicate_source.?.fn_name);
     t.log_duplicate_id = true;
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
+}
+
+test "ymui frame: duplicate id fails by default and succeeds only with opt-in flag" {
+    const Pair = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            for (0..2) |_| _ = try element.label(ctx, @src(), "dup", .{});
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    t.log_duplicate_id = false;
+    try std.testing.expectError(error.DuplicateId, t.settle(ctx, Pair{}));
+    try std.testing.expectEqual(@as(u32, 0), t.frames);
+    try std.testing.expectEqual(@as(u32, 1), ctx.duplicate_ids);
+
+    t.allow_duplicate_ids = true;
+    _ = try t.settle(ctx, Pair{});
+    try std.testing.expectEqual(@as(u32, 1), t.frames);
+    try std.testing.expectEqual(@as(u32, 1), ctx.duplicate_ids);
+
+    t.allow_duplicate_ids = false;
+    try std.testing.expectError(error.DuplicateId, t.settle(ctx, Pair{}));
+
+    const Driver = @import("testing.zig").Driver(Testing);
+    var driver: Driver = .{
+        .inner = .init(gpa, .cells(20, 5)),
+        .script = .{ .gpa = gpa },
+        .log_duplicate_id = false,
+    };
+    defer driver.inner.deinit();
+    defer driver.script.deinit();
+    driver.inner.allow_duplicate_ids = true;
+    try std.testing.expectError(error.DuplicateId, driver.settle(ctx, Pair{}));
+    try std.testing.expectEqual(@as(u32, 0), driver.inner.frames);
+    driver.allow_duplicate_ids = true;
+    _ = try driver.settle(ctx, Pair{});
+    try std.testing.expectEqual(@as(u32, 1), driver.inner.frames);
 }
 
 test "ymui frame: two unnamed trees at the root have equal ids" {

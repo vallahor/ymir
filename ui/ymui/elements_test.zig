@@ -683,7 +683,6 @@ test "elements: a row keyed by its item keeps the focus when the list order chan
     try t.press_key(.down, .{});
     _ = try t.settle(ctx, root);
     try expect_equal(20, list.last_tag);
-    try expect_equal(0, ctx.duplicate_ids);
 }
 
 /// A row with tree children, a begin/end child in the middle and a tree child after it, in
@@ -781,8 +780,6 @@ test "elements: key gives each mounted row its own id, and a click reaches one r
     defer t.deinit();
     var rows: KeyedRows = .{};
     _ = try t.settle(ctx, &rows);
-    // Two roots at the first place of one scope would be the same id twice.
-    try expect_equal(0, ctx.duplicate_ids);
     try t.click_tag(ctx, "k1");
     _ = try t.settle(ctx, &rows);
     try expect_equal(0, rows.rows[0].clicks);
@@ -796,7 +793,6 @@ fn mixed_record(new_api: bool) ![]u8 {
     defer t.deinit();
     var mixed: Mixed = .{ .new_api = new_api };
     _ = try t.settle(ctx, &mixed);
-    try expect_equal(0, ctx.duplicate_ids);
     return gpa.dupe(u8, t.recorded());
 }
 
@@ -884,7 +880,6 @@ test "elements: a view mounted in a freed tree box gets its click" {
     try t.click_tag(ctx, "inner");
     _ = try t.settle(ctx, &around);
     try expect_equal(1, around.clicks);
-    try expect_equal(0, ctx.duplicate_ids);
 }
 
 /// One floating card in both APIs, as the diff ref card of the timeline draws it: window

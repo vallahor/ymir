@@ -130,6 +130,10 @@ pub fn Driver(comptime Inner: type) type {
         frame_ms: u32 = 16,
         clipboard: [clipboard_bytes_max]u8 = undefined,
         clipboard_len: u32 = 0,
+        /// Set to true by tests that intentionally draw duplicate ids in a frame.
+        allow_duplicate_ids: bool = false,
+        /// Set to false by tests that intentionally assert `error.DuplicateId`.
+        log_duplicate_id: bool = true,
 
         pub const support_mouse = flags.mouse;
         pub const support_hover = flags.hover;
@@ -172,6 +176,7 @@ pub fn Driver(comptime Inner: type) type {
         }
 
         pub fn end_frame(d: *D, frame: *const Frame) !void {
+            try check_duplicate_id(frame, d.allow_duplicate_ids, d.log_duplicate_id);
             try d.inner.end_frame(frame);
             d.script.events.clear();
             d.clock_ms += d.frame_ms;
@@ -219,6 +224,22 @@ pub fn Driver(comptime Inner: type) type {
     };
 }
 
+fn check_duplicate_id(
+    frame: *const Frame,
+    allow_duplicate_ids: bool,
+    log_duplicate_id: bool,
+) error{DuplicateId}!void {
+    if (allow_duplicate_ids) return;
+    if (frame.duplicate_source) |src| {
+        if (log_duplicate_id) {
+            std.debug.print("{s}:{d}:{d}: duplicate id in {s}; give the call a key\n", .{
+                src.file, src.line, src.column, src.fn_name,
+            });
+        }
+        return error.DuplicateId;
+    }
+}
+
 pub const Testing = struct {
     gpa: std.mem.Allocator,
     frame_metrics: Metrics,
@@ -234,6 +255,8 @@ pub const Testing = struct {
     inset: f32 = 0,
     /// The window drag rectangles of the last frame.
     drag: command.WindowDrag = .{},
+    /// Set to true by tests that intentionally draw duplicate ids in a frame.
+    allow_duplicate_ids: bool = false,
     /// Set to false by tests that intentionally assert `error.DuplicateId`.
     log_duplicate_id: bool = true,
     /// Set to false by tests that intentionally assert `error.NestedSettingsRow`.
@@ -287,14 +310,7 @@ pub const Testing = struct {
     }
 
     pub fn end_frame(t: *Testing, frame: *const Frame) !void {
-        if (frame.duplicate_source) |src| {
-            if (t.log_duplicate_id) {
-                std.debug.print("{s}:{d}:{d}: duplicate id in {s}; give the call a key\n", .{
-                    src.file, src.line, src.column, src.fn_name,
-                });
-            }
-            return error.DuplicateId;
-        }
+        try check_duplicate_id(frame, t.allow_duplicate_ids, t.log_duplicate_id);
         if (frame.nested_settings_row_source) |src| {
             if (t.log_nested_settings_row) {
                 std.debug.print(
