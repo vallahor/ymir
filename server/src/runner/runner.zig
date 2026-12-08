@@ -4956,8 +4956,8 @@ fn usage_price_override(
         arena,
         message,
     ) orelse return;
-    if (!caller.admin()) {
-        return runner.reply_kind(message.id, .forbidden, "price overrides require admin");
+    if (!caller.drives()) {
+        return runner.reply_kind(message.id, .forbidden, "price overrides require drive access");
     }
     const db = runner.ymir_db orelse return runner.reply_unsupported(
         message.id,
@@ -5093,8 +5093,8 @@ fn usage_price_refresh(
         arena,
         message,
     ) orelse return;
-    if (!caller.admin()) {
-        return runner.reply_kind(message.id, .forbidden, "price refresh requires admin");
+    if (!caller.drives()) {
+        return runner.reply_kind(message.id, .forbidden, "price refresh requires drive access");
     }
     const db = runner.ymir_db orelse return runner.reply_unsupported(
         message.id,
@@ -9865,11 +9865,35 @@ test "runner: usage.price_override manages manual prices and refuses invalid req
     );
     try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"invalid_params\"") != null);
 
-    // Non-admin caller is forbidden.
+    // Local drive callers can manage manual overrides; view and mail callers are forbidden.
     out.clearRetainingCapacity();
     try runner.handle_line(
         "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"drive\",\"action\":\"set\"," ++
+            "\"provider\":\"acme\",\"model\":\"m-drive\",\"input\":1,\"output\":3}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"action\":\"set\"") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"model\":\"m-drive\"") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"drive\",\"action\":\"delete\"," ++
+            "\"provider\":\"acme\",\"model\":\"m-drive\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"deleted\":true") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/usage.price_override\"," ++
             "\"params\":{\"session\":\"s_1\",\"level\":\"view\",\"action\":\"list\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"mail\",\"action\":\"list\"}}",
     );
     try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
 }
@@ -9971,4 +9995,28 @@ test "runner: usage.price_refresh respects TTL unless forced and reports source 
     try t.expect(std.mem.find(u8, out.written(), "\"skipped\":false") != null);
     try t.expect(std.mem.find(u8, out.written(), "\"any_ok\":true") != null);
     try t.expect(std.mem.find(u8, out.written(), "\"failure\":\"secondary offline\"") != null);
+
+    // Local drive callers can refresh prices; view and mail callers are forbidden.
+    mock_source.fail_secondary = false;
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/usage.price_refresh\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"drive\",\"force\":false}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"skipped\":true") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"any_ok\":true") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/usage.price_refresh\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"view\",\"force\":true}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/usage.price_refresh\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"mail\",\"force\":true}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
 }

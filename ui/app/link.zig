@@ -1244,8 +1244,58 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
 /// The calls of Settings → Usage: the price update, the manual prices, then the summary. The
 /// host serves usage through a runner: the calls go through the current session, else the
 /// first one.
+/// Fetches the summary for the status More Usage popover when requested.
+fn sync_usage_popover(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    app.usage_page.popover_requested = false;
+    const scope = app.status.more.take_usage_fetch() orelse return;
+    const listed = app.current() orelse if (app.session_count() > 0) app.session_id(0) else {
+        app.status.more.set_usage_no_session();
+        return;
+    };
+    const session = try arena.dupe(u8, listed);
+    if (!client.serves(.@"x-ymir/usage.summary")) {
+        app.status.more.set_usage_failed("This host does not report usage");
+        return;
+    }
+    const wire_scope: wire.UsageScope = switch (scope) {
+        .session => .session,
+        .project => .project,
+    };
+    const offset_s = ymir_client.time.local_offset_s(@divTrunc(app.wall_ms, 1000));
+    const params: wire.XUsageSummaryParams = .{
+        .session = session,
+        .scope = wire_scope,
+        .project_id = switch (wire_scope) {
+            .project => switch (project) {
+                .id => |id| id,
+                .root => null,
+            },
+            .global, .session => null,
+        },
+        .session_id = switch (wire_scope) {
+            .session => session,
+            .global, .project => null,
+        },
+        .include_subagents = true,
+        .window = switch (wire_scope) {
+            .session => .all,
+            .project, .global => .d30,
+        },
+        .group_by = .model,
+        .tz_offset_min = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840)),
+    };
+    if (client.usage_summary(arena, params)) |result| {
+        app.status.more.set_usage_summary(result);
+    } else |err| switch (err) {
+        error.Remote => app.status.more.set_usage_failed(client.last_error.message()),
+        else => |rest| return rest,
+    }
+}
+
 fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const page = &app.usage_page;
+    if (!page.wants_call()) return;
+    try sync_usage_popover(app, client, arena, project);
     if (!page.wants_call()) return;
     const listed = app.current() orelse if (app.session_count() > 0) app.session_id(0) else {
         _ = page.take_fetch();

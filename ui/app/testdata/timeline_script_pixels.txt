@@ -38,6 +38,7 @@ text 58,183 80x16 role=medium color=text "Write the…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 19,689 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 131,689 14x14 role=ui color=muted "◷" icon=timer
 scissor_end 0,0 0x0
 scissor_start 164,32 634x686
 rectangle 164,32 634x32 color=tab_bar radius=none tag=center_tabs

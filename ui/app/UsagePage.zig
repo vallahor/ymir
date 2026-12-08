@@ -7,10 +7,15 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const format = ymir_client.usage_format;
+const Card = ymui.components.Card;
+const Gap = ymui.components.Gap;
+const Rule = ymui.components.Rule;
 const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
 const Collapsible = ymui.components.Collapsible;
 const EmptyState = ymui.components.EmptyState;
+const elements = ymui.elements;
+const div = elements.div;
 const chart = ymui.chart;
 
 pub const Error = ymui.context.Error;
@@ -137,6 +142,8 @@ failure: Message = .{},
 /// The result of the last price update.
 status: Message = .{},
 refresh_prices: bool = false,
+/// Set by the status bar Usage popover when it needs a summary fetch from the host.
+popover_requested: bool = false,
 
 overrides_open: bool = false,
 overrides_state: OverridesState = .idle,
@@ -158,7 +165,14 @@ pub fn deinit(page: *UsagePage) void {
 
 /// True when the page waits for a host call.
 pub fn wants_call(page: *const UsagePage) bool {
-    return page.fetch == .requested or page.override_call != null or page.refresh_prices;
+    return page.fetch == .requested or page.override_call != null or page.refresh_prices or
+        page.popover_requested;
+}
+
+/// Switches to `scope` and requests a fresh summary from the host.
+pub fn open_scope(page: *UsagePage, scope: wire.UsageScope, ctx: *ymui.Context) void {
+    page.scope = scope;
+    page.request(ctx);
 }
 
 fn request(page: *UsagePage, ctx: *ymui.Context) void {
@@ -421,6 +435,8 @@ fn draw_body(page: *UsagePage, ctx: *ymui.Context) Error!void {
         return;
     }
     try page.draw_kpis(ctx);
+    // Give the view tabs breathing room below the KPI section divider.
+    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.lg));
     {
         var selected: u32 = @backingInt(page.tab);
         if (try ymui.Segmented.new(&selected, &TAB_LABELS)
@@ -432,6 +448,7 @@ fn draw_body(page: *UsagePage, ctx: *ymui.Context) Error!void {
             page.request(ctx);
         }
     }
+    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.sm));
     switch (page.tab) {
         .cost => try page.draw_cost(ctx),
         .tokens => try page.draw_tokens(ctx),
@@ -445,33 +462,74 @@ fn draw_kpis(page: *UsagePage, ctx: *ymui.Context) Error!void {
     var first: [format.TEXT_MAX]u8 = undefined;
     var second: [format.TEXT_MAX]u8 = undefined;
     var description: Message = .{};
+
+    try Gap.put_h(ctx, @src(), ctx.metrics.gap(.md));
+
+    const wide = ctx.metrics.size.width >= 600;
+    const strip = if (wide)
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_kpi_strip")
+            .flex_row().w(.grow).gap(.sm))
+    else
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("usage_kpi_strip")
+            .flex_col().w(.grow).gap(.sm));
     {
+        _ = try Card.new().variant(.group).tag("usage_kpi_cost_card").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try ymui.label(ctx, @src(), "Total cost", .{ .role = .small, .color = .muted });
+        _ = try ymui.label(ctx, @src(), format.money(&value, summary.cost.total), .{
+            .tag = "usage_kpi_cost",
+            .role = .h3,
+            .color = .strong,
+        });
         description.print("Reported {s} · Estimated {s}", .{
             format.money(&first, summary.cost.provider_reported_usd),
             format.money(&second, summary.cost.estimated_usd),
         });
-        _ = try SettingsRow.new("Total cost").description(description.get()).begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        _ = try ymui.label(ctx, @src(), format.money(&value, summary.cost.total), .{
-            .tag = "usage_kpi_cost",
-        });
+        _ = try ymui.label(ctx, @src(), description.get(), .{ .role = .small, .color = .muted });
     }
     {
-        description.print("{d} model calls", .{summary.totals.model_calls});
-        _ = try SettingsRow.new("Total tokens").description(description.get()).begin(ctx, @src());
-        defer SettingsRow.end(ctx);
+        _ = try Card.new().variant(.group).tag("usage_kpi_tokens_card").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try ymui.label(ctx, @src(), "Total tokens", .{ .role = .small, .color = .muted });
         _ = try ymui.label(ctx, @src(), format.tokens(&value, summary.totals.total_tokens), .{
             .tag = "usage_kpi_tokens",
+            .role = .h3,
+            .color = .strong,
         });
+        description.print("{d} model calls · {d} sessions", .{
+            summary.totals.model_calls,
+            summary.totals.sessions_count,
+        });
+        _ = try ymui.label(ctx, @src(), description.get(), .{ .role = .small, .color = .muted });
     }
     {
-        _ = try SettingsRow.new("Cache savings")
-            .description("Cache reads cost less than new input")
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
+        _ = try Card.new().variant(.group).tag("usage_kpi_savings_card").begin(ctx, @src());
+        defer Card.end(ctx);
+        _ = try ymui.label(ctx, @src(), "Cache savings", .{ .role = .small, .color = .muted });
         description.print("{s} saved", .{format.money(&first, summary.cost.cache_savings)});
-        _ = try ymui.label(ctx, @src(), description.get(), .{ .tag = "usage_kpi_savings" });
+        _ = try ymui.label(ctx, @src(), description.get(), .{
+            .tag = "usage_kpi_savings",
+            .role = .h3,
+            .color = .strong,
+        });
+        const uncached = summary.cost.total + summary.cost.cache_savings;
+        const saved_share = if (uncached > 0) summary.cost.cache_savings / uncached else 0;
+        var share_buf: [format.TEXT_MAX]u8 = undefined;
+        const share_text = format.percent(&share_buf, saved_share);
+        try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(saved_share, 0, 1)), .{
+            .tag = "usage_cache_bar",
+            .tone = .success,
+            .accessible_label = share_text,
+        });
+        if (summary.cost.cache_savings > 0) {
+            description.print("{s} saved vs uncached", .{share_text});
+        } else {
+            description.set("Cache reads cost less than new input");
+        }
+        _ = try ymui.label(ctx, @src(), description.get(), .{ .role = .small, .color = .muted });
     }
+    strip.end(ctx);
+
     if (summary.unlisted_models.len > 0) {
         var names: Message = .{};
         var writer: std.Io.Writer = .fixed(&names.bytes);
@@ -489,6 +547,9 @@ fn draw_kpis(page: *UsagePage, ctx: *ymui.Context) Error!void {
         defer SettingsRow.end(ctx);
         description.print("{d} unpriced", .{summary.unlisted_models.len});
         try ymui.Badge.draw(ctx, @src(), description.get(), .{ .tone = .warning });
+    } else {
+        try Gap.put_h(ctx, @src(), ctx.metrics.gap(.md));
+        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
     }
 }
 
@@ -506,6 +567,7 @@ fn draw_cost(page: *UsagePage, ctx: *ymui.Context) Error!void {
         .{ .name = "Output", .value = cost.output },
         .{ .name = "Other (Tools & summaries)", .value = cost.other },
     });
+    try page.draw_cache_savings(ctx);
     try page.draw_breakdown(ctx, .cost);
 }
 
@@ -524,6 +586,52 @@ fn draw_tokens(page: *UsagePage, ctx: *ymui.Context) Error!void {
     try page.draw_breakdown(ctx, .tokens);
 }
 
+/// Visual comparison of actual spend against estimated spend without prompt caching.
+fn draw_cache_savings(page: *UsagePage, ctx: *ymui.Context) Error!void {
+    const cost = page.summary.cost;
+    const totals = page.summary.totals;
+    if (cost.cache_savings <= 0 and totals.cache_read_tokens == 0) return;
+
+    try SectionHeader.new("Cache efficiency").show(ctx, @src());
+    _ = try Card.new().variant(.group).tag("usage_cache_visual").begin(ctx, @src());
+    defer Card.end(ctx);
+
+    const without_cache = cost.total + cost.cache_savings;
+    const savings_share = if (without_cache > 0) cost.cache_savings / without_cache else 0;
+    var actual_buf: [format.TEXT_MAX]u8 = undefined;
+    var uncached_buf: [format.TEXT_MAX]u8 = undefined;
+    var saved_buf: [format.TEXT_MAX]u8 = undefined;
+    var pct_buf: [format.TEXT_MAX]u8 = undefined;
+    var line: Message = .{};
+    line.print("Actual {s} vs {s} without cache · {s} saved ({s})", .{
+        format.money(&actual_buf, cost.total),
+        format.money(&uncached_buf, without_cache),
+        format.money(&saved_buf, cost.cache_savings),
+        format.percent(&pct_buf, savings_share),
+    });
+    _ = try ymui.label(ctx, @src(), line.get(), .{ .role = .small, .color = .strong });
+    try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(savings_share, 0, 1)), .{
+        .tag = "usage_cache_savings_bar",
+        .tone = .success,
+        .accessible_label = format.percent(&pct_buf, savings_share),
+    });
+
+    const input_all = totals.input_tokens + totals.cache_read_tokens + totals.cache_write_tokens;
+    if (input_all > 0) {
+        const hit_share: f64 = @as(f64, @floatFromInt(totals.cache_read_tokens)) /
+            @as(f64, @floatFromInt(input_all));
+        var read_buf: [format.TEXT_MAX]u8 = undefined;
+        var all_buf: [format.TEXT_MAX]u8 = undefined;
+        var hit_buf: [format.TEXT_MAX]u8 = undefined;
+        line.print("Cache read share: {s} ({s} of {s} input tokens)", .{
+            format.percent(&hit_buf, hit_share),
+            format.tokens(&read_buf, totals.cache_read_tokens),
+            format.tokens(&all_buf, input_all),
+        });
+        _ = try ymui.label(ctx, @src(), line.get(), .{ .role = .small, .color = .muted });
+    }
+}
+
 fn amount_text(buffer: *[format.TEXT_MAX]u8, metric: Metric, value: f64) []const u8 {
     return switch (metric) {
         .cost => format.money(buffer, value),
@@ -533,7 +641,7 @@ fn amount_text(buffer: *[format.TEXT_MAX]u8, metric: Metric, value: f64) []const
 
 const Part = struct { name: []const u8, value: f64 };
 
-/// One bar split by type, then each type with its amount and share.
+/// One bar split by type, then each type with a proportional bar, amount and share.
 fn draw_split(
     ctx: *ymui.Context,
     tag: []const u8,
@@ -570,14 +678,22 @@ fn draw_split(
     for (parts, 0..) |part, at| {
         var amount: [format.TEXT_MAX]u8 = undefined;
         var share: [format.TEXT_MAX]u8 = undefined;
+        const frac = part.value / total;
+        const share_text = format.percent(&share, frac);
         var description: Message = .{};
-        description.print("{s} of the total", .{format.percent(&share, part.value / total)});
+        description.print("{s} of total", .{share_text});
         const key: ymui.id.Key = .{ .number = at };
         _ = try SettingsRow.new(part.name)
             .key(key)
             .description(description.get())
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
+        try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(frac, 0, 1)), .{
+            .key = key,
+            .width = .{ .fixed = ctx.metrics.line * 5 },
+            .tone = .accent,
+            .accessible_label = share_text,
+        });
         _ = try ymui.label(ctx, @src(), amount_text(&amount, metric, part.value), .{ .key = key });
     }
 }
@@ -586,7 +702,7 @@ fn day_less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// Stacked bars per day, one series per provider; the 8th series holds the rest.
+/// Stacked bars per day by provider, summary stats, and a cumulative trend chart when 2+ days.
 fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
     const daily = page.summary.daily;
     if (daily.len == 0) {
@@ -614,6 +730,7 @@ fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
     var names: [chart.SERIES_MAX][]const u8 = undefined;
     var names_len: usize = 0;
     var values: [chart.SERIES_MAX][DAYS_MAX]f64 = @splat(@splat(0));
+    var day_totals: [DAYS_MAX]f64 = @splat(0);
     for (daily) |point| {
         const day = find(days, point.day_ymd) orelse continue;
         const line = find(names[0..names_len], point.provider) orelse blk: {
@@ -625,11 +742,43 @@ fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
             names[chart.SERIES_MAX - 1] = "Other";
             break :blk chart.SERIES_MAX - 1;
         };
-        values[line][day] += switch (metric) {
+        const amount: f64 = switch (metric) {
             .cost => point.cost_usd,
             .tokens => @floatFromInt(point.total_tokens),
         };
+        values[line][day] += amount;
+        day_totals[day] += amount;
     }
+
+    var peak: f64 = 0;
+    var sum: f64 = 0;
+    var active_days: usize = 0;
+    var cumulative: [DAYS_MAX]f64 = undefined;
+    for (0..days.len) |at| {
+        const v = day_totals[at];
+        if (v > peak) peak = v;
+        if (v > 0) active_days += 1;
+        sum += v;
+        cumulative[at] = sum;
+    }
+    if (active_days > 0) {
+        var peak_buf: [format.TEXT_MAX]u8 = undefined;
+        var avg_buf: [format.TEXT_MAX]u8 = undefined;
+        var stats: Message = .{};
+        stats.print("Peak {s} · Avg {s}/day · {d} active {s}", .{
+            amount_text(&peak_buf, metric, peak),
+            amount_text(&avg_buf, metric, sum / @as(f64, @floatFromInt(active_days))),
+            active_days,
+            if (active_days == 1) "day" else "days",
+        });
+        _ = try ymui.label(ctx, @src(), stats.get(), .{
+            .key = .{ .number = @backingInt(metric) },
+            .tag = "usage_daily_stats",
+            .role = .small,
+            .color = .muted,
+        });
+    }
+
     var series: [chart.SERIES_MAX]chart.Series = undefined;
     for (0..names_len) |at| {
         series[at] = .{
@@ -645,6 +794,23 @@ fn draw_daily(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
         .stacked = true,
         .legend = .show,
     });
+
+    if (days.len >= 2 and peak > 0) {
+        try SectionHeader.new(
+            if (metric == .cost) "Cumulative cost trend" else "Cumulative token trend",
+        ).key(.{ .number = @backingInt(metric) }).show(ctx, @src());
+        const trend_series = [_]chart.Series{.{
+            .name = if (metric == .cost) "Cumulative cost" else "Cumulative tokens",
+            .y = cumulative[0..days.len],
+        }};
+        try draw_chart(ctx, @src(), .{ .area = &trend_series }, .{
+            .key = .{ .number = @backingInt(metric) },
+            .tag = "usage_trend_chart",
+            .height = .{ .fixed = ctx.metrics.line * 7 },
+            .x_scale = .{ .category = labels[0..days.len] },
+            .legend = .hide,
+        });
+    }
 }
 
 fn find(items: []const []const u8, wanted: []const u8) ?usize {
@@ -693,6 +859,13 @@ const RowOrder = struct {
     }
 };
 
+fn row_metric_value(row: wire.XUsageBreakdownRow, metric: Metric) f64 {
+    return switch (metric) {
+        .cost => row.cost.total,
+        .tokens => @floatFromInt(row.totals.total_tokens),
+    };
+}
+
 fn draw_breakdown(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!void {
     try SectionHeader.new("Breakdown").show(ctx, @src());
     {
@@ -724,21 +897,34 @@ fn draw_breakdown(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!vo
     const count: u32 = @intCast(@min(rows.len, ROWS_MAX));
     for (order[0..count], 0..) |*slot, at| slot.* = @intCast(at);
     std.mem.sort(u32, order[0..count], RowOrder{ .rows = rows, .metric = metric }, RowOrder.more);
+
+    const max_val = row_metric_value(rows[order[0]], metric);
+    var total_val: f64 = 0;
+    for (order[0..count]) |index| total_val += row_metric_value(rows[index], metric);
+
     for (order[0..count], 0..) |index, at| {
         const row = rows[index];
+        const row_val = row_metric_value(row, metric);
+        const rel = if (max_val > 0) row_val / max_val else 0;
+        const share = if (total_val > 0) row_val / total_val else 0;
         var tokens: [format.TEXT_MAX]u8 = undefined;
         var cost: [format.TEXT_MAX]u8 = undefined;
         var calls: [format.TEXT_MAX]u8 = undefined;
+        var share_buf: [format.TEXT_MAX]u8 = undefined;
+        const share_text = format.percent(&share_buf, share);
         var description: Message = .{};
-        description.print("{s} · {s} tokens · {s} · {d} calls · {d} sessions", .{
+        description.print("{s} · {s} tokens · {s} · {s} · {d} calls · {d} sessions", .{
             if (row.provider.len > 0) row.provider else "Unknown",
             format.tokens(&tokens, row.totals.total_tokens),
             format.money(&cost, row.cost.total),
+            share_text,
             row.totals.model_calls,
             row.sessions_count,
         });
         var tag: Message = .{};
         tag.print("usage_row_{d}", .{at});
+        var bar_tag: Message = .{};
+        bar_tag.print("usage_row_bar_{d}", .{at});
         const key: ymui.id.Key = .{ .number = at };
         _ = try SettingsRow.new(if (row.label.len > 0) row.label else row.key)
             .key(key)
@@ -746,6 +932,13 @@ fn draw_breakdown(page: *UsagePage, ctx: *ymui.Context, metric: Metric) Error!vo
             .tag(tag.get())
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
+        try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(rel, 0, 1)), .{
+            .key = key,
+            .tag = bar_tag.get(),
+            .width = .{ .fixed = ctx.metrics.line * 6 },
+            .tone = .accent,
+            .accessible_label = share_text,
+        });
         const value = switch (metric) {
             .cost => format.money(&calls, row.cost.total),
             .tokens => format.tokens(&calls, row.totals.total_tokens),
@@ -795,11 +988,17 @@ fn draw_limits(page: *UsagePage, ctx: *ymui.Context) Error!void {
             var percent: [format.TEXT_MAX]u8 = undefined;
             const used = window.used_fraction orelse 0;
             const used_text = format.percent(&percent, used);
+            const tone: ymui.badges.Tone = if (used >= 0.9)
+                .danger
+            else if (used >= 0.75)
+                .warning
+            else
+                .accent;
             try ymui.progress_bar(ctx, @src(), @floatCast(std.math.clamp(used, 0, 1)), .{
                 .key = .{ .number = key },
                 .tag = tag.get(),
                 .width = .{ .fixed = ctx.metrics.line * 8 },
-                .tone = if (used >= 0.9) .danger else .accent,
+                .tone = tone,
                 .accessible_label = used_text,
             });
             var used_label: Message = .{};

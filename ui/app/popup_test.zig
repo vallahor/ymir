@@ -2193,7 +2193,7 @@ fn more_composition(width: f32, density: f32) !void {
     try testing.expectEqual(hit.y - 4, bar.y + bar.height);
     try testing.expectEqual(hit.center().x, bar.center().x);
     var x = bar.x + 3;
-    for ([_][]const u8{ "Skills (0)", "Plugins", "Payload", "Profiler" }) |label| {
+    for ([_][]const u8{ "Skills (0)", "Plugins", "Payload", "Usage" }) |label| {
         const box = for (opened.commands) |cmd| {
             if (cmd.kind == .text and bar.contains(cmd.box.center()) and
                 std.mem.eql(u8, opened.bytes(cmd.kind.text.text), label)) break cmd.box;
@@ -2207,16 +2207,119 @@ fn more_composition(width: f32, density: f32) !void {
         if (cmd.kind == .custom and cmd.kind.custom == .popup_shadow and
             std.meta.eql(cmd.box, bar)) break;
     } else return error.MissingBarShadow;
-    for ([_][]const u8{
-        "status_more_payload",
-        "status_more_profiler",
-    }) |tag| {
-        try screen.t.click_tag(ctx, tag);
-        try screen.settle();
-        try testing.expect(ctx.find_tag("status_more_menu") != null);
-        try testing.expect(!screen.app.skills.shown);
-        try testing.expectEqual(Intent.none, screen.app.take_intent());
-    }
+    try screen.t.click_tag(ctx, "status_more_payload");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("status_more_menu") != null);
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
+test "status_more: Usage pill opens popover, toggles Session/Project and opens Settings" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    try open_more(&screen);
+    const ctx = screen.ctx;
+    try testing.expect(ctx.find_tag("status_more_usage") != null);
+    try testing.expect(ctx.find_tag("status_more_profiler") == null);
+
+    // Clicking Usage opens the anchored popover on Session scope and requests a fetch.
+    try screen.t.click_tag(ctx, "status_more_usage");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("status_usage") != null);
+    try testing.expect(ctx.find_tag("status_usage_loading") != null);
+    try testing.expect(screen.app.usage_page.wants_call());
+    try testing.expectEqual(
+        @as(?@import("status_more.zig").UsageScope, .session),
+        screen.app.status.more.take_usage_fetch(),
+    );
+
+    const bar = ctx.box_of(screen.app.status.more.card).?;
+    const popover = ctx.box_of(screen.app.status.more.list).?;
+    try testing.expect(popover.y + popover.height <= bar.y + 1);
+
+    // Delivering session usage populates KPIs and top models.
+    const session_rows = [_]wire.XUsageBreakdownRow{
+        .{
+            .key = "model-a",
+            .label = "model-a",
+            .provider = "prov-a",
+            .totals = .{ .total_tokens = 700_000, .model_calls = 12 },
+            .cost = .{ .total = 0.75 },
+            .sessions_count = 1,
+        },
+        .{
+            .key = "model-b",
+            .label = "model-b",
+            .provider = "prov-b",
+            .totals = .{ .total_tokens = 300_000, .model_calls = 4 },
+            .cost = .{ .total = 0.25 },
+            .sessions_count = 1,
+        },
+    };
+    screen.app.status.more.set_usage_summary(.{
+        .totals = .{
+            .input_tokens = 600_000,
+            .output_tokens = 150_000,
+            .cache_read_tokens = 200_000,
+            .cache_write_tokens = 50_000,
+            .total_tokens = 1_000_000,
+            .model_calls = 16,
+            .sessions_count = 1,
+        },
+        .cost = .{
+            .total = 1.00,
+            .provider_reported_usd = 0.40,
+            .estimated_usd = 0.60,
+            .cache_savings = 0.50,
+        },
+        .rows = &session_rows,
+    });
+    try screen.settle();
+    const rec_session = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, rec_session, "$1.00") != null);
+    try testing.expect(std.mem.find(u8, rec_session, "Reported $0.40") != null);
+    try testing.expect(std.mem.find(u8, rec_session, "1.0M") != null);
+    try testing.expect(std.mem.find(u8, rec_session, "$0.50 saved") != null);
+    try testing.expect(std.mem.find(u8, rec_session, "model-a") != null);
+    try testing.expect(std.mem.find(u8, rec_session, "model-b") != null);
+
+    // Switching to Project scope requests a project fetch and updates display.
+    try screen.t.click_tag(ctx, "status_usage_scope.1");
+    try screen.settle();
+    try testing.expectEqual(
+        @as(?@import("status_more.zig").UsageScope, .project),
+        screen.app.status.more.take_usage_fetch(),
+    );
+    screen.app.status.more.set_usage_summary(.{
+        .totals = .{
+            .input_tokens = 1_500_000,
+            .output_tokens = 500_000,
+            .total_tokens = 2_000_000,
+            .model_calls = 40,
+            .sessions_count = 5,
+        },
+        .cost = .{ .total = 3.50, .provider_reported_usd = 1.50, .estimated_usd = 2.00 },
+    });
+    try screen.settle();
+    const rec_project = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, rec_project, "$3.50") != null);
+    try testing.expect(std.mem.find(u8, rec_project, "5 sessions") != null);
+
+    // Clicking "Open full Usage" opens Settings -> Usage on the selected scope.
+    try screen.t.click_tag(ctx, "status_usage_open_settings");
+    try screen.settle();
+    try testing.expect(screen.app.settings_window.shown);
+    try testing.expectEqual(
+        @import("settings_index.zig").Page.usage,
+        screen.app.settings_window.schema_page,
+    );
+    try testing.expectEqual(wire.UsageScope.project, screen.app.usage_page.scope);
+    try testing.expectEqual(
+        @import("UsagePage.zig").Fetch.requested,
+        screen.app.usage_page.fetch,
+    );
+    try testing.expect(!screen.app.status.more.usage_open);
 }
 
 test "status More: 470 px composer and wide composer, two screen densities" {

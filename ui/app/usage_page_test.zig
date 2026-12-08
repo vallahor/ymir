@@ -193,16 +193,70 @@ test "usage page: KPIs, cache savings, cost by type, chart, rows and unlisted no
         try testing.expect(s.shows("m-2"));
         try testing.expect(s.shows("Manual price"));
 
+        // KPI cards and tab bar have clear breathing room below the KPI section.
+        const strip_box = try s.rect("usage_kpi_strip");
+        const tab_box = try s.rect("usage_tab");
+        try testing.expect(tab_box.y >= strip_box.y + strip_box.height + s.ctx.metrics.gap(.lg));
+
+        try s.scroll_to("usage_cache_bar");
+        try s.scroll_to("usage_daily_stats");
+        try testing.expect(s.shows("Peak $0.75"));
         try s.scroll_to("usage_daily_chart");
+        try s.scroll_to("usage_trend_chart");
         try s.scroll_to("usage_cost_type");
         try testing.expect(s.shows("Cache Read"));
         try testing.expect(s.shows("Other (Tools & summaries)"));
+        try s.scroll_to("usage_cache_visual");
+        try s.scroll_to("usage_cache_savings_bar");
         try s.scroll_to("usage_row_0");
+        try s.scroll_to("usage_row_bar_0");
         try testing.expect(s.shows("m-1"));
         try s.scroll_to("usage_row_1");
+        try s.scroll_to("usage_row_bar_1");
         try testing.expect(s.shows("m-3"));
         try testing.expect(s.app.usage_page.take_fetch() == null);
     }
+}
+
+test "sidebar footer: Global Usage button opens Usage page on global scope and refreshes" {
+    var app = application.App.init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, WIDE);
+    defer renderer.deinit();
+    try app.set_sessions(&.{.{ .id = "s_global", .title = "Draft", .status = .idle }});
+    try app.set_current("s_global");
+    app.usage_page.scope = .session;
+    _ = try renderer.settle(ctx, &app);
+
+    // Global Usage button sits on the right side of the sidebar footer opposite Settings gear.
+    const settings_box = ctx.box_of(ctx.find_tag("side_settings").?).?;
+    const usage_box = ctx.box_of(ctx.find_tag("side_usage").?).?;
+    try testing.expect(usage_box.x > settings_box.x + settings_box.width);
+
+    try renderer.click_tag(ctx, "side_usage");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(app.settings_window.shown);
+    try testing.expectEqual(settings_index.Page.usage, app.settings_window.schema_page);
+    try testing.expectEqual(wire.UsageScope.global, app.usage_page.scope);
+    const q = app.usage_page.take_fetch().?;
+    try testing.expectEqual(wire.UsageScope.global, q.scope);
+
+    // Once global summary loads, the sidebar footer displays the compact cost summary.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const summary = try std.json.parseFromSliceLeaky(
+        wire.XUsageSummaryResult,
+        arena.allocator(),
+        SUMMARY,
+        DECODE,
+    );
+    app.usage_page.set_summary(arena, summary, NOW_MS);
+    app.settings_window.close(ctx, &app.palette);
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("side_usage") != null);
+    try testing.expect(std.mem.find(u8, renderer.recorded(), "$1.25") != null);
 }
 
 test "usage page: scope, window, tab and provider switches ask for a summary" {
