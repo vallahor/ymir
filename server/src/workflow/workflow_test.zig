@@ -393,6 +393,7 @@ test "workflow replay: wake on child end replays workflow and returns child resu
     const child_idx = s.actor.find(child_id).?;
 
     // Finish the child run.
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "all green" } } });
     // Workflow should have woken, replayed, and completed with child's result.
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
@@ -599,6 +600,7 @@ test "workflow lifecycle: purge keeps children of a live workflow run" {
     const child_idx = s.actor.find(child_id).?;
 
     // End the child; workflow wakes, replays wait, then sleeps on timer (still live!).
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "done1" } } });
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
     try testing.expectEqual(run_module.WaitKind.timer, s.actor.get(wf_idx).wait_kind);
@@ -1404,6 +1406,7 @@ test "workflow examples: simple.lua reaches done in rig" {
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 
     const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "patch ready" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("patch ready", s.actor.get(wf_idx).result);
@@ -1431,18 +1434,21 @@ test "workflow examples: review_loop.lua reaches done with rework on changes" {
 
     // 1. Coder finishes -> reviewer starts.
     const coder_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .report = .{ .run = coder_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = coder_idx, .end = .{ .done = "v1 code" } } });
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
 
     // 2. Reviewer requests changes -> rework child starts.
     const rev_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .report = .{ .run = rev_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = rev_idx, .end = .{ .done = "changes: add test" } } });
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
     try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
 
     // 3. Rework child finishes -> workflow done with reworked result.
     const fix_idx = s.actor.find(rig.runners.spawned.items[2]).?;
+    try s.send(.{ .report = .{ .run = fix_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = fix_idx, .end = .{ .done = "v2 fixed" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("v2 fixed", s.actor.get(wf_idx).result);
@@ -1470,8 +1476,10 @@ test "workflow examples: parallel_lanes.lua reaches done in rig" {
 
     const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
     const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .report = .{ .run = a_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = a_idx, .end = .{ .done = "lane A ok" } } });
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try s.send(.{ .report = .{ .run = b_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "lane B ok" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("lane A ok; lane B ok", s.actor.get(wf_idx).result);
@@ -1554,6 +1562,8 @@ test "workflow wait: unreported child without ledger returns empty structured fi
     );
     const wf_idx = try s.start(wf);
     const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    // Under C11 (enforce_done = true), an unreported child is nudged once then fails no_report.
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "plain" } } });
     try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "plain" } } });
 
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
@@ -1705,7 +1715,9 @@ test "workflow wait: reviewer child resolves verdict from review table" {
         10_200,
     );
 
+    try s.send(.{ .report = .{ .run = rev1_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "approved" } } });
+    try s.send(.{ .report = .{ .run = rev2_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = rev2_idx, .end = .{ .done = "changes" } } });
 
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
@@ -2812,6 +2824,7 @@ test "workflow inline: inline_local pragma and inline=false escape spawns child"
     // Finish the spawned child -> workflow wakes and completes .done.
     const child_id = rig.runners.spawned.items[0];
     const child_idx = s.actor.find(child_id).?;
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "child-ok" } } });
 
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);

@@ -1369,6 +1369,7 @@ test "workflow cleanup B6: cleans actor-ended child and refuses approved/NEEDS_Y
     const c_phys_idx = try s.start(
         try make_child(child_phys, wf_id, root, wt_phys, br_phys, .running),
     );
+    try s.send(.{ .report = .{ .run = c_phys_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = c_phys_idx, .end = .{ .done = "done" } } });
     const c_phys = s.actor.get(c_phys_idx);
     try testing.expectEqual(run_module.Cleanup.waiting, c_phys.cleanup);
@@ -1378,6 +1379,7 @@ test "workflow cleanup B6: cleans actor-ended child and refuses approved/NEEDS_Y
     const c_waits_idx = try s.start(
         try make_child(child_waits, wf_id, root, wt_waits, br_waits, .running),
     );
+    try s.send(.{ .report = .{ .run = c_waits_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = c_waits_idx, .end = .{ .done = "done" } } });
     try s.actor.get(c_waits_idx).set(
         gpa,
