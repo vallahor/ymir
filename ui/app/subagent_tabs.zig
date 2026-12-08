@@ -219,10 +219,10 @@ pub const Meta = struct {
             .started_ms = data.started_ms,
             .ended_ms = data.ended_ms,
         };
-        if (worker_activity.SubagentSpecialty.parse(data.role) == .review or
-            worker_activity.SubagentSpecialty.parse(data.agent) == .review or
-            data.of.len > 0)
-        {
+        const role_review = worker_activity.SubagentSpecialty.parse(data.role) == .review;
+        const agent_review = worker_activity.SubagentSpecialty.parse(data.agent) == .review;
+        const implicit_review = data.of.len > 0 and meta.role == .unknown and data.agent.len == 0;
+        if (role_review or agent_review or implicit_review) {
             if (meta.role == .unknown) meta.role = .worker;
             meta.specialty = .review;
         }
@@ -618,16 +618,137 @@ pub fn counts_as_need_you(entry: wire.SubagentInfo) bool {
     };
 }
 
-/// Where a listed worker goes: the need-you row, a slot, or nowhere.
-const Place = enum { need_you, live, ended, dismissed };
+/// Minimal roster node for cycle-safe dependent wait resolution.
+pub const DependentNode = struct {
+    id: []const u8,
+    of: []const u8 = "",
+    parent_id: []const u8 = "",
+    live: bool = false,
+    listed: bool = true,
+    role: worker_activity.SubagentRole = .unknown,
+    specialty: worker_activity.SubagentSpecialty = .unknown,
+};
 
-fn place_of(entry: wire.SubagentInfo, dismissed: *const Dismissals) Place {
+fn find_dependent_node(nodes: []const DependentNode, id: []const u8) ?u32 {
+    if (id.len == 0) return null;
+    for (nodes, 0..) |node, idx| {
+        if (std.mem.eql(u8, node.id, id)) return @intCast(idx);
+    }
+    return null;
+}
+
+/// Compute why each finished node in `nodes` stays in the sidebar tree for live listed
+/// dependents (`of` preferred over `parent_id`, matching `nest_reviews`), bounded and cycle-safe.
+pub fn dependent_waits(
+    nodes: []const DependentNode,
+    out: *[WORKERS_MAX]worker_activity.DependentWait,
+) void {
+    const n = @min(nodes.len, WORKERS_MAX);
+    @memset(out[0..n], .none);
+    var parent: [WORKERS_MAX]?u32 = @splat(null);
+    for (0..n) |i| {
+        const idx: u32 = @intCast(i);
+        var chosen: ?u32 = null;
+        if (find_dependent_node(nodes[0..n], nodes[i].of)) |p| {
+            if (p != idx) chosen = p;
+        }
+        if (chosen == null) {
+            if (find_dependent_node(nodes[0..n], nodes[i].parent_id)) |p| {
+                if (p != idx) chosen = p;
+            }
+        }
+        parent[i] = chosen;
+    }
+
+    for (0..n) |i| {
+        if (!nodes[i].live or !nodes[i].listed) continue;
+        var visited: [WORKERS_MAX]bool = @splat(false);
+        visited[i] = true;
+        var child: u32 = @intCast(i);
+        for (0..n) |_| {
+            const p = parent[child] orelse break;
+            if (visited[p]) break;
+            visited[p] = true;
+            if (!nodes[p].live) {
+                const is_review = (nodes[child].role == .reviewer or
+                    nodes[child].specialty == .review) and
+                    (nodes[child].of.len == 0 or std.mem.eql(u8, nodes[child].of, nodes[p].id));
+                const wait: worker_activity.DependentWait = if (is_review) .review else .dependent;
+                out[p] = out[p].merge(wait);
+            }
+            child = p;
+        }
+    }
+}
+
+fn wire_parent_index(list: []const wire.SubagentInfo, cur: usize) ?usize {
+    const entry = list[cur];
+    if (entry.of.len > 0) {
+        for (list, 0..) |cand, j| {
+            if (j != cur and std.mem.eql(u8, cand.session, entry.of)) return j;
+        }
+    }
+    if (entry.parent_id.len > 0) {
+        for (list, 0..) |cand, j| {
+            if (j != cur and std.mem.eql(u8, cand.session, entry.parent_id)) return j;
+        }
+    }
+    return null;
+}
+
+/// True when `list[target_idx]` is a finished ancestor (`of` or `parent_id`) of any live,
+/// non-dismissed entry in `list`, bounded by `WORKERS_MAX` hops and cycle-safe.
+fn wire_held_by_live(
+    list: []const wire.SubagentInfo,
+    target_idx: usize,
+    dismissed: *const Dismissals,
+) bool {
+    for (list, 0..) |entry, i| {
+        if (i == target_idx) continue;
+        if (counts_as_need_you(entry)) continue;
+        const state = std.meta.stringToEnum(State, entry.state) orelse .running;
+        if (!state.is_live()) continue;
+        if (dismissed.hidden(entry.session)) continue;
+        var visited: [WORKERS_MAX]usize = undefined;
+        visited[0] = i;
+        var vis_len: usize = 1;
+        var cur = i;
+        for (0..WORKERS_MAX) |_| {
+            const p = wire_parent_index(list, cur) orelse break;
+            if (p == target_idx) return true;
+            var seen = false;
+            for (visited[0..vis_len]) |v| {
+                if (v == p) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen or vis_len >= visited.len) break;
+            visited[vis_len] = p;
+            vis_len += 1;
+            cur = p;
+        }
+    }
+    return false;
+}
+
+/// Where a listed worker goes: the need-you row, a slot, or nowhere.
+const Place = enum { need_you, live, held, ended, dismissed };
+
+fn place_of(
+    list: []const wire.SubagentInfo,
+    index: usize,
+    dismissed: *const Dismissals,
+) Place {
+    const entry = list[index];
     if (counts_as_need_you(entry)) return .need_you;
     // An unknown state takes a live slot, where its update fails as an invalid worker.
     const state = std.meta.stringToEnum(State, entry.state) orelse return .live;
     return switch (state) {
         .queued, .running, .sleeping => .live,
-        .done, .failed, .cancelled, .died => if (dismissed.hidden(entry.session))
+        .done, .failed, .cancelled, .died => if (wire_held_by_live(list, index, dismissed))
+            .held
+        else if (dismissed.hidden(entry.session))
             .dismissed
         else
             .ended,
@@ -638,26 +759,35 @@ fn place_of(entry: wire.SubagentInfo, dismissed: *const Dismissals) Place {
 /// (server/src/subagent/info.zig LIVE_SQL: ORDER BY created, id), so each kind cuts its oldest.
 const Cut = struct {
     live: u32 = 0,
+    held: u32 = 0,
     ended: u32 = 0,
 
     fn more(cut: Cut) u32 {
-        return cut.live + cut.ended;
+        return cut.live + cut.held + cut.ended;
     }
 };
 
-/// Live workers take the `free` slots first; ended ones take only the slots left, newest
-/// first. A dismissed ended worker takes no slot and no count.
+/// Live workers take the `free` slots first, then finished workers held by live dependents,
+/// then ended ones newest first. A dismissed ended worker takes no slot and no count.
 fn cut_of(list: []const wire.SubagentInfo, free: u32, dismissed: *const Dismissals) Cut {
     var live: u32 = 0;
+    var held: u32 = 0;
     var ended: u32 = 0;
-    for (list) |entry| switch (place_of(entry, dismissed)) {
+    for (0..list.len) |index| switch (place_of(list, index, dismissed)) {
         .live => live += 1,
+        .held => held += 1,
         .ended => ended += 1,
         .need_you, .dismissed => {},
     };
     const live_cut = live -| free;
-    const ended_free = free - (live - live_cut);
-    return .{ .live = live_cut, .ended = ended -| ended_free };
+    const after_live = free - (live - live_cut);
+    const held_cut = held -| after_live;
+    const ended_free = after_live - (held - held_cut);
+    return .{
+        .live = live_cut,
+        .held = held_cut,
+        .ended = ended -| ended_free,
+    };
 }
 
 fn row_of(rows: []const wire.SubagentInfo, id: []const u8) ?wire.SubagentInfo {
@@ -693,6 +823,30 @@ pub const Background = struct {
     pub fn range(self: *const Background, owner: []const u8) Range {
         const index = self.owner_index(owner) orelse return .{};
         return self.ranges[index];
+    }
+
+    pub fn dependent_waits(
+        self: *const Background,
+        rows: Range,
+        dismissed: ?*const Dismissals,
+        out: *[WORKERS_MAX]worker_activity.DependentWait,
+    ) void {
+        const n = @min(rows.count, WORKERS_MAX);
+        var nodes: [WORKERS_MAX]DependentNode = undefined;
+        for (0..n) |offset| {
+            const idx = rows.start + @as(u32, @intCast(offset));
+            const id = self.ids[idx].get();
+            nodes[offset] = .{
+                .id = id,
+                .of = self.meta[idx].of.get(),
+                .parent_id = self.meta[idx].parent_id.get(),
+                .live = self.states[idx].is_live(),
+                .listed = if (dismissed) |d| !d.hidden(id) else true,
+                .role = self.meta[idx].role,
+                .specialty = self.meta[idx].specialty,
+            };
+        }
+        @import("subagent_tabs.zig").dependent_waits(nodes[0..n], out);
     }
 
     pub fn counts_of(self: *const Background, owner: []const u8) Counts {
@@ -797,10 +951,11 @@ pub const Background = struct {
         }
         const cut = cut_of(list, WORKERS_MAX - self.count, dismissed);
         var live_skipped: u32 = 0;
+        var held_skipped: u32 = 0;
         var ended_skipped: u32 = 0;
         var need_you_count: u32 = 0;
-        for (list) |entry| {
-            switch (place_of(entry, dismissed)) {
+        for (list, 0..) |entry, entry_idx| {
+            switch (place_of(list, entry_idx, dismissed)) {
                 .need_you => {
                     need_you_count += 1;
                     if (self.need_you_kept < WORKERS_MAX) {
@@ -812,6 +967,10 @@ pub const Background = struct {
                 .dismissed => continue,
                 .live => if (live_skipped < cut.live) {
                     live_skipped += 1;
+                    continue;
+                },
+                .held => if (held_skipped < cut.held) {
+                    held_skipped += 1;
                     continue;
                 },
                 .ended => if (ended_skipped < cut.ended) {
@@ -835,11 +994,12 @@ pub const Background = struct {
                 .ended_ms = entry.ended_ms,
                 .depth = @intCast(@min(@max(entry.depth, 0), 255)),
             };
-            // A reviewer role, agent, or `of` link maps to the review specialty.
-            if (worker_activity.SubagentSpecialty.parse(entry.role) == .review or
-                worker_activity.SubagentSpecialty.parse(entry.agent) == .review or
-                entry.of.len > 0)
-            {
+            // A reviewer role, agent, or legacy untyped `of` link maps to review specialty.
+            const role_review = worker_activity.SubagentSpecialty.parse(entry.role) == .review;
+            const agent_review = worker_activity.SubagentSpecialty.parse(entry.agent) == .review;
+            const implicit_review = entry.of.len > 0 and bg_meta.role == .unknown and
+                entry.agent.len == 0;
+            if (role_review or agent_review or implicit_review) {
                 if (bg_meta.role == .unknown) bg_meta.role = .worker;
                 bg_meta.specialty = .review;
             }
@@ -919,6 +1079,29 @@ pub const Tabs = struct {
     pub fn snapshot(self: *const Tabs, index: u32) worker_activity.Snapshot {
         std.debug.assert(index < self.count);
         return self.meta[index].snapshot(self.states[index]);
+    }
+
+    pub fn dependent_waits(
+        self: *const Tabs,
+        dismissed: ?*const Dismissals,
+        out: *[WORKERS_MAX]worker_activity.DependentWait,
+    ) void {
+        const n = @min(@as(usize, self.count), WORKERS_MAX);
+        var nodes: [WORKERS_MAX]DependentNode = undefined;
+        for (0..n) |i| {
+            const idx: u32 = @intCast(i);
+            const id = self.session_id(idx);
+            nodes[i] = .{
+                .id = id,
+                .of = self.meta[i].of.get(),
+                .parent_id = self.meta[i].parent_id.get(),
+                .live = self.states[i].is_live(),
+                .listed = if (dismissed) |d| !d.hidden(id) else true,
+                .role = self.meta[i].role,
+                .specialty = self.meta[i].specialty,
+            };
+        }
+        @import("subagent_tabs.zig").dependent_waits(nodes[0..n], out);
     }
 
     pub fn status(self: *const Tabs, index: u32) []const u8 {
@@ -1064,9 +1247,12 @@ pub const Tabs = struct {
 
     /// Oldest ended slot with no open tab and no pending cleanup, or null when none is free.
     fn evict_ended_slot(self: *const Tabs) ?u16 {
+        var waits: [WORKERS_MAX]worker_activity.DependentWait = undefined;
+        self.dependent_waits(null, &waits);
         for (0..self.count) |idx| {
             const i: u16 = @intCast(idx);
             if (self.states[i].is_live()) continue;
+            if (waits[i] != .none) continue;
             if (self.cleanup_at[i] != null) continue;
             if (self.find_tab(@fromBackingInt(i)) != null) continue;
             return i;
@@ -1199,10 +1385,11 @@ pub const Tabs = struct {
         self.need_you_kept = 0;
         self.past_kept = 0;
         var live_skipped: u32 = 0;
+        var held_skipped: u32 = 0;
         var ended_skipped: u32 = 0;
         var partial = cut.more() != 0;
-        for (list) |entry| {
-            const place = place_of(entry, dismissed);
+        for (list, 0..) |entry, entry_idx| {
+            const place = place_of(list, entry_idx, dismissed);
             if (place == .need_you) {
                 self.counts.need_you += 1;
                 if (self.need_you_kept < WORKERS_MAX) {
@@ -1224,6 +1411,10 @@ pub const Tabs = struct {
                 continue;
             }
             if (place == .dismissed) continue;
+            if (place == .held and held_skipped < cut.held) {
+                held_skipped += 1;
+                continue;
+            }
             if (place == .ended and ended_skipped < cut.ended) {
                 ended_skipped += 1;
                 continue;

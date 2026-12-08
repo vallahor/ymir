@@ -1074,10 +1074,34 @@ pub const App = struct {
         return app.side.background.ids[index].get();
     }
 
+    pub fn worker_dependent_wait(
+        app: *const App,
+        owner: u32,
+        index: u32,
+    ) worker_activity.DependentWait {
+        const dismissed: ?*const worker_tabs.Dismissals = if (app.view_index(
+            app.session_id(owner),
+        )) |view|
+            &app.views.items[view].dismissed
+        else
+            null;
+        var waits: [worker_tabs.WORKERS_MAX]worker_activity.DependentWait = undefined;
+        if (app.is_current(owner)) {
+            if (index >= app.worker_count()) return .none;
+            app.workers.dependent_waits(dismissed, &waits);
+            return waits[index];
+        }
+        const range = app.side.background.range(app.session_id(owner));
+        if (index < range.start or index >= range.start + range.count) return .none;
+        app.side.background.dependent_waits(range, dismissed, &waits);
+        return waits[index - range.start];
+    }
+
     pub fn worker_listed(app: *const App, owner: u32, index: u32) bool {
         const view = app.view_index(app.session_id(owner)) orelse return true;
         const id = app.worker_id(app.is_current(owner), index);
-        return !app.views.items[view].dismissed.hidden(id);
+        if (!app.views.items[view].dismissed.hidden(id)) return true;
+        return app.worker_dependent_wait(owner, index) != .none;
     }
 
     pub fn listed_worker_count(app: *const App, owner: u32) u32 {
@@ -1161,6 +1185,8 @@ pub const App = struct {
         }
         const delay = @as(u64, @intCast(app.workers_cleanup_s)) * 1000;
         const active_worker: ?u32 = if (app.workers.active) |t| app.workers.index_at(t) else null;
+        var waits: [worker_tabs.WORKERS_MAX]worker_activity.DependentWait = undefined;
+        app.workers.dependent_waits(list, &waits);
         for (0..app.worker_count()) |w_usize| {
             const worker: u32 = @intCast(w_usize);
             const state = app.workers.states[worker];
@@ -1169,12 +1195,13 @@ pub const App = struct {
             const ended = state.known_end() or failed_ended;
             const id = app.workers.session_id(worker);
             const on_screen = active_worker == worker;
+            const waiting_dependent = waits[worker] != .none;
             if (!ended or cleaning or list.hidden(id)) {
                 app.workers.cleanup_at[worker] = null;
                 app.workers.cleanup_plan[worker] = false;
                 continue;
             }
-            if (on_screen) {
+            if (on_screen or waiting_dependent) {
                 app.workers.cleanup_at[worker] = null;
                 continue;
             }
@@ -1215,11 +1242,18 @@ pub const App = struct {
             const owner = background.owners[o].get();
             if (app.current()) |open| if (std.mem.eql(u8, open, owner)) continue;
             const range = background.ranges[o];
+            const dismissed: ?*const worker_tabs.Dismissals = if (app.view_index(owner)) |v|
+                &app.views.items[v].dismissed
+            else
+                null;
+            var waits: [worker_tabs.WORKERS_MAX]worker_activity.DependentWait = undefined;
+            background.dependent_waits(range, dismissed, &waits);
             for (range.start..range.start + range.count) |i| {
                 const state = background.states[i];
                 const ended_ms = background.meta[i].ended_ms;
                 if (ended_ms == 0 or state == .running) continue;
                 if (!state.known_end() and state != .failed) continue;
+                if (waits[i - range.start] != .none) continue;
                 const left_ms = ended_ms +| delay_ms - app.wall_ms;
                 if (left_ms > 0) {
                     ctx.wake_at(ctx.now_ms +| @as(u64, @intCast(left_ms)), @src());

@@ -197,6 +197,27 @@ pub const HeldBy = enum(u8) {
 /// Closed set of cost accounting confidence states for worker stats.
 pub const CostKind = enum(u8) { unknown, reported, estimated };
 
+/// Closed set of reasons a finished subagent stays in the sidebar tree for live dependents.
+pub const DependentWait = enum(u8) {
+    none,
+    review,
+    dependent,
+
+    pub fn merge(a: DependentWait, b: DependentWait) DependentWait {
+        if (a == .review or b == .review) return .review;
+        if (a == .dependent or b == .dependent) return .dependent;
+        return .none;
+    }
+
+    pub fn caption(wait: DependentWait) []const u8 {
+        return switch (wait) {
+            .none => "",
+            .review => "Waiting for review",
+            .dependent => "Waiting on subagent",
+        };
+    }
+};
+
 /// Read-only view of worker metrics and lifecycle facts for status, activity, detail, and cards.
 pub const Snapshot = struct {
     kind: SubagentKind = .ymir,
@@ -207,6 +228,7 @@ pub const Snapshot = struct {
     activity: Activity = .unknown,
     reason: Reason = .none,
     cleanup: CleanupPhase = .none,
+    dependent_wait: DependentWait = .none,
     needs_you: bool = false,
     paused: bool = false,
     model: []const u8 = "",
@@ -280,6 +302,7 @@ pub fn worker_reason_text(reason: Reason) []const u8 {
 /// Name worker lifecycle and cleanup state.
 pub fn worker_state_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
     const base = snapshot.state.caption();
+    const dep_wait = if (!snapshot.state.is_live()) snapshot.dependent_wait else .none;
     if (snapshot.cleanup_active()) {
         return std.mem.print(buffer, "{s} · Cleaning up", .{base}) catch base;
     }
@@ -291,12 +314,32 @@ pub fn worker_state_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []co
                 .{base},
             ) catch base;
         }
+        if (dep_wait != .none) {
+            if (snapshot.is_failed()) {
+                return std.mem.print(
+                    buffer,
+                    "{s} · {s} · Cleanup pending",
+                    .{ base, dep_wait.caption() },
+                ) catch base;
+            }
+            return std.mem.print(
+                buffer,
+                "{s} · Cleanup pending",
+                .{dep_wait.caption()},
+            ) catch dep_wait.caption();
+        }
         return std.mem.print(buffer, "{s} · Cleanup pending", .{base}) catch base;
     }
     if (snapshot.paused) return "Paused (app quit)";
     if (snapshot.is_sleeping()) return "Waiting";
     if (snapshot.is_queued()) return "Queued";
     if (snapshot.needs_you) return "Awaiting cleanup";
+    if (dep_wait != .none) {
+        if (snapshot.is_failed()) {
+            return std.mem.print(buffer, "{s} · {s}", .{ base, dep_wait.caption() }) catch base;
+        }
+        return dep_wait.caption();
+    }
     return base;
 }
 
