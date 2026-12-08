@@ -104,9 +104,9 @@ pub const StartVerb = enum {
 
     fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
-            .task,    .name,     .model, .effort, .@"inline",
-            .lessons, .step,     .plan,  .brief,  .group,
-            .policy,  .metadata,
+            .task,    .name,     .model,    .effort, .@"inline",
+            .lessons, .step,     .plan,     .brief,  .group,
+            .policy,  .metadata, .strategy,
         });
         if (verb.takes_scope()) set.setUnion(.initMany(&.{ .scout, .scout_skip, .worktree }));
         if (verb.requires_accept()) set.insert(.accept);
@@ -160,11 +160,12 @@ const Field = enum {
     group,
     policy,
     metadata,
+    strategy,
 
     fn shape(field: Field) Shape {
         return switch (field) {
             .task, .name, .scout_skip, .of, .audience, .scope => .string,
-            .model, .effort, .lessons, .brief, .group, .goal, .specialist => .string,
+            .model, .effort, .lessons, .brief, .group, .goal, .specialist, .strategy => .string,
             .accept, .checks => .check_list,
             .scout => .scout_list,
             .@"inline", .worktree => .boolean,
@@ -184,7 +185,7 @@ const Field = enum {
             .scope => comptime names_of(Scope),
             .task, .name, .accept, .scout, .scout_skip, .of, .model => null,
             .@"inline", .worktree, .step, .plan, .brief => null,
-            .since, .goal, .checks, .specialist, .group, .policy, .metadata => null,
+            .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => null,
         };
     }
 
@@ -196,7 +197,7 @@ const Field = enum {
             .scope => std.meta.stringToEnum(Scope, text) != null,
             .task, .name, .accept, .scout, .scout_skip, .of, .model => true,
             .@"inline", .worktree, .step, .plan, .brief => true,
-            .since, .goal, .checks, .specialist, .group, .policy, .metadata => true,
+            .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => true,
         };
     }
 };

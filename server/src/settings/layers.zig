@@ -22,6 +22,7 @@ const backend_products = @import("../backend/products.zig");
 pub const BackendId = backend_products.ProductId;
 const sandbox_level = @import("../sandbox/level.zig");
 const Level = sandbox_level.Level;
+const strategy = @import("../subagent/strategy.zig");
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
@@ -150,6 +151,9 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
         .boolean => return tag == .true or tag == .false,
         .backends => return valid_backends(document),
         .verb_models => return valid_verb_models(document),
+        .strategies => return valid_strategies(document),
+        .strategy_skill => return valid_strategy_skill(document),
+        .subagent_routes => return valid_subagent_routes(document),
     }
 }
 
@@ -196,6 +200,53 @@ fn valid_allowed_models(document: *const Document, list: Index) bool {
         const item = document.element(list, @intCast(position));
         if (document.tag(item) != .string) return false;
         if (!is_model(document.string(item))) return false;
+    }
+    return true;
+}
+
+/// The most route entries per role in `subagent_routes`.
+pub const SUBAGENT_ROUTES_MAX: u32 = 16;
+
+/// The most bytes of a `strategy_skill` name.
+pub const STRATEGY_SKILL_BYTES_MAX: usize = 256;
+
+/// An object of `TaskKind` to a parsed `StrategyRef` string.
+fn valid_strategies(document: *const Document) bool {
+    if (document.tag(.root) != .object) return false;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        _ = strategy.TaskKind.parse(entry.name) catch return false;
+        if (document.tag(entry.value) != .string) return false;
+        _ = strategy.StrategyRef.parse(document.string(entry.value)) catch return false;
+    }
+    return true;
+}
+
+/// A non-empty skill name without leading/trailing whitespace or control bytes.
+fn valid_strategy_skill(document: *const Document) bool {
+    if (document.tag(.root) != .string) return false;
+    const name = document.string(.root);
+    if (name.len == 0 or name.len > STRATEGY_SKILL_BYTES_MAX) return false;
+    for (name) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+/// An object of `RouteRole` to a non-empty array of `provider/model@effort` strings.
+fn valid_subagent_routes(document: *const Document) bool {
+    if (document.tag(.root) != .object) return false;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        _ = strategy.RouteRole.parse(entry.name) catch return false;
+        if (document.tag(entry.value) != .array) return false;
+        const count = document.len(entry.value);
+        if (count == 0 or count > SUBAGENT_ROUTES_MAX) return false;
+        for (0..count) |index| {
+            const item = document.element(entry.value, @intCast(index));
+            if (document.tag(item) != .string) return false;
+            _ = strategy.RouteEntry.parse(document.string(item)) catch return false;
+        }
     }
     return true;
 }
@@ -966,6 +1017,84 @@ pub fn is_model_allowed_for_verb(spec: VerbModelSpec, requested_model: []const u
     return false;
 }
 
+/// Parses the `strategies` setting from a single layer (`.project` or `.session`).
+/// Returns an empty map if the layer is disallowed, unset, or holds an invalid value.
+pub fn strategies_of_layer(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    layer: Layer,
+) std.mem.Allocator.Error!strategy.KindMap {
+    var out = strategy.empty_kind_map();
+    const setting = table.find(@tagName(table.Key.strategies)).?;
+    if (!setting.layers.contains(layer)) return out;
+    const raw = stack.get(layer).get(@tagName(table.Key.strategies)) orelse return out;
+    var document = Document.parse(arena, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return out,
+    };
+    defer document.deinit(arena);
+    if (!valid_strategies(&document)) return out;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        const kind = strategy.TaskKind.parse(entry.name) catch unreachable;
+        const parsed = strategy.StrategyRef.parse(document.string(entry.value)) catch unreachable;
+        const owned: strategy.StrategyRef = switch (parsed) {
+            .baked => |b| .{ .baked = b },
+            .named => |n| .{ .named = try arena.dupe(u8, n) },
+            .file => |p| .{ .file = try arena.dupe(u8, p) },
+        };
+        out.set(kind, owned);
+    }
+    return out;
+}
+
+/// Reads the `strategy_skill` setting from a single layer (`.project` or `.session`).
+/// Returns null if the layer is disallowed, unset, or holds an invalid value.
+pub fn strategy_skill_of_layer(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    layer: Layer,
+) std.mem.Allocator.Error!?[]const u8 {
+    const setting = table.find(@tagName(table.Key.strategy_skill)).?;
+    if (!setting.layers.contains(layer)) return null;
+    const raw = stack.get(layer).get(@tagName(table.Key.strategy_skill)) orelse return null;
+    var document = Document.parse(arena, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer document.deinit(arena);
+    if (!valid_strategy_skill(&document)) return null;
+    return try arena.dupe(u8, document.string(.root));
+}
+
+/// Reads the merged `subagent_routes` list for `role` across allowed layers (session over project).
+pub fn subagent_routes_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    role: strategy.RouteRole,
+) std.mem.Allocator.Error![]const strategy.RouteEntry {
+    const merged = try merge(arena, stack, @tagName(table.Key.subagent_routes));
+    const text = merged.value orelse return &.{};
+    var document = Document.parse(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable, // merge gives only valid values
+    };
+    defer document.deinit(arena);
+    const list = document.find(.root, @tagName(role)) orelse return &.{};
+    const count = document.len(list);
+    assert(count > 0 and count <= SUBAGENT_ROUTES_MAX);
+    const entries = try arena.alloc(strategy.RouteEntry, count);
+    for (entries, 0..) |*slot, index| {
+        const raw = document.string(document.element(list, @intCast(index)));
+        const parsed = strategy.RouteEntry.parse(raw) catch unreachable;
+        slot.* = .{
+            .model = try arena.dupe(u8, parsed.model),
+            .effort = parsed.effort,
+        };
+    }
+    return entries;
+}
+
 /// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views
 /// into `stack`.
 pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!RiskReview {
@@ -1492,7 +1621,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
         .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
-        .verb_models => null,
+        .verb_models, .strategies, .strategy_skill, .subagent_routes => null,
     };
 }
 

@@ -7292,8 +7292,17 @@ fn api_layer(layer: table.Layer) protocol.SettingLayer {
 /// those keys (`secrets`, `checks`, `gate`, `claim_policy`, `share_policy`) take objects.
 fn api_type(kind: table.Kind) protocol.SettingType {
     return switch (kind) {
-        .choice, .model, .file => .string,
-        .object, .tools_models, .policy, .test_parsers, .any, .backends, .verb_models => .object,
+        .choice, .model, .file, .strategy_skill => .string,
+        .object,
+        .tools_models,
+        .policy,
+        .test_parsers,
+        .any,
+        .backends,
+        .verb_models,
+        .strategies,
+        .subagent_routes,
+        => .object,
         .paths, .grants, .languages, .hosts => .array,
         .positive_integer, .unsigned_integer => .integer,
         .boolean => .boolean,
@@ -8032,14 +8041,28 @@ fn settings_write(
         }
         if (check == .ok) continue;
         if (check == .bad_value) {
-            // The value as JSON, as in src/runner/settings.odin:250-251.
             const value = pair.value orelse "null";
-            const is_mode = if (table.key_of(pair.key)) |key| key == .mode else false;
-            const mode_text = "unknown security mode {s} (read-only, ask, auto or full)";
-            return runner.reply_kind(message.id, .invalid_params, if (is_mode)
-                try arena.print(mode_text, .{value})
-            else
-                try arena.print("{s}: not a valid value: {s}", .{ pair.key, value }));
+            if (table.key_of(pair.key)) |key| switch (key) {
+                .mode => return runner.reply_kind(
+                    message.id,
+                    .invalid_params,
+                    try arena.print(
+                        "unknown security mode {s} (read-only, ask, auto or full)",
+                        .{value},
+                    ),
+                ),
+                .strategies, .subagent_routes => {
+                    var refusal: std.Io.Writer.Allocating = .init(arena);
+                    try layers.write_refusal(&refusal.writer, layer, pair.key, check);
+                    return runner.reply_kind(message.id, .invalid_params, refusal.written());
+                },
+                else => {},
+            };
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                try arena.print("{s}: not a valid value: {s}", .{ pair.key, value }),
+            );
         }
         if (check == .scope) {
             // src/runner/settings.odin:248.
@@ -8845,19 +8868,56 @@ fn store_settings(
     };
     for (pairs) |pair| {
         switch (table.key_of(pair.key) orelse continue) {
-            .roots_file => {},
+            .roots_file => {
+                const text = pair.value orelse continue;
+                const file = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err|
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => continue,
+                    };
+                if (!try runner.policy.allows_roots_file(arena, file)) return .{ .refused = .{
+                    .kind = .forbidden,
+                    .text = agent_module.PolicySink.ROOTS_FILE_REFUSAL,
+                } };
+            },
+            .strategy_skill => {
+                const text = pair.value orelse continue;
+                const skill_name = std.json.parseFromSliceLeaky(
+                    []const u8,
+                    arena,
+                    text,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                const work = if (runner.untrusted_root == null) runner.work else "";
+                const discovered = skills_module.list(
+                    arena,
+                    runner.io,
+                    work,
+                    runner.home,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CatalogFull => return .{ .refused = .{
+                        .kind = .internal,
+                        .text = "strategy_skill: skill catalog is full",
+                    } },
+                };
+                var found = false;
+                for (discovered) |info| {
+                    if (std.mem.eql(u8, info.name, skill_name)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return .{ .refused = .{
+                    .kind = .invalid_params,
+                    .text = try arena.print("strategy_skill: unknown skill \"{s}\"", .{skill_name}),
+                } };
+            },
             else => continue,
         }
-        const text = pair.value orelse continue;
-        const file = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err|
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-        if (!try runner.policy.allows_roots_file(arena, file)) return .{ .refused = .{
-            .kind = .forbidden,
-            .text = agent_module.PolicySink.ROOTS_FILE_REFUSAL,
-        } };
     }
     switch (try files.write_checked(
         arena,

@@ -37,6 +37,7 @@ pub const info = @import("info.zig");
 pub const typed_wait_harness = @import("typed_wait_harness.zig");
 pub const input_check = @import("input_check.zig");
 pub const end_checks = @import("end_checks.zig");
+pub const strategy = @import("strategy.zig");
 
 test {
     _ = subagent;
@@ -84,4 +85,6 @@ test {
     _ = retention;
     _ = @import("branch_ledger_test.zig");
     _ = @import("created_paths_test.zig");
+    _ = strategy;
+    _ = @import("strategy_test.zig");
 }

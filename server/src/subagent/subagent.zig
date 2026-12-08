@@ -10,6 +10,7 @@ const result_module = @import("result.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const link = @import("link.zig");
 const input_check = @import("input_check.zig");
+pub const strategy = @import("strategy.zig");
 
 const Tool = catalog_module.Tool;
 pub const Role = run_module.Role;
@@ -138,6 +139,8 @@ pub const Decoded = union(enum) {
     ok: struct {
         role: SubagentRole,
         specialist: []const u8,
+        /// Optional explicit `strategy=` parsed at the decode edge.
+        strategy_ref: ?strategy.StrategyRef = null,
         /// Normalized JSON arguments ready for `Coordinator.start_with_options`.
         payload_json: []const u8,
     },
@@ -536,7 +539,20 @@ pub fn decode_start_with_options(
         specialist_name = trimmed;
     }
 
-    // 6. Build normalized payload for Coordinator.start_with_options.
+    // 6. Parse optional explicit `strategy=` at the decode edge.
+    var parsed_strategy: ?strategy.StrategyRef = null;
+    if (obj.get("strategy")) |strat_val| {
+        if (strat_val != .null) {
+            parsed_strategy = strategy.StrategyRef.parse(strat_val.string) catch {
+                return .{
+                    .refused = "subagent: strategy must be a non-empty name or file:<path>",
+                };
+            };
+        }
+        _ = obj.swapRemove("strategy");
+    }
+
+    // 7. Build normalized payload for Coordinator.start_with_options.
     _ = obj.swapRemove("inline");
     _ = obj.swapRemove("specialist");
     if (resolved_kind) |k| {
@@ -550,6 +566,7 @@ pub fn decode_start_with_options(
     return .{ .ok = .{
         .role = sub_role,
         .specialist = specialist_name,
+        .strategy_ref = parsed_strategy,
         .payload_json = payload_json,
     } };
 }

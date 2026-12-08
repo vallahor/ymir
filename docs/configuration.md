@@ -142,4 +142,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `backends` | an object of backend id ("claude-code", "antigravity") to {path, max_children} | none | global, project local | Agent backend overrides by backend id (claude-code, antigravity): path overrides the discovered executable (absolute path or starting with ~/), and max_children sets the concurrent child limit (positive integer). No setting adds argv. |
 | `retention_days` | an integer of 1 or more | `30` | global, project local | Days to keep stored bundles of rejected or superseded branches before automatic pruning. |
 | `handoff_on_resume` | true or false | `false` | global, project shared, project local, session | Append the deterministic handoff packet after the resume note when resuming a worker run. |
+| `strategies` | an object of task kind (code, fix, review, investigate, design, docs, integrate, eval, summarize) to a strategy reference | none | project local, session | Strategy reference per task kind, overriding the baked default. A layer replaces the object of the layers below whole. |
+| `strategy_skill` | a non-empty skill name string | none | project local, session | Skill name consulted when a task kind has no entry in strategies. |
+| `subagent_routes` | an object of route role (exec, think, urgent) to a non-empty array of "provider/model@effort" strings (no Sonnet models) | none | project local, session | Ordered "provider/model@effort" routes per subagent role (exec, think, urgent); Sonnet model ids are refused. |
 <!-- end of settings table -->

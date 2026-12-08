@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Mode = @import("../policy/layers.zig").Mode;
 const sandbox_level = @import("../sandbox/level.zig");
+const strategy = @import("../subagent/strategy.zig");
 
 /// The settings layers, lowest first: a later layer overrides an earlier one.
 pub const Layer = enum(u8) {
@@ -68,6 +69,12 @@ pub const Kind = enum {
     backends,
     /// An object of start verb (or `default`) to `{model, effort, allowed}`.
     verb_models,
+    /// An object of task kind to a strategy reference string.
+    strategies,
+    /// A non-empty skill name consulted when no strategy mapping matches.
+    strategy_skill,
+    /// An object of route role to a non-empty array of `provider/model@effort` strings.
+    subagent_routes,
 };
 
 pub const Setting = struct {
@@ -108,6 +115,11 @@ pub const Setting = struct {
             .boolean => "true or false",
             .backends => "an object of backend id (\"claude-code\", \"antigravity\") to {path, max_children}",
             .verb_models => "an object of start verb or \"default\" to {model, effort, allowed}",
+            .strategies => "an object of task kind (" ++ strategy.TaskKind.NAMES ++
+                ") to a strategy reference",
+            .strategy_skill => "a non-empty skill name string",
+            .subagent_routes => "an object of route role (" ++ strategy.RouteRole.NAMES ++
+                ") to a non-empty array of \"provider/model@effort\" strings (no Sonnet models)",
         };
     }
 };
@@ -289,6 +301,9 @@ pub const Key = enum(u8) {
     backends,
     retention_days,
     handoff_on_resume,
+    strategies,
+    strategy_skill,
+    subagent_routes,
 };
 
 pub const KeepAwake = enum { when_working, never };
@@ -635,6 +650,23 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "Append the deterministic handoff packet after the resume note when " ++
                 "resuming a worker run.",
+        },
+        .strategies = .{
+            .kind = .strategies,
+            .layers = PROJECT_AND_SESSION,
+            .effect = "Strategy reference per task kind, overriding the baked default. A layer " ++
+                "replaces the object of the layers below whole.",
+        },
+        .strategy_skill = .{
+            .kind = .strategy_skill,
+            .layers = PROJECT_AND_SESSION,
+            .effect = "Skill name consulted when a task kind has no entry in strategies.",
+        },
+        .subagent_routes = .{
+            .kind = .subagent_routes,
+            .layers = PROJECT_AND_SESSION,
+            .effect = "Ordered \"provider/model@effort\" routes per subagent role (exec, " ++
+                "think, urgent); Sonnet model ids are refused.",
         },
     });
     for (std.enums.values(Key)) |key| keys.getPtr(key).name = @tagName(key);
