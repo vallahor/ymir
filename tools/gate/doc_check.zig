@@ -26,13 +26,13 @@ const common = @import("common.zig");
 const primitives = @import("primitives.zig");
 const Io = std.Io;
 
-const Doc = struct {
+pub const Doc = struct {
     path: []const u8,
     headings: []const []const u8,
 };
 
 /// The docs and the headings of their outline. Each phase adds its docs here.
-const DOCS = [_]Doc{
+pub const DOCS = [_]Doc{
     .{
         .path = "docs/scripts.md",
         .headings = &.{
@@ -212,12 +212,12 @@ const SCRATCH = ".zig-cache/doc_check";
 /// The most lines of one doc.
 const LINES_MAX = 1_000_000;
 /// Root AGENTS.md loads on every agent turn; keep it a concise pointer index.
-const AGENTS_MD_PATH = "AGENTS.md";
+pub const AGENTS_MD_PATH = "AGENTS.md";
 const AGENTS_MD_MAX_LINES: usize = 55;
 
-const PluginLanguage = enum { c, json };
+pub const PluginLanguage = enum { c, json };
 
-const PLUGIN_FILES = std.enums.EnumArray(PluginLanguage, []const u8).init(.{
+pub const PLUGIN_FILES = std.enums.EnumArray(PluginLanguage, []const u8).init(.{
     .c = "examples/plugins/hello_c/plugin.c",
     .json = "examples/plugins/hello_c/plugin.json",
 });
@@ -698,7 +698,7 @@ fn trim_end_spaces(l: []const u8) []const u8 {
 }
 
 /// A line that starts with spaces and "```".
-fn is_fence(l: []const u8) bool {
+pub fn is_fence(l: []const u8) bool {
     return std.mem.startsWith(u8, after_spaces(l), "```");
 }
 
@@ -747,7 +747,7 @@ fn slug(arena: std.mem.Allocator, h: []const u8) ![]u8 {
 }
 
 /// A target that starts with a URL scheme ("https:", "mailto:").
-fn is_url(target: []const u8) bool {
+pub fn is_url(target: []const u8) bool {
     if (target.len == 0 or !std.ascii.isAlphabetic(target[0])) return false;
     var i: usize = 1;
     while (i < target.len) : (i += 1) {
@@ -764,12 +764,12 @@ fn has_word(text: []const u8, name: []const u8) bool {
 }
 
 /// The index of the "`" that closes a code span opened at i, or null.
-fn code_span_end(l: []const u8, i: usize) ?usize {
+pub fn code_span_end(l: []const u8, i: usize) ?usize {
     if (l[i] != '`' or i + 1 >= l.len or l[i + 1] == '`') return null;
     return std.mem.findScalarPos(u8, l, i + 1, '`');
 }
 
-const Pointer = struct {
+pub const Pointer = struct {
     file: []const u8,
     symbol: []const u8,
 };
@@ -782,7 +782,7 @@ fn path_byte(c: u8) bool {
 /// "/" and "-", FILE of the same without "/", EXT of letters, SYMBOL of letters, digits and "_".
 /// Where the token splits in more than one way, the longest DIR, then the longest FILE, then the
 /// longest EXT wins, so "a/b.zig2" is the file "a/b.zig" and the symbol "2".
-fn match_pointer(token: []const u8) ?Pointer {
+pub fn match_pointer(token: []const u8) ?Pointer {
     var dir_max: usize = 0;
     while (dir_max < token.len and (path_byte(token[dir_max]) or token[dir_max] == '/')) {
         dir_max += 1;

@@ -2,7 +2,7 @@
 //!
 //!   verify_table               every area
 //!   verify_table BASE          the areas that `git diff BASE...HEAD` touches
-//!   verify_table --json [BASE] one JSON object with areas, filters, contracts and review
+//!   verify_table --json [BASE] one JSON object with areas, filters, contracts, steps and review
 //!
 //! Each row comes from the tree, so it cannot go stale: the test steps are what
 //! tools/test_impact.zig selects for the area's folder, and the filters are the name prefixes of
@@ -13,9 +13,14 @@
 const std = @import("std");
 const impact = @import("test_impact.zig");
 const text_detect = @import("text_detect.zig");
+const doc_check = @import("gate/doc_check.zig");
+const gate_common = @import("gate/common.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+pub const DOC_CHECK_STEP = "zig build doc_check";
+const DOCS_FOLDER = "docs";
 
 const Contract = enum { model_request, codemode_script };
 const Contracts = std.EnumSet(Contract);
@@ -150,6 +155,7 @@ const Scan = struct {
 pub const AreaTable = struct {
     scans: [AREAS.len]Scan,
     found: Contracts,
+    doc_cited: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 const Format = enum { text, json };
@@ -177,6 +183,7 @@ pub const JsonPlan = struct {
     contracts: []const []const u8,
     review: ReviewSummary,
     extra_filters: []const ExtraFilter = &.{},
+    steps: []const []const u8 = &.{},
 };
 
 const Flag = enum { @"--json" };
@@ -213,11 +220,11 @@ pub fn classify_paths(
     };
 }
 
-fn classify_nul_names(arena: Allocator, names: []const u8) !ReviewSummary {
+fn split_nul_names(arena: Allocator, names: []const u8) Allocator.Error![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, names, 0);
     while (it.next()) |name| try paths.append(arena, name);
-    return classify_paths(arena, paths.items);
+    return paths.items;
 }
 
 fn parse_args(args: []const []const u8) ?Options {
@@ -286,6 +293,7 @@ fn build_json_plan(
     areas: []const JsonArea,
     review: ReviewSummary,
     extra_filters: []const ExtraFilter,
+    steps: []const []const u8,
 ) Allocator.Error!JsonPlan {
     var all_filters: std.ArrayList([]const u8) = .empty;
     var seen_filters: std.StringHashMapUnmanaged(void) = .empty;
@@ -305,6 +313,7 @@ fn build_json_plan(
         .contracts = all_contracts.items,
         .review = review,
         .extra_filters = extra_filters,
+        .steps = steps,
     };
 }
 
@@ -315,8 +324,9 @@ fn write_json(
     areas: []const JsonArea,
     review: ReviewSummary,
     extra_filters: []const ExtraFilter,
+    steps: []const []const u8,
 ) !void {
-    const payload = try build_json_plan(arena, base, areas, review, extra_filters);
+    const payload = try build_json_plan(arena, base, areas, review, extra_filters, steps);
     const encoded = try std.json.Stringify.valueAlloc(
         arena,
         payload,
@@ -373,6 +383,263 @@ fn touches_paths(paths: []const []const u8, folder: []const u8) bool {
         if (path_in_folder(path, folder)) return true;
     }
     return false;
+}
+
+/// Resolves `rel` against repo-relative `base_dir`, normalizing `.` and `..` segments.
+/// Returns null if the path escapes the repository root or resolves to empty.
+fn normalize_rel_path(
+    arena: Allocator,
+    base_dir: []const u8,
+    rel: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (rel.len == 0 or rel[0] == '/') return null;
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (base_dir.len > 0 and !(base_dir.len == 1 and base_dir[0] == '.')) {
+        var base_it = std.mem.splitScalar(u8, base_dir, '/');
+        while (base_it.next()) |seg| {
+            if (seg.len == 0 or (seg.len == 1 and seg[0] == '.')) continue;
+            if (seg.len == 2 and seg[0] == '.' and seg[1] == '.') {
+                if (parts.items.len == 0) return null;
+                _ = parts.pop();
+                continue;
+            }
+            try parts.append(arena, seg);
+        }
+    }
+    var rel_it = std.mem.splitScalar(u8, rel, '/');
+    while (rel_it.next()) |seg| {
+        if (seg.len == 0 or (seg.len == 1 and seg[0] == '.')) continue;
+        if (seg.len == 2 and seg[0] == '.' and seg[1] == '.') {
+            if (parts.items.len == 0) return null;
+            _ = parts.pop();
+            continue;
+        }
+        try parts.append(arena, seg);
+    }
+    if (parts.items.len == 0) return null;
+    return try std.mem.join(arena, "/", parts.items);
+}
+
+fn record_cited_path(
+    arena: Allocator,
+    cited: *std.StringHashMapUnmanaged(void),
+    base_dir: []const u8,
+    raw: []const u8,
+) Allocator.Error!void {
+    const normalized = try normalize_rel_path(arena, base_dir, raw) orelse return;
+    const gop = try cited.getOrPut(arena, normalized);
+    if (!gop.found_existing) gop.key_ptr.* = normalized;
+}
+
+fn top_level_exists(
+    arena: Allocator,
+    io: Io,
+    root_dir: Io.Dir,
+    cache: *std.StringHashMapUnmanaged(bool),
+    segment: []const u8,
+) Allocator.Error!bool {
+    const gop = try cache.getOrPut(arena, segment);
+    if (gop.found_existing) return gop.value_ptr.*;
+    gop.key_ptr.* = try arena.dupe(u8, segment);
+    const present = gate_common.exists(io, root_dir, segment);
+    gop.value_ptr.* = present;
+    return present;
+}
+
+/// Extracts repo-relative file paths cited by a doc via links, code pointers, and cited tests,
+/// matching the rules of `tools/gate/doc_check.zig`.
+fn collect_doc_cited_from_text(
+    arena: Allocator,
+    io: Io,
+    root_dir: Io.Dir,
+    top_cache: *std.StringHashMapUnmanaged(bool),
+    doc_path: []const u8,
+    text: []const u8,
+    cited: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    const doc_dir = gate_common.dir_name(doc_path);
+    var inside_fence = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (doc_check.is_fence(line)) {
+            inside_fence = !inside_fence;
+            continue;
+        }
+        if (inside_fence) continue;
+
+        // Markdown links: ](TARGET)
+        var i: usize = 0;
+        while (i + 1 < line.len) {
+            if (line[i] == ']' and line[i + 1] == '(') {
+                var j = i + 2;
+                while (j < line.len and line[j] != ')' and !gate_common.is_space(line[j])) {
+                    j += 1;
+                }
+                if (j > i + 2 and j < line.len and line[j] == ')') {
+                    const target = line[i + 2 .. j];
+                    if (!doc_check.is_url(target)) {
+                        const hash = std.mem.findScalar(u8, target, '#');
+                        const file = if (hash) |h| target[0..h] else target;
+                        if (file.len > 0) try record_cited_path(arena, cited, doc_dir, file);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        // Code pointers (`DIR/FILE.EXT[:SYMBOL]`) and cited tests (`FILE.zig` "NAME").
+        i = 0;
+        while (i < line.len) {
+            if (doc_check.code_span_end(line, i)) |end| {
+                const token = line[i + 1 .. end];
+                if (doc_check.match_pointer(token)) |pointer| {
+                    const slash = std.mem.findScalar(u8, pointer.file, '/').?;
+                    if (slash > 0 and try top_level_exists(
+                        arena,
+                        io,
+                        root_dir,
+                        top_cache,
+                        pointer.file[0..slash],
+                    )) {
+                        try record_cited_path(arena, cited, ".", pointer.file);
+                    }
+                }
+                var j = end + 1;
+                while (j < line.len and gate_common.is_space(line[j])) j += 1;
+                if (j > end + 1 and j < line.len and line[j] == '"') {
+                    const name_start = j + 1;
+                    if (std.mem.findScalarPos(u8, line, name_start, '"')) |close| {
+                        if (close > name_start and std.mem.endsWith(u8, token, ".zig")) {
+                            try record_cited_path(arena, cited, ".", token);
+                        }
+                    }
+                }
+                i = end + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Scans all docs in `doc_check.DOCS` under `root_dir` and collects cited repo-relative paths.
+fn scan_doc_cited_in(
+    arena: Allocator,
+    io: Io,
+    gpa: Allocator,
+    root_dir: Io.Dir,
+) !std.StringHashMapUnmanaged(void) {
+    var cited: std.StringHashMapUnmanaged(void) = .empty;
+    var top_cache: std.StringHashMapUnmanaged(bool) = .empty;
+    for (doc_check.DOCS) |d| {
+        const source = root_dir.readFileAlloc(
+            io,
+            d.path,
+            gpa,
+            .limited(SOURCE_BYTES_MAX),
+        ) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer gpa.free(source);
+        try collect_doc_cited_from_text(
+            arena,
+            io,
+            root_dir,
+            &top_cache,
+            d.path,
+            source,
+            &cited,
+        );
+    }
+    return cited;
+}
+
+/// True when touching `path` requires running `zig build doc_check`.
+pub fn path_triggers_doc_check(
+    path: []const u8,
+    doc_cited: *const std.StringHashMapUnmanaged(void),
+) bool {
+    if (path_in_folder(path, DOCS_FOLDER)) return true;
+    if (std.mem.eql(u8, path, doc_check.AGENTS_MD_PATH)) return true;
+    for (doc_check.DOCS) |d| {
+        if (std.mem.eql(u8, path, d.path)) return true;
+    }
+    for (std.enums.values(doc_check.PluginLanguage)) |lang| {
+        if (std.mem.eql(u8, path, doc_check.PLUGIN_FILES.get(lang))) return true;
+    }
+    return doc_cited.contains(path);
+}
+
+/// True when any changed path triggers `zig build doc_check`.
+pub fn needs_doc_check(
+    paths: []const []const u8,
+    doc_cited: *const std.StringHashMapUnmanaged(void),
+) bool {
+    for (paths) |path| {
+        if (path_triggers_doc_check(path, doc_cited)) return true;
+    }
+    return false;
+}
+
+/// Builds the ordered list of `zig build ...` steps for a set of changed paths.
+pub fn steps_for_paths(
+    arena: Allocator,
+    paths: []const []const u8,
+    doc_cited: *const std.StringHashMapUnmanaged(void),
+) Allocator.Error![]const []const u8 {
+    var roots: impact.Roots = .empty;
+    for (paths) |path| roots.setUnion(impact.path_roots(path));
+    var steps: std.ArrayList([]const u8) = .empty;
+    var it = roots.iterator();
+    while (it.next()) |root| {
+        try steps.append(arena, try arena.print("zig build test_{t}", .{root}));
+    }
+    if (needs_doc_check(paths, doc_cited)) {
+        try steps.append(arena, DOC_CHECK_STEP);
+    }
+    return steps.items;
+}
+
+fn all_steps(arena: Allocator) Allocator.Error![]const []const u8 {
+    var roots: impact.Roots = .empty;
+    for (AREAS) |area| {
+        const folder_slash = try arena.print("{s}/", .{area.folder});
+        roots.setUnion(impact.path_roots(folder_slash));
+    }
+    var steps: std.ArrayList([]const u8) = .empty;
+    var it = roots.iterator();
+    while (it.next()) |root| {
+        try steps.append(arena, try arena.print("zig build test_{t}", .{root}));
+    }
+    try steps.append(arena, DOC_CHECK_STEP);
+    return steps.items;
+}
+
+fn write_docs_area_text(out: *Io.Writer) Io.Writer.Error!void {
+    try out.writeAll("## docs: docs/, AGENTS.md, cited files\n");
+    try out.print("steps:     {s};\n\n", .{DOC_CHECK_STEP});
+}
+
+fn write_lane_text(
+    out: *Io.Writer,
+    base: []const u8,
+    steps: []const []const u8,
+    extra_filters: []const ExtraFilter,
+    review: ReviewSummary,
+) Io.Writer.Error!void {
+    try out.print("## lane {s}...HEAD\nsteps:    ", .{base});
+    for (steps) |step| try out.print(" {s};", .{step});
+    try out.print("\nor:        zig build test_impact -Dbase={s}\n", .{base});
+    for (extra_filters) |extra| {
+        try out.print("extra:     -Dfilter=\"{s}\" ({s})\n", .{
+            extra.filter, extra.reason,
+        });
+    }
+    try write_review_text(out, review);
 }
 
 fn scan_area_in(
@@ -447,6 +714,7 @@ pub fn scan_table(
             true,
         );
     }
+    table.doc_cited = try scan_doc_cited_in(arena, io, gpa, root);
     return table;
 }
 
@@ -464,7 +732,8 @@ pub fn plan_for_paths(
         try areas.append(arena, try make_json_area(arena, area, table.scans[idx]));
     }
     const review = try classify_paths(arena, paths);
-    return build_json_plan(arena, base, areas.items, review, extra_filters);
+    const steps = try steps_for_paths(arena, paths, &table.doc_cited);
+    return build_json_plan(arena, base, areas.items, review, extra_filters, steps);
 }
 
 fn write_area(init: std.process.Init, out: *Io.Writer, area: Area, scan: Scan) !void {
@@ -531,10 +800,19 @@ fn run(init: std.process.Init) !u8 {
     };
     const names: ?[]u8 = if (opts.base) |ref| try changed_names(init, ref) else null;
     defer if (names) |list| init.gpa.free(list);
-    const review: ReviewSummary = if (names) |list|
-        try classify_nul_names(arena, list)
+    const paths: ?[]const []const u8 = if (names) |list|
+        try split_nul_names(arena, list)
+    else
+        null;
+    const review: ReviewSummary = if (paths) |list|
+        try classify_paths(arena, list)
     else
         .{ .required = false, .reasons = &.{} };
+    const doc_cited = try scan_doc_cited_in(arena, init.io, init.gpa, Io.Dir.cwd());
+    const steps = if (paths) |list|
+        try steps_for_paths(arena, list, &doc_cited)
+    else
+        try all_steps(arena);
     const extra_filters: []const ExtraFilter = if (opts.base) |ref|
         try text_detect.detect_extra_filters(arena, init.gpa, init.io, null, ref)
     else
@@ -554,25 +832,17 @@ fn run(init: std.process.Init) !u8 {
             &found,
             false,
         );
-        if (names) |list| if (!touches(list, area.folder)) continue;
+        if (paths) |list| if (!touches_paths(list, area.folder)) continue;
         switch (opts.format) {
             .text => try write_area(init, out, area, scan),
             .json => try json_areas.append(arena, try make_json_area(arena, area, scan)),
         }
     }
     if (opts.format == .text) {
-        if (names) |list| {
-            const roots = try impact.from_diff(list);
-            try out.print("## lane {s}...HEAD\nsteps:    ", .{opts.base.?});
-            var it = roots.iterator();
-            while (it.next()) |root| try out.print(" zig build test_{t};", .{root});
-            try out.print("\nor:        zig build test_impact -Dbase={s}\n", .{opts.base.?});
-            for (extra_filters) |extra| {
-                try out.print("extra:     -Dfilter=\"{s}\" ({s})\n", .{
-                    extra.filter, extra.reason,
-                });
-            }
-            try write_review_text(out, review);
+        if (opts.base) |ref| {
+            try write_lane_text(out, ref, steps, extra_filters, review);
+        } else {
+            try write_docs_area_text(out);
         }
     }
     var failed = false;
@@ -589,7 +859,7 @@ fn run(init: std.process.Init) !u8 {
         failed = true;
     }
     if (opts.format == .json and !failed) {
-        try write_json(arena, out, opts.base, json_areas.items, review, extra_filters);
+        try write_json(arena, out, opts.base, json_areas.items, review, extra_filters, steps);
     }
     try out.flush();
     return @intFromBool(failed);
@@ -687,7 +957,7 @@ test "verify table: --json output prints areas, deduplicated filters, contracts 
     };
     const review = try classify_paths(arena, &.{"server/src/policy/rules.zig"});
     var out_buf: Io.Writer.Allocating = .init(arena);
-    try write_json(arena, &out_buf.writer, "main", &areas, review, &.{});
+    try write_json(arena, &out_buf.writer, "main", &areas, review, &.{}, &.{});
     const line = std.mem.trimEnd(u8, out_buf.written(), "\n");
     try std.testing.expect(std.mem.findScalar(u8, line, '\n') == null);
 
@@ -887,7 +1157,15 @@ test "verify table: --json includes extra_filters and merges them into filters" 
     }};
     var out_buf: Io.Writer.Allocating = .init(arena);
     const clean_review: ReviewSummary = .{ .required = false, .reasons = &.{} };
-    try write_json(arena, &out_buf.writer, "main", &areas, clean_review, &extras);
+    try write_json(
+        arena,
+        &out_buf.writer,
+        "main",
+        &areas,
+        clean_review,
+        &extras,
+        &.{"zig build test_server"},
+    );
     const line = std.mem.trimEnd(u8, out_buf.written(), "\n");
     const parsed = try std.json.parseFromSliceLeaky(JsonPlan, arena, line, .{});
     try std.testing.expectEqual(@as(usize, 2), parsed.filters.len);
@@ -897,4 +1175,160 @@ test "verify table: --json includes extra_filters and merges them into filters" 
         "prints the field list of WORKER_SCHEMA",
         parsed.extra_filters[0].reason,
     );
+    try std.testing.expectEqual(@as(usize, 1), parsed.steps.len);
+    try std.testing.expectEqualStrings("zig build test_server", parsed.steps[0]);
+}
+
+fn contains_step(steps: []const []const u8, needle: []const u8) bool {
+    for (steps) |step| {
+        if (std.mem.eql(u8, step, needle)) return true;
+    }
+    return false;
+}
+
+test "verify table: doc_check triggers for docs/, AGENTS.md, cited files and not unrelated code" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "doc_repo" });
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ repo, "docs", "architecture" }));
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ repo, "server", "src", "policy" }));
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ repo, "tools" }));
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ repo, "sdk", "plugin" }));
+
+    // Fixture doc citing a code pointer, a cited test, a relative link, a fenced block, and a
+    // placeholder path whose root folder does not exist in the repo.
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ repo, "docs", "plugins.md" }),
+        .data =
+        \\# Plugins
+        \\See `sdk/plugin/ymir_plugin.h` and `server/src/policy/gate.zig:check`.
+        \\Test: `server/src/policy/gate_test.zig` "policy gate: allow"
+        \\Link: [root tool](../tools/linked_helper.zig#L1) and [ext](https://example.com)
+        \\Placeholder: `DIR/settings.json`
+        \\```zig
+        \\// fenced `tools/fenced_only.zig` should not count as a citation
+        \\```
+        \\
+        ,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ repo, "tools", "unrelated.zig" }),
+        .data = "const std = @import(\"std\");\n",
+    });
+
+    const table = try scan_table(arena, io, gpa, repo);
+    const clean_review: ReviewSummary = .{ .required = false, .reasons = &.{} };
+
+    // 1. Diff touching docs/... (including docs/architecture/primitives.zon) triggers doc_check.
+    const docs_plan = try plan_for_paths(
+        arena,
+        &table,
+        "main",
+        &.{"docs/architecture/primitives.zon"},
+        &.{},
+    );
+    try std.testing.expect(contains_step(docs_plan.steps, DOC_CHECK_STEP));
+
+    const docs_md_plan = try plan_for_paths(arena, &table, "main", &.{"docs/plugins.md"}, &.{});
+    try std.testing.expect(contains_step(docs_md_plan.steps, DOC_CHECK_STEP));
+
+    // 2. Diff touching AGENTS.md triggers doc_check.
+    const agents_plan = try plan_for_paths(arena, &table, "main", &.{"AGENTS.md"}, &.{});
+    try std.testing.expect(contains_step(agents_plan.steps, DOC_CHECK_STEP));
+
+    // Root doc in doc_check.DOCS (README.md) and plugin example file also trigger doc_check.
+    const readme_plan = try plan_for_paths(arena, &table, "main", &.{"README.md"}, &.{});
+    try std.testing.expect(contains_step(readme_plan.steps, DOC_CHECK_STEP));
+    const plugin_plan = try plan_for_paths(
+        arena,
+        &table,
+        "main",
+        &.{"examples/plugins/hello_c/plugin.c"},
+        &.{},
+    );
+    try std.testing.expect(contains_step(plugin_plan.steps, DOC_CHECK_STEP));
+
+    // 3. Diff touching files cited by a checked doc triggers doc_check (pointer, test, link).
+    for ([_][]const u8{
+        "sdk/plugin/ymir_plugin.h",
+        "server/src/policy/gate.zig",
+        "server/src/policy/gate_test.zig",
+        "tools/linked_helper.zig",
+    }) |cited_path| {
+        const plan = try plan_for_paths(arena, &table, "main", &.{cited_path}, &.{});
+        try std.testing.expect(contains_step(plan.steps, DOC_CHECK_STEP));
+    }
+
+    // 4. Unrelated code files (and fenced-only / placeholder paths) do NOT trigger doc_check.
+    for ([_][]const u8{
+        "tools/unrelated.zig",
+        "tools/fenced_only.zig",
+        "DIR/settings.json",
+        "server/src/policy/uncited.zig",
+    }) |uncited_path| {
+        const plan = try plan_for_paths(arena, &table, "main", &.{uncited_path}, &.{});
+        try std.testing.expect(!contains_step(plan.steps, DOC_CHECK_STEP));
+    }
+
+    // Verify both --json and text output carry zig build doc_check when triggered, and omit it
+    // when not triggered.
+    var json_yes: Io.Writer.Allocating = .init(arena);
+    try write_json(
+        arena,
+        &json_yes.writer,
+        "main",
+        docs_md_plan.areas,
+        clean_review,
+        &.{},
+        docs_md_plan.steps,
+    );
+    const parsed_yes = try std.json.parseFromSliceLeaky(
+        JsonPlan,
+        arena,
+        std.mem.trimEnd(u8, json_yes.written(), "\n"),
+        .{},
+    );
+    try std.testing.expect(contains_step(parsed_yes.steps, DOC_CHECK_STEP));
+
+    var text_yes: Io.Writer.Allocating = .init(arena);
+    try write_lane_text(&text_yes.writer, "main", docs_md_plan.steps, &.{}, clean_review);
+    try std.testing.expect(std.mem.find(u8, text_yes.written(), "zig build doc_check;") != null);
+
+    const unrelated_plan = try plan_for_paths(
+        arena,
+        &table,
+        "main",
+        &.{"tools/unrelated.zig"},
+        &.{},
+    );
+    var json_no: Io.Writer.Allocating = .init(arena);
+    try write_json(
+        arena,
+        &json_no.writer,
+        "main",
+        unrelated_plan.areas,
+        clean_review,
+        &.{},
+        unrelated_plan.steps,
+    );
+    const parsed_no = try std.json.parseFromSliceLeaky(
+        JsonPlan,
+        arena,
+        std.mem.trimEnd(u8, json_no.written(), "\n"),
+        .{},
+    );
+    try std.testing.expect(!contains_step(parsed_no.steps, DOC_CHECK_STEP));
+    try std.testing.expect(contains_step(parsed_no.steps, "zig build test_tools"));
+
+    var text_no: Io.Writer.Allocating = .init(arena);
+    try write_lane_text(&text_no.writer, "main", unrelated_plan.steps, &.{}, clean_review);
+    try std.testing.expect(std.mem.find(u8, text_no.written(), "zig build doc_check") == null);
+    try std.testing.expect(std.mem.find(u8, text_no.written(), "zig build test_tools;") != null);
 }
