@@ -122,7 +122,6 @@
     .{ .path = "server/src/runner/provider_check.zig", .forbidden_word = 10 },
     .{ .path = "server/src/runner/runner.zig", .forbidden_word = 17 },
     .{ .path = "server/src/runner/runner_test.zig", .forbidden_word = 57 },
-    .{ .path = "server/src/runner/session_catalog.zig", .forbidden_word = 16 },
     .{ .path = "server/src/runner/session_catalog_test.zig", .forbidden_word = 60 },
     .{ .path = "server/src/sandbox/level.zig", .forbidden_word = 6 },
     .{ .path = "server/src/sandbox/profile.zig", .forbidden_word = 1 },
