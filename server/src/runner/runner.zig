@@ -329,6 +329,11 @@ summary_limit_caches: [SUMMARY_LIMIT_CACHES_MAX]ProviderLimitCache = @splat(.{})
 ymir_db: ?sqlite.Db = null,
 pricer: prices.Pricer = .none,
 price_source: ?prices.Source = null,
+/// Wall ms of the last throttled live subagent tree-cost check (0: never).
+subagent_cost_checked_ms: i64 = 0,
+/// Last published `tree_cost.total` and `tree_cost.subagents` (-1: never published).
+last_published_tree_total: f64 = -1,
+last_published_tree_subagents: f64 = -1,
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
@@ -366,6 +371,8 @@ const ID_BYTES = 48;
 const USER_CLIENT = "local";
 /// The oracle checks read project.db at most this often.
 pub const ORACLE_CHECK_MS: i64 = 1000;
+/// Live subagent tree-cost checks read `usage_ledger` at most this often when subagents run.
+pub const SUBAGENT_COST_CHECK_MS: i64 = 5_000;
 /// The most calls one oracle turn takes.
 const ORACLE_CALLS_MAX = 32;
 /// `sup:<session>`: the mail recipient of a session.
@@ -2048,8 +2055,16 @@ fn publish_busy(runner: *Runner) !void {
 }
 
 fn publish_stats(runner: *Runner) !void {
-    const current = runner.stats();
+    try runner.publish_stats_of(runner.stats());
+}
+
+fn publish_stats_of(runner: *Runner, current: protocol.SessionStats) !void {
     if (current.tree_cost == null and current.context_tokens == null) return;
+    if (current.tree_cost) |tc| {
+        runner.last_published_tree_total = tc.total;
+        runner.last_published_tree_subagents = tc.subagents;
+        runner.subagent_cost_checked_ms = runner.clock.wall_ms();
+    }
     _ = try runner.publish(
         .@"stats.updated",
         runner.turn_or_null(),
@@ -2063,6 +2078,33 @@ fn publish_stats(runner: *Runner) !void {
         },
         null,
     );
+}
+
+/// Pushes `stats.updated` at most once per `SUBAGENT_COST_CHECK_MS` while active subagents
+/// run and `tree_cost.total` or `tree_cost.subagents` changed in `usage_ledger`.
+fn has_active_subagents(runner: *const Runner) bool {
+    var statement = runner.project_db.prepare(
+        "SELECT 1 FROM run WHERE supervisor = ?1 " ++
+            "AND state IN ('queued', 'running', 'sleeping') LIMIT 1",
+    ) catch return false;
+    defer statement.finalize();
+    statement.bind_text(1, runner.session_id) catch return false;
+    return statement.step() catch false;
+}
+
+pub fn subagent_cost_poll(runner: *Runner) !void {
+    if (runner.worker or runner.oracle_source.len > 0) return;
+    if (runner.ymir_db == null) return;
+    const now = runner.clock.wall_ms();
+    if (runner.subagent_cost_checked_ms != 0 and
+        now - runner.subagent_cost_checked_ms < SUBAGENT_COST_CHECK_MS) return;
+    runner.subagent_cost_checked_ms = now;
+    if (!runner.has_active_subagents()) return;
+    const current = runner.stats();
+    const tc = current.tree_cost orelse return;
+    if (tc.total == runner.last_published_tree_total and
+        tc.subagents == runner.last_published_tree_subagents) return;
+    try runner.publish_stats_of(current);
 }
 
 fn publish_agent_item(
@@ -6702,9 +6744,6 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         "--output-indicator-context= ",
     };
     std.debug.assert(std.mem.eql(u8, fixed[GIT_SAFE_ARGS - 1], "diff.external="));
-    var args: [fixed.len + 3][]const u8 = undefined;
-    @memcpy(args[0..fixed.len], &fixed);
-    var len: usize = fixed.len;
     if (against) |base| {
         if (base.len == 0 or base.len > 255 or base[0] == '-' or
             std.mem.find(u8, base, "..") != null)
@@ -6718,11 +6757,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
                 "expected a commit or ref name",
             );
         }
-        args[len] = base;
-        len += 1;
     }
-    args[len..][0..2].* = .{ "--", params.path orelse "." };
-    len += 2;
     var ls_args: [GIT_SAFE_ARGS + 6][]const u8 = undefined;
     @memcpy(ls_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
     ls_args[GIT_SAFE_ARGS..].* = .{
@@ -6733,6 +6768,118 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     // Both Git commands only read. Give the listing its own arena while the diff runs.
     var list_memory: std.heap.ArenaAllocator = .init(runner.gpa);
     defer list_memory.deinit();
+    if (params.stats_only) {
+        var numstat_args: [GIT_SAFE_ARGS + 9][]const u8 = undefined;
+        @memcpy(numstat_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
+        numstat_args[GIT_SAFE_ARGS..][0..6].* = .{
+            if (against == null) "diff-files" else "diff-index",
+            "--numstat",
+            "-z",
+            "--relative",
+            "-M",
+            "--ignore-submodules=all",
+        };
+        var numstat_len: usize = GIT_SAFE_ARGS + 6;
+        if (against) |base| {
+            numstat_args[numstat_len] = base;
+            numstat_len += 1;
+        }
+        numstat_args[numstat_len..][0..2].* = .{ "--", params.path orelse "." };
+        numstat_len += 2;
+        var listing = runner.io.async(
+            run_diff_git,
+            .{ list_memory.allocator(), runner.io, &ls_args },
+        );
+        const tracked = run_diff_bounded(
+            arena,
+            runner.io,
+            numstat_args[0..numstat_len],
+            DIFF_BYTES_MAX,
+        );
+        const use_list = if (tracked) |tracked_out| tracked_out.term.success() else |_| false;
+        const list_result = if (use_list) listing.await(runner.io) else listing.cancel(runner.io);
+        const out = tracked catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Timeout => return runner.reply_kind(
+                message.id,
+                .internal,
+                "Git diff timed out.",
+            ),
+            else => return runner.reply_kind(message.id, .internal, "Git diff failed."),
+        };
+        if (!out.term.success()) {
+            if (try diff_has_no_git(runner.io, arena, target_dir)) return runner.reply_unsupported(
+                message.id,
+                "git-worktree",
+                "Not a git repository",
+            );
+            return runner.reply_kind(
+                message.id,
+                .not_found,
+                "The working tree or comparison revision is unavailable.",
+            );
+        }
+        var tracked_stats: std.ArrayList(protocol.VcsDiffOmitted) = .empty;
+        try diff_meta.parse_numstat_z(
+            arena,
+            out.stdout,
+            &.{},
+            &tracked_stats,
+            DIFF_OMITTED_MAX,
+        );
+        var stat_files: std.ArrayList(protocol.VcsDiffFile) = .empty;
+        try stat_files.ensureTotalCapacity(arena, tracked_stats.items.len);
+        for (tracked_stats.items) |entry| {
+            stat_files.appendAssumeCapacity(.{
+                .path = entry.path,
+                .old_path = entry.old_path,
+                .status = if (entry.old_path != null) .renamed else .modified,
+                .is_test = entry.is_test,
+                .added = entry.added,
+                .deleted = entry.removed,
+            });
+        }
+        var truncated = out.truncated;
+        const listed = list_result catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (listed) |names| if (names.term.success()) {
+            if (try append_untracked_stats(
+                runner.io,
+                arena,
+                target_dir,
+                names.stdout,
+                &stat_files,
+                DIFF_OMITTED_MAX,
+            )) truncated = true;
+        };
+        try runner.reply(message.id, protocol.VcsDiffResult{
+            .diff = "",
+            .files = stat_files.items,
+            .truncated = truncated,
+            .worktree = worktree_out,
+            .base = base_out,
+            .shared = shared,
+        });
+        if (sink) |trace| trace.put(.{
+            .phase = .diff,
+            .action = trace.current,
+            .start_ns = start,
+            .elapsed_ns = runner.clock.monotonic_ns() - start,
+            .id = trace.request,
+        });
+        return;
+    }
+    var args: [fixed.len + 3][]const u8 = undefined;
+    @memcpy(args[0..fixed.len], &fixed);
+    var len: usize = fixed.len;
+    if (against) |base| {
+        args[len] = base;
+        len += 1;
+    }
+    args[len..][0..2].* = .{ "--", params.path orelse "." };
+    len += 2;
     var listing = runner.io.async(run_diff_git, .{ list_memory.allocator(), runner.io, &ls_args });
     const tracked = run_diff_patch(arena, runner.io, args[0..len], DIFF_BYTES_MAX);
     const use_list = if (tracked) |patch| patch.term.success() else |_| false;
@@ -6847,6 +6994,75 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         .elapsed_ns = runner.clock.monotonic_ns() - start,
         .id = trace.request,
     });
+}
+
+/// Counts lines of readable untracked text files for `vcs/diff` with `stats_only = true`,
+/// matching `untracked.append_patches` limits and filters without building unified patches.
+fn append_untracked_stats(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    dir: []const u8,
+    names: []const u8,
+    out_files: *std.ArrayList(protocol.VcsDiffFile),
+    files_max: usize,
+) std.mem.Allocator.Error!bool {
+    const binary_probe: usize = 8 * 1024;
+    var inspected: u32 = 0;
+    var truncated = false;
+    var parts = std.mem.splitScalar(u8, names, 0);
+    var scratch: []u8 = &.{};
+    const cwd = std.Io.Dir.cwd();
+    while (parts.next()) |name| {
+        if (name.len == 0) continue;
+        var quoted = false;
+        for (name) |c| {
+            if (c < 0x20 or c == 0x7f or c == '"' or c == '\\') {
+                quoted = true;
+                break;
+            }
+        }
+        if (quoted) continue;
+        if (inspected == untracked.FILES_MAX) return truncated;
+        inspected += 1;
+        const full = try std.fs.path.join(arena, &.{ dir, name });
+        const kind = cwd.statFile(io, full, .{ .follow_symlinks = false }) catch continue;
+        if (kind.kind != .file or kind.size > untracked.FILE_BYTES_MAX) continue;
+        const file = cwd.openFile(io, full, .{ .follow_symlinks = false }) catch continue;
+        defer file.close(io);
+        const stat = file.stat(io) catch continue;
+        if (stat.kind != .file or stat.size > untracked.FILE_BYTES_MAX) continue;
+        const size: usize = @intCast(stat.size);
+        if (size > scratch.len) {
+            scratch = try arena.alloc(u8, size);
+        }
+        const data = scratch[0..size];
+        const read = file.readPositionalAll(io, data, 0) catch continue;
+        if (read != size) continue;
+        const probe = data[0..@min(data.len, binary_probe)];
+        if (std.mem.findScalar(u8, probe, 0) != null) continue;
+        if (out_files.items.len >= files_max) {
+            truncated = true;
+            break;
+        }
+        const added: i64 = if (data.len == 0) 0 else blk: {
+            const body = if (data[data.len - 1] == '\n') data[0 .. data.len - 1] else data;
+            break :blk @intCast(std.mem.countScalar(u8, body, '\n') + 1);
+        };
+        const path = try arena.dupe(u8, name);
+        if (!std.unicode.utf8ValidateSlice(path)) {
+            for (path) |*byte| {
+                if (byte.* >= 0x80) byte.* = '?';
+            }
+        }
+        try out_files.append(arena, .{
+            .path = path,
+            .status = .added,
+            .is_test = diff_meta.is_test_file(path),
+            .added = added,
+            .deleted = 0,
+        });
+    }
+    return truncated;
 }
 
 /// Keep valid sections byte-for-byte. For an unreadable section send its headers and

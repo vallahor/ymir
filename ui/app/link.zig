@@ -1518,6 +1518,7 @@ pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkErr
             const result = client.call(arena, .@"vcs/diff", .{
                 .session = session,
                 .worker = candidate.id,
+                .stats_only = true,
             }) catch |failure| switch (failure) {
                 error.Closed, error.NotConnected => |lost| return lost,
                 else => break :read .failed,

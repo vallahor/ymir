@@ -1198,6 +1198,175 @@ pub const DbPricer = struct {
     }
 };
 
+/// Per-query rate cache over a `Pricer`. When `inner` is backed by a `DbPricer`, each distinct
+/// `(provider, model, rate_model)` tuple hits SQLite at most once; other pricers pass through.
+pub const CachedPricer = struct {
+    inner: Pricer,
+    db_pricer: ?*DbPricer = null,
+    cache_arena: ?std.heap.ArenaAllocator = null,
+    row_arena: ?std.heap.ArenaAllocator = null,
+    entries: EntryMap = .empty,
+    hits: u64 = 0,
+    misses: u64 = 0,
+
+    const CacheKey = struct {
+        provider: []const u8,
+        model: []const u8,
+        rate_model: []const u8,
+
+        const Context = struct {
+            pub fn hash(_: Context, key: CacheKey) u64 {
+                var h = std.hash.Wyhash.init(0);
+                h.update(std.mem.asBytes(&key.provider.len));
+                h.update(key.provider);
+                h.update(std.mem.asBytes(&key.model.len));
+                h.update(key.model);
+                h.update(std.mem.asBytes(&key.rate_model.len));
+                h.update(key.rate_model);
+                return h.final();
+            }
+
+            pub fn eql(_: Context, a: CacheKey, b: CacheKey) bool {
+                return std.mem.eql(u8, a.provider, b.provider) and
+                    std.mem.eql(u8, a.model, b.model) and
+                    std.mem.eql(u8, a.rate_model, b.rate_model);
+            }
+        };
+    };
+
+    const EntryMap = std.HashMapUnmanaged(
+        CacheKey,
+        ?[]const u8,
+        CacheKey.Context,
+        std.hash_map.default_max_load_percentage,
+    );
+
+    pub fn init(inner: Pricer) CachedPricer {
+        if (inner.breakdown_fn == &DbPricer.breakdown and inner.context != null) {
+            const db_pricer: *DbPricer = @ptrCast(@alignCast(inner.context.?));
+            return .{
+                .inner = inner,
+                .db_pricer = db_pricer,
+                .cache_arena = .init(db_pricer.gpa),
+                .row_arena = .init(db_pricer.gpa),
+            };
+        }
+        return .{ .inner = inner };
+    }
+
+    pub fn deinit(self: *CachedPricer) void {
+        if (self.db_pricer) |db_pricer| {
+            self.entries.deinit(db_pricer.gpa);
+            if (self.row_arena) |*arena| arena.deinit();
+            if (self.cache_arena) |*arena| arena.deinit();
+        }
+        self.* = undefined;
+    }
+
+    pub fn pricer(self: *CachedPricer) Pricer {
+        return .{
+            .context = self,
+            .cost_fn = cost_cb,
+            .breakdown_fn = breakdown_cb,
+        };
+    }
+
+    fn lookup_snapshot(
+        self: *CachedPricer,
+        db_pricer: *DbPricer,
+        provider: []const u8,
+        model: []const u8,
+        rate_model: ?[]const u8,
+    ) ?[]const u8 {
+        const rate_key = rate_model orelse "";
+        const key: CacheKey = .{
+            .provider = provider,
+            .model = model,
+            .rate_model = rate_key,
+        };
+        if (self.entries.get(key)) |cached| {
+            self.hits += 1;
+            return cached;
+        }
+        self.misses += 1;
+        _ = self.row_arena.?.reset(.retain_capacity);
+        const found = DbPricer.lookup(
+            db_pricer.db,
+            self.row_arena.?.allocator(),
+            provider,
+            model,
+            if (rate_key.len > 0) rate_key else null,
+        );
+        const cache_alloc = self.cache_arena.?.allocator();
+        const snap: ?[]const u8 = if (found) |price|
+            cache_alloc.dupe(u8, price.snapshot) catch return null
+        else
+            null;
+        const owned_key: CacheKey = .{
+            .provider = cache_alloc.dupe(u8, key.provider) catch return snap,
+            .model = cache_alloc.dupe(u8, key.model) catch return snap,
+            .rate_model = if (key.rate_model.len > 0)
+                cache_alloc.dupe(u8, key.rate_model) catch return snap
+            else
+                "",
+        };
+        self.entries.put(db_pricer.gpa, owned_key, snap) catch |err| switch (err) {
+            error.OutOfMemory => {},
+        };
+        return snap;
+    }
+
+    pub fn cost(
+        self: *CachedPricer,
+        provider: []const u8,
+        model: []const u8,
+        tokens: Tokens,
+    ) ?f64 {
+        const db_pricer = self.db_pricer orelse return self.inner.cost(provider, model, tokens);
+        const snap = self.lookup_snapshot(db_pricer, provider, model, null) orelse return null;
+        _ = self.row_arena.?.reset(.retain_capacity);
+        return cost_of(self.row_arena.?.allocator(), snap, tokens) catch |err| switch (err) {
+            error.OutOfMemory => null,
+        };
+    }
+
+    pub fn breakdown(
+        self: *CachedPricer,
+        provider: []const u8,
+        model: []const u8,
+        input: UsageInput,
+    ) CostBreakdown {
+        const db_pricer = self.db_pricer orelse
+            return self.inner.breakdown(provider, model, input);
+        const snap = self.lookup_snapshot(db_pricer, provider, model, input.rate_model) orelse
+            return fallback_breakdown(valid_reported(input.reported_cost_usd));
+        _ = self.row_arena.?.reset(.retain_capacity);
+        return breakdown_of(self.row_arena.?.allocator(), snap, input) catch |err| switch (err) {
+            error.OutOfMemory => fallback_breakdown(valid_reported(input.reported_cost_usd)),
+        };
+    }
+
+    fn cost_cb(
+        context: ?*anyopaque,
+        provider: []const u8,
+        model: []const u8,
+        tokens: Tokens,
+    ) ?f64 {
+        const self: *CachedPricer = @ptrCast(@alignCast(context.?));
+        return self.cost(provider, model, tokens);
+    }
+
+    fn breakdown_cb(
+        context: ?*anyopaque,
+        provider: []const u8,
+        model: []const u8,
+        input: UsageInput,
+    ) CostBreakdown {
+        const self: *CachedPricer = @ptrCast(@alignCast(context.?));
+        return self.breakdown(provider, model, input);
+    }
+};
+
 /// The USD cost of `tokens` at `snapshot`, or null when the snapshot is malformed or a used
 /// token class has no rate. The tier is chosen by the prompt size (input and cache tokens).
 /// One-hour cache writes take `cache_write_1h`, the other cache writes `cache_write`.

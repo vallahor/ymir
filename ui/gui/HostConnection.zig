@@ -18,6 +18,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const POLL_MS = 25;
+const SUBAGENT_DIFF_POLL_MIN_MS: u64 = 250;
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_MAX_MS = 2000;
 /// One deadline for the whole attach: the handshake and replay, then the activation's reads.
@@ -57,6 +58,7 @@ attached_once: bool = false,
 restarting: bool = false,
 retry_at_ms: u64 = 0,
 backoff_ms: u32 = BACKOFF_FIRST_MS,
+subagent_diff_next_ms: u64 = 0,
 server_build: [64]u8 = undefined,
 server_build_len: u8 = 0,
 server_pid: i64 = 0,
@@ -160,8 +162,13 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
                 return connection.lost(app, now);
             if (link.perform(app, &connection.client, arena, connection.project)) |_| {
                 if (app.open_details != null) return;
-                link.poll_subagent_diffs(app, &connection.client, arena) catch
-                    connection.lost(app, now);
+                if (app.workers.count == 0 or now >= connection.subagent_diff_next_ms) {
+                    link.poll_subagent_diffs(app, &connection.client, arena) catch
+                        connection.lost(app, now);
+                    if (app.workers.count > 0) {
+                        connection.subagent_diff_next_ms = now + SUBAGENT_DIFF_POLL_MIN_MS;
+                    }
+                }
             } else |_| connection.lost(app, now);
             connection.follow_folder(app);
         } else {

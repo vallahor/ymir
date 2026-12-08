@@ -10257,3 +10257,272 @@ test "user request S2 A7: ymir-made user rows are not captured as said" {
     try testing.expectEqual(backlog.Kind.said, items[0].kind);
     try testing.expectEqualStrings("only real user text", items[0].text);
 }
+
+test "runner: vcs/diff stats_only returns exact counts without patches or highlights" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "Test" });
+    try fixture.tmp.dir.createDirPath(testing.io, "src");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/app.zig", .data = "a\nb\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/del.zig", .data = "x\ny\nz\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/bin.dat",
+        .data = "\x00\x01\x02",
+    });
+    try run_git(arena, fixture.root, &.{ "add", "." });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+
+    // Worker worktree with tracked edit + untracked text/test/binary files.
+    const wt_dir = try std.fs.path.join(
+        arena,
+        &.{ fixture.root, ".ymir", "local", "worktrees", "yw_stats1" },
+    );
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/local/worktrees");
+    try run_git(arena, fixture.root, &.{ "worktree", "add", "-q", "-b", "ws1", wt_dir });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ wt_dir, "src", "app.zig" }),
+        .data = "a\nb2\nc\nd\n",
+    });
+    try std.Io.Dir.cwd().deleteFile(
+        testing.io,
+        try std.fs.path.join(arena, &.{ wt_dir, "src", "del.zig" }),
+    );
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ wt_dir, "src", "bin.dat" }),
+        .data = "\x00\xff\xfe\xfd",
+    });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ wt_dir, "src", "new.zig" }),
+        .data = "l1\nl2\n",
+    });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ wt_dir, "src", "new_test.zig" }),
+        .data = "t1\nt2\nt3\n",
+    });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ wt_dir, "src", "untracked_bin.dat" }),
+        .data = "abc\x00def",
+    });
+
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+
+    const run_module = @import("../subagent/run.zig");
+    const workers_db = @import("../subagent/db.zig");
+    const r_own: run_module.Run = .{
+        .id = "yw_stats1",
+        .name = "ws1",
+        .task = "edit",
+        .worktree = true,
+        .wt_path = wt_dir,
+        .wt_base = "HEAD",
+        .state = .running,
+        .created_ms = T0,
+    };
+    try workers_db.run_put(runner.project_db, testing.allocator, &r_own, "s_1", null);
+    const gone_wt = try std.fs.path.join(
+        arena,
+        &.{ fixture.root, ".ymir", "local", "worktrees", "yw_stats_gone" },
+    );
+    const r_gone: run_module.Run = .{
+        .id = "yw_stats_gone",
+        .name = "gone",
+        .task = "edit",
+        .worktree = true,
+        .wt_path = gone_wt,
+        .wt_base = "HEAD",
+        .state = .done,
+        .created_ms = T0,
+    };
+    try workers_db.run_put(runner.project_db, testing.allocator, &r_gone, "s_1", null);
+
+    const Reply = struct { result: protocol.VcsDiffResult };
+    const full_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_stats1\"}}",
+    );
+    defer testing.allocator.free(full_raw);
+    const full = (try codec.decode(Reply, arena, full_raw, null)).result;
+
+    const stats_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_stats1\",\"stats_only\":true}}",
+    );
+    defer testing.allocator.free(stats_raw);
+    const stats_res = (try codec.decode(Reply, arena, stats_raw, null)).result;
+
+    try testing.expect(full.diff.len > 0);
+    try testing.expectEqualStrings("", stats_res.diff);
+    try testing.expectEqual(full.shared, stats_res.shared);
+    try testing.expectEqual(full.removed, stats_res.removed);
+    try testing.expectEqualStrings(wt_dir, stats_res.worktree.?);
+
+    const Totals = struct { add: i64 = 0, del: i64 = 0, test_add: i64 = 0, test_del: i64 = 0 };
+    const sum_files = struct {
+        fn of(list: []const protocol.VcsDiffFile) Totals {
+            var t: Totals = .{};
+            for (list) |f| {
+                t.add += f.added;
+                t.del += f.deleted;
+                if (f.is_test) {
+                    t.test_add += f.added;
+                    t.test_del += f.deleted;
+                }
+            }
+            return t;
+        }
+    }.of;
+    for (stats_res.files) |f| {
+        try testing.expectEqual(@as(usize, 0), f.spans.len);
+        try testing.expect(!std.mem.eql(u8, f.path, "src/untracked_bin.dat"));
+    }
+    try testing.expectEqual(sum_files(full.files), sum_files(stats_res.files));
+    try testing.expectEqual(
+        Totals{ .add = 8, .del = 4, .test_add = 3, .test_del = 0 },
+        sum_files(stats_res.files),
+    );
+
+    // Removed worktree returns removed=true identically under stats_only.
+    const gone_raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_stats_gone\",\"stats_only\":true}}",
+    );
+    defer testing.allocator.free(gone_raw);
+    const gone = (try codec.decode(Reply, arena, gone_raw, null)).result;
+    try testing.expect(gone.removed);
+    try testing.expectEqualStrings("", gone.diff);
+}
+
+test "runner: session_tree_cost subagent_cost_poll pushes throttled stats.updated" {
+    const ymir_db = @import("../store/ymir_db.zig");
+    const prices = @import("../spend/prices.zig");
+    const ledger = @import("../spend/usage_ledger.zig");
+    const run_module = @import("../subagent/run.zig");
+    const workers_db = @import("../subagent/db.zig");
+
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.ymir_db = db;
+    opts.pricer = db_pricer.pricer();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+    defer runner.close();
+
+    // Active subagent run belonging to main session s_1.
+    var sub: run_module.Run = .{
+        .id = "yw_cost1",
+        .name = "worker-cost",
+        .task = "work",
+        .state = .running,
+        .created_ms = T0,
+    };
+    try workers_db.run_put(runner.project_db, testing.allocator, &sub, "s_1", null);
+
+    // Record subagent turn 1 -> first poll emits stats.updated.
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = T0 + 100,
+        .session_id = "yw_cost1",
+        .root_session_id = "s_1",
+        .run_id = "yw_cost1",
+        .provider = "anthropic",
+        .model = "claude",
+        .model_calls = 1,
+        .tokens = .{ .input = 1000, .output = 200 },
+        .reported_cost_usd = 0.25,
+        .dedupe_key = "sub-poll-1",
+    }));
+    try runner.subagent_cost_poll();
+    const first = try fixture.take();
+    defer testing.allocator.free(first);
+    try testing.expectEqual(@as(usize, 1), count(first, "\"type\":\"stats.updated\""));
+    try testing.expect(count(first, "\"subagents\":0.25,\"total\":0.25") == 1);
+
+    // Record subagent turn 2 immediately (within SUBAGENT_COST_CHECK_MS): throttled, no emission.
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = T0 + 200,
+        .session_id = "yw_cost1",
+        .root_session_id = "s_1",
+        .run_id = "yw_cost1",
+        .provider = "anthropic",
+        .model = "claude",
+        .model_calls = 1,
+        .tokens = .{ .input = 1000, .output = 200 },
+        .reported_cost_usd = 0.50,
+        .dedupe_key = "sub-poll-2",
+    }));
+    fixture.clock.advance_ns(1_000 * std.time.ns_per_ms);
+    try runner.subagent_cost_poll();
+    const throttled = try fixture.take();
+    defer testing.allocator.free(throttled);
+    try testing.expectEqual(@as(usize, 0), count(throttled, "\"type\":\"stats.updated\""));
+
+    const poll_ns: u64 = @as(u64, @intCast(Runner.SUBAGENT_COST_CHECK_MS)) * std.time.ns_per_ms;
+    // After SUBAGENT_COST_CHECK_MS, poll emits updated total (0.75).
+    fixture.clock.advance_ns(poll_ns);
+    try runner.subagent_cost_poll();
+    const updated = try fixture.take();
+    defer testing.allocator.free(updated);
+    try testing.expectEqual(@as(usize, 1), count(updated, "\"type\":\"stats.updated\""));
+    try testing.expect(count(updated, "\"subagents\":0.75,\"total\":0.75") == 1);
+
+    // Another 5s with unchanged cost: no duplicate emission.
+    fixture.clock.advance_ns(poll_ns);
+    try runner.subagent_cost_poll();
+    const unchanged = try fixture.take();
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqual(@as(usize, 0), count(unchanged, "\"type\":\"stats.updated\""));
+
+    // Once subagent finishes (terminal), no active subagents remain => no poll emission.
+    sub.state = .done;
+    try workers_db.run_put(runner.project_db, testing.allocator, &sub, "s_1", null);
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = T0 + 15_000,
+        .session_id = "yw_cost1",
+        .root_session_id = "s_1",
+        .run_id = "yw_cost1",
+        .provider = "anthropic",
+        .model = "claude",
+        .model_calls = 1,
+        .tokens = .{ .input = 1000, .output = 200 },
+        .reported_cost_usd = 0.10,
+        .dedupe_key = "sub-poll-3",
+    }));
+    fixture.clock.advance_ns(poll_ns);
+    try runner.subagent_cost_poll();
+    const after_done = try fixture.take();
+    defer testing.allocator.free(after_done);
+    try testing.expectEqual(@as(usize, 0), count(after_done, "\"type\":\"stats.updated\""));
+}

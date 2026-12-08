@@ -2685,7 +2685,7 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
 // Lesson sidebar-git-counts (the old app's docs/lessons/worker-view/sidebar-git-counts.md): a
 // worker row counts the worker's Diff view read (`vcs/diff` with the worker), not its
 // transcript, and a refresh that fails keeps the count, marked pending.
-test "worker diff: a row counts the worker's vcs/diff read and keeps it after a failed refresh" {
+test "worker diff: poll_subagent_diffs counts vcs/diff and keeps count on failure" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2715,6 +2715,10 @@ test "worker diff: a row counts the worker's vcs/diff read and keeps it after a 
     app.wall_ms = 1_800_000_000_000;
     try app.workers.update(.{ .session = "w", .state = "running" });
     try link.poll_subagent_diffs(&app, &client, arena.allocator());
+    var req_buf: [512]u8 = undefined;
+    var peer_reader = peer.reader(testing.io, &req_buf);
+    const req_line = try peer_reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, req_line, "\"stats_only\":true") != null);
     const counts = app.subagent_diff.shown("w", false) orelse return error.TestExpectedCounts;
     try testing.expectEqual(949, counts.added);
     try testing.expectEqual(33, counts.deleted);

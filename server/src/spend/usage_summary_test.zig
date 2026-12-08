@@ -832,3 +832,163 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
     try testing.expectEqual(@as(u64, 0), unk.priced_calls);
     try testing.expectEqual(@as(u64, 2), unk.unknown_calls);
 }
+
+test "spend usage_summary: CachedPricer matches uncached pricing and caches SQLite lookups" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    // Seed both fetched and manual rows: manual override must beat fetched row.
+    try prices.replace_fetched(db, testing.allocator, "https://example.test/prices", &.{
+        .{
+            .provider = "anthropic",
+            .model = "model-override",
+            .kind = .fetched,
+            .source_url = "https://example.test/prices",
+            .fetched_at = 100,
+            .snapshot = "{\"rates\":{\"input\":10,\"output\":50,\"cache_read\":1}}",
+        },
+        .{
+            .provider = "openai",
+            .model = "model-fetched",
+            .kind = .fetched,
+            .source_url = "https://example.test/prices",
+            .fetched_at = 100,
+            .snapshot = "{\"rates\":{\"input\":2,\"output\":8,\"cache_read\":0.5}}",
+        },
+    }, null);
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "model-override",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3}}",
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const uncached = db_pricer.pricer();
+    var cached: prices.CachedPricer = .init(uncached);
+    defer cached.deinit();
+
+    const Case = struct {
+        provider: []const u8,
+        model: []const u8,
+        input: prices.UsageInput,
+    };
+    const cases = [_]Case{
+        // Tuple 1: (anthropic, model-override, null) - manual override beats fetched, repeated 3x.
+        .{
+            .provider = "anthropic",
+            .model = "model-override",
+            .input = .{ .tokens = .{ .input = 100_000, .output = 20_000, .cache_read = 50_000 } },
+        },
+        .{
+            .provider = "anthropic",
+            .model = "model-override",
+            .input = .{
+                .tokens = .{ .input = 200_000, .output = 10_000 },
+                .reported_cost_usd = 0.90,
+            },
+        },
+        .{
+            .provider = "anthropic",
+            .model = "model-override",
+            .input = .{ .tokens = .{ .input = 50_000, .output = 5_000 } },
+        },
+        // Tuple 2: (openai, model-fetched, null) - fetched with fast speed, repeated 2x.
+        .{
+            .provider = "openai",
+            .model = "model-fetched",
+            .input = .{
+                .tokens = .{ .input = 100_000, .output = 25_000, .cache_read = 40_000 },
+                .speed = .fast,
+            },
+        },
+        .{
+            .provider = "openai",
+            .model = "model-fetched",
+            .input = .{
+                .tokens = .{ .input = 50_000, .output = 10_000 },
+                .speed = .standard,
+            },
+        },
+        // Tuple 3: (openai, alias-model, "model-fetched") - rate_model redirect, repeated 2x.
+        .{
+            .provider = "openai",
+            .model = "alias-model",
+            .input = .{
+                .tokens = .{ .input = 100_000, .output = 10_000 },
+                .rate_model = "model-fetched",
+            },
+        },
+        .{
+            .provider = "openai",
+            .model = "alias-model",
+            .input = .{
+                .tokens = .{ .input = 25_000, .output = 5_000 },
+                .rate_model = "model-fetched",
+            },
+        },
+        // Tuple 4: (custom, unknown-model, null) - unpriced fallback (2x).
+        .{
+            .provider = "custom",
+            .model = "unknown-model",
+            .input = .{ .tokens = .{ .input = 10_000, .output = 5_000 } },
+        },
+        .{
+            .provider = "custom",
+            .model = "unknown-model",
+            .input = .{
+                .tokens = .{ .input = 10_000, .output = 5_000 },
+                .reported_cost_usd = 0.42,
+            },
+        },
+    };
+
+    for (cases) |c| {
+        const expected = uncached.breakdown(c.provider, c.model, c.input);
+        const actual = cached.breakdown(c.provider, c.model, c.input);
+        try testing.expectEqual(expected.source, actual.source);
+        try testing.expectApproxEqAbs(expected.total, actual.total, 1e-12);
+        try testing.expectApproxEqAbs(expected.input, actual.input, 1e-12);
+        try testing.expectApproxEqAbs(expected.output, actual.output, 1e-12);
+        try testing.expectApproxEqAbs(expected.cache_read, actual.cache_read, 1e-12);
+        try testing.expectApproxEqAbs(expected.cache_write, actual.cache_write, 1e-12);
+        try testing.expectApproxEqAbs(expected.other, actual.other, 1e-12);
+        try testing.expectApproxEqAbs(expected.cache_savings, actual.cache_savings, 1e-12);
+        try testing.expectApproxEqAbs(expected.speed_premium, actual.speed_premium, 1e-12);
+    }
+    // Exactly 4 distinct (provider, model, rate_model) tuples => 4 misses, 5 hits.
+    try testing.expectEqual(@as(u64, 4), cached.misses);
+    try testing.expectEqual(@as(u64, 5), cached.hits);
+
+    // Also verify summarize and session_tree_cost match expected totals with manual override.
+    for (0..4) |i| {
+        var dedupe_buf: [32]u8 = undefined;
+        const dedupe = try std.fmt.bufPrint(&dedupe_buf, "cached-row-{d}", .{i});
+        try testing.expect(try ledger.record(db, .{
+            .ts_ms = BASE_TS + @as(i64, @intCast(i)),
+            .session_id = "sess-cached",
+            .root_session_id = "sess-cached",
+            .provider = "anthropic",
+            .model = "model-override",
+            .model_calls = 1,
+            .tokens = .{ .input = 100_000, .output = 10_000 },
+            .dedupe_key = dedupe,
+        }));
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const sum = try summary.summarize(db, arena_state.allocator(), uncached, .{
+        .scope = .{ .session = .{ .session_id = "sess-cached" } },
+        .window = .all,
+        .now_ms = BASE_TS + 1000,
+    });
+    // Manual rate: input=3/M, output=15/M -> 0.30 + 0.15 = 0.45 per row * 4 = 1.80.
+    try testing.expectApproxEqAbs(@as(f64, 1.80), sum.cost.total, 1e-12);
+    const tree = try summary.session_tree_cost(db, uncached, "sess-cached");
+    try testing.expectApproxEqAbs(@as(f64, 1.80), tree.main_usd, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 1.80), tree.total_usd, 1e-12);
+}

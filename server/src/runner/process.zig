@@ -2132,6 +2132,10 @@ pub fn run(
             error.OutOfMemory, error.WriteFailed => return err,
             else => std.log.warn("continuation: planner check failed: {t}", .{err}),
         };
+        runner.subagent_cost_poll() catch |err| switch (err) {
+            error.WriteFailed => return err,
+            else => {},
+        };
         out.flush() catch return 1;
     }
     return 0;

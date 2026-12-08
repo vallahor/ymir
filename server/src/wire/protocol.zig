@@ -2359,6 +2359,9 @@ pub const VcsDiffParams = struct {
     against: ?[]const u8 = null,
     /// Optional worker run id: diff that worker's worktree against its base (or `against`).
     worker: ?[]const u8 = null,
+    /// Return only per-file line counts without patch bodies or syntax highlights.
+    stats_only: bool = false,
+    pub const omit_empty = .{"stats_only"};
 };
 
 pub const VcsDiffOmitted = struct {

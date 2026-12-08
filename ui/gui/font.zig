@@ -59,10 +59,10 @@ pub const PIXELS_MIN = 6;
 pub const PIXELS_MAX = 160;
 /// The codepoints one run walks: a longer text is cut, in the measure and the paint alike.
 pub const RUN_CODEPOINTS_MAX = 4096;
-/// The side of the atlas bitmap, in pixels: one coverage byte each, 1 MiB.
-pub const ATLAS_SIDE = 1024;
+/// The side of the atlas bitmap, in pixels: one coverage byte each, 4 MiB.
+pub const ATLAS_SIDE = 2048;
 /// The entries the atlas holds. Past it, or when the bitmap is full, the atlas starts empty.
-pub const ENTRIES_MAX = 4096;
+pub const ENTRIES_MAX = 16384;
 /// The largest corner radius of a mask, in physical pixels.
 pub const RADIUS_PIXELS_MAX = 128;
 /// The empty pixels after each entry, to the right and below: a sample at an entry's edge does

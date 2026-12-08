@@ -163,6 +163,9 @@ pub fn session_tree_cost(
     try statement.bind_text(1, root_session_id);
     try statement.bind_text(2, root_session_id);
 
+    var cached_pricer: prices.CachedPricer = .init(pricer);
+    defer cached_pricer.deinit();
+
     var out: SessionTreeCost = .{};
     var rows_scanned: u32 = 0;
     while (try statement.step()) {
@@ -191,7 +194,7 @@ pub fn session_tree_cost(
         else
             statement.column_float(12);
 
-        const bd = pricer.breakdown(provider, model, .{
+        const bd = cached_pricer.breakdown(provider, model, .{
             .tokens = .{
                 .input = input_tokens,
                 .output = output_tokens,
@@ -299,6 +302,9 @@ pub fn summarize(
         param += 1;
     }
 
+    var cached_pricer: prices.CachedPricer = .init(pricer);
+    defer cached_pricer.deinit();
+
     var totals: TokenTotals = .{};
     var cost: CostTotals = .{};
     var all_sessions: std.StringHashMapUnmanaged(void) = .empty;
@@ -340,7 +346,7 @@ pub fn summarize(
 
         const row_tokens = input_tokens +| cache_read_tokens +| cache_write_tokens +|
             output_tokens;
-        const bd = pricer.breakdown(provider, model, .{
+        const bd = cached_pricer.breakdown(provider, model, .{
             .tokens = .{
                 .input = input_tokens,
                 .output = output_tokens,
