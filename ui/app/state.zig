@@ -65,6 +65,7 @@ const C1_LAST: u21 = 0x9f;
 // The enum names are the JSON values.
 pub const ChatWidth = enum(u8) { comfortable, wide, full };
 pub const SendKey = enum(u8) { enter, cmd_enter };
+pub const WordEditMode = enum(u8) { granular, default };
 pub const NotifyMode = enum(u8) { off, flash, system };
 pub const AskMode = enum(u8) { off, on, prefer };
 pub const QuitSubagents = enum(u8) { ask, stop, keep };
@@ -140,6 +141,7 @@ pub const Settings = struct {
     ui_scale: i32 = 100,
     code_font: i32 = 13,
     send: SendKey = .enter,
+    word_edit_mode: WordEditMode = .granular,
     notify: NotifyMode = .flash,
     ask: AskMode = .on,
     triggers: TriggerTable = TRIGGERS_DEFAULT,

@@ -114,6 +114,7 @@ pub const ClientSettings = struct {
     tabs_wheel_reverse: bool = false,
     worker_bar_bottom: bool = false,
     send: state.SendKey = .enter,
+    word_edit_mode: state.WordEditMode = .granular,
     triggers: state.TriggerTable = state.TRIGGERS_DEFAULT,
     full_access_quiet: bool = true,
     full_access_highlight_s: i32 = 10,
@@ -502,6 +503,29 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             .show(ctx, @src()))
         {
             cs.send = @fromBackingInt(@intCast(@as(u8, @intCast(send_idx))));
+            ctx.refresh(@src());
+        }
+    }
+    {
+        const mode_labels = [_][]const u8{ "Granular", "Standard" };
+        const row = try SettingsRow.new("Word editing")
+            .description("Granular: ⌘ or Ctrl + arrows/delete steps sub-words " ++
+                "(camelCase, snake_case, punctuation) and Alt jumps to line edges. " ++
+                "Standard: OS word and line bindings")
+            .dirty(cs.word_edit_mode != .granular)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset) {
+            cs.word_edit_mode = .granular;
+            ctx.refresh(@src());
+        }
+        var mode_idx: u32 = @backingInt(cs.word_edit_mode);
+        if (try ymui.Segmented.new(&mode_idx, &mode_labels)
+            .tag("set_word_edit_mode")
+            .accessible_label("Word editing")
+            .show(ctx, @src()))
+        {
+            cs.word_edit_mode = @fromBackingInt(@as(u8, @intCast(mode_idx)));
             ctx.refresh(@src());
         }
     }
@@ -1131,6 +1155,7 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
     try testing.expect(ctx.find_tag("set_notify") != null);
     try testing.expect(ctx.find_tag("set_chat_width") != null);
     try testing.expect(ctx.find_tag("set_images") != null);
+    try testing.expect(ctx.find_tag("set_word_edit_mode") != null);
     try testing.expect(ctx.find_tag("set_full_quiet") != null);
     try testing.expect(ctx.find_tag("set_projects_last") != null);
     try testing.expect(ctx.find_tag("unhide_0") != null);

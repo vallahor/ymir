@@ -22,6 +22,10 @@ pub const SendKey = enum {
     enter,
     cmd_enter,
 };
+pub const WordEditMode = enum {
+    granular,
+    default,
+};
 pub const AskMode = enum {
     off,
     on,
@@ -94,6 +98,7 @@ pub const Settings = struct {
     ui_scale: i32 = 100,
     code_font: i32 = 13,
     send: SendKey = .enter,
+    word_edit_mode: WordEditMode = .granular,
     notify: NotifyMode = .flash,
     ask: AskMode = .on,
     triggers: [5]Trigger = TRIGGERS,

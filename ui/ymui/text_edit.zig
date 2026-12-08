@@ -21,6 +21,15 @@ pub const Direction = enum(i8) { backward = -1, none = 0, forward = 1 };
 /// The code word scope at `caret` (an @mention), or null: in it the word keys step code words.
 pub const WordScope = *const fn (text: []const u8, caret: u32) ?Range;
 
+/// How word and line editing keys behave in a text field or editor.
+pub const WordEditMode = enum(u8) {
+    /// Cmd/Ctrl steps sub-words (`code_word_target`) across all text; Alt jumps to line start/end.
+    granular,
+    /// Standard OS bindings: Alt/Ctrl steps whole words (sub-words inside a word scope);
+    /// Cmd jumps to line start/end.
+    default,
+};
+
 /// The atomic tokens (chips) of a text. A delete takes a chip whole, and the caret does not stop
 /// inside one.
 pub const Chips = struct {
@@ -670,6 +679,47 @@ test "ymui text edit: code words split at case, punctuation and spaces" {
     try testing.expectEqual(9, code_word_target(text, 15, .backward));
     try testing.expectEqual(0, code_word_target(text, 5, .backward));
     try testing.expectEqual(0, code_word_target(text, 0, .backward));
+}
+
+test "ymui text edit: code words step snake_case, camelCase, acronyms, punctuation, and spaces" {
+    // snake_case: foo_bar| -> bar -> _ -> foo (backward and forward).
+    const snake = "foo_bar";
+    try testing.expectEqual(4, code_word_target(snake, 7, .backward));
+    try testing.expectEqual(3, code_word_target(snake, 4, .backward));
+    try testing.expectEqual(0, code_word_target(snake, 3, .backward));
+    try testing.expectEqual(3, code_word_target(snake, 0, .forward));
+    try testing.expectEqual(4, code_word_target(snake, 3, .forward));
+    try testing.expectEqual(7, code_word_target(snake, 4, .forward));
+
+    // CamelCase and acronyms in both directions.
+    const camel = "CamelCase parseHTTPServer";
+    try testing.expectEqual(5, code_word_target(camel, 0, .forward));
+    try testing.expectEqual(9, code_word_target(camel, 5, .forward));
+    try testing.expectEqual(10, code_word_target(camel, 9, .forward));
+    try testing.expectEqual(15, code_word_target(camel, 10, .forward));
+    try testing.expectEqual(19, code_word_target(camel, 15, .forward));
+    try testing.expectEqual(25, code_word_target(camel, 19, .forward));
+    try testing.expectEqual(19, code_word_target(camel, 25, .backward));
+    try testing.expectEqual(15, code_word_target(camel, 19, .backward));
+    try testing.expectEqual(10, code_word_target(camel, 15, .backward));
+    try testing.expectEqual(9, code_word_target(camel, 10, .backward));
+    try testing.expectEqual(5, code_word_target(camel, 9, .backward));
+    try testing.expectEqual(0, code_word_target(camel, 5, .backward));
+
+    // Each punctuation mark is one step; a run of spaces is one step.
+    const punct = "a..b   c";
+    try testing.expectEqual(1, code_word_target(punct, 0, .forward));
+    try testing.expectEqual(2, code_word_target(punct, 1, .forward));
+    try testing.expectEqual(3, code_word_target(punct, 2, .forward));
+    try testing.expectEqual(4, code_word_target(punct, 3, .forward));
+    try testing.expectEqual(7, code_word_target(punct, 4, .forward));
+    try testing.expectEqual(8, code_word_target(punct, 7, .forward));
+    try testing.expectEqual(7, code_word_target(punct, 8, .backward));
+    try testing.expectEqual(4, code_word_target(punct, 7, .backward));
+    try testing.expectEqual(3, code_word_target(punct, 4, .backward));
+    try testing.expectEqual(2, code_word_target(punct, 3, .backward));
+    try testing.expectEqual(1, code_word_target(punct, 2, .backward));
+    try testing.expectEqual(0, code_word_target(punct, 1, .backward));
 }
 
 fn mention_scope(text: []const u8, caret: u32) ?Range {
