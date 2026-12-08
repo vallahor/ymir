@@ -19,6 +19,9 @@ pub const AT_DEFAULT_MAX: u64 = 180_000;
 const RESERVE_PERCENT: u64 = 15;
 /// The bytes kept from a tool result in the summary request, split between head and tail.
 pub const SUMMARY_RESULT_MAX: usize = 2_000;
+/// Shared byte cap for rendered compaction notes and backend handoffs.
+pub const NOTE_MAX_BYTES: usize = 96 * 1024;
+const TRUNC_MARKER = "\n[... truncated ...]\n";
 pub const SUMMARY_SYSTEM =
     "You summarize a coding agent's conversation for the agent that continues it.";
 
@@ -843,7 +846,47 @@ pub const Note = struct {
     before: []const u8 = "",
 };
 
-pub fn note_text(arena: Allocator, note: Note) Allocator.Error![]const u8 {
+/// Returns the largest index `<= limit` on a UTF-8 codepoint boundary.
+pub fn utf8_floor(s: []const u8, limit: usize) usize {
+    if (limit >= s.len) return s.len;
+    var i = limit;
+    while (i > 0 and (s[i] & 0xC0) == 0x80) : (i -= 1) {}
+    return i;
+}
+
+/// Returns the smallest index `>= start` on a UTF-8 codepoint boundary.
+pub fn utf8_ceil(s: []const u8, start: usize) usize {
+    var i = @min(start, s.len);
+    while (i < s.len and (s[i] & 0xC0) == 0x80) : (i += 1) {}
+    return i;
+}
+
+/// Clips `text` to strictly at most `max_bytes` on UTF-8 boundaries, preserving head and tail.
+pub fn clip_text_to_cap(arena: Allocator, text: []const u8, max_bytes: usize) Allocator.Error![]u8 {
+    if (text.len <= max_bytes) return arena.dupe(u8, text);
+    if (max_bytes == 0) return arena.dupe(u8, "");
+    if (max_bytes <= TRUNC_MARKER.len + 2) {
+        const end = utf8_floor(text, max_bytes);
+        if (end > 0) return arena.dupe(u8, text[0..end]);
+        return arena.dupe(u8, text[0..@min(text.len, max_bytes)]);
+    }
+    const avail = max_bytes - TRUNC_MARKER.len;
+    const head_max = avail / 2;
+    const tail_max = avail - head_max;
+    const head_end = utf8_floor(text, head_max);
+    const tail_start = utf8_ceil(text, text.len - tail_max);
+    if (head_end >= tail_start) {
+        const end = utf8_floor(text, max_bytes);
+        return arena.dupe(u8, text[0..end]);
+    }
+    return std.fmt.allocPrint(
+        arena,
+        "{s}{s}{s}",
+        .{ text[0..head_end], TRUNC_MARKER, text[tail_start..] },
+    );
+}
+
+fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     var body: std.ArrayList(u8) = .empty;
     try body.appendSlice(arena, note.body);
     const sections = [_][]const u8{
@@ -870,6 +913,90 @@ pub fn note_text(arena: Allocator, note: Note) Allocator.Error![]const u8 {
         try output.print(arena, "\n{s}", .{line});
     }
     return output.items;
+}
+
+pub fn note_text(arena: Allocator, note: Note) Allocator.Error![]const u8 {
+    return note_text_capped(arena, note, NOTE_MAX_BYTES);
+}
+
+/// Renders `note` bounded strictly to `max_bytes`, dropping lower-priority trailing auxiliary
+/// sections (`before`, `regions`, `digest`, `outline`, `scout`) before clipping `body`.
+pub fn note_text_capped(
+    arena: Allocator,
+    note: Note,
+    max_bytes: usize,
+) Allocator.Error![]const u8 {
+    const full = try render_note_raw(arena, note);
+    if (full.len <= max_bytes) return full;
+
+    var trimmed = note;
+    if (trimmed.before.len > 0) {
+        trimmed.before = "";
+        const candidate = try render_note_raw(arena, trimmed);
+        if (candidate.len <= max_bytes) return candidate;
+    }
+    if (trimmed.regions.len > 0) {
+        trimmed.regions = "";
+        const candidate = try render_note_raw(arena, trimmed);
+        if (candidate.len <= max_bytes) return candidate;
+    }
+    if (trimmed.digest.len > 0) {
+        trimmed.digest = "";
+        const candidate = try render_note_raw(arena, trimmed);
+        if (candidate.len <= max_bytes) return candidate;
+    }
+    if (trimmed.outline.len > 0) {
+        trimmed.outline = "";
+        const candidate = try render_note_raw(arena, trimmed);
+        if (candidate.len <= max_bytes) return candidate;
+    }
+    if (trimmed.scout.len > 0) {
+        trimmed.scout = "";
+        const candidate = try render_note_raw(arena, trimmed);
+        if (candidate.len <= max_bytes) return candidate;
+    }
+
+    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `ledger`) still exceeds `max_bytes`.
+    const core_overhead = (try render_note_raw(arena, .{
+        .body = "X",
+        .anchor = trimmed.anchor,
+        .ledger = trimmed.ledger,
+    })).len - 1;
+    if (core_overhead < max_bytes) {
+        const clipped_body = try clip_text_to_cap(arena, trimmed.body, max_bytes - core_overhead);
+        return render_note_raw(arena, .{
+            .body = clipped_body,
+            .anchor = trimmed.anchor,
+            .ledger = trimmed.ledger,
+        });
+    }
+
+    // Extreme case: `NOTE_PREFIX` + `anchor` + `ledger` alone reached `max_bytes`.
+    const anchor_overhead = (try render_note_raw(arena, .{
+        .body = "X",
+        .anchor = trimmed.anchor,
+    })).len - 1;
+    if (anchor_overhead < max_bytes) {
+        const rem = max_bytes - anchor_overhead;
+        const body_keep: usize = if (trimmed.body.len == 0)
+            0
+        else
+            @min(trimmed.body.len, @max(@min(rem / 4, 1024), 1));
+        const clipped_body = try clip_text_to_cap(arena, trimmed.body, body_keep);
+        const rem_ledger = rem -| clipped_body.len;
+        const clipped_ledger = if (trimmed.ledger.len > 0 and rem_ledger > 2)
+            try clip_text_to_cap(arena, trimmed.ledger, rem_ledger - 2)
+        else
+            "";
+        return render_note_raw(arena, .{
+            .body = clipped_body,
+            .anchor = trimmed.anchor,
+            .ledger = clipped_ledger,
+        });
+    }
+
+    const fallback = try render_note_raw(arena, trimmed);
+    return clip_text_to_cap(arena, fallback, max_bytes);
 }
 
 /// `text` without the digest block (from its head to the first empty line or the end), trimmed,
@@ -1418,6 +1545,73 @@ test "fold notice: formats remaining tokens rounded to thousands inside window" 
     );
     // Past threshold itself: fold is already due before the next request, so silent.
     try testing.expectEqualStrings("", try notice_line(arena, 180_000, 20_000, 180_001));
+}
+
+test "fold note_text bounds oversized notes to NOTE_MAX_BYTES" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const anchor = "Keep the exact user task verbatim.";
+    const ledger = LEDGER_HEAD ++ "\n#1 [open]: Ship safe compaction cap";
+    const body = "## Goal\nKeep core summary intact.";
+
+    // 1. Oversized auxiliary sections drop trailing lower-priority sections first (`before`,
+    //    `regions`, `digest`, `outline`) while keeping `NOTE_PREFIX`, `anchor`, `body`, `ledger`,
+    //    and higher-priority `scout` that fits.
+    const big_aux = try arena.alloc(u8, 40 * 1024);
+    @memset(big_aux, 'a');
+    const scout = "SCOUT_MARKER_KEEP";
+    const outline = try std.fmt.allocPrint(arena, "OUTLINE_MARKER {s}", .{big_aux});
+    const digest = try std.fmt.allocPrint(arena, "DIGEST_MARKER {s}", .{big_aux});
+    const regions = try std.fmt.allocPrint(arena, "REGIONS_MARKER {s}", .{big_aux});
+    const before = try std.fmt.allocPrint(arena, "BEFORE_MARKER {s}", .{big_aux});
+
+    const bounded = try note_text(arena, .{
+        .body = body,
+        .anchor = anchor,
+        .ledger = ledger,
+        .scout = scout,
+        .outline = outline,
+        .digest = digest,
+        .regions = regions,
+        .before = before,
+    });
+    try testing.expect(bounded.len <= NOTE_MAX_BYTES);
+    try testing.expect(std.mem.startsWith(u8, bounded, NOTE_PREFIX));
+    try testing.expect(std.mem.find(u8, bounded, anchor) != null);
+    try testing.expect(std.mem.find(u8, bounded, ledger) != null);
+    try testing.expect(std.mem.find(u8, bounded, body) != null);
+    try testing.expect(std.mem.find(u8, bounded, scout) != null);
+    try testing.expect(std.mem.find(u8, bounded, "BEFORE_MARKER") == null);
+    try testing.expect(std.mem.find(u8, bounded, "REGIONS_MARKER") == null);
+
+    // 2. Oversized `body` with multi-byte UTF-8 clips safely on codepoint boundaries while
+    //    preserving `NOTE_PREFIX`, `anchor`, and `ledger`.
+    var utf8_body: std.ArrayList(u8) = .empty;
+    try utf8_body.appendSlice(arena, "BODY_HEAD ");
+    for (0..40_000) |_| {
+        try utf8_body.appendSlice(arena, "\xe2\x80\x94");
+    }
+    try utf8_body.appendSlice(arena, " BODY_TAIL");
+    try testing.expect(utf8_body.items.len > NOTE_MAX_BYTES);
+
+    const clipped = try note_text(arena, .{
+        .body = utf8_body.items,
+        .anchor = anchor,
+        .ledger = ledger,
+        .scout = scout,
+        .before = before,
+    });
+    try testing.expect(clipped.len <= NOTE_MAX_BYTES);
+    try testing.expect(std.unicode.utf8ValidateSlice(clipped));
+    try testing.expect(std.mem.startsWith(u8, clipped, NOTE_PREFIX));
+    try testing.expect(std.mem.find(u8, clipped, anchor) != null);
+    try testing.expect(std.mem.find(u8, clipped, ledger) != null);
+    try testing.expect(std.mem.find(u8, clipped, "BODY_HEAD") != null);
+    try testing.expect(std.mem.find(u8, clipped, "BODY_TAIL") != null);
+    try testing.expect(std.mem.find(u8, clipped, "BEFORE_MARKER") == null);
+    try testing.expect(std.mem.find(u8, clipped, scout) == null);
 }
 
 test {

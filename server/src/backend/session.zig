@@ -13,6 +13,7 @@ const Session = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const agent_fold = @import("../agent/fold.zig");
 const descriptor = @import("descriptor.zig");
 const Descriptor = descriptor.Descriptor;
 const wire = @import("wire.zig");
@@ -27,6 +28,28 @@ pub const CANCEL_TIMEOUT_MS: u64 = 2_000;
 pub const RECORD_RESULT_MAX_BYTES: usize = 4_000;
 /// Prompt text treated as a direct quota query (no rules block or handoff prepended).
 pub const USAGE_PROMPT = "/usage";
+/// Safe byte cap for a single compaction or restart handoff payload across all external backends
+/// (shared with `agent/fold.NOTE_MAX_BYTES`, leaving generous headroom for rules and user prompts).
+pub const HANDOFF_MAX_BYTES: usize = agent_fold.NOTE_MAX_BYTES;
+/// Safe total byte cap across handoff + `rules_block` + user text blocks in one backend prompt.
+pub const PROMPT_SAFE_BYTES: usize = 128 * 1024;
+/// Heading placed before the newest verbatim entries of Ymir's record.
+pub const RECENT_HEAD =
+    "## Recent conversation (verbatim, oldest first; continue from its end)\n\n";
+
+/// Returns the hard byte cap for compaction and restart handoffs on `wire_kind`.
+pub fn handoff_max_bytes(wire_kind: descriptor.Wire) usize {
+    return switch (wire_kind) {
+        .acp, .stream_json, .codex_app_server => HANDOFF_MAX_BYTES,
+    };
+}
+
+/// Returns the safe total byte ceiling across handoff, rules, and user text blocks on `wire_kind`.
+pub fn prompt_safe_bytes(wire_kind: descriptor.Wire) usize {
+    return switch (wire_kind) {
+        .acp, .stream_json, .codex_app_server => PROMPT_SAFE_BYTES,
+    };
+}
 
 /// Closed set of session engine states (spec 3.5).
 pub const State = enum {
@@ -614,6 +637,9 @@ pub fn clip_result_text(arena: Allocator, text: []const u8, max_bytes: usize) Al
         .{ text[0..half], cut, text[text.len - half ..] },
     );
 }
+
+/// Clips `text` to strictly at most `max_bytes` on UTF-8 boundaries, preserving head and tail.
+pub const clip_text_to_cap = agent_fold.clip_text_to_cap;
 
 /// Warm-starts the backend child when the session opens (spec 3.5 rule 1).
 pub fn open(self: *Session) Allocator.Error!void {
@@ -1716,9 +1742,32 @@ fn decorate_prompt_blocks(
     var out: std.ArrayList(wire.Block) = .empty;
     const is_usage = owned.is_usage_only();
 
-    // Handoff (if any) goes once before the next non-/usage prompt.
+    // Handoff (if any) goes once before the next non-/usage prompt, bounded across all wires
+    // so an oversized handoff never crowds out or truncates `rules_block` or the user's prompt.
     if (!is_usage and self.pending_handoff.len > 0) {
-        try out.append(arena, .{ .text = try arena.dupe(u8, self.pending_handoff) });
+        const rules_len: usize = if (self.desc.rules_place == .every_prompt)
+            self.rules_block.len
+        else
+            0;
+        var user_text_len: usize = 0;
+        for (owned.blocks) |blk| {
+            switch (blk) {
+                .text => |t| user_text_len += t.len,
+                .image => {},
+            }
+        }
+        const safe_cap = prompt_safe_bytes(self.desc.wire);
+        const handoff_budget = safe_cap -| (rules_len + user_text_len);
+        if (handoff_budget > 0) {
+            const trimmed = try trim_handoff_to_budget(
+                arena,
+                self.pending_handoff,
+                handoff_budget,
+            );
+            if (trimmed.len > 0) {
+                try out.append(arena, .{ .text = trimmed });
+            }
+        }
         free_slice(self.gpa, &self.pending_handoff);
     }
 
@@ -1828,16 +1877,114 @@ fn drain_unanswered_steers_with_warnings(self: *Session) Allocator.Error!void {
 }
 
 fn build_restart_handoff(self: *const Session, arena: Allocator) Allocator.Error![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(
+    return build_restart_handoff_capped(
         arena,
-        "## Recent conversation (verbatim, oldest first; continue from its end)\n\n",
+        self.record.items,
+        handoff_max_bytes(self.desc.wire),
     );
-    for (self.record.items) |entry| {
-        try buf.appendSlice(arena, entry);
-        try buf.appendSlice(arena, "\n\n");
+}
+
+fn build_restart_handoff_capped(
+    arena: Allocator,
+    entries: []const []u8,
+    cap: usize,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    if (entries.len == 0 or cap <= RECENT_HEAD.len) return buf.items;
+    var budget = cap - RECENT_HEAD.len;
+    var first: usize = entries.len;
+    while (first > 0) {
+        const entry_cost = entries[first - 1].len + 2;
+        if (entry_cost > budget) break;
+        budget -= entry_cost;
+        first -= 1;
+    }
+
+    if (first < entries.len) {
+        try buf.appendSlice(arena, RECENT_HEAD);
+        for (entries[first..]) |entry| {
+            try buf.appendSlice(arena, entry);
+            try buf.appendSlice(arena, "\n\n");
+        }
+        return buf.items;
+    }
+
+    // Even the single newest entry exceeded the cap: clip it cleanly so restart context survives.
+    if (budget > 2) {
+        const clipped = try clip_text_to_cap(arena, entries[entries.len - 1], budget - 2);
+        if (clipped.len > 0) {
+            try buf.appendSlice(arena, RECENT_HEAD);
+            try buf.appendSlice(arena, clipped);
+            try buf.appendSlice(arena, "\n\n");
+        }
     }
     return buf.items;
+}
+
+/// Returns the longest suffix of `recent_body` starting on an entry (`"\n\n"`) boundary
+/// that fits within `budget` bytes.
+fn keep_newest_recent_tail(recent_body: []const u8, budget: usize) []const u8 {
+    if (recent_body.len <= budget) return recent_body;
+    if (budget == 0) return "";
+    const min_start = recent_body.len - budget;
+    const search_from = min_start -| 2;
+    const rel_idx = std.mem.find(u8, recent_body[search_from..], "\n\n") orelse return "";
+    const start = search_from + rel_idx + 2;
+    if (start >= recent_body.len) return "";
+    return recent_body[start..];
+}
+
+/// Trims `handoff` to at most `max_bytes` by dropping the oldest verbatim entries after
+/// `RECENT_HEAD` first, preserving the summary/ledger prefix whenever possible.
+fn trim_handoff_to_budget(
+    arena: Allocator,
+    handoff: []const u8,
+    max_bytes: usize,
+) Allocator.Error![]u8 {
+    if (handoff.len <= max_bytes) return arena.dupe(u8, handoff);
+    if (max_bytes == 0) return arena.dupe(u8, "");
+
+    if (std.mem.find(u8, handoff, RECENT_HEAD)) |head_idx| {
+        const prefix_end = if (head_idx >= 2 and
+            handoff[head_idx - 2] == '\n' and handoff[head_idx - 1] == '\n')
+            head_idx - 2
+        else
+            head_idx;
+        const prefix = handoff[0..prefix_end];
+        const sep = handoff[prefix_end..head_idx];
+        const recent_body = handoff[head_idx + RECENT_HEAD.len ..];
+
+        const header_cost = prefix.len + sep.len + RECENT_HEAD.len;
+        if (header_cost < max_bytes and recent_body.len > 0) {
+            const recent_budget = max_bytes - header_cost;
+            const kept_recent = keep_newest_recent_tail(recent_body, recent_budget);
+            if (kept_recent.len > 0) {
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(arena, prefix);
+                try out.appendSlice(arena, sep);
+                try out.appendSlice(arena, RECENT_HEAD);
+                try out.appendSlice(arena, kept_recent);
+                return out.items;
+            }
+        }
+
+        if (prefix.len > 0) {
+            return clip_text_to_cap(arena, prefix, max_bytes);
+        }
+
+        if (max_bytes > RECENT_HEAD.len) {
+            const clipped = try clip_text_to_cap(arena, recent_body, max_bytes - RECENT_HEAD.len);
+            if (clipped.len > 0) {
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(arena, RECENT_HEAD);
+                try out.appendSlice(arena, clipped);
+                return out.items;
+            }
+        }
+        return clip_text_to_cap(arena, handoff, max_bytes);
+    }
+
+    return clip_text_to_cap(arena, handoff, max_bytes);
 }
 
 fn is_allowed_product_tool(self: *const Session, raw_name: []const u8) bool {
@@ -3010,4 +3157,140 @@ test "backend_session rule 12: session API events use descriptor id provider" {
     try testing.expect(saw_delta);
     try testing.expect(saw_agent_end);
     try testing.expect(saw_settled);
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session: decorate_prompt_blocks trims huge handoff across all wires" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Build a >250 KB handoff containing summary + ledger + RECENT_HEAD + verbatim entries.
+    var huge_handoff: std.ArrayList(u8) = .empty;
+    try huge_handoff.appendSlice(arena, "[ymir summary] Header.\n\n## Done\n- Kept summary\n\n");
+    try huge_handoff.appendSlice(arena, "Open user requests:\n#1 [open]: Keep ledger\n\n");
+    try huge_handoff.appendSlice(arena, RECENT_HEAD);
+    const pad = try arena.alloc(u8, 2560);
+    @memset(pad, 'x');
+    for (0..100) |i| {
+        const entry = try std.fmt.allocPrint(arena, "User: entry-{d:0>3} {s}\n\n", .{ i, pad });
+        try huge_handoff.appendSlice(arena, entry);
+    }
+    try testing.expect(huge_handoff.items.len > 250 * 1024);
+
+    // 1. All external wires (.acp, .stream_json, .codex_app_server) bound handoff + rules + user
+    //    prompt within PROMPT_SAFE_BYTES while keeping summary, ledger, newest entries, and user.
+    const wires = [_]descriptor.Wire{ .acp, .stream_json, .codex_app_server };
+    const rules = try arena.alloc(u8, 8 * 1024);
+    @memset(rules, 'R');
+    const user_msg = "Exact user prompt that must never be truncated at the tail.";
+    for (wires) |w| {
+        const desc = test_descriptor(w);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{ .rules_block = rules },
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s-1");
+        try sess.set_pending_handoff(huge_handoff.items);
+        try sess.prompt("p1", &.{.{ .text = user_msg }});
+
+        const sent = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.startsWith(u8, sent, "PROMPT:"));
+        const payload = sent["PROMPT:".len..];
+        // FakeAdapter inserts at most 2 '|' separators between up to 3 blocks.
+        try testing.expect(payload.len <= prompt_safe_bytes(w) + 2);
+        try testing.expect(std.mem.endsWith(u8, payload, user_msg));
+        if (desc.rules_place == .every_prompt) {
+            try testing.expect(std.mem.find(u8, payload, rules) != null);
+        }
+        try testing.expect(std.mem.find(u8, payload, "## Done\n- Kept summary") != null);
+        try testing.expect(std.mem.find(u8, payload, "Keep ledger") != null);
+        try testing.expect(std.mem.find(u8, payload, "User: entry-099 ") != null);
+        try testing.expect(std.mem.find(u8, payload, "User: entry-000 ") == null);
+    }
+
+    // 2. When rules + user prompt already exceed PROMPT_SAFE_BYTES, handoff is dropped cleanly
+    //    and full rules_block + full user prompt survive on every wire.
+    const big_user = try arena.alloc(u8, PROMPT_SAFE_BYTES + 1024);
+    @memset(big_user, 'U');
+    @memcpy(big_user[big_user.len - 12 ..], "TAIL_MARKER!");
+    for (wires) |w| {
+        const desc = test_descriptor(w);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{ .rules_block = "[RULES_MARKER]" },
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("READY:s-2");
+        try sess.set_pending_handoff(huge_handoff.items);
+        try sess.prompt("p1", &.{.{ .text = big_user }});
+
+        const sent = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, sent, "[ymir summary]") == null);
+        if (desc.rules_place == .every_prompt) {
+            try testing.expect(std.mem.find(u8, sent, "[RULES_MARKER]") != null);
+        }
+        try testing.expect(std.mem.endsWith(u8, sent, "TAIL_MARKER!"));
+    }
+}
+
+// no reference test: backend/session.zig is a new P8 L4 module absent at a0301b53d
+test "backend_session: build_restart_handoff caps at HANDOFF_MAX_BYTES across all wires" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const pad = try arena.alloc(u8, 2500);
+    @memset(pad, 'z');
+
+    const wires = [_]descriptor.Wire{ .acp, .stream_json, .codex_app_server };
+    for (wires) |w| {
+        const desc = test_descriptor(w);
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FakeAdapter.init(testing.allocator);
+        defer fake.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        for (0..100) |i| {
+            const label = try std.fmt.allocPrint(arena, "User: msg-{d:0>3} ", .{i});
+            try sess.append_record_parts(&.{ label, pad });
+        }
+
+        const handoff = try sess.build_restart_handoff(arena);
+        try testing.expect(handoff.len > 0);
+        try testing.expect(handoff.len <= handoff_max_bytes(w));
+        try testing.expect(std.mem.startsWith(u8, handoff, RECENT_HEAD));
+        try testing.expect(std.mem.find(u8, handoff, "User: msg-099 ") != null);
+        try testing.expect(std.mem.find(u8, handoff, "User: msg-000 ") == null);
+        const idx98 = std.mem.find(u8, handoff, "User: msg-098 ").?;
+        const idx99 = std.mem.find(u8, handoff, "User: msg-099 ").?;
+        try testing.expect(idx98 < idx99);
+    }
 }

@@ -39,9 +39,12 @@ pub const SUMMARY_HEAD = agent_fold.NOTE_PREFIX;
 pub const COMPACT_NO_TOOLS =
     "\n\nReply ONLY with the handoff note in plain markdown. Do not call any tools.";
 
+/// Safe byte cap for a fold handoff payload across all external backends (shared with
+/// `agent/fold.NOTE_MAX_BYTES`).
+pub const HANDOFF_MAX_BYTES: usize = agent_fold.NOTE_MAX_BYTES;
+
 /// Heading placed before the newest verbatim entries of Ymir's record (spec 3.6 rule 5).
-pub const RECENT_HEAD =
-    "## Recent conversation (verbatim, oldest first; continue from its end)\n\n";
+pub const RECENT_HEAD = Session.RECENT_HEAD;
 
 /// Closed set of compaction controller phases.
 pub const Phase = enum {
@@ -138,9 +141,15 @@ pub fn build_summary_prompt(arena: Allocator, base_override: []const u8) Allocat
     return std.fmt.allocPrint(arena, "{s}{s}", .{ base, COMPACT_NO_TOOLS });
 }
 
+/// Returns the hard byte cap for fold handoffs on `wire_kind`.
+pub fn handoff_max_bytes(wire_kind: descriptor.Wire) usize {
+    return Session.handoff_max_bytes(wire_kind);
+}
+
 /// Builds the handoff text injected once before the next prompt on the fresh session
-/// (spec 3.6 rule 5): `SUMMARY_HEAD`, trimmed `summary`, `RECENT_HEAD`, and the newest entries
-/// of `record_entries` that fit within `keep_tokens` (at 4 bytes/token), oldest first.
+/// (spec 3.6 rule 5): `SUMMARY_HEAD`, trimmed `summary`, `ledger`, `RECENT_HEAD`, and the newest
+/// entries of `record_entries` that fit within `keep_tokens` (at 4 bytes/token) and
+/// `HANDOFF_MAX_BYTES`, oldest first.
 pub fn build_handoff(
     arena: Allocator,
     summary: []const u8,
@@ -148,27 +157,115 @@ pub fn build_handoff(
     keep_tokens: u64,
     ledger: []const u8,
 ) Allocator.Error![]u8 {
-    const effective_keep = if (keep_tokens > 0) keep_tokens else DEFAULT_KEEP_TOKENS;
-    var budget: usize = @intCast(@min(effective_keep * 4, std.math.maxInt(usize)));
+    return build_handoff_capped(
+        arena,
+        summary,
+        record_entries,
+        keep_tokens,
+        ledger,
+        HANDOFF_MAX_BYTES,
+    );
+}
 
-    var first: usize = record_entries.len;
-    while (first > 0 and record_entries[first - 1].len <= budget) {
-        budget -= record_entries[first - 1].len;
-        first -= 1;
+/// Like `build_handoff`, with an explicit total byte ceiling `cap`.
+/// Preserves `SUMMARY_HEAD`, `summary`, and `ledger` first, then includes the newest verbatim
+/// entries whose wire length (including `"\n\n"` separators) fits within
+/// `@min(keep_tokens * 4, remaining_cap_bytes)`.
+pub fn build_handoff_capped(
+    arena: Allocator,
+    summary: []const u8,
+    record_entries: []const []const u8,
+    keep_tokens: u64,
+    ledger: []const u8,
+    cap: usize,
+) Allocator.Error![]u8 {
+    const effective_keep = if (keep_tokens > 0) keep_tokens else DEFAULT_KEEP_TOKENS;
+    const keep_bytes: usize = @intCast(@min(effective_keep * 4, std.math.maxInt(usize)));
+    const trimmed = std.mem.trim(u8, summary, " \t\r\n");
+
+    const ledger_total: usize = if (ledger.len > 0) 2 + ledger.len else 0;
+    const base_len = SUMMARY_HEAD.len + trimmed.len + ledger_total;
+
+    if (base_len <= cap) {
+        const rem_cap = cap - base_len;
+        const recent_overhead = 2 + RECENT_HEAD.len;
+        var first: usize = record_entries.len;
+        if (rem_cap > recent_overhead) {
+            var recent_budget = @min(keep_bytes, rem_cap - recent_overhead);
+            while (first > 0) {
+                const entry_cost = record_entries[first - 1].len + 2;
+                if (entry_cost > recent_budget) break;
+                recent_budget -= entry_cost;
+                first -= 1;
+            }
+        }
+        return format_handoff(arena, trimmed, ledger, record_entries[first..]);
     }
 
+    // Summary + ledger alone exceed `cap`: drop verbatim entries and clip summary safely
+    // (never empty when `trimmed` is non-empty and `cap` allows).
+    const head = if (cap < SUMMARY_HEAD.len)
+        SUMMARY_HEAD[0..agent_fold.utf8_floor(SUMMARY_HEAD, cap)]
+    else
+        SUMMARY_HEAD;
+    const after_head = cap - head.len;
+
+    if (ledger.len == 0) {
+        const clipped_summary = try agent_fold.clip_text_to_cap(arena, trimmed, after_head);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, head);
+        try out.appendSlice(arena, clipped_summary);
+        return out.items;
+    }
+
+    const min_summary: usize = if (trimmed.len == 0 or after_head == 0)
+        0
+    else
+        @min(trimmed.len, @max(@min(after_head / 4, 1024), 1));
+    if (ledger_total + min_summary <= after_head) {
+        const summary_budget = after_head - ledger_total;
+        const clipped_summary = try agent_fold.clip_text_to_cap(arena, trimmed, summary_budget);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, head);
+        try out.appendSlice(arena, clipped_summary);
+        try out.appendSlice(arena, "\n\n");
+        try out.appendSlice(arena, ledger);
+        return out.items;
+    }
+
+    const clipped_summary = try agent_fold.clip_text_to_cap(arena, trimmed, min_summary);
+    const rem_for_ledger = after_head -| clipped_summary.len;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, head);
+    try out.appendSlice(arena, clipped_summary);
+    if (rem_for_ledger > 2) {
+        const clipped_ledger = try agent_fold.clip_text_to_cap(arena, ledger, rem_for_ledger - 2);
+        if (clipped_ledger.len > 0) {
+            try out.appendSlice(arena, "\n\n");
+            try out.appendSlice(arena, clipped_ledger);
+        }
+    }
+    return out.items;
+}
+
+fn format_handoff(
+    arena: Allocator,
+    trimmed_summary: []const u8,
+    ledger: []const u8,
+    recent_entries: []const []const u8,
+) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, SUMMARY_HEAD);
-    try out.appendSlice(arena, std.mem.trim(u8, summary, " \t\r\n"));
+    try out.appendSlice(arena, trimmed_summary);
     if (ledger.len > 0) {
         try out.appendSlice(arena, "\n\n");
         try out.appendSlice(arena, ledger);
     }
 
-    if (first < record_entries.len) {
+    if (recent_entries.len > 0) {
         try out.appendSlice(arena, "\n\n");
         try out.appendSlice(arena, RECENT_HEAD);
-        for (record_entries[first..]) |entry| {
+        for (recent_entries) |entry| {
             try out.appendSlice(arena, entry);
             try out.appendSlice(arena, "\n\n");
         }
@@ -354,12 +451,13 @@ fn handle_summary_line(self: *FoldController, line: []const u8) Allocator.Error!
                     try src.read_fn(src.context, arena)
                 else
                     "";
-                const handoff = try build_handoff(
+                const handoff = try build_handoff_capped(
                     arena,
                     trimmed,
                     const_recs,
                     self.config.keep_tokens,
                     ledger,
+                    handoff_max_bytes(self.session.desc.wire),
                 );
                 try self.set_staged_handoff(handoff);
                 try self.session.set_pending_handoff(handoff);
@@ -1086,5 +1184,126 @@ test "backend_fold: prompts during fold or reset dispatch after compaction" {
         try testing.expectEqual(Session.State.in_turn, sess.state);
         const p2_wire = child.written.items[child.written.items.len - 1];
         try testing.expect(std.mem.find(u8, p2_wire, "after failed fold") != null);
+    }
+}
+
+// no reference test: backend/fold.zig is a new P8 L5 module absent at a0301b53d
+test "backend_fold: handoff caps large keep_tokens across all wires" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 100 entries x ~2.5 KB = ~250 KB of verbatim conversation.
+    const pad = try arena.alloc(u8, 2500);
+    @memset(pad, 'a');
+    var entries: std.ArrayList([]const u8) = .empty;
+    for (0..100) |i| {
+        const entry = try std.fmt.allocPrint(arena, "User: turn-{d:0>3} {s}", .{ i, pad });
+        try entries.append(arena, entry);
+    }
+    const summary = "## Goal\nShip the fix.\n\n## Done\n- Verified root cause.";
+    const ledger =
+        "Open user requests (verbatim, from the project db):\n#1 [open]: Fix handoff cap";
+
+    // 1. Every external wire (.acp, .stream_json, .codex_app_server) bounds total handoff
+    //    strictly <= HANDOFF_MAX_BYTES even with keep_tokens=65_000.
+    const wires = [_]descriptor.Wire{ .acp, .stream_json, .codex_app_server };
+    for (wires) |w| {
+        const cap = handoff_max_bytes(w);
+        try testing.expectEqual(HANDOFF_MAX_BYTES, cap);
+        const handoff = try build_handoff_capped(
+            arena,
+            summary,
+            entries.items,
+            65_000,
+            ledger,
+            cap,
+        );
+        try testing.expect(handoff.len <= HANDOFF_MAX_BYTES);
+        try testing.expect(std.mem.startsWith(u8, handoff, SUMMARY_HEAD));
+        try testing.expect(std.mem.find(u8, handoff, summary) != null);
+        try testing.expect(std.mem.find(u8, handoff, ledger) != null);
+        try testing.expect(std.mem.find(u8, handoff, RECENT_HEAD) != null);
+        try testing.expect(std.mem.find(u8, handoff, "User: turn-099 ") != null);
+        try testing.expect(std.mem.find(u8, handoff, "User: turn-000 ") == null);
+        const idx98 = std.mem.find(u8, handoff, "User: turn-098 ").?;
+        const idx99 = std.mem.find(u8, handoff, "User: turn-099 ").?;
+        try testing.expect(idx98 < idx99);
+    }
+
+    // Direct `build_handoff` also enforces `HANDOFF_MAX_BYTES`.
+    const direct_handoff = try build_handoff(arena, summary, entries.items, 65_000, ledger);
+    try testing.expect(direct_handoff.len <= HANDOFF_MAX_BYTES);
+    try testing.expect(std.mem.find(u8, direct_handoff, "User: turn-099 ") != null);
+    try testing.expect(std.mem.find(u8, direct_handoff, "User: turn-000 ") == null);
+
+    // 2. When summary + ledger themselves exceed cap, summary is clipped safely (never empty)
+    //    while SUMMARY_HEAD and ledger stay intact within the cap.
+    const huge_summary = try arena.alloc(u8, HANDOFF_MAX_BYTES + 16 * 1024);
+    @memset(huge_summary, 'S');
+    @memcpy(huge_summary[0..14], "SUMMARY_START ");
+    @memcpy(huge_summary[huge_summary.len - 12 ..], " SUMMARY_END");
+    const clipped_handoff = try build_handoff_capped(
+        arena,
+        huge_summary,
+        entries.items,
+        65_000,
+        ledger,
+        HANDOFF_MAX_BYTES,
+    );
+    try testing.expect(clipped_handoff.len <= HANDOFF_MAX_BYTES);
+    try testing.expect(std.mem.startsWith(u8, clipped_handoff, SUMMARY_HEAD));
+    try testing.expect(std.mem.find(u8, clipped_handoff, "SUMMARY_START") != null);
+    try testing.expect(std.mem.find(u8, clipped_handoff, "SUMMARY_END") != null);
+    try testing.expect(std.mem.find(u8, clipped_handoff, ledger) != null);
+    try testing.expect(std.mem.find(u8, clipped_handoff, RECENT_HEAD) == null);
+
+    // 3. End-to-end FoldController across all wires applies HANDOFF_MAX_BYTES with
+    //    keep_tokens=65_000 and preserves the next user prompt intact after compaction.
+    for (wires) |w| {
+        const desc = fold_descriptor(w);
+        var child = FoldFakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FoldFakeAdapter.init(testing.allocator);
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+        var fold = FoldController.init(testing.allocator, &sess, .{
+            .at_tokens = 180_000,
+            .keep_tokens = 65_000,
+        });
+        defer fold.deinit();
+
+        try sess.open();
+        try fold.on_line("READY:s-1");
+
+        // Populate > 200 KB of conversation record across turns.
+        for (0..85) |i| {
+            const turn_msg = try std.fmt.allocPrint(arena, "step-{d:0>3} {s}", .{ i, pad });
+            try sess.prompt("p", &.{.{ .text = turn_msg }});
+            if (i == 84) try fold.on_line("CONTEXT:190000,1000000");
+            try fold.on_line("TURN_END");
+        }
+        try testing.expectEqual(Phase.summarizing, fold.phase);
+
+        try fold.on_line("TEXT:## Goal\nCompact safely");
+        try fold.on_line("TURN_END");
+        try testing.expectEqual(Phase.resetting, fold.phase);
+        try testing.expect(fold.staged_handoff.len > 0);
+        try testing.expect(fold.staged_handoff.len <= HANDOFF_MAX_BYTES);
+        try testing.expect(std.mem.find(u8, fold.staged_handoff, "Compact safely") != null);
+        try testing.expect(std.mem.find(u8, fold.staged_handoff, "step-084 ") != null);
+        try testing.expect(std.mem.find(u8, fold.staged_handoff, "step-000 ") == null);
+
+        try fold.on_line("READY:s-2");
+        try sess.prompt("p-next", &.{.{ .text = "NEW_USER_MESSAGE_TAIL" }});
+        const sent = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.endsWith(u8, sent, "NEW_USER_MESSAGE_TAIL"));
+        try testing.expect(sent.len <= Session.prompt_safe_bytes(w) + 16);
     }
 }
