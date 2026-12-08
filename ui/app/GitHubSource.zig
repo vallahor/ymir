@@ -10,6 +10,8 @@ const KEYCHAIN_SERVICE = "ymir-github";
 const END = "\n--ymir-end--\n";
 const CONTROL_BYTES_MAX = 4096;
 const CALLS_MAX = 6;
+/// A test build never runs the Keychain tool: no prompt, and no host Keychain state.
+const KEYCHAIN = builtin.os.tag == .macos and !builtin.is_test;
 
 mode: Mode,
 origin: Origin,
@@ -69,7 +71,7 @@ fn discover(service: *Source, io: Io, scratch: Allocator) void {
         .fixtures => return,
         .live => |env| env,
     };
-    if (builtin.os.tag == .macos) {
+    if (KEYCHAIN) {
         const result = control(io, scratch, &.{
             "/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w",
         });
@@ -110,7 +112,7 @@ fn save(service: *Source, io: Io, scratch: Allocator, value: []const u8) ?[]cons
         service.keep_token(value, if (value.len == 0) .none else .keychain);
         return null;
     }
-    if (builtin.os.tag != .macos) return "The Keychain did not keep the token";
+    if (!KEYCHAIN) return "The Keychain did not keep the token";
     if (value.len == 0) {
         if (control(io, scratch, &.{
             "/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE,
@@ -522,4 +524,37 @@ fn timeout(io: Io, ms: u32) Io.Timeout {
         .clock = .awake,
         .raw = Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(ms)),
     } };
+}
+
+test "GitHubSource: a live source in a test build reads no Keychain and writes none" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const value = "ghp_aaaaaaaaaaaaaaaaaaaaaaaa";
+    try env.put("GITHUB_TOKEN", value);
+    var service: Source = .{ .mode = .{ .live = &env }, .origin = .{ .value = "" } };
+    defer service.deinit();
+
+    // Discover skips the Keychain and finds the token in the environment.
+    var discover_work: gh.Work = .discover;
+    var found = service.execute(gpa, io, &discover_work);
+    defer found.deinit();
+    try std.testing.expectEqual(gh.TokenSource.environment, found.source);
+    try std.testing.expectEqualStrings(value, service.token.value());
+
+    // A remove does not run the Keychain tool: it fails, and the token stays.
+    var remove_work: gh.Work = .remove;
+    var removed = service.execute(gpa, io, &remove_work);
+    defer removed.deinit();
+    const failed = removed.settings.?.failed;
+    try std.testing.expectEqualStrings("The Keychain did not keep the token", failed);
+    try std.testing.expectEqual(gh.TokenSource.environment, removed.source);
+
+    // A save does not run the Keychain tool: it fails, and the token stays.
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const refused = service.save(io, scratch_state.allocator(), "ghp_bbbbbbbbbbbbbbbbbbbbbbbb");
+    try std.testing.expectEqualStrings("The Keychain did not keep the token", refused.?);
+    try std.testing.expectEqualStrings(value, service.token.value());
 }

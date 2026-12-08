@@ -283,6 +283,8 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
 
     // End and force-discard: moves evidence, writes bundle, removes tree and branch.
     clock.wall += 5_000;
+    // The worker reported: with `enforce_done`, a turn without a report is sent back.
+    scheduler.actor.get(idx).report = .pass;
     try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "done" } } });
     try branch_ledger.record_run_end(db, "yw_c3", "ymir/yw_c3", "abc123", 1, clock.wall);
     try scheduler.send(.{ .cleanup_decide = .{ .run = idx, .how = .discard } });

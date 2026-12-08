@@ -320,7 +320,7 @@ the two switches, for example `auto · sandbox` or `auto · no sandbox`
 (`server/src/sandbox/guard.zig:switch_header`). The tests:
 
 - `server/src/runner/runner_test.zig` "runner: /ymir-sandbox writes the session switch, starts no turn, refuses an agent's off and shows the header";
-- `server/src/runner/process.zig` "runner process: the sandbox switch reads the settings files again after each change";
+- `server/src/runner/process_test.zig` "runner process: the sandbox switch reads the settings files again after each change";
 - `server/src/harness/procs_test.zig` "harness procs: the sandbox switch is asked at each command; off starts the command with no profile".
 
 ### Sandbox levels
