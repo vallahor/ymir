@@ -526,7 +526,11 @@ test "ymui component: medium text and icon targets do not move on keyboard focus
             _ = try probe.settle(control);
             const id = try probe.id_of("control");
             const box = probe.ctx.box_of(id).?;
-            try std.testing.expectEqual(28, box.height);
+            const expected: f32 = if (control == .button)
+                28
+            else
+                IconButton.side_of(&pixels, .medium);
+            try std.testing.expectEqual(expected, box.height);
             const label = if (control == .button)
                 "button"
             else
@@ -536,7 +540,7 @@ test "ymui component: medium text and icon targets do not move on keyboard focus
                 try std.testing.expectEqual(12, face.x - box.x);
                 try std.testing.expectEqual(12, box.x + box.width - face.x - face.width);
             } else {
-                try std.testing.expectEqual(28, box.width);
+                try std.testing.expectEqual(expected, box.width);
                 try std.testing.expectEqual(14, face.width);
                 try std.testing.expectEqual(box.center(), face.center());
             }

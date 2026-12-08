@@ -1,6 +1,7 @@
 const std = @import("std");
 const toolbar = @import("toolbar.zig");
 const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
@@ -58,7 +59,7 @@ test "ymui toolbar: grouped geometry and size in cells and pixels" {
         const copy = box(ctx, "copy");
         const reload = box(ctx, "reload");
         try expect_equal(m.control_height(.medium), box(ctx, "tools").height);
-        try expect_equal(m.control_height(.medium), reload.height);
+        try expect_equal(IconButton.side_of(&m, .medium), reload.height);
         if (m.unit == .pixel) try expect_equal(reload.height, reload.width);
         try expect(reload.x - copy.x - copy.width > copy.x - open.x - open.width);
         try expect(std.mem.find(u8, t.recorded(), "\"Open\"") != null);

@@ -34,7 +34,7 @@ const Tab = enum { branch, session };
 // the worker toolbar at 360, 540 and 800 px, scales 1 and 2, Branch and Session, 0 or 3 tests)
 test "diff toolbar: a narrow worker pane puts the views on a second row, inside the pane" {
     for ([2]f32{ 1, 2 }) |scale| {
-        for ([3]f32{ 360, 540, 800 }) |width| {
+        for ([3]f32{ 340, 540, 800 }) |width| {
             for ([2]Tab{ .branch, .session }) |tab| {
                 for ([2]u32{ 0, 3 }) |tests| {
                     try expect_geometry(scale, width, tab, tests);
@@ -85,7 +85,7 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
         last = r;
     }
     const tree = try box_of(ctx, "tree");
-    const compact = width == 360;
+    const compact = width == 340;
     try testing.expectEqual(compact, tree.y > source.y + source.height);
     if (tab == .branch) {
         const path = try box_of(ctx, "worker_path");
@@ -205,8 +205,8 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 10,10.5 12x12 role=ui color=text "±" icon=file_diff
         \\text 29,9.5 28x14 role=small color=text "Diff"
         \\text 65,10.5 12x12 role=ui color=muted "×" icon=close
-        \\text 494,7 14x14 role=ui color=muted "+" icon=plus
-        \\text 521,7 14x14 role=ui color=muted "⤢" icon=expand
+        \\text 500,5 14x14 role=ui color=muted "+" icon=plus
+        \\text 523,5 14x14 role=ui color=muted "⤢" icon=expand
         \\rectangle 0,32 540x88 color=background radius=card
         \\scissor_start 0,32 540x34
         \\text 13,41 56x16 role=ui color=text "Changes"
@@ -217,20 +217,20 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\text 127,43 12x12 role=small color=faint "→" icon=arrow_right
         \\text 150,42 28x14 role=small color=text "main"
         \\text 182,43 12x12 role=small color=faint "▾" icon=chevron_down
-        \\text 266,41 24x16 role=mono color=success "+12"
-        \\text 294,41 16x16 role=mono color=danger "-3"
-        \\text 325,42 14x14 role=ui color=muted "↻" icon=refresh
-        \\text 353,42 14x14 role=ui color=muted "⊟" icon=collapse_all
-        \\rectangle 376,37 46x24 color=background radius=card tag=views
-        \\rectangle 378,39 20x20 color=selection radius=round tag=stacked
-        \\text 381,42 14x14 role=ui color=strong "☰" icon=stacked
-        \\text 403,42 14x14 role=ui color=muted "◫" icon=split
-        \\rectangle 426,37 24x24 color=selection radius=round tag=wrap
-        \\text 431,42 14x14 role=ui color=strong "↩" icon=wrap
-        \\rectangle 454,37 24x24 color=selection radius=round tag=ws
-        \\text 459,42 14x14 role=ui color=strong "¶" icon=whitespace
-        \\text 487,42 14x14 role=ui color=muted "⚗" icon=flask_conical_off
-        \\text 515,42 14x14 role=ui color=muted "⊢" icon=tree
+        \\text 290,41 24x16 role=mono color=success "+12"
+        \\text 318,41 16x16 role=mono color=danger "-3"
+        \\text 347,42 14x14 role=ui color=muted "↻" icon=refresh
+        \\text 371,42 14x14 role=ui color=muted "⊟" icon=collapse_all
+        \\rectangle 392,37 46x24 color=background radius=card tag=views
+        \\rectangle 394,39 20x20 color=selection radius=round tag=stacked
+        \\text 397,42 14x14 role=ui color=strong "☰" icon=stacked
+        \\text 419,42 14x14 role=ui color=muted "◫" icon=split
+        \\rectangle 442,39 20x20 color=selection radius=round tag=wrap
+        \\text 445,42 14x14 role=ui color=strong "↩" icon=wrap
+        \\rectangle 466,39 20x20 color=selection radius=round tag=ws
+        \\text 469,42 14x14 role=ui color=strong "¶" icon=whitespace
+        \\text 493,42 14x14 role=ui color=muted "⚗" icon=flask_conical_off
+        \\text 517,42 14x14 role=ui color=muted "⊢" icon=tree
         \\border 0,32 540x34 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
         \\scissor_end 0,0 0x0
         \\scissor_start 0,66 540x54

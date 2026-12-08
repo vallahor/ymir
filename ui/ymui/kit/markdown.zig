@@ -950,7 +950,6 @@ pub fn draw_fence_header(
     var action: FenceAction = .none;
     if (btns.show_wrap) {
         if (try IconButton.button(ctx, wrap_src, .wrap, .{
-            .size = .medium,
             .tag = "wrap_fence",
             .on = wrapped,
             .tooltip_text = if (wrapped) "Disable line wrap" else "Wrap lines",
@@ -960,7 +959,6 @@ pub fn draw_fence_header(
     }
     if (btns.show_run) {
         if (try IconButton.button(ctx, run_src, .play, .{
-            .size = .medium,
             .tag = "run_fence",
             .tooltip_text = "Run in terminal",
         })) {
@@ -970,7 +968,6 @@ pub fn draw_fence_header(
     if (btns.show_copy) {
         _ = try Clipboard.draw(ctx, copy_src, body, .{
             .key = copy_key,
-            .size = .medium,
             .tag = "copy_fence",
             .tooltip_text = "Copy code",
             .copied_tooltip = "",
@@ -1090,7 +1087,6 @@ pub fn draw_table_copy_bar(
     defer ctx.close();
     var action: TableCopyFormat = .none;
     if (try Clipboard.draw(ctx, csv_src, null, .{
-        .size = .medium,
         .tag = "copy_table_csv",
         .icon = .file,
         .tooltip_text = "Copy as CSV",
@@ -1101,7 +1097,6 @@ pub fn draw_table_copy_bar(
         action = .csv;
     }
     if (try Clipboard.draw(ctx, markdown_src, null, .{
-        .size = .medium,
         .tag = "copy_table_md",
         .tooltip_text = "Copy as Markdown",
         .copied_tooltip = "",

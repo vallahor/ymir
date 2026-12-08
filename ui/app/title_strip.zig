@@ -157,7 +157,7 @@ pub fn draw(
                 ctx,
                 @src(),
                 .more,
-                sizes.chip,
+                sizes.toggle,
                 crumbs.session_menu_open,
                 "session_menu",
                 "Session actions",

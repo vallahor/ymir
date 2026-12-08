@@ -106,7 +106,10 @@ test "app sidebar: a narrow pixel card keeps its allocated width" {
     const toolbar = try box_of(ctx, "side_search_row");
     try testing.expectEqual(clipped_card.width, (try box_of(ctx, "sidebar")).width);
     try testing.expect(toolbar.width > clipped_card.width);
-    try testing.expectEqual(32, (try box_of(ctx, "side_new_session")).width);
+    try testing.expectEqual(
+        ymui.IconButton.DEFAULT_SIDE,
+        (try box_of(ctx, "side_new_session")).width,
+    );
 }
 
 test "app sidebar: the search row follows the list's edges, its top gap equals its side gap" {
@@ -2943,7 +2946,8 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     try testing.expectEqual(tab.y, plus.y);
     try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
     try testing.expect(plus.x > tab.x + tab.width);
-    try testing.expectEqual(24, max.width);
+    try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, max.width);
+    try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, plus.width);
     try testing.expectEqual(strip.x + strip.width, max.x + max.width);
     // The toolbar: source, head → base, the totals, then the icon buttons in this order on
     // one line.
@@ -2962,7 +2966,11 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
         try testing.expectApproxEqAbs(toolbar.y + toolbar.height / 2, box.y + box.height / 2, 1);
         last_x = box.x + box.width;
     }
-    try testing.expectEqual(24, (try box_of(ctx, "wrap")).width);
+    for ([_][]const u8{ "refresh", "all", "stacked", "split", "wrap", "ws", "tree" }) |tag| {
+        const btn = try box_of(ctx, tag);
+        try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, btn.width);
+        try testing.expectEqual(ymui.IconButton.DEFAULT_SIDE, btn.height);
+    }
     // The file rows under the toolbar, one per file.
     const first = try box_of(ctx, "file_0");
     try testing.expectEqual(toolbar.y + toolbar.height, first.y);

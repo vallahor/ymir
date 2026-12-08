@@ -1931,7 +1931,6 @@ pub const Palette = struct {
         var close_tree = elements.open(ctx);
         const close_box = try close_tree.begin_free(ctx, div().flex_col().h(.grow).pt(.sm));
         const close_button = try ymui.IconButton.button(ctx, @src(), .close, .{
-            .size = .medium,
             .tag = "palette_close",
             .accessible_label = "Close command palette",
             .tab_index = 1,

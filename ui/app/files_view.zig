@@ -423,7 +423,7 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
     const refresh = if (ctx.metrics.unit == .pixel)
         try ymui.IconButton.button(ctx, @src(), .refresh, .{
             .shape = .fixed,
-            .side = ctx.metrics.control_height(.medium),
+            .side = ymui.IconButton.side_of(&ctx.metrics, .default),
             .tag = "files_refresh",
             .tooltip_text = "Refresh",
             .tab = false,
@@ -767,7 +767,7 @@ fn draw_preview(
             _ = try ymui.label(ctx, @src(), name, .{ .color = .muted, .wrap = .none });
         }
         folder_box.end(ctx);
-        const btn_size = ctx.metrics.control_height(.compact);
+        const btn_size = ymui.IconButton.side_of(&ctx.metrics, .default);
         if (try ymui.IconButton.button(ctx, @src(), .copy, .{
             .shape = .fixed,
             .side = btn_size,

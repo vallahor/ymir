@@ -784,7 +784,6 @@ pub fn plan_nav_button(
     const clicked = try ymui.IconButton.button(ctx, @src(), icon, .{
         .tag = tag,
         .key = .{ .text = tag },
-        .size = .compact,
         .disabled = !enabled,
         .tooltip_text = tip,
         .accessible_label = tip,
@@ -960,12 +959,11 @@ pub fn worker_plan_popup(
             .overflow_x_hidden()
             .child(elements.text(c.meta).text_role(.small).text_color(.muted)
             .whitespace_nowrap());
-        const close_w = ctx.metrics.control_height(.compact);
+        const close_w = ymui.IconButton.side_of(&ctx.metrics, .default);
         const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
             .gap(.sm).child(Gap.w(close_w)).child(meta_text));
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
             .tag = "worker_plan_close",
-            .size = .compact,
             .accessible_label = "Close",
         })) {
             outcome.closed = true;
@@ -974,7 +972,7 @@ pub fn worker_plan_popup(
         meta.end(ctx);
     } else {
         // Single page: centered title with Close at right and no nav arrows.
-        const close_w = ctx.metrics.control_height(.compact);
+        const close_w = ymui.IconButton.side_of(&ctx.metrics, .default);
         var header_tree = elements.open(ctx);
         const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
             .gap(.sm).child(Gap.w(close_w)));
@@ -987,7 +985,6 @@ pub fn worker_plan_popup(
         try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
             .tag = "worker_plan_close",
-            .size = .compact,
             .accessible_label = "Close",
         })) {
             outcome.closed = true;

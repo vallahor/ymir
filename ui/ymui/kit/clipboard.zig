@@ -60,7 +60,7 @@ pub const Options = struct {
     tab_index: u16 = 0,
     look: Look = .control,
     feedback: Feedback = .replace,
-    size: metrics.ControlSize = .compact,
+    size: metrics.ControlSize = .default,
     /// Required for `.plain_icon`.
     side: f32 = 0,
     icon: Icon = .copy,
@@ -118,7 +118,7 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
         .tag = meta.tag,
         .disabled = meta.disabled,
         .tab_index = meta.tab_index,
-        .size = if (meta.control_size_set) meta.control_size else .compact,
+        .size = if (meta.control_size_set) meta.control_size else .default,
     });
 }
 

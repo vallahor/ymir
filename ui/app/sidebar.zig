@@ -78,6 +78,7 @@ const PIXEL_LINE: f32 = 20;
 /// The sizes of the sidebar in the unit of the metrics.
 const Sizes = struct {
     search: f32,
+    action_button: f32,
     icon_tile: f32,
     worker: f32,
     /// A project's header and the Pinned header.
@@ -114,6 +115,7 @@ const Sizes = struct {
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
         .search = 32,
+        .action_button = kit.IconButton.DEFAULT_SIDE,
         .icon_tile = 16,
         .worker = 48,
         .folder = 32,
@@ -141,6 +143,7 @@ const Sizes = struct {
     /// In cells: one line per row, a line between two open projects.
     const CELLS: Sizes = .{
         .search = 1,
+        .action_button = 1,
         .icon_tile = 1,
         .worker = 2,
         .folder = 1,
@@ -1993,16 +1996,19 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const field_pad: f32 = @floatFromInt(ctx.metrics.space(.md));
     // A project card's side padding, and a project header's room before its folder.
     const inset: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm)) else 0;
+    const right_inset: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.row_gap)) else 0;
     const field_left: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     // Reserve the field's two insets, its icon and its gap before the caption. The buttons
     // keep their targets even when the surrounding card clips the end of the toolbar.
     const field_min = field_left + sizes.icon_tile + 2 * field_pad;
-    const row_min = 2 * inset + field_min + button_count * (sizes.search + row_gap);
+    const row_min = inset + right_inset + field_min +
+        button_count * (sizes.action_button + row_gap);
     const row_width: ymui.element.Sizing =
         if (pixels) .{ .fixed = @max(width, row_min) } else .grow;
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
         .tag("side_search_row").flex_row().w(row_width).h(.{ .fixed = sizes.search })
-        .px(if (pixels) .sm else .none).gap(.xs).items_center());
+        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none)
+        .gap(.xs).items_center());
     const key = view_key.hash(.{ .search = .{
         .width = width,
         .active_only = app.side.active_only,
@@ -2048,7 +2054,7 @@ fn search_build(
     const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
     const eye_look: kit.IconButton.Options = .{
         .shape = .action,
-        .side = sizes.search,
+        .side = sizes.action_button,
         .tag = "side_active_only",
         .tooltip_text = eye_tip,
     };
@@ -2059,7 +2065,7 @@ fn search_build(
     }
     const open_look: kit.IconButton.Options = .{
         .shape = .action,
-        .side = sizes.search,
+        .side = sizes.action_button,
         .tag = "side_open_folder",
         .tooltip_text = "Open folder",
     };
@@ -2068,7 +2074,7 @@ fn search_build(
     }
     const new_look: kit.IconButton.Options = .{
         .shape = .action,
-        .side = sizes.search,
+        .side = sizes.action_button,
         .tag = "side_new_session",
         .tooltip_text = "New session",
     };
@@ -2108,7 +2114,7 @@ fn sync_status_more_usage(app: *App, ctx: *Context) void {
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("side_foot")
         .flex_row().w(.grow).h(.{ .fixed = sizes.foot }).items_center());
-    const button = @min(sizes.foot, sizes.search);
+    const button = sizes.action_button;
     const look: kit.IconButton.Options = .{
         .shape = .action,
         .side = button,
@@ -2437,7 +2443,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
     if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
-        const side = sizes.icon_tile + 6;
+        const side = sizes.action_button;
         const pin_look: kit.IconButton.Options = .{
             .shape = .action,
             .side = side,
@@ -2722,7 +2728,7 @@ fn draw_session(
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
             _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, .{
                 .shape = .action,
-                .side = sizes.icon_tile + 4,
+                .side = sizes.action_button,
                 .tag = "session_pin",
                 .tooltip_text = pin_tip,
                 .interaction = pin_hit,

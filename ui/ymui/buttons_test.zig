@@ -420,7 +420,10 @@ test "ymui buttons: an icon-only button is square, fires and shows its tooltip" 
     _ = try probe.settle(screen);
     const box = try probe.box_of("gear");
     const face = probe.shown(command.Icon.settings.glyph()).?;
-    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 22, .height = 22 }, box);
+    try std.testing.expectEqual(
+        Rect{ .x = 4, .y = 4, .width = IconButton.DEFAULT_SIDE, .height = IconButton.DEFAULT_SIDE },
+        box,
+    );
     try std.testing.expectEqual(box.center(), face.center());
     // The tooltip shows after the hover delay only.
     try probe.t.move_to(probe.ctx, "gear");
@@ -460,6 +463,51 @@ test "ymui buttons: an icon-only button in cells is one cell, and disabled takes
     try std.testing.expectEqual(0, fired);
     try std.testing.expectEqual(Id.none, probe.ctx.focus);
     try std.testing.expect(!probe.ring_shown());
+}
+
+test "ymui buttons: IconButton pixel sides follow 18/20/24/28 at 1x and 2x with centered icons" {
+    const Sized = struct {
+        size: metrics.ControlSize,
+        pub fn run(screen: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
+            _ = try IconButton.button(ctx, @src(), .settings, .{
+                .tag = "btn",
+                .size = screen.size,
+            });
+            element.box_end(ctx);
+        }
+    };
+    const sizes = [_]metrics.ControlSize{ .compact, .default, .medium, .large };
+    const sides_1x = [_]f32{ 18, IconButton.DEFAULT_SIDE, 24, 28 };
+    for ([_]f32{ 1, 2 }) |scale| {
+        const frame = metrics.Metrics.pixels(
+            .{ .width = 240 * scale, .height = 120 * scale },
+            scale,
+        );
+        for (sizes, sides_1x) |size, side_1x| {
+            var probe: Probe(Sized) = try .init(frame, .{});
+            defer probe.deinit();
+            _ = try probe.settle(.{ .size = size });
+            const box = try probe.box_of("btn");
+            const face = probe.shown(command.Icon.settings.glyph()).?;
+            const expected = side_1x * scale;
+            try std.testing.expectEqual(expected, box.width);
+            try std.testing.expectEqual(expected, box.height);
+            try std.testing.expectEqual(expected, IconButton.side_of(&frame, size));
+            try std.testing.expect(face.width < box.width);
+            try std.testing.expect(face.height < box.height);
+            try std.testing.expectEqual(box.center(), face.center());
+        }
+    }
+    for (sizes) |size| {
+        var probe: Probe(Sized) = try .init(cells, .{});
+        defer probe.deinit();
+        _ = try probe.settle(.{ .size = size });
+        const box = try probe.box_of("btn");
+        try std.testing.expectEqual(@as(f32, 1), box.width);
+        try std.testing.expectEqual(@as(f32, 1), box.height);
+        try std.testing.expectEqual(@as(f32, 1), IconButton.side_of(&cells, size));
+    }
 }
 
 const HoverReveal = struct {
