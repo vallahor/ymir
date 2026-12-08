@@ -548,3 +548,112 @@ test "spend usage_summary: empty project or session scope ID returns empty summa
     });
     try testing.expectEqual(@as(u64, 2), global.totals.records);
 }
+
+test "spend usage_ledger: DbUsageRecorder parent and subagent subtree rollup and dedupe" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+
+    var parent_rec: ledger.DbUsageRecorder = .{
+        .db = db,
+        .project_id = "proj-tree",
+        .project_path = "/work/proj-tree",
+        .session_id = "sess-root",
+        .root_session_id = "sess-root",
+        .run_id = "",
+    };
+    var child_a: ledger.DbUsageRecorder = .{
+        .db = db,
+        .project_id = "proj-tree",
+        .project_path = "/work/proj-tree",
+        .session_id = "w-alpha",
+        .root_session_id = "sess-root",
+        .run_id = "w-alpha",
+    };
+    var child_b: ledger.DbUsageRecorder = .{
+        .db = db,
+        .project_id = "proj-tree",
+        .project_path = "/work/proj-tree",
+        .session_id = "w-beta",
+        .root_session_id = "sess-root",
+        .run_id = "w-beta",
+    };
+
+    const p_sink = parent_rec.recorder();
+    const a_sink = child_a.recorder();
+    const b_sink = child_b.recorder();
+
+    // Parent conversation call + duplicate retry (same dedupe_key must not double-count).
+    p_sink.record(.{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .kind = .conversation,
+        .tokens = .{ .input = 100_000, .output = 10_000, .cache_read = 50_000 },
+        .dedupe_key = "sess-root::1:1:conversation",
+    });
+    p_sink.record(.{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .kind = .conversation,
+        .tokens = .{ .input = 999_999, .output = 999_999 },
+        .dedupe_key = "sess-root::1:1:conversation",
+    });
+    // Invalid provider is gracefully ignored (logs warning, does not fail).
+    p_sink.record(.{
+        .ts_ms = BASE_TS,
+        .provider = "   ",
+        .model = "model-alpha",
+        .tokens = .{ .input = 500 },
+        .dedupe_key = "sess-root::1:bad:conversation",
+    });
+    // Two child workers on different providers sharing root_session_id = "sess-root".
+    a_sink.record(.{
+        .ts_ms = BASE_TS + HOUR_MS,
+        .provider = "openai",
+        .model = "model-beta",
+        .kind = .conversation,
+        .tokens = .{ .input = 200_000, .output = 20_000 },
+        .dedupe_key = "w-alpha:w-alpha:1:1:conversation",
+    });
+    b_sink.record(.{
+        .ts_ms = BASE_TS + 2 * HOUR_MS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .kind = .summary,
+        .tokens = .{ .input = 10_000, .output = 1_000 },
+        .reported_cost_usd = 0.02,
+        .dedupe_key = "w-beta:w-beta:1:1:summary",
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const with_subagents = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .session = .{ .session_id = "sess-root", .include_subagents = true } },
+        .window = .all,
+        .now_ms = BASE_TS + 3 * HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 3), with_subagents.totals.records);
+    try testing.expectEqual(@as(u64, 3), with_subagents.totals.sessions_count);
+    try testing.expectEqual(@as(usize, 2), with_subagents.providers.len);
+    try testing.expectEqual(@as(u64, 310_000), with_subagents.totals.input_tokens);
+    try testing.expectEqual(@as(u64, 31_000), with_subagents.totals.output_tokens);
+    try testing.expectApproxEqAbs(@as(f64, 0.02), with_subagents.cost.other, 1e-9);
+
+    const parent_only = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .session = .{ .session_id = "sess-root", .include_subagents = false } },
+        .window = .all,
+        .now_ms = BASE_TS + 3 * HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 1), parent_only.totals.records);
+    try testing.expectEqual(@as(u64, 1), parent_only.totals.sessions_count);
+    try testing.expectEqual(@as(u64, 100_000), parent_only.totals.input_tokens);
+    try testing.expectEqual(@as(u64, 10_000), parent_only.totals.output_tokens);
+}

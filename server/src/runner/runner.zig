@@ -25,6 +25,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const session = @import("../session/session.zig");
 const store = @import("../store/store.zig");
+const sqlite = @import("../store/sqlite.zig");
+const prices = @import("../spend/prices.zig");
+const usage_summary = @import("../spend/usage_summary.zig");
 const protocol = @import("../wire/protocol.zig");
 const methods = @import("../wire/methods.zig");
 const envelope = @import("../wire/envelope.zig");
@@ -322,6 +325,10 @@ key_check: ?provider_check.Transport = null,
 catalogs_dir: []const u8 = "",
 usage_reader: ?UsageCache.Reader = null,
 usage_cache: UsageCache = .empty,
+summary_limit_caches: [SUMMARY_LIMIT_CACHES_MAX]ProviderLimitCache = @splat(.{}),
+ymir_db: ?sqlite.Db = null,
+pricer: prices.Pricer = .none,
+price_source: ?prices.Source = null,
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
@@ -330,6 +337,18 @@ const LOCK_RETRY_MS: u32 = 100;
 const STATS_STEPS_MAX = 64;
 /// `overloaded` replies ask the client to try again after this time.
 pub const RETRY_AFTER_MS: i64 = 1000;
+/// Maximum number of per-provider limit cache slots kept for `x-ymir/usage.summary`.
+const SUMMARY_LIMIT_CACHES_MAX: usize = 16;
+
+const ProviderLimitCache = struct {
+    provider_buf: [UsageCache.PROVIDER_BYTES_MAX]u8 = undefined,
+    provider_len: u8 = 0,
+    cache: UsageCache = .empty,
+
+    fn provider(slot: *const ProviderLimitCache) []const u8 {
+        return slot.provider_buf[0..slot.provider_len];
+    }
+};
 /// The longest session id (`[A-Za-z0-9_-]`).
 pub const SESSION_ID_BYTES_MAX = 128;
 /// session.db settings rows of the runner itself: the working folder and the project root,
@@ -527,6 +546,12 @@ pub const Options = struct {
     run_thinking: ?layers.ThinkingParent = null,
     /// The authorized account reader for this runner; null: usage is unsupported.
     usage_reader: ?UsageCache.Reader = null,
+    /// Global ymir.db for `x-ymir/usage.{summary,price_override,price_refresh}`; null: unsupported.
+    ymir_db: ?sqlite.Db = null,
+    /// Pricer backed by `ymir_db`; `.none` when unavailable.
+    pricer: prices.Pricer = .none,
+    /// Optional price catalog source override for tests; null uses `prices.HttpSource`.
+    price_source: ?prices.Source = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
     plugins: ?*Host = null,
@@ -831,6 +856,9 @@ pub fn open(
         .out = out,
         .agent = options.agent,
         .usage_reader = options.usage_reader,
+        .ymir_db = options.ymir_db,
+        .pricer = options.pricer,
+        .price_source = options.price_source,
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
@@ -1027,6 +1055,18 @@ fn open_writer(
         };
     }
     return error.Busy;
+}
+
+/// Reads `<root>/.ymir/local/project.json`'s `id`, falling back to `root` when absent.
+pub fn read_project_id_or_root(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+) error{OutOfMemory}![]u8 {
+    const id = try read_project_id(gpa, io, root);
+    if (id.len > 0) return id;
+    gpa.free(id);
+    return gpa.dupe(u8, root);
 }
 
 fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{OutOfMemory}![]u8 {
@@ -4152,6 +4192,9 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"files/undo" => runner.files_undo(arena, message),
         .@"x-ymir/payload" => runner.payload(arena, message),
         .@"x-ymir/usage" => runner.provider_usage(arena, message),
+        .@"x-ymir/usage.summary" => runner.usage_summary_rpc(arena, message),
+        .@"x-ymir/usage.price_override" => runner.usage_price_override(arena, message, caller),
+        .@"x-ymir/usage.price_refresh" => runner.usage_price_refresh(arena, message, caller),
         .@"x-ymir/continuation" => runner.continuation_rpc(arena, message, caller),
         .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
         .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
@@ -4547,6 +4590,526 @@ fn provider_usage(
         value.windows = snapshot.wire_rows(&rows);
     }
     try runner.reply(message.id, .{ .value = value });
+}
+
+fn current_selected_provider(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+) std.mem.Allocator.Error![]const u8 {
+    const idle_model = if (runner.busy()) "" else try runner.model_in_force(arena);
+    const model = if (idle_model.len == 0) try runner.agent.selected(arena) else idle_model;
+    const prefix = model[0..@min(model.len, UsageCache.PROVIDER_BYTES_MAX + 1)];
+    if (std.mem.findScalar(u8, prefix, '/')) |slash| {
+        if (slash + 1 == model.len) return "";
+        return model[0..slash];
+    }
+    return "";
+}
+
+fn summary_limit_cache(runner: *Runner, provider: []const u8) ?*UsageCache {
+    if (provider.len == 0 or provider.len > UsageCache.PROVIDER_BYTES_MAX) return null;
+    for (&runner.summary_limit_caches) |*slot| {
+        if (slot.provider_len > 0 and std.mem.eql(u8, slot.provider(), provider)) {
+            return &slot.cache;
+        }
+    }
+    for (&runner.summary_limit_caches) |*slot| {
+        if (slot.provider_len == 0) {
+            @memcpy(slot.provider_buf[0..provider.len], provider);
+            slot.provider_len = @intCast(provider.len);
+            slot.cache = .empty;
+            return &slot.cache;
+        }
+    }
+    return null;
+}
+
+fn convert_token_totals(totals: usage_summary.TokenTotals) protocol.XUsageTokenTotals {
+    return .{
+        .input_tokens = totals.input_tokens,
+        .cache_read_tokens = totals.cache_read_tokens,
+        .cache_write_tokens = totals.cache_write_tokens,
+        .cache_write_1h_tokens = totals.cache_write_1h_tokens,
+        .output_tokens = totals.output_tokens,
+        .reasoning_tokens = totals.reasoning_tokens,
+        .total_tokens = totals.total_tokens,
+        .model_calls = totals.model_calls,
+        .records = totals.records,
+        .unpriced_records = totals.unpriced_records,
+        .unpriced_tokens = totals.unpriced_tokens,
+        .sessions_count = totals.sessions_count,
+        .projects_count = totals.projects_count,
+    };
+}
+
+fn convert_cost_totals(cost: usage_summary.CostTotals) protocol.XUsageCostTotals {
+    return .{
+        .total = cost.total,
+        .input = cost.input,
+        .cache_read = cost.cache_read,
+        .cache_write = cost.cache_write,
+        .output = cost.output,
+        .other = cost.other,
+        .cache_savings = cost.cache_savings,
+        .speed_premium = cost.speed_premium,
+        .provider_reported_usd = cost.provider_reported_usd,
+        .estimated_usd = cost.estimated_usd,
+        .summary_cost_usd = cost.summary_cost_usd,
+    };
+}
+
+fn pull_provider_limit(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    reader: UsageCache.Reader,
+    provider: []const u8,
+    selected_provider: []const u8,
+) std.mem.Allocator.Error!?protocol.XUsageLimit {
+    if (provider.len == 0 or provider.len > UsageCache.PROVIDER_BYTES_MAX) return null;
+    const scope: UsageCache.Scope = .{
+        .project_root = runner.root,
+        .session = runner.session_id,
+        .provider = provider,
+    };
+    const resolved = reader.vtable.resolve(reader.context, scope);
+    if (resolved == null) {
+        const reason = if (reader.vtable.reason) |reason_fn|
+            reason_fn(reader.context, scope)
+        else
+            .none;
+        if (reason == .none) return null;
+        return .{
+            .provider = try arena.dupe(u8, provider),
+            .state = @tagName(UsageCache.State.unavailable),
+            .failure = @tagName(reason),
+        };
+    }
+    const cache: *UsageCache = if (std.mem.eql(u8, provider, selected_provider))
+        &runner.usage_cache
+    else
+        runner.summary_limit_cache(provider) orelse return null;
+    const view = cache.pull(reader, scope, runner.clock, arena);
+    var windows_out: []const protocol.XUsageLimitWindow = &.{};
+    var updated_at_ms: ?i64 = null;
+    if (view.snapshot) |*snapshot| {
+        updated_at_ms = snapshot.updated_at_ms;
+        var wire_buf: [UsageSnapshot.ROWS_MAX]UsageSnapshot.WireRow = undefined;
+        const wire_rows = snapshot.wire_rows(&wire_buf);
+        const converted = try arena.alloc(protocol.XUsageLimitWindow, wire_rows.len);
+        for (wire_rows, converted) |row, *out| {
+            out.* = .{
+                .kind = @tagName(row.kind),
+                .label = try arena.dupe(u8, row.label),
+                .used_fraction = row.used_fraction,
+                .resets_at_ms = row.resets_at_ms,
+                .period_ms = row.period_ms,
+                .amount = row.amount,
+                .unit = if (row.unit) |u| try arena.dupe(u8, u) else null,
+            };
+        }
+        windows_out = converted;
+    }
+    const err_text: ?[]const u8 = if (view.status != 0)
+        try arena.print("HTTP {d}", .{view.status})
+    else
+        null;
+    return .{
+        .provider = try arena.dupe(u8, provider),
+        .state = @tagName(view.state),
+        .updated_at_ms = updated_at_ms,
+        .windows = windows_out,
+        .@"error" = err_text,
+        .failure = if (view.failure == .none) null else @tagName(view.failure),
+        .retry_in_ms = if (view.retry_in_ms == 0) null else view.retry_in_ms,
+    };
+}
+
+fn collect_summary_limits(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    params: protocol.XUsageSummaryParams,
+    summary_providers: []const []const u8,
+) std.mem.Allocator.Error![]const protocol.XUsageLimit {
+    if (params.author) |author| {
+        if (!std.mem.eql(u8, author.via, "local")) return &.{};
+    }
+    const reader = runner.usage_reader orelse return &.{};
+    const selected = try runner.current_selected_provider(arena);
+    var candidates: std.ArrayList([]const u8) = .empty;
+    if (params.provider) |prov| {
+        if (prov.len > 0) try candidates.append(arena, prov);
+    } else {
+        if (selected.len > 0) try candidates.append(arena, selected);
+        for (summary_providers) |prov| {
+            if (prov.len == 0) continue;
+            var seen = false;
+            for (candidates.items) |existing| {
+                if (std.mem.eql(u8, existing, prov)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try candidates.append(arena, prov);
+        }
+    }
+    var limits: std.ArrayList(protocol.XUsageLimit) = .empty;
+    for (candidates.items) |prov| {
+        if (try runner.pull_provider_limit(arena, reader, prov, selected)) |limit| {
+            try limits.append(arena, limit);
+        }
+    }
+    return limits.items;
+}
+
+fn usage_summary_rpc(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    const params = try runner.params_of(protocol.XUsageSummaryParams, arena, message) orelse return;
+    if (params.tz_offset_min < -840 or params.tz_offset_min > 840) {
+        return runner.reply_path(
+            message.id,
+            "tz_offset_min",
+            "tz_offset_min must be between -840 and 840",
+        );
+    }
+    const db = runner.ymir_db orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "ymir.db is not available",
+    );
+    const default_project = if (runner.project_id.len > 0) runner.project_id else runner.root;
+    const scope: usage_summary.Scope = switch (params.scope) {
+        .global => .global,
+        .project => .{ .project = if (params.project_id) |pid|
+            (if (pid.len > 0) pid else default_project)
+        else
+            default_project },
+        .session => .{ .session = .{
+            .session_id = if (params.session_id) |sid|
+                (if (sid.len > 0) sid else runner.session_id)
+            else
+                runner.session_id,
+            .include_subagents = params.include_subagents,
+        } },
+    };
+    const window: usage_summary.Window = switch (params.window) {
+        .@"24h" => .h24,
+        .@"7d" => .d7,
+        .@"30d" => .d30,
+        .@"90d" => .d90,
+        .all => .all,
+    };
+    const group_by: usage_summary.GroupBy = switch (params.group_by) {
+        .model => .model,
+        .day => .day,
+        .project => .project,
+        .session => .session,
+        .provider => .provider,
+    };
+    const provider_filter: ?[]const u8 = if (params.provider) |p|
+        (if (p.len > 0) p else null)
+    else
+        null;
+    const summary = usage_summary.summarize(db, arena, runner.pricer, .{
+        .scope = scope,
+        .window = window,
+        .now_ms = runner.clock.wall_ms(),
+        .provider = provider_filter,
+        .group_by = group_by,
+        .include_summaries = params.include_summaries,
+        .tz_offset_min = params.tz_offset_min,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return runner.reply_kind(message.id, .internal, "usage summary query failed"),
+    };
+
+    const daily = try arena.alloc(protocol.XUsageDailyPoint, summary.daily.len);
+    for (summary.daily, daily) |point, *out| {
+        out.* = .{
+            .day_ymd = try arena.dupe(u8, &point.day_ymd),
+            .provider = point.provider,
+            .total_tokens = point.total_tokens,
+            .cost_usd = point.cost_usd,
+            .cache_savings_usd = point.cache_savings_usd,
+            .records = point.records,
+        };
+    }
+    const rows = try arena.alloc(protocol.XUsageBreakdownRow, summary.rows.len);
+    for (summary.rows, rows) |row, *out| {
+        out.* = .{
+            .key = row.key,
+            .label = row.label,
+            .provider = row.provider,
+            .totals = convert_token_totals(row.totals),
+            .cost = convert_cost_totals(row.cost),
+            .records = row.records,
+            .sessions_count = row.sessions_count,
+        };
+    }
+    const limits = try runner.collect_summary_limits(arena, params, summary.providers);
+    try runner.reply(message.id, protocol.XUsageSummaryResult{
+        .totals = convert_token_totals(summary.totals),
+        .cost = convert_cost_totals(summary.cost),
+        .daily = daily,
+        .rows = rows,
+        .providers = summary.providers,
+        .unlisted_models = summary.unlisted_models,
+        .limits = limits,
+    });
+}
+
+fn rate_value_valid(value: f64) bool {
+    return std.math.isFinite(value) and value >= 0.0 and value <= prices.MAX_RATE_PER_MILLION;
+}
+
+fn list_manual_price_rows(
+    db: sqlite.Db,
+    arena: std.mem.Allocator,
+) prices.Error![]const protocol.XPriceOverrideRow {
+    const manual_rows = try prices.list_manual(db, arena);
+    const out = try arena.alloc(protocol.XPriceOverrideRow, manual_rows.len);
+    for (manual_rows, out) |row, *dst| {
+        dst.* = .{
+            .provider = row.provider,
+            .model = row.model,
+            .currency = @tagName(row.currency),
+            .unit = @tagName(row.unit),
+            .fetched_at = row.fetched_at,
+            .snapshot = .{ .json = row.snapshot },
+        };
+    }
+    return out;
+}
+
+fn encode_manual_rate_snapshot(
+    arena: std.mem.Allocator,
+    input: f64,
+    output: f64,
+    cache_read: ?f64,
+    cache_write: ?f64,
+    cache_write_1h: ?f64,
+) (std.mem.Allocator.Error || codec.EncodeError)![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.writeAll("{\"rates\":{\"input\":");
+    try codec.write_float(w, input);
+    try w.writeAll(",\"output\":");
+    try codec.write_float(w, output);
+    if (cache_read) |v| {
+        try w.writeAll(",\"cache_read\":");
+        try codec.write_float(w, v);
+    }
+    if (cache_write) |v| {
+        try w.writeAll(",\"cache_write\":");
+        try codec.write_float(w, v);
+    }
+    if (cache_write_1h) |v| {
+        try w.writeAll(",\"cache_write_1h\":");
+        try codec.write_float(w, v);
+    }
+    try w.writeAll("}}");
+    return out.written();
+}
+
+fn usage_price_override(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    const params = try runner.params_of(
+        protocol.XUsagePriceOverrideParams,
+        arena,
+        message,
+    ) orelse return;
+    if (!caller.admin()) {
+        return runner.reply_kind(message.id, .forbidden, "price overrides require admin");
+    }
+    const db = runner.ymir_db orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "ymir.db is not available",
+    );
+    switch (params.action) {
+        .list => {
+            const rows = list_manual_price_rows(db, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return runner.reply_kind(
+                    message.id,
+                    .internal,
+                    "failed to list manual price overrides",
+                ),
+            };
+            try runner.reply(message.id, protocol.XUsagePriceOverrideResult{
+                .action = .list,
+                .overrides = rows,
+            });
+        },
+        .set => {
+            const provider = std.mem.trim(u8, params.provider orelse "", " \t\r\n");
+            if (provider.len == 0) {
+                return runner.reply_path(message.id, "provider", "provider is required");
+            }
+            const model = std.mem.trim(u8, params.model orelse "", " \t\r\n");
+            if (model.len == 0) {
+                return runner.reply_path(message.id, "model", "model is required");
+            }
+            const input = params.input orelse {
+                return runner.reply_path(message.id, "input", "input rate is required");
+            };
+            if (!rate_value_valid(input)) {
+                return runner.reply_path(message.id, "input", "input rate is out of range");
+            }
+            const output = params.output orelse {
+                return runner.reply_path(message.id, "output", "output rate is required");
+            };
+            if (!rate_value_valid(output)) {
+                return runner.reply_path(message.id, "output", "output rate is out of range");
+            }
+            if (params.cache_read) |v| if (!rate_value_valid(v)) {
+                return runner.reply_path(
+                    message.id,
+                    "cache_read",
+                    "cache_read rate is out of range",
+                );
+            };
+            if (params.cache_write) |v| if (!rate_value_valid(v)) {
+                return runner.reply_path(
+                    message.id,
+                    "cache_write",
+                    "cache_write rate is out of range",
+                );
+            };
+            if (params.cache_write_1h) |v| if (!rate_value_valid(v)) {
+                return runner.reply_path(
+                    message.id,
+                    "cache_write_1h",
+                    "cache_write_1h rate is out of range",
+                );
+            };
+            const snapshot = try encode_manual_rate_snapshot(
+                arena,
+                input,
+                output,
+                params.cache_read,
+                params.cache_write,
+                params.cache_write_1h,
+            );
+            prices.put_manual(db, arena, .{
+                .provider = provider,
+                .model = model,
+                .kind = .manual,
+                .source_url = "",
+                .fetched_at = runner.clock.wall_ms(),
+                .snapshot = snapshot,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadValue => return runner.reply_kind(
+                    message.id,
+                    .invalid_params,
+                    "invalid manual price override",
+                ),
+                else => return runner.reply_kind(
+                    message.id,
+                    .internal,
+                    "failed to save manual price override",
+                ),
+            };
+            const rows = list_manual_price_rows(db, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => &.{},
+            };
+            try runner.reply(message.id, protocol.XUsagePriceOverrideResult{
+                .action = .set,
+                .overrides = rows,
+            });
+        },
+        .delete => {
+            const provider = std.mem.trim(u8, params.provider orelse "", " \t\r\n");
+            if (provider.len == 0) {
+                return runner.reply_path(message.id, "provider", "provider is required");
+            }
+            const model = std.mem.trim(u8, params.model orelse "", " \t\r\n");
+            if (model.len == 0) {
+                return runner.reply_path(message.id, "model", "model is required");
+            }
+            const deleted = prices.delete_manual(db, provider, model) catch {
+                return runner.reply_kind(
+                    message.id,
+                    .internal,
+                    "failed to delete manual price override",
+                );
+            };
+            try runner.reply(message.id, protocol.XUsagePriceOverrideResult{
+                .action = .delete,
+                .deleted = deleted,
+            });
+        },
+    }
+}
+
+fn usage_price_refresh(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    const params = try runner.params_of(
+        protocol.XUsagePriceRefreshParams,
+        arena,
+        message,
+    ) orelse return;
+    if (!caller.admin()) {
+        return runner.reply_kind(message.id, .forbidden, "price refresh requires admin");
+    }
+    const db = runner.ymir_db orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "ymir.db is not available",
+    );
+    const now_ms = runner.clock.wall_ms();
+    if (!params.force) {
+        const need_primary = prices.needs_refresh(db, prices.SOURCE_URL, now_ms) catch {
+            return runner.reply_kind(message.id, .internal, "failed to check price cache age");
+        };
+        const need_secondary = prices.needs_refresh(
+            db,
+            prices.SECONDARY_SOURCE_URL,
+            now_ms,
+        ) catch {
+            return runner.reply_kind(message.id, .internal, "failed to check price cache age");
+        };
+        if (!need_primary and !need_secondary) {
+            return runner.reply(message.id, protocol.XUsagePriceRefreshResult{
+                .skipped = true,
+                .any_ok = true,
+            });
+        }
+    }
+    var http_client: std.http.Client = .{ .allocator = runner.gpa, .io = runner.io };
+    defer http_client.deinit();
+    var http_source: prices.HttpSource = .{ .client = &http_client };
+    const source = runner.price_source orelse http_source.source();
+    const report = prices.refresh_all(db, arena, source, now_ms) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return runner.reply_kind(message.id, .internal, "price refresh failed"),
+    };
+    try runner.reply(message.id, protocol.XUsagePriceRefreshResult{
+        .skipped = false,
+        .any_ok = report.any_ok(),
+        .primary = .{
+            .source_url = report.primary.source_url,
+            .rows_written = report.primary.rows_written,
+            .failure = report.primary.failure,
+        },
+        .secondary = .{
+            .source_url = report.secondary.source_url,
+            .rows_written = report.secondary.rows_written,
+            .failure = report.secondary.failure,
+        },
+    });
 }
 
 /// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
@@ -8947,4 +9510,383 @@ fn store_settings(
         }, null);
     }
     return .{ .seq = seq };
+}
+
+test "runner: usage.summary aggregates scopes, refuses bad enums, and includes limits" {
+    const t = std.testing;
+    const ymir_db = @import("../store/ymir_db.zig");
+    const usage_ledger = @import("../spend/usage_ledger.zig");
+    const FakeClock = @import("../clock.zig").FakeClock;
+
+    const FakeLimitReader = struct {
+        project: []const u8,
+        reads: u32 = 0,
+        const vtable: UsageCache.Reader.VTable = .{ .resolve = resolve_fn, .read = read_fn };
+
+        fn reader(self: *@This()) UsageCache.Reader {
+            return .{ .context = self, .vtable = &vtable };
+        }
+
+        fn resolve_fn(context: *anyopaque, scope: UsageCache.Scope) ?UsageCache.Key {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (!std.mem.eql(u8, scope.project_root, self.project)) return null;
+            if (std.mem.eql(u8, scope.provider, "prov_a")) {
+                return .{
+                    .credential = @fromBackingInt(1),
+                    .provider = @fromBackingInt(1),
+                    .plugin = @fromBackingInt(0),
+                };
+            }
+            return null;
+        }
+
+        fn read_fn(
+            context: *anyopaque,
+            _: UsageCache.Key,
+            _: u64,
+            buffer: *[UsageSnapshot.RESPONSE_BYTES_MAX]u8,
+        ) UsageCache.ReadError!UsageCache.ReadResult {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reads += 1;
+            const body =
+                "{\"version\":1,\"updated_at_ms\":1800000000000," ++
+                "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25}]}";
+            @memcpy(buffer[0..body.len], body);
+            return .{ .snapshot = @intCast(body.len) };
+        }
+    };
+
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    try prices.put_manual(db, t.allocator, .{
+        .provider = "prov_a",
+        .model = "model_1",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3}}",
+    });
+    const now_ms: i64 = 1_800_000_000_000;
+    var fake: agent_module.FakeAgent = .init(t.allocator);
+    defer fake.deinit();
+    var clock: FakeClock = .{};
+    clock.set_wall_ms(now_ms);
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = t.allocator };
+    var limit_reader: FakeLimitReader = .{ .project = root };
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+
+    var runner = try Runner.open(t.allocator, t.io, &out.writer, .{
+        .root = root,
+        .launch_folder = root,
+        .session = "s_1",
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .settings_files = .{},
+        .ymir_db = db,
+        .pricer = db_pricer.pricer(),
+        .usage_reader = limit_reader.reader(),
+    });
+    defer runner.close();
+
+    const current_project_id = if (runner.project_id.len > 0) runner.project_id else root;
+    _ = try usage_ledger.record(db, .{
+        .ts_ms = now_ms - 1000,
+        .project_id = current_project_id,
+        .project_path = root,
+        .session_id = "s_1",
+        .root_session_id = "s_1",
+        .provider = "prov_a",
+        .model = "model_1",
+        .kind = .conversation,
+        .tokens = .{ .input = 100_000, .output = 10_000, .cache_read = 50_000 },
+        .dedupe_key = "rpc:1",
+    });
+    _ = try usage_ledger.record(db, .{
+        .ts_ms = now_ms - 500,
+        .project_id = current_project_id,
+        .project_path = root,
+        .session_id = "w_child",
+        .root_session_id = "s_1",
+        .run_id = "w_child",
+        .provider = "prov_b",
+        .model = "model_2",
+        .kind = .summary,
+        .tokens = .{ .input = 10_000, .output = 2_000 },
+        .reported_cost_usd = 0.05,
+        .dedupe_key = "rpc:2",
+    });
+    _ = try usage_ledger.record(db, .{
+        .ts_ms = now_ms - 250,
+        .project_id = "/other/project",
+        .project_path = "/other/project",
+        .session_id = "s_other",
+        .root_session_id = "s_other",
+        .provider = "prov_b",
+        .model = "model_2",
+        .kind = .conversation,
+        .tokens = .{ .input = 50_000, .output = 5_000 },
+        .reported_cost_usd = 0.10,
+        .dedupe_key = "rpc:3",
+    });
+
+    // Global default scope includes all 3 records plus provider limits for prov_a.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":3") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"cache_savings\":0.135") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"other\":0.05") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"limits\":[{\"provider\":\"prov_a\"") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"used_fraction\":0.25") != null);
+
+    // Session scope with include_subagents=true vs false.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"include_subagents\":true}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":2") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"include_subagents\":false}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":1") != null);
+
+    // Project scope defaults to runner's current project (2 records, excludes /other/project).
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"project\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"records\":2") != null);
+
+    // Remote caller gets empty limits array (local account usage is never exposed remotely).
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"author\":{\"id\":\"u\",\"name\":\"U\"," ++
+            "\"via\":\"link:remote\"}}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"limits\":[]") != null);
+
+    // Invalid closed enum tags are rejected cleanly.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"scope\":\"galaxy\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"window\":\"10y\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/usage.summary\"," ++
+            "\"params\":{\"session\":\"s_1\",\"group_by\":\"host\"}}",
+    }) |req| {
+        out.clearRetainingCapacity();
+        try runner.handle_line(req);
+        try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"invalid_params\"") != null);
+    }
+}
+
+test "runner: usage.price_override manages manual prices and refuses invalid requests" {
+    const t = std.testing;
+    const ymir_db = @import("../store/ymir_db.zig");
+    const FakeClock = @import("../clock.zig").FakeClock;
+
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    var fake: agent_module.FakeAgent = .init(t.allocator);
+    defer fake.deinit();
+    var clock: FakeClock = .{};
+    clock.set_wall_ms(1_800_000_000_000);
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+
+    var runner = try Runner.open(t.allocator, t.io, &out.writer, .{
+        .root = root,
+        .launch_folder = root,
+        .session = "s_1",
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .settings_files = .{},
+        .ymir_db = db,
+    });
+    defer runner.close();
+
+    // Set a manual override with cache rates.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"action\":\"set\",\"provider\":\"acme\"," ++
+            "\"model\":\"m-1\",\"input\":4,\"output\":16,\"cache_read\":0.4," ++
+            "\"cache_write\":5,\"cache_write_1h\":8}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"action\":\"set\"") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"cache_write_1h\":8") != null);
+
+    // List returns the persisted manual override.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"action\":\"list\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"provider\":\"acme\"") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"model\":\"m-1\"") != null);
+
+    // Delete removes it and reports deleted=true, then deleted=false on repeat.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"action\":\"delete\",\"provider\":\"acme\"," ++
+            "\"model\":\"m-1\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"deleted\":true") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"action\":\"delete\",\"provider\":\"acme\"," ++
+            "\"model\":\"m-1\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"deleted\":false") != null);
+
+    // Unknown action enum and negative rate are refused.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"action\":\"purge\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"invalid_params\"") != null);
+
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"action\":\"set\",\"provider\":\"acme\"," ++
+            "\"model\":\"m-1\",\"input\":-1,\"output\":2}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"invalid_params\"") != null);
+
+    // Non-admin caller is forbidden.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/usage.price_override\"," ++
+            "\"params\":{\"session\":\"s_1\",\"level\":\"view\",\"action\":\"list\"}}",
+    );
+    try t.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
+}
+
+test "runner: usage.price_refresh respects TTL unless forced and reports source outcomes" {
+    const t = std.testing;
+    const ymir_db = @import("../store/ymir_db.zig");
+    const FakeClock = @import("../clock.zig").FakeClock;
+
+    const MockPriceSource = struct {
+        fetches: u32 = 0,
+        fail_secondary: bool = false,
+
+        fn source(self: *@This()) prices.Source {
+            return .{ .context = self, .fetch_fn = fetch_fn };
+        }
+
+        fn fetch_fn(
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            url: []const u8,
+            _: u32,
+        ) std.mem.Allocator.Error!prices.Source.Fetched {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.fetches += 1;
+            if (std.mem.eql(u8, url, prices.SOURCE_URL)) {
+                return .{ .data = try arena.dupe(
+                    u8,
+                    "{\"acme\":{\"models\":{\"m1\":{\"cost\":{\"input\":2,\"output\":8}}}}}",
+                ) };
+            }
+            if (self.fail_secondary) return .{ .failure = "secondary offline" };
+            return .{ .data = try arena.dupe(
+                u8,
+                "{\"acme/m2\":{\"litellm_provider\":\"acme\"," ++
+                    "\"input_cost_per_token\":0.000001,\"output_cost_per_token\":0.000004}}",
+            ) };
+        }
+    };
+
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    var fake: agent_module.FakeAgent = .init(t.allocator);
+    defer fake.deinit();
+    var clock: FakeClock = .{};
+    clock.set_wall_ms(1_800_000_000_000);
+    var mock_source: MockPriceSource = .{};
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+
+    var runner = try Runner.open(t.allocator, t.io, &out.writer, .{
+        .root = root,
+        .launch_folder = root,
+        .session = "s_1",
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .settings_files = .{},
+        .ymir_db = db,
+        .price_source = mock_source.source(),
+    });
+    defer runner.close();
+
+    // First refresh fetches both catalogs when empty.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/usage.price_refresh\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    try t.expectEqual(@as(u32, 2), mock_source.fetches);
+    try t.expect(std.mem.find(u8, out.written(), "\"skipped\":false") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"any_ok\":true") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"rows_written\":1") != null);
+
+    // Second refresh within TTL skips without fetching.
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/usage.price_refresh\"," ++
+            "\"params\":{\"session\":\"s_1\",\"force\":false}}",
+    );
+    try t.expectEqual(@as(u32, 2), mock_source.fetches);
+    try t.expect(std.mem.find(u8, out.written(), "\"skipped\":true") != null);
+
+    // Forced refresh re-fetches even within TTL and surfaces per-source failure cleanly.
+    mock_source.fail_secondary = true;
+    out.clearRetainingCapacity();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/usage.price_refresh\"," ++
+            "\"params\":{\"session\":\"s_1\",\"force\":true}}",
+    );
+    try t.expectEqual(@as(u32, 4), mock_source.fetches);
+    try t.expect(std.mem.find(u8, out.written(), "\"skipped\":false") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"any_ok\":true") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\"failure\":\"secondary offline\"") != null);
 }

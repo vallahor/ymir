@@ -1978,6 +1978,150 @@ pub const XResult = struct {
     pub const omit_empty = .{"value"};
 };
 
+pub const XUsageScope = enum { global, project, session };
+pub const XUsageWindow = enum { @"24h", @"7d", @"30d", @"90d", all };
+pub const XUsageGroupBy = enum { model, day, project, session, provider };
+
+pub const XUsageSummaryParams = struct {
+    session: []const u8,
+    author: ?Author = null,
+    scope: XUsageScope = .global,
+    project_id: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    include_subagents: bool = true,
+    window: XUsageWindow = .@"30d",
+    provider: ?[]const u8 = null,
+    group_by: XUsageGroupBy = .model,
+    include_summaries: bool = true,
+    tz_offset_min: i32 = 0,
+};
+
+pub const XUsageTokenTotals = struct {
+    input_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
+    cache_write_1h_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    reasoning_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    model_calls: u64 = 0,
+    records: u64 = 0,
+    unpriced_records: u64 = 0,
+    unpriced_tokens: u64 = 0,
+    sessions_count: u64 = 0,
+    projects_count: u64 = 0,
+};
+
+pub const XUsageCostTotals = struct {
+    total: f64 = 0,
+    input: f64 = 0,
+    cache_read: f64 = 0,
+    cache_write: f64 = 0,
+    output: f64 = 0,
+    other: f64 = 0,
+    cache_savings: f64 = 0,
+    speed_premium: f64 = 0,
+    provider_reported_usd: f64 = 0,
+    estimated_usd: f64 = 0,
+    summary_cost_usd: f64 = 0,
+};
+
+pub const XUsageDailyPoint = struct {
+    day_ymd: []const u8 = "",
+    provider: []const u8 = "",
+    total_tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    cache_savings_usd: f64 = 0,
+    records: u64 = 0,
+};
+
+pub const XUsageBreakdownRow = struct {
+    key: []const u8 = "",
+    label: []const u8 = "",
+    provider: []const u8 = "",
+    totals: XUsageTokenTotals = .{},
+    cost: XUsageCostTotals = .{},
+    records: u64 = 0,
+    sessions_count: u64 = 0,
+};
+
+pub const XUsageLimitWindow = struct {
+    kind: []const u8 = "",
+    label: []const u8 = "",
+    used_fraction: ?f64 = null,
+    resets_at_ms: ?i64 = null,
+    period_ms: ?i64 = null,
+    amount: ?f64 = null,
+    unit: ?[]const u8 = null,
+};
+
+pub const XUsageLimit = struct {
+    provider: []const u8 = "",
+    state: []const u8 = "",
+    updated_at_ms: ?i64 = null,
+    windows: []const XUsageLimitWindow = &.{},
+    @"error": ?[]const u8 = null,
+    failure: ?[]const u8 = null,
+    retry_in_ms: ?u32 = null,
+};
+
+pub const XUsageSummaryResult = struct {
+    totals: XUsageTokenTotals = .{},
+    cost: XUsageCostTotals = .{},
+    daily: []const XUsageDailyPoint = &.{},
+    rows: []const XUsageBreakdownRow = &.{},
+    providers: []const []const u8 = &.{},
+    unlisted_models: []const []const u8 = &.{},
+    limits: []const XUsageLimit = &.{},
+};
+
+pub const XPriceOverrideAction = enum { list, set, delete };
+
+pub const XUsagePriceOverrideParams = struct {
+    session: []const u8,
+    action: XPriceOverrideAction,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    input: ?f64 = null,
+    output: ?f64 = null,
+    cache_read: ?f64 = null,
+    cache_write: ?f64 = null,
+    cache_write_1h: ?f64 = null,
+};
+
+pub const XPriceOverrideRow = struct {
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    currency: []const u8 = "",
+    unit: []const u8 = "",
+    fetched_at: i64 = 0,
+    snapshot: Raw = .{},
+};
+
+pub const XUsagePriceOverrideResult = struct {
+    action: XPriceOverrideAction = .list,
+    overrides: []const XPriceOverrideRow = &.{},
+    deleted: bool = false,
+};
+
+pub const XUsagePriceRefreshParams = struct {
+    session: []const u8,
+    force: bool = false,
+};
+
+pub const XPriceSourceRefresh = struct {
+    source_url: []const u8 = "",
+    rows_written: u32 = 0,
+    failure: ?[]const u8 = null,
+};
+
+pub const XUsagePriceRefreshResult = struct {
+    skipped: bool = false,
+    any_ok: bool = false,
+    primary: ?XPriceSourceRefresh = null,
+    secondary: ?XPriceSourceRefresh = null,
+};
+
 pub const MailSendParams = struct {
     /// The sender.
     session: []const u8,
@@ -2480,6 +2624,9 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/oracle", XParams, XResult),
     types("x-ymir/continue_at", XParams, XResult),
     types("x-ymir/usage", XParams, XResult),
+    types("x-ymir/usage.summary", XUsageSummaryParams, XUsageSummaryResult),
+    types("x-ymir/usage.price_override", XUsagePriceOverrideParams, XUsagePriceOverrideResult),
+    types("x-ymir/usage.price_refresh", XUsagePriceRefreshParams, XUsagePriceRefreshResult),
     types("x-ymir/backlog/list", XBacklogListParams, XBacklogListResult),
     types("x-ymir/backlog/answer", XBacklogAnswerParams, XBacklogItemResult),
     types("x-ymir/backlog/set", XBacklogSetParams, XBacklogItemResult),

@@ -133,6 +133,9 @@ pub const table = [_]Method{
     entry("x-ymir/oracle", .drive, .client, experimental, .none),
     entry("x-ymir/continue_at", .drive, .client, experimental, .none),
     entry("x-ymir/usage", .view, .client, experimental, .runner),
+    entry("x-ymir/usage.summary", .view, .client, experimental, .runner),
+    entry("x-ymir/usage.price_override", .admin, .client, experimental, .runner),
+    entry("x-ymir/usage.price_refresh", .admin, .client, experimental, .runner),
     // The project's backlog (subagent/backlog.zig). Its event is not stored, so no reply has a seq.
     entry("x-ymir/backlog/list", .view, .client, experimental, .runner),
     entry("x-ymir/backlog/answer", .drive, .client, experimental, .runner),
@@ -238,8 +241,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 100: 98 plus x-ymir/host/{shutdown,closing}.
-    try testing.expectEqual(@as(usize, 100), table.len);
+    // 103: 100 plus x-ymir/usage.{summary,price_override,price_refresh}.
+    try testing.expectEqual(@as(usize, 103), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -254,7 +257,21 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 73), advertised.len);
+    try testing.expectEqual(@as(usize, 76), advertised.len);
+    const usage_summary_method = get(find("x-ymir/usage.summary").?);
+    try testing.expectEqual(Level.view, usage_summary_method.level);
+    try testing.expect(usage_summary_method.flags.experimental);
+    try testing.expect(!usage_summary_method.flags.mutating);
+    try testing.expectEqual(Served.runner, usage_summary_method.served);
+    for ([_][]const u8{
+        "x-ymir/usage.price_override",
+        "x-ymir/usage.price_refresh",
+    }) |name| {
+        const method = get(find(name).?);
+        try testing.expectEqual(Level.admin, method.level);
+        try testing.expect(method.flags.experimental);
+        try testing.expectEqual(Served.runner, method.served);
+    }
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",

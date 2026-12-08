@@ -69,6 +69,8 @@ const RUN_ID_MAX = host.SESSION_ID_MAX;
 const ERROR_MAX = run_module.RESULT_MAX;
 /// The text a run gets when a person resumes it with `subagents/resume`.
 pub const RESUME_TEXT = "A person resumed you: go on with your task.";
+/// Supervisor root session id inherited by worker runners for `usage_ledger` subtree rollup.
+pub const ROOT_SESSION_ENV = "YMIR_ROOT_SESSION";
 
 /// One worker runner process. `pending`: the scheduler asked for it; it starts after the
 /// scheduler's message (a start inside the message would read a row not yet written).
@@ -1394,21 +1396,25 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
     }
 }
 
-/// A worker inherits workspace trust only from the live session at the head of its chain.
-/// Returns that session's accepted hosts (`runners.Runner.trust_hosts`); null: not trusted.
-fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
+/// Resolves the supervisor root session id at the head of `run`'s parent chain.
+fn root_session_of(project: *Project, run: *const Run) ?[]const u8 {
     var parent = run.parent;
     for (0..Actor.DEPTH_MAX) |_| {
-        if (std.mem.cutPrefix(u8, parent, "sup:")) |session| {
-            const slot = host.runners.runner_of(h, session) orelse return null;
-            const runner = &h.runners[slot];
-            if (runner.project != project.index or !runner.workspace_trusted) return null;
-            return runner.trust_hosts;
-        }
+        if (std.mem.cutPrefix(u8, parent, "sup:")) |session| return session;
         const index = project.scheduler.actor.find(parent) orelse return null;
         parent = project.scheduler.actor.get(index).parent;
     }
     return null;
+}
+
+/// A worker inherits workspace trust only from the live session at the head of its chain.
+/// Returns that session's accepted hosts (`runners.Runner.trust_hosts`); null: not trusted.
+fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
+    const session = root_session_of(project, run) orelse return null;
+    const slot = host.runners.runner_of(h, session) orelse return null;
+    const runner = &h.runners[slot];
+    if (runner.project != project.index or !runner.workspace_trusted) return null;
+    return runner.trust_hosts;
 }
 
 /// The environment entry whose command replaces `<exe> --run --worker` (tests): its value split
@@ -1483,7 +1489,8 @@ fn start_options(
         if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
             std.mem.startsWith(u8, entry, "YMIR_TRUST=") or
             std.mem.startsWith(u8, entry, "YMIR_TRUST_HOSTS=") or
-            std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
+            std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=") or
+            std.mem.startsWith(u8, entry, ROOT_SESSION_ENV ++ "=")) continue;
         if (state_dir.len > 0 and std.mem.startsWith(u8, entry, paths.STATE_ENV ++ "=")) continue;
         try env.append(arena, entry);
     }
@@ -1495,6 +1502,9 @@ fn start_options(
         try env.append(arena, try arena.print("{s}={s}", .{ paths.STATE_ENV, state_dir }));
     }
     try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
+    if (root_session_of(project, run)) |root_session| {
+        try env.append(arena, try arena.print("{s}={s}", .{ ROOT_SESSION_ENV, root_session }));
+    }
     const state = try paths.project_file(arena, .native, root, .state);
     try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));
     return .{

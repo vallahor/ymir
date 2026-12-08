@@ -73,6 +73,9 @@ const policy_section = @import("../policy/section.zig");
 const tooling_module = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
 const prices = @import("../spend/prices.zig");
+const usage_ledger = @import("../spend/usage_ledger.zig");
+pub const UsageRecorder = usage_ledger.UsageRecorder;
+pub const UsageCallEvent = usage_ledger.CallEvent;
 const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
@@ -217,6 +220,9 @@ run_stats: telemetry.RunStats = .{},
 rules: rules_module.Set,
 /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
 emit_ns: std.atomic.Value(u64) = .init(0),
+/// Monotonic counters for deterministic `usage_ledger` dedupe keys across threads.
+usage_turn_seq: std.atomic.Value(u64) = .init(0),
+usage_call_seq: std.atomic.Value(u64) = .init(0),
 
 // Shared with the task thread: under `mutex`.
 mutex: std.Io.Mutex = .init,
@@ -491,6 +497,10 @@ pub const Config = struct {
     keepwarm: bool = true,
     /// Prices a call whose provider reports no cost (ymir.db's model_price).
     pricer: prices.Pricer = .none,
+    /// Records every model call (conversation, summary, keepwarm) into `usage_ledger`.
+    usage_recorder: UsageRecorder = .none,
+    /// Optional worker run id included in deterministic `usage_ledger` dedupe keys.
+    usage_run_id: []const u8 = "",
     /// The values ymir knows to be secret: masked in each tool result with the key shapes.
     secrets: ?*secret_mask.Known = null,
     /// Builds `secrets` again before each batch: a grant or a changed env file counts at once.
@@ -1490,6 +1500,7 @@ fn run_task(native: *Native) void {
     switch (native.task) {
         .none => unreachable,
         .turn => {
+            _ = native.usage_turn_seq.fetchAdd(1, .monotonic);
             native.run_stats = .start(native.clock.monotonic_ns());
             defer native.set_queue_reserve(0);
             const turned = native.turn();
@@ -2904,10 +2915,52 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
     return native.count_usage(usage, .conversation);
 }
 
+fn record_usage(
+    native: *Native,
+    got: types.Usage,
+    kind: usage_ledger.RecordKind,
+    ts_ms: i64,
+) void {
+    if (native.config.usage_recorder.record_fn == null) return;
+    const turn_seq = native.usage_turn_seq.load(.monotonic);
+    const call_seq = native.usage_call_seq.fetchAdd(1, .monotonic) + 1;
+    var dedupe_buf: [256]u8 = undefined;
+    const session_part = native.config.session[0..@min(native.config.session.len, 96)];
+    const run_part = native.config.usage_run_id[0..@min(native.config.usage_run_id.len, 96)];
+    const dedupe_key: ?[]const u8 = std.fmt.bufPrint(&dedupe_buf, "{s}:{s}:{d}:{d}:{s}", .{
+        session_part,
+        run_part,
+        turn_seq,
+        call_seq,
+        @tagName(kind),
+    }) catch null;
+    native.config.usage_recorder.record(.{
+        .ts_ms = ts_ms,
+        .provider = native.config.descriptor.id,
+        .model = native.config.model,
+        .kind = kind,
+        .tokens = .{
+            .input = got.input,
+            .output = got.output,
+            .cache_read = got.cache_read,
+            .cache_write = got.cache_write,
+            .cache_write_1h = @min(got.cache_write_1h, got.cache_write),
+        },
+        .reported_cost_usd = got.cost,
+        .dedupe_key = dedupe_key,
+    });
+}
+
 fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry.Cost {
     const got = usage orelse return null;
-    // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
-    // A summary is not priced: it counts its tokens and reported cost only.
+    // Outside the lock: the pricer and ledger recorder access ymir.db. The request keeps its
+    // model until it ends. A summary is not priced for turn stats: it counts tokens and reported
+    // cost only, while the ledger records all call kinds for unified spend analysis.
+    const ledger_kind: usage_ledger.RecordKind = switch (kind) {
+        .conversation => .conversation,
+        .summary => .summary,
+    };
+    native.record_usage(got, ledger_kind, native.clock.wall_ms());
     const estimate: ?f64 = if (kind == .conversation)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
@@ -4952,7 +5005,9 @@ fn ping_once(native: *Native) bool {
     };
     const outcome = native.call_with_login(&native.kept_request, &collect, .ping, &cut);
     const now = native.clock.wall_ms();
-    if (collect.usage == null) {
+    if (collect.usage) |got| {
+        native.record_usage(got, .keepwarm, now);
+    } else {
         // The round's end or the user's stop cut it: not a failed ping.
         if (native.ping_stop.load(.acquire) or native.stopped()) return false;
         const result = outcome catch return native.keepwarm.pinged(now, null);

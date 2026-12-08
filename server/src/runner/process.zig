@@ -78,6 +78,7 @@ const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
+const usage_ledger = @import("../spend/usage_ledger.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const start_scout = @import("../subagent/start_scout.zig");
 const highlight_module = @import("../syntax/highlight.zig");
@@ -119,6 +120,8 @@ pub const WORKER_USAGE =
     "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
+/// Supervisor root session id inherited by worker runners for `usage_ledger` subtree rollup.
+pub const ROOT_SESSION_ENV = "YMIR_ROOT_SESSION";
 const IS_WINDOWS = builtin.os.tag == .windows;
 const STDIN_TOKEN: Loop.Token = 1;
 const AGENT_TOKEN: Loop.Token = 2;
@@ -275,6 +278,50 @@ fn worker_run_of(
     defer db.close();
     try db.busy_timeout(store.BUSY_TIMEOUT_MS);
     return worker_db.run_get(db, arena, id);
+}
+
+/// Resolves the supervisor root session id for `usage_ledger` subtree rollup.
+/// Main sessions use their own id, oracle sessions use their source session, and worker runners
+/// inherit `YMIR_ROOT_SESSION` or walk `project.db`'s parent chain up to `sup:<session>`.
+fn resolve_root_session_id(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    session_id: []const u8,
+    worker_run: ?WorkerRun,
+    env_root: ?[]const u8,
+) []const u8 {
+    if (worker_run) |run_row| {
+        if (env_root) |val| {
+            const trimmed = std.mem.trim(u8, val, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+        if (std.mem.cutPrefix(u8, run_row.parent, "sup:")) |sup| {
+            if (sup.len > 0) return sup;
+        }
+        const path = paths.project_file(arena, paths.Os.native, root, .project_db) catch
+            return session_id;
+        const path_z = arena.dupeSentinel(u8, path, 0) catch return session_id;
+        var refusal: store.Refusal = undefined;
+        var db = store.open(.project, path_z, .read_only, &refusal) catch return session_id;
+        defer db.close();
+        db.busy_timeout(store.BUSY_TIMEOUT_MS) catch |err| {
+            std.log.warn("runner: busy_timeout for root session lookup failed: {t}", .{err});
+        };
+        var parent = run_row.parent;
+        for (0..32) |_| {
+            if (std.mem.cutPrefix(u8, parent, "sup:")) |sup| {
+                if (sup.len > 0) return sup;
+            }
+            const next = (worker_db.run_get(db, arena, parent) catch return session_id) orelse
+                return session_id;
+            parent = next.parent;
+        }
+        return session_id;
+    }
+    if (oracle_source_of(arena, root, session_id)) |source| {
+        if (source.len > 0) return source;
+    }
+    return session_id;
 }
 
 // no reference test: the Zig runner reads its own run row; this project has more runs than
@@ -1190,6 +1237,24 @@ pub fn run(
     defer if (global_db) |*db| db.close();
     var db_pricer: prices.DbPricer = undefined;
     if (global_db) |db| db_pricer = .{ .db = db, .gpa = gpa };
+    const project_id = try Runner.read_project_id_or_root(arena, io, root);
+    const root_session_id = resolve_root_session_id(
+        arena,
+        root,
+        session_id,
+        worker_run,
+        init.environ_map.get(ROOT_SESSION_ENV),
+    );
+    const worker_run_id = if (worker_run) |row| row.id else "";
+    var db_usage_recorder: usage_ledger.DbUsageRecorder = undefined;
+    if (global_db) |db| db_usage_recorder = .{
+        .db = db,
+        .project_id = project_id,
+        .project_path = root,
+        .session_id = session_id,
+        .root_session_id = root_session_id,
+        .run_id = worker_run_id,
+    };
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     gate.guide_on = section_on;
@@ -1349,6 +1414,8 @@ pub fn run(
             init.environ_map.get("YMIR_KEEPWARM") orelse "1",
         ) != .@"0",
         .pricer = if (global_db != null) db_pricer.pricer() else .none,
+        .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
+        .usage_run_id = worker_run_id,
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
@@ -1645,6 +1712,8 @@ pub fn run(
     };
     var runner = Runner.open(gpa, io, runner_out, .{
         .usage_reader = account_usage.reader(),
+        .ymir_db = global_db,
+        .pricer = if (global_db != null) db_pricer.pricer() else .none,
         .root = root,
         .session = session_id,
         .launch_folder = launch,
@@ -1703,6 +1772,9 @@ pub fn run(
         );
     };
     defer runner.close();
+    if (global_db != null and runner.project_id.len > 0) {
+        db_usage_recorder.project_id = runner.project_id;
+    }
     if (standalone_process) |identity| {
         if (prompt_role == .main) {
             const claimant: worker_db.StandaloneClaimant = .{

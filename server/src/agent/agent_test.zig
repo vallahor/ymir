@@ -12090,3 +12090,189 @@ test "agent credential rotation: exhausted pool falls back through login prepare
         );
     }
 }
+
+test "agent core: usage_recorder records conversation, summary, and keepwarm calls" {
+    const usage_ledger = @import("../spend/usage_ledger.zig");
+    const Recorded = struct {
+        kind: usage_ledger.RecordKind,
+        provider: []u8,
+        model: []u8,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reported_cost_usd: ?f64,
+        dedupe_key: []u8,
+    };
+    const Capture = struct {
+        gpa: std.mem.Allocator,
+        mutex: std.Io.Mutex = .init,
+        events: std.ArrayList(Recorded) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.events.items) |ev| {
+                self.gpa.free(ev.provider);
+                self.gpa.free(ev.model);
+                self.gpa.free(ev.dedupe_key);
+            }
+            self.events.deinit(self.gpa);
+        }
+
+        fn recorder(self: *@This()) Native.UsageRecorder {
+            return .{ .context = self, .record_fn = on_record };
+        }
+
+        fn on_record(context: *anyopaque, ev: Native.UsageCallEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            const prov = self.gpa.dupe(u8, ev.provider) catch return;
+            const model = self.gpa.dupe(u8, ev.model) catch {
+                self.gpa.free(prov);
+                return;
+            };
+            const key = self.gpa.dupe(u8, ev.dedupe_key orelse "") catch {
+                self.gpa.free(prov);
+                self.gpa.free(model);
+                return;
+            };
+            self.events.append(self.gpa, .{
+                .kind = ev.kind,
+                .provider = prov,
+                .model = model,
+                .input = ev.tokens.input,
+                .output = ev.tokens.output,
+                .cache_read = ev.tokens.cache_read,
+                .cache_write = ev.tokens.cache_write,
+                .reported_cost_usd = ev.reported_cost_usd,
+                .dedupe_key = key,
+            }) catch {
+                self.gpa.free(prov);
+                self.gpa.free(model);
+                self.gpa.free(key);
+            };
+        }
+    };
+
+    // Part 1: conversation + fold summary emit distinct dedupe keys and preserve reported costs.
+    {
+        var capture: Capture = .{ .gpa = testing.allocator };
+        defer capture.deinit();
+        const replies = [_]fake.Reply{
+            .{ .script = .{
+                .text = "first",
+                .deltas = 3,
+                .prompt_tokens = 120,
+                .cost = 0.005,
+            } },
+            .{ .script = .{
+                .text = "the summary",
+                .deltas = 2,
+                .prompt_tokens = 80,
+                .cost = 0.001,
+            } },
+            .{ .script = .{
+                .text = "second",
+                .deltas = 4,
+                .prompt_tokens = 90,
+                .cost = 0.004,
+            } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.config.usage_recorder = capture.recorder();
+        h.native.config.usage_run_id = "run_7";
+        h.native.set_fold_at(12);
+        h.native.set_fold_keep(9);
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "one" });
+        try pull(&h.native, &out, null);
+        try h.native.agent().prompt(.{ .text = "two" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+
+        try testing.expectEqual(@as(usize, 3), capture.events.items.len);
+        const e0 = capture.events.items[0];
+        const e1 = capture.events.items[1];
+        const e2 = capture.events.items[2];
+        try testing.expectEqual(usage_ledger.RecordKind.conversation, e0.kind);
+        try testing.expectEqual(@as(u64, 120), e0.input);
+        try testing.expectEqual(@as(u64, 3), e0.output);
+        try testing.expectApproxEqAbs(@as(f64, 0.005), e0.reported_cost_usd.?, 1e-9);
+        try testing.expectEqualStrings("s_test:run_7:1:1:conversation", e0.dedupe_key);
+
+        try testing.expectEqual(usage_ledger.RecordKind.summary, e1.kind);
+        try testing.expectEqual(@as(u64, 80), e1.input);
+        try testing.expectEqual(@as(u64, 2), e1.output);
+        try testing.expectApproxEqAbs(@as(f64, 0.001), e1.reported_cost_usd.?, 1e-9);
+        try testing.expectEqualStrings("s_test:run_7:2:2:summary", e1.dedupe_key);
+
+        try testing.expectEqual(usage_ledger.RecordKind.conversation, e2.kind);
+        try testing.expectEqual(@as(u64, 90), e2.input);
+        try testing.expectEqual(@as(u64, 4), e2.output);
+        try testing.expectApproxEqAbs(@as(f64, 0.004), e2.reported_cost_usd.?, 1e-9);
+        try testing.expectEqualStrings("s_test:run_7:2:3:conversation", e2.dedupe_key);
+    }
+
+    // Part 2: keepwarm ping records a `.keepwarm` entry with accurate cache tokens and dedupe key.
+    {
+        var capture: Capture = .{ .gpa = testing.allocator };
+        defer capture.deinit();
+        const replies = [_]fake.Reply{
+            .{ .script = .{
+                .tool = "echo hi",
+                .prompt_tokens = 20_100,
+                .cached_tokens = 20_000,
+            } },
+            .{ .script = .{
+                .text = "",
+                .deltas = 1,
+                .prompt_tokens = 20_010,
+                .cached_tokens = 20_000,
+                .cost = 0.002,
+            } },
+            .{ .script = .{
+                .text = "done",
+                .deltas = 1,
+                .prompt_tokens = 100,
+            } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, true);
+        defer h.close();
+        h.native.keepwarm.ttl_ms = PING_TTL_MS;
+        h.native.config.usage_recorder = capture.recorder();
+        var t: TestTools = .{ .ping_round = .{ .harness = &h, .round = .ping } };
+        defer t.runs.deinit(testing.allocator);
+        h.native.tools = t.tools();
+        h.native.hooks = t.hooks();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "go" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+
+        var keepwarm_count: usize = 0;
+        var conv_count: usize = 0;
+        for (capture.events.items) |ev| {
+            switch (ev.kind) {
+                .keepwarm => {
+                    keepwarm_count += 1;
+                    try testing.expectEqual(@as(u64, 10), ev.input);
+                    try testing.expectEqual(@as(u64, 20_000), ev.cache_read);
+                    try testing.expectEqual(@as(u64, 1), ev.output);
+                    try testing.expectApproxEqAbs(@as(f64, 0.002), ev.reported_cost_usd.?, 1e-9);
+                    try testing.expect(std.mem.endsWith(u8, ev.dedupe_key, ":keepwarm"));
+                },
+                .conversation => conv_count += 1,
+                .summary, .tool => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), keepwarm_count);
+        try testing.expectEqual(@as(usize, 2), conv_count);
+    }
+}

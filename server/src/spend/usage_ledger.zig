@@ -18,6 +18,73 @@ pub const Speed = prices.Speed;
 
 pub const Error = sqlite.Error || error{BadValue};
 
+/// One model or tool usage event emitted by an agent call before attaching scope metadata.
+pub const CallEvent = struct {
+    ts_ms: i64,
+    provider: []const u8,
+    model: []const u8,
+    rate_model: []const u8 = "",
+    kind: RecordKind = .conversation,
+    speed: Speed = .standard,
+    model_calls: u32 = 1,
+    tokens: prices.Tokens = .{},
+    reasoning_tokens: u64 = 0,
+    reported_cost_usd: ?f64 = null,
+    dedupe_key: ?[]const u8 = null,
+};
+
+/// Lightweight vtable sink for recording model call usage into `usage_ledger`.
+pub const UsageRecorder = struct {
+    context: *anyopaque = undefined,
+    record_fn: ?*const fn (context: *anyopaque, event: CallEvent) void = null,
+
+    pub const none: UsageRecorder = .{};
+
+    pub fn record(recorder: UsageRecorder, event: CallEvent) void {
+        const call = recorder.record_fn orelse return;
+        call(recorder.context, event);
+    }
+};
+
+/// Concrete `UsageRecorder` backed by `ymir.db`'s `usage_ledger`. Logs a warning on SQLite or
+/// validation failures without interrupting the active agent turn.
+pub const DbUsageRecorder = struct {
+    db: Db,
+    project_id: []const u8 = "",
+    project_path: []const u8 = "",
+    session_id: []const u8 = "",
+    root_session_id: []const u8 = "",
+    run_id: []const u8 = "",
+
+    pub fn recorder(self: *DbUsageRecorder) UsageRecorder {
+        return .{ .context = self, .record_fn = record_cb };
+    }
+
+    fn record_cb(context: *anyopaque, event: CallEvent) void {
+        const self: *DbUsageRecorder = @ptrCast(@alignCast(context));
+        _ = record(self.db, .{
+            .ts_ms = event.ts_ms,
+            .project_id = self.project_id,
+            .project_path = self.project_path,
+            .session_id = self.session_id,
+            .root_session_id = self.root_session_id,
+            .run_id = self.run_id,
+            .provider = event.provider,
+            .model = event.model,
+            .rate_model = event.rate_model,
+            .kind = event.kind,
+            .speed = event.speed,
+            .model_calls = event.model_calls,
+            .tokens = event.tokens,
+            .reasoning_tokens = event.reasoning_tokens,
+            .reported_cost_usd = event.reported_cost_usd,
+            .dedupe_key = event.dedupe_key,
+        }) catch |err| {
+            std.log.warn("usage_ledger: failed to record usage: {t}", .{err});
+        };
+    }
+};
+
 /// One usage event to record in `usage_ledger`.
 pub const Entry = struct {
     ts_ms: i64,
