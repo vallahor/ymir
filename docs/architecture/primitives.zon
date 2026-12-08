@@ -288,7 +288,7 @@
             .id = "tools_benches",
             .group = .tooling,
             .name = "Project checks, lints, and benchmarks",
-            .summary = "diff_lint, ui_lint, verify_table, test_impact, plugin_check, and benches.",
+            .summary = "diff_lint, repo_lint, ui_lint, verify_table, test_impact, plugin_check, and benches.",
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "verify_table",

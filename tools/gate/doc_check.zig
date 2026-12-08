@@ -201,12 +201,8 @@ const DOCS = [_]Doc{
     },
 };
 
-/// Words the docs must not use: code is described in its own terms, never as derived from
-/// another version or project (AGENTS.md). Compared in lower case.
-const FORBIDDEN = [_][]const u8{
-    "translated from", "copied from", "ported from", "port of", "a port", "as in the old code",
-    "same as before",  "odin",
-};
+/// Shared forbidden word list (AGENTS.md), defined in tools/gate/common.zig.
+const FORBIDDEN = common.FORBIDDEN_WORDS;
 
 /// A Lua block that runs longer than this fails.
 const RUN_SECONDS_MAX = 60;
@@ -513,7 +509,7 @@ const Checker = struct {
             const n: u32 = @intCast(index);
             const low = try std.ascii.allocLowerString(c.arena, l);
             for (FORBIDDEN) |w| {
-                if (find_bounded(low, w, common.is_alnum) != null) {
+                if (common.find_bounded(low, w, common.is_alnum) != null) {
                     try c.fail(d.path, n, try c.arena.print("the forbidden word \"{s}\"", .{w}));
                 }
             }
@@ -540,7 +536,7 @@ const Checker = struct {
                 block_line = n;
                 block_language = language;
             } else if (!fenced) {
-                if (find_bounded(l, "TODO", common.is_alnum) != null) {
+                if (common.find_bounded(l, "TODO", common.is_alnum) != null) {
                     const trimmed = std.mem.trimStart(u8, l, " \t\n\x0b\x0c\r");
                     const message = try c.arena.print("an open placeholder: {s}", .{trimmed});
                     try c.warn(d.path, n, message);
@@ -763,19 +759,8 @@ fn is_url(target: []const u8) bool {
 }
 
 /// The index of the first `needle` in `text` that has no `class` byte right before or after.
-fn find_bounded(text: []const u8, needle: []const u8, class: fn (u8) bool) ?usize {
-    var from: usize = 0;
-    while (std.mem.findPos(u8, text, from, needle)) |at| : (from = at + 1) {
-        const end = at + needle.len;
-        const before_ok = at == 0 or !class(text[at - 1]);
-        const after_ok = end == text.len or !class(text[end]);
-        if (before_ok and after_ok) return at;
-    }
-    return null;
-}
-
 fn has_word(text: []const u8, name: []const u8) bool {
-    return find_bounded(text, name, common.is_word) != null;
+    return common.find_bounded(text, name, common.is_word) != null;
 }
 
 /// The index of the "`" that closes a code span opened at i, or null.

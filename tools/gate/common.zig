@@ -338,6 +338,26 @@ pub fn is_word(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
+/// Words that docs, code comments, and skills must not use: code is described in its own terms,
+/// never as derived from another version or project (AGENTS.md). Compared in lower case.
+pub const FORBIDDEN_WORDS = [_][]const u8{
+    "translated from", "copied from", "ported from", "port of", "a port", "as in the old code",
+    "same as before",  "odin",
+};
+
+/// Returns the first index where `needle` appears in `text` bounded on both sides by bytes that do
+/// not match `class`, or null if absent.
+pub fn find_bounded(text: []const u8, needle: []const u8, class: fn (u8) bool) ?usize {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, needle)) |at| : (from = at + 1) {
+        const end = at + needle.len;
+        const before_ok = at == 0 or !class(text[at - 1]);
+        const after_ok = end == text.len or !class(text[end]);
+        if (before_ok and after_ok) return at;
+    }
+    return null;
+}
+
 /// Lines to stdout and stderr. Each stderr write flushes stdout first, so a terminal that shows
 /// both gets them in the order they were written.
 pub const Output = struct {

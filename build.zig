@@ -541,6 +541,20 @@ pub fn build(b: *std.Build) void {
     const lint_step = b.step("ui_lint", "Check kit ownership and count old UI calls");
     lint_step.dependOn(&lint.step);
     check.dependOn(lint_step);
+    const repo_lint_exe = tool_exe(b, "repo_lint");
+    const repo_lint_run = b.addRunArtifact(repo_lint_exe);
+    repo_lint_run.setCwd(b.path("."));
+    repo_lint_run.has_side_effects = true;
+    const repo_lint_step = b.step(
+        "repo_lint",
+        "Check tracked scripts, Lua embeds, forbidden words, and Zig function names",
+    );
+    repo_lint_step.dependOn(&repo_lint_run.step);
+    const repo_lint_check = b.addRunArtifact(repo_lint_exe);
+    repo_lint_check.addArg("--quiet");
+    repo_lint_check.setCwd(b.path("."));
+    repo_lint_check.has_side_effects = true;
+    check.dependOn(&repo_lint_check.step);
     const lint_tests = b.addRunArtifact(b.addTest(.{
         .root_module = lint_module,
         .filters = test_filters,
@@ -1910,6 +1924,7 @@ const TOOL_ROOTS = [_][]const u8{
     "backend_conformance",
     "lucide_glyphs",
     "diff_lint",
+    "repo_lint",
     "verify_table",
     "merge_plan",
     "branch_ledger",
