@@ -36,9 +36,11 @@ pub const lessons = struct {
 };
 /// ymir.db: the server's own global kv, answer log and model prices.
 pub const ymir_db = @import("store/ymir_db.zig");
-/// Spend: model prices and the cost of a call.
+/// Spend: model prices, global usage ledger, and usage aggregation.
 pub const spend = struct {
     pub const prices = @import("spend/prices.zig");
+    pub const usage_ledger = @import("spend/usage_ledger.zig");
+    pub const usage_summary = @import("spend/usage_summary.zig");
 };
 pub const clock = @import("clock.zig");
 /// The bench telemetry files (YMIR_RUN_STATS, YMIR_CALL_BODY, YMIR_HTTP_LOG).
@@ -195,6 +197,9 @@ test {
     _ = lessons.hints;
     _ = ymir_db;
     _ = spend.prices;
+    _ = spend.usage_ledger;
+    _ = spend.usage_summary;
+    _ = @import("spend/usage_summary_test.zig");
     _ = update;
     _ = @import("zip_pack.zig");
     _ = @import("update_install.zig");

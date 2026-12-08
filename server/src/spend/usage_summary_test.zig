@@ -1,0 +1,485 @@
+//! Unit tests for `usage_ledger` and `usage_summary`.
+
+const std = @import("std");
+const testing = std.testing;
+const sqlite = @import("../store/sqlite.zig");
+const ymir_db = @import("../store/ymir_db.zig");
+const prices = @import("prices.zig");
+const ledger = @import("usage_ledger.zig");
+const summary = @import("usage_summary.zig");
+
+const DAY_MS: i64 = 24 * 3600 * 1000;
+const HOUR_MS: i64 = 3600 * 1000;
+// 2026-12-08T12:00:00Z in epoch milliseconds (days since 1970-01-01 = 20795).
+const BASE_TS: i64 = 20795 * DAY_MS + 12 * HOUR_MS;
+
+fn seed_prices(db: sqlite.Db) !void {
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3," ++
+            "\"cache_write\":3.75,\"cache_write_1h\":6}," ++
+            "\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":6,\"output\":22.5," ++
+            "\"cache_read\":0.6,\"cache_write\":7.5}}]}",
+    });
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "openai",
+        .model = "model-beta",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":2,\"output\":8,\"cache_read\":0.5}}",
+    });
+}
+
+test "spend usage_ledger: record deduplicates by dedupe_key, validates inputs, and prunes" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    // First insert succeeds; duplicate dedupe_key is ignored without error.
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 1000, .output = 200 },
+        .dedupe_key = "turn:1",
+    }));
+    try testing.expect(!(try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 9999, .output = 9999 },
+        .dedupe_key = "turn:1",
+    })));
+    // Null and empty dedupe keys never collide.
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS - 10 * DAY_MS,
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 500 },
+        .dedupe_key = null,
+    }));
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS - 10 * DAY_MS,
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 500 },
+        .dedupe_key = "",
+    }));
+
+    // Invalid inputs are rejected.
+    try testing.expectError(error.BadValue, ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .provider = " ",
+        .model = "model-alpha",
+    }));
+    try testing.expectError(error.BadValue, ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .cache_write = 10, .cache_write_1h = 20 },
+    }));
+    try testing.expectError(error.BadValue, ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .reported_cost_usd = -1.0,
+    }));
+
+    const pruned = try ledger.prune_before(db, BASE_TS - DAY_MS);
+    try testing.expectEqual(@as(u64, 2), pruned);
+}
+
+test "spend usage_summary: global, project, and session scopes with subagent toggle" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+
+    // Project A root session S1 (conversation).
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .project_id = "proj-a",
+        .project_path = "/work/proj-a",
+        .session_id = "sess-1",
+        .root_session_id = "sess-1",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 100_000, .output = 10_000, .cache_read = 50_000 },
+    });
+    // Project A child subagent of S1.
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS + HOUR_MS,
+        .project_id = "proj-a",
+        .project_path = "/work/proj-a",
+        .session_id = "sess-1-child",
+        .root_session_id = "sess-1",
+        .run_id = "run-child-1",
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 50_000, .output = 5_000 },
+    });
+    // Project B unrelated session S2.
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS + 2 * HOUR_MS,
+        .project_id = "proj-b",
+        .project_path = "/work/proj-b",
+        .session_id = "sess-2",
+        .root_session_id = "sess-2",
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 200_000, .output = 20_000 },
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const global = try summary.summarize(db, arena, pricer, .{
+        .scope = .global,
+        .window = .d30,
+        .now_ms = BASE_TS + 3 * HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 3), global.totals.records);
+    try testing.expectEqual(@as(u64, 3), global.totals.sessions_count);
+    try testing.expectEqual(@as(u64, 2), global.totals.projects_count);
+    try testing.expectEqual(@as(usize, 2), global.providers.len);
+    try testing.expectEqualStrings("anthropic", global.providers[0]);
+    try testing.expectEqualStrings("openai", global.providers[1]);
+
+    const proj_a = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .project = "proj-a" },
+        .window = .d30,
+        .now_ms = BASE_TS + 3 * HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 2), proj_a.totals.records);
+    try testing.expectEqual(@as(u64, 2), proj_a.totals.sessions_count);
+    try testing.expectEqual(@as(u64, 1), proj_a.totals.projects_count);
+
+    const sess_with_sub = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .session = .{ .session_id = "sess-1", .include_subagents = true } },
+        .window = .d30,
+        .now_ms = BASE_TS + 3 * HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 2), sess_with_sub.totals.records);
+    try testing.expectEqual(@as(u64, 2), sess_with_sub.totals.sessions_count);
+
+    const sess_only = try summary.summarize(db, arena, pricer, .{
+        .scope = .{ .session = .{ .session_id = "sess-1", .include_subagents = false } },
+        .window = .d30,
+        .now_ms = BASE_TS + 3 * HOUR_MS,
+    });
+    try testing.expectEqual(@as(u64, 1), sess_only.totals.records);
+    try testing.expectEqual(@as(u64, 1), sess_only.totals.sessions_count);
+    try testing.expectEqual(@as(u64, 160_000), sess_only.totals.total_tokens);
+}
+
+test "spend usage_summary: provider filter, windows, tz_offset_min, and GroupBy modes" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+
+    // 2026-12-08T23:00:00Z -> UTC: 2026-12-08; UTC+120: 2026-12-09.
+    const ts_late = 20795 * DAY_MS + 23 * HOUR_MS;
+    const now_ms = ts_late + HOUR_MS; // 2026-12-09T00:00:00Z
+    _ = try ledger.record(db, .{
+        .ts_ms = ts_late,
+        .project_id = "p1",
+        .project_path = "/repo/one",
+        .session_id = "s1",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 100_000, .output = 10_000 },
+    });
+    // 5 days ago (inside d7, outside h24).
+    _ = try ledger.record(db, .{
+        .ts_ms = now_ms - 5 * DAY_MS,
+        .project_id = "p2",
+        .project_path = "/repo/two",
+        .session_id = "s2",
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 100_000, .output = 10_000 },
+    });
+    // 20 days ago (inside d30, outside d7).
+    _ = try ledger.record(db, .{
+        .ts_ms = now_ms - 20 * DAY_MS,
+        .project_id = "p1",
+        .project_path = "/repo/one",
+        .session_id = "s3",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 50_000, .output = 5_000 },
+    });
+    // 60 days ago (inside d90, outside d30).
+    _ = try ledger.record(db, .{
+        .ts_ms = now_ms - 60 * DAY_MS,
+        .project_id = "p2",
+        .project_path = "/repo/two",
+        .session_id = "s4",
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 50_000, .output = 5_000 },
+    });
+    // 120 days ago (only in .all).
+    _ = try ledger.record(db, .{
+        .ts_ms = now_ms - 120 * DAY_MS,
+        .project_id = "p2",
+        .project_path = "/repo/two",
+        .session_id = "s5",
+        .provider = "openai",
+        .model = "unlisted-z",
+        .tokens = .{ .input = 10_000, .output = 2_000 },
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Time window counts.
+    const expectations = [_]struct { w: summary.Window, n: u64 }{
+        .{ .w = .h24, .n = 1 },
+        .{ .w = .d7, .n = 2 },
+        .{ .w = .d30, .n = 3 },
+        .{ .w = .d90, .n = 4 },
+        .{ .w = .all, .n = 5 },
+    };
+    for (expectations) |exp| {
+        const res = try summary.summarize(db, arena, pricer, .{
+            .window = exp.w,
+            .now_ms = now_ms,
+        });
+        try testing.expectEqual(exp.n, res.totals.records);
+    }
+
+    // Timezone offset shifts day_ymd across midnight; leap day also formats accurately.
+    const utc_day = try summary.summarize(db, arena, pricer, .{
+        .window = .h24,
+        .now_ms = now_ms,
+        .tz_offset_min = 0,
+    });
+    try testing.expectEqualStrings("2026-12-08", &utc_day.daily[0].day_ymd);
+    const shifted = try summary.summarize(db, arena, pricer, .{
+        .window = .h24,
+        .now_ms = now_ms,
+        .tz_offset_min = 120,
+    });
+    try testing.expectEqualStrings("2026-12-09", &shifted.daily[0].day_ymd);
+    // 2024-02-29 is epoch day 19782.
+    try testing.expectEqualStrings("2024-02-29", &summary.format_day_ymd(19782 * DAY_MS, 0));
+
+    // Provider filter.
+    const anth_only = try summary.summarize(db, arena, pricer, .{
+        .window = .all,
+        .now_ms = now_ms,
+        .provider = "anthropic",
+    });
+    try testing.expectEqual(@as(u64, 2), anth_only.totals.records);
+    try testing.expectEqual(@as(usize, 1), anth_only.providers.len);
+    try testing.expectEqualStrings("anthropic", anth_only.providers[0]);
+
+    // All 5 GroupBy modes.
+    const by_model = try summary.summarize(db, arena, pricer, .{
+        .window = .all,
+        .now_ms = now_ms,
+        .group_by = .model,
+    });
+    try testing.expectEqual(@as(usize, 3), by_model.rows.len);
+    try testing.expectEqual(@as(usize, 1), by_model.unlisted_models.len);
+    try testing.expectEqualStrings("unlisted-z", by_model.unlisted_models[0]);
+    try testing.expectEqual(@as(u64, 1), by_model.totals.unpriced_records);
+    try testing.expectEqual(@as(u64, 12_000), by_model.totals.unpriced_tokens);
+
+    const by_day = try summary.summarize(db, arena, pricer, .{
+        .window = .all,
+        .now_ms = now_ms,
+        .group_by = .day,
+    });
+    try testing.expectEqual(@as(usize, 5), by_day.rows.len);
+
+    const by_project = try summary.summarize(db, arena, pricer, .{
+        .window = .all,
+        .now_ms = now_ms,
+        .group_by = .project,
+    });
+    try testing.expectEqual(@as(usize, 2), by_project.rows.len);
+
+    const by_session = try summary.summarize(db, arena, pricer, .{
+        .window = .all,
+        .now_ms = now_ms,
+        .group_by = .session,
+    });
+    try testing.expectEqual(@as(usize, 5), by_session.rows.len);
+
+    const by_provider = try summary.summarize(db, arena, pricer, .{
+        .window = .all,
+        .now_ms = now_ms,
+        .group_by = .provider,
+    });
+    try testing.expectEqual(@as(usize, 2), by_provider.rows.len);
+    // anthropic costs more than openai here (0.675 vs 0.42), so anthropic sorts first.
+    try testing.expectEqualStrings("anthropic", by_provider.rows[0].key);
+    try testing.expectEqualStrings("openai", by_provider.rows[1].key);
+}
+
+test "spend usage_summary: summary rows roll into cost.other, Tools/summaries, and encode_json" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .project_id = "p1",
+        .project_path = "/work/\"quoted\"",
+        .session_id = "s1",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .kind = .conversation,
+        .tokens = .{ .input = 100_000, .output = 10_000, .cache_read = 50_000 },
+    });
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS + 1_000,
+        .project_id = "p1",
+        .project_path = "/work/\"quoted\"",
+        .session_id = "s1",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .kind = .summary,
+        .tokens = .{ .input = 20_000, .output = 2_000 },
+    });
+    _ = try ledger.record(db, .{
+        .ts_ms = BASE_TS + 2_000,
+        .project_id = "p1",
+        .project_path = "/work/\"quoted\"",
+        .session_id = "s1",
+        .provider = "openai",
+        .model = "tool-runner",
+        .kind = .tool,
+        .tokens = .{ .input = 1_000 },
+        .reported_cost_usd = 0.05,
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // With summaries included: summary + tool costs roll into cost.other and "Tools/summaries".
+    const with_sum = try summary.summarize(db, arena, pricer, .{
+        .window = .d30,
+        .now_ms = BASE_TS + HOUR_MS,
+        .include_summaries = true,
+        .group_by = .model,
+    });
+    // Conversation: input=0.3, output=0.15, cache_read=0.015 -> 0.465.
+    // Summary: input=0.06, output=0.03 -> 0.09 (rolled into other).
+    // Tool: reported=0.05 (rolled into other).
+    try testing.expectApproxEqAbs(@as(f64, 0.3), with_sum.cost.input, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.15), with_sum.cost.output, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.015), with_sum.cost.cache_read, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.14), with_sum.cost.other, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.14), with_sum.cost.summary_cost_usd, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.605), with_sum.cost.total, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.05), with_sum.cost.provider_reported_usd, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.555), with_sum.cost.estimated_usd, 1e-9);
+    try testing.expectEqual(@as(usize, 2), with_sum.rows.len);
+    try testing.expectEqualStrings("model-alpha", with_sum.rows[0].label);
+    try testing.expectEqualStrings(summary.SUMMARY_GROUP_LABEL, with_sum.rows[1].key);
+    try testing.expectEqualStrings(summary.SUMMARY_GROUP_LABEL, with_sum.rows[1].label);
+
+    // With include_summaries = false: summary row excluded, tool row kept.
+    const no_sum = try summary.summarize(db, arena, pricer, .{
+        .window = .d30,
+        .now_ms = BASE_TS + HOUR_MS,
+        .include_summaries = false,
+        .group_by = .model,
+    });
+    try testing.expectEqual(@as(u64, 2), no_sum.totals.records);
+    try testing.expectApproxEqAbs(@as(f64, 0.05), no_sum.cost.other, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.515), no_sum.cost.total, 1e-9);
+
+    // encode_json produces valid deterministic JSON that parses back cleanly.
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try summary.encode_json(with_sum, &out.writer);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{});
+    try testing.expect(parsed == .object);
+    const totals_obj = parsed.object.get("totals").?.object;
+    try testing.expectEqual(@as(i64, 3), totals_obj.get("records").?.integer);
+    const rows_arr = parsed.object.get("rows").?.array;
+    try testing.expectEqual(@as(usize, 2), rows_arr.items.len);
+    try testing.expectEqualStrings(
+        summary.SUMMARY_GROUP_LABEL,
+        rows_arr.items[1].object.get("label").?.string,
+    );
+    const daily_arr = parsed.object.get("daily").?.array;
+    try testing.expectEqual(@as(usize, 2), daily_arr.items.len);
+}
+
+test "spend prices: freshness TTL, prune_stale keeps manual rows, and 128k tier parsing" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sample_128k =
+        \\{"prov/tiered-m":{
+        \\  "input_cost_per_token": 0.000001,
+        \\  "output_cost_per_token": 0.000004,
+        \\  "input_cost_per_token_above_128k_tokens": 0.000002,
+        \\  "output_cost_per_token_above_128k_tokens": 0.000008,
+        \\  "input_cost_per_token_above_200k_tokens": 0.000003,
+        \\  "output_cost_per_token_above_200k_tokens": 0.000012
+        \\}}
+    ;
+    const parsed = try prices.parse_litellm(arena, sample_128k, 1_000);
+    try testing.expectEqual(@as(usize, 1), parsed.rows.len);
+    const bd_150k = try prices.breakdown_of(arena, parsed.rows[0].snapshot, .{
+        .tokens = .{ .input = 150_000, .output = 10_000 },
+    });
+    try testing.expectApproxEqAbs(@as(f64, 0.3 + 0.08), bd_150k.total, 1e-9);
+    const bd_250k = try prices.breakdown_of(arena, parsed.rows[0].snapshot, .{
+        .tokens = .{ .input = 250_000, .output = 10_000 },
+    });
+    try testing.expectApproxEqAbs(@as(f64, 0.75 + 0.12), bd_250k.total, 1e-9);
+
+    try prices.replace_fetched(db, arena, prices.LITELLM_SOURCE_URL, parsed.rows, null);
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "prov",
+        .model = "manual-m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":5,\"output\":10}}",
+    });
+    try testing.expect(!(try prices.needs_refresh(db, prices.LITELLM_SOURCE_URL, 1_000 + HOUR_MS)));
+    try testing.expect(try prices.needs_refresh(
+        db,
+        prices.LITELLM_SOURCE_URL,
+        1_000 + prices.REFRESH_TTL_MS,
+    ));
+    const pruned = try prices.prune_stale(db, 1_000 + prices.STALE_TTL_MS + 1);
+    try testing.expectEqual(@as(u64, 1), pruned);
+    try testing.expectEqual(
+        @as(?prices.Price, null),
+        try prices.get(db, arena, "prov", "tiered-m"),
+    );
+    try testing.expect((try prices.get(db, arena, "prov", "manual-m")) != null);
+}

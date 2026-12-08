@@ -27,8 +27,8 @@ pub const Kind = enum {
     trust,
     mcp,
     plugins,
-    /// `<state>/ymir.db`: global values by key, the sessions' prompt queues, the answer log and
-    /// the model prices.
+    /// `<state>/ymir.db`: global values by key, the sessions' prompt queues, the answer log,
+    /// the model prices, and the global usage ledger.
     ymir,
 };
 
@@ -51,7 +51,7 @@ pub fn of(kind: Kind) Schema {
         .trust => .{ .objects = &trust, .version = 0, .versioned = false },
         .mcp => .{ .objects = &mcp, .version = 0, .versioned = false },
         .plugins => .{ .objects = &plugins, .version = 0, .versioned = false },
-        .ymir => .{ .objects = &ymir, .version = 4, .versioned = true },
+        .ymir => .{ .objects = &ymir, .version = 5, .versioned = true },
     };
 }
 
@@ -320,7 +320,45 @@ const ymir = [_]Object{
         "\tstate TEXT NOT NULL CHECK(state IN ('valid','estimated')), snapshot TEXT NOT NULL,\n" ++
         "\tPRIMARY KEY(provider,model,kind,source_url),\n" ++
         "\tCHECK((kind='manual' AND source_url='') OR (kind='fetched' AND source_url!='')))" },
+    .{ .name = "usage_ledger", .sql = "CREATE TABLE usage_ledger (\n" ++
+        "\tid INTEGER PRIMARY KEY AUTOINCREMENT,\n" ++
+        "\tts_ms INTEGER NOT NULL,\n" ++
+        "\tproject_id TEXT NOT NULL DEFAULT '',\n" ++
+        "\tproject_path TEXT NOT NULL DEFAULT '',\n" ++
+        "\tsession_id TEXT NOT NULL DEFAULT '',\n" ++
+        "\troot_session_id TEXT NOT NULL DEFAULT '',\n" ++
+        "\trun_id TEXT NOT NULL DEFAULT '',\n" ++
+        "\tprovider TEXT NOT NULL,\n" ++
+        "\tmodel TEXT NOT NULL,\n" ++
+        "\trate_model TEXT NOT NULL DEFAULT '',\n" ++
+        "\tkind TEXT NOT NULL,\n" ++
+        "\tspeed TEXT NOT NULL DEFAULT 'standard',\n" ++
+        "\tmodel_calls INTEGER NOT NULL DEFAULT 1,\n" ++
+        "\tinput_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\tcache_read_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\tcache_write_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\tcache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\toutput_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\treasoning_tokens INTEGER NOT NULL DEFAULT 0,\n" ++
+        "\treported_cost_usd REAL,\n" ++
+        "\tdedupe_key TEXT\n" ++
+        ")" },
+    .{ .name = "usage_ledger_dedupe", .sql = "CREATE UNIQUE INDEX usage_ledger_dedupe " ++
+        "ON usage_ledger (dedupe_key) WHERE dedupe_key IS NOT NULL" },
+    .{ .name = "usage_ledger_ts", .sql = "CREATE INDEX usage_ledger_ts " ++
+        "ON usage_ledger (ts_ms)" },
+    .{ .name = "usage_ledger_project_ts", .sql = "CREATE INDEX usage_ledger_project_ts " ++
+        "ON usage_ledger (project_id, ts_ms)" },
+    .{ .name = "usage_ledger_session_ts", .sql = "CREATE INDEX usage_ledger_session_ts " ++
+        "ON usage_ledger (session_id, ts_ms)" },
+    .{ .name = "usage_ledger_root_session_ts", .sql = "CREATE INDEX " ++
+        "usage_ledger_root_session_ts ON usage_ledger (root_session_id, ts_ms)" },
+    .{ .name = "usage_ledger_provider_ts", .sql = "CREATE INDEX usage_ledger_provider_ts " ++
+        "ON usage_ledger (provider, ts_ms)" },
 };
+
+/// Objects added when migrating `ymir.db` from version 4 to version 5.
+pub const ymir_v5: []const Object = ymir[6..];
 
 const planner = [_]Object{
     .{ .name = "plan", .sql =

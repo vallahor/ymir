@@ -1,7 +1,8 @@
 //! Opens the server's SQLite files at their one known schema version.
 //!
 //! - An empty file gets the schema of its kind and its `user_version` in one transaction.
-//! - Pre-v6 project files migrate forward to v6; pre-v4 session files migrate forward to v4.
+//! - Pre-v6 project files migrate forward to v6; pre-v4 session files migrate forward to v4;
+//!   v4 ymir files migrate forward to v5.
 //! - Project v6 gains nullable typed-mail columns if needed. Recognized v7 files also open.
 //! - Other versions are refused for writing before any write, with a message naming both versions.
 //! - A read-only open reads a file at any version and writes nothing; `Refusal.newer` says
@@ -140,6 +141,10 @@ pub fn open_with_timeout(
         } else if (kind == .session and found >= 1 and found < s.version) {
             try use_wal(db);
             try migrate_session(db, s, refusal);
+            return db;
+        } else if (kind == .ymir and found >= 4 and found < s.version) {
+            try use_wal(db);
+            try migrate_ymir(db, s, refusal);
             return db;
         } else {
             try check_version(s, found);
@@ -399,6 +404,25 @@ fn migrate_session(db: Db, s: schema.Schema, refusal: *Refusal) OpenError!void {
     }
     if (version < 4) {
         try db.exec(POLICY_EVENT_V4_SQL);
+    }
+    try db.set_user_version(s.version);
+    try db.commit();
+}
+
+/// Migrates a v4 ymir.db forward to v5 inside one transaction.
+fn migrate_ymir(db: Db, s: schema.Schema, refusal: *Refusal) OpenError!void {
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    if (version == s.version) {
+        try db.commit();
+        return;
+    }
+    if (version > s.version) return error.VersionNewer;
+    if (version < 4) return error.VersionOlder;
+    if (version < 5) {
+        for (schema.ymir_v5) |object| try ensure_in(db, object, refusal);
     }
     try db.set_user_version(s.version);
     try db.commit();

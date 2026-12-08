@@ -1,7 +1,8 @@
 //! `<state>/ymir.db`: ymir's own global data. `kv` holds values by key (prefix pins, context
 //! folds, the client's state), `queue` and `queue_image` each session's queued prompts and the
 //! composer's images, `ask_log` the questions the agent asked and their answers, and
-//! `model_price` the prices that spend reads (spend/prices.zig owns its rows).
+//! `model_price` the prices that spend reads (spend/prices.zig owns its rows), and
+//! `usage_ledger` the global usage ledger (spend/usage_ledger.zig owns its rows).
 //!
 //! One global file, not one per project: an answer search spans every project and puts the
 //! current working folder first, and prices belong to a provider and a model, not a project.
@@ -682,12 +683,12 @@ pub const TestHome = struct {
     }
 };
 
-test "ymir db: a private HOME gets ymir.db with kv, queue, queue_image, ask_log and model_price at version 4" {
+test "ymir db: a private HOME gets ymir.db with all v5 tables and usage_ledger" {
     var t = try TestHome.init();
     defer t.deinit();
     var db = try t.open_db();
     defer db.close();
-    try testing.expectEqual(@as(u32, 4), try db.user_version());
+    try testing.expectEqual(@as(u32, 5), try db.user_version());
     var statement = try db.prepare(
         "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema ORDER BY name)",
     );
@@ -696,7 +697,9 @@ test "ymir db: a private HOME gets ymir.db with kv, queue, queue_image, ask_log 
     try testing.expectEqualStrings(
         "ask_log,ask_log_key,kv,model_price,queue,queue_image,sqlite_autoindex_kv_1," ++
             "sqlite_autoindex_model_price_1,sqlite_autoindex_queue_1," ++
-            "sqlite_autoindex_queue_image_1",
+            "sqlite_autoindex_queue_image_1,sqlite_sequence,usage_ledger,usage_ledger_dedupe," ++
+            "usage_ledger_project_ts,usage_ledger_provider_ts,usage_ledger_root_session_ts," ++
+            "usage_ledger_session_ts,usage_ledger_ts",
         statement.column_text(0),
     );
     // The file is under the private root, next to the other global databases.
@@ -932,7 +935,7 @@ test "ymir db: a file of a newer ymir is refused, keeps every byte and gets no c
         var buffer: [512]u8 = undefined;
         const text = refusal.message(&buffer, error.VersionNewer, path);
         try testing.expectEqualStrings("schema version 7 is newer " ++
-            "than this ymir knows (4); a newer ymir wrote it. " ++
+            "than this ymir knows (5); a newer ymir wrote it. " ++
             "Update ymir; the file was not changed.", text[path.len + 2 ..]);
     }
     const after = try std.Io.Dir.cwd().readFileAlloc(
@@ -949,6 +952,49 @@ test "ymir db: a file of a newer ymir is refused, keeps every byte and gets no c
     var db = try sqlite.Db.open(path_z, .read_only);
     defer db.close();
     try testing.expectEqual(@as(u32, 7), try db.user_version());
+}
+
+test "ymir db: v4 file migrates to v5 with usage_ledger and preserves rows" {
+    var t = try TestHome.init();
+    defer t.deinit();
+    const path = try t.layout.file(testing.allocator, paths.Os.native, FILE_NAME);
+    defer testing.allocator.free(path);
+    const path_z = try testing.allocator.dupeSentinel(u8, path, 0);
+    defer testing.allocator.free(path_z);
+    try std.Io.Dir.cwd().createDirPath(testing.io, t.layout.root);
+    {
+        var db = try sqlite.Db.open(path_z, .read_write_create);
+        defer db.close();
+        const v4_objects = store.schema.of(.ymir).objects[0..6];
+        for (v4_objects) |object| try db.exec(object.sql);
+        try db.exec(
+            "INSERT INTO kv (key, value, at) VALUES ('pin', 'kept', 10); " ++
+                "INSERT INTO model_price (provider, model, kind, source_url, currency, unit, " ++
+                "fetched_at, state, snapshot) VALUES ('acme', 'm1', 'manual', '', 'USD', " ++
+                "'per_million_tokens', 0, 'valid', '{\"rates\":{\"input\":1,\"output\":2}}');",
+        );
+        try db.set_user_version(4);
+    }
+    var db = try t.open_db();
+    defer db.close();
+    try testing.expectEqual(@as(u32, 5), try db.user_version());
+    const kept = (try kv_get(db, testing.allocator, "pin")).?;
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("kept", kept);
+    {
+        var mp = try db.prepare("SELECT snapshot FROM model_price WHERE provider='acme'");
+        defer mp.finalize();
+        try testing.expect(try mp.step());
+        try testing.expectEqualStrings("{\"rates\":{\"input\":1,\"output\":2}}", mp.column_text(0));
+    }
+    try db.exec(
+        "INSERT INTO usage_ledger (ts_ms, provider, model, kind, input_tokens, output_tokens) " ++
+            "VALUES (1000, 'acme', 'm1', 'conversation', 100, 50)",
+    );
+    var cnt = try db.prepare("SELECT count(*) FROM usage_ledger");
+    defer cnt.finalize();
+    try testing.expect(try cnt.step());
+    try testing.expectEqual(@as(i64, 1), cnt.column_int(0));
 }
 
 test "ymir db: memory keeps the latest key, exact originals, Unicode case, pins and pages" {
