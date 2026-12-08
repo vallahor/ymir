@@ -12,6 +12,7 @@ const USAGE =
     "[--repeat N]] [--root DIR] [--state DIR]\n" ++
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
     \\       ymir-server pool [--state DIR] <action> [ARG...]
+    \\       ymir-server vault set|list|delete|grant|revoke|status [ARG...] (vault help)
     \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --mcp-stdio SOCKET
     \\       ymir-server antigravity usage
@@ -32,6 +33,7 @@ const Command = enum {
     @"plugin-check",
     plugin,
     pool,
+    vault,
     mcp,
     @"--mcp-stdio",
     antigravity,
@@ -117,6 +119,10 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
         },
         .pool => {
             const parsed = (try ymir_server.cli.pool.parse(rest, err)) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
+        .vault => {
+            const parsed = (try ymir_server.vault.cli.parse(rest, err)) orelse return null;
             return .{ .invocation = .{ .state = parsed.state } };
         },
         .@"plugin-check" => {
@@ -221,6 +227,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .pool => return ymir_server.cli.pool.run(init, rest, out, err),
+        .vault => return ymir_server.vault.cli.run(init, rest, out, err),
         .mcp => return ymir_server.mcp.cli.run(init, rest, out, err),
         .@"--mcp-stdio" => return ymir_server.backend.mcp_server.run_stdio_relay(io, rest, err),
         .antigravity => return ymir_server.backend.usage.run(init, rest, out, err),

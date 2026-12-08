@@ -413,6 +413,68 @@ pub fn revoke_grant(
     return db.changes() > 0;
 }
 
+/// Revokes every active grant row of `credential_id`, delegated rows too. Returns the count.
+pub fn revoke_credential_grants(
+    db: sqlite.Db,
+    credential_id: []const u8,
+    now_ms: i64,
+) GrantError!u32 {
+    try types.validate_credential_id(credential_id);
+    if (now_ms <= 0) return error.InvalidTimestamp;
+
+    var stmt = try db.prepare(
+        \\UPDATE credential_grant
+        \\SET revoked_at_ms = ?1
+        \\WHERE credential_id = ?2 AND revoked_at_ms = 0
+    );
+    defer stmt.finalize();
+    try stmt.bind_int(1, now_ms);
+    try stmt.bind_text(2, credential_id);
+    _ = try stmt.step();
+    return changed_rows(db);
+}
+
+/// Deletes every grant row of `credential_id` when the credential leaves the vault.
+/// Returns the count of deleted rows.
+pub fn delete_credential_grants(db: sqlite.Db, credential_id: []const u8) GrantError!u32 {
+    try types.validate_credential_id(credential_id);
+
+    var stmt = try db.prepare("DELETE FROM credential_grant WHERE credential_id = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, credential_id);
+    _ = try stmt.step();
+    return changed_rows(db);
+}
+
+/// Counts grant rows that are not revoked and not expired at `now_ms`, for `credential_id`
+/// or, when null, for all credentials.
+pub fn count_active_grants(
+    db: sqlite.Db,
+    credential_id: ?[]const u8,
+    now_ms: i64,
+) GrantError!u32 {
+    if (now_ms <= 0) return error.InvalidTimestamp;
+    const active =
+        \\SELECT COUNT(*) FROM credential_grant
+        \\WHERE revoked_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?1)
+    ;
+    var stmt = if (credential_id) |id| blk: {
+        try types.validate_credential_id(id);
+        var by_credential = try db.prepare(active ++ " AND credential_id = ?2");
+        errdefer by_credential.finalize();
+        try by_credential.bind_text(2, id);
+        break :blk by_credential;
+    } else try db.prepare(active);
+    defer stmt.finalize();
+    try stmt.bind_int(1, now_ms);
+    if (!try stmt.step()) return 0;
+    return std.math.cast(u32, stmt.column_int(0)) orelse error.GrantCorrupt;
+}
+
+fn changed_rows(db: sqlite.Db) GrantError!u32 {
+    return std.math.cast(u32, db.changes()) orelse error.GrantCorrupt;
+}
+
 /// Loads a single `credential_grant` row from SQLite and strictly decodes its JSON columns.
 /// Malformed JSON, unknown fields, invalid host rules, or unknown `FillPlacement` tags fail closed
 /// with `error.GrantCorrupt` / `error.UnknownEnumValue`.

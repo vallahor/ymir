@@ -7,6 +7,7 @@ pub const redact = @import("redact.zig");
 pub const handles = @import("handles.zig");
 pub const egress = @import("egress.zig");
 pub const grants = @import("grants.zig");
+pub const cli = @import("cli.zig");
 
 pub const VaultPurpose = types.VaultPurpose;
 pub const OwnerKind = types.OwnerKind;
@@ -71,4 +72,5 @@ test {
     _ = handles;
     _ = egress;
     _ = grants;
+    _ = cli;
 }
