@@ -2941,7 +2941,7 @@ fn unknown_tool(ev: *Eval, name: []const u8) LuaFailure {
 
 fn unknown_tool_text(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     const models = if (std.ascii.findIgnoreCase(name, "model") != null)
-        " No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and " ++
+        " No tool lists models: subagent.code{model=\"provider/id\"} refuses an unknown id and " ++
             "names the connected ones."
     else
         "";

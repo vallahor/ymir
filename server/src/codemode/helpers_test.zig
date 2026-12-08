@@ -2373,7 +2373,7 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .source = "return select(2, pcall(signature, 'list_Models'))",
             .text = "unknown tool: list_Models; ALL_TOOLS lists available tool names and " ++
                 "TOOL_CATALOG has their schemas. No tool lists models: " ++
-                "worker_start{model=\"provider/id\"} refuses an unknown id and names the " ++
+                "subagent.code{model=\"provider/id\"} refuses an unknown id and names the " ++
                 "connected ones. This is a runtime discovery miss; do not replay earlier effects.",
         },
         .{

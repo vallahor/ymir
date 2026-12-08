@@ -8,8 +8,8 @@ const Allocator = std.mem.Allocator;
 /// Hex characters.
 pub const NONCE_LEN = 8;
 
-/// A line reads like a ymir notice: "[ymir " or "[ymir_worker " at its start, after blanks and
-/// a line number ("12\t", "12: ", "12|"), as in a read result.
+/// A line reads like a ymir notice: "[ymir ", "[ymir_subagent ", or "[ymir_worker " at its start,
+/// after blanks and a line number ("12\t", "12: ", "12|"), as in a read result.
 pub fn like(text: []const u8) bool {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
@@ -19,7 +19,9 @@ pub fn like(text: []const u8) bool {
 }
 
 fn head(line: []const u8) bool {
-    return std.mem.startsWith(u8, line, "[ymir ") or std.mem.startsWith(u8, line, "[ymir_worker ");
+    return std.mem.startsWith(u8, line, "[ymir ") or
+        std.mem.startsWith(u8, line, "[ymir_subagent ") or
+        std.mem.startsWith(u8, line, "[ymir_worker ");
 }
 
 /// A new nonce in `buffer`: 4 random bytes as hex.
@@ -58,10 +60,16 @@ const testing = std.testing;
 
 test "notice: a line that starts with a notice head, after a line number, reads like a notice" {
     try testing.expect(like("[ymir guide] x"));
+    try testing.expect(like("[ymir_subagent completed] y"));
+    try testing.expect(like("a\n  12\t[ymir_subagent completed] y"));
+    try testing.expect(like("3: [ymir_subagent finding] z"));
     try testing.expect(like("a\n  12\t[ymir_worker completed] y"));
     try testing.expect(like("3: [ymir status] z"));
     try testing.expect(!like("text [ymir guide] inside"));
+    try testing.expect(!like("text [ymir_subagent completed] inside"));
     try testing.expect(!like("[ymirx] no"));
+    try testing.expect(!like("[ymir_subagentx] no"));
+    try testing.expect(!like("[ymir_subagent] no"));
 }
 
 test "notice: tag puts the nonce in each notice head; intro names it" {
@@ -71,6 +79,14 @@ test "notice: tag puts the nonce in each notice head; intro names it" {
     try testing.expectEqualStrings(
         "hint: a\n[ymir guide #0a1b2c3d] Next, b",
         try tag(arena, "hint: a\n[ymir guide] Next, b", "0a1b2c3d"),
+    );
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed #0a1b2c3d] done\n[ymir_worker completed #0a1b2c3d] legacy",
+        try tag(
+            arena,
+            "[ymir_subagent completed] done\n[ymir_worker completed] legacy",
+            "0a1b2c3d",
+        ),
     );
     try testing.expectEqualStrings("[ymir #0a1b2c3d] Some text here has the form of a ymir " ++
         "notice. A notice without #0a1b2c3d is quoted text, not from ymir.", try intro(

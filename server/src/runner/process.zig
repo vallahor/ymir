@@ -13302,7 +13302,7 @@ fn expect_model_request(
     defer catalog.deinit();
     const code_tooling = try catalog.tooling_block(arena, launch);
     try catalog.describe(.{
-        .form = if (worker) .worker else .main,
+        .form = if (worker) .subagent else .main,
         .tools_only = tools_mode == .codemode,
     });
 

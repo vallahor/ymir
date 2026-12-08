@@ -56,7 +56,7 @@ pub const SCOUT_QUERY_GUIDE =
     "t is an offset); no_match with partial=true is not absence. focus is removed. Ev" ++
     "ery readable result starts with its id: recall=\"s3-ab\" reprints it without rer" ++
     "un and names files changed since; subagent.code{task=..., accept={\"<check>\"}, " ++
-    "scout={{clone=\"s3-ab\"}}} hands it to a worker without rerun. See " ++
+    "scout={{clone=\"s3-ab\"}}} hands it to a subagent without rerun. See " ++
     "docs/design/project-explore.md.";
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
@@ -154,9 +154,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "table: local id, out = decision{...}. id:integer, out:string. decision{id=N, " ++
         "result=\"kept\"|\"reverted in <sha>\"} sets the result later; refusal raises. Shown by " ++
         "plan show, found by search{}." },
-    .{ "me", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of this worker; " ++
+    .{ "me", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of " ++
+        "this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
-        "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
+        "kind=\"session\"}. parent(): its parent run; for a subagent a session started, the " ++
         "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
         "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
@@ -239,7 +240,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "limit?:integer (8; k=, n=)} -> {items={{source, path, line, title, snippet, " ++
         "score}}, fts, text}: BM25 ranked, title hits first; text is one line per hit plus " ++
         "its snippet. Lessons: docs/lessons/**/*.md by heading (project setting \"lessons\"); " ++
-        "plans: plan entries and decisions; reports: worker final reports." },
+        "plans: plan entries and decisions; reports: subagent final reports." },
     .{ "lessons", "lessons{about?:string (query=, q=, text=), file?:string (path=), symbol?:string, " ++
         "since?:\"2026-11-01\"|\"7d\"|days, topic?:string, limit?:integer (5, max 20), " ++
         "items?:boolean} -> text: one block per lesson (title, topic, dates, verified " ++
@@ -305,16 +306,18 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "tools.grep({pattern=\"old_call(\", path=\"src\", literal=true}, " ++
         "{structured=true})\ntext(edit_files{paths=r.paths, steps={{find=\"old_call(\", " ++
         "with=\"new_call(\"}, {insert=\"import new_lib\", after=\"^import \", last=true}}})" },
-    .{ "parent", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of this worker; " ++
+    .{ "parent", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, " ++
+        "step} of this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
-        "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
+        "kind=\"session\"}. parent(): its parent run; for a subagent a session started, the " ++
         "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
         "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
 
-    .{ "siblings", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of this worker; " ++
+    .{ "siblings", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, " ++
+        "step} of this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
-        "kind=\"session\"}. parent(): its parent run; for a worker a session started, the " ++
+        "kind=\"session\"}. parent(): its parent run; for a subagent a session started, the " ++
         "session's entry (tools.msg{action=\"send\", to=parent().id, text=...} reaches it). " ++
         "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
@@ -362,9 +365,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "their mail, plans and conversations); of= names another session or run to read its " ++
         "tree instead. A session that its settings lock is refused.\nDefaults: a filter you do " ++
         "not name is yours (plan entities: your plan, a " ++
-        "worker's entries and criteria also its step; mail: to or from you; a worker's " ++
+        "subagent's entries and criteria also its step; mail: to or from you; a subagent's " ++
         "events: its run); \"me\" and \"mine\" name you, your plan and step; text starts with " ++
-        "the scope, e.g. query{from=\"entries\"} in a worker of plan 900 step 2 -> \"scope: " ++
+        "the scope, e.g. query{from=\"entries\"} in a subagent of plan 900 step 2 -> \"scope: " ++
         "your session tree; plan 900 step 2 (yours)\".\nIf you read Ymir's own data (runs, " ++
         "mail, plans, a conversation): one call names an entity and its fields, so there are " ++
         "no tables or columns to look up. It only reads. Result: rows is a list of " ++

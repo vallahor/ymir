@@ -801,7 +801,7 @@ test "reference: native catalog checks model schemas and worker wait availabilit
         defer coordination.deinit();
         try project.start_with(.{}, null, &coordination);
         defer project.session.deinit();
-        try project.session.describe(.{ .form = if (role == .worker) .worker else .main });
+        try project.session.describe(.{ .form = if (role == .worker) .subagent else .main });
         const schemas = project.session.tools().schemas();
         const arena = project.memory.allocator();
         for (schemas, 0..) |schema, i| {
@@ -3137,7 +3137,7 @@ test "ledger tools: worker provider catalog in codemode-only mode" {
     defer project.deinit();
     try project.start_with_session("yw_x");
     defer project.session.deinit();
-    try project.session.describe(.{ .form = .worker });
+    try project.session.describe(.{ .form = .subagent });
     const full = project.session.tools().schemas();
     const only = native_agent.schemas_for(full, .codemode);
     try testing.expectEqual(1, only.len);
@@ -4948,7 +4948,7 @@ test "session catalog: codemode descriptions gate delegation and report helper b
 
     const worker = try described_codemode(
         arena,
-        .{ .form = .worker, .tree_sitter = true, .report = true },
+        .{ .form = .subagent, .tree_sitter = true, .report = true },
     );
     const reviewer = try described_codemode(
         arena,
@@ -4958,7 +4958,7 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     try testing.expect(std.mem.find(u8, worker, description.DELEGATE) == null);
     try testing.expect(std.mem.find(u8, worker, description.REPORT_HELPER) != null);
 
-    const worker_plain = try described_codemode(arena, .{ .form = .worker, .tree_sitter = true });
+    const worker_plain = try described_codemode(arena, .{ .form = .subagent, .tree_sitter = true });
     const oracle = try described_codemode(arena, .{ .form = .oracle, .tree_sitter = true });
     try testing.expectEqualStrings(worker_plain, oracle);
     try testing.expect(std.mem.find(u8, oracle, description.DELEGATE) == null);
@@ -6447,7 +6447,7 @@ test "reference: settings file refreshes the prepared catalog for each role" {
     const settings_files = @import("../settings/files.zig");
     const settings_layers = @import("../settings/layers.zig");
     const io = testing.io;
-    for ([_]description.Form{ .main, .orchestrator, .worker }) |form| {
+    for ([_]description.Form{ .main, .orchestrator, .subagent }) |form| {
         var project: ReferenceProject = undefined;
         try project.init(.auto);
         defer project.deinit();
@@ -6498,7 +6498,7 @@ test "reference: settings file refreshes the prepared catalog for each role" {
                 cm.description,
                 "For isolated implementation, use subagent.code{}",
             ) != null;
-            try testing.expectEqual(form != .worker, delegates);
+            try testing.expectEqual(form != .subagent, delegates);
             for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
                 try testing.expect(std.mem.find(u8, cm.description, machine) == null);
             }
@@ -6684,7 +6684,7 @@ fn reference_tool_payload(options: description.Options) !usize {
 
 test "reference: main and worker tool payload are each at most 3763" {
     const main = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
-    const worker = try reference_tool_payload(.{ .form = .worker, .outcome = .empty });
+    const worker = try reference_tool_payload(.{ .form = .subagent, .outcome = .empty });
     errdefer std.debug.print("tool payload: main {d}, worker {d} (ceiling 3763)\n", .{
         main, worker,
     });
@@ -6694,7 +6694,7 @@ test "reference: main and worker tool payload are each at most 3763" {
 
 test "reference: default tool payload is at most 3957 without silent pieces adding bytes" {
     const main = try reference_tool_payload(.{ .form = .main });
-    const worker = try reference_tool_payload(.{ .form = .worker });
+    const worker = try reference_tool_payload(.{ .form = .subagent });
     const none = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
     errdefer std.debug.print("default tool payload: main {d}, worker {d}, none {d}\n", .{
         main, worker, none,

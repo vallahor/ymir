@@ -1,5 +1,5 @@
 //! The codemode tool description that the model reads: the four agent forms (main, supervisor,
-//! worker, oracle), built from fixed pieces in one order (docs 03b section 1).
+//! subagent, oracle), built from fixed pieces in one order (docs 03b section 1).
 //!
 //! The bench numbers and the payload ceilings were measured with these bytes, so a change of a
 //! text is a hypothesis to measure before it ships.
@@ -155,8 +155,8 @@ pub const TAIL =
     "wait{mail=true}.\n" ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also agent.oracle{question,handoff},
     ++ " agent.status{}, decisions, ask_user; checkpoint and rewind act after the script.";
-/// Tail for workers, oracles, and restricted runs without subagent delegation in their catalog.
-pub const WORKER_TAIL =
+/// Tail for subagents, oracles, and restricted runs without subagent delegation in their catalog.
+pub const SUBAGENT_TAIL =
     "\n" ++
     "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
     "plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID: another plan.\n" ++
@@ -165,7 +165,7 @@ pub const WORKER_TAIL =
     "msg{to?=parent,text,call?,reply?,urgent?}. wait{mail=true}.\n" ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also decisions, ask_user;
     ++ " checkpoint and rewind act after the script.";
-/// The end of the `Helpers (` line for a worker that must file a report.
+/// The end of the `Helpers (` line for a subagent that must file a report.
 pub const REPORT_HELPER = " Last: " ++
     "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
     "files your result (a run that changed no files needs no checks).";
@@ -192,14 +192,14 @@ const TPL = "One call: verify, and in the same script read the failing lines if 
 pub const Form = enum {
     main,
     orchestrator,
-    worker,
+    subagent,
     oracle,
 
     /// The agent can plan and delegate: it gets `DELEGATE`.
     pub fn plans(form: Form) bool {
         return switch (form) {
             .main, .orchestrator => true,
-            .worker, .oracle => false,
+            .subagent, .oracle => false,
         };
     }
 };
@@ -219,7 +219,7 @@ pub const Options = struct {
     lsp: bool = false,
     /// A tree-sitter grammar covers a project file type.
     tree_sitter: bool = false,
-    /// The run must file a report: a worker only.
+    /// The run must file a report: a subagent only.
     report: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`) select the order clause and outcome lines.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
@@ -237,7 +237,7 @@ pub const Options = struct {
 /// (its LSP and tree-sitter lines when the project has them), the report helper, the delegate
 /// lines, the tail, the project lines, and the outcome lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
-    assert(!options.report or options.form == .worker);
+    assert(!options.report or options.form == .subagent);
     var out: std.ArrayList(u8) = .empty;
     if (options.preferred) {
         const head = if (options.variant == .batch_reads)
@@ -320,7 +320,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         try out.appendSlice(arena, DELEGATE);
         try out.appendSlice(arena, TAIL);
     } else {
-        try out.appendSlice(arena, WORKER_TAIL);
+        try out.appendSlice(arena, SUBAGENT_TAIL);
     }
     if (options.project_lines.len > 0) {
         try out.appendSlice(arena, PROJECT_HEAD);
@@ -495,14 +495,14 @@ test "codemode description: role forms gate delegation and report helper" {
     try testing.expect(std.mem.find(u8, main, PROJECT_HEAD) != null);
     for (PROJECT_LINES) |line| try testing.expect(std.mem.find(u8, main, line) != null);
 
-    const worker_report = try build(arena, .{ .form = .worker, .report = true });
-    try testing.expect(std.mem.find(u8, worker_report, DELEGATE) == null);
-    try testing.expect(std.mem.find(u8, worker_report, REPORT_HELPER) != null);
-    try testing.expect(std.mem.find(u8, worker_report, PROJECT_HEAD) == null);
+    const subagent_report = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(u8, subagent_report, DELEGATE) == null);
+    try testing.expect(std.mem.find(u8, subagent_report, REPORT_HELPER) != null);
+    try testing.expect(std.mem.find(u8, subagent_report, PROJECT_HEAD) == null);
 
-    const worker_plain = try build(arena, .{ .form = .worker });
+    const subagent_plain = try build(arena, .{ .form = .subagent });
     const oracle = try build(arena, .{ .form = .oracle });
-    try testing.expectEqualStrings(worker_plain, oracle);
+    try testing.expectEqualStrings(subagent_plain, oracle);
     try testing.expect(std.mem.find(u8, oracle, DELEGATE) == null);
     try testing.expect(std.mem.find(u8, oracle, REPORT_HELPER) == null);
 }
@@ -595,7 +595,7 @@ test "codemode description: outcome pieces toggle revert, template, and guide pr
     try testing.expectEqualStrings(base, unchanged);
 
     const all = try build(arena, .{
-        .form = .worker,
+        .form = .subagent,
         .report = true,
         .outcome = .initMany(&.{ .order, .expect, .revert, .tpl }),
     });
@@ -606,7 +606,7 @@ test "codemode description: outcome pieces toggle revert, template, and guide pr
 
     // With guide on, the guide provides the template after an edit instead of TPL.
     const with_guide = try build(arena, .{
-        .form = .worker,
+        .form = .subagent,
         .report = true,
         .outcome = .initMany(&.{ .order, .expect, .revert, .tpl, .guide }),
     });
@@ -667,10 +667,10 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         std.mem.find(u8, ps, "inline interpreter one-liners are blocked in powershell") != null,
     );
 
-    // Workers, oracles, and main runs without subagent in catalog omit delegation docs.
+    // Subagents, oracles, and main runs without subagent in catalog omit delegation docs.
     for ([_]Options{
-        .{ .form = .worker },
-        .{ .form = .worker, .report = true },
+        .{ .form = .subagent },
+        .{ .form = .subagent, .report = true },
         .{ .form = .oracle },
         .{ .form = .main, .subagent_available = false, .commitment_available = false },
     }) |opts| {
@@ -681,5 +681,10 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "workflow.start") == null);
         try testing.expect(std.mem.find(u8, text, "commitment") == null);
         try testing.expect(std.mem.find(u8, text, "done{status=") != null);
+        try testing.expect(std.ascii.findIgnoreCase(text, "worker") == null);
+    }
+    for ([_]Form{ .main, .orchestrator, .subagent, .oracle }) |form| {
+        const text = try build(arena, .{ .form = form });
+        try testing.expect(std.ascii.findIgnoreCase(text, "worker") == null);
     }
 }

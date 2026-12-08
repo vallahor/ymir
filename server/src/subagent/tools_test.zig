@@ -3091,7 +3091,7 @@ test "orch-role read-back: start, worker_start, subagent tools, subagent.*, plan
     const c_row = (try db_module.run_get(rig.db, arena, c_id)).?;
     try testing.expectEqual(run_module.Role.worker, c_row.role);
     try testing.expectEqual(run_module.TaskKind.code, c_row.kind);
-    try expect_prompt_role_line(c_row, "Role: worker.");
+    try expect_prompt_role_line(c_row, "Role: subagent.");
 
     const f_res = try rig.go(
         "return subagent.fix{task='fix bug', accept={'ok'}, scout_skip='no files'}.run",
@@ -3906,7 +3906,7 @@ test "orch-role b5: specialty=review reads back role and real prompt role" {
     try testing.expect(!spec_res.failed);
     const spec_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(0).id)).?;
     try testing.expectEqual(run_module.Role.worker, spec_row.role);
-    try expect_prompt_role_line(spec_row, "Role: worker.");
+    try expect_prompt_role_line(spec_row, "Role: subagent.");
 
     // N8: subagent.code{kind=...} is refused.
     const bad_kind = try rig.go(

@@ -258,7 +258,7 @@ const PROMPT_HEAD =
     "inherited from that user selection. Never select or load a new skill merely " ++
     "because its description, language, paths or commands match the task. Use " ++
     "skill{select=\"name\"} to record an explicit user request without loading text. " ++
-    "Plan steps and workers may choose when to load an already selected skill, but " ++
+    "Plan steps and subagents may choose when to load an already selected skill, but " ++
     "their metadata never authorizes an additional skill. Delegate selected skills as " ++
     "dormant authorization, not forced loads. Use codemode's skill{load=\"name\"} when " ++
     "needed (not a read of its file: a read is not tracked and cannot be dropped). " ++
