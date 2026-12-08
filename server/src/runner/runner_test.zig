@@ -584,6 +584,27 @@ test "runner: session/stats cost leaves out the estimates of saved answers" {
     errdefer std.debug.print("session/stats: {s}\n", .{read});
     try testing.expectEqual(1, count(read, "\"cost\":0.25,"));
     try testing.expectEqual(1, count(read, "\"estimated\":0.5,"));
+    try testing.expectEqual(
+        1,
+        count(read, "\"tree_cost\":{\"main\":0.75,\"subagents\":0,\"total\":0.75,\"unknown\":0}"),
+    );
+}
+
+test "runner: stats.updated without ymir_db falls back to live reported plus estimated cost" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    fixture.fake.totals.model = "fake/m";
+    fixture.fake.call = .{ .input = 10, .output = 2, .estimated = 0.25, .estimates = 1 };
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expect(count(lines, "\"type\":\"stats.updated\"") >= 1);
+    try testing.expect(count(lines, "\"cost\":0.25,\"tree_cost\":{\"main\":0.25," ++
+        "\"subagents\":0,\"total\":0.25,\"unknown\":0}") >= 1);
 }
 
 /// The texts of the queue.updated events of `lines`, in order, one `|` after each event.

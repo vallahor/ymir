@@ -3875,3 +3875,255 @@ test "backend_integration: usage recorder and pricer record calls without double
         try testing.expectEqual(@as(i64, 0), st.unknown);
     }
 }
+
+test "backend_integration: session/stats and stats.updated expose tree_cost" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+    try prices.put_manual(db, gpa, .{
+        .provider = "antigravity",
+        .model = "gemini-4-neon",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":2,\"output\":10,\"cache_read\":0.2}}",
+    });
+    try prices.put_manual(db, gpa, .{
+        .provider = "openai",
+        .model = "gpt-5",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":2,\"output\":8}}",
+    });
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = gpa };
+    const pricer = db_pricer.pricer();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    const main_session = "s_tree_cost";
+    var main_recorder: usage_ledger.DbUsageRecorder = .{
+        .db = db,
+        .project_id = "proj-tree",
+        .project_path = root,
+        .session_id = main_session,
+        .root_session_id = main_session,
+        .run_id = "",
+    };
+
+    const ChildStub = struct {
+        fn start_fn(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var stub_ctx: u8 = 0;
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = main_session,
+        .default_model = "gemini-4-neon",
+        .pricer = pricer,
+        .usage_recorder = main_recorder.recorder(),
+        .test_child_ops = .{
+            .ctx = &stub_ctx,
+            .start_fn = ChildStub.start_fn,
+            .write_line_fn = ChildStub.write_fn,
+            .stop_fn = ChildStub.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+    try agy_driver.open();
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":" ++
+        "\"agy-tree\",\"models\":{\"currentModelId\":\"gemini-4-neon\"}}}");
+    try agy_driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}");
+
+    var runner_out: std.Io.Writer.Allocating = .init(gpa);
+    defer runner_out.deinit();
+    var runner = try Runner.open(gpa, io, &runner_out.writer, .{
+        .root = root,
+        .session = main_session,
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+        .ymir_db = db,
+        .pricer = pricer,
+    });
+    defer runner.close();
+
+    const Helpers = struct {
+        fn drain(r: *Runner) !void {
+            r.agent_woke();
+            var steps: u32 = 0;
+            while (steps < 64 and (r.busy() or r.wants_step())) : (steps += 1) {
+                try r.step();
+                if (!r.wants_step()) break;
+            }
+        }
+
+        fn stats_wire(
+            alloc: Allocator,
+            r: *Runner,
+            out: *std.Io.Writer.Allocating,
+            id: u32,
+        ) !protocol.SessionStats {
+            const mark = out.written().len;
+            const req = try std.fmt.allocPrint(
+                alloc,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/stats\"," ++
+                    "\"params\":{{\"session\":\"" ++ main_session ++ "\"}}}}",
+                .{id},
+            );
+            try r.handle_line(req);
+            const slice = out.written()[mark..];
+            var lines = std.mem.tokenizeScalar(u8, slice, '\n');
+            var last_line: ?[]const u8 = null;
+            while (lines.next()) |line| last_line = line;
+            const reply = last_line orelse return error.MissingStatsReply;
+            const Envelope = struct { result: protocol.SessionStats };
+            const parsed = try std.json.parseFromSliceLeaky(
+                Envelope,
+                alloc,
+                reply,
+                .{ .ignore_unknown_fields = true },
+            );
+            return parsed.result;
+        }
+
+        fn last_stats_updated(
+            alloc: Allocator,
+            slice: []const u8,
+        ) !?protocol.StatsUpdatedData {
+            const Envelope = struct {
+                params: struct {
+                    type: []const u8 = "",
+                    data: protocol.StatsUpdatedData,
+                },
+            };
+            var lines = std.mem.tokenizeScalar(u8, slice, '\n');
+            var found: ?protocol.StatsUpdatedData = null;
+            while (lines.next()) |line| {
+                if (std.mem.find(u8, line, "\"type\":\"stats.updated\"") == null) continue;
+                const parsed = try std.json.parseFromSliceLeaky(
+                    Envelope,
+                    alloc,
+                    line,
+                    .{ .ignore_unknown_fields = true },
+                );
+                found = parsed.params.data;
+            }
+            return found;
+        }
+    };
+
+    // Turn 1: Antigravity reports tokens with no USD -> estimated:
+    // (100_000*2 + 20_000*10 + 50_000*0.2) / 1e6 = 0.41
+    const turn1_mark = runner_out.written().len;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"" ++ main_session ++
+        "\",\"input\":{\"text\":\"hello\"}}}");
+    const head = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+        "\"sessionId\":\"agy-tree\",\"update\":{";
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+        "\"content\":{\"type\":\"text\",\"text\":\"done\"}}}}");
+    try agy_driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":" ++
+        "\"end_turn\",\"usage\":{\"inputTokens\":100000,\"outputTokens\":20000," ++
+        "\"cachedReadTokens\":50000}}}");
+    try Helpers.drain(&runner);
+
+    const upd1 = (try Helpers.last_stats_updated(arena, runner_out.written()[turn1_mark..])) orelse
+        return error.MissingStatsUpdated;
+    try testing.expectApproxEqAbs(@as(f64, 0.41), upd1.cost, 1e-9);
+    const upd1_tc = upd1.tree_cost orelse return error.MissingTreeCost;
+    try testing.expectApproxEqAbs(@as(f64, 0.41), upd1_tc.main, 1e-9);
+    try testing.expectEqual(@as(f64, 0), upd1_tc.subagents);
+    try testing.expectApproxEqAbs(@as(f64, 0.41), upd1_tc.total, 1e-9);
+    try testing.expectEqual(@as(i64, 0), upd1_tc.unknown);
+
+    const s1 = try Helpers.stats_wire(arena, &runner, &runner_out, 10);
+    // SessionStats.cost stays reported-only (0) while tree_cost exposes effective main + subagents.
+    try testing.expectEqual(@as(f64, 0), s1.cost);
+    const acc1 = s1.cost_accounting orelse return error.MissingCostAccounting;
+    try testing.expectApproxEqAbs(@as(f64, 0.41), acc1.estimated, 1e-9);
+    const tc1 = s1.tree_cost orelse return error.MissingTreeCost;
+    try testing.expectApproxEqAbs(@as(f64, 0.41), tc1.main, 1e-9);
+    try testing.expectEqual(@as(f64, 0), tc1.subagents);
+    try testing.expectApproxEqAbs(@as(f64, 0.41), tc1.total, 1e-9);
+    try testing.expectEqual(@as(i64, 0), tc1.unknown);
+
+    // Record two subagent runs under the same root_session_id (one reported, one estimated).
+    var child_a: usage_ledger.DbUsageRecorder = .{
+        .db = db,
+        .project_id = "proj-tree",
+        .project_path = root,
+        .session_id = "yw_child_a",
+        .root_session_id = main_session,
+        .run_id = "yw_child_a",
+    };
+    var child_b: usage_ledger.DbUsageRecorder = .{
+        .db = db,
+        .project_id = "proj-tree",
+        .project_path = root,
+        .session_id = "yw_child_b",
+        .root_session_id = main_session,
+        .run_id = "yw_child_b",
+    };
+    // Subagent A reported: 0.25.
+    child_a.recorder().record(.{
+        .ts_ms = 1_700_000_001_000,
+        .provider = "anthropic",
+        .model = "claude-sonnet",
+        .tokens = .{ .input = 10_000, .output = 2_000 },
+        .reported_cost_usd = 0.25,
+        .dedupe_key = "yw_child_a:1",
+    });
+    // Subagent B estimated (openai/gpt-5): (100_000*2 + 25_000*8) / 1e6 = 0.40.
+    child_b.recorder().record(.{
+        .ts_ms = 1_700_000_002_000,
+        .provider = "openai",
+        .model = "gpt-5",
+        .tokens = .{ .input = 100_000, .output = 25_000 },
+        .dedupe_key = "yw_child_b:1",
+    });
+
+    // Subagent state notification pushes a fresh stats.updated event with the tree breakdown.
+    const sub_mark = runner_out.written().len;
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"host/subagent.updated\",\"params\":{" ++
+            "\"data\":{\"session\":\"yw_child_b\",\"state\":\"done\",\"plan\":1}}}",
+    );
+    const upd2 = (try Helpers.last_stats_updated(arena, runner_out.written()[sub_mark..])) orelse
+        return error.MissingStatsUpdated;
+    try testing.expectApproxEqAbs(@as(f64, 1.06), upd2.cost, 1e-9);
+    const upd2_tc = upd2.tree_cost orelse return error.MissingTreeCost;
+    try testing.expectApproxEqAbs(@as(f64, 0.41), upd2_tc.main, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.65), upd2_tc.subagents, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 1.06), upd2_tc.total, 1e-9);
+    try testing.expectEqual(@as(i64, 0), upd2_tc.unknown);
+
+    const s2 = try Helpers.stats_wire(arena, &runner, &runner_out, 11);
+    const tc2 = s2.tree_cost orelse return error.MissingTreeCost;
+    try testing.expectApproxEqAbs(@as(f64, 0.41), tc2.main, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.65), tc2.subagents, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 1.06), tc2.total, 1e-9);
+    try testing.expectEqual(@as(i64, 0), tc2.unknown);
+}

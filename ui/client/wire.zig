@@ -562,11 +562,20 @@ pub const CostAccounting = struct {
     cache_write_usd: f64 = 0,
 };
 
+pub const TreeCost = struct {
+    main: f64 = 0,
+    subagents: f64 = 0,
+    total: f64 = 0,
+    unknown: i64 = 0,
+};
+
 pub const SessionStats = struct {
     tokens: i64 = 0,
     cost: ?f64 = null,
     /// The runner omits accounting when the agent cannot give it.
     cost_accounting: ?CostAccounting = null,
+    /// Effective main vs subagents USD breakdown (reported + list-price estimated).
+    tree_cost: ?TreeCost = null,
     /// Null: not measured, which differs from 0.
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
@@ -1776,6 +1785,7 @@ pub const StatsUpdatedData = struct {
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
     cost: ?f64 = null,
+    tree_cost: ?TreeCost = null,
 };
 
 pub const SettingsUpdatedData = struct {
@@ -2531,7 +2541,8 @@ test "wire: optional fields on create, fork, stats, request and event payloads d
         "{\"tokens\":100,\"cost\":0.12,\"cost_accounting\":{\"reported\":0.1," ++
             "\"estimated\":0.02,\"known\":2,\"estimates\":1,\"unknown\":0," ++
             "\"input_usd\":0.05,\"output_usd\":0.04,\"cache_read_usd\":0.02," ++
-            "\"cache_write_usd\":0.01}}",
+            "\"cache_write_usd\":0.01},\"tree_cost\":{\"main\":0.12," ++
+            "\"subagents\":0.3,\"total\":0.42,\"unknown\":1}}",
         decode,
     );
     const ca = stats.cost_accounting.?;
@@ -2539,4 +2550,39 @@ test "wire: optional fields on create, fork, stats, request and event payloads d
     try testing.expectEqual(@as(i64, 1), ca.estimates);
     try testing.expectApproxEqAbs(@as(f64, 0.1), ca.reported, 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 0.01), ca.cache_write_usd, 1e-9);
+    const tree = stats.tree_cost.?;
+    try testing.expectApproxEqAbs(@as(f64, 0.12), tree.main, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.3), tree.subagents, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.42), tree.total, 1e-9);
+    try testing.expectEqual(@as(i64, 1), tree.unknown);
+
+    const legacy_stats = try std.json.parseFromSliceLeaky(
+        SessionStats,
+        arena,
+        "{\"tokens\":10,\"cost\":0}",
+        decode,
+    );
+    try testing.expectEqual(@as(?TreeCost, null), legacy_stats.tree_cost);
+
+    const stats_upd = try std.json.parseFromSliceLeaky(
+        StatsUpdatedData,
+        arena,
+        "{\"context_tokens\":512,\"context_window\":200000,\"cost\":0.42," ++
+            "\"tree_cost\":{\"main\":0.12,\"subagents\":0.3,\"total\":0.42}}",
+        decode,
+    );
+    try testing.expectApproxEqAbs(@as(f64, 0.42), stats_upd.cost.?, 1e-9);
+    const stats_upd_tree = stats_upd.tree_cost.?;
+    try testing.expectApproxEqAbs(@as(f64, 0.12), stats_upd_tree.main, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.3), stats_upd_tree.subagents, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.42), stats_upd_tree.total, 1e-9);
+    try testing.expectEqual(@as(i64, 0), stats_upd_tree.unknown);
+
+    const legacy_upd = try std.json.parseFromSliceLeaky(
+        StatsUpdatedData,
+        arena,
+        "{\"context_window\":200000,\"cost\":0.1}",
+        decode,
+    );
+    try testing.expectEqual(@as(?TreeCost, null), legacy_upd.tree_cost);
 }

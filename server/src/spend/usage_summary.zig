@@ -127,7 +127,103 @@ pub const Summary = struct {
     unlisted_models: [][]const u8 = &.{},
 };
 
+/// Maximum number of `usage_ledger` rows scanned by `session_tree_cost`.
+pub const SESSION_TREE_ROWS_MAX: u32 = 50_000;
+
+/// Effective USD cost breakdown for one root session and its subagent/worker subtree.
+pub const SessionTreeCost = struct {
+    main_usd: f64 = 0,
+    subagents_usd: f64 = 0,
+    total_usd: f64 = 0,
+    priced_calls: u64 = 0,
+    unknown_calls: u64 = 0,
+};
+
 pub const Error = sqlite.Error || Allocator.Error || error{BadValue};
+pub const TreeCostError = sqlite.Error || error{ BadValue, TooManyRows };
+
+const SESSION_TREE_COST_SQL =
+    "SELECT session_id, run_id, provider, model, rate_model, speed, model_calls, " ++
+    "input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, " ++
+    "output_tokens, reported_cost_usd FROM usage_ledger " ++
+    "WHERE root_session_id = ? OR (root_session_id = '' AND session_id = ?) " ++
+    "LIMIT " ++ std.fmt.comptimePrint("{d}", .{SESSION_TREE_ROWS_MAX + 1});
+
+/// Computes effective USD cost (provider-reported when present, else estimated via `pricer`)
+/// split into main session rows (`run_id = ''` and `session_id = root_session_id`) versus
+/// subagent/worker/oracle rows (`run_id != ''` or `session_id != root_session_id`).
+pub fn session_tree_cost(
+    db: Db,
+    pricer: prices.Pricer,
+    root_session_id: []const u8,
+) TreeCostError!SessionTreeCost {
+    if (root_session_id.len == 0) return .{};
+    var statement = try db.prepare(SESSION_TREE_COST_SQL);
+    defer statement.finalize();
+    try statement.bind_text(1, root_session_id);
+    try statement.bind_text(2, root_session_id);
+
+    var out: SessionTreeCost = .{};
+    var rows_scanned: u32 = 0;
+    while (try statement.step()) {
+        if (rows_scanned >= SESSION_TREE_ROWS_MAX) return error.TooManyRows;
+        rows_scanned += 1;
+
+        const session_id = statement.column_text(0);
+        const run_id = statement.column_text(1);
+        const provider = statement.column_text(2);
+        const model = statement.column_text(3);
+        const rate_model = statement.column_text(4);
+        const speed = std.meta.stringToEnum(
+            prices.Speed,
+            statement.column_text(5),
+        ) orelse return error.BadValue;
+        const model_calls = cast_u32(statement.column_int(6)) orelse return error.BadValue;
+        const input_tokens = cast_u64(statement.column_int(7)) orelse return error.BadValue;
+        const cache_read_tokens = cast_u64(statement.column_int(8)) orelse return error.BadValue;
+        const cache_write_tokens = cast_u64(statement.column_int(9)) orelse
+            return error.BadValue;
+        const cache_write_1h_tokens = cast_u64(statement.column_int(10)) orelse
+            return error.BadValue;
+        const output_tokens = cast_u64(statement.column_int(11)) orelse return error.BadValue;
+        const reported_cost_usd: ?f64 = if (statement.column_type(12) == .null)
+            null
+        else
+            statement.column_float(12);
+
+        const bd = pricer.breakdown(provider, model, .{
+            .tokens = .{
+                .input = input_tokens,
+                .output = output_tokens,
+                .cache_read = cache_read_tokens,
+                .cache_write = cache_write_tokens,
+                .cache_write_1h = cache_write_1h_tokens,
+            },
+            .model_calls = model_calls,
+            .reported_cost_usd = reported_cost_usd,
+            .speed = speed,
+            .rate_model = if (rate_model.len > 0) rate_model else null,
+        });
+
+        const calls: u64 = model_calls;
+        const is_main = run_id.len == 0 and std.mem.eql(u8, session_id, root_session_id);
+        switch (bd.source) {
+            .provider_reported, .model_priced => {
+                if (is_main) {
+                    out.main_usd += bd.total;
+                } else {
+                    out.subagents_usd += bd.total;
+                }
+                out.priced_calls +|= calls;
+            },
+            .unpriced => {
+                out.unknown_calls +|= calls;
+            },
+        }
+    }
+    out.total_usd = out.main_usd + out.subagents_usd;
+    return out;
+}
 
 const BucketState = struct {
     key: []const u8,

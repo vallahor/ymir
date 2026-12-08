@@ -657,3 +657,178 @@ test "spend usage_ledger: DbUsageRecorder parent and subagent subtree rollup and
     try testing.expectEqual(@as(u64, 100_000), parent_only.totals.input_tokens);
     try testing.expectEqual(@as(u64, 10_000), parent_only.totals.output_tokens);
 }
+
+test "spend usage_summary: session_tree_cost handles empty, reported, estimated, subagents" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try seed_prices(db);
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "antigravity",
+        .model = "gemini-4-neon",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":2,\"output\":10,\"cache_read\":0.2}}",
+    });
+
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+
+    // Empty session id and absent session both return all zeros.
+    const blank = try summary.session_tree_cost(db, pricer, "");
+    try testing.expectEqual(summary.SessionTreeCost{}, blank);
+    const missing = try summary.session_tree_cost(db, pricer, "sess-none");
+    try testing.expectEqual(summary.SessionTreeCost{}, missing);
+
+    // Case 1: main-only reported (including legacy row with empty root_session_id).
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS,
+        .session_id = "sess-reported",
+        .root_session_id = "sess-reported",
+        .run_id = "",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 10_000, .output = 1_000 },
+        .reported_cost_usd = 0.25,
+    }));
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS + 1,
+        .session_id = "sess-reported",
+        .root_session_id = "",
+        .run_id = "",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 5_000, .output = 500 },
+        .reported_cost_usd = 0.10,
+    }));
+    const rep = try summary.session_tree_cost(db, pricer, "sess-reported");
+    try testing.expectApproxEqAbs(@as(f64, 0.35), rep.main_usd, 1e-12);
+    try testing.expectEqual(@as(f64, 0), rep.subagents_usd);
+    try testing.expectApproxEqAbs(@as(f64, 0.35), rep.total_usd, 1e-12);
+    try testing.expectEqual(@as(u64, 2), rep.priced_calls);
+    try testing.expectEqual(@as(u64, 0), rep.unknown_calls);
+
+    // Case 2: main-only estimated (Antigravity tokens without reported USD).
+    // (100_000*2 + 20_000*10 + 50_000*0.2) / 1e6 = 0.20 + 0.20 + 0.01 = 0.41
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS + 2,
+        .session_id = "sess-agy",
+        .root_session_id = "sess-agy",
+        .run_id = "",
+        .provider = "antigravity",
+        .model = "gemini-4-neon",
+        .tokens = .{ .input = 100_000, .output = 20_000, .cache_read = 50_000 },
+        .reported_cost_usd = null,
+    }));
+    const agy = try summary.session_tree_cost(db, pricer, "sess-agy");
+    try testing.expectApproxEqAbs(@as(f64, 0.41), agy.main_usd, 1e-12);
+    try testing.expectEqual(@as(f64, 0), agy.subagents_usd);
+    try testing.expectApproxEqAbs(@as(f64, 0.41), agy.total_usd, 1e-12);
+    try testing.expectEqual(@as(u64, 1), agy.priced_calls);
+    try testing.expectEqual(@as(u64, 0), agy.unknown_calls);
+
+    // Case 3: main + multiple subagents (mixed providers, reported + estimated + oracle).
+    var main_rec: ledger.DbUsageRecorder = .{
+        .db = db,
+        .session_id = "sess-mix",
+        .root_session_id = "sess-mix",
+        .run_id = "",
+    };
+    var worker_a: ledger.DbUsageRecorder = .{
+        .db = db,
+        .session_id = "yw-a",
+        .root_session_id = "sess-mix",
+        .run_id = "yw-a",
+    };
+    var worker_b: ledger.DbUsageRecorder = .{
+        .db = db,
+        .session_id = "yw-b",
+        .root_session_id = "sess-mix",
+        .run_id = "yw-b",
+    };
+    var oracle_rec: ledger.DbUsageRecorder = .{
+        .db = db,
+        .session_id = "sess-oracle",
+        .root_session_id = "sess-mix",
+        .run_id = "",
+    };
+    // Main estimated: (50_000*2 + 10_000*10) / 1e6 = 0.20 (plus duplicate dedupe_key ignored).
+    main_rec.recorder().record(.{
+        .ts_ms = BASE_TS + 10,
+        .provider = "antigravity",
+        .model = "gemini-4-neon",
+        .tokens = .{ .input = 50_000, .output = 10_000 },
+        .dedupe_key = "mix:main:1",
+    });
+    main_rec.recorder().record(.{
+        .ts_ms = BASE_TS + 10,
+        .provider = "antigravity",
+        .model = "gemini-4-neon",
+        .tokens = .{ .input = 50_000, .output = 10_000 },
+        .dedupe_key = "mix:main:1",
+    });
+    // Worker A reported: 0.30.
+    worker_a.recorder().record(.{
+        .ts_ms = BASE_TS + 11,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 10_000, .output = 1_000 },
+        .reported_cost_usd = 0.30,
+        .dedupe_key = "mix:wa:1",
+    });
+    // Worker B estimated (openai model-beta): (200_000*2 + 25_000*8) / 1e6 = 0.60.
+    worker_b.recorder().record(.{
+        .ts_ms = BASE_TS + 12,
+        .provider = "openai",
+        .model = "model-beta",
+        .tokens = .{ .input = 200_000, .output = 25_000 },
+        .dedupe_key = "mix:wb:1",
+    });
+    // Oracle (empty run_id, different session_id) reported: 0.15 -> classified as subagent.
+    oracle_rec.recorder().record(.{
+        .ts_ms = BASE_TS + 13,
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 5_000, .output = 500 },
+        .reported_cost_usd = 0.15,
+        .dedupe_key = "mix:oracle:1",
+    });
+    // Unrelated session must not leak into sess-mix.
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS + 14,
+        .session_id = "sess-other",
+        .root_session_id = "sess-other",
+        .run_id = "",
+        .provider = "anthropic",
+        .model = "model-alpha",
+        .tokens = .{ .input = 10_000, .output = 1_000 },
+        .reported_cost_usd = 9.99,
+    }));
+    const mix = try summary.session_tree_cost(db, pricer, "sess-mix");
+    try testing.expectApproxEqAbs(@as(f64, 0.20), mix.main_usd, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 1.05), mix.subagents_usd, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 1.25), mix.total_usd, 1e-12);
+    try testing.expectEqual(@as(u64, 4), mix.priced_calls);
+    try testing.expectEqual(@as(u64, 0), mix.unknown_calls);
+
+    // Case 4: unknown-price model increments unknown_calls without inflating priced_calls or USD.
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = BASE_TS + 20,
+        .session_id = "sess-unknown",
+        .root_session_id = "sess-unknown",
+        .run_id = "",
+        .provider = "antigravity",
+        .model = "unlisted-model-x",
+        .model_calls = 2,
+        .tokens = .{ .input = 10_000, .output = 5_000 },
+        .reported_cost_usd = null,
+    }));
+    const unk = try summary.session_tree_cost(db, pricer, "sess-unknown");
+    try testing.expectEqual(@as(f64, 0), unk.main_usd);
+    try testing.expectEqual(@as(f64, 0), unk.subagents_usd);
+    try testing.expectEqual(@as(f64, 0), unk.total_usd);
+    try testing.expectEqual(@as(u64, 0), unk.priced_calls);
+    try testing.expectEqual(@as(u64, 2), unk.unknown_calls);
+}

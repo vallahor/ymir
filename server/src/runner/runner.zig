@@ -2047,6 +2047,24 @@ fn publish_busy(runner: *Runner) !void {
     );
 }
 
+fn publish_stats(runner: *Runner) !void {
+    const current = runner.stats();
+    if (current.tree_cost == null and current.context_tokens == null) return;
+    _ = try runner.publish(
+        .@"stats.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.StatsUpdatedData{
+            .context_tokens = current.context_tokens,
+            .context_window = current.context_window,
+            .cost = if (current.tree_cost) |tc| tc.total else current.cost,
+            .tree_cost = current.tree_cost,
+        },
+        null,
+    );
+}
+
 fn publish_agent_item(
     runner: *Runner,
     comptime event_type: protocol.EventType,
@@ -2521,6 +2539,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
         null,
     );
     try runner.publish_busy();
+    try runner.publish_stats();
     if (!drain) return;
     if (runner.queue.len() == 0) return runner.continuation_poll();
     try runner.begin_queued_turn();
@@ -2690,6 +2709,7 @@ pub fn report_calls(runner: *Runner) !void {
         .tree_total = total,
     };
     try runner.ask_limit(&data, now);
+    if (runner.busy()) try runner.publish_stats();
 }
 
 /// The re-check of a held session at the start of a turn: the limit gets a usage of point
@@ -4230,6 +4250,7 @@ fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const Note = struct { data: protocol.WorkerUpdatedData };
     const note = codec.decode(Note, arena, message.params.json, null) catch return;
     _ = try runner.publish(.@"subagent.updated", null, null, null, note.data, null);
+    if (runner.ymir_db != null) try runner.publish_stats();
 }
 
 fn reply(
@@ -4361,7 +4382,56 @@ fn stats(runner: *const Runner) protocol.SessionStats {
             .cache_read_usd = 0,
             .cache_write_usd = 0,
         });
+    out.tree_cost = runner.tree_cost(of, out.cost_accounting);
     return out;
+}
+
+fn finite_non_negative(value: f64) f64 {
+    return if (std.math.isFinite(value) and value > 0) value else 0;
+}
+
+fn tree_cost(
+    runner: *const Runner,
+    of: agent_module.Stats,
+    accounting: ?protocol.CostAccounting,
+) ?protocol.TreeCost {
+    const saved = &runner.saved_usage;
+    const local_main = if (accounting) |acc|
+        finite_non_negative(acc.reported + acc.estimated)
+    else
+        0;
+    const raw_local_unknown = of.unknown +| saved.cost.unknown;
+
+    if (!runner.worker and runner.oracle_source.len == 0) {
+        if (runner.ymir_db) |db| {
+            if (usage_summary.session_tree_cost(db, runner.pricer, runner.session_id)) |ledger| {
+                if (ledger.priced_calls > 0 or ledger.unknown_calls > 0) {
+                    const main_usd = @max(finite_non_negative(ledger.main_usd), local_main);
+                    const subagents_usd = finite_non_negative(ledger.subagents_usd);
+                    const ledger_unknown: i64 = @intCast(@min(
+                        ledger.unknown_calls,
+                        @as(u64, std.math.maxInt(i64)),
+                    ));
+                    return .{
+                        .main = main_usd,
+                        .subagents = subagents_usd,
+                        .total = main_usd + subagents_usd,
+                        .unknown = @max(ledger_unknown, raw_local_unknown),
+                    };
+                }
+            } else |err| {
+                std.log.warn("runner: session_tree_cost failed: {t}", .{err});
+            }
+        }
+    }
+
+    const acc = accounting orelse return null;
+    return .{
+        .main = local_main,
+        .subagents = 0,
+        .total = local_main,
+        .unknown = acc.unknown,
+    };
 }
 
 /// The accounting as the session reports it: no counted call, a negative count, or a negative

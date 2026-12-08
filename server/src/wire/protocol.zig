@@ -789,11 +789,22 @@ pub const StatusUpdatedData = struct {
     pub const omit_empty = .{"widgets"};
 };
 
+/// Effective USD spend breakdown across the main session and its subagents (provider-reported
+/// plus list-price estimated).
+pub const TreeCost = struct {
+    main: f64,
+    subagents: f64,
+    total: f64,
+    unknown: i64 = 0,
+};
+
 pub const StatsUpdatedData = struct {
     /// Null: not measured, which differs from 0.
     context_tokens: ?i64 = null,
     context_window: i64,
     cost: f64,
+    /// Effective main vs subagents USD breakdown; null when unavailable.
+    tree_cost: ?TreeCost = null,
 };
 
 /// Where a usage comes from: one model call, the end of the run, or the periodic
@@ -1088,6 +1099,8 @@ pub const SessionStats = struct {
     turns: i64 = 0,
     /// Null when the agent does not say: the cost is unknown, not 0.
     cost_accounting: ?CostAccounting = null,
+    /// Effective main vs subagents USD breakdown; null when no cost accounting or ledger exists.
+    tree_cost: ?TreeCost = null,
     pub const omit_empty = .{ "input", "output", "cache_read", "cache_write", "turns" };
 };
 
@@ -2932,6 +2945,25 @@ test "protocol: omit rules and non-finite floats" {
     try expect_json(
         "{\"context_window\":0,\"cost\":0}",
         StatsUpdatedData{ .context_window = 0, .cost = 0 },
+    );
+    try expect_json(
+        "{\"context_window\":1000,\"cost\":0.35," ++
+            "\"tree_cost\":{\"main\":0.1,\"subagents\":0.25,\"total\":0.35,\"unknown\":0}}",
+        StatsUpdatedData{
+            .context_window = 1000,
+            .cost = 0.35,
+            .tree_cost = .{ .main = 0.1, .subagents = 0.25, .total = 0.35 },
+        },
+    );
+    try expect_json(
+        "{\"tokens\":10,\"cost\":0,\"context_window\":1000," ++
+            "\"tree_cost\":{\"main\":0.1,\"subagents\":0.25,\"total\":0.35,\"unknown\":1}}",
+        SessionStats{
+            .tokens = 10,
+            .cost = 0,
+            .context_window = 1000,
+            .tree_cost = .{ .main = 0.1, .subagents = 0.25, .total = 0.35, .unknown = 1 },
+        },
     );
     try expect_json("{\"tool\":\"t\",\"args\":null}", ToolCallData{ .tool = "t", .args = .{} });
     var buffer: [256]u8 = undefined;
