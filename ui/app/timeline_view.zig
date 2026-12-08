@@ -86,8 +86,13 @@ const RowView = timeline_file.RowView;
 const CodeSpan = timeline_file.CodeSpan;
 const CodeRole = ymui.command.CodeRole;
 
-/// The open scripts whose display the view keeps decoded; more clears them all.
-const LUA_DISPLAYS_MAX: u32 = 256;
+/// The open scripts whose display the view keeps decoded; past this limit the older half is
+/// evicted by `last_use` while keeping recently viewed and on-screen rows.
+pub const LUA_DISPLAYS_MAX: u32 = 256;
+
+/// Bounded capacity of cached markdown table grids; past this limit the older half is evicted by
+/// `last_use` while keeping recently viewed and on-screen tables.
+pub const GRIDS_CACHE_MAX: u32 = 512;
 
 /// A script's display as the view draws it: the text and its color spans, owned by the view.
 const LuaShown = struct {
@@ -95,6 +100,7 @@ const LuaShown = struct {
     key: u64,
     text: []const u8,
     spans: []const CodeSpan,
+    last_use: u64 = 0,
 
     fn deinit(shown: *LuaShown, gpa: Allocator) void {
         gpa.free(shown.text);
@@ -123,8 +129,15 @@ pub const INLINE_SPANS_MAX: u32 = 1024;
 pub const WRAP_STALE_MIN: u32 = 4096;
 /// Visible rows laid out above and below the viewport on a width change or scroll into stale rows.
 pub const WIDTH_OVERSCAN_ROWS: u32 = 8;
-/// Offscreen stale-width rows settled per idle frame after a width change.
+/// Offscreen stale-width rows settled per idle frame when no monotonic clock is present.
 const WIDTH_SETTLE_BATCH: u32 = 16;
+/// Viewport heights immediately below and above the current view settled before distant rows.
+pub const TL_WARM_VIEWS: f32 = 2;
+/// Per-frame time budget (in milliseconds) for offscreen margin and cache-fill work once the
+/// visible viewport is covered.
+pub const TL_FILL_MS: u64 = 4;
+/// Per-frame offscreen fill budget in nanoseconds.
+pub const TL_FILL_NS: u64 = TL_FILL_MS * std.time.ns_per_ms;
 /// The bytes of a code block's Run command; a longer one does not run.
 pub const RUN_BYTES_MAX: u32 = 4096;
 /// The bytes `c` copies of a row; a longer text copies its start.
@@ -323,6 +336,8 @@ const RowLines = struct {
     revision: u32 = 0,
     /// Width generation (`View.width_gen`) at which this row's lines were laid out.
     width_gen: u32 = 0,
+    /// Monotonic cache tick when this row was last drawn or laid out.
+    last_use: u64 = 0,
     rich_hash: ?u64 = null,
     fence_changed: bool = false,
     bubble_text_width: f32 = 0,
@@ -592,10 +607,19 @@ pub const View = struct {
     /// Rows with `entry.width_gen != width_gen` keep their previous lines as height estimates
     /// until they enter view or settle in an idle batch.
     width_gen: u32 = 0,
-    /// Next row index for idle width-settling batches; `>= rows.items.len` when settled.
+    /// Next row index for distant idle width-settling sweeps; `>= rows.items.len` when settled.
     width_settle_next: u32 = 0,
     /// True between the width-change pass and its immediate `redo_frame` pass.
     width_redo_pending: bool = false,
+    /// Monotonic tick for LRU retention across `lua_displays`, `grids`, and `rows`.
+    cache_clock: u64 = 0,
+    /// `cache_clock` threshold marking entries touched in this frame (protected from eviction).
+    frame_cache_mark: u64 = 0,
+    /// Per-frame offscreen fill budget in nanoseconds (`TL_FILL_NS` by default).
+    fill_budget_ns: u64 = TL_FILL_NS,
+    /// Optional monotonic nanosecond clock hook for budget tests; null uses `ctx.now_ns()`.
+    fill_clock: ?*const fn (?*anyopaque) u64 = null,
+    fill_clock_ctx: ?*anyopaque = null,
     /// The measure generation of the cached lines.
     measure_generation: u32 = 0,
     /// The path cache generation of the cached lines: a new one lays out the file chips again.
@@ -2231,8 +2255,102 @@ pub const View = struct {
         try view.compact_if_needed(gpa);
     }
 
-    fn has_stale_width(view: *const View) bool {
+    pub fn has_stale_width(view: *const View) bool {
         return view.width_settle_next < view.rows.items.len;
+    }
+
+    fn next_cache_tick(view: *View) u64 {
+        view.cache_clock +|= 1;
+        return view.cache_clock;
+    }
+
+    fn touch_row_caches(view: *View, row_index: u32) void {
+        const tick = view.next_cache_tick();
+        if (row_index < view.rows.items.len) {
+            view.rows.items[row_index].last_use = tick;
+        }
+        if (view.lua_displays.getPtr(row_index)) |shown| {
+            shown.last_use = tick;
+        }
+    }
+
+    const FillBudget = struct {
+        clock: ?*const fn (?*anyopaque) u64 = null,
+        clock_ctx: ?*anyopaque = null,
+        ctx: *const Context,
+        start_ns: u64 = 0,
+        limit_ns: u64 = TL_FILL_NS,
+        active: bool = false,
+
+        fn begin(view: *const View, ctx: *const Context) FillBudget {
+            if (view.fill_clock) |clock_fn| {
+                return .{
+                    .clock = clock_fn,
+                    .clock_ctx = view.fill_clock_ctx,
+                    .ctx = ctx,
+                    .start_ns = clock_fn(view.fill_clock_ctx),
+                    .limit_ns = view.fill_budget_ns,
+                    .active = true,
+                };
+            }
+            if (ctx.now_ns()) |now| {
+                return .{
+                    .ctx = ctx,
+                    .start_ns = now,
+                    .limit_ns = view.fill_budget_ns,
+                    .active = true,
+                };
+            }
+            return .{ .ctx = ctx, .limit_ns = view.fill_budget_ns, .active = false };
+        }
+
+        fn now_ns(budget: *const FillBudget) u64 {
+            if (budget.clock) |clock_fn| return clock_fn(budget.clock_ctx);
+            return budget.ctx.now_ns() orelse budget.start_ns;
+        }
+
+        fn over(budget: *const FillBudget) bool {
+            if (!budget.active) return false;
+            return budget.now_ns() -| budget.start_ns >= budget.limit_ns;
+        }
+
+        fn exhausted(budget: *const FillBudget, laid: u32) bool {
+            if (budget.active) return budget.over();
+            return laid >= WIDTH_SETTLE_BATCH;
+        }
+    };
+
+    fn visible_row_range(
+        view: *const View,
+        ctx: *const Context,
+        anchor_row: u32,
+        height: f32,
+        from_bottom: bool,
+    ) struct { lo: u32, hi: u32 } {
+        const total: u32 = @intCast(view.rows.items.len);
+        if (total == 0) return .{ .lo = 0, .hi = 0 };
+        if (from_bottom) {
+            var hi: u32 = total - 1;
+            while (hi > 0 and view.row_is_hidden(hi)) hi -= 1;
+            var lo: u32 = hi;
+            var used: f32 = view.row_height_approx(ctx, hi);
+            while (lo > 0 and used < height) {
+                lo -= 1;
+                if (view.row_is_hidden(lo)) continue;
+                used += view.row_height_approx(ctx, lo);
+            }
+            return .{ .lo = lo, .hi = hi };
+        }
+        const lo = @min(anchor_row, total - 1);
+        var hi = lo;
+        var used: f32 = view.row_height_approx(ctx, lo);
+        var r = lo + 1;
+        while (r < total and used < height) : (r += 1) {
+            if (view.row_is_hidden(r)) continue;
+            hi = r;
+            used += view.row_height_approx(ctx, r);
+        }
+        return .{ .lo = lo, .hi = hi };
     }
 
     fn row_is_hidden(view: *const View, index: u32) bool {
@@ -2330,6 +2448,8 @@ pub const View = struct {
     }
 
     /// Relays stale rows in the visible window (plus `overscan` visible rows above and below).
+    /// Visible rows always lay out accurately regardless of `budget`; once the visible viewport
+    /// height is covered, offscreen margin rows stop as soon as `budget.over()` triggers.
     /// When `from_bottom` is true, fills backward from the last row; otherwise fills forward
     /// from `anchor_row`. Returns true when at least one row was laid out.
     fn relayout_around(
@@ -2343,6 +2463,7 @@ pub const View = struct {
         layout: Layout,
         running: []const u8,
         from_bottom: bool,
+        budget: *const FillBudget,
     ) Allocator.Error!bool {
         const total: u32 = @intCast(view.rows.items.len);
         if (total == 0) return false;
@@ -2354,6 +2475,7 @@ pub const View = struct {
             while (r > 0) {
                 r -= 1;
                 if (view.row_is_hidden(r)) continue;
+                if (used >= height and budget.over()) break;
                 if (try view.relayout_row_if_stale(gpa, timeline, r, layout, running)) {
                     changed = true;
                 }
@@ -2371,6 +2493,7 @@ pub const View = struct {
             var r: u32 = start;
             while (r < total) : (r += 1) {
                 if (r != start and view.row_is_hidden(r)) continue;
+                if (used >= height and budget.over()) break;
                 if (try view.relayout_row_if_stale(gpa, timeline, r, layout, running)) {
                     changed = true;
                 }
@@ -2386,6 +2509,7 @@ pub const View = struct {
             while (up > 0 and above < overscan) {
                 up -= 1;
                 if (view.row_is_hidden(up)) continue;
+                if (budget.over()) break;
                 if (try view.relayout_row_if_stale(gpa, timeline, up, layout, running)) {
                     changed = true;
                 }
@@ -2399,24 +2523,73 @@ pub const View = struct {
         return changed;
     }
 
-    /// Settles up to `WIDTH_SETTLE_BATCH` offscreen stale-width rows in an idle frame.
+    /// Settles offscreen stale-width rows within `budget`, prioritizing `TL_WARM_VIEWS` viewport
+    /// heights immediately below and above `[vis_lo, vis_hi]` before sweeping distant rows.
     fn settle_width_batch(
         view: *View,
         gpa: Allocator,
         timeline: *const Timeline,
+        ctx: *const Context,
+        vis_lo: u32,
+        vis_hi: u32,
+        height: f32,
         layout: Layout,
         running: []const u8,
+        budget: *const FillBudget,
     ) Allocator.Error!bool {
         const total: u32 = @intCast(view.rows.items.len);
+        if (total == 0) return false;
+        const reach = @max(height, 1) * TL_WARM_VIEWS;
         var laid: u32 = 0;
-        while (view.width_settle_next < total and laid < WIDTH_SETTLE_BATCH) {
+
+        // Phase 1: warm `TL_WARM_VIEWS` viewport heights immediately below the view.
+        var acc: f32 = 0;
+        var below: u32 = vis_hi +| 1;
+        while (below < total and acc < reach) : (below += 1) {
+            if (view.row_is_hidden(below)) continue;
+            const entry = view.rows.items[below];
+            if (!entry.laid or entry.width_gen != view.width_gen) {
+                if (budget.exhausted(laid)) break;
+                if (try view.relayout_row_if_stale(gpa, timeline, below, layout, running)) {
+                    laid += 1;
+                }
+            }
+            acc += view.row_height_approx(ctx, below);
+        }
+
+        // Phase 2: warm `TL_WARM_VIEWS` viewport heights immediately above the view.
+        if (!budget.exhausted(laid)) {
+            acc = 0;
+            var above: u32 = @min(vis_lo, total);
+            while (above > 0 and acc < reach) {
+                above -= 1;
+                if (view.row_is_hidden(above)) continue;
+                const entry = view.rows.items[above];
+                if (!entry.laid or entry.width_gen != view.width_gen) {
+                    if (budget.exhausted(laid)) break;
+                    if (try view.relayout_row_if_stale(gpa, timeline, above, layout, running)) {
+                        laid += 1;
+                    }
+                }
+                acc += view.row_height_approx(ctx, above);
+            }
+        }
+
+        // Phase 3: sweep remaining distant rows until all stale rows are settled.
+        while (view.width_settle_next < total) {
             const row = view.width_settle_next;
+            const entry = view.rows.items[row];
+            if (view.row_is_hidden(row) or (entry.laid and entry.width_gen == view.width_gen)) {
+                view.width_settle_next += 1;
+                continue;
+            }
+            if (budget.exhausted(laid)) break;
             view.width_settle_next += 1;
-            if (view.row_is_hidden(row)) continue;
             if (try view.relayout_row_if_stale(gpa, timeline, row, layout, running)) {
                 laid += 1;
             }
         }
+
         if (laid > 0) {
             view.sum_starts(timeline);
             try view.compact_if_needed(gpa);
@@ -2546,6 +2719,7 @@ pub const View = struct {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
         var entry = fresh_key;
+        entry.last_use = view.next_cache_tick();
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
         entry.user_full_lines = view.rows.items[index].user_full_lines;
@@ -3413,7 +3587,7 @@ pub const View = struct {
                         }
                         if (layout.pixel_scale > 0) {
                             grid.fit(cells.count, width);
-                            try view.grids.put(
+                            try view.put_grid(
                                 gpa,
                                 .{ .row = row.index, .start = block_start },
                                 grid,
@@ -3426,9 +3600,10 @@ pub const View = struct {
                     base.block_start = block_start;
                     base.cell_width = cell_width;
                     const grid_key: BlockKey = .{ .row = row.index, .start = block_start };
-                    if (layout.pixel_scale > 0) if (view.grids.get(grid_key)) |grid| {
+                    if (layout.pixel_scale > 0) if (view.grids.getPtr(grid_key)) |grid| {
+                        grid.last_use = view.next_cache_tick();
                         const head = line.kind == .table_head;
-                        base.table_lines = try view.table_lines(gpa, layout, &grid, part, head);
+                        base.table_lines = try view.table_lines(gpa, layout, grid, part, head);
                     };
                     try view.cached.append(gpa, base);
                     continue;
@@ -3812,7 +3987,10 @@ pub const View = struct {
         hasher.update(script);
         const display_key = hasher.final();
         if (view.lua_displays.getPtr(row.index)) |old| {
-            if (old.key == display_key) return old;
+            if (old.key == display_key) {
+                old.last_use = view.next_cache_tick();
+                return old;
+            }
             old.deinit(gpa);
             _ = view.lua_displays.remove(row.index);
         }
@@ -3826,7 +4004,7 @@ pub const View = struct {
                 else => return null,
             };
         const display = (try lua_display.read(arena, value, script)) orelse return null;
-        if (view.lua_displays.count() >= LUA_DISPLAYS_MAX) view.clear_lua_displays(gpa);
+        if (view.lua_displays.count() >= LUA_DISPLAYS_MAX) view.evict_oldest_lua_displays(gpa);
         var count: usize = 0;
         for (display.colors) |color| {
             const role = std.enums.fromInt(wire.HighlightRole, color[2]) orelse continue;
@@ -3847,6 +4025,7 @@ pub const View = struct {
             .key = display_key,
             .text = text,
             .spans = spans,
+            .last_use = view.next_cache_tick(),
         });
         return view.lua_displays.getPtr(row.index);
     }
@@ -3855,6 +4034,111 @@ pub const View = struct {
         var it = view.lua_displays.valueIterator();
         while (it.next()) |shown| shown.deinit(gpa);
         view.lua_displays.clearRetainingCapacity();
+    }
+
+    /// Evicts the older half of `lua_displays` by `last_use`, keeping recently viewed and
+    /// on-screen entries intact instead of wiping the entire cache.
+    fn evict_oldest_lua_displays(view: *View, gpa: Allocator) void {
+        const total = view.lua_displays.count();
+        if (total == 0) return;
+        const target = @max(1, total / 2);
+        var ages: [LUA_DISPLAYS_MAX]u64 = undefined;
+        var evictable: usize = 0;
+        var it = view.lua_displays.valueIterator();
+        while (it.next()) |shown| {
+            if (shown.last_use < view.frame_cache_mark and evictable < ages.len) {
+                ages[evictable] = shown.last_use;
+                evictable += 1;
+            }
+        }
+        const protect_frame = evictable > 0;
+        if (!protect_frame) {
+            it = view.lua_displays.valueIterator();
+            while (it.next()) |shown| {
+                if (evictable < ages.len) {
+                    ages[evictable] = shown.last_use;
+                    evictable += 1;
+                }
+            }
+        }
+        if (evictable == 0) return;
+        std.mem.sort(u64, ages[0..evictable], {}, std.sort.asc(u64));
+        const remove_goal = @min(target, evictable);
+        const cutoff = ages[remove_goal - 1];
+        var keys: [LUA_DISPLAYS_MAX]u32 = undefined;
+        var remove_count: usize = 0;
+        var iter = view.lua_displays.iterator();
+        while (iter.next()) |entry| {
+            if (protect_frame and entry.value_ptr.last_use >= view.frame_cache_mark) continue;
+            if (entry.value_ptr.last_use <= cutoff and remove_count < remove_goal) {
+                keys[remove_count] = entry.key_ptr.*;
+                remove_count += 1;
+            }
+        }
+        for (keys[0..remove_count]) |k| {
+            if (view.lua_displays.fetchRemove(k)) |removed| {
+                var shown = removed.value;
+                shown.deinit(gpa);
+            }
+        }
+    }
+
+    fn put_grid(
+        view: *View,
+        gpa: Allocator,
+        block_key: BlockKey,
+        grid: Grid,
+    ) Allocator.Error!void {
+        if (!view.grids.contains(block_key) and view.grids.count() >= GRIDS_CACHE_MAX) {
+            view.evict_oldest_grids();
+        }
+        var stamped = grid;
+        stamped.last_use = view.next_cache_tick();
+        try view.grids.put(gpa, block_key, stamped);
+    }
+
+    /// Evicts the older half of cached markdown table grids by `last_use`, preserving recently
+    /// viewed and on-screen tables.
+    fn evict_oldest_grids(view: *View) void {
+        const total = view.grids.count();
+        if (total == 0) return;
+        const target = @max(1, total / 2);
+        var ages: [GRIDS_CACHE_MAX]u64 = undefined;
+        var evictable: usize = 0;
+        var it = view.grids.valueIterator();
+        while (it.next()) |grid| {
+            if (grid.last_use < view.frame_cache_mark and evictable < ages.len) {
+                ages[evictable] = grid.last_use;
+                evictable += 1;
+            }
+        }
+        const protect_frame = evictable > 0;
+        if (!protect_frame) {
+            it = view.grids.valueIterator();
+            while (it.next()) |grid| {
+                if (evictable < ages.len) {
+                    ages[evictable] = grid.last_use;
+                    evictable += 1;
+                }
+            }
+        }
+        if (evictable == 0) return;
+        std.mem.sort(u64, ages[0..evictable], {}, std.sort.asc(u64));
+        const remove_goal = @min(target, evictable);
+        const cutoff = ages[remove_goal - 1];
+        var keys: [GRIDS_CACHE_MAX]BlockKey = undefined;
+        var remove_count: usize = 0;
+        var iter = view.grids.iterator();
+        while (iter.next()) |entry| {
+            if (protect_frame and entry.value_ptr.last_use >= view.frame_cache_mark) continue;
+            if (entry.value_ptr.last_use <= cutoff and remove_count < remove_goal) {
+                keys[remove_count] = entry.key_ptr.*;
+                remove_count += 1;
+            }
+        }
+        for (keys[0..remove_count]) |k| {
+            _ = view.grids.remove(k);
+        }
     }
 
     /// Appends a line of the row from `row_start`; false at `LINES_MAX` lines of the row.
@@ -4946,33 +5230,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             try view.measure_user_images(gpa, ctx, timeline, images);
         }
     }
-    // Settle a small offscreen batch on idle frames, keeping the anchored top row pinned.
-    if (view.has_stale_width() and !width_dirty_this_frame and !is_width_redo and
-        prepend_list == .none and rows_now > 0)
-    {
-        const settle_anchor: ?struct { row: u32, start: u32 } = if (view.away and
-            !view.follow_requested and view.last_list != .none and view.last_first < message_count)
-        blk: {
-            const a_row = view.row_of_line(view.last_first);
-            break :blk .{ .row = a_row, .start = view.line_starts.items[a_row] };
-        } else null;
-        if (try view.settle_width_batch(gpa, timeline, layout, running_turn)) {
-            if (settle_anchor) |anc| {
-                const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
-                if (delta != 0) {
-                    var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
-                    bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
-                    try bookmark.restore(ctx, view.last_list);
-                    view.last_first = shift_u32(view.last_first, delta);
-                }
-            }
-            message_count = view.line_count();
-            count = message_count + @intFromBool(running);
-        }
-    }
-    // Ensure the target visible window (plus overscan) is laid out at the current width before
-    // scroll bounds, resize anchoring, and find reveal read its line starts.
+    view.frame_cache_mark = view.cache_clock +| 1;
+    const fill_budget = View.FillBudget.begin(view, ctx);
+
+    // Ensure the target visible window (plus overscan within budget) is laid out at the current
+    // width before scroll bounds, resize anchoring, find reveal, and offscreen warming run.
     var pre_relayed_row: ?u32 = null;
+    var pre_relayed = false;
+    var settle_target_row: u32 = 0;
+    var settle_from_bottom = true;
     if (view.has_stale_width() and rows_now > 0) {
         const pre_anchor: ?struct { row: u32, start: u32 } = if (pre_resize == null and view.away and
             !view.follow_requested and view.last_list != .none and view.last_first < message_count)
@@ -5007,6 +5273,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         } else {
             from_bottom = true;
         }
+        settle_target_row = target_row;
+        settle_from_bottom = from_bottom;
         if (try view.relayout_around(
             gpa,
             timeline,
@@ -5017,7 +5285,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             layout,
             running_turn,
             from_bottom,
+            &fill_budget,
         )) {
+            pre_relayed = true;
             if (pre_anchor) |anc| {
                 const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
                 if (delta != 0) {
@@ -5031,6 +5301,42 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             count = message_count + @intFromBool(running);
         }
         if (!from_bottom) pre_relayed_row = target_row;
+    }
+    // Once the visible viewport is covered, warm `TL_WARM_VIEWS` viewport heights below and above
+    // the view and then settle distant offscreen rows within the per-frame `TL_FILL_MS` budget.
+    if (view.has_stale_width() and !width_dirty_this_frame and !is_width_redo and !pre_relayed and
+        prepend_list == .none and rows_now > 0 and !fill_budget.over())
+    {
+        const settle_anchor: ?struct { row: u32, start: u32 } = if (view.away and
+            !view.follow_requested and view.last_list != .none and view.last_first < message_count)
+        blk: {
+            const a_row = view.row_of_line(view.last_first);
+            break :blk .{ .row = a_row, .start = view.line_starts.items[a_row] };
+        } else null;
+        const vis = view.visible_row_range(ctx, settle_target_row, height, settle_from_bottom);
+        if (try view.settle_width_batch(
+            gpa,
+            timeline,
+            ctx,
+            vis.lo,
+            vis.hi,
+            height,
+            layout,
+            running_turn,
+            &fill_budget,
+        )) {
+            if (settle_anchor) |anc| {
+                const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
+                if (delta != 0) {
+                    var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
+                    bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
+                    try bookmark.restore(ctx, view.last_list);
+                    view.last_first = shift_u32(view.last_first, delta);
+                }
+            }
+            message_count = view.line_count();
+            count = message_count + @intFromBool(running);
+        }
     }
     var last_first: u32 = if (measured_rows)
         first_ending_at(view, ctx, count - 1, height)
@@ -5049,6 +5355,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 layout,
                 running_turn,
                 false,
+                &fill_budget,
             )) {
                 message_count = view.line_count();
                 count = message_count + @intFromBool(running);
@@ -5197,8 +5504,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 layout,
                 running_turn,
                 false,
+                &fill_budget,
             );
-            if (view.has_stale_width()) {
+            if (view.has_stale_width() and !fill_budget.over()) {
                 if (try view.relayout_around(
                     gpa,
                     timeline,
@@ -5209,6 +5517,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     layout,
                     running_turn,
                     true,
+                    &fill_budget,
                 )) relayed = true;
             }
             if (relayed) {
@@ -5436,6 +5745,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const row = timeline.row(line.row);
         if (last_row != line.row) {
             view.stats.rows_drawn += 1;
+            view.touch_row_caches(line.row);
             if (!cells and row.kind == .agent_message and !entry.empty_message) {
                 const group = try ctx.make_id(@src(), .{ .number = row.index });
                 reply = group;
@@ -6831,6 +7141,7 @@ const Grid = struct {
     /// Each column's widest unbreakable part (a word or an inline chip).
     minimums: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
     total: f32 = 0,
+    last_use: u64 = 0,
 
     fn measure(grid: *Grid, cells: *const markdown.TableCells, layout: Layout, head: bool) void {
         var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
@@ -6964,7 +7275,29 @@ fn draw_grid(
     const initial = view.line_at(first);
     const marks = view.marks_of(ctx, row);
     const key: BlockKey = .{ .row = row.index, .start = initial.block_start };
-    const grid = view.grids.get(key).?;
+    const grid: Grid = if (view.grids.getPtr(key)) |cached_grid| blk: {
+        cached_grid.last_use = view.next_cache_tick();
+        break :blk cached_grid.*;
+    } else blk: {
+        var rebuilt: Grid = .{};
+        var lines: markdown.Lines = .init(row.body, true);
+        while (lines.next()) |md_line| {
+            if (md_line.start < initial.block_start) continue;
+            if (md_line.kind != .table_head or md_line.start != initial.block_start) break;
+            const head_cells = markdown.table_cells(lines.bytes(md_line));
+            rebuilt.measure(&head_cells, layout, true);
+            for (0..LINES_MAX) |_| {
+                const next = lines.next() orelse break;
+                if (next.kind != .table_body) break;
+                const values = markdown.table_cells(lines.bytes(next));
+                rebuilt.measure(&values, layout, false);
+            }
+            rebuilt.fit(head_cells.count, layout.width);
+            break;
+        }
+        try view.put_grid(gpa, key, rebuilt);
+        break :blk rebuilt;
+    };
     const columns = markdown.table_cells(part_of(initial, row)).count;
     const scale = rich_scale(ctx);
     var stop = first + 1;

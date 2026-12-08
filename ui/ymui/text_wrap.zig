@@ -32,6 +32,11 @@ const assert = std.debug.assert;
 /// The codepoints of one grapheme in a long word; the next codepoint starts a new grapheme.
 pub const GRAPHEME_CODEPOINTS_MAX: u32 = 16;
 
+/// Paragraphs up to this byte length use cached whole-paragraph shaping via `MeasureText.fit_from`
+/// so width changes re-break lines in O(n) arithmetic without re-shaping. Longer paragraphs fall
+/// back to the incremental word wrapper.
+pub const PARA_SHAPE_MAX: usize = 16 * 1024;
+
 /// A part of the line that shows: the bytes `[start, start + len)` in `role`.
 pub const Run = struct {
     start: u32,
@@ -67,6 +72,15 @@ pub fn wrap(
 ) Allocator.Error!void {
     assert(text.len <= std.math.maxInt(u32));
     const before = out.items.len;
+    if (measure.fit_from_function != null and runs.len == 1) {
+        const run = runs[0];
+        assert(run.end() <= text.len);
+        if (run.box_width == null and run.pad == 0 and run.len > 0 and run.len <= PARA_SHAPE_MAX) {
+            try wrap_fit_from(gpa, measure, text, run, width, out);
+            assert(out.items.len > before);
+            return;
+        }
+    }
     var wrapper: Wrapper = .{
         .gpa = gpa,
         .measure = measure,
@@ -429,6 +443,154 @@ fn segment_end(text: []const u8, position: u32, stop: u32, space: bool) u32 {
     return end;
 }
 
+/// Wraps a single plain run using cached whole-paragraph shaping (`MeasureText.fit_from`).
+/// Every call passes the full run slice so repeated wraps at different widths hit the paragraph
+/// shaping cache without re-shaping.
+fn wrap_fit_from(
+    gpa: Allocator,
+    measure: MeasureText,
+    text: []const u8,
+    run: Run,
+    width: f32,
+    out: *std.ArrayList(Piece),
+) Allocator.Error!void {
+    const base = run.start;
+    const para = text[base..run.end()];
+    const para_len: u32 = @intCast(para.len);
+    const label: metrics.LabelType = .{ .role = run.role };
+
+    var first_word: u32 = 0;
+    while (first_word < para_len and is_space(para[first_word])) first_word += 1;
+    if (first_word == para_len) {
+        try out.append(gpa, .{ .start = base, .end = base + para_len });
+        return;
+    }
+
+    var trimmed_end: u32 = para_len;
+    while (trimmed_end > first_word and is_space(para[trimmed_end - 1])) trimmed_end -= 1;
+
+    var pos: u32 = 0;
+    // Each iteration advances `pos` by at least one byte.
+    for (0..para_len) |_| {
+        if (pos >= trimmed_end) break;
+        const fit = measure.fit_from(label, para, pos, width).?;
+        const fit_len: u32 = @intCast(@min(fit.len, para_len - pos));
+        if (pos + fit_len >= trimmed_end) {
+            try out.append(gpa, .{ .start = base + pos, .end = base + trimmed_end });
+            return;
+        }
+
+        const cut = pos + fit_len;
+        if (is_space(para[cut])) {
+            var hang = cut;
+            while (hang < trimmed_end and is_space(para[hang])) hang += 1;
+            var end = cut;
+            while (end > pos and is_space(para[end - 1])) end -= 1;
+            if (end > pos) {
+                try out.append(gpa, .{ .start = base + pos, .end = base + end });
+            } else {
+                // Leading indent overflowed before the first word: keep the indent on its line.
+                try out.append(gpa, .{ .start = base + pos, .end = base + hang });
+            }
+            pos = hang;
+            continue;
+        }
+
+        // `cut` is at or inside a non-space word `[word_start, word_end)`.
+        var word_start = cut;
+        while (word_start > pos and !is_space(para[word_start - 1])) word_start -= 1;
+        var word_end = cut;
+        while (word_end < trimmed_end and !is_space(para[word_end])) word_end += 1;
+
+        if (word_start > pos) {
+            // Check whether the word fits on a line of its own; if so, break before it.
+            const word_fit = measure.fit_from(label, para, word_start, width).?;
+            if (word_fit.len >= word_end - word_start) {
+                var end = word_start;
+                while (end > pos and is_space(para[end - 1])) end -= 1;
+                if (end > pos) {
+                    try out.append(gpa, .{ .start = base + pos, .end = base + end });
+                } else {
+                    try out.append(gpa, .{ .start = base + pos, .end = base + word_start });
+                }
+                pos = word_start;
+                continue;
+            }
+            // The word is wider than `width`: fit as many whole graphemes as fit on the current
+            // line, matching `Wrapper.split`.
+            const g = last_grapheme_before(measure, label, para, word_start, cut, word_end);
+            if (g > word_start) {
+                try out.append(gpa, .{ .start = base + pos, .end = base + g });
+                pos = g;
+                while (pos < trimmed_end and is_space(para[pos])) pos += 1;
+            } else {
+                var end = word_start;
+                while (end > pos and is_space(para[end - 1])) end -= 1;
+                if (end > pos) {
+                    try out.append(gpa, .{ .start = base + pos, .end = base + end });
+                } else {
+                    try out.append(gpa, .{ .start = base + pos, .end = base + word_start });
+                }
+                pos = word_start;
+            }
+            continue;
+        }
+
+        // The piece starts at a word wider than `width`: take the last grapheme at or before
+        // `cut`, or at least one grapheme so progress is guaranteed.
+        var g = last_grapheme_before(measure, label, para, pos, cut, word_end);
+        if (g == pos) {
+            g = next_grapheme_fit(measure, label, para, pos, word_end);
+        }
+        assert(g > pos);
+        try out.append(gpa, .{ .start = base + pos, .end = base + g });
+        pos = g;
+        while (pos < trimmed_end and is_space(para[pos])) pos += 1;
+    }
+}
+
+/// The end of the last whole grapheme starting from `start` that does not pass `cut`.
+fn last_grapheme_before(
+    measure: MeasureText,
+    label: metrics.LabelType,
+    para: []const u8,
+    start: u32,
+    cut: u32,
+    stop: u32,
+) u32 {
+    var at = start;
+    while (at < cut and at < stop) {
+        const next = next_grapheme_fit(measure, label, para, at, stop);
+        if (next > cut) break;
+        at = next;
+    }
+    return at;
+}
+
+/// The end of the grapheme starting at `position`, using cached `fit_from` zero-width probing
+/// and `EmojiJoin` without calling `measure_text`.
+fn next_grapheme_fit(
+    measure: MeasureText,
+    label: metrics.LabelType,
+    para: []const u8,
+    position: u32,
+    stop: u32,
+) u32 {
+    var end = codepoint_end(para, position, stop);
+    var join: EmojiJoin = .init(codepoint_at(para, position, stop));
+    for (1..GRAPHEME_CODEPOINTS_MAX) |_| {
+        if (end == stop) break;
+        const next = codepoint_end(para, end, stop);
+        const joins = join.take(codepoint_at(para, end, stop));
+        if (!joins) {
+            const fit = measure.fit_from(label, para, end, 0).?;
+            if (fit.len < next - end) break;
+        }
+        end = next;
+    }
+    return end;
+}
+
 /// The end of the UTF-8 sequence at `position`; a bad or cut sequence is one byte.
 fn codepoint_end(text: []const u8, position: u32, stop: u32) u32 {
     assert(position < stop);
@@ -665,4 +827,162 @@ test "ymui text_wrap: a word goes on across two runs; bytes between runs do not 
     try std.testing.expectEqual(2, pieces.items.len);
     try std.testing.expectEqual(Piece{ .start = 0, .end = 6 }, pieces.items[0]);
     try std.testing.expectEqual(Piece{ .start = 9, .end = 11 }, pieces.items[1]);
+}
+
+/// Cached paragraph advance measurer for `fit_from` tests: shapes a paragraph once and answers
+/// subsequent `fit_from` queries at any width from its cached cumulative advances.
+const CachedFitMeasure = struct {
+    shape_calls: u32 = 0,
+    fit_calls: u32 = 0,
+    measure_calls: u32 = 0,
+    kern: bool = false,
+    cached_ptr: ?[*]const u8 = null,
+    cached_len: usize = 0,
+    xs: [PARA_SHAPE_MAX]f32 = undefined,
+
+    pub fn measure_text(m: *CachedFitMeasure, role: TextRole, bytes: []const u8) Size {
+        m.measure_calls += 1;
+        if (m.kern) {
+            var km: KernMeasure = .{};
+            return km.measure_text(role, bytes);
+        }
+        var tm: TestMeasure = .{};
+        return tm.measure_text(role, bytes);
+    }
+
+    pub fn fit_from(
+        m: *CachedFitMeasure,
+        role: metrics.LabelType,
+        bytes: []const u8,
+        from_byte: usize,
+        max_width: f32,
+    ) context.FitResult {
+        m.fit_calls += 1;
+        if (from_byte >= bytes.len) return .{ .len = 0, .width = 0 };
+        if (m.cached_ptr != bytes.ptr or m.cached_len != bytes.len) {
+            m.shape_calls += 1;
+            m.cached_ptr = bytes.ptr;
+            m.cached_len = bytes.len;
+            var at: usize = 0;
+            while (at < bytes.len) {
+                const end = codepoint_end(bytes, @intCast(at), @intCast(bytes.len));
+                const w = if (m.kern) blk: {
+                    var km: KernMeasure = .{};
+                    break :blk km.measure_text(role.role, bytes[0..end]).width;
+                } else blk: {
+                    var tm: TestMeasure = .{};
+                    break :blk tm.measure_text(role.role, bytes[0..end]).width;
+                };
+                for (at..end) |k| m.xs[k] = w;
+                at = end;
+            }
+        }
+        const x0: f32 = if (from_byte == 0) 0 else m.xs[from_byte - 1];
+        const total_w = m.xs[bytes.len - 1];
+        if (total_w - x0 <= max_width) {
+            return .{ .len = bytes.len - from_byte, .width = total_w - x0 };
+        }
+        var best_len: usize = 0;
+        var best_w: f32 = 0;
+        var i: usize = from_byte;
+        while (i < bytes.len) {
+            const next = codepoint_end(bytes, @intCast(i), @intCast(bytes.len));
+            const w = m.xs[next - 1] - x0;
+            if (w > max_width) break;
+            best_len = next - from_byte;
+            best_w = w;
+            i = next;
+        }
+        return .{ .len = best_len, .width = best_w };
+    }
+};
+
+test "ymui text_wrap: fit_from matches uncached wrapping across widths and edge cases" {
+    const gpa = std.testing.allocator;
+    const cases = [_][]const u8{
+        "the quick brown fox jumps over the lazy dog",
+        "ab    cd   ef  ",
+        "   ",
+        "  ab cd ef",
+        "   ab",
+        "  abcdef",
+        "ab cdefghi",
+        "abcdefghij",
+        "中文字符测试",
+        "e\u{301}e\u{301}e\u{301}x",
+        "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}z",
+        "x1\u{fe0f}\u{20e3}y",
+    };
+    const widths = [_]f32{ 0, 1, 2, 3, 4, 5, 7, 10, 19, 40 };
+
+    var uncached_pieces: std.ArrayList(Piece) = .empty;
+    defer uncached_pieces.deinit(gpa);
+    var cached_pieces: std.ArrayList(Piece) = .empty;
+    defer cached_pieces.deinit(gpa);
+
+    var tm: TestMeasure = .{};
+    var cm: CachedFitMeasure = .{};
+    for (cases) |sample| {
+        for (widths) |w| {
+            uncached_pieces.clearRetainingCapacity();
+            cached_pieces.clearRetainingCapacity();
+            try wrap_plain(gpa, .of(&tm), sample, w, &uncached_pieces);
+            try wrap_plain(gpa, .of(&cm), sample, w, &cached_pieces);
+            try std.testing.expectEqualSlices(Piece, uncached_pieces.items, cached_pieces.items);
+        }
+    }
+
+    // Verify kerning parity across spaces and split words (outside cross-line-end kerning).
+    var km: KernMeasure = .{};
+    var kcm: CachedFitMeasure = .{ .kern = true };
+    const kern_cases = [_]struct { text: []const u8, width: f32 }{
+        .{ .text = "ab ab ab", .width = 6 },
+        .{ .text = "ab ab ab", .width = 5.25 },
+        .{ .text = "ab ab ab", .width = 3.2 },
+        .{ .text = "abababab", .width = 3 },
+        .{ .text = "abababab", .width = 2 },
+    };
+    for (kern_cases) |c| {
+        uncached_pieces.clearRetainingCapacity();
+        cached_pieces.clearRetainingCapacity();
+        try wrap_plain(gpa, .of(&km), c.text, c.width, &uncached_pieces);
+        try wrap_plain(gpa, .of(&kcm), c.text, c.width, &cached_pieces);
+        try std.testing.expectEqualSlices(Piece, uncached_pieces.items, cached_pieces.items);
+    }
+    // Cross-boundary kerning difference stays bounded by one kerning pair (0.25 cells here).
+    const fit_sub = kcm.fit_from(.{ .role = .ui }, "ab ab ab", 3, 100);
+    const exact_sub = km.measure_text(.ui, "ab ab").width;
+    try std.testing.expect(@abs(fit_sub.width - exact_sub) <= 0.25);
+}
+
+test "ymui text_wrap: fit_from shapes once and reuses cache across resize widths" {
+    const gpa = std.testing.allocator;
+    const para = "The quick brown fox jumps over the lazy dog repeatedly during window resize.";
+    var cm: CachedFitMeasure = .{};
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+
+    for ([_]f32{ 12, 16, 20, 24, 30, 40, 60, 80 }) |w| {
+        pieces.clearRetainingCapacity();
+        try wrap_plain(gpa, .of(&cm), para, w, &pieces);
+        try std.testing.expect(pieces.items.len >= 1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), cm.shape_calls);
+    try std.testing.expectEqual(@as(u32, 0), cm.measure_calls);
+    try std.testing.expect(cm.fit_calls > 8);
+}
+
+test "ymui text_wrap: oversized paragraph past PARA_SHAPE_MAX falls back to incremental wrap" {
+    const gpa = std.testing.allocator;
+    const big = try gpa.alloc(u8, PARA_SHAPE_MAX + 64);
+    defer gpa.free(big);
+    for (big, 0..) |*b, i| b.* = if (i % 8 == 7) ' ' else 'a';
+
+    var cm: CachedFitMeasure = .{};
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    try wrap_plain(gpa, .of(&cm), big, 20, &pieces);
+    try std.testing.expect(pieces.items.len > 100);
+    try std.testing.expectEqual(@as(u32, 0), cm.fit_calls);
+    try std.testing.expect(cm.measure_calls > 0);
 }
