@@ -239,7 +239,8 @@ test "gui font: a full entry table starts the atlas empty" {
     defer atlas.deinit(gpa);
     // Small glyphs: the table is full long before the bitmap.
     var added: u32 = 0;
-    for ([_]u16{ 6, 7, 8 }) |pixels| {
+    for (6..18) |pixels_usize| {
+        const pixels: u16 = @intCast(pixels_usize);
         for (1..1500) |index| {
             if (added > font.ENTRIES_MAX) break;
             const item: font.Glyph = .{ .font = .{ .face = .sans, .index = @intCast(index) } };

@@ -1223,6 +1223,7 @@ const LateBackend = struct {
     texture: []u8,
     queued: std.ArrayList(Queued) = .empty,
     images: u32 = 0,
+    uploads: u32 = 0,
     flushes: u32 = 0,
     wrong: u32 = 0,
     fail: ?Failure = null,
@@ -1259,6 +1260,7 @@ const LateBackend = struct {
 
     pub fn upload(b: *LateBackend, atlas: *const font.Atlas, area: font.Area) Error!void {
         if (b.fail == .upload) return error.InjectedFailure;
+        b.uploads += 1;
         b.last_upload = area;
         for (0..area.height) |row| {
             const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
@@ -1365,7 +1367,10 @@ test "gui paint: a frame with more glyphs than the atlas holds draws each one fr
     };
     var backend: LateBackend = try .init();
     defer backend.deinit();
-    try paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED);
+    // Paint across distinct scales so unique glyph entries exceed ENTRIES_MAX (16384).
+    for ([_]f32{ 1.0, 1.25, 1.5, 1.75 }) |density| {
+        try paint.paint(&frame, &backend, fixture.resources(), scale_of(density), RED);
+    }
     // The end of the frame draws what is left.
     try backend.flush();
     try std.testing.expect(backend.images > font.ENTRIES_MAX);
@@ -1373,6 +1378,95 @@ test "gui paint: a frame with more glyphs than the atlas holds draws each one fr
     // A flush before each upload of an empty atlas, and the end's.
     try std.testing.expectEqual(fixture.atlas.resets + 1, backend.flushes);
     try std.testing.expectEqual(0, backend.wrong);
+}
+
+test "gui paint: text run batches atlas upload and flushes cleanly on mid-run reset" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var backend: LateBackend = try .init();
+    defer backend.deinit();
+
+    // 1. A single run with 20 new distinct glyphs uploads the atlas ONCE, not 20 times.
+    const sample = "abcdefghijklmnopqrst";
+    const single_cmd = [_]Command{.{
+        .box = .{ .x = 0, .y = 0, .width = 400, .height = 24 },
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = sample.len }, .color = WHITE } },
+    }};
+    const single_frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 100 }, 1),
+        .commands = &single_cmd,
+        .data = &.{},
+        .text = sample,
+    };
+    try paint.paint(&single_frame, &backend, fixture.resources(), scale_of(1), RED);
+    try backend.flush();
+    try std.testing.expectEqual(@as(u32, 1), backend.uploads);
+    try std.testing.expectEqual(@as(u32, sample.len), backend.images);
+    try std.testing.expectEqual(@as(u32, 0), backend.wrong);
+
+    // 2. Same check through the PlacedRuns cache path (`paint_placed_slice`).
+    var fixture_cached: Fixture = try .init();
+    defer fixture_cached.deinit();
+    var placed_runs: paint.PlacedRunCache = try .init(gpa);
+    defer placed_runs.deinit(gpa);
+    var res_cached = fixture_cached.resources();
+    res_cached.placed_runs = &placed_runs;
+    var backend_cached: LateBackend = try .init();
+    defer backend_cached.deinit();
+    try paint.paint(&single_frame, &backend_cached, res_cached, scale_of(1), RED);
+    try backend_cached.flush();
+    try std.testing.expectEqual(@as(u32, 1), backend_cached.uploads);
+    try std.testing.expectEqual(@as(u32, sample.len), backend_cached.images);
+    try std.testing.expectEqual(@as(u32, 0), backend_cached.wrong);
+
+    // 3. Mid-run atlas reset: fill entry table to ENTRIES_MAX - 4 so a 20-glyph run resets
+    //    mid-batch. Earlier queued images must flush before the reset texture uploads, and
+    //    every glyph of the run must render with exact pixels (zero corruption).
+    var fixture_reset: Fixture = try .init();
+    defer fixture_reset.deinit();
+    var backend_reset: LateBackend = try .init();
+    defer backend_reset.deinit();
+
+    // First draw a prior command so backend_reset has queued images from generation 0.
+    const prior_text = "XYZ";
+    const prior_cmd = [_]Command{.{
+        .box = .{ .x = 0, .y = 0, .width = 200, .height = 24 },
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = prior_text.len }, .color = WHITE } },
+    }};
+    const prior_frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 100 }, 1),
+        .commands = &prior_cmd,
+        .data = &.{},
+        .text = prior_text,
+    };
+    try paint.paint(&prior_frame, &backend_reset, fixture_reset.resources(), scale_of(1), RED);
+    try std.testing.expectEqual(@as(u32, 1), backend_reset.uploads);
+    try std.testing.expectEqual(@as(u32, 0), backend_reset.flushes);
+
+    // Fill the atlas to ENTRIES_MAX - 4 entries using sizes disjoint from scale_of(1) ui (14px)
+    // so every glyph in `sample` is a cache miss and triggers a mid-run reset.
+    var filled: usize = fixture_reset.atlas.entries.count();
+    outer: for (6..25) |pixels_usize| {
+        const px: u16 = @intCast(pixels_usize);
+        if (px == 14) continue;
+        for (1..1500) |gidx| {
+            if (filled >= font.ENTRIES_MAX - 4) break :outer;
+            const item: font.Glyph = .{ .font = .{ .face = .sans, .index = @intCast(gidx) } };
+            _ = fixture_reset.atlas.glyph(&fixture_reset.fonts, item, px);
+            filled = fixture_reset.atlas.entries.count();
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), fixture_reset.atlas.resets);
+
+    // Paint the 20-glyph run: it hits ENTRIES_MAX mid-run, resets, flushes prior images, and
+    // re-resolves all 20 glyphs into generation 1 with a single reset upload.
+    try paint.paint(&single_frame, &backend_reset, fixture_reset.resources(), scale_of(1), RED);
+    try backend_reset.flush();
+    try std.testing.expectEqual(@as(u32, 1), fixture_reset.atlas.resets);
+    try std.testing.expectEqual(@as(u32, 2), backend_reset.flushes);
+    try std.testing.expectEqual(@as(u32, 2), backend_reset.uploads);
+    try std.testing.expectEqual(@as(u32, prior_text.len + sample.len), backend_reset.images);
+    try std.testing.expectEqual(@as(u32, 0), backend_reset.wrong);
 }
 
 test "gui paint: the measure generation changes with the density, the ui scale or the fonts" {

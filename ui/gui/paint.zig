@@ -925,17 +925,15 @@ pub fn Painter(comptime Backend: type) type {
             const left = std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX);
             if (p.resources.placed_runs) |cache| {
                 if (cache.get_or_shape(fonts, sized, bytes)) |lookup| {
-                    for (lookup.placed) |placed| {
-                        if (!try p.paint_placed(
-                            fonts,
-                            sized,
-                            left,
-                            clip_right,
-                            baseline,
-                            payload.color,
-                            placed,
-                        )) break;
-                    }
+                    try p.paint_placed_slice(
+                        fonts,
+                        sized,
+                        left,
+                        clip_right,
+                        baseline,
+                        payload.color,
+                        lookup.placed,
+                    );
                 } else {
                     try p.paint_run(fonts, sized, bytes, left, clip_right, baseline, payload.color);
                 }
@@ -953,6 +951,38 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
+        const GLYPH_BATCH_MAX = 128;
+        const QueuedGlyph = struct { area: font.Area, target: PixelRect };
+
+        fn paint_placed_slice(
+            p: *P,
+            fonts: *const font.Fonts,
+            sized: font.Sized,
+            left: f32,
+            clip_right: i32,
+            baseline: i32,
+            color: Rgba,
+            placed_slice: []const font.Placed,
+        ) Error!void {
+            var visible: usize = 0;
+            while (visible < placed_slice.len) : (visible += 1) {
+                if (font.GlyphPen.at(left + placed_slice[visible].x).x > clip_right) break;
+            }
+            var offset: usize = 0;
+            while (offset < visible) {
+                const end = @min(offset + GLYPH_BATCH_MAX, visible);
+                try p.paint_batch(
+                    fonts,
+                    sized,
+                    left,
+                    baseline,
+                    color,
+                    placed_slice[offset..end],
+                );
+                offset = end;
+            }
+        }
+
         fn paint_run(
             p: *P,
             fonts: *const font.Fonts,
@@ -964,51 +994,116 @@ pub fn Painter(comptime Backend: type) type {
             color: Rgba,
         ) Error!void {
             var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
+            var chunk: [GLYPH_BATCH_MAX]font.Placed = undefined;
+            var count: usize = 0;
             while (run.next()) |placed| {
-                if (!try p.paint_placed(
-                    fonts,
-                    sized,
-                    left,
-                    clip_right,
-                    baseline,
-                    color,
-                    placed,
-                )) break;
+                if (font.GlyphPen.at(left + placed.x).x > clip_right) break;
+                chunk[count] = placed;
+                count += 1;
+                if (count == GLYPH_BATCH_MAX) {
+                    try p.paint_batch(fonts, sized, left, baseline, color, chunk[0..count]);
+                    count = 0;
+                }
+            }
+            if (count > 0) {
+                try p.paint_batch(fonts, sized, left, baseline, color, chunk[0..count]);
             }
         }
 
-        fn paint_placed(
+        fn paint_batch(
             p: *P,
             fonts: *const font.Fonts,
             sized: font.Sized,
             left: f32,
-            clip_right: i32,
             baseline: i32,
             color: Rgba,
-            placed: font.Placed,
-        ) Error!bool {
-            const pen = font.GlyphPen.at(left + placed.x);
-            if (pen.x > clip_right) return false;
-            if (placed.glyph == .tofu) {
-                if (p.resources.notdef_drawn) |count| count.* +|= 1;
+            batch: []const font.Placed,
+        ) Error!void {
+            assert(batch.len <= GLYPH_BATCH_MAX);
+            if (p.resources.notdef_drawn) |count| {
+                for (batch) |placed| {
+                    if (placed.glyph == .tofu) count.* +|= 1;
+                }
             }
-            const glyph_image = p.resources.atlas.glyph_at(
-                fonts,
-                placed.glyph,
-                sized.pixels,
-                pen,
-            );
-            const entry = glyph_image.entry;
-            if (entry.area.is_empty()) return true;
-            try p.upload();
-            const target: PixelRect = .{
-                .x = glyph_image.x + entry.offset_x,
-                .y = baseline + entry.offset_y,
-                .width = entry.area.width,
-                .height = entry.area.height,
-            };
-            try p.backend.image(entry.area, target, color);
-            return true;
+            const atlas = p.resources.atlas;
+            var queued: [GLYPH_BATCH_MAX]QueuedGlyph = undefined;
+            var queued_len: usize = 0;
+            const gen_before = atlas.coverage_generation;
+            var reset = false;
+            for (batch) |placed| {
+                const pen = font.GlyphPen.at(left + placed.x);
+                const glyph_image = atlas.glyph_at(fonts, placed.glyph, sized.pixels, pen);
+                if (atlas.coverage_generation != gen_before) {
+                    reset = true;
+                    break;
+                }
+                const entry = glyph_image.entry;
+                if (entry.area.is_empty()) continue;
+                queued[queued_len] = .{
+                    .area = entry.area,
+                    .target = .{
+                        .x = glyph_image.x + entry.offset_x,
+                        .y = baseline + entry.offset_y,
+                        .width = entry.area.width,
+                        .height = entry.area.height,
+                    },
+                };
+                queued_len += 1;
+            }
+            if (!reset) {
+                if (queued_len == 0) return;
+                try p.upload();
+                for (queued[0..queued_len]) |item| {
+                    try p.backend.image(item.area, item.target, color);
+                }
+                return;
+            }
+            // The atlas reset mid-batch, clearing earlier batch slots before they uploaded.
+            // Re-resolve the whole batch in the freshly cleared atlas, then flush and upload once.
+            const gen_after = atlas.coverage_generation;
+            queued_len = 0;
+            var second_reset = false;
+            for (batch) |placed| {
+                const pen = font.GlyphPen.at(left + placed.x);
+                const glyph_image = atlas.glyph_at(fonts, placed.glyph, sized.pixels, pen);
+                if (atlas.coverage_generation != gen_after) {
+                    second_reset = true;
+                    break;
+                }
+                const entry = glyph_image.entry;
+                if (entry.area.is_empty()) continue;
+                queued[queued_len] = .{
+                    .area = entry.area,
+                    .target = .{
+                        .x = glyph_image.x + entry.offset_x,
+                        .y = baseline + entry.offset_y,
+                        .width = entry.area.width,
+                        .height = entry.area.height,
+                    },
+                };
+                queued_len += 1;
+            }
+            if (!second_reset) {
+                if (queued_len == 0) return;
+                try p.upload();
+                for (queued[0..queued_len]) |item| {
+                    try p.backend.image(item.area, item.target, color);
+                }
+                return;
+            }
+            for (batch) |placed| {
+                const pen = font.GlyphPen.at(left + placed.x);
+                const glyph_image = atlas.glyph_at(fonts, placed.glyph, sized.pixels, pen);
+                const entry = glyph_image.entry;
+                if (entry.area.is_empty()) continue;
+                try p.upload();
+                try p.backend.image(entry.area, .{
+                    .x = glyph_image.x + entry.offset_x,
+                    .y = baseline + entry.offset_y,
+                    .width = entry.area.width,
+                    .height = entry.area.height,
+                }, color);
+            }
         }
 
         const IconAlignment = struct { bias: f32 = 0, middle: ?f32 = null };

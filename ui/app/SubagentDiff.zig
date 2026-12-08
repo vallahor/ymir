@@ -24,7 +24,7 @@ const wire = ymir_client.wire;
 /// The roster holds at most this many workers, so no entry is evicted for a listed worker.
 pub const ENTRIES_MAX = worker_tabs.WORKERS_MAX;
 /// Git reads per poll.
-pub const READS_MAX = 2;
+pub const READS_MAX = 1;
 /// Age after which the count of an active or recent worker is read again.
 pub const REFRESH_MS: i64 = 5_000;
 /// Age after which the count of an old worker is read again.
@@ -279,7 +279,25 @@ pub fn count_result(arena: std.mem.Allocator, result: wire.VcsDiffResult) change
             counts.test_deleted +|= file.del;
         }
     }
-    // Keep worker totals equal to Git's even when files + omitted exceed FILES_MAX.
+    // Keep worker totals equal to Git's even when files or omitted exceed FILES_MAX.
+    if (files.files.len == diff_view.FILES_MAX and result.files.len > diff_view.FILES_MAX) {
+        for (result.files[diff_view.FILES_MAX..]) |item| {
+            const add: u32 = if (item.added > 0)
+                @intCast(@min(item.added, std.math.maxInt(u32)))
+            else
+                0;
+            const del: u32 = if (item.deleted > 0)
+                @intCast(@min(item.deleted, std.math.maxInt(u32)))
+            else
+                0;
+            counts.added +|= add;
+            counts.deleted +|= del;
+            if (item.is_test) {
+                counts.test_added +|= add;
+                counts.test_deleted +|= del;
+            }
+        }
+    }
     if (files.files.len == diff_view.FILES_MAX and result.omitted.len > 0) {
         for (result.omitted) |item| {
             var seen = false;
@@ -287,6 +305,14 @@ pub fn count_result(arena: std.mem.Allocator, result: wire.VcsDiffResult) change
                 if (std.mem.eql(u8, existing.path, item.path)) {
                     seen = true;
                     break;
+                }
+            }
+            if (!seen and result.files.len > diff_view.FILES_MAX) {
+                for (result.files[diff_view.FILES_MAX..]) |existing| {
+                    if (std.mem.eql(u8, existing.path, item.path)) {
+                        seen = true;
+                        break;
+                    }
                 }
             }
             if (seen) continue;
@@ -336,15 +362,21 @@ test "worker diff: a running worker is read before recent and old ones; old ones
     };
     var picks: [READS_MAX]u32 = undefined;
     const first = cache.begin(&candidates, NOW_MS, &picks);
-    try testing.expectEqualSlices(u32, &.{ 2, 1 }, first);
-    for (first) |index| cache.finish(candidates[index], NOW_MS, .{ .counts = SOME });
-    // The old worker waited one poll: it reads next.
+    try testing.expectEqualSlices(u32, &.{2}, first);
+    cache.finish(candidates[2], NOW_MS, .{ .counts = SOME });
+    const second = cache.begin(&candidates, NOW_MS, &picks);
+    try testing.expectEqualSlices(u32, &.{1}, second);
+    cache.finish(candidates[1], NOW_MS, .{ .counts = SOME });
+    // The old worker waited for the higher-priority ones: it reads next.
     try testing.expectEqualSlices(u32, &.{0}, cache.begin(&candidates, NOW_MS, &picks));
     cache.finish(candidates[0], NOW_MS, .{ .counts = SOME });
     // After REFRESH_MS the active and recent workers are due again; the old one is not.
-    const later = cache.begin(&candidates, NOW_MS + REFRESH_MS, &picks);
-    try testing.expectEqualSlices(u32, &.{ 2, 1 }, later);
-    for (later) |index| cache.finish(candidates[index], NOW_MS + REFRESH_MS, .{ .counts = SOME });
+    const later_active = cache.begin(&candidates, NOW_MS + REFRESH_MS, &picks);
+    try testing.expectEqualSlices(u32, &.{2}, later_active);
+    cache.finish(candidates[2], NOW_MS + REFRESH_MS, .{ .counts = SOME });
+    const later_recent = cache.begin(&candidates, NOW_MS + REFRESH_MS, &picks);
+    try testing.expectEqualSlices(u32, &.{1}, later_recent);
+    cache.finish(candidates[1], NOW_MS + REFRESH_MS, .{ .counts = SOME });
     try testing.expectEqual(0, poll_once(&cache, &candidates, NOW_MS + REFRESH_MS, .failed));
     const old = candidates[0..1];
     try testing.expectEqual(1, poll_once(&cache, old, NOW_MS + OLD_REFRESH_MS, .failed));
@@ -356,26 +388,31 @@ test "worker diff: a count stays while the start stays; a late or failed read ma
     var candidates: [ids.len]Candidate = undefined;
     for (&candidates, ids) |*candidate, id| candidate.* = worker(id, .active);
     var now = NOW_MS;
-    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
-    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
-    // All four are due; two reads fit and fail. Every count stays: the read ones failed, the
+    for (0..ids.len) |_| {
+        try testing.expectEqual(1, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
+    }
+    // All four are due; one read fits and fails. Every count stays: the read one failed, the
     // others wait for their turn.
     now += REFRESH_MS;
-    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .failed));
+    try testing.expectEqual(1, poll_once(&cache, &candidates, now, .failed));
     for (ids) |id| {
         const counts = cache.shown(id, false) orelse return error.TestExpectedCounts;
         try testing.expectEqual(4, counts.added);
         try testing.expectEqual(2, counts.deleted);
         try testing.expect(counts.ready and counts.pending);
     }
-    // The next good reads clear the mark.
-    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
-    const next = now + REFRESH_MS;
-    try testing.expectEqual(2, poll_once(&cache, &candidates, next, .{ .counts = SOME }));
-    for (ids[0..2]) |id| {
+    // The remaining three good reads clear their marks.
+    for (0..3) |_| {
+        try testing.expectEqual(1, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
+    }
+    for (ids[1..]) |id| {
         const counts = cache.shown(id, false) orelse return error.TestExpectedCounts;
         try testing.expect(!counts.pending);
     }
+    const next = now + REFRESH_MS;
+    try testing.expectEqual(1, poll_once(&cache, &candidates, next, .{ .counts = SOME }));
+    const first_counts = cache.shown(ids[0], false) orelse return error.TestExpectedCounts;
+    try testing.expect(!first_counts.pending);
     // A new start is another run: its old count goes.
     candidates[0].started_ms = 2;
     var picks: [READS_MAX]u32 = undefined;
@@ -466,4 +503,37 @@ test "worker diff: count_result sums omitted files and splits test counts" {
     try testing.expectEqual(22, over.deleted);
     try testing.expectEqual(7, over.test_added);
     try testing.expectEqual(2, over.test_deleted);
+
+    // Past FILES_MAX in stats_only replies (all entries in `files`, empty `diff`), overflow
+    // entries in `files[FILES_MAX..]` still contribute to totals.
+    var more_files: [diff_view.FILES_MAX + 2]wire.VcsDiffFile = undefined;
+    for (more_files[0..diff_view.FILES_MAX], 0..) |*entry, i| {
+        entry.* = .{
+            .path = try std.fmt.allocPrint(arena.allocator(), "s_{d}.zig", .{i}),
+            .status = .modified,
+            .added = 1,
+            .deleted = 0,
+        };
+    }
+    more_files[diff_view.FILES_MAX] = .{
+        .path = "overflow_src.zig",
+        .status = .modified,
+        .added = 40,
+        .deleted = 10,
+    };
+    more_files[diff_view.FILES_MAX + 1] = .{
+        .path = "overflow_test.zig",
+        .status = .added,
+        .is_test = true,
+        .added = 12,
+        .deleted = 3,
+    };
+    const over_stats = try count_result(arena.allocator(), .{
+        .diff = "",
+        .files = &more_files,
+    });
+    try testing.expectEqual(diff_view.FILES_MAX + 52, over_stats.added);
+    try testing.expectEqual(13, over_stats.deleted);
+    try testing.expectEqual(12, over_stats.test_added);
+    try testing.expectEqual(3, over_stats.test_deleted);
 }
