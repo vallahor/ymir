@@ -1,5 +1,6 @@
-//! Native Zig durable workflows (`plain`, `solo`, `lane`, `review`, `review_panel`, `finding`,
-//! `finding_fan`, `design`, and `docs`) backed by `workflow_step`.
+//! Native Zig durable workflows (`plain`, `solo`, `lane`, `lane_merge`, `review`,
+//! `review_panel`, `finding`, `finding_fan`, `design`, `docs`, and `integrate`) backed by
+//! `workflow_step`.
 //!
 //! Each step replays from the top against `journal.zig`. Done steps return their journaled
 //! records with zero callback re-invocation. Running child steps suspend with `runtime.Wait`
@@ -14,6 +15,7 @@ const risk_review = @import("../subagent/risk_review.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
+const native_integrate = @import("native_integrate.zig");
 const native_lane = @import("native_lane.zig");
 const native_strategies = @import("native_strategies.zig");
 const runtime = @import("runtime.zig");
@@ -69,12 +71,14 @@ pub const NativeWorkflow = enum {
     plain,
     solo,
     lane,
+    lane_merge,
     review,
     review_panel,
     finding,
     finding_fan,
     design,
     docs,
+    integrate,
 
     pub fn parse(name: []const u8) ?NativeWorkflow {
         return std.meta.stringToEnum(NativeWorkflow, name);
@@ -85,7 +89,16 @@ pub const NativeWorkflow = enum {
         return switch (self) {
             .review_panel => .one_for_all,
             .finding_fan => .rest_for_one,
-            .plain, .solo, .lane, .review, .finding, .design, .docs => .none,
+            .plain,
+            .solo,
+            .lane,
+            .lane_merge,
+            .review,
+            .finding,
+            .design,
+            .docs,
+            .integrate,
+            => .none,
         };
     }
 };
@@ -109,6 +122,12 @@ pub const BlockCause = enum {
     fan_member_failed,
     synthesis_failed,
     invalid_config,
+    merge_conflict,
+    approval_rejected,
+    approval_mismatch,
+    main_moved,
+    publish_failed,
+    gate_red,
 };
 
 /// Closed set of stages traversed by the `lane` workflow.
@@ -343,6 +362,78 @@ pub const WipCommitResult = union(enum) {
         branch: []const u8,
         head: []const u8,
     },
+    failed: []const u8,
+};
+
+/// One frozen tip merged by `integrate` or `lane_merge` in the warm integration clone.
+pub const MergeTip = struct {
+    branch: []const u8 = "",
+    head: []const u8,
+};
+
+/// Typed request to merge frozen tips on top of the current `main` in the warm clone.
+pub const MergeRequest = struct {
+    tips: []const MergeTip,
+};
+
+/// Typed merge outcome: `base` is the `main` SHA recorded at merge time (the compare-and-swap
+/// old value); `candidate` is the merge SHA that main must approve exactly.
+pub const MergeResult = union(enum) {
+    merged: struct {
+        candidate: []const u8,
+        base: []const u8,
+    },
+    conflict: []const u8,
+};
+
+/// Typed target for checks on an integration candidate.
+pub const CandidateTarget = struct {
+    candidate: []const u8,
+    base: []const u8,
+};
+
+/// Typed approval request sent to main for the exact candidate SHA.
+/// `request_id` is deterministic per journal step so a host can drop a resent request.
+pub const ApprovalRequest = struct {
+    request_id: []const u8,
+    candidate: []const u8,
+    base: []const u8,
+    tips: []const MergeTip,
+};
+
+/// Typed reply of main to an `ApprovalRequest`.
+pub const ApprovalReply = union(enum) {
+    approved: []const u8,
+    rejected: []const u8,
+};
+
+/// Typed compare-and-swap fast-forward of `main` from `expected_old` to `new`.
+pub const RefUpdate = struct {
+    expected_old: []const u8,
+    new: []const u8,
+};
+
+/// Typed outcome of a `RefUpdate`. `moved` means `main` did not equal `expected_old` and the
+/// host did not change the ref.
+pub const RefUpdateResult = union(enum) {
+    updated: []const u8,
+    moved: []const u8,
+    failed: []const u8,
+};
+
+/// Typed outcome of the full project gate on a published SHA.
+pub const GateResult = union(enum) {
+    green: void,
+    red: struct {
+        exit_code: i32,
+        detail: []const u8 = "",
+    },
+    missing_config: void,
+};
+
+/// Typed outcome of writing the `green/<sha>` tag.
+pub const TagResult = union(enum) {
+    written: []const u8,
     failed: []const u8,
 };
 
@@ -601,6 +692,41 @@ pub const NativeCallbacks = struct {
         arena: Allocator,
         target: CheckTarget,
     ) runtime.CallbackError![]const []const u8 = null,
+    merge_tips: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        req: MergeRequest,
+    ) runtime.CallbackError!MergeResult = null,
+    run_fast_checks: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        target: CandidateTarget,
+    ) runtime.CallbackError!CheckResult = null,
+    send_approval: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        req: ApprovalRequest,
+    ) runtime.CallbackError!i64 = null,
+    lookup_approval: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        call_id: i64,
+    ) runtime.CallbackError!?ApprovalReply = null,
+    update_main: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        update: RefUpdate,
+    ) runtime.CallbackError!RefUpdateResult = null,
+    run_gate: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        sha: []const u8,
+    ) runtime.CallbackError!GateResult = null,
+    write_green_tag: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        sha: []const u8,
+    ) runtime.CallbackError!TagResult = null,
 
     pub fn from_runtime(
         base: runtime.Callbacks,
@@ -654,6 +780,11 @@ pub const Options = struct {
     verifier_command: []const u8 = "",
     sub_questions: []const []const u8 = &.{},
     open_decisions: []const []const u8 = &.{},
+    /// Frozen tips that `integrate` merges; `lane_merge` uses its own lane tip.
+    merge_tips: []const MergeTip = &.{},
+    /// Decision D1: main delegated the publish step. Without it `integrate` and `lane_merge`
+    /// stop at `ready` and never update `main`.
+    publish_delegated: bool = false,
     now_ms: i64,
     callbacks: NativeCallbacks,
 };
@@ -732,12 +863,14 @@ pub fn step(gpa: Allocator, opts: Options) Allocator.Error!StepResult {
         .plain => runner.run_plain(),
         .solo => runner.run_solo(),
         .lane => native_lane.run(&runner),
+        .lane_merge => native_integrate.run_lane_merge(&runner),
         .review => native_strategies.run_review(&runner),
         .review_panel => native_strategies.run_review_panel(&runner),
         .finding => native_strategies.run_finding(&runner),
         .finding_fan => native_strategies.run_finding_fan(&runner),
         .design => native_strategies.run_design(&runner),
         .docs => native_strategies.run_docs(&runner),
+        .integrate => native_integrate.run_integrate(&runner),
     };
 }
 

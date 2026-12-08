@@ -16,6 +16,7 @@ const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
 const native = @import("native.zig");
+const native_integrate = @import("native_integrate.zig");
 const runtime = @import("runtime.zig");
 
 const Runner = native.Runner;
@@ -28,7 +29,7 @@ const WorkEval = native.WorkEval;
 const WorkStepOutcome = native.WorkStepOutcome;
 const WorkLoopOutcome = native.WorkLoopOutcome;
 
-const RouteList = struct {
+pub const RouteList = struct {
     entries: []const strategy.RouteEntry,
     fallback: ActiveRoute,
 
@@ -54,6 +55,9 @@ pub const LanePolicy = struct {
     require_red_green: bool = true,
     always_review: bool = false,
     surface_open_decisions: bool = false,
+    /// `lane_merge`: with `Options.publish_delegated`, continue from `ready` into the
+    /// integration part for the lane tip.
+    publish_after_ready: bool = false,
 };
 
 fn resolve_work_routes(opts: native.Options, default_role: strategy.RouteRole) RouteList {
@@ -512,6 +516,9 @@ fn finish_ready_with_policy(
     checked_branch: []const u8,
     cycle: u32,
 ) Allocator.Error!StepResult {
+    if (policy.publish_after_ready and r.opts.publish_delegated) {
+        return native_integrate.publish_lane_tip(r, work, checked_branch);
+    }
     if (!policy.surface_open_decisions) {
         return finish_ready(r.gpa, work, &.{});
     }
@@ -574,12 +581,14 @@ fn build_review_task(
     );
 }
 
-const WorkStageKind = enum {
+pub const WorkStageKind = enum {
     work,
     review,
+    /// One `fix` lane started by `integrate` or `lane_merge` on a red gate.
+    gate_fix,
 };
 
-fn run_work_loop(
+pub fn run_work_loop(
     r: *Runner,
     routes: RouteList,
     stage: WorkStageKind,
@@ -690,7 +699,7 @@ fn run_child_step(
     enable_steer: bool,
 ) Allocator.Error!WorkStepOutcome {
     const verb = switch (stage) {
-        .work => native.verb_for_kind(kind),
+        .work, .gate_fix => native.verb_for_kind(kind),
         .review => journal.Verb.review,
     };
     const input_json = try std.json.Stringify.valueAlloc(r.arena, LaneWorkInput{
