@@ -442,6 +442,8 @@ pub const Snapshot = struct {
     requests: []const Request = &.{},
     history_cursor: ?[]const u8 = null,
     workers: []const SubagentInfo = &.{},
+    settings: []const SettingValue = &.{},
+    stats: ?SessionStats = null,
 };
 
 /// No snapshot: the events after `after_seq` follow. A snapshot: the events after

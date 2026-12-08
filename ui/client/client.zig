@@ -27,6 +27,81 @@ pub const STALE_REPLIES_MAX: u32 = 1024;
 /// The server's limit of subscriptions per client.
 pub const SUBSCRIPTIONS_MAX: u32 = 64;
 pub const SESSION_ID_BYTES_MAX: u32 = 64;
+/// Maximum concurrent non-blocking RPCs tracked in `Client.async_slots`.
+pub const ASYNC_SLOTS_MAX: usize = 16;
+const ASYNC_TAG_BYTES_MAX: usize = 128;
+
+/// Closed set of non-blocking async RPC categories multiplexed by `Client`.
+pub const AsyncKind = enum(u8) {
+    subagent_diff,
+    session_read,
+    settings_read,
+    subagents_list,
+    queue_list,
+    plan_read,
+    commands_list,
+    host_summary,
+    project_sessions,
+    session_stats,
+    usage_summary,
+    backlog_list,
+    untitled_session_read,
+    untitled_project_sessions,
+};
+
+pub const AsyncMeta = struct {
+    tag: []const u8 = "",
+    aux: []const u8 = "",
+    aux_i64: i64 = 0,
+    aux_u8: u8 = 0,
+};
+
+pub const AsyncSlotView = struct {
+    id: i64,
+    kind: AsyncKind,
+    method: wire.Method,
+    timed_out: bool,
+    tag: []const u8,
+    aux: []const u8,
+    aux_i64: i64,
+    aux_u8: u8,
+};
+
+const AsyncSlot = struct {
+    active: bool = false,
+    kind: AsyncKind = .subagent_diff,
+    method: wire.Method = .@"vcs/diff",
+    id: i64 = 0,
+    deadline: Io.Timeout = .none,
+    received: bool = false,
+    line: std.ArrayList(u8) = .empty,
+    tag_buf: [ASYNC_TAG_BYTES_MAX]u8 = undefined,
+    tag_len: u8 = 0,
+    aux_buf: [ASYNC_TAG_BYTES_MAX]u8 = undefined,
+    aux_len: u8 = 0,
+    aux_i64: i64 = 0,
+    aux_u8: u8 = 0,
+
+    fn tag(slot: *const AsyncSlot) []const u8 {
+        return slot.tag_buf[0..slot.tag_len];
+    }
+
+    fn aux(slot: *const AsyncSlot) []const u8 {
+        return slot.aux_buf[0..slot.aux_len];
+    }
+
+    fn reset(slot: *AsyncSlot) void {
+        slot.active = false;
+        slot.received = false;
+        slot.id = 0;
+        slot.deadline = .none;
+        slot.tag_len = 0;
+        slot.aux_len = 0;
+        slot.aux_i64 = 0;
+        slot.aux_u8 = 0;
+        slot.line.clearRetainingCapacity();
+    }
+};
 /// The size of `sun_path` on this system: 104 bytes on macOS and the BSDs, 108 on Linux.
 pub const SOCKET_PATH_BYTES_MAX: u32 =
     @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
@@ -206,6 +281,9 @@ pub const Client = struct {
     catalog_id: ?i64 = null,
     catalog_deadline: Io.Timeout = .none,
     catalog_line: std.ArrayList(u8) = .empty,
+    async_slots: [ASYNC_SLOTS_MAX]AsyncSlot = @splat(.{}),
+    snapshot_hydrated_buf: [SESSION_ID_BYTES_MAX]u8 = undefined,
+    snapshot_hydrated_len: u8 = 0,
     provider_usage: usage.Request = .{},
     last_error: RemoteError = .{},
     /// Before the handshake assume legacy support. Experimental methods require opt-in.
@@ -231,6 +309,7 @@ pub const Client = struct {
         client.out.deinit();
         client.diff_line.deinit(client.gpa);
         client.catalog_line.deinit(client.gpa);
+        for (&client.async_slots) |*slot| slot.line.deinit(client.gpa);
         client.scratch.deinit();
         client.pending_bytes.deinit(client.gpa);
         client.pending_ends.deinit(client.gpa);
@@ -292,6 +371,8 @@ pub const Client = struct {
     pub fn close_link(client: *Client) void {
         client.cancel_diff();
         client.cancel_catalog();
+        client.cancel_all_async();
+        client.set_snapshot_hydrated(null);
         client.provider_usage = .{};
         if (client.pipe) |pipe| {
             pipe.close(client.io);
@@ -415,6 +496,7 @@ pub const Client = struct {
             }
             if (try client.receive_catalog(reply_id, line)) continue;
             if (try client.receive_diff(reply_id, line)) continue;
+            if (try client.receive_async(reply_id, line)) continue;
             if (reply_id != id) {
                 stale += 1;
                 continue;
@@ -494,12 +576,13 @@ pub const Client = struct {
     /// durable event at or under its session's delivered seq (sent twice across a reconnect).
     fn take_message(client: *Client, arena: Allocator, line: []const u8) Error!?Message {
         if (client.provider_usage.id != null or client.diff_id != null or
-            client.catalog_id != null)
+            client.catalog_id != null or client.async_active_count() > 0)
         {
             const head = client.decode_head(line) catch return error.BadMessage;
             if (head.method == null) {
                 if (try client.receive_catalog(integer_id(head), line)) return null;
                 if (try client.receive_diff(integer_id(head), line)) return null;
+                if (try client.receive_async(integer_id(head), line)) return null;
                 const scratch = client.scratch.allocator();
                 if (client.provider_usage.receive(integer_id(head), scratch, line)) return null;
             }
@@ -617,6 +700,7 @@ pub const Client = struct {
                 continue;
             }
             if (try client.receive_diff(reply_id, line)) continue;
+            if (try client.receive_async(reply_id, line)) continue;
             if (reply_id != id) {
                 stale += 1;
                 continue;
@@ -660,6 +744,222 @@ pub const Client = struct {
         defer client.cancel_diff();
         if (line.len == 0) return error.Timeout;
         return try client.decode_reply(arena, .@"vcs/diff", line);
+    }
+
+    /// Remembers whether the latest `session/subscribe` snapshot already hydrated `session`.
+    pub fn set_snapshot_hydrated(client: *Client, session: ?[]const u8) void {
+        const id = session orelse {
+            client.snapshot_hydrated_len = 0;
+            return;
+        };
+        const len = @min(id.len, client.snapshot_hydrated_buf.len);
+        @memcpy(client.snapshot_hydrated_buf[0..len], id[0..len]);
+        client.snapshot_hydrated_len = @intCast(len);
+    }
+
+    pub fn is_snapshot_hydrated(client: *const Client, session: []const u8) bool {
+        return client.snapshot_hydrated_len > 0 and
+            std.mem.eql(u8, client.snapshot_hydrated_buf[0..client.snapshot_hydrated_len], session);
+    }
+
+    /// Starts a non-blocking RPC tracked in `client.async_slots`. Replies are routed by id during
+    /// `poll_message`, `next_message`, `call`, `wait_catalog`, and `poll_async_ready`.
+    pub fn begin_async(
+        client: *Client,
+        kind: AsyncKind,
+        comptime method: wire.Method,
+        params: wire.Params(method),
+        meta: AsyncMeta,
+    ) Error!i64 {
+        const slot = for (&client.async_slots) |*entry| {
+            if (!entry.active) break entry;
+        } else return error.Backlog;
+        const id = try client.start_request(method, params);
+        slot.reset();
+        slot.active = true;
+        slot.kind = kind;
+        slot.method = method;
+        slot.id = id;
+        slot.deadline = client.deadline_from_now();
+        const tag_len = @min(meta.tag.len, slot.tag_buf.len);
+        @memcpy(slot.tag_buf[0..tag_len], meta.tag[0..tag_len]);
+        slot.tag_len = @intCast(tag_len);
+        const aux_len = @min(meta.aux.len, slot.aux_buf.len);
+        @memcpy(slot.aux_buf[0..aux_len], meta.aux[0..aux_len]);
+        slot.aux_len = @intCast(aux_len);
+        slot.aux_i64 = meta.aux_i64;
+        slot.aux_u8 = meta.aux_u8;
+        return id;
+    }
+
+    pub fn cancel_async_id(client: *Client, id: i64) void {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.id == id) {
+                slot.reset();
+                return;
+            }
+        }
+    }
+
+    pub fn cancel_async(client: *Client, kind: AsyncKind) void {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == kind) slot.reset();
+        }
+    }
+
+    pub fn cancel_all_async(client: *Client) void {
+        for (&client.async_slots) |*slot| slot.reset();
+    }
+
+    pub fn has_async(client: *const Client, kind: AsyncKind) bool {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == kind) return true;
+        }
+        return false;
+    }
+
+    pub fn has_async_tag(client: *const Client, kind: AsyncKind, tag: []const u8) bool {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == kind and std.mem.eql(u8, slot.tag(), tag)) return true;
+        }
+        return false;
+    }
+
+    fn async_active_count(client: *const Client) u32 {
+        var count: u32 = 0;
+        for (&client.async_slots) |*slot| {
+            if (slot.active) count += 1;
+        }
+        return count;
+    }
+
+    fn receive_async(client: *Client, id: ?i64, line: []const u8) Error!bool {
+        const reply_id = id orelse return false;
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.id == reply_id) {
+                if (!slot.received) {
+                    try slot.line.appendSlice(client.gpa, line);
+                    slot.received = true;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn slot_timed_out(client: *const Client, slot: *const AsyncSlot) bool {
+        if (slot.received) return false;
+        const left = slot.deadline.toDurationFromNow(client.io) orelse return false;
+        return left.raw.toMilliseconds() <= 0;
+    }
+
+    /// Wake delay for the nearest async reply or deadline; 0 when any completed slot is ready.
+    pub fn async_wait_ms(client: *const Client) ?u32 {
+        var soonest: ?u32 = null;
+        for (&client.async_slots) |*slot| {
+            if (!slot.active) continue;
+            if (slot.received) return 0;
+            const left = slot.deadline.toDurationFromNow(client.io) orelse continue;
+            const ms = std.math.lossyCast(u32, left.raw.toMilliseconds());
+            soonest = if (soonest) |best| @min(best, ms) else ms;
+        }
+        return soonest;
+    }
+
+    fn async_awaiting_count(client: *const Client) u32 {
+        var count: u32 = 0;
+        for (&client.async_slots) |*slot| {
+            if (slot.active and !slot.received) count += 1;
+        }
+        return count;
+    }
+
+    /// Reads already-ready socket bytes without blocking, routing replies into async slots and
+    /// queuing any interleaved events/requests into `pending_bytes` for `poll_message`.
+    pub fn poll_async_ready(client: *Client) Error!void {
+        var did_read = false;
+        for (0..STALE_REPLIES_MAX + 1) |_| {
+            if (client.async_awaiting_count() == 0) return;
+            const line = (try client.buffered_line()) orelse line: {
+                if (did_read) return;
+                did_read = true;
+                if (!try client.fill_ready()) return;
+                break :line (try client.buffered_line()) orelse return;
+            };
+            const head = client.decode_head(line) catch return error.BadMessage;
+            if (head.method != null) {
+                try client.push_pending(line);
+                continue;
+            }
+            const reply_id = integer_id(head);
+            if (try client.receive_catalog(reply_id, line)) continue;
+            if (try client.receive_diff(reply_id, line)) continue;
+            if (try client.receive_async(reply_id, line)) continue;
+            if (client.provider_usage.receive(reply_id, client.scratch.allocator(), line)) continue;
+        }
+    }
+
+    fn view_of(client: *const Client, slot: *const AsyncSlot) AsyncSlotView {
+        return .{
+            .id = slot.id,
+            .kind = slot.kind,
+            .method = slot.method,
+            .timed_out = client.slot_timed_out(slot),
+            .tag = slot.tag(),
+            .aux = slot.aux(),
+            .aux_i64 = slot.aux_i64,
+            .aux_u8 = slot.aux_u8,
+        };
+    }
+
+    /// Returns the first active async slot that has a reply or timed out, without consuming it.
+    pub fn peek_async(client: *const Client) ?AsyncSlotView {
+        for (&client.async_slots) |*slot| {
+            if (!slot.active) continue;
+            if (slot.received or client.slot_timed_out(slot)) return client.view_of(slot);
+        }
+        return null;
+    }
+
+    /// Returns the first completed or timed-out async slot matching `kind`, without consuming it.
+    pub fn peek_async_kind(client: *const Client, kind: AsyncKind) ?AsyncSlotView {
+        for (&client.async_slots) |*slot| {
+            if (!slot.active or slot.kind != kind) continue;
+            if (slot.received or client.slot_timed_out(slot)) return client.view_of(slot);
+        }
+        return null;
+    }
+
+    /// Consumes and decodes a completed async slot by `id`. Returns `error.Timeout` on expiry.
+    pub fn take_async(
+        client: *Client,
+        arena: Allocator,
+        id: i64,
+        comptime method: wire.Method,
+    ) Error!wire.Result(method) {
+        const slot = for (&client.async_slots) |*entry| {
+            if (entry.active and entry.id == id) break entry;
+        } else return error.NotConnected;
+        assert(slot.method == method);
+        defer slot.reset();
+        if (!slot.received) return error.Timeout;
+        return client.decode_reply(arena, method, slot.line.items);
+    }
+
+    /// Non-blocking poll for one async request `id`: drains ready socket bytes, then decodes its
+    /// reply if received (or returns `error.Timeout` if its deadline passed), else `null`.
+    pub fn poll_async(
+        client: *Client,
+        arena: Allocator,
+        comptime method: wire.Method,
+        id: i64,
+    ) Error!?wire.Result(method) {
+        try client.poll_async_ready();
+        const slot = for (&client.async_slots) |*entry| {
+            if (entry.active and entry.id == id) break entry;
+        } else return null;
+        if (!slot.received and !client.slot_timed_out(slot)) return null;
+        return try client.take_async(arena, id, method);
     }
 
     fn find_subscription(client: *Client, session: []const u8) ?*Subscription {

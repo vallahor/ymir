@@ -867,6 +867,9 @@ fn open_session(
     app.open_details = null;
     app.open_palette_due = false;
     client.cancel_catalog();
+    cancel_session_async(client);
+    const snapshot_hydrated = apply_snapshot_details(app, snapshot);
+    client.set_snapshot_hydrated(if (snapshot_hydrated) id else null);
     if (details == .connected and client.serves(.@"queue/list")) {
         // The full snapshot already has a queue. A refusal must not interrupt session open.
         if (client.call(arena, .@"queue/list", .{ .session = id })) |list| {
@@ -882,7 +885,7 @@ fn open_session(
     }
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
     if (details == .connected) {
-        try read_session(app, client, arena, id);
+        if (!snapshot_hydrated) try read_session(app, client, arena, id);
         _ = try load_model_catalog(app, client, arena, id);
         app.diff_pending = true;
         app.offer_grammars();
@@ -1054,10 +1057,7 @@ fn install_queue_snapshot(app: *App, arena: Allocator, snapshot: wire.Snapshot) 
     q.awaiting_steer = false;
 }
 
-/// The model, the settings and the stats of the open session, for the status row and the
-/// palette's marks. `session/read` gives the agent's model; `settings/read` the other values.
-fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
-    const read = try client.call(arena, .@"session/read", .{ .session = id });
+fn apply_session_read_result(app: *App, read: wire.SessionReadResult) void {
     var model_read = false;
     for (read.settings) |setting| {
         if (std.mem.eql(u8, setting.key, "model")) model_read = true;
@@ -1067,6 +1067,31 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     // so the footer offers the picker.
     if (!model_read) app.take_setting(.{ .key = "model", .value = .null });
     app.status.set_stats(read.stats);
+}
+
+/// Applies optional 1-shot `settings` and `stats` from a `session/subscribe` snapshot immediately.
+/// Returns true when the snapshot supplied both settings and stats so `session/read` and
+/// `settings/read` can be skipped.
+fn apply_snapshot_details(app: *App, snapshot: wire.Snapshot) bool {
+    if (snapshot.settings.len > 0) {
+        var model_read = false;
+        for (snapshot.settings) |setting| {
+            if (std.mem.eql(u8, setting.key, "model")) model_read = true;
+            app.take_setting(setting);
+        }
+        if (!model_read) app.take_setting(.{ .key = "model", .value = .null });
+    }
+    if (snapshot.stats) |stats| {
+        app.status.set_stats(stats);
+    }
+    return snapshot.settings.len > 0 and snapshot.stats != null;
+}
+
+/// The model, the settings and the stats of the open session, for the status row and the
+/// palette's marks. `session/read` gives the agent's model; `settings/read` the other values.
+fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    const read = try client.call(arena, .@"session/read", .{ .session = id });
+    apply_session_read_result(app, read);
     if (!client.serves(.@"settings/read")) return;
     const keys = &status_file.SETTING_KEYS;
     const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
@@ -1175,11 +1200,11 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
         app.status.set_model_catalog(models.models);
         app.status.model_catalog_due = false;
     }
-    try read_session(app, client, arena, id);
+    if (!client.is_snapshot_hydrated(id)) {
+        try begin_session_read_async(app, client, id);
+    }
     if (app.workers.count == 0 and client.serves(.@"subagents/list")) {
-        const list = try client.call(arena, .@"subagents/list", .{ .session = id });
-        if (app.load_workers(list.workers))
-            app.composer.set_notice(.info, "Subagent list is partial", .{});
+        try begin_subagents_list_async(app, client, app.btw.parent_of(id), id);
     }
     app.offer_grammars();
     app.diff_pending = true;
@@ -1353,7 +1378,7 @@ fn perform_intent(
         },
         .refresh_projects => try load_sessions(app, client, arena, project),
     }
-    if (app.plan.take_read()) try read_plan(app, client, arena, project);
+    if (app.plan.take_read()) try begin_read_plan_async(app, client, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     try paths_exist(app, client, arena, app.current());
     try read_ask_excerpts(app, client, arena);
@@ -1503,6 +1528,20 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
 /// the last count, pending; only a lost link is an error.
 pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkError!void {
     const session = app.current() orelse return;
+    _ = drain_subagent_diffs(app, client, arena) catch |err| switch (err) {
+        error.Closed, error.NotConnected => |lost| return lost,
+        else => {},
+    };
+    if (client.has_async(.subagent_diff)) {
+        if (client.has_async_tag(.subagent_diff, session)) return;
+        // A leftover request from another session: drop it before polling the active one.
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == .subagent_diff) {
+                if (std.mem.eql(u8, slot.aux_buf[0..slot.aux_len], session)) return;
+            }
+        }
+        client.cancel_async(.subagent_diff);
+    }
     const now_ms = app.wall_ms;
     var candidates: [SubagentDiff.ENTRIES_MAX]SubagentDiff.Candidate = undefined;
     const roster = app.workers.count;
@@ -1514,23 +1553,27 @@ pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkErr
     var picks: [SubagentDiff.READS_MAX]u32 = undefined;
     for (app.subagent_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {
         const candidate = candidates[index];
-        const read: SubagentDiff.Read = read: {
-            const result = client.call(arena, .@"vcs/diff", .{
-                .session = session,
-                .worker = candidate.id,
-                .stats_only = true,
-            }) catch |failure| switch (failure) {
-                error.Closed, error.NotConnected => |lost| return lost,
-                else => break :read .failed,
-            };
-            if (result.removed) break :read .gone;
-            const counts = SubagentDiff.count_result(arena, result) catch |err| switch (err) {
-                error.OutOfMemory, error.TooManyFiles => break :read .failed,
-            };
-            break :read .{ .counts = counts };
+        _ = client.begin_async(.subagent_diff, .@"vcs/diff", .{
+            .session = session,
+            .worker = candidate.id,
+            .stats_only = true,
+        }, .{
+            .tag = candidate.id,
+            .aux = session,
+            .aux_i64 = candidate.started_ms,
+            .aux_u8 = @backingInt(candidate.class),
+        }) catch |failure| switch (failure) {
+            error.Closed, error.NotConnected => |lost| return lost,
+            else => {
+                app.subagent_diff.finish(candidate, now_ms, .failed);
+                continue;
+            },
         };
-        app.subagent_diff.finish(candidate, now_ms, read);
     }
+    _ = drain_subagent_diffs(app, client, arena) catch |err| switch (err) {
+        error.Closed, error.NotConnected => |lost| return lost,
+        else => {},
+    };
 }
 
 /// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.
@@ -1712,12 +1755,15 @@ fn sync_usage_popover(app: *App, client: *Client, arena: Allocator, project: Pro
         .group_by = .model,
         .tz_offset_min = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840)),
     };
-    if (client.usage_summary(arena, params)) |result| {
-        app.status.more.set_usage_summary(result);
-    } else |err| switch (err) {
+    client.cancel_async(.usage_summary);
+    _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
+        .tag = session,
+        .aux_u8 = @backingInt(UsageSummaryTarget.popover),
+    }) catch |err| switch (err) {
         error.Remote => app.status.more.set_usage_failed(client.last_error.message()),
+        error.Backlog => app.status.more.set_usage_failed("Too many requests in flight"),
         else => |rest| return rest,
-    }
+    };
 }
 
 fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
@@ -1789,16 +1835,15 @@ fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Projec
         .group_by = query.group_by,
         .tz_offset_min = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840)),
     };
-    var next: std.heap.ArenaAllocator = .init(app.gpa);
-    if (client.usage_summary(next.allocator(), params)) |result| {
-        page.set_summary(next, result, app.wall_ms);
-    } else |err| {
-        next.deinit();
-        switch (err) {
-            error.Remote => page.set_failed(client.last_error.message()),
-            else => |rest| return rest,
-        }
-    }
+    client.cancel_async(.usage_summary);
+    _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
+        .tag = session,
+        .aux_u8 = @backingInt(UsageSummaryTarget.page),
+    }) catch |err| switch (err) {
+        error.Remote => page.set_failed(client.last_error.message()),
+        error.Backlog => page.set_failed("Too many requests in flight"),
+        else => |rest| return rest,
+    };
 }
 
 fn sync_storage_worktrees(
@@ -1850,13 +1895,23 @@ fn sync_storage_worktrees(
         .id => |id| .{ .project = id },
         .root => |root| .{ .root = root },
     };
-    const summary = client.call(arena, .@"x-ymir/host/summary", params) catch |err| switch (err) {
-        error.Remote => {
+    client.cancel_async(.host_summary);
+    _ = client.begin_async(
+        .host_summary,
+        .@"x-ymir/host/summary",
+        params,
+        .{},
+    ) catch |err| switch (err) {
+        error.Remote, error.Backlog => {
             app.storage_page.set_worktrees(&.{});
             return;
         },
         else => return err,
     };
+}
+
+fn apply_host_summary(app: *App, summary: wire.XHostSummaryResult) void {
+    const StoragePage = @import("StoragePage.zig");
     var entries: [StoragePage.WORKTREES_MAX]StoragePage.Worktree = undefined;
     var count: usize = 0;
     // Active workers with worktrees (in_use = true).
@@ -2691,12 +2746,15 @@ fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bo
     if (app.open_details != null or client.catalog_id == null) return false;
     if (client.catalog_wait_ms() != 0) return false;
     const models = client.take_catalog(arena) catch |err| {
-        try report_with(app, client, .background, .project, .{ .method = .@"model/list" }, err);
+        const origin: ReportOrigin = if (app.current() != null) .main else .project;
+        try report_with(app, client, .background, origin, .{ .method = .@"model/list" }, err);
         return true;
     };
-    if (app.current() != null) return false;
     app.status.set_model_catalog(models.models);
-    try app.palette.fill(app.gpa, .{}, models, &.{});
+    app.status.model_catalog_due = false;
+    if (app.current() == null) {
+        try app.palette.fill(app.gpa, .{}, models, &.{});
+    }
     return true;
 }
 
@@ -4100,6 +4158,479 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
     };
 }
 
+const UsageSummaryTarget = enum(u8) { popover, page };
+
+fn cancel_session_async(client: *Client) void {
+    const kinds = [_]ymir_client.client.AsyncKind{
+        .subagent_diff,
+        .session_read,
+        .settings_read,
+        .subagents_list,
+        .queue_list,
+        .commands_list,
+        .session_stats,
+        .untitled_session_read,
+        .untitled_project_sessions,
+    };
+    for (kinds) |kind| client.cancel_async(kind);
+}
+
+fn begin_session_read_async(app: *App, client: *Client, id: []const u8) Error!void {
+    if (client.serves(.@"session/read") and !client.has_async_tag(.session_read, id)) {
+        _ = client.begin_async(
+            .session_read,
+            .@"session/read",
+            .{ .session = id },
+            .{ .tag = id },
+        ) catch |err| switch (err) {
+            error.Backlog => {},
+            else => try report_with(
+                app,
+                client,
+                .background,
+                .main,
+                .{ .method = .@"session/read" },
+                err,
+            ),
+        };
+    }
+    if (client.serves(.@"settings/read") and !client.has_async_tag(.settings_read, id)) {
+        _ = client.begin_async(
+            .settings_read,
+            .@"settings/read",
+            .{ .session = id, .keys = &status_file.SETTING_KEYS },
+            .{ .tag = id },
+        ) catch |err| switch (err) {
+            error.Backlog => {},
+            else => try report_with(
+                app,
+                client,
+                .background,
+                .main,
+                .{ .method = .@"settings/read" },
+                err,
+            ),
+        };
+    }
+}
+
+fn begin_subagents_list_async(
+    app: *App,
+    client: *Client,
+    owner: []const u8,
+    current_id: []const u8,
+) Error!void {
+    if (client.has_async_tag(.subagents_list, owner)) return;
+    _ = client.begin_async(
+        .subagents_list,
+        .@"subagents/list",
+        .{ .session = owner },
+        .{ .tag = owner, .aux = current_id },
+    ) catch |err| switch (err) {
+        error.Backlog => {},
+        else => try report_with(
+            app,
+            client,
+            .background,
+            .main,
+            .{ .method = .@"subagents/list" },
+            err,
+        ),
+    };
+}
+
+fn begin_read_plan_async(app: *App, client: *Client, project: Project) Error!void {
+    if (!client.serves(.@"plan/read")) return;
+    if (client.has_async(.plan_read)) return;
+    const root = app.project_root();
+    const params: wire.PlanReadParams = switch (project) {
+        .id => |id| .{ .project = id },
+        .root => |folder| .{ .root = if (folder.len > 0) folder else root },
+    };
+    _ = client.begin_async(.plan_read, .@"plan/read", params, .{}) catch |err| switch (err) {
+        error.Remote, error.Backlog => {},
+        else => return err,
+    };
+}
+
+fn begin_backlog_list_async(app: *App, client: *Client) Error!void {
+    if (!client.serves(.@"x-ymir/backlog/list")) return;
+    const session = app.current() orelse return;
+    if (client.has_async_tag(.backlog_list, session)) return;
+    _ = client.begin_async(
+        .backlog_list,
+        .@"x-ymir/backlog/list",
+        .{ .session = session },
+        .{ .tag = session },
+    ) catch |err| switch (err) {
+        error.Remote, error.Backlog => {},
+        else => return err,
+    };
+}
+
+fn finish_subagent_diff_slot(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    view: ymir_client.client.AsyncSlotView,
+) Error!bool {
+    var worker_buf: [128]u8 = undefined;
+    const worker_len = @min(view.tag.len, worker_buf.len);
+    @memcpy(worker_buf[0..worker_len], view.tag[0..worker_len]);
+    const worker_id = worker_buf[0..worker_len];
+
+    var session_buf: [128]u8 = undefined;
+    const session_len = @min(view.aux.len, session_buf.len);
+    @memcpy(session_buf[0..session_len], view.aux[0..session_len]);
+    const session_id = session_buf[0..session_len];
+
+    const started_ms = view.aux_i64;
+    const class: SubagentDiff.Class = @fromBackingInt(@intCast(view.aux_u8));
+
+    const read: SubagentDiff.Read = read: {
+        const result = client.take_async(
+            arena,
+            view.id,
+            .@"vcs/diff",
+        ) catch |failure| switch (failure) {
+            error.Closed, error.NotConnected => |lost| return lost,
+            else => break :read .failed,
+        };
+        if (result.removed) break :read .gone;
+        const counts = SubagentDiff.count_result(arena, result) catch |err| switch (err) {
+            error.OutOfMemory, error.TooManyFiles => break :read .failed,
+        };
+        break :read .{ .counts = counts };
+    };
+    const current = app.current() orelse return false;
+    if (!std.mem.eql(u8, current, session_id)) return false;
+    app.subagent_diff.finish(.{
+        .id = worker_id,
+        .started_ms = started_ms,
+        .class = class,
+    }, app.wall_ms, read);
+    return true;
+}
+
+fn drain_subagent_diffs(app: *App, client: *Client, arena: Allocator) Error!bool {
+    try client.poll_async_ready();
+    var changed = false;
+    while (client.peek_async_kind(.subagent_diff)) |view| {
+        if (try finish_subagent_diff_slot(app, client, arena, view)) changed = true;
+    }
+    return changed;
+}
+
+fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
+    try client.poll_async_ready();
+    var changed = false;
+    var guard: usize = 0;
+    while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
+        const view = client.peek_async() orelse break;
+        var tag_buf: [128]u8 = undefined;
+        const tag_len = @min(view.tag.len, tag_buf.len);
+        @memcpy(tag_buf[0..tag_len], view.tag[0..tag_len]);
+        const tag = tag_buf[0..tag_len];
+
+        var aux_buf: [128]u8 = undefined;
+        const aux_len = @min(view.aux.len, aux_buf.len);
+        @memcpy(aux_buf[0..aux_len], view.aux[0..aux_len]);
+        const aux = aux_buf[0..aux_len];
+
+        switch (view.kind) {
+            .subagent_diff => {
+                if (try finish_subagent_diff_slot(app, client, arena, view)) changed = true;
+            },
+            .session_read => {
+                const read = client.take_async(arena, view.id, .@"session/read") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"session/read" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    apply_session_read_result(app, read);
+                    changed = true;
+                };
+            },
+            .settings_read => {
+                const values = client.take_async(arena, view.id, .@"settings/read") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"settings/read" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    for (values.settings) |setting| app.take_setting(setting);
+                    changed = true;
+                };
+            },
+            .subagents_list => {
+                const list = client.take_async(arena, view.id, .@"subagents/list") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"subagents/list" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                const expected = if (aux.len > 0) aux else tag;
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, expected)) {
+                    if (app.load_workers(list.workers)) {
+                        app.composer.set_notice(.info, "Subagent list is partial", .{});
+                    }
+                    changed = true;
+                };
+            },
+            .queue_list => {
+                const list = client.take_async(arena, view.id, .@"queue/list") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"queue/list" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    try app.pending.load(app.gpa, list.queue);
+                    changed = true;
+                };
+            },
+            .commands_list => {
+                const listed = client.take_async(arena, view.id, .@"commands/list") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"commands/list" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    app.continuation.set_from_commands(listed.commands);
+                    changed = true;
+                };
+            },
+            .session_stats => {
+                const stats = client.take_async(arena, view.id, .@"session/stats") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"session/stats" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    app.status.set_stats(stats);
+                    changed = true;
+                };
+            },
+            .plan_read => {
+                const result = client.take_async(
+                    arena,
+                    view.id,
+                    .@"plan/read",
+                ) catch |err| switch (err) {
+                    error.Remote, error.Timeout => continue,
+                    else => return err,
+                };
+                const outcome = try app.plan.apply_wire(
+                    app.gpa,
+                    arena,
+                    app.project_root(),
+                    app.current(),
+                    result,
+                );
+                app.apply_plan_outcome(outcome) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TooManyRows, error.TextTooLarge, error.BadData => {},
+                };
+                try begin_backlog_list_async(app, client);
+                changed = true;
+            },
+            .backlog_list => {
+                const result = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/backlog/list",
+                ) catch |err| switch (err) {
+                    error.Remote, error.Timeout => continue,
+                    else => return err,
+                };
+                try app.requests.apply_wire(app.gpa, app.project_root(), result);
+                changed = true;
+            },
+            .host_summary => {
+                const summary = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/host/summary",
+                ) catch |err| switch (err) {
+                    error.Remote, error.Timeout => {
+                        app.storage_page.set_worktrees(&.{});
+                        changed = true;
+                        continue;
+                    },
+                    else => return err,
+                };
+                apply_host_summary(app, summary);
+                changed = true;
+            },
+            .usage_summary => {
+                const target: UsageSummaryTarget = @fromBackingInt(@intCast(view.aux_u8));
+                switch (target) {
+                    .popover => {
+                        if (client.take_async(arena, view.id, .@"x-ymir/usage.summary")) |result| {
+                            app.status.more.set_usage_summary(result);
+                        } else |err| switch (err) {
+                            error.Remote => app.status.more.set_usage_failed(
+                                client.last_error.message(),
+                            ),
+                            error.Timeout => app.status.more.set_usage_failed(
+                                "Usage request timed out",
+                            ),
+                            else => return err,
+                        }
+                    },
+                    .page => {
+                        var next: std.heap.ArenaAllocator = .init(app.gpa);
+                        const page_res = client.take_async(
+                            next.allocator(),
+                            view.id,
+                            .@"x-ymir/usage.summary",
+                        );
+                        if (page_res) |result| {
+                            app.usage_page.set_summary(next, result, app.wall_ms);
+                        } else |err| {
+                            next.deinit();
+                            switch (err) {
+                                error.Remote => app.usage_page.set_failed(
+                                    client.last_error.message(),
+                                ),
+                                error.Timeout => app.usage_page.set_failed(
+                                    "Usage request timed out",
+                                ),
+                                else => return err,
+                            }
+                        }
+                    },
+                }
+                changed = true;
+            },
+            .project_sessions => {
+                const page = client.take_async(arena, view.id, .@"project/sessions") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .project,
+                        .{ .method = .@"project/sessions" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                for (page.sessions) |row| {
+                    if (row.title.len != 0) app.set_session_title(row.id, row.title);
+                }
+                changed = true;
+            },
+            .untitled_session_read => {
+                const read = client.take_async(arena, view.id, .@"session/read") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"session/read" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (!std.mem.eql(u8, read.session.id, tag)) continue;
+                if (read.session.title.len != 0) {
+                    app.set_session_title(tag, read.session.title);
+                    changed = true;
+                    continue;
+                }
+                const wants_sessions = client.serves(.@"project/sessions") and
+                    !client.has_async_tag(.untitled_project_sessions, tag);
+                if (wants_sessions) {
+                    const params: wire.ProjectSessionsParams = switch (project) {
+                        .id => |pid| .{ .project = pid, .limit = SESSIONS_PAGE },
+                        .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
+                    };
+                    _ = client.begin_async(
+                        .untitled_project_sessions,
+                        .@"project/sessions",
+                        params,
+                        .{ .tag = tag },
+                    ) catch |err| switch (err) {
+                        error.Backlog => {},
+                        else => try report_with(
+                            app,
+                            client,
+                            .background,
+                            .main,
+                            .{ .method = .@"project/sessions" },
+                            err,
+                        ),
+                    };
+                }
+            },
+            .untitled_project_sessions => {
+                const page = client.take_async(arena, view.id, .@"project/sessions") catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"project/sessions" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                for (page.sessions) |row| {
+                    if (!std.mem.eql(u8, row.id, tag)) continue;
+                    app.set_session_title(tag, row.title);
+                    changed = true;
+                    break;
+                }
+            },
+        }
+    }
+    return changed;
+}
+
 /// Read at most MESSAGES_PER_PASS_MAX messages without waiting for another event.
 pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
     var changed = false;
@@ -4111,6 +4642,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             try report_with(app, client, .background, active_origin(app), .load_diff, err);
             changed = true;
         }
+        if (try drain_async(app, client, arena, project)) changed = true;
         const message = polled orelse {
             if (app.open_details != null)
                 return changed or client.catalog_id == null or client.catalog_wait_ms() == 0;
@@ -4118,19 +4650,9 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             if (!app.status.model_catalog_due or app.turn_running()) return changed;
             const id = try arena.dupe(u8, app.current() orelse return changed);
             app.status.model_catalog_due = false;
-            read_session(app, client, arena, id) catch |err| {
-                try report_with(
-                    app,
-                    client,
-                    .background,
-                    .main,
-                    .{ .method = .@"session/read" },
-                    err,
-                );
-                return changed;
-            };
-            _ = load_model_catalog(app, client, arena, id) catch |err| {
-                try report_with(
+            try begin_session_read_async(app, client, id);
+            if (client.serves(.@"model/list")) {
+                client.begin_catalog(id) catch |err| try report_with(
                     app,
                     client,
                     .background,
@@ -4138,8 +4660,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
                     .{ .method = .@"model/list" },
                     err,
                 );
-                return changed;
-            };
+            }
             return true;
         };
         switch (try apply(app, arena, message)) {
@@ -4149,8 +4670,8 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
                 if (message == .event) {
                     if (message.event.type == .@"turn.completed") {
                         const id = message.event.session;
-                        try refresh_untitled_session(app, client, arena, project, id);
-                        try refresh_stats(app, client, arena, id);
+                        try refresh_untitled_session(app, client, id);
+                        try refresh_stats(app, client, id);
                     }
                 }
             },
@@ -4168,48 +4689,55 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
 
 // The host sends the token totals on request only: stats.updated has no token counts
 // (src/gui/main.odin:1216 asks again after each settled run).
-fn refresh_stats(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+fn refresh_stats(app: *App, client: *Client, id: []const u8) Error!void {
     if (!client.serves(.@"session/stats")) return;
     const index = app.find_session(id) orelse return;
     if (!app.is_current(index)) return;
-    const stats = client.call(arena, .@"session/stats", .{ .session = id }) catch |err|
-        return report_with(app, client, .background, .main, .{ .method = .@"session/stats" }, err);
-    app.status.set_stats(stats);
+    if (client.has_async_tag(.session_stats, id)) return;
+    _ = client.begin_async(
+        .session_stats,
+        .@"session/stats",
+        .{ .session = id },
+        .{ .tag = id },
+    ) catch |err| switch (err) {
+        error.Backlog => {},
+        else => return report_with(
+            app,
+            client,
+            .background,
+            .main,
+            .{ .method = .@"session/stats" },
+            err,
+        ),
+    };
 }
 
 // The project index can derive a title from the first prompt even if the runner has none.
 fn refresh_untitled_session(
     app: *App,
     client: *Client,
-    arena: Allocator,
-    project: Project,
     id: []const u8,
 ) Error!void {
     if (!client.serves(.@"session/read")) return;
     const index = app.find_session(id) orelse return;
     if (!app.is_current(index) or app.session_title(index).len != 0) return;
-    const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err|
-        return report_with(app, client, .background, .main, .{ .method = .@"session/read" }, err);
-    if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
-    if (read.session.title.len != 0) {
-        app.set_session_title(id, read.session.title);
-        return;
-    }
-    if (!client.serves(.@"project/sessions")) return;
-    const page = project_sessions(client, arena, project, SESSIONS_PAGE, null) catch |err|
-        return report_with(
+    if (client.has_async_tag(.untitled_session_read, id)) return;
+    _ = client.begin_async(
+        .untitled_session_read,
+        .@"session/read",
+        .{ .session = id },
+        .{ .tag = id },
+    ) catch |err| switch (err) {
+        error.Backlog => {},
+        else => return report_with(
             app,
             client,
             .background,
             .main,
-            .{ .method = .@"project/sessions" },
+            .{ .method = .@"session/read" },
             err,
-        );
-    for (page.sessions) |row| {
-        if (!std.mem.eql(u8, row.id, id)) continue;
-        app.set_session_title(id, row.title);
-        return;
-    }
+        ),
+    };
 }
 
 /// Freeze uncertain deliveries; an offline frame cannot send or acknowledge them.

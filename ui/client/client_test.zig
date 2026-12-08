@@ -461,3 +461,98 @@ test "plan/read wire params and result encode and decode enum states" {
     try testing.expectEqualStrings("plan/read", @tagName(wire.Method.@"plan/read"));
     try testing.expect(wire.Result(.@"plan/read") == wire.PlanReadResult);
 }
+
+test "client: multiplexed async requests handle out-of-order replies, events, cancel, and call" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const safe_root = @import("safe_root");
+    const root = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("client async test cleanup: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "a.sock" });
+    var listener = try (try std.Io.net.UnixAddress.init(path)).listen(io, .{});
+    defer listener.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "async-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(path);
+    var peer = try listener.accept(io);
+    defer peer.close(io);
+
+    // 1. Dispatch 3 concurrent async requests without blocking.
+    const id_stats = try client.begin_async(
+        .session_stats,
+        .@"session/stats",
+        .{ .session = "s_1" },
+        .{ .tag = "s_1" },
+    );
+    const id_diff = try client.begin_async(.subagent_diff, .@"vcs/diff", .{
+        .session = "s_1",
+        .worker = "w_1",
+        .stats_only = true,
+    }, .{ .tag = "w_1", .aux = "s_1" });
+    const id_cancel = try client.begin_async(
+        .subagents_list,
+        .@"subagents/list",
+        .{ .session = "s_1" },
+        .{ .tag = "s_1" },
+    );
+    try testing.expect(client.has_async(.session_stats));
+    try testing.expect(client.has_async(.subagent_diff));
+    try testing.expect(client.has_async(.subagents_list));
+
+    // Before any reply arrives, polling returns null without blocking.
+    const no_stats = try client.poll_async(arena, .@"session/stats", id_stats);
+    const no_diff = try client.poll_async(arena, .@"vcs/diff", id_diff);
+    try testing.expectEqual(@as(?wire.SessionStats, null), no_stats);
+    try testing.expectEqual(@as(?wire.VcsDiffResult, null), no_diff);
+
+    // Cancel the third request before its late reply arrives.
+    client.cancel_async_id(id_cancel);
+    try testing.expect(!client.has_async(.subagents_list));
+
+    // 2. Peer replies out of order: cancelled + event + diff + sync call + stats.
+    var writer = peer.writer(io, &.{});
+    try writer.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"workers\":[]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"seq\":1," ++
+            "\"session\":\"s_1\",\"type\":\"turn.started\",\"data\":{{\"id\":\"t_1\"}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"diff\":\"\"," ++
+            "\"files\":[{{\"path\":\"a.zig\",\"status\":\"modified\"," ++
+            "\"added\":7,\"deleted\":2}}]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"session\":{{\"id\":\"s_1\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"tokens\":42,\"cost\":0.12}}}}\n",
+        .{ id_cancel, id_diff, id_stats },
+    );
+
+    // 3. Coexistence: sync client.call() (id 4) runs while async replies and events arrive first.
+    const sync_read = try client.call(arena, .@"session/read", .{ .session = "s_1" });
+    try testing.expectEqualStrings("s_1", sync_read.session.id);
+
+    // The diff reply arrived before the sync reply and stayed in its async slot.
+    const diff_res = (try client.poll_async(arena, .@"vcs/diff", id_diff)) orelse
+        return error.TestExpectedDiffReply;
+    try testing.expectEqual(@as(usize, 1), diff_res.files.len);
+    try testing.expectEqual(@as(u32, 7), diff_res.files[0].added);
+
+    // The stats reply arrived AFTER the sync reply and is collected via poll_async.
+    const stats_res = for (0..POLLS_MAX) |_| {
+        if (try client.poll_async(arena, .@"session/stats", id_stats)) |s| break s;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    } else return error.TestExpectedStatsReply;
+    try testing.expectEqual(@as(i64, 42), stats_res.tokens);
+    try testing.expectApproxEqAbs(@as(f64, 0.12), stats_res.cost.?, 1e-6);
+
+    // The interleaved event was preserved in pending_bytes and delivered in order by poll_message.
+    const msg = (try client.poll_message(arena)) orelse return error.TestExpectedEvent;
+    try testing.expectEqual(wire.EventType.@"turn.started", msg.event.type);
+    try testing.expectEqual(@as(?i64, 1), msg.event.seq);
+    try testing.expectEqual(@as(?u32, null), client.async_wait_ms());
+}

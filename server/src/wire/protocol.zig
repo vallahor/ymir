@@ -1137,6 +1137,7 @@ pub const Snapshot = struct {
     presence: []const Presence = &.{},
     history_cursor: ?[]const u8 = null,
     @"x-ymir/skills": []const SnapshotSkill = &.{},
+    stats: ?SessionStats = null,
     pub const omit_empty = .{
         "items",
         "queue",

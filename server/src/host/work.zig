@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("host.zig");
 const runners = @import("runners.zig");
+const session_read = @import("session_read.zig");
 const Host = host.Host;
 const Ref = host.Ref;
 const Member = host.Member;
@@ -56,6 +57,7 @@ pub const SnapshotJob = struct {
     highlighter: ?*host.highlight_module.Highlighter = null,
     session: []u8 = &.{},
     project_id: []u8 = &.{},
+    project_index: ?u32 = null,
     id: []u8 = &.{},
     after: ?i64 = null,
     full: bool = false,
@@ -383,6 +385,7 @@ pub fn subscribe(
         .highlighter = h.highlighter,
         .session = session_copy,
         .project_id = project_copy,
+        .project_index = if (in_run_folder) null else index,
         .id = id_copy,
         .after = after,
         .full = mode == .full,
@@ -562,6 +565,29 @@ fn snapshot_done(h: *Host, job: *SnapshotJob) void {
     host.flush(h, job.client.slot);
 }
 
+fn build_snapshot_extras_tail(
+    h: *Host,
+    arena: std.mem.Allocator,
+    job: *const SnapshotJob,
+) []const u8 {
+    const project_index = job.project_index orelse return "";
+    if (project_index >= h.projects.items.len) return "";
+    const extras = session_read.read_snapshot_extras(h, arena, project_index, job.session) catch
+        return "";
+    if (extras.settings.len == 0 and extras.stats == null) return "";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (extras.settings.len > 0) {
+        w.writeAll(",\"settings\":") catch return "";
+        codec.encode(w, extras.settings) catch return "";
+    }
+    if (extras.stats) |stats| {
+        w.writeAll(",\"stats\":") catch return "";
+        codec.encode(w, stats) catch return "";
+    }
+    return out.written();
+}
+
 fn publish(h: *Host, job: *SnapshotJob) void {
     const slot = job.client.slot;
     const result = &job.result;
@@ -576,10 +602,29 @@ fn publish(h: *Host, job: *SnapshotJob) void {
     }
     const w = h.begin();
     if (snapshot) {
-        w.print(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"last_seq\":{d},\"snapshot\":{s}}}}}",
-            .{ job.id, result.last_seq, result.snapshot },
-        ) catch return;
+        var extras_arena: std.heap.ArenaAllocator = .init(h.gpa);
+        defer extras_arena.deinit();
+        const extras_tail = build_snapshot_extras_tail(h, extras_arena.allocator(), job);
+        const can_splice = extras_tail.len > 0 and result.snapshot.len >= 2 and
+            result.snapshot[result.snapshot.len - 1] == '}';
+        const reply_head_bytes =
+            "{\"jsonrpc\":\"2.0\",\"id\":,\"result\":{\"last_seq\":,\"snapshot\":}}".len +
+            job.id.len + 20;
+        const total_bytes = reply_head_bytes + result.snapshot.len + extras_tail.len;
+        if (can_splice and total_bytes <= frame.MESSAGE_BYTES_MAX) {
+            const snap_body = result.snapshot[0 .. result.snapshot.len - 1];
+            w.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{s}," ++
+                    "\"result\":{{\"last_seq\":{d},\"snapshot\":{s}{s}}}}}}}",
+                .{ job.id, result.last_seq, snap_body, extras_tail },
+            ) catch return;
+        } else {
+            w.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{s}," ++
+                    "\"result\":{{\"last_seq\":{d},\"snapshot\":{s}}}}}",
+                .{ job.id, result.last_seq, result.snapshot },
+            ) catch return;
+        }
         host.push_line(h, job.client, h.written());
     } else {
         w.print(

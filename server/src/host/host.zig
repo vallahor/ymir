@@ -54,6 +54,10 @@ pub const gui_ops = @import("gui_ops.zig");
 const keep_awake = @import("keep_awake.zig");
 const Bell = @import("../subagent/bell.zig");
 const Prep = @import("../subagent/prep.zig");
+const store = @import("../store/store.zig");
+const sqlite = @import("../store/sqlite.zig");
+const ymir_db_module = @import("../store/ymir_db.zig");
+const prices = @import("../spend/prices.zig");
 
 pub const Fd = c.fd_t;
 /// The value of a slot without a file: -1, or the invalid handle on Windows.
@@ -358,6 +362,9 @@ pub const Host = struct {
     arena: std.heap.ArenaAllocator,
     /// Shared built-in highlighter for snapshot items missing `x-ymir/highlight`.
     highlighter: ?*highlight_module.Highlighter = null,
+    /// Global ymir.db opened lazily read-only for cold host stats and tree_cost; null when absent.
+    ymir_db: ?sqlite.Db = null,
+    db_pricer: prices.DbPricer = undefined,
     stopping: bool = false,
     failed: bool = false,
 
@@ -384,6 +391,32 @@ pub const Host = struct {
 
     pub fn client_ref(h: *Host, slot: u32) Ref {
         return .{ .slot = slot, .gen = h.clients[slot].gen };
+    }
+
+    pub const YmirDb = struct {
+        db: sqlite.Db,
+        pricer: prices.Pricer,
+    };
+
+    /// Lazily opens `<state_root>/ymir.db` read-only for host-side cold stats and `tree_cost`.
+    pub fn open_ymir_db(h: *Host) ?YmirDb {
+        if (h.ymir_db) |ydb| {
+            return .{ .db = ydb, .pricer = h.db_pricer.pricer() };
+        }
+        if (h.config.state_root.len == 0) return null;
+        const path = paths.join(
+            h.gpa,
+            .native,
+            &.{ h.config.state_root, ymir_db_module.FILE_NAME },
+        ) catch return null;
+        defer h.gpa.free(path);
+        const path_z = h.gpa.dupeSentinel(u8, path, 0) catch return null;
+        defer h.gpa.free(path_z);
+        var refusal: store.Refusal = .{};
+        const ydb = store.open(.ymir, path_z, .read_only, &refusal) catch return null;
+        h.ymir_db = ydb;
+        h.db_pricer = .{ .db = ydb, .gpa = h.gpa };
+        return .{ .db = ydb, .pricer = h.db_pricer.pricer() };
     }
 };
 
@@ -805,6 +838,8 @@ fn host_free(h: *Host) void {
     }
     h.projects.deinit(h.gpa);
     model_catalog.deinit_cache(h);
+    if (h.ymir_db) |*ydb| ydb.close();
+    h.ymir_db = null;
 }
 
 pub fn call_free(h: *Host, call: Call) void {

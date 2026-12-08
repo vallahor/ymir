@@ -6758,3 +6758,157 @@ test "host: unknown or wrong-project session returns not_found without starting 
 
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 }
+
+test "host: subscribe 1-shot snapshot includes settings and tree_cost without starting a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    const store = @import("../store/store.zig");
+    const schema = @import("../store/schema.zig");
+    const ymir_db_module = @import("../store/ymir_db.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try safe_root.create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("subscribe 1-shot snapshot test cleanup: {t}", .{err});
+
+    const root_a = try paths.join(arena, .native, &.{ base, "pa" });
+    const listen_dir = try paths.join(arena, .native, &.{ base, "l" });
+    const state_root = try paths.join(arena, .native, &.{ base, "state" });
+    const global_settings = try paths.join(arena, .native, &.{ base, "global.json" });
+    try std.Io.Dir.cwd().createDirPath(io, root_a);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+    try std.Io.Dir.cwd().createDirPath(io, state_root);
+    try write_test_file(io, global_settings, "{\"theme\":\"targino\"}");
+
+    // Seed global ymir.db with main + subagent usage_ledger rows for tree_cost rollup.
+    {
+        const ymir_path = try paths.join(
+            arena,
+            .native,
+            &.{ state_root, ymir_db_module.FILE_NAME },
+        );
+        const ymir_path_z = try arena.dupeSentinel(u8, ymir_path, 0);
+        var refusal: store.Refusal = .{};
+        var ydb = try store.open(.ymir, ymir_path_z, .read_write, &refusal);
+        defer ydb.close();
+        try ydb.exec(
+            "INSERT INTO usage_ledger (ts_ms, session_id, root_session_id, run_id, provider, " ++
+                "model, kind, model_calls, input_tokens, output_tokens, reported_cost_usd) " ++
+                "VALUES " ++
+                "(1700000001000, 's_snap', 's_snap', '', 'anthropic', 'claude-opus-4-7', " ++
+                "'conversation', 1, 100, 40, 0.30)," ++
+                "(1700000002000, 'yw_sub1', 's_snap', 'yw_sub1', " ++
+                "'anthropic', 'claude-opus-4-7', " ++
+                "'conversation', 1, 200, 80, 0.45)",
+        );
+    }
+
+    // Seed persisted session DB + layered session settings.
+    const db_snap = try session_module.db_path(arena, root_a, "s_snap");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db_snap, "s_snap", 1_700_000_000_000);
+        defer writer.close();
+        try writer.db.exec("UPDATE meta SET title = 'Snapshot session' WHERE k = 0");
+        try append_test_item(&writer, "s_snap", 1_700_000_001_000, 1, "i1", "hello snapshot");
+        var refusal: store.Refusal = .{};
+        try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
+        try writer.db.exec(
+            "INSERT INTO agent_message (at, data, ctx_window) VALUES (1700000001000, " ++
+                "'{\"role\":\"assistant\",\"model\":\"anthropic/claude-opus-4-7\"," ++
+                "\"usage\":{\"input\":100,\"output\":40,\"cacheRead\":10,\"cacheWrite\":5," ++
+                "\"costAccounting\":{\"reported\":0.30,\"estimated\":0.0,\"known\":1," ++
+                "\"estimates\":0,\"unknown\":0}}}', 200000)",
+        );
+    }
+    const snap_dir = try paths.run_file(arena, .native, root_a, .session, "s_snap");
+    try write_test_file(
+        io,
+        try paths.join(arena, .native, &.{ snap_dir, paths.SETTINGS_FILE }),
+        "{\"model\":\"anthropic/claude-opus-4-7\",\"mode\":\"auto\",\"thinking\":\"high\"}",
+    );
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .state_root = state_root,
+        .settings_file = global_settings,
+        .projects = &.{.{ .id = "pa", .root = root_a }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [16384]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. Cold session/subscribe returns 1-shot settings and stats (with tree_cost).
+    const sub_reply = try send_request(
+        &client,
+        &line,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_snap\",\"snapshot\":\"auto\"}",
+    );
+    const sub = try codec.decode(protocol.SubscribeResult, arena, try result_of(sub_reply), null);
+    const snap = sub.snapshot orelse return error.MissingSnapshot;
+    try testing.expectEqualStrings("s_snap", snap.session.id);
+    try testing.expectEqualStrings("Snapshot session", snap.session.title);
+    const model_s = find_setting(snap.settings, "model") orelse return error.MissingModel;
+    try testing.expectEqualStrings("\"anthropic/claude-opus-4-7\"", model_s.value.json);
+    const mode_s = find_setting(snap.settings, "mode") orelse return error.MissingMode;
+    try testing.expectEqualStrings("\"auto\"", mode_s.value.json);
+    const thinking_s = find_setting(snap.settings, "thinking") orelse return error.MissingThinking;
+    try testing.expectEqualStrings("\"high\"", thinking_s.value.json);
+    const theme_s = find_setting(snap.settings, "theme") orelse return error.MissingTheme;
+    try testing.expectEqualStrings("\"targino\"", theme_s.value.json);
+
+    const stats = snap.stats orelse return error.MissingStats;
+    try testing.expectEqual(@as(i64, 155), stats.tokens);
+    try testing.expectEqual(@as(i64, 200_000), stats.context_window);
+    const tc = stats.tree_cost orelse return error.MissingTreeCost;
+    try testing.expectApproxEqAbs(@as(f64, 0.30), tc.main, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 0.45), tc.subagents, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 0.75), tc.total, 1e-6);
+    try testing.expectEqual(@as(i64, 0), tc.unknown);
+
+    // 2. Cold session/read also populates stats.tree_cost without starting a runner.
+    const read_reply = try send_request(
+        &client,
+        &line,
+        3,
+        "session/read",
+        "{\"session\":\"s_snap\"}",
+    );
+    const read = try codec.decode(
+        protocol.SessionReadResult,
+        arena,
+        try result_of(read_reply),
+        null,
+    );
+    const read_tc = read.stats.tree_cost orelse return error.MissingTreeCost;
+    try testing.expectApproxEqAbs(@as(f64, 0.30), read_tc.main, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 0.45), read_tc.subagents, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 0.75), read_tc.total, 1e-6);
+
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+}

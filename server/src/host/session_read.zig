@@ -5,6 +5,7 @@
 const std = @import("std");
 const host = @import("host.zig");
 const project_settings = @import("project_settings.zig");
+const work = @import("work.zig");
 const codec = @import("../wire/codec.zig");
 const protocol = @import("../wire/protocol.zig");
 const files = @import("../settings/files.zig");
@@ -14,11 +15,37 @@ const trust = @import("../settings/trust.zig");
 const session_module = @import("../session/session.zig");
 const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
+const prices = @import("../spend/prices.zig");
+const usage_summary = @import("../spend/usage_summary.zig");
 const MessageLog = @import("../runner/message_log.zig");
 const oracle_seed = @import("../runner/oracle_seed.zig");
 const claude_module = @import("../runner/claude.zig");
 
 const BACKEND_KEY = "backend";
+
+/// Essential session settings bundled in 1-shot `session/subscribe` snapshots so clients render
+/// model, mode, thinking level, sandbox, theme, and backend on frame 1 without extra RPCs.
+const SNAPSHOT_SETTING_KEYS = [_][]const u8{
+    "mode",
+    "thinking",
+    "tools_mode",
+    "sandbox",
+    "sandbox_net",
+    "sandbox_bash",
+    "codemode_stream",
+    "codemode_preferred",
+    "effort_escalate",
+    "review_risky",
+    "search",
+    "theme",
+    "backend",
+    "worker_bar_bottom",
+};
+
+pub const SnapshotExtras = struct {
+    settings: []const protocol.SettingValue = &.{},
+    stats: ?protocol.SessionStats = null,
+};
 
 pub fn serve_read(
     h: *host.Host,
@@ -79,10 +106,13 @@ fn session_settings_files(
     root: []const u8,
     session: []const u8,
 ) !files.Files {
-    var out = try project_settings.settings_files(h, root);
     const folder = try host.paths.run_file(arena, .native, root, .session, session);
-    out.session = try host.paths.join(arena, .native, &.{ folder, host.paths.SETTINGS_FILE });
-    return out;
+    return .{
+        .global = if (h.config.settings_file.len == 0) null else h.config.settings_file,
+        .shared = try host.paths.project_file(arena, .native, root, .shared_settings),
+        .local = try host.paths.project_file(arena, .native, root, .local_settings),
+        .session = try host.paths.join(arena, .native, &.{ folder, host.paths.SETTINGS_FILE }),
+    };
 }
 
 fn read_settings(
@@ -387,6 +417,175 @@ fn accounting_read(of: protocol.CostAccounting) protocol.CostAccounting {
     };
 }
 
+fn finite_non_negative(value: f64) f64 {
+    return if (std.math.isFinite(value) and value > 0) value else 0;
+}
+
+fn compute_tree_cost(
+    ymir: ?host.Host.YmirDb,
+    session_id: []const u8,
+    saved_usage: MessageLog.SavedUsage,
+    accounting: ?protocol.CostAccounting,
+) ?protocol.TreeCost {
+    const local_main = if (accounting) |acc|
+        finite_non_negative(acc.reported + acc.estimated)
+    else
+        0;
+    const raw_local_unknown = saved_usage.cost.unknown;
+    if (work.Side.of_id(session_id) != .oracle) {
+        if (ymir) |y| {
+            if (usage_summary.session_tree_cost(y.db, y.pricer, session_id)) |ledger| {
+                if (ledger.priced_calls > 0 or ledger.unknown_calls > 0) {
+                    const main_usd = @max(finite_non_negative(ledger.main_usd), local_main);
+                    const subagents_usd = finite_non_negative(ledger.subagents_usd);
+                    const ledger_unknown: i64 = @intCast(@min(
+                        ledger.unknown_calls,
+                        @as(u64, std.math.maxInt(i64)),
+                    ));
+                    return .{
+                        .main = main_usd,
+                        .subagents = subagents_usd,
+                        .total = main_usd + subagents_usd,
+                        .unknown = @max(ledger_unknown, raw_local_unknown),
+                    };
+                }
+            } else |err| {
+                std.log.warn("host: session_tree_cost failed: {t}", .{err});
+            }
+        }
+    }
+    const acc = accounting orelse return null;
+    return .{
+        .main = local_main,
+        .subagents = 0,
+        .total = local_main,
+        .unknown = acc.unknown,
+    };
+}
+
+fn build_stats(
+    h: *host.Host,
+    session: []const u8,
+    saved_usage: MessageLog.SavedUsage,
+    context_window: i64,
+) protocol.SessionStats {
+    const input = saved_usage.input;
+    const output = saved_usage.output;
+    const cache_read = saved_usage.cache_read;
+    const cache_write = saved_usage.cache_write;
+    var session_stats: protocol.SessionStats = .{
+        .tokens = input +| output +| cache_read +| cache_write,
+        .cost = saved_usage.cost.reported,
+        .context_tokens = null,
+        .context_window = context_window,
+        .input = input,
+        .output = output,
+        .cache_read = cache_read,
+        .cache_write = cache_write,
+    };
+    if (saved_usage.has_answers) {
+        session_stats.cost_accounting = accounting_read(.{
+            .reported = saved_usage.cost.reported,
+            .estimated = saved_usage.cost.estimated,
+            .known = saved_usage.cost.known,
+            .estimates = saved_usage.cost.estimates,
+            .unknown = saved_usage.cost.unknown,
+            .input_usd = 0,
+            .output_usd = 0,
+            .cache_read_usd = 0,
+            .cache_write_usd = 0,
+        });
+    }
+    session_stats.tree_cost = compute_tree_cost(
+        h.open_ymir_db(),
+        session,
+        saved_usage,
+        session_stats.cost_accounting,
+    );
+    return session_stats;
+}
+
+/// Reads essential session settings and stats (including `tree_cost`) for 1-shot
+/// `session/subscribe` snapshots without starting a runner.
+pub fn read_snapshot_extras(
+    h: *host.Host,
+    arena: std.mem.Allocator,
+    project_index: u32,
+    session: []const u8,
+) !SnapshotExtras {
+    const root = h.projects.items[project_index].root;
+    const db_path = try session_module.db_path(arena, root, session);
+    var refusal: store.Refusal = .{};
+    var db = try store.open_with_timeout(
+        .session,
+        db_path,
+        .read_only,
+        store.BUSY_TIMEOUT_MS,
+        &refusal,
+    );
+    defer db.close();
+
+    const backend = try read_backend(arena, db);
+    const oracle_report = try read_oracle_report(arena, db);
+    const last_answer = try read_last_answer(arena, db);
+    const saved_usage: MessageLog.SavedUsage = if (backend == .ymir)
+        MessageLog.restore_usage(h.gpa, db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{},
+        }
+    else
+        .{};
+
+    const file_paths = try session_settings_files(h, arena, root, session);
+    const resolved_trust = try session_trust(h, arena, root);
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths, resolved_trust.answer.tree());
+    const resolved = try resolve_model(
+        arena,
+        &loaded.stack,
+        h.config.worker_env,
+        last_answer,
+        backend,
+    );
+
+    var settings_list: std.ArrayList(protocol.SettingValue) = .empty;
+    if (resolved.model.len > 0) {
+        const values = try model_settings(
+            arena,
+            session,
+            root,
+            resolved,
+            &loaded,
+            resolved_trust,
+            oracle_report,
+        );
+        try settings_list.append(arena, .{
+            .key = "model",
+            .value = .{ .json = values.model },
+            .scope = .session,
+        });
+        try settings_list.append(arena, .{
+            .key = "x-ymir/state",
+            .value = .{ .json = values.state },
+            .scope = .session,
+        });
+    }
+    const merged_values = try layers.merge_all(arena, &loaded.stack);
+    for (merged_values) |value| {
+        if (!wanted(&SNAPSHOT_SETTING_KEYS, value.key)) continue;
+        const json_val = value.value orelse continue;
+        try settings_list.append(arena, .{
+            .key = value.key,
+            .value = .{ .json = json_val },
+            .scope = project_settings.setting_layer(value.from),
+        });
+    }
+
+    return .{
+        .settings = settings_list.items,
+        .stats = build_stats(h, session, saved_usage, resolved.context_window),
+    };
+}
+
 fn read_session(
     h: *host.Host,
     ref: host.Ref,
@@ -480,33 +679,7 @@ fn read_session(
         .lock = lock_state,
     };
 
-    const input = saved_usage.input;
-    const output = saved_usage.output;
-    const cache_read = saved_usage.cache_read;
-    const cache_write = saved_usage.cache_write;
-    var session_stats: protocol.SessionStats = .{
-        .tokens = input +| output +| cache_read +| cache_write,
-        .cost = saved_usage.cost.reported,
-        .context_tokens = null,
-        .context_window = resolved.context_window,
-        .input = input,
-        .output = output,
-        .cache_read = cache_read,
-        .cache_write = cache_write,
-    };
-    if (saved_usage.has_answers) {
-        session_stats.cost_accounting = accounting_read(.{
-            .reported = saved_usage.cost.reported,
-            .estimated = saved_usage.cost.estimated,
-            .known = saved_usage.cost.known,
-            .estimates = saved_usage.cost.estimates,
-            .unknown = saved_usage.cost.unknown,
-            .input_usd = 0,
-            .output_usd = 0,
-            .cache_read_usd = 0,
-            .cache_write_usd = 0,
-        });
-    }
+    const session_stats = build_stats(h, session, saved_usage, resolved.context_window);
 
     var writer: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&writer.writer, protocol.SessionReadResult{
