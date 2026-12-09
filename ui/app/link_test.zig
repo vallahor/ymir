@@ -7,6 +7,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const plugins_file = @import("settings_plugins.zig");
 
 const testing = std.testing;
@@ -3893,4 +3894,386 @@ test "link: finish_open dispatches secondary hydration asynchronously and comple
     try testing.expectEqual(@as(i64, 29), app.status.output);
     try testing.expectEqual(@as(i64, 128_000), app.status.context_window);
     try testing.expect(app.subagents.find("w_9") != null);
+}
+
+test "link: switching sessions preserves live subagents and seeds on return" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "subagent-switch",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe", .@"session/unsubscribe",
+        .@"model/list",        .@"subagents/list",
+    }) |method| client.served.insert(method);
+
+    var writer = peer.writer(testing.io, &.{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_a", .title = "Session A", .status = .idle },
+        .{ .id = "s_b", .title = "Session B", .status = .idle },
+    });
+
+    // Open s_a via sidebar (details == .background) with empty snapshot.subagents.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+    );
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try app.update_subagent(.{
+        .session = "sub_a1",
+        .state = "running",
+        .role = "subagent",
+        .name = "Alpha run",
+    });
+    try testing.expectEqual(@as(u32, 1), app.listed_subagent_count(0));
+
+    // Switch to s_b: s_a's live subagent is flushed into app.side.background and stays visible.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_b\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"models\":[]}}\n",
+    );
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_b");
+    try testing.expectEqual(@as(u32, 1), app.listed_subagent_count(0));
+    try testing.expect(app.side.background.has_live("s_a"));
+
+    // A live subagent.updated event for background session s_a updates its sidebar roster.
+    const bg_ev = try link.apply(&app, arena.allocator(), .{
+        .event = .{
+            .session = "s_a",
+            .seq = 2,
+            .type = .@"subagent.updated",
+            .data = .{ .object = try subagent_event_object(
+                arena.allocator(),
+                "sub_a2",
+                "sleeping",
+                "Beta run",
+            ) },
+        },
+    });
+    try testing.expectEqual(ymir_client.timeline.Change.applied, bg_ev);
+    try testing.expectEqual(@as(u32, 2), app.listed_subagent_count(0));
+
+    // Switch back to s_a with empty snapshot.subagents: cached live subagents show immediately
+    // before async subagents/list arrives, and finish_open still dispatches subagents/list.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":2,\"snapshot\":{" ++
+            "\"snapshot_seq\":2,\"session\":{\"id\":\"s_a\"," ++
+            "\"status\":\"idle\",\"last_seq\":2}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"models\":[]}}\n",
+    );
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try testing.expectEqual(@as(u32, 2), app.subagent_count());
+    try testing.expect(app.subagents.find("sub_a1") != null);
+    try testing.expect(app.subagents.find("sub_a2") != null);
+    try testing.expect(app.subagents_refresh_due);
+
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (client.catalog_wait_ms() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expect(client.has_async_tag(.subagents_list, "s_a"));
+
+    // Async subagents/list completes and updates cleanly.
+    const list_id = find_async_id(&client, .subagents_list, "s_a").?;
+    const reply = try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[" ++
+            "{{\"session\":\"sub_a1\",\"state\":\"done\",\"name\":\"Alpha run\"}}," ++
+            "{{\"session\":\"sub_a2\",\"state\":\"running\",\"name\":\"Beta run\"}}]}}}}\n",
+        .{list_id},
+    );
+    try writer.interface.writeAll(reply);
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (!client.has_async_tag(.subagents_list, "s_a")) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const a1 = app.subagents.find("sub_a1").?;
+    const a2 = app.subagents.find("sub_a2").?;
+    try testing.expectEqual(subagent_tabs.State.done, app.subagents.states[@backingInt(a1)]);
+    try testing.expectEqual(subagent_tabs.State.running, app.subagents.states[@backingInt(a2)]);
+}
+
+test "link: parked session applies subagent.updated and stays subscribed past RELEASE_KEEP" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "subagent-parked",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe", .@"session/unsubscribe",
+    }) |method| client.served.insert(method);
+
+    var writer = peer.writer(testing.io, &.{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    const keep = @import("session_views.zig").RELEASE_KEEP;
+    var next_id: u64 = 1;
+    // Open s_0 with a live subagent (no watched queue yet): has_live must retain subscription.
+    try writer.interface.writeAll(try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":1,\"snapshot\":{{" ++
+            "\"snapshot_seq\":1,\"session\":{{\"id\":\"s_0\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}}}}}\n",
+        .{next_id},
+    ));
+    next_id += 1;
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_0");
+    try app.update_subagent(.{
+        .session = "sub_keep",
+        .state = "running",
+        .role = "subagent",
+        .name = "Long run",
+    });
+
+    // Switch across keep + 1 other sessions: s_0 moves past RELEASE_KEEP at i == keep without
+    // unsubscribing, while s_1 (no live subagents) unsubscribes at i == keep + 1.
+    for (1..keep + 2) |i| {
+        const sid = try std.fmt.allocPrint(arena.allocator(), "s_{d}", .{i});
+        try writer.interface.writeAll(try std.fmt.allocPrint(
+            arena.allocator(),
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":1,\"snapshot\":{{" ++
+                "\"snapshot_seq\":1,\"session\":{{\"id\":\"{s}\"," ++
+                "\"status\":\"idle\",\"last_seq\":1}}}}}}}}\n",
+            .{ next_id, sid },
+        ));
+        next_id += 1;
+        if (i == keep + 1) {
+            try writer.interface.writeAll(try std.fmt.allocPrint(
+                arena.allocator(),
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}\n",
+                .{next_id},
+            ));
+            next_id += 1;
+        }
+        try link.open_sidebar(&app, &client, arena.allocator(), sid);
+    }
+    try testing.expect(client.delivered_seq("s_0") != null);
+    try testing.expect(client.delivered_seq("s_1") == null);
+    try testing.expect(app.side.background.has_live("s_0"));
+
+    // Mark s_0's queue as watching so events route through apply_parked.
+    _ = try app.queues.get(gpa, "s_0");
+    if (app.queues.slot_for("s_0")) |slot| {
+        slot.watching = true;
+        slot.last_seq = 1;
+    }
+
+    // Parked session s_0 receives subagent.updated and updates its background row.
+    const parked_ev = try link.apply(&app, arena.allocator(), .{
+        .event = .{
+            .session = "s_0",
+            .seq = 2,
+            .type = .@"subagent.updated",
+            .data = .{ .object = try subagent_event_object(
+                arena.allocator(),
+                "sub_keep",
+                "sleeping",
+                "Long run",
+            ) },
+        },
+    });
+    try testing.expectEqual(ymir_client.timeline.Change.applied, parked_ev);
+    try testing.expectEqual(
+        subagent_tabs.State.sleeping,
+        app.side.background.find_state("s_0", "sub_keep").?,
+    );
+}
+
+test "link: partial fetch_rosters preserves cached live subagents across project switches" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "One", .status = .idle },
+        .{ .id = "s_2", .title = "Two", .status = .idle },
+    });
+    try app.side.background.append("s_1", &.{.{
+        .session = "sub_1",
+        .state = "running",
+        .name = "Active one",
+    }}, &.{});
+    try app.side.background.append("s_2", &.{.{
+        .session = "sub_2",
+        .state = "sleeping",
+        .name = "Sleeping two",
+    }}, &.{});
+
+    // Install a partial page where s_1 was received with updated rows, but s_2 failed (!received).
+    var page: link.SessionPage = .{
+        .sessions = &.{
+            .{ .id = "s_1", .title = "One", .status = .idle },
+            .{ .id = "s_2", .title = "Two", .status = .idle },
+        },
+        .partial = true,
+    };
+    page.rosters[0] = &.{.{
+        .session = "sub_1",
+        .state = "running",
+        .name = "Active one",
+    }};
+    page.received[0] = true;
+    page.received[1] = false;
+
+    try link.install_sessions(&app, &page);
+    try testing.expectEqual(
+        subagent_tabs.State.running,
+        app.side.background.find_state("s_1", "sub_1").?,
+    );
+    try testing.expectEqual(
+        subagent_tabs.State.sleeping,
+        app.side.background.find_state("s_2", "sub_2").?,
+    );
+}
+
+test "link: async subagents/list updates background roster and stale empty keeps live" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "subagent-async-away",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe", .@"session/unsubscribe",
+        .@"model/list",        .@"subagents/list",
+    }) |method| client.served.insert(method);
+
+    var writer = peer.writer(testing.io, &.{});
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_a", .title = "A", .status = .idle },
+        .{ .id = "s_b", .title = "B", .status = .idle },
+    });
+
+    // Open s_a and let finish_open start async subagents/list for s_a.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+    );
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (client.catalog_wait_ms() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    const list_a_id = find_async_id(&client, .subagents_list, "s_a").?;
+
+    // Switch to s_b while s_a's subagents/list is still in flight.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_b\"," ++
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"models\":[]}}\n",
+    );
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_b");
+
+    // s_a's async subagents/list reply arrives after switching away -> updates background roster.
+    try writer.interface.writeAll(try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[" ++
+            "{{\"session\":\"sub_late\",\"state\":\"running\",\"name\":\"Late arrival\"}}]}}}}\n",
+        .{list_a_id},
+    ));
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (!client.has_async_tag(.subagents_list, "s_a")) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expectEqual(
+        subagent_tabs.State.running,
+        app.side.background.find_state("s_a", "sub_late").?,
+    );
+
+    // Now finish_open on s_b starts subagents/list for s_b; a live subagent.updated arrives
+    // while in flight, then a stale empty subagents/list arrives -> live subagent must survive.
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (client.catalog_wait_ms() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    const list_b_id = find_async_id(&client, .subagents_list, "s_b").?;
+    try app.update_subagent(.{
+        .session = "sub_b_live",
+        .state = "running",
+        .name = "Fresh run",
+    });
+    try writer.interface.writeAll(try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[]}}}}\n",
+        .{list_b_id},
+    ));
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+        if (!client.has_async_tag(.subagents_list, "s_b")) break;
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(app.subagents.find("sub_b_live") != null);
+}
+
+fn subagent_event_object(
+    allocator: std.mem.Allocator,
+    session: []const u8,
+    state: []const u8,
+    name: []const u8,
+) !std.json.ObjectMap {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(allocator, "session", .{ .string = session });
+    try obj.put(allocator, "state", .{ .string = state });
+    try obj.put(allocator, "name", .{ .string = name });
+    return obj;
+}
+
+fn find_async_id(
+    client: *const Client,
+    kind: ymir_client.client.AsyncKind,
+    tag: []const u8,
+) ?i64 {
+    for (client.async_slots) |slot| {
+        if (!slot.active or slot.kind != kind) continue;
+        if (std.mem.eql(u8, slot.tag_buf[0..slot.tag_len], tag)) return slot.id;
+    }
+    return null;
 }

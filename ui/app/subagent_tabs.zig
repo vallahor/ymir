@@ -374,6 +374,96 @@ pub const BackgroundMeta = struct {
     of: InlineText(ID_MAX) = .{},
     parent_id: InlineText(ID_MAX) = .{},
     task: InlineText(DESCRIPTION_BYTES_MAX) = .{},
+
+    pub fn from_wire(entry: wire.SubagentInfo) BackgroundMeta {
+        var bg_meta: BackgroundMeta = .{
+            .role = subagent_activity.SubagentRole.parse(entry.role),
+            .needs_you = entry.needs_you,
+            .paused = entry.paused,
+            .diff_add = @intCast(
+                std.math.clamp(entry.diff_add, std.math.minInt(i32), std.math.maxInt(i32)),
+            ),
+            .diff_del = @intCast(
+                std.math.clamp(entry.diff_del, std.math.minInt(i32), std.math.maxInt(i32)),
+            ),
+            .diff_files = @intCast(
+                std.math.clamp(entry.diff_files, std.math.minInt(i32), std.math.maxInt(i32)),
+            ),
+            .diff_ready = entry.diff_ready,
+            .started_ms = entry.started_ms,
+            .ended_ms = entry.ended_ms,
+            .depth = @intCast(@min(@max(entry.depth, 0), 255)),
+        };
+        // A reviewer role, agent, or legacy untyped `of` link maps to review specialty.
+        const role_review = subagent_activity.SubagentSpecialty.parse(entry.role) == .review;
+        const agent_review = subagent_activity.SubagentSpecialty.parse(entry.agent) == .review;
+        const implicit_review = entry.of.len > 0 and bg_meta.role == .unknown and
+            entry.agent.len == 0;
+        if (role_review or agent_review or implicit_review) {
+            if (bg_meta.role == .unknown) bg_meta.role = .subagent;
+            bg_meta.specialty = .review;
+        }
+        if (entry.agent.len > 0) bg_meta.agent.set(entry.agent);
+        if (entry.model.len > 0) bg_meta.model.set(entry.model);
+        if (entry.effort) |effort| bg_meta.thinking.set(@tagName(effort));
+        if (entry.name.len > 0) bg_meta.name.set(entry.name);
+        if (entry.of.len > 0) bg_meta.of.set(entry.of);
+        if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);
+        if (entry.task.len > 0) bg_meta.task.set(entry.task);
+        return bg_meta;
+    }
+
+    pub fn from_tabs(meta: Meta, identity: Identity) BackgroundMeta {
+        var bg_meta: BackgroundMeta = .{
+            .role = meta.role,
+            .specialty = meta.specialty,
+            .agent = meta.agent,
+            .model = meta.model,
+            .thinking = meta.thinking,
+            .needs_you = meta.needs_you,
+            .paused = meta.paused,
+            .diff_add = meta.diff_add,
+            .diff_del = meta.diff_del,
+            .diff_files = meta.diff_files,
+            .diff_ready = meta.diff_ready,
+            .started_ms = meta.started_ms,
+            .ended_ms = meta.ended_ms,
+            .depth = meta.depth,
+            .of = meta.of,
+            .parent_id = meta.parent_id,
+        };
+        if (identity.name_len) |len| {
+            if (len > 0) bg_meta.name.set(identity.name[0..len]);
+        }
+        if (bg_meta.name.len == 0 and identity.display_len > 0) {
+            bg_meta.name.set(identity.display[0..identity.display_len]);
+        }
+        if (meta.task.len > 0) bg_meta.task.set(meta.task.get());
+        return bg_meta;
+    }
+
+    pub fn to_meta(self: BackgroundMeta) Meta {
+        var meta: Meta = .{
+            .role = self.role,
+            .specialty = self.specialty,
+            .agent = self.agent,
+            .model = self.model,
+            .thinking = self.thinking,
+            .needs_you = self.needs_you,
+            .paused = self.paused,
+            .diff_add = self.diff_add,
+            .diff_del = self.diff_del,
+            .diff_files = self.diff_files,
+            .diff_ready = self.diff_ready,
+            .started_ms = self.started_ms,
+            .ended_ms = self.ended_ms,
+            .depth = self.depth,
+            .of = self.of,
+            .parent_id = self.parent_id,
+        };
+        if (self.task.len > 0) meta.task.set(self.task.get());
+        return meta;
+    }
 };
 
 const Identity = struct {
@@ -523,6 +613,15 @@ pub const Dismissals = struct {
             tabs.meta[index].ended_ms,
             tabs.meta[index].cleanup != .none,
         );
+        if (phase.* != .reopen) return;
+        list.entries.swapRemove(i);
+    }
+
+    pub fn update_row(list: *Dismissals, row: wire.SubagentInfo) void {
+        const i = list.find(row.session) orelse return;
+        const state = std.meta.stringToEnum(State, row.state) orelse return;
+        const phase = &list.entries.items(.phase)[i];
+        observe(phase, state, row.ended_ms, parse_cleanup_phase(row.phase) != .none);
         if (phase.* != .reopen) return;
         list.entries.swapRemove(i);
     }
@@ -826,6 +925,22 @@ pub const Background = struct {
         return self.ranges[index];
     }
 
+    pub fn has_live(self: *const Background, owner: []const u8) bool {
+        const rows = self.range(owner);
+        for (rows.start..rows.start + rows.count) |idx| {
+            if (self.states[idx].is_live()) return true;
+        }
+        return false;
+    }
+
+    pub fn find_state(self: *const Background, owner: []const u8, id: []const u8) ?State {
+        const rows = self.range(owner);
+        for (rows.start..rows.start + rows.count) |idx| {
+            if (std.mem.eql(u8, self.ids[idx].get(), id)) return self.states[idx];
+        }
+        return null;
+    }
+
     pub fn dependent_waits(
         self: *const Background,
         rows: Range,
@@ -983,35 +1098,7 @@ pub const Background = struct {
                 return error.InvalidSubagent;
             self.ids[self.count] = try RunId.from(entry.session);
             self.states[self.count] = state;
-            var bg_meta: BackgroundMeta = .{
-                .role = subagent_activity.SubagentRole.parse(entry.role),
-                .needs_you = entry.needs_you,
-                .paused = entry.paused,
-                .diff_add = @intCast(std.math.clamp(entry.diff_add, std.math.minInt(i32), std.math.maxInt(i32))),
-                .diff_del = @intCast(std.math.clamp(entry.diff_del, std.math.minInt(i32), std.math.maxInt(i32))),
-                .diff_files = @intCast(std.math.clamp(entry.diff_files, std.math.minInt(i32), std.math.maxInt(i32))),
-                .diff_ready = entry.diff_ready,
-                .started_ms = entry.started_ms,
-                .ended_ms = entry.ended_ms,
-                .depth = @intCast(@min(@max(entry.depth, 0), 255)),
-            };
-            // A reviewer role, agent, or legacy untyped `of` link maps to review specialty.
-            const role_review = subagent_activity.SubagentSpecialty.parse(entry.role) == .review;
-            const agent_review = subagent_activity.SubagentSpecialty.parse(entry.agent) == .review;
-            const implicit_review = entry.of.len > 0 and bg_meta.role == .unknown and
-                entry.agent.len == 0;
-            if (role_review or agent_review or implicit_review) {
-                if (bg_meta.role == .unknown) bg_meta.role = .subagent;
-                bg_meta.specialty = .review;
-            }
-            if (entry.agent.len > 0) bg_meta.agent.set(entry.agent);
-            if (entry.model.len > 0) bg_meta.model.set(entry.model);
-            if (entry.effort) |effort| bg_meta.thinking.set(@tagName(effort));
-            if (entry.name.len > 0) bg_meta.name.set(entry.name);
-            if (entry.of.len > 0) bg_meta.of.set(entry.of);
-            if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);
-            if (entry.task.len > 0) bg_meta.task.set(entry.task);
-            self.meta[self.count] = bg_meta;
+            self.meta[self.count] = BackgroundMeta.from_wire(entry);
             self.count += 1;
         }
         self.owners[self.owner_count] = owner_id;
@@ -1022,6 +1109,225 @@ pub const Background = struct {
         };
         self.counts[self.owner_count] = .{ .more = cut.more(), .need_you = need_you_count };
         self.owner_count += 1;
+    }
+
+    fn ensure_owner(self: *Background, owner: []const u8) Error!u32 {
+        if (self.owner_index(owner)) |existing| return existing;
+        if (self.owner_count == OWNERS_MAX) return error.TooManySubagents;
+        const owner_id = try RunId.from(owner);
+        const idx = self.owner_count;
+        self.owners[idx] = owner_id;
+        self.ranges[idx] = .{ .start = self.count, .count = 0 };
+        self.need_you_ranges[idx] = .{ .start = self.need_you_kept, .count = 0 };
+        self.counts[idx] = .{};
+        self.owner_count += 1;
+        return idx;
+    }
+
+    fn remove_row(self: *Background, owner_idx: u32, row_idx: u32) void {
+        const tail = self.count - (row_idx + 1);
+        @memmove(self.ids[row_idx..][0..tail], self.ids[row_idx + 1 .. self.count]);
+        @memmove(self.states[row_idx..][0..tail], self.states[row_idx + 1 .. self.count]);
+        @memmove(self.meta[row_idx..][0..tail], self.meta[row_idx + 1 .. self.count]);
+        self.count -= 1;
+        self.ranges[owner_idx].count -= 1;
+        for (0..self.owner_count) |o| {
+            if (o != owner_idx and self.ranges[o].start > row_idx) {
+                self.ranges[o].start -= 1;
+            }
+        }
+    }
+
+    /// Stashes the active owner's `Tabs` into `Background` without losing live rows, metadata,
+    /// need-you entries, or overflow counts.
+    pub fn stash(
+        self: *Background,
+        owner: []const u8,
+        tabs: *const Tabs,
+        dismissed: *const Dismissals,
+    ) Error!void {
+        self.remove(owner);
+        if (tabs.count == 0 and tabs.need_you_kept == 0 and
+            tabs.counts.more == 0 and tabs.counts.need_you == 0)
+        {
+            return;
+        }
+        if (self.owner_count == OWNERS_MAX) return error.TooManySubagents;
+        const owner_id = try RunId.from(owner);
+        const start = self.count;
+        const need_you_start = self.need_you_kept;
+        errdefer {
+            self.count = start;
+            self.need_you_kept = need_you_start;
+        }
+        var waits: [SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
+        tabs.dependent_waits(dismissed, &waits);
+
+        var extra_more: u32 = 0;
+        const passes = [_]enum { live, held, ended }{ .live, .held, .ended };
+        for (passes) |pass| {
+            for (0..tabs.count) |i_usize| {
+                const i: u32 = @intCast(i_usize);
+                const state = tabs.states[i];
+                const id = tabs.session_id(i);
+                const bucket: @TypeOf(pass) = if (state.is_live())
+                    .live
+                else if (waits[i] != .none)
+                    .held
+                else if (dismissed.hidden(id))
+                    continue
+                else
+                    .ended;
+                if (bucket != pass) continue;
+                if (self.count == SUBAGENTS_MAX) {
+                    extra_more += 1;
+                    continue;
+                }
+                self.ids[self.count] = try RunId.from(id);
+                self.states[self.count] = state;
+                self.meta[self.count] = BackgroundMeta.from_tabs(
+                    tabs.meta[i],
+                    tabs.identities[i],
+                );
+                self.count += 1;
+            }
+        }
+        for (tabs.need_you[0..tabs.need_you_kept]) |item| {
+            if (self.need_you_kept >= SUBAGENTS_MAX) break;
+            self.need_you[self.need_you_kept] = item;
+            self.need_you_kept += 1;
+        }
+        const total_more = tabs.counts.more + extra_more;
+        if (self.count == start and self.need_you_kept == need_you_start and
+            total_more == 0 and tabs.counts.need_you == 0)
+        {
+            return;
+        }
+        self.owners[self.owner_count] = owner_id;
+        self.ranges[self.owner_count] = .{ .start = start, .count = self.count - start };
+        self.need_you_ranges[self.owner_count] = .{
+            .start = need_you_start,
+            .count = self.need_you_kept - need_you_start,
+        };
+        self.counts[self.owner_count] = .{
+            .more = total_more,
+            .need_you = tabs.counts.need_you,
+        };
+        self.owner_count += 1;
+    }
+
+    /// Upserts one `subagent.updated` payload into `owner`'s background roster.
+    pub fn upsert(
+        self: *Background,
+        owner: []const u8,
+        data: wire.SubagentInfo,
+        dismissed: *const Dismissals,
+    ) Error!void {
+        const state = std.meta.stringToEnum(State, data.state) orelse return error.InvalidSubagent;
+        const run_id = try RunId.from(data.session);
+        if (counts_as_need_you(data)) {
+            const owner_idx = try self.ensure_owner(owner);
+            const rows = self.ranges[owner_idx];
+            for (rows.start..rows.start + rows.count) |idx| {
+                if (std.mem.eql(u8, self.ids[idx].get(), data.session)) {
+                    self.remove_row(owner_idx, @intCast(idx));
+                    break;
+                }
+            }
+            const kept = self.need_you_ranges[owner_idx];
+            var item = try NeedYou.from_wire(data);
+            for (kept.start..kept.start + kept.count) |idx| {
+                if (!std.mem.eql(u8, self.need_you[idx].id.get(), data.session)) continue;
+                if (item.display.len == 0 and self.need_you[idx].display.len > 0) {
+                    item.display = self.need_you[idx].display;
+                }
+                if (item.name.len == 0 and self.need_you[idx].name.len > 0) {
+                    item.name = self.need_you[idx].name;
+                }
+                self.need_you[idx] = item;
+                return;
+            }
+            self.counts[owner_idx].need_you += 1;
+            if (self.need_you_kept < SUBAGENTS_MAX) {
+                const insert_at = kept.start + kept.count;
+                const tail = self.need_you_kept - insert_at;
+                @memmove(
+                    self.need_you[insert_at + 1 ..][0..tail],
+                    self.need_you[insert_at..self.need_you_kept],
+                );
+                self.need_you[insert_at] = item;
+                self.need_you_kept += 1;
+                self.need_you_ranges[owner_idx].count += 1;
+                for (0..self.owner_count) |o| {
+                    if (o != owner_idx and self.need_you_ranges[o].start >= insert_at) {
+                        self.need_you_ranges[o].start += 1;
+                    }
+                }
+            }
+            return;
+        }
+
+        self.remove_need_you(data.session);
+        if (self.owner_index(owner)) |owner_idx| {
+            const rows = self.ranges[owner_idx];
+            for (rows.start..rows.start + rows.count) |idx| {
+                if (!std.mem.eql(u8, self.ids[idx].get(), data.session)) continue;
+                self.states[idx] = state;
+                var bg_meta = BackgroundMeta.from_wire(data);
+                if (bg_meta.task.len == 0 and self.meta[idx].task.len > 0) {
+                    bg_meta.task = self.meta[idx].task;
+                }
+                if (bg_meta.name.len == 0 and self.meta[idx].name.len > 0) {
+                    bg_meta.name = self.meta[idx].name;
+                }
+                self.meta[idx] = bg_meta;
+                return;
+            }
+            if (!state.is_live() and dismissed.hidden(data.session)) return;
+            if (self.count == SUBAGENTS_MAX) {
+                if (state.is_live()) {
+                    var waits: [SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
+                    self.dependent_waits(rows, dismissed, &waits);
+                    for (0..rows.count) |offset| {
+                        const idx = rows.start + @as(u32, @intCast(offset));
+                        if (self.states[idx].is_live() or waits[offset] != .none) continue;
+                        self.ids[idx] = run_id;
+                        self.states[idx] = state;
+                        self.meta[idx] = BackgroundMeta.from_wire(data);
+                        self.counts[owner_idx].more += 1;
+                        return;
+                    }
+                }
+                self.counts[owner_idx].more += 1;
+                return error.TooManySubagents;
+            }
+            const insert_at = rows.start + rows.count;
+            const tail = self.count - insert_at;
+            @memmove(self.ids[insert_at + 1 ..][0..tail], self.ids[insert_at..self.count]);
+            @memmove(self.states[insert_at + 1 ..][0..tail], self.states[insert_at..self.count]);
+            @memmove(self.meta[insert_at + 1 ..][0..tail], self.meta[insert_at..self.count]);
+            self.ids[insert_at] = run_id;
+            self.states[insert_at] = state;
+            self.meta[insert_at] = BackgroundMeta.from_wire(data);
+            self.count += 1;
+            self.ranges[owner_idx].count += 1;
+            for (0..self.owner_count) |o| {
+                if (o != owner_idx and self.ranges[o].start >= insert_at) {
+                    self.ranges[o].start += 1;
+                }
+            }
+            return;
+        }
+
+        if (!state.is_live() and dismissed.hidden(data.session)) return;
+        if (self.count == SUBAGENTS_MAX) return error.TooManySubagents;
+        const owner_idx = try self.ensure_owner(owner);
+        const insert_at = self.count;
+        self.ids[insert_at] = run_id;
+        self.states[insert_at] = state;
+        self.meta[insert_at] = BackgroundMeta.from_wire(data);
+        self.ranges[owner_idx] = .{ .start = insert_at, .count = 1 };
+        self.count += 1;
     }
 };
 
@@ -1070,6 +1376,53 @@ pub const Tabs = struct {
     pub fn session_id(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
         return self.ids[index][0..self.lengths[index]];
+    }
+
+    pub fn has_live(self: *const Tabs) bool {
+        if (self.past_kept > 0) return true;
+        for (0..self.count) |i| {
+            if (self.states[i].is_live()) return true;
+        }
+        return false;
+    }
+
+    /// Seeds `Tabs` from cached `Background` rows for `owner` while an async refresh runs.
+    pub fn seed_from_background(
+        self: *Tabs,
+        background: *const Background,
+        owner: []const u8,
+    ) void {
+        self.* = .{};
+        const rows = background.range(owner);
+        const n = @min(rows.count, SUBAGENTS_MAX);
+        for (0..n) |offset| {
+            const src = rows.start + @as(u32, @intCast(offset));
+            const i: u16 = @intCast(offset);
+            const id = background.ids[src].get();
+            @memcpy(self.ids[i][0..id.len], id);
+            self.lengths[i] = @intCast(id.len);
+            self.view_keys[i] = std.hash.Wyhash.hash(0, id);
+            self.states[i] = background.states[src];
+            self.cleanup_at[i] = null;
+            self.cleanup_plan[i] = false;
+            self.identities[i] = .{};
+            self.meta[i] = background.meta[src].to_meta();
+            self.plan_lengths[i] = 0;
+            self.plans[i] = 0;
+            self.plan_steps[i] = 0;
+            self.own_plans[i] = 0;
+            self.plan_picks[i] = 0;
+            self.plan_popups[i] = false;
+            self.count += 1;
+            if (background.meta[src].name.len > 0) {
+                self.set_name(@fromBackingInt(i), background.meta[src].name.get());
+            }
+        }
+        const need_you = background.need_you_of(owner);
+        const ny_n = @min(need_you.len, SUBAGENTS_MAX);
+        for (0..ny_n) |idx| self.need_you[idx] = need_you[idx];
+        self.need_you_kept = @intCast(ny_n);
+        self.counts = background.counts_of(owner);
     }
 
     pub fn index_at(self: *const Tabs, tab: u32) u32 {
