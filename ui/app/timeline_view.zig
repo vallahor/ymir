@@ -157,6 +157,8 @@ const OUTPUT_COPY_START: u32 = std.math.maxInt(u32);
 const OUTPUT_SCROLL_START: u32 = std.math.maxInt(u32);
 /// The output boxes of one frame that the wheel can scroll.
 const OUTPUT_BOXES_MAX = 32;
+/// Drawn `.work` and `.turn_fold` headers of one frame kept for direct hit-testing.
+const FOLD_TARGETS_MAX = 64;
 /// The wrapped lines of one table cell that show; a row is as tall as its tallest cell.
 const TABLE_CELL_LINES_MAX = 64;
 
@@ -187,6 +189,11 @@ const OutputBox = struct {
     row: u32,
     // A Script's last nested call owns the cached lines for the Script output.
     cache_row: u32,
+};
+const FoldTarget = struct {
+    id: ymui.Id,
+    row: u32,
+    kind: enum(u8) { work, turn_fold },
 };
 const OUTPUT_TRACK_INSET: f32 = 4;
 
@@ -722,6 +729,10 @@ pub const View = struct {
     /// The output boxes of the last frame that scroll: a wheel over one moves its lines.
     output_boxes: [OUTPUT_BOXES_MAX]OutputBox = undefined,
     output_box_count: u8 = 0,
+    /// Drawn fold headers (`.work` and `.turn_fold`) of the last frame, hit-tested directly.
+    fold_targets: [FOLD_TARGETS_MAX]FoldTarget = undefined,
+    fold_target_count: u8 = 0,
+    fold_targets_overflow: bool = false,
     output_wheel_remainder: f32 = 0,
     output_thumb_grab: f32 = 0,
     grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
@@ -1273,6 +1284,8 @@ pub const View = struct {
         view.code_scrolls.clearRetainingCapacity();
         view.output_scrolls.clearRetainingCapacity();
         view.output_box_count = 0;
+        view.fold_target_count = 0;
+        view.fold_targets_overflow = false;
         view.cite_len = 0;
         view.cite_action = .cite;
         view.open = .empty;
@@ -1368,6 +1381,8 @@ pub const View = struct {
         view.goto_target = null;
         view.rail_go = null;
         view.output_box_count = 0;
+        view.fold_target_count = 0;
+        view.fold_targets_overflow = false;
         view.selection.reset();
         view.tool_outs_reset = true;
         view.rich_reset = true;
@@ -1410,6 +1425,8 @@ pub const View = struct {
     fn forget(view: *View) void {
         view.last_list = .none;
         view.last_outer = .none;
+        view.fold_target_count = 0;
+        view.fold_targets_overflow = false;
         view.pixel_first = 0;
         view.pixel_offset = 0;
         view.rich_count = 0;
@@ -5098,9 +5115,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
     view.scroll_outputs(ctx);
     // Fold against the layout the user pressed, before computing the visible range.
-    if (view.last_list != .none and view.starts_valid == view.rows.items.len) {
+    if (view.last_list != .none) {
         if (ctx.target_of(view.last_list)) |target| {
-            list_press(view, ctx, timeline, target, view.last_first, .groups);
+            fold_press(view, ctx, target);
+            if (view.fold_targets_overflow and view.starts_valid == view.rows.items.len) {
+                list_press(view, ctx, timeline, target, view.last_first, .groups);
+            }
         }
     }
     // Anchor the row at the top of the viewport across width changes when scrolled away.
@@ -5186,6 +5206,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var count = message_count + @intFromBool(running);
     if (count == 0) {
         view.has_vbar = false;
+        view.fold_target_count = 0;
+        view.fold_targets_overflow = false;
         const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
             .w(.grow).h(.{ .fixed = height }).flex_col());
         // A session whose rows draw no line (an open request: its card shows it) has started.
@@ -5738,6 +5760,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
+    view.fold_target_count = 0;
+    view.fold_targets_overflow = false;
     var index = window.first;
     while (index < end) : (index += 1) {
         const line = view.line_at(index);
@@ -5948,6 +5972,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 else => {},
             }
             const row_tree = try row_open.begin_and_close(ctx, row_box);
+            if (line.kind == .work or line.kind == .turn_fold) {
+                if (view.fold_target_count < FOLD_TARGETS_MAX) {
+                    view.fold_targets[view.fold_target_count] = .{
+                        .id = row_id,
+                        .row = line.row,
+                        .kind = if (line.kind == .turn_fold) .turn_fold else .work,
+                    };
+                    view.fold_target_count += 1;
+                } else {
+                    view.fold_targets_overflow = true;
+                }
+            }
             const row_hot = if (!cells and (line.kind == .tool or line.kind == .turn_fold)) hot: {
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
@@ -6369,6 +6405,41 @@ test "timeline unseen: the divider counts each edited file once" {
         "New since last view — 1 turn · 1 file changed · 1 failed",
         format_timeline_unseen(&buf, &timeline, 0, 0),
     );
+}
+
+/// Left presses on drawn `.work` and `.turn_fold` rows (in the last layout) toggle them directly
+/// against their laid-out boxes, avoiding band-sum drift from quotes, cards, or truncated bubbles.
+fn fold_press(view: *View, ctx: *Context, list_target: ymui.context.Target) void {
+    const targets = view.fold_targets[0..view.fold_target_count];
+    if (targets.len == 0) return;
+    for (ctx.frame_events()) |*event| {
+        const mouse = switch (event.data) {
+            .mouse => |mouse| mouse,
+            else => continue,
+        };
+        if (mouse.button != .left or mouse.action != .press) continue;
+        if (ctx.match(event, list_target, @src()) != .yes) continue;
+        for (targets) |entry| {
+            const row_target = ctx.target_of(entry.id) orelse continue;
+            if (ctx.match(event, row_target, @src()) != .yes) continue;
+            const valid = switch (entry.kind) {
+                .turn_fold => entry.row < view.folds.items.len and
+                    view.folds.items[entry.row].head,
+                .work => entry.row < view.rows.items.len and
+                    view.rows.items[entry.row].group.get() == entry.row,
+            };
+            if (!valid) continue;
+            ctx.handle(event, @src());
+            const was_following = ctx.metrics.unit == .pixel and view.cursor == null;
+            switch (entry.kind) {
+                .turn_fold => view.toggle_turn_fold(entry.row),
+                .work => view.toggle_group(entry.row),
+            }
+            if (was_following) view.cursor = null;
+            ctx.refresh(@src());
+            break;
+        }
+    }
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
