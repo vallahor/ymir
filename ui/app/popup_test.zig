@@ -2276,6 +2276,10 @@ test "status_more: Usage pill opens popover, toggles Session/Project and opens S
         .rows = &session_rows,
     });
     try screen.settle();
+    const ready_bar = ctx.box_of(screen.app.status.more.card).?;
+    const ready_popover = ctx.box_of(screen.app.status.more.list).?;
+    try testing.expect(ready_popover.y >= 0);
+    try testing.expect(ready_popover.y + ready_popover.height <= ready_bar.y + 1);
     const rec_session = screen.t.recorded();
     try testing.expect(std.mem.find(u8, rec_session, "$1.00") != null);
     try testing.expect(std.mem.find(u8, rec_session, "Reported $0.40") != null);
@@ -2302,6 +2306,10 @@ test "status_more: Usage pill opens popover, toggles Session/Project and opens S
         .cost = .{ .total = 3.50, .provider_reported_usd = 1.50, .estimated_usd = 2.00 },
     });
     try screen.settle();
+    const proj_bar = ctx.box_of(screen.app.status.more.card).?;
+    const proj_popover = ctx.box_of(screen.app.status.more.list).?;
+    try testing.expect(proj_popover.y >= 0);
+    try testing.expect(proj_popover.y + proj_popover.height <= proj_bar.y + 1);
     const rec_project = screen.t.recorded();
     try testing.expect(std.mem.find(u8, rec_project, "$3.50") != null);
     try testing.expect(std.mem.find(u8, rec_project, "5 sessions") != null);
