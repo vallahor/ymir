@@ -183,76 +183,79 @@ ies, lessons, settings): query{from=\"runs\", where={state=\"failed\"}, select={
 tle\",\"error\"}, limit=5}; generic SQLite: db=\"path.db\"|\"project\"|\"planner\"|\"session\", 
 with={...}. Repo/AST (files, symbols, calls, strings, comments, imports, refs, headings, code_bl
 ocks, links, pairs, ast): query{from=\"calls\", path=\"src\", where={callee=\"send\"}} or from=\
-"ast\", lang=\"zig\", match=\"(...)\". Page/refine via continue=r.qid or from=r.qid; contract(\"
-query\"): full spec.\n\nExamples:\nEdit and check: local p=\"src/a.c\"; claim{paths={p}}; tools.
-edit{path=p,edits={{oldText=\"a = 1\",newText=\"a = 2\"},{oldText=\"a = 2\",newText=\"a = 3\"}}}
-; local ok,report=check{paths={p}}; text(report); if not ok then return end; text(tools.bash{com
-mand=\"<test>\"})\nSmall projection: local r=tools.grep({pattern=\"main\",path=\"src\"},{structu
-red=true}); text(pick(r,{\"path\",\"line\"}))\n\nRefactor: text(edit_files{glob=\"src/**/*.c\",s
-teps={{find=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#inclu
-de <new.h>\",after=\"^[#]include \",last=true}}})\n\nRepo state: text(git{})\n\nShell to codemod
-e (bash stays for builds, git commit/merge and project scripts; inline interpreter one-liners ar
-e blocked in bash, use Lua instead):\n  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,li
-mit=31}; wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total\n  tail/log wai
-ts -> tail{path=\"run.log\",n=30,match=\"ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seco
-nds=120}; processes -> procs{match=\"X\"}. match is literal unless regex=true. Prefer an owned j
-ob when a producer can fail.\n  Background command -> local j=tools.bash({command=\"sleep 9; mak
-e\",background=true},{structured=true}).job; ...; local r=tools.bash({job=j,wait=120},{structure
-d=true}) (r.state, r.exit, r.tail). Foreground bash defaults to 120 s; set timeout=N for longer 
-work.\n  Build/test chain -> steps{{\"build\",\"make\"},{\"test\",\"make test\"}}; project tests
- -> tests{packages={\"pkg\"}} (inspect ok, failures, leaks and log).\n  Check, fmt, tests -> ste
-ps{filters={\"name\"}, base?=\"main\"} (stops on first failure; pass checks=\"from_run\" or chec
-ks=r to done{}).\n  sqlite3 -> db{name=\"F\",sql=\"SELECT ...\"}.rows; session messages -> trans
-cript{id=\"ID\"}; jq -> read_json(\"f.json\"), jsonl(\"f.jsonl\"), json.decode(s).\n  Bulk -> re
-view preview paths/counts; use expect=N justified by scope, not copied from total, instead of dr
-y=true. Claims files; mismatch stops before writes.\n\nLua:\n  Strings: regex, backslashes and m
-ulti-line text go in long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re
-.find/match/gmatch/gsub take regex (RE2-like: \\d \\w \\b (?:...); no lookaround or backreferenc
-es); string.* take Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetat
-able. Also string.lines(s), json.encode, store(key,value), load(key).\n  Lua, not JS/Python/Go: 
-not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in st
-ring.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (+ is on
-ly for numbers; tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::n
-ext::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(
-f(x)).text.\nHelpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outli
-ne, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_fo
-r, procs; me(), parent(), siblings(); db (read-only SELECT: project, session, planner, a session
- or run id), transcript{id}.\nFor isolated implementation, use subagent.code{} in its managed wo
-rktree; no manual git worktree add.\nBrief: base, scope, dependencies, limits, acceptance checks
- and report.\nPass the code you read in the brief to spare a reread.\ntext(subagent.code{task=[=
-[<goal, scope, check, report>\nEvidence: <path:lines: what they show>\nFirst script: <next call>
-]=],name=\"<2-5 words>\",accept={\"<check>\"},scout={{clone=\"<scout id>\"}}})\nNo scout id: sco
-ut={{path=\"<file or folder>\"}}, or name the files in the task: subagent runs their scout. scou
-t_skip=\"<why>\" only for a task with no checkout source.\nUse pushed mail; work or end turn. Wa
-it only on explicit user wait or a blocking dependency with no useful work left; no polling. Ver
-ify acceptance, review and integration before closing a step.\nCoordination (implicit run, plan,
- step, parent; a refusal names the fix): plan{step=N,state=?,brief=?} changes a step; plan{} sho
-ws; plan=ID: another plan. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|speci
-alist{name=} -> {run,role,text} (inline=true: stage checklist + schema, starts nothing); subagen
-t.list|status|msg|cancel|wait|handoff|cleanup.\nworkflow.start (main: async, its end comes as ma
-il)|run (orchestrator)|resume|patch; inline=true: you run each stage and deliver{} ends it (sign
-ature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: yo
-ur own work ends; a pass result closes its workflow step. deliver{verb,status,summary,checks?,re
-sult?}: main/oracle/orchestrator ends an inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?
-} (to an ended own child: resumes it). wait{mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"
-mail\"|...}. Also agent.oracle{question,handoff}, agent.status{}, decisions, ask_user; checkpoin
-t and rewind act after the script.\nOutcomes: every call and helper takes expect=\"ok\" (default
-), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the 
-run before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a raisi
-ng call's error as its value. A call with always=true runs even after a stop (a restore).","para
-meters":{"type":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Writ
-e regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has 
-]=], use [==[ and ]==]."}},"required":["code"]},"strict":false},{"type":"function","name":"check
-","description":"Check edited code before builds/tests: compiler/type/lint diagnostics, no tests
-. paths selects files/folders; empty checks changes since the last commit.","parameters":{"type"
-:"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"files/f
-olders; empty = uncommitted changes"}}},"strict":false},{"type":"function","name":"lsp","descrip
-tion":"Navigate before reading or editing: definition (docs, body at path:line), references (cal
-lers, uses), hover (types, docs), symbols (outline of path, or query search).","parameters":{"ty
-pe":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definition",
-"references","hover","symbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer"
-,"description":"1-based (default: symbol's line)"},"symbol":{"type":"string"},"column":{"type":"
-integer","description":"1-based, without symbol"},"query":{"type":"string","description":"symbol
-s: project search"},"server":{"type":"string","description":"when a result asks"}}},"strict":fal
-se}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"
-prompt_cache_key":"s_ee1a262a88faa040","reasoning":{"summary":"auto"}}
+"ast\", lang=\"zig\", match=\"(...)\". Virtual tables: Files (json, jsonl, sections, zon, toml, 
+csv, env), Graph (imports, callers), Git (commits, diff, hunks, blame, status, branches, git_cou
+pled, git_churn, symbol_history), Obs (logs, procs, diagnostics). Page/refine/pipe via continue=
+r.qid, from=r.qid, recall=r.qid, or from=r.qid, to=\"...\" / paths=r.qid; contract(\"query\"): f
+ull spec.\n\nExamples:\nEdit and check: local p=\"src/a.c\"; claim{paths={p}}; tools.edit{path=p
+,edits={{oldText=\"a = 1\",newText=\"a = 2\"},{oldText=\"a = 2\",newText=\"a = 3\"}}}; local ok,
+report=check{paths={p}}; text(report); if not ok then return end; text(tools.bash{command=\"<tes
+t>\"})\nSmall projection: local r=tools.grep({pattern=\"main\",path=\"src\"},{structured=true});
+ text(pick(r,{\"path\",\"line\"}))\n\nRefactor: text(edit_files{glob=\"src/**/*.c\",steps={{find
+=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\
+",after=\"^[#]include \",last=true}}})\n\nRepo state: text(git{})\n\nShell to codemode (bash sta
+ys for builds, git commit/merge and project scripts; inline interpreter one-liners are blocked i
+n bash, use Lua instead):\n  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; wc
+ -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total\n  tail/log waits -> tail{
+path=\"run.log\",n=30,match=\"ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; p
+rocesses -> procs{match=\"X\"}. match is literal unless regex=true. Prefer an owned job when a p
+roducer can fail.\n  Background command -> local j=tools.bash({command=\"sleep 9; make\",backgro
+und=true},{structured=true}).job; ...; local r=tools.bash({job=j,wait=120},{structured=true}) (r
+.state, r.exit, r.tail). Foreground bash defaults to 120 s; set timeout=N for longer work.\n  Bu
+ild/test chain -> steps{{\"build\",\"make\"},{\"test\",\"make test\"}}; project tests -> tests{p
+ackages={\"pkg\"}} (inspect ok, failures, leaks and log).\n  Check, fmt, tests -> steps{filters=
+{\"name\"}, base?=\"main\"} (stops on first failure; pass checks=\"from_run\" or checks=r to don
+e{}).\n  sqlite3 -> db{name=\"F\",sql=\"SELECT ...\"}.rows; session messages -> transcript{id=\"
+ID\"}; jq -> read_json(\"f.json\"), jsonl(\"f.jsonl\"), json.decode(s).\n  Bulk -> review previe
+w paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true. Cla
+ims files; mismatch stops before writes.\n\nLua:\n  Strings: regex, backslashes and multi-line t
+ext go in long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.find/match
+/gmatch/gsub take regex (RE2-like: \\d \\w \\b (?:...); no lookaround or backreferences); string
+.* take Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. Also 
+string.lines(s), json.encode, store(key,value), load(key).\n  Lua, not JS/Python/Go: not x, a ~=
+ b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(
+s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (+ is only for numb
+ers; tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), loc
+al a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.
+\nHelpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outline, region,
+ refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; m
+e(), parent(), siblings(); db (read-only SELECT: project, session, planner, a session or run id)
+, transcript{id}.\nFor isolated implementation, use subagent.code{} in its managed worktree; no 
+manual git worktree add.\nBrief: base, scope, dependencies, limits, acceptance checks and report
+.\nPass the code you read in the brief to spare a reread.\ntext(subagent.code{task=[=[<goal, sco
+pe, check, report>\nEvidence: <path:lines: what they show>\nFirst script: <next call>]=],name=\"
+<2-5 words>\",accept={\"<check>\"},scout={{clone=\"<scout id>\"}}})\nNo scout id: scout={{path=\
+"<file or folder>\"}}, or name the files in the task: subagent runs their scout. scout_skip=\"<w
+hy>\" only for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only on 
+explicit user wait or a blocking dependency with no useful work left; no polling. Verify accepta
+nce, review and integration before closing a step.\nCoordination (implicit run, plan, step, pare
+nt; a refusal names the fix): plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=ID
+: another plan. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=
+} -> {run,role,text} (inline=true: stage checklist + schema, starts nothing); subagent.list|stat
+us|msg|cancel|wait|handoff|cleanup.\nworkflow.start (main: async, its end comes as mail)|run (or
+chestrator)|resume|patch; inline=true: you run each stage and deliver{} ends it (signature(\"wor
+kflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work
+ ends; a pass result closes its workflow step. deliver{verb,status,summary,checks?,result?}: mai
+n/oracle/orchestrator ends an inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an en
+ded own child: resumes it). wait{mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}
+. Also agent.oracle{question,handoff}, agent.status{}, decisions, ask_user; checkpoint and rewin
+d act after the script.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\"
+ or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run before 
+the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a raising call's e
+rror as its value. A call with always=true runs even after a stop (a restore).","parameters":{"t
+ype":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, ba
+ckslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [=
+=[ and ]==]."}},"required":["code"]},"strict":false},{"type":"function","name":"check","descript
+ion":"Check edited code before builds/tests: compiler/type/lint diagnostics, no tests. paths sel
+ects files/folders; empty checks changes since the last commit.","parameters":{"type":"object","
+properties":{"paths":{"type":"array","items":{"type":"string"},"description":"files/folders; emp
+ty = uncommitted changes"}}},"strict":false},{"type":"function","name":"lsp","description":"Navi
+gate before reading or editing: definition (docs, body at path:line), references (callers, uses)
+, hover (types, docs), symbols (outline of path, or query search).","parameters":{"type":"object
+","required":["action"],"properties":{"action":{"type":"string","enum":["definition","references
+","hover","symbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer","descripti
+on":"1-based (default: symbol's line)"},"symbol":{"type":"string"},"column":{"type":"integer","d
+escription":"1-based, without symbol"},"query":{"type":"string","description":"symbols: project 
+search"},"server":{"type":"string","description":"when a result asks"}}},"strict":false}],"tool_
+choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cach
+e_key":"s_ee1a262a88faa040","reasoning":{"summary":"auto"}}

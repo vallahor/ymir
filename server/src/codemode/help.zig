@@ -351,18 +351,21 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Cells past 4000 bytes are cut. tostring gives a tab table. schema=true (no sql): " ++
         "every table with its columns and the project's db notes (.ymir/notes.json); rows " ++
         "{table, columns, note}." },
-    .{ "query", "query{from:entity|table|qid, db?:string, path?:string, paths?:string[], " ++
-        "glob?:string, lang?:string, where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"]," ++
-        "not_in,null,contains,icontains,prefix,suffix,between,any,not}}, " ++
-        "select?:field|field[], group?:field|field[], agg?:{alias={count|sum|avg|min|max}}, " ++
-        "having?:{...}, order?:field|field[] (\"-field\": desc), limit?:integer, " ++
-        "offset?:integer, format?:\"table\"|\"rows\"|\"map\"|\"values\"|\"grouped\"|" ++
-        "\"summary\", by?:field, value?:field, slice?:bool, full?:bool, with?:{...}, " ++
-        "continue?:qid, recall?:qid, queries?:{...}|[{...}], match?:string, inside?:string, " ++
-        "not_inside?:string, contains?:string, literal?:string, captures?:string[], " ++
-        "count?:true, of?:session|run, project?:string, partial?:bool} -> {rows, count, " ++
-        "more, qid, text}: unified declarative query across Ymir data, generic SQLite DBs, " ++
-        "and repository/AST entities.\n" ++
+    .{ "query", "query{from:entity|table|qid, db?:string, path?:string|qid, " ++
+        "paths?:string[]|qid, files?:string[], glob?:string, lang?:string, " ++
+        "where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"],not_in,null,contains," ++
+        "icontains,prefix,suffix,between,any,not}}, select?:field|field[], " ++
+        "group?:field|field[], agg?:{alias={count|sum|avg|min|max}}, having?:{...}, " ++
+        "order?:field|field[] (\"-field\": desc), limit?:integer, offset?:integer, " ++
+        "format?:\"table\"|\"rows\"|\"map\"|\"values\"|\"grouped\"|\"summary\", by?:field, " ++
+        "value?:field, slice?:bool, full?:bool, with?:{...}, continue?:qid, recall?:qid, " ++
+        "queries?:{...}|[{...}], match?:string, inside?:string, not_inside?:string, " ++
+        "contains?:string, literal?:string, captures?:string[], count?:true, " ++
+        "of?:session|run, project?:string, partial?:bool, rev?:string, range?:string, " ++
+        "base?:string, window?:integer, symbol?:string, from_line?:integer, " ++
+        "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table} -> " ++
+        "{rows, count, more, qid, text}: unified declarative query across Ymir data, " ++
+        "SQLite DBs, repository/AST, structured files, dep/call graph, Git, and observability.\n" ++
         "Backends:\n" ++
         "- Ymir entities (default, no db=): runs, events, mail, messages, settings, " ++
         "session_settings, kv, lessons, plans, steps, criteria, entries, decisions, " ++
@@ -376,9 +379,26 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "code_blocks, links, pairs. Level 2 AST: from=\"ast\", lang=\"zig\"|..., " ++
         "match=\"(tree-sitter S-expr)\", inside?, not_inside?, captures?. Repo batch: " ++
         "queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}.\n" ++
-        "Handles (qid): every query returns a session handle (r.qid). Page with " ++
-        "continue=r.qid, refine with from=r.qid, reprint repo results with recall=r.qid, or " ++
-        "hand off to a subagent with scout={{clone=r.qid}}.\n" ++
+        "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
+        "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++
+        "- Dep & Call Graph (Tree-sitter, zero LSP): imports, callers (callee=). Passing " ++
+        "match/inside/not_inside/captures on imports routes to Repo/AST.\n" ++
+        "- Git & Arch: commits, diff, hunks, blame (from_line/to_line), status, branches, " ++
+        "git_coupled, git_churn, symbol_history (symbol=, window=, rev=, range=, base=).\n" ++
+        "- Observability: logs (path=/paths=, tail=), procs, diagnostics.\n" ++
+        "Handles & Pipelines (qid): every query returns r.qid. Page with continue=r.qid, " ++
+        "refine with from=r.qid, reprint cached output with recall=r.qid, or pipe unique " ++
+        "paths across backends via query{from=r.qid, to=\"<table\">} (or pipe=) or " ++
+        "query{from=\"<table\">, paths=r.qid}. Hand off with query={{clone=r.qid}}.\n" ++
+        "Combos:\n" ++
+        "1. Changed files -> callers: local d=query{from=\"diff\",base=\"main\"}; " ++
+        "query{from=d.qid,to=\"callers\",callee=\"send\"}\n" ++
+        "2. Churn hotspots -> imports: local c=query{from=\"git_churn\",window=50,limit=10}; " ++
+        "query{from=\"imports\",paths=c.qid}\n" ++
+        "3. Config keys -> refs: query{from=\"json\",path=\"config\",where={key=\"port\"}}\n" ++
+        "4. Masked env audit: query{from=\"env\",path=\".env\"}\n" ++
+        "5. Tail log errors: query{from=\"logs\",path=\"run.log\",tail=200," ++
+        "where={level=\"error\"}}\n" ++
         "Ymir entity fields:\n" ++
         "runs: id, state, plan, step, created, task, model, cost, error, answer; plan -> " ++
         "plans, parent -> runs\n" ++
@@ -616,13 +636,16 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "query", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "from",    "db",       "path",   "paths",      "glob",
-                "lang",    "where",    "select", "group",      "agg",
-                "having",  "order",    "limit",  "offset",     "count",
-                "format",  "by",       "value",  "slice",      "full",
-                "with",    "continue", "cursor", "recall",     "queries",
-                "id",      "match",    "inside", "not_inside", "contains",
-                "literal", "captures", "of",     "project",    "partial",
+                "from",     "db",        "path",     "paths",  "files",
+                "glob",     "lang",      "where",    "select", "group",
+                "agg",      "having",    "order",    "limit",  "offset",
+                "count",    "format",    "by",       "value",  "slice",
+                "full",     "with",      "continue", "cursor", "recall",
+                "queries",  "id",        "match",    "inside", "not_inside",
+                "contains", "literal",   "captures", "of",     "project",
+                "partial",  "rev",       "range",    "base",   "window",
+                "symbol",   "from_line", "to_line",  "callee", "tail",
+                "to",       "pipe",
             },
             .required = &.{"from"},
         },
