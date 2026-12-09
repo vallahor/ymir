@@ -25,7 +25,7 @@ pub const USAGE = "usage: ymir -p PROMPT [--output-format text|json|stream-json]
     "one session API event per line, then the result object\n" ++
     "  --mode  the session's security mode (default: the project's)\n" ++
     "  --model  the model, as provider/id (default: the session's)\n" ++
-    "  --max-cost USD  stop the run and its workers when they cost this much (exit code 3)\n" ++
+    "  --max-cost USD  stop the run and its subagents when they cost this much (exit code 3)\n" ++
     "  exit codes: 0 done, 1 error (the run failed, no host), 2 usage, " ++
     "3 the cost cap stopped the run\n";
 

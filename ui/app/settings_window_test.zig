@@ -1366,9 +1366,9 @@ test "settings context: Summarize at and Keep show the reference titles and note
     try testing.expect(try s.shows_wrapped("Context size where the model writes one summary of " ++
         "the older steps. The default is the model's window less 15% (at least 16K), as in " ++
         "opencode, but at most 180K; a set value may go up to that window limit. Agents and " ++
-        "workers read it at their next request"));
+        "subagents read it at their next request"));
     try testing.expect(try s.shows_wrapped("Tokens of the newest steps that stay as they are " ++
-        "after a summary (opencode: 15K). Agents and workers read it at their next request"));
+        "after a summary (opencode: 15K). Agents and subagents read it at their next request"));
 }
 
 // reference: src/gui/app_settings.odin:533 (page_security: the mode row and its description;
@@ -2012,9 +2012,10 @@ test "settings workers: role color, model_short, pill_name, labels, map provider
     const SubagentProfiles = @import("SubagentProfiles.zig");
     const workers_model = @import("subagents.zig");
 
-    // role_color: distinct tokens per role
+    // role_color and role_name: distinct tokens and user-visible names per role
     try testing.expectEqual(ymui.command.ColorToken.accent, SubagentProfiles.role_color(.main));
     try testing.expectEqual(ymui.command.ColorToken.success, SubagentProfiles.role_color(.worker));
+    try testing.expectEqualStrings("Subagent", SubagentProfiles.role_name(.worker));
     try testing.expectEqual(ymui.command.ColorToken.warning, SubagentProfiles.role_color(.scout));
     try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.oracle));
 

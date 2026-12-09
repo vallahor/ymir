@@ -33,6 +33,7 @@ pub const SubagentRole = enum(u8) {
     pub fn parse(raw: []const u8) SubagentRole {
         if (raw.len == 0) return .unknown;
         const map = std.StaticStringMap(SubagentRole).initComptime(.{
+            .{ "subagent", .worker },
             .{ "worker", .worker },
             .{ "supervisor", .orchestrator },
             .{ "orchestrator", .orchestrator },
@@ -46,7 +47,7 @@ pub const SubagentRole = enum(u8) {
     pub fn tag(role: SubagentRole) []const u8 {
         return switch (role) {
             .unknown => "",
-            .worker => "worker",
+            .worker => "subagent",
             .supervisor, .orchestrator => "orchestrator",
             .reviewer => "reviewer",
             .specialist => "specialist",
@@ -1078,13 +1079,13 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
         .reviewer => "Reviewer",
         .specialist => "Specialist",
         .oracle => "Oracle",
-        .worker => if (is_review) "Reviewer" else "Worker",
+        .worker => if (is_review) "Reviewer" else "Subagent",
         .unknown => if (is_review)
             "Reviewer"
         else if (snapshot.agent.len > 0)
             snapshot.agent
         else
-            "Worker",
+            "Subagent",
     };
 
     const specialty_tag: []const u8 = switch (snapshot.specialty) {
@@ -1485,7 +1486,10 @@ test "worker role icon: each role has its own shape" {
 
 test "worker metadata label: display role once and specialty only when informative" {
     var buf: [METADATA_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("Worker", worker_metadata_label(.{
+    try testing.expectEqual(SubagentRole.worker, SubagentRole.parse("worker"));
+    try testing.expectEqual(SubagentRole.worker, SubagentRole.parse("subagent"));
+    try testing.expectEqualStrings("subagent", SubagentRole.worker.tag());
+    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
         .role = .worker,
         .agent = "worker",
     }, &buf));
@@ -1502,14 +1506,18 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .oracle,
         .agent = "oracle",
     }, &buf));
-    try testing.expectEqualStrings("Worker · scout", worker_metadata_label(.{
+    try testing.expectEqualStrings("Subagent · scout", worker_metadata_label(.{
         .role = .worker,
         .specialty = .scout,
         .agent = "worker",
     }, &buf));
-    try testing.expectEqualStrings("Worker", worker_metadata_label(.{
+    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
         .role = .unknown,
         .agent = "worker",
+    }, &buf));
+    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
+        .role = .unknown,
+        .agent = "subagent",
     }, &buf));
     try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
         .role = .unknown,
@@ -1519,7 +1527,7 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .unknown,
         .agent = "reviewer",
     }, &buf));
-    try testing.expectEqualStrings("Worker", worker_metadata_label(.{
+    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
         .role = .unknown,
         .agent = "",
     }, &buf));

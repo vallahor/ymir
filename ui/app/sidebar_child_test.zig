@@ -259,7 +259,7 @@ test "sidebar worker card: hover shows the card beside the row, line by line" {
     try T.expectApproxEqAbs(row.y, card.y, 1);
     // Without description or task brief, no Description row is shown.
     const lines = [_][]const u8{
-        "Worker",
+        "Subagent",
         "Unnamed subagent",
         "Failed",
         "Why it failed: No error details recorded.",

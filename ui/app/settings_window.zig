@@ -1422,9 +1422,9 @@ pub const Window = struct {
                 .at => "Context size where the model writes one summary of the older steps. " ++
                     "The default is the model's window less 15% (at least 16K), as in " ++
                     "opencode, but at most 180K; a set value may go up to that window limit. " ++
-                    "Agents and workers read it at their next request",
+                    "Agents and subagents read it at their next request",
                 .keep => "Tokens of the newest steps that stay as they are after a summary " ++
-                    "(opencode: 15K). Agents and workers read it at their next request",
+                    "(opencode: 15K). Agents and subagents read it at their next request",
             })
             .dirty(tokens != null)
             .begin(ctx, @src());
@@ -2131,7 +2131,7 @@ const LocalDiffs = struct {
         "Weekly quota confirm",
         "Clean up finished subagents",
         "On quit",
-        "Plan on Main, edit on Worker",
+        "Plan on Main, edit on Subagent",
         "Tree-sitter highlighting",
         "Install grammars automatically",
         "Sync to display (vsync)",

@@ -1038,7 +1038,7 @@ test "sidebar_card: real adapters give the reference card texts" {
         .state = .queued,
         .snapshot = .{ .kind = .delegate, .state = .queued },
     }, &bufs);
-    try testing.expectEqualStrings("Worker", v.kind);
+    try testing.expectEqualStrings("Subagent", v.kind);
     try testing.expectEqualStrings("cost unknown", v.stats);
     try testing.expectEqualStrings("", v.description);
     try testing.expectEqual(.none, v.description_kind);

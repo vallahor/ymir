@@ -2629,7 +2629,7 @@ fn add_test_worker(app: *App, json_text: []const u8) !void {
     try app.update_worker(info);
 }
 
-test "composer chips: worker ‹agent:…› and @worker:yw_… draw role icon and derived title" {
+test "composer chips: ‹agent:…› and @subagent:yw_… draw role icon and derived title" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 900, .height = 400 }, 1));
     defer screen.deinit();
@@ -2643,7 +2643,7 @@ test "composer chips: worker ‹agent:…› and @worker:yw_… draw role icon a
         "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"reviewer\"," ++
             "\"name\":\"Audit gates\"}",
     );
-    const prompt = "ask ‹agent:yw_1111111111111111› and @worker:yw_2222222222222222 " ++
+    const prompt = "ask ‹agent:yw_1111111111111111› and @subagent:yw_2222222222222222 " ++
         "plus ‹agent:yw_9999999999999999› ";
     screen.app.composer.set_text(prompt);
     try screen.settle();
@@ -2699,13 +2699,13 @@ test "composer chips: @ popup lists matching workers and inserts @worker referen
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\" gates\"") != null);
     try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
     try screen.settle();
-    try testing.expectEqualStrings("ask @worker:yw_2222222222222222", screen.app.composer.text());
+    try testing.expectEqualStrings("ask @subagent:yw_2222222222222222", screen.app.composer.text());
     _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingSubagentChip;
 
-    // Explicit `@worker:` prefix lists workers without waiting on files/find.
+    // Explicit `@subagent:` prefix lists subagents without waiting on files/find.
     screen.app.composer.set_text("");
     try screen.settle();
-    try screen.t.write_text("@worker:");
+    try screen.t.write_text("@subagent:");
     try screen.settle();
     try testing.expect(screen.app.mention.visible());
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "NM1 Check parser") != null);
@@ -2827,7 +2827,7 @@ test "composer chips: worker chip click and focused Enter select worker tab" {
         "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
             "\"display_title\":\"Check parser\"}",
     );
-    screen.app.composer.set_text("ping @worker:yw_1111111111111111 ");
+    screen.app.composer.set_text("ping @subagent:yw_1111111111111111 ");
     try screen.settle();
     const chip_id = screen.ctx.find_tag("worker_mention_chip") orelse
         return error.MissingSubagentChip;
@@ -3264,7 +3264,7 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     try testing.expect(try screen.app.composer.insert_at_caret(gpa, img_tok, 0));
     try testing.expect(try screen.app.composer.insert_at_caret(
         gpa,
-        " @a.zig @b.zig:fn@ @worker:yw_1111111111111111 @worker:yw_2222222222222222 ",
+        " @a.zig @b.zig:fn@ @subagent:yw_1111111111111111 @subagent:yw_2222222222222222 ",
         0,
     ));
     try screen.settle();
@@ -3316,7 +3316,10 @@ test "composer chips: inline chips keep line pitch on same and following line" {
     }{
         .{ .draft = "see @a.zig ok\nnext line", .tag = "file_mention_chip" },
         .{ .draft = "see @b.zig:fn@ ok\nnext line", .tag = "symbol_mention_chip" },
-        .{ .draft = "see @worker:yw_1111111111111111 ok\nnext line", .tag = "worker_mention_chip" },
+        .{
+            .draft = "see @subagent:yw_1111111111111111 ok\nnext line",
+            .tag = "worker_mention_chip",
+        },
     };
     for ([_]f32{ 1, 2 }) |scale| {
         for (cases) |c| {
@@ -3364,15 +3367,16 @@ test "composer chips: extent line count uses rendered chip width" {
         "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"worker\"," ++
             "\"name\":\"Wrk\"}",
     );
-    // Raw "@worker:yw_1111111111111111" is 27 chars (216 px), but renders as 88 px.
+    // Raw "@subagent:yw_1111111111111111" is 29 chars (232 px), but renders as 88 px.
     // At window width 360 (wrap_width = 312 px): 3 chips (3 * 88 + 2 * 8 = 280 px) fit on 1 line,
-    // while raw text (648+ px) would wrap to 3+ lines and grow the composer card height.
+    // while raw text (696+ px) would wrap to 3+ lines and grow the composer card height.
     screen.t.frame_metrics = .pixels(.{ .width = 360, .height = 500 }, 1);
-    screen.app.composer.set_text("@worker:yw_1111111111111111 ");
+    screen.app.composer.set_text("@subagent:yw_1111111111111111 ");
     try screen.settle();
     const one_line_height = screen.app.composer.height_drawn;
     screen.app.composer.set_text(
-        "@worker:yw_1111111111111111 @worker:yw_1111111111111111 @worker:yw_1111111111111111 ",
+        "@subagent:yw_1111111111111111 @subagent:yw_1111111111111111 " ++
+            "@subagent:yw_1111111111111111 ",
     );
     try screen.settle();
     try testing.expectEqual(one_line_height, screen.app.composer.height_drawn);
