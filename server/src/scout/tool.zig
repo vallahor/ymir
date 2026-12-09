@@ -1330,15 +1330,18 @@ test "ledger scout: render bound and status" {
 pub const repo_query = @import("repo_query.zig");
 pub const file_query = @import("file_query.zig");
 pub const dep_graph = @import("dep_graph.zig");
+pub const git_query = @import("git_query.zig");
 
 test {
     _ = repo_query;
     _ = file_query;
     _ = dep_graph;
+    _ = git_query;
     _ = @import("repo_query_test.zig");
     _ = @import("repo_query_bench_test.zig");
     _ = @import("file_query_test.zig");
     _ = @import("dep_graph_test.zig");
+    _ = @import("git_query_test.zig");
     _ = @import("../syntax/universal.zig");
     _ = @import("../syntax/universal_test.zig");
     _ = @import("../syntax/ast_query.zig");
