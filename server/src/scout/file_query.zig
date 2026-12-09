@@ -10,6 +10,7 @@ const JsonValue = std.json.Value;
 const confine = @import("../search/confine.zig");
 const Ignore = @import("../search/ignore.zig");
 const model_text = @import("../harness/model_text.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const db_read = @import("../runner/db_read.zig");
 const repo_query = @import("repo_query.zig");
 
@@ -76,14 +77,44 @@ pub const Bounds = struct {
     total_bytes_max: usize = 16 * 1024 * 1024,
     rows_max: usize = 10_000,
     walk_dirs_max: usize = 4_096,
-    default_limit: u32 = 64,
+    /// `0` resolves dynamically from `ContextBudget.active() orelse for_tier(.standard)`.
+    default_limit: u32 = 0,
     max_limit: u32 = 500,
+    /// `0` resolves dynamically from `ContextBudget.active() orelse for_tier(.standard)`.
+    inline_bytes_max: u32 = 0,
+    /// `0` resolves dynamically from `ContextBudget.active() orelse for_tier(.standard)`.
+    body_bytes_max: u32 = 0,
+
+    pub fn active_budget() context_budget.ContextBudget {
+        return context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
+    }
+
+    pub fn effective_default_limit(self: Bounds) u32 {
+        if (self.default_limit > 0) return self.default_limit;
+        return active_budget().query_default_rows;
+    }
+
+    pub fn effective_inline_bytes(self: Bounds) usize {
+        if (self.inline_bytes_max > 0) return self.inline_bytes_max;
+        return active_budget().query_inline_bytes;
+    }
+
+    pub fn effective_body_bytes(self: Bounds) usize {
+        if (self.body_bytes_max > 0) return self.body_bytes_max;
+        return active_budget().query_body_bytes_max;
+    }
+
+    pub fn for_budget(budget: context_budget.ContextBudget) Bounds {
+        return .{
+            .default_limit = budget.query_default_rows,
+            .inline_bytes_max = budget.query_inline_bytes,
+            .body_bytes_max = budget.query_body_bytes_max,
+        };
+    }
 };
 
 const JSON_DEPTH_MAX: u32 = 32;
 const CSV_COLS_MAX: usize = 256;
-const SNIPPET_BYTES_MAX: usize = 200;
-const RAW_LINE_BYTES_MAX: usize = 400;
 pub const REDACTED_VALUE: []const u8 = "[REDACTED]";
 
 pub const QueryRequest = struct {
@@ -144,16 +175,37 @@ pub fn execute_json(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     if (request != .object) {
-        return fail_result("file_query: request must be a JSON object");
+        return fail_result(
+            "Error: file_query: request must be a JSON object.\n" ++
+                "Next step: call query{from=\"json\", path=\".\"}.",
+        );
     }
     const obj = request.object;
     const from_val = obj.get("from") orelse
-        return fail_result("file_query: missing \"from\" table");
-    if (from_val != .string) return fail_result("file_query: \"from\" must be a string");
+        return fail_result(
+            "Error: file_query: missing \"from\" table.\n" ++
+                "Next step: call query{from=\"json\", path=\".\"}.",
+        );
+    if (from_val != .string) {
+        return fail_result(
+            "Error: file_query: \"from\" must be a string.\n" ++
+                "Next step: call query{from=\"json\", path=\".\"}.",
+        );
+    }
     const table = std.meta.stringToEnum(FileTable, from_val.string) orelse {
+        const sug = suggest_closest_name(from_val.string, FileTable.ALL_NAMES);
+        if (sug.len > 0) {
+            return fail_result(try std.fmt.allocPrint(
+                arena,
+                "Error: file_query: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
+                    "Next step: query{{from=\"{s}\", path=\".\"}}",
+                .{ from_val.string, sug, sug },
+            ));
+        }
         return fail_result(try std.fmt.allocPrint(
             arena,
-            "file_query: unknown table \"{s}\"",
+            "Error: file_query: unknown table \"{s}\".\n" ++
+                "Next step: query{{from=\"json\", path=\".\"}}",
             .{from_val.string},
         ));
     };
@@ -218,6 +270,7 @@ pub fn execute(
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = discovered.truncated;
     var dynamic_cols: std.ArrayList([]const u8) = .empty;
+    const body_cap = bounds.effective_body_bytes();
 
     for (discovered.files) |file| {
         if (raw_rows.items.len >= bounds.rows_max) {
@@ -239,6 +292,7 @@ pub fn execute(
                 file.content,
                 &raw_rows,
                 bounds.rows_max,
+                body_cap,
             ),
             .sections => try parse_sections_file(
                 arena,
@@ -246,6 +300,7 @@ pub fn execute(
                 file.content,
                 &raw_rows,
                 bounds.rows_max,
+                body_cap,
             ),
             .zon => try parse_zon_file(
                 arena,
@@ -268,6 +323,7 @@ pub fn execute(
                 &raw_rows,
                 &dynamic_cols,
                 bounds.rows_max,
+                body_cap,
             ),
             .env => try parse_env_file(
                 arena,
@@ -908,6 +964,7 @@ fn parse_jsonl_file(
     content: []const u8,
     rows: *std.ArrayList(Row),
     rows_max: usize,
+    body_bytes_max: usize,
 ) Allocator.Error!void {
     var line_num: i64 = 0;
     var pos: usize = 0;
@@ -967,7 +1024,7 @@ fn parse_jsonl_file(
         if (row.get("fields") == null) {
             try row.put(arena, "fields", .{ .string = fields_str });
         }
-        try row.put(arena, "raw", .{ .string = cap_text(raw_line, RAW_LINE_BYTES_MAX) });
+        try row.put(arena, "raw", .{ .string = cap_text(raw_line, body_bytes_max) });
         try rows.append(arena, row);
     }
 }
@@ -999,6 +1056,7 @@ fn parse_sections_file(
     content: []const u8,
     rows: *std.ArrayList(Row),
     rows_max: usize,
+    body_bytes_max: usize,
 ) Allocator.Error!void {
     // Split into lines once so we can compute end_line and snippets cleanly.
     var lines: std.ArrayList([]const u8) = .empty;
@@ -1042,7 +1100,7 @@ fn parse_sections_file(
                 try row.put(arena, "level", .{ .int = 0 });
                 try row.put(arena, "heading", .{ .string = "" });
                 try row.put(arena, "frontmatter_key", .{ .string = fm_key });
-                try row.put(arena, "snippet", .{ .string = cap_text(fm_val, SNIPPET_BYTES_MAX) });
+                try row.put(arena, "snippet", .{ .string = cap_text(fm_val, body_bytes_max) });
                 try rows.append(arena, row);
             }
             start_idx = end_i + 1;
@@ -1092,12 +1150,13 @@ fn parse_sections_file(
         var snip: std.Io.Writer.Allocating = .init(arena);
         defer snip.deinit();
         var body_i = h.idx + 1;
-        while (body_i < end_idx and snip.written().len < SNIPPET_BYTES_MAX) : (body_i += 1) {
+        while (body_i < end_idx and snip.written().len < body_bytes_max) : (body_i += 1) {
             const b = std.mem.trim(u8, lines.items[body_i], " \t");
             if (b.len == 0) continue;
             if (snip.written().len > 0) snip.writer.writeAll(" ") catch return error.OutOfMemory;
-            const rem = SNIPPET_BYTES_MAX - snip.written().len;
-            snip.writer.writeAll(b[0..@min(b.len, rem)]) catch return error.OutOfMemory;
+            if (snip.written().len >= body_bytes_max) break;
+            const rem = body_bytes_max - snip.written().len;
+            snip.writer.writeAll(cap_text(b, rem)) catch return error.OutOfMemory;
         }
 
         var row: Row = .empty;
@@ -1521,6 +1580,7 @@ fn parse_csv_file(
     rows: *std.ArrayList(Row),
     dynamic_cols: *std.ArrayList([]const u8),
     rows_max: usize,
+    body_bytes_max: usize,
 ) Allocator.Error!void {
     if (content.len == 0) return;
 
@@ -1572,7 +1632,7 @@ fn parse_csv_file(
                 try row.put(arena, h, parse_csv_cell(val));
             }
         }
-        try row.put(arena, "raw", .{ .string = cap_text(rec.raw, RAW_LINE_BYTES_MAX) });
+        try row.put(arena, "raw", .{ .string = cap_text(rec.raw, body_bytes_max) });
         try rows.append(arena, row);
     }
 }
@@ -1839,10 +1899,24 @@ pub fn run_pipeline(
     // 1. Filter (`where`)
     var filtered: std.ArrayList(Row) = .empty;
     if (pipe.where) |w| {
-        if (w != .object) return fail_result("query: \"where\" must be an object");
+        if (w != .object) {
+            return fail_result(try std.fmt.allocPrint(
+                arena,
+                "Error: query: \"where\" must be an object.\n" ++
+                    "Next step: query{{from=\"{s}\", where={{...}}}}",
+                .{table_label},
+            ));
+        }
         for (raw_rows) |row| {
             const matched = eval_where(row, w.object) catch |err| switch (err) {
-                error.UnknownOperator => return fail_result("query: unknown operator in \"where\""),
+                error.UnknownOperator => return fail_result(try std.fmt.allocPrint(
+                    arena,
+                    "Error: query: unknown operator in \"where\" on '{s}'. " ++
+                        "Valid operators: eq, ne, in, one_of, any_of, not_in, contains, " ++
+                        "starts_with, ends_with, gt, gte, lt, lte.\n" ++
+                        "Next step: query{{from=\"{s}\", where={{...}}}}",
+                    .{ table_label, table_label },
+                )),
             };
             if (matched) try filtered.append(arena, row);
         }
@@ -1862,7 +1936,14 @@ pub fn run_pipeline(
             pipe.agg,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidAgg => return fail_result("query: invalid \"agg\" specification"),
+            error.InvalidAgg => return fail_result(try std.fmt.allocPrint(
+                arena,
+                "Error: query: invalid \"agg\" specification on '{s}'. " ++
+                    "Valid ops: count, sum, min, max.\n" ++
+                    "Next step: query{{from=\"{s}\", group={{\"...\"}}, " ++
+                    "agg={{n={{count=\"*\"}}}}}}",
+                .{ table_label, table_label },
+            )),
         };
         working = grouped.rows;
         active_cols = grouped.columns;
@@ -1874,7 +1955,7 @@ pub fn run_pipeline(
     }
 
     const total = working.len;
-    const req_limit = pipe.limit orelse bounds.default_limit;
+    const req_limit = pipe.limit orelse bounds.effective_default_limit();
     const capped_limit = @min(req_limit, bounds.max_limit);
     const start = @min(@as(usize, pipe.offset), total);
     const end = @min(start + capped_limit, total);
@@ -1898,7 +1979,7 @@ pub fn run_pipeline(
     const grouped_out = pipe.grouped_output and
         pipe.group.len == 0 and
         contains_col(active_cols, "path");
-    const text = try render_toon(
+    const rendered = try render_toon_bounded(
         arena,
         table_label,
         projected.items,
@@ -1909,16 +1990,20 @@ pub fn run_pipeline(
         scan_truncated or end < total,
         grouped_out,
         pipe.raw_tail_col,
+        .{
+            .inline_bytes_max = bounds.effective_inline_bytes(),
+            .body_bytes_max = bounds.effective_body_bytes(),
+        },
     );
 
     return .{
-        .text = text,
+        .text = rendered.text,
         .rows = projected.items,
         .columns = active_cols,
         .total = total,
         .shown = projected.items.len,
         .files_scanned = files_scanned,
-        .truncated = scan_truncated or end < total,
+        .truncated = scan_truncated or end < total or rendered.trimmed,
     };
 }
 
@@ -2268,6 +2353,23 @@ fn apply_order(
 // TOON 4.4 / fx2 Formatting (using harness/model_text.zig)
 // ============================================================================
 
+const NoisyTextCol = enum { col };
+
+fn is_noisy_text_col(name: []const u8) bool {
+    return std.meta.stringToEnum(NoisyTextCol, name) != null;
+}
+
+pub const RenderOptions = struct {
+    inline_bytes_max: usize = 0,
+    body_bytes_max: usize = 0,
+    qid: []const u8 = "",
+};
+
+pub const RenderResult = struct {
+    text: []const u8,
+    trimmed: bool = false,
+};
+
 pub fn render_toon(
     arena: Allocator,
     table_label: []const u8,
@@ -2280,6 +2382,49 @@ pub fn render_toon(
     grouped_by_path: bool,
     raw_tail_col: ?[]const u8,
 ) Allocator.Error![]const u8 {
+    const budget = Bounds.active_budget();
+    const res = try render_toon_bounded(
+        arena,
+        table_label,
+        rows,
+        columns,
+        total,
+        limit,
+        files_scanned,
+        truncated,
+        grouped_by_path,
+        raw_tail_col,
+        .{
+            .inline_bytes_max = budget.query_inline_bytes,
+            .body_bytes_max = budget.query_body_bytes_max,
+        },
+    );
+    return res.text;
+}
+
+pub fn render_toon_bounded(
+    arena: Allocator,
+    table_label: []const u8,
+    rows: []const Row,
+    columns: []const []const u8,
+    total: usize,
+    limit: u32,
+    files_scanned: usize,
+    truncated: bool,
+    grouped_by_path: bool,
+    raw_tail_col: ?[]const u8,
+    opts: RenderOptions,
+) Allocator.Error!RenderResult {
+    const budget = Bounds.active_budget();
+    const inline_cap = if (opts.inline_bytes_max > 0)
+        opts.inline_bytes_max
+    else
+        budget.query_inline_bytes;
+    const body_cap = if (opts.body_bytes_max > 0)
+        opts.body_bytes_max
+    else
+        budget.query_body_bytes_max;
+
     var aw: std.Io.Writer.Allocating = .init(arena);
     defer aw.deinit();
     const w = &aw.writer;
@@ -2295,6 +2440,12 @@ pub fn render_toon(
     // shown: shown line
     if (rows.len == total) {
         w.writeAll("shown: all\n") catch return error.OutOfMemory;
+    } else if (opts.qid.len > 0) {
+        w.print("shown: {d} of {d} rows (continue=\"{s}\")\n", .{
+            rows.len,
+            total,
+            opts.qid,
+        }) catch return error.OutOfMemory;
     } else {
         w.print("shown: {d} of {d} rows (limit={d} shows all)\n", .{
             rows.len,
@@ -2303,55 +2454,106 @@ pub fn render_toon(
         }) catch return error.OutOfMemory;
     }
 
-    if (rows.len == 0) return aw.toOwnedSlice();
+    if (rows.len == 0) {
+        return trim_toon_to_budget(arena, try aw.toOwnedSlice(), inline_cap, opts.qid);
+    }
 
-    if (grouped_by_path and contains_col(columns, "path")) {
+    // Omit noisy `col` from inline TOON text while preserving full structured fields in `.rows`.
+    var visible_cols: std.ArrayList([]const u8) = .empty;
+    for (columns) |c| {
+        if (!is_noisy_text_col(c)) try visible_cols.append(arena, c);
+    }
+    if (visible_cols.items.len == 0) try visible_cols.appendSlice(arena, columns);
+
+    if (grouped_by_path and contains_col(visible_cols.items, "path")) {
         // Grouped by "path"[n]{cols}: using samehdr + rawtail
         var sub_cols: std.ArrayList([]const u8) = .empty;
-        for (columns) |c| {
+        for (visible_cols.items) |c| {
             if (!std.mem.eql(u8, c, "path")) try sub_cols.append(arena, c);
         }
-        // Move raw_tail_col to the end if present
-        const effective_raw = reorder_raw_tail(sub_cols.items, raw_tail_col);
+        if (sub_cols.items.len > 0) {
+            const effective_raw = reorder_raw_tail(sub_cols.items, raw_tail_col);
 
-        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
-        for (rows) |r| {
-            const p_cell = r.get("path") orelse .null;
-            const p_str = try p_cell.format_text(arena);
-            const g = try groups.getOrPut(arena, p_str);
-            if (!g.found_existing) g.value_ptr.* = .empty;
-            try g.value_ptr.append(arena, r);
-        }
-
-        var git = groups.iterator();
-        var first_group = true;
-        while (git.next()) |g| {
-            model_text.key(w, g.key_ptr.*) catch return error.OutOfMemory;
-            w.print("[{d}]", .{g.value_ptr.items.len}) catch return error.OutOfMemory;
-            if (first_group) {
-                try write_col_header(w, sub_cols.items, effective_raw);
-                first_group = false;
+            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+            for (rows) |r| {
+                const p_cell = r.get("path") orelse .null;
+                const p_str = try p_cell.format_text(arena);
+                const g = try groups.getOrPut(arena, p_str);
+                if (!g.found_existing) g.value_ptr.* = .empty;
+                try g.value_ptr.append(arena, r);
             }
-            w.writeAll(":\n") catch return error.OutOfMemory;
-            for (g.value_ptr.items) |r| {
-                try write_toon_row(w, arena, r, sub_cols.items, effective_raw);
-            }
-        }
-    } else {
-        // Tabular rows[N]{cols}:
-        var cols_copy: std.ArrayList([]const u8) = .empty;
-        try cols_copy.appendSlice(arena, columns);
-        const effective_raw = reorder_raw_tail(cols_copy.items, raw_tail_col);
 
-        w.print("rows[{d}]", .{rows.len}) catch return error.OutOfMemory;
-        try write_col_header(w, cols_copy.items, effective_raw);
-        w.writeAll(":\n") catch return error.OutOfMemory;
-        for (rows) |r| {
-            try write_toon_row(w, arena, r, cols_copy.items, effective_raw);
+            var git = groups.iterator();
+            var first_group = true;
+            while (git.next()) |g| {
+                model_text.key(w, g.key_ptr.*) catch return error.OutOfMemory;
+                w.print("[{d}]", .{g.value_ptr.items.len}) catch return error.OutOfMemory;
+                if (first_group) {
+                    try write_col_header(w, sub_cols.items, effective_raw);
+                    first_group = false;
+                }
+                w.writeAll(":\n") catch return error.OutOfMemory;
+                for (g.value_ptr.items) |r| {
+                    try write_toon_row(w, arena, r, sub_cols.items, effective_raw, body_cap);
+                }
+            }
+            return trim_toon_to_budget(arena, try aw.toOwnedSlice(), inline_cap, opts.qid);
         }
     }
 
-    return aw.toOwnedSlice();
+    // Tabular rows[N]{cols}:
+    var cols_copy: std.ArrayList([]const u8) = .empty;
+    try cols_copy.appendSlice(arena, visible_cols.items);
+    const effective_raw = reorder_raw_tail(cols_copy.items, raw_tail_col);
+
+    w.print("rows[{d}]", .{rows.len}) catch return error.OutOfMemory;
+    try write_col_header(w, cols_copy.items, effective_raw);
+    w.writeAll(":\n") catch return error.OutOfMemory;
+    for (rows) |r| {
+        try write_toon_row(w, arena, r, cols_copy.items, effective_raw, body_cap);
+    }
+
+    return trim_toon_to_budget(arena, try aw.toOwnedSlice(), inline_cap, opts.qid);
+}
+
+/// Trims rendered TOON/fx2 text cleanly on a line and UTF-8 boundary to fit `max_bytes`,
+/// appending an explicit `shown:` / `continue=r.qid` note when trimmed.
+pub fn trim_toon_to_budget(
+    arena: Allocator,
+    text: []const u8,
+    max_bytes: usize,
+    qid: []const u8,
+) Allocator.Error!RenderResult {
+    if (max_bytes == 0 or text.len <= max_bytes) {
+        return .{ .text = text, .trimmed = false };
+    }
+    const note = if (qid.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "shown: trimmed to {d}B inline budget (continue=\"{s}\")\n",
+            .{ max_bytes, qid },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "shown: trimmed to {d}B inline budget (pass limit= or continue=r.qid)\n",
+            .{max_bytes},
+        );
+
+    if (note.len >= max_bytes) {
+        return .{ .text = cap_text(note, max_bytes), .trimmed = true };
+    }
+    const keep_max = max_bytes - note.len;
+    var end = cap_text(text, keep_max).len;
+    if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
+        end = nl + 1;
+    } else if (end > 0 and end + 1 <= keep_max) {
+        // Ensure note begins on a new line when no prior newline fits.
+        const out = try std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
+        return .{ .text = out, .trimmed = true };
+    }
+    const out = try std.mem.concat(arena, u8, &.{ text[0..end], note });
+    return .{ .text = out, .trimmed = true };
 }
 
 fn reorder_raw_tail(cols: [][]const u8, raw_tail_col: ?[]const u8) ?[]const u8 {
@@ -2398,6 +2600,7 @@ fn write_toon_row(
     row: Row,
     cols: []const []const u8,
     raw_tail_col: ?[]const u8,
+    body_bytes_max: usize,
 ) Allocator.Error!void {
     w.writeAll("  ") catch return error.OutOfMemory;
     for (cols, 0..) |col, i| {
@@ -2409,7 +2612,8 @@ fn write_toon_row(
             false;
         if (is_raw_tail) {
             const txt = try cell.format_text(arena);
-            model_text.raw(w, txt) catch return error.OutOfMemory;
+            const clipped = try clip_body_text(arena, txt, body_bytes_max);
+            model_text.raw(w, clipped) catch return error.OutOfMemory;
         } else {
             switch (cell) {
                 .null => w.writeAll("null") catch return error.OutOfMemory,
@@ -2425,7 +2629,10 @@ fn write_toon_row(
                     const txt = if (b) "true" else "false";
                     w.writeAll(txt) catch return error.OutOfMemory;
                 },
-                .string => |s| model_text.cell(w, s) catch return error.OutOfMemory,
+                .string => |s| {
+                    const clipped = try clip_body_text(arena, s, body_bytes_max);
+                    model_text.cell(w, clipped) catch return error.OutOfMemory;
+                },
             }
         }
     }
@@ -2439,9 +2646,58 @@ fn contains_col(cols: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn cap_text(s: []const u8, max_bytes: usize) []const u8 {
+pub fn cap_text(s: []const u8, max_bytes: usize) []const u8 {
     if (s.len <= max_bytes) return s;
-    return s[0..max_bytes];
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
+
+pub fn clip_body_text(
+    arena: Allocator,
+    s: []const u8,
+    max_bytes: usize,
+) Allocator.Error![]const u8 {
+    if (max_bytes == 0 or s.len <= max_bytes) return s;
+    const ellipsis = "…";
+    if (max_bytes <= ellipsis.len) return cap_text(s, max_bytes);
+    const prefix = cap_text(s, max_bytes - ellipsis.len);
+    return std.mem.concat(arena, u8, &.{ prefix, ellipsis });
+}
+
+/// Returns the closest candidate name within edit distance 2 (or prefix/substring match), or `""`.
+pub fn suggest_closest_name(input: []const u8, candidates: []const []const u8) []const u8 {
+    if (input.len == 0 or input.len > 64) return "";
+    var best: []const u8 = "";
+    var best_dist: usize = 3;
+    for (candidates) |cand| {
+        if (cand.len > 64) continue;
+        const d = edit_distance_ci(input, cand);
+        if (d < best_dist) {
+            best_dist = d;
+            best = cand;
+        }
+    }
+    return best;
+}
+
+fn edit_distance_ci(a: []const u8, b: []const u8) usize {
+    var prev: [65]usize = undefined;
+    var curr: [65]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (a, 0..) |ca, i| {
+        curr[0] = i + 1;
+        const la = std.ascii.toLower(ca);
+        for (b, 0..) |cb, j| {
+            const cost: usize = if (la == std.ascii.toLower(cb)) 0 else 1;
+            const del = prev[j + 1] + 1;
+            const ins = curr[j] + 1;
+            const sub = prev[j] + cost;
+            curr[j + 1] = @min(@min(del, ins), sub);
+        }
+        @memcpy(prev[0 .. b.len + 1], curr[0 .. b.len + 1]);
+    }
+    return prev[b.len];
 }
 
 pub fn parse_string_array(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {

@@ -20,6 +20,7 @@ const look = @import("look.zig");
 const risk_review = @import("risk_review.zig");
 const query_module = @import("query.zig");
 const actor_module = @import("actor.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const Caller = @import("tools.zig").Caller;
 
 /// Maximum bytes kept for a single clipped line.
@@ -54,6 +55,8 @@ pub const CHILDREN_MAX: u32 = 20;
 pub const RESIDUE_MAX: u32 = 20;
 /// Maximum transcript messages rendered.
 pub const MESSAGES_MAX: u32 = 12;
+/// Maximum cloned query evidence packets rendered in a handoff packet.
+pub const QUERY_EVIDENCE_MAX: u32 = 4;
 
 /// Closed set of transcript message roles rendered in the last messages section.
 pub const MessageRole = resume_note.MessageRole;
@@ -143,6 +146,12 @@ pub const MessageEntry = struct {
     text: []const u8,
 };
 
+pub const QueryEvidence = struct {
+    qid: []const u8,
+    scope: []const u8 = "",
+    text: []const u8,
+};
+
 /// Pure data packet rendered into a deterministic resume text with no db or io calls.
 pub const Packet = struct {
     run_id: []const u8 = "",
@@ -174,6 +183,8 @@ pub const Packet = struct {
     residue_more: u32 = 0,
     messages: []const MessageEntry = &.{},
     messages_more: u32 = 0,
+    query_evidence: []const QueryEvidence = &.{},
+    query_evidence_more: u32 = 0,
 };
 
 pub const RenderError = error{ OutOfMemory, WriteFailed };
@@ -867,6 +878,7 @@ pub fn write(w: *Writer, packet: *const Packet) Writer.Error!void {
     try write_children(w, &wrote, packet.children, packet.children_more);
     try write_residue(w, &wrote, packet.residue, packet.residue_more);
     try write_messages(w, &wrote, packet.messages, packet.messages_more);
+    try write_query_evidence(w, &wrote, packet.query_evidence, packet.query_evidence_more);
 }
 
 fn section_sep(w: *Writer, wrote: *bool) Writer.Error!void {
@@ -1227,6 +1239,125 @@ fn write_messages(
     for (items[win.start..]) |msg| {
         try w.print("\n  - {t}: ", .{msg.role});
         try write_clipped_line(w, msg.text, LINE_BYTES_MAX);
+    }
+    try write_more(w, win.cut +| more);
+}
+
+/// Returns the active dynamic subagent handoff packet byte budget from `ContextBudget`.
+pub fn active_handoff_bytes_max() usize {
+    const budget = context_budget.active() orelse
+        context_budget.ContextBudget.for_tier(.standard);
+    return budget.query_handoff_bytes_max;
+}
+
+/// Formats a cloned `qid`/query packet as compact TOON 4.4 / `fx2` text (never bloated JSON),
+/// bounded cleanly at line and UTF-8 boundaries to `max_bytes`.
+pub fn format_query_packet_toon(
+    arena: Allocator,
+    qid: []const u8,
+    scope: []const u8,
+    raw_text: []const u8,
+    max_bytes: usize,
+) Allocator.Error![]const u8 {
+    const cap = if (max_bytes > 0) max_bytes else active_handoff_bytes_max();
+    const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
+
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    const has_toon_head = std.mem.startsWith(u8, trimmed, "summary:") or
+        std.mem.startsWith(u8, trimmed, "Data of ");
+    if (!has_toon_head) {
+        const label = if (scope.len > 0) scope else "query";
+        if (qid.len > 0) {
+            w.print("summary: {s} (qid={s})\n", .{ label, qid }) catch return error.OutOfMemory;
+        } else {
+            w.print("summary: {s}\n", .{label}) catch return error.OutOfMemory;
+        }
+        w.writeAll(if (trimmed.len == 0) "shown: none\n" else "shown: all\n") catch
+            return error.OutOfMemory;
+    }
+    if (trimmed.len > 0) {
+        w.writeAll(trimmed) catch return error.OutOfMemory;
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
+    return trim_packet_toon(arena, aw.written(), cap, qid);
+}
+
+fn trim_packet_toon(
+    arena: Allocator,
+    text: []const u8,
+    max_bytes: usize,
+    qid: []const u8,
+) Allocator.Error![]const u8 {
+    if (max_bytes == 0 or text.len <= max_bytes) return text;
+    const note = if (qid.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "shown: trimmed to {d}B handoff budget (continue=\"{s}\")\n",
+            .{ max_bytes, qid },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "shown: trimmed to {d}B handoff budget\n",
+            .{max_bytes},
+        );
+    if (note.len >= max_bytes) return utf8_prefix(note, max_bytes);
+    const keep_max = max_bytes - note.len;
+    var end = utf8_prefix(text, keep_max).len;
+    if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
+        end = nl + 1;
+    } else if (end > 0 and end + 1 <= keep_max) {
+        return std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
+    }
+    return std.mem.concat(arena, u8, &.{ text[0..end], note });
+}
+
+fn utf8_prefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
+
+fn write_query_evidence(
+    w: *Writer,
+    wrote: *bool,
+    items: []const QueryEvidence,
+    more: u32,
+) Writer.Error!void {
+    if (items.len == 0 and more == 0) return;
+    try section_sep(w, wrote);
+    try w.writeAll("Query evidence:");
+    const win = head_window(items.len, QUERY_EVIDENCE_MAX);
+    const total_budget = active_handoff_bytes_max();
+    const per_item = if (win.shown > 0) @max(total_budget / win.shown, 256) else total_budget;
+    for (items[0..win.shown]) |item| {
+        try w.print("\n  [{s}", .{item.qid});
+        if (item.scope.len > 0) try w.print(" {s}", .{item.scope});
+        try w.writeAll("]\n");
+        const trimmed = std.mem.trim(u8, item.text, " \t\r\n");
+        const body = if (trimmed.len <= per_item) trimmed else blk: {
+            var end = utf8_prefix(trimmed, per_item).len;
+            if (std.mem.findScalarLast(u8, trimmed[0..end], '\n')) |nl| {
+                if (nl > 0) end = nl;
+            }
+            break :blk trimmed[0..end];
+        };
+        var line_it = std.mem.splitScalar(u8, body, '\n');
+        var first = true;
+        while (line_it.next()) |line| {
+            if (!first) try w.writeByte('\n');
+            first = false;
+            try w.writeAll("    ");
+            try w.writeAll(line);
+        }
+        if (body.len < trimmed.len) {
+            try w.print("\n    shown: trimmed to {d}B handoff budget (continue=\"{s}\")", .{
+                per_item,
+                item.qid,
+            });
+        }
     }
     try write_more(w, win.cut +| more);
 }

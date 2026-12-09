@@ -54,8 +54,7 @@ const ARCH_WINDOW_DEFAULT: u32 = 100;
 const ARCH_WINDOW_MAX: u32 = 300;
 const COUPLED_COMMIT_FILES_MAX: usize = 50;
 const COUPLED_PAIRS_MAX: usize = 10_000;
-const HUNK_SNIPPET_BYTES_MAX: usize = 240;
-const HUNK_SNIPPET_LINES_MAX: usize = 8;
+const HUNK_SNIPPET_LINES_MAX: usize = 16;
 const SOURCE_BYTES_MAX: usize = 1024 * 1024;
 
 pub const QueryRequest = struct {
@@ -189,11 +188,20 @@ pub fn execute_json(
         );
     }
     const table = std.meta.stringToEnum(GitTable, from_val.string) orelse {
+        const sug = file_query.suggest_closest_name(from_val.string, GitTable.ALL_NAMES);
+        if (sug.len > 0) {
+            return file_query.fail_result(try std.fmt.allocPrint(
+                arena,
+                "Error: git_query: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
+                    "Next step: query{{from=\"{s}\", limit=20}}",
+                .{ from_val.string, sug, sug },
+            ));
+        }
         return file_query.fail_result(try std.fmt.allocPrint(
             arena,
             "Error: git_query: unknown table \"{s}\".\n" ++
-                "Next step: use one of: commits, diff, hunks, blame, status, " ++
-                "branches, git_coupled, git_churn, symbol_history.",
+                "Next step: query{{from=\"commits\", limit=20}} (valid: commits, diff, hunks, " ++
+                "blame, status, branches, git_coupled, git_churn, symbol_history)",
             .{from_val.string},
         ));
     };
@@ -624,7 +632,14 @@ fn exec_hunks(
             continue;
         }
         if (in_hunk and line.len > 0 and (line[0] == ' ' or line[0] == '+' or line[0] == '-')) {
-            try append_snippet_line(arena, &snippet, &snippet_lines, &snippet_capped, line);
+            try append_snippet_line(
+                arena,
+                &snippet,
+                &snippet_lines,
+                &snippet_capped,
+                line,
+                bounds.effective_body_bytes(),
+            );
         }
     }
 
@@ -1250,7 +1265,14 @@ fn exec_symbol_history(
                 continue;
             }
             if (std.mem.startsWith(u8, line, "@@ ") or line[0] == '+' or line[0] == '-') {
-                try append_snippet_line(arena, &snippet, &snippet_lines, &snippet_capped, line);
+                try append_snippet_line(
+                    arena,
+                    &snippet,
+                    &snippet_lines,
+                    &snippet_capped,
+                    line,
+                    bounds.effective_body_bytes(),
+                );
             }
         }
         if (snippet_capped) try snippet.appendSlice(arena, "...");
@@ -1481,6 +1503,16 @@ fn finish_pipeline(
     req: QueryRequest,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    const default_grouped = switch (req.table) {
+        .hunks, .blame => req.group.len == 0,
+        .commits, .diff, .status, .branches, .git_coupled, .git_churn, .symbol_history => false,
+    };
+    const raw_tail_col: ?[]const u8 = switch (req.table) {
+        .commits, .branches => "subject",
+        .hunks, .symbol_history => "snippet",
+        .blame => "text",
+        .diff, .status, .git_coupled, .git_churn => null,
+    };
     return file_query.run_pipeline(
         arena,
         raw_rows,
@@ -1496,7 +1528,8 @@ fn finish_pipeline(
             .order = req.order,
             .limit = req.limit,
             .offset = req.offset,
-            .grouped_output = req.grouped_output orelse false,
+            .grouped_output = req.grouped_output orelse default_grouped,
+            .raw_tail_col = raw_tail_col,
         },
         bounds,
     );
@@ -1583,6 +1616,7 @@ fn append_snippet_line(
     lines_added: *usize,
     capped: *bool,
     line: []const u8,
+    max_bytes: usize,
 ) Allocator.Error!void {
     if (capped.*) return;
     if (lines_added.* >= HUNK_SNIPPET_LINES_MAX) {
@@ -1590,14 +1624,14 @@ fn append_snippet_line(
         return;
     }
     const sep_len: usize = if (snippet.items.len > 0) 1 else 0;
-    if (snippet.items.len + sep_len >= HUNK_SNIPPET_BYTES_MAX) {
+    if (snippet.items.len + sep_len >= max_bytes) {
         capped.* = true;
         return;
     }
     if (sep_len > 0) try snippet.append(arena, '\n');
-    const avail = HUNK_SNIPPET_BYTES_MAX - snippet.items.len;
+    const avail = max_bytes - snippet.items.len;
     if (line.len > avail) {
-        try snippet.appendSlice(arena, line[0..avail]);
+        try snippet.appendSlice(arena, file_query.cap_text(line, avail));
         capped.* = true;
     } else {
         try snippet.appendSlice(arena, line);
@@ -1680,4 +1714,79 @@ fn locate_symbol_span(
         }
     }
     return null;
+}
+
+test "git_query: TOON/fx2 rawtail, fuzzy unknown table Error/Next step, and ContextBudget scaling" {
+    const testing = std.testing;
+    const context_budget = @import("../codemode/context_budget.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Unknown table fuzzy recovery emits Error: + did you mean + Next step:.
+    const bad_req = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        "{\"from\":\"commtis\"}",
+        .{},
+    );
+    const bad_res = try execute_json(testing.io, arena, null, ".", bad_req, .{});
+    try testing.expect(bad_res.failed);
+    try testing.expect(std.mem.startsWith(u8, bad_res.error_text, "Error: "));
+    try testing.expect(std.mem.find(u8, bad_res.error_text, "did you mean \"commits\"") != null);
+    try testing.expect(
+        std.mem.find(u8, bad_res.error_text, "Next step: query{from=\"commits\"") != null,
+    );
+
+    // 2. finish_pipeline emits rawtail subject:raw for commits and scales rows with ContextBudget.
+    var rows: std.ArrayList(Row) = .empty;
+    var i: usize = 0;
+    while (i < 50) : (i += 1) {
+        var r: Row = .empty;
+        const hash = try std.fmt.allocPrint(arena, "h{d:0>6}", .{i});
+        const short_hash = try std.fmt.allocPrint(arena, "h{d:0>3}", .{i});
+        const subj = try std.fmt.allocPrint(arena, "Commit {d}", .{i});
+        try r.put(arena, "hash", .{ .string = hash });
+        try r.put(arena, "short_hash", .{ .string = short_hash });
+        try r.put(arena, "author", .{ .string = "Alice" });
+        try r.put(arena, "email", .{ .string = "a@example.com" });
+        try r.put(arena, "date", .{ .string = "2026-12-09" });
+        try r.put(arena, "subject", .{ .string = subj });
+        try r.put(arena, "files_count", .{ .int = 1 });
+        try r.put(arena, "insertions", .{ .int = 2 });
+        try r.put(arena, "deletions", .{ .int = 1 });
+        try rows.append(arena, r);
+    }
+
+    {
+        const guard = context_budget.WindowGuard.enter(32_768);
+        defer guard.exit();
+        const compact = try finish_pipeline(
+            arena,
+            rows.items,
+            &COMMITS_COLS,
+            "commits",
+            false,
+            .{ .table = .commits },
+            .{},
+        );
+        try testing.expectEqual(@as(usize, 20), compact.rows.len);
+        try testing.expect(std.mem.find(u8, compact.text, "summary: 50 commits rows") != null);
+        try testing.expect(std.mem.find(u8, compact.text, "subject:raw}:") != null);
+    }
+    {
+        const guard = context_budget.WindowGuard.enter(1_048_576);
+        defer guard.exit();
+        const huge = try finish_pipeline(
+            arena,
+            rows.items,
+            &COMMITS_COLS,
+            "commits",
+            false,
+            .{ .table = .commits },
+            .{},
+        );
+        try testing.expectEqual(@as(usize, 50), huge.rows.len);
+        try testing.expect(std.mem.find(u8, huge.text, "shown: all") != null);
+    }
 }

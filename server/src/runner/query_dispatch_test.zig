@@ -11,6 +11,7 @@ const Store = @import("../scout/store.zig");
 const Scout = @import("../scout/tool.zig").Scout;
 const start_scout = @import("../subagent/start_scout.zig");
 const input_check = @import("../subagent/input_check.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 
 const DispatchFixture = struct {
     tmp: testing.TmpDir,
@@ -131,7 +132,11 @@ const DispatchFixture = struct {
             .session = "s_disp",
         };
         self.coord.scout = &self.scout;
-        self.coord.coordinator.scout = .{ .scout = &self.scout, .gate = .{} };
+        self.coord.coordinator.scout = .{
+            .scout = &self.scout,
+            .gate = .{},
+            .query_handles = &self.coord.query_state.virtual_handles,
+        };
     }
 
     fn deinit(self: *DispatchFixture) void {
@@ -854,4 +859,309 @@ test "query dispatch: handle path confinement drops traversal, NUL, and root-onl
     const pipe_res = try fx.coord.query(arena, pipe_args);
     try testing.expect(!pipe_res.failed);
     try testing.expect(std.mem.find(u8, pipe_res.text, "0 paths in source handle") != null);
+}
+
+test "query dispatch: ContextBudget tier scaling (compact vs huge)" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Seed 55 rows + a 4KB body row into app.db and 55 entries into config/many.json.
+    const app_db_path = try std.fs.path.join(arena, &.{ fx.root, "app.db" });
+    const app_db_z = try arena.dupeSentinel(u8, app_db_path, 0);
+    {
+        var app_db = try sqlite.Db.open(app_db_z, .read_write);
+        defer app_db.close();
+        try app_db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
+        var i: usize = 1;
+        while (i <= 55) : (i += 1) {
+            const sql = try std.fmt.allocPrintSentinel(
+                arena,
+                "INSERT INTO notes(id, body) VALUES ({d}, 'note-{d:0>3}');",
+                .{ i, i },
+                0,
+            );
+            try app_db.exec(sql);
+        }
+        const long_body = try arena.alloc(u8, 3500);
+        @memset(long_body, 'A');
+        const long_sql = try std.fmt.allocPrintSentinel(
+            arena,
+            "INSERT INTO notes(id, body) VALUES (999, '{s}');",
+            .{long_body},
+            0,
+        );
+        try app_db.exec(long_sql);
+    }
+
+    var json_buf: std.Io.Writer.Allocating = .init(arena);
+    try json_buf.writer.writeByte('{');
+    var k: usize = 0;
+    while (k < 55) : (k += 1) {
+        if (k > 0) try json_buf.writer.writeByte(',');
+        try json_buf.writer.print("\"k{d:0>3}\":\"val-{d:0>3}\"", .{ k, k });
+    }
+    try json_buf.writer.writeByte('}');
+    try write_file(fx.tmp.dir, "config/many.json", json_buf.written());
+
+    // Compact tier (32K): default_rows=20, inline_bytes=8192, body_bytes_max=2048.
+    {
+        const guard = context_budget.WindowGuard.enter(32_768);
+        defer guard.exit();
+
+        const sql_compact = try fx.coord.query(
+            arena,
+            "{\"db\":\"app.db\",\"from\":\"notes\",\"order\":\"id\"}",
+        );
+        try testing.expect(!sql_compact.failed);
+        const sql_c_json = try parse_json(arena, sql_compact.details_json);
+        try testing.expectEqual(@as(usize, 20), sql_c_json.object.get("rows").?.array.items.len);
+        try testing.expect(sql_compact.text.len <= 8 * 1024);
+
+        const body_compact = try fx.coord.query(
+            arena,
+            "{\"db\":\"app.db\",\"from\":\"notes\",\"where\":{\"id\":999}}",
+        );
+        try testing.expect(!body_compact.failed);
+        try testing.expect(body_compact.text.len <= 8 * 1024);
+        // Rendered body is clipped to <= 2048 bytes while structured row retains full 3500 bytes.
+        try testing.expect(body_compact.text.len < 2400);
+        const body_c_json = try parse_json(arena, body_compact.details_json);
+        try testing.expectEqual(
+            @as(usize, 3500),
+            body_c_json.object.get("rows").?.array.items[0].object.get("body").?.string.len,
+        );
+
+        const file_compact = try fx.coord.query(
+            arena,
+            "{\"from\":\"json\",\"path\":\"config/many.json\"}",
+        );
+        try testing.expect(!file_compact.failed);
+        const file_c_json = try parse_json(arena, file_compact.details_json);
+        try testing.expectEqual(@as(usize, 20), file_c_json.object.get("rows").?.array.items.len);
+        try testing.expect(file_compact.text.len <= 8 * 1024);
+    }
+
+    // Huge tier (1M): query_default_rows=120, query_inline_bytes=32768, query_body_bytes_max=12288.
+    {
+        const guard = context_budget.WindowGuard.enter(1_048_576);
+        defer guard.exit();
+
+        const sql_huge = try fx.coord.query(
+            arena,
+            "{\"db\":\"app.db\",\"from\":\"notes\",\"order\":\"id\"}",
+        );
+        try testing.expect(!sql_huge.failed);
+        const sql_h_json = try parse_json(arena, sql_huge.details_json);
+        try testing.expectEqual(@as(usize, 56), sql_h_json.object.get("rows").?.array.items.len);
+
+        const body_huge = try fx.coord.query(
+            arena,
+            "{\"db\":\"app.db\",\"from\":\"notes\",\"where\":{\"id\":999}}",
+        );
+        try testing.expect(!body_huge.failed);
+        try testing.expect(body_huge.text.len > 3500);
+
+        const file_huge = try fx.coord.query(
+            arena,
+            "{\"from\":\"json\",\"path\":\"config/many.json\"}",
+        );
+        try testing.expect(!file_huge.failed);
+        const file_h_json = try parse_json(arena, file_huge.details_json);
+        try testing.expectEqual(@as(usize, 55), file_h_json.object.get("rows").?.array.items.len);
+    }
+}
+
+test "query dispatch: safe forgiving aliases and fuzzy Error/Next step recovery" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // 1. Safe aliases on SQLite Ymir entity: table, filter, fields, sort, max, skip.
+    const sql_alias = try fx.coord.query(
+        arena,
+        "{\"table\":\"runs\",\"filter\":{\"state\":\"done\"}," ++
+            "\"fields\":[\"id\",\"name\"],\"sort\":\"-created\",\"max\":1,\"skip\":0}",
+    );
+    try testing.expect(!sql_alias.failed);
+    const sql_a_json = try parse_json(arena, sql_alias.details_json);
+    try testing.expectEqual(@as(usize, 1), sql_a_json.object.get("rows").?.array.items.len);
+    try testing.expectEqualStrings(
+        "yw_d1",
+        sql_a_json.object.get("rows").?.array.items[0].object.get("id").?.string,
+    );
+
+    // 2. Safe aliases on structured file table: cols, order_by, take.
+    const file_alias = try fx.coord.query(
+        arena,
+        "{\"table\":\"json\",\"path\":\"config/settings.json\"," ++
+            "\"cols\":[\"key\",\"value\"],\"order_by\":\"key\",\"take\":1}",
+    );
+    try testing.expect(!file_alias.failed);
+    const file_a_json = try parse_json(arena, file_alias.details_json);
+    try testing.expectEqual(@as(usize, 1), file_a_json.object.get("rows").?.array.items.len);
+
+    // 3. Alias collision fails closed with Error: / Next step:.
+    const collide = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"table\":\"runs\",\"limit\":1}",
+    );
+    try testing.expect(collide.failed);
+    try testing.expect(std.mem.startsWith(u8, collide.text, "Error: "));
+    try testing.expect(std.mem.find(u8, collide.text, "Next step:") != null);
+
+    // 4. Strict refusal for genuinely unknown fields with fuzzy suggestion on SQL & virtual.
+    const bad_sql_field = try fx.coord.query(arena, "{\"from\":\"runs\",\"limt\":5}");
+    try testing.expect(bad_sql_field.failed);
+    try testing.expect(std.mem.startsWith(u8, bad_sql_field.text, "Error: "));
+    try testing.expect(std.mem.find(u8, bad_sql_field.text, "did you mean 'limit'") != null);
+    try testing.expect(std.mem.find(u8, bad_sql_field.text, "Next step:") != null);
+
+    const bad_virt_field = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\",\"limt\":5}",
+    );
+    try testing.expect(bad_virt_field.failed);
+    try testing.expect(std.mem.startsWith(u8, bad_virt_field.text, "Error: "));
+    try testing.expect(std.mem.find(u8, bad_virt_field.text, "did you mean 'limit'") != null);
+    try testing.expect(std.mem.find(u8, bad_virt_field.text, "Next step:") != null);
+
+    // 5. Fuzzy unknown entity recovery across unified tables.
+    const cases = [_]struct { typo: []const u8, expect: []const u8 }{
+        .{ .typo = "commtis", .expect = "commits" },
+        .{ .typo = "imprts", .expect = "imports" },
+        .{ .typo = "runz", .expect = "runs" },
+        .{ .typo = "diagnostcs", .expect = "diagnostics" },
+    };
+    for (cases) |c| {
+        const req = try std.fmt.allocPrint(arena, "{{\"from\":\"{s}\"}}", .{c.typo});
+        const res = try fx.coord.query(arena, req);
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.startsWith(u8, res.text, "Error: "));
+        try testing.expect(std.mem.find(u8, res.text, c.expect) != null);
+        try testing.expect(std.mem.find(u8, res.text, "Next step: query{from=\"") != null);
+    }
+}
+
+test "query dispatch: query={{clone=r.qid}} handoff for non-repo qids" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Seed an import file and initialize a tiny git repo in fx.root.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\pub fn run() void { app.send_packet("127.0.0.1"); }
+    );
+    try run_git_cmd(arena, fx.root, &.{ "git", "init", "-q" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Tester" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "t@example.com" });
+    try run_git_cmd(arena, fx.root, &.{
+        "git", "add", "src/app.zig", "src/net.zig", "config/settings.json",
+    });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-q", "-m", "Initial fixture commit" });
+
+    // Produce 4 non-repo qids: runs (SQLite), json (file), imports (graph), commits (git).
+    const runs_res = try fx.coord.query(arena, "{\"from\":\"runs\",\"select\":[\"id\",\"name\"]}");
+    try testing.expect(!runs_res.failed);
+    const runs_qid = try extract_qid(arena, runs_res.details_json);
+
+    const json_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\"}",
+    );
+    try testing.expect(!json_res.failed);
+    const json_qid = try extract_qid(arena, json_res.details_json);
+
+    const imports_res = try fx.coord.query(arena, "{\"from\":\"imports\",\"path\":\"src\"}");
+    try testing.expect(!imports_res.failed);
+    const imports_qid = try extract_qid(arena, imports_res.details_json);
+
+    const commits_res = try fx.coord.query(arena, "{\"from\":\"commits\"}");
+    try testing.expect(!commits_res.failed);
+    const commits_qid = try extract_qid(arena, commits_res.details_json);
+
+    // 1. Single SQLite qid handoff via start_scout.prepare_with + receive.
+    const single_val = try parse_json(
+        arena,
+        try std.fmt.allocPrint(arena, "[{{\"clone\":\"{s}\"}}]", .{runs_qid}),
+    );
+    const prep_single = try start_scout.prepare_with(
+        arena,
+        fx.coord.coordinator.scout,
+        null,
+        null,
+        "inspect runs",
+        .{ .query = single_val },
+    );
+    try testing.expect(!prep_single.failed);
+
+    var recv_store = Store.init(testing.allocator, "rx".*);
+    defer recv_store.deinit();
+    var recv_scout = fx.scout;
+    recv_scout.store = &recv_store;
+    recv_scout.session = "s_child";
+    const recv_ctx: start_scout.Context = .{
+        .scout = &recv_scout,
+        .gate = .none,
+        .query_handles = &fx.coord.query_state.virtual_handles,
+    };
+    const recv_single = try start_scout.receive(arena, recv_ctx, prep_single.text);
+    try testing.expect(std.mem.find(u8, recv_single, runs_qid) != null);
+    try testing.expect(std.mem.find(u8, recv_single, "summary: runs") != null);
+    try testing.expect(std.mem.find(u8, recv_single, "yw_d1") != null);
+
+    // 2. Multiple qids (all 4 non-repo backends) in one handoff.
+    const multi_val = try parse_json(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "[{{\"clone\":\"{s}\"}},{{\"clone\":\"{s}\"}}," ++
+                "{{\"clone\":\"{s}\"}},{{\"clone\":\"{s}\"}}]",
+            .{ runs_qid, json_qid, imports_qid, commits_qid },
+        ),
+    );
+    const prep_multi = try start_scout.prepare_with(
+        arena,
+        fx.coord.coordinator.scout,
+        null,
+        null,
+        "inspect all 4 packets",
+        .{ .query = multi_val },
+    );
+    try testing.expect(!prep_multi.failed);
+    const recv_multi = try start_scout.receive(arena, recv_ctx, prep_multi.text);
+    try testing.expect(std.mem.find(u8, recv_multi, "yw_d1") != null);
+    try testing.expect(std.mem.find(u8, recv_multi, "8080") != null);
+    try testing.expect(std.mem.find(u8, recv_multi, "app.zig") != null);
+    try testing.expect(std.mem.find(u8, recv_multi, "Initial fixture commit") != null);
+
+    // 3. Gate path confinement blocks cloning a virtual handle whose path is denied.
+    var denied_ctx = fx.coord.coordinator.scout.?;
+    denied_ctx.gate = .{ .check_fn = struct {
+        const agent = @import("agent.zig");
+
+        fn check(_: ?*anyopaque, _: agent.ToolCall) agent.GateResult {
+            return .{ .deny = "path denied by policy" };
+        }
+    }.check };
+    const json_only_val = try parse_json(
+        arena,
+        try std.fmt.allocPrint(arena, "[{{\"clone\":\"{s}\"}}]", .{json_qid}),
+    );
+    const denied_prep = try start_scout.prepare_with(
+        arena,
+        denied_ctx,
+        null,
+        null,
+        "blocked json",
+        .{ .query = json_only_val },
+    );
+    try testing.expect(denied_prep.failed);
+    try testing.expect(
+        std.mem.find(u8, denied_prep.text, "blocked: path denied by policy") != null,
+    );
 }

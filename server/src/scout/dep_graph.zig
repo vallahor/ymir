@@ -55,8 +55,6 @@ pub const QueryRequest = struct {
     stop: ?Stop = null,
 };
 
-const SNIPPET_BYTES_MAX: usize = 200;
-
 /// Executes a module dependency or call graph query from a JSON request object.
 pub fn execute_json(
     io: Io,
@@ -66,16 +64,37 @@ pub fn execute_json(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     if (request != .object) {
-        return file_query.fail_result("dep_graph: request must be a JSON object");
+        return file_query.fail_result(
+            "Error: dep_graph: request must be a JSON object.\n" ++
+                "Next step: query{from=\"imports\", path=\".\"}",
+        );
     }
     const obj = request.object;
     const from_val = obj.get("from") orelse
-        return file_query.fail_result("dep_graph: missing \"from\" table");
-    if (from_val != .string) return file_query.fail_result("dep_graph: \"from\" must be a string");
+        return file_query.fail_result(
+            "Error: dep_graph: missing \"from\" table.\n" ++
+                "Next step: query{from=\"imports\", path=\".\"}",
+        );
+    if (from_val != .string) {
+        return file_query.fail_result(
+            "Error: dep_graph: \"from\" must be a string.\n" ++
+                "Next step: query{from=\"imports\", path=\".\"}",
+        );
+    }
     const table = std.meta.stringToEnum(GraphTable, from_val.string) orelse {
+        const sug = file_query.suggest_closest_name(from_val.string, GraphTable.ALL_NAMES);
+        if (sug.len > 0) {
+            return file_query.fail_result(try std.fmt.allocPrint(
+                arena,
+                "Error: dep_graph: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
+                    "Next step: query{{from=\"{s}\", path=\".\"}}",
+                .{ from_val.string, sug, sug },
+            ));
+        }
         return file_query.fail_result(try std.fmt.allocPrint(
             arena,
-            "dep_graph: unknown table \"{s}\"",
+            "Error: dep_graph: unknown table \"{s}\". Valid tables: imports, callers.\n" ++
+                "Next step: query{{from=\"imports\", path=\".\"}}",
             .{from_val.string},
         ));
     };
@@ -180,6 +199,7 @@ pub fn execute(
                 }
             }
 
+            const grouped_imports = req.grouped_output orelse (req.group.len == 0);
             return file_query.run_pipeline(
                 arena,
                 raw_rows.items,
@@ -195,13 +215,14 @@ pub fn execute(
                     .order = req.order,
                     .limit = req.limit,
                     .offset = req.offset,
-                    .grouped_output = req.grouped_output orelse false,
+                    .grouped_output = grouped_imports,
                     .raw_tail_col = null,
                 },
                 bounds,
             );
         },
         .callers => {
+            const body_cap = bounds.effective_body_bytes();
             // Optional literal prefilter when callee is known
             const prefilter = extract_callee_prefilter(req.callee, req.where);
 
@@ -233,7 +254,7 @@ pub fn execute(
                     try row.put(arena, "line", .{ .int = @intCast(call.line) });
                     try row.put(arena, "enclosing", .{ .string = call.enclosing });
                     try row.put(arena, "callee", .{ .string = call.callee });
-                    try row.put(arena, "snippet", .{ .string = cap_snippet(call.text) });
+                    try row.put(arena, "snippet", .{ .string = cap_snippet(call.text, body_cap) });
                     try raw_rows.append(arena, row);
                 }
             }
@@ -264,20 +285,25 @@ pub fn execute(
             }
             // Re-render grouped callers with the exact fx2 header:
             // `"path"[n]{line,enclosing,snippet:raw}:` while preserving all 5 columns in `.rows`.
-            const fx2_text = try file_query.render_toon(
+            const fx2_res = try file_query.render_toon_bounded(
                 arena,
                 "callers",
                 result.rows,
                 &.{ "path", "line", "enclosing", "snippet" },
                 result.total,
-                @min(req.limit orelse bounds.default_limit, bounds.max_limit),
+                @min(req.limit orelse bounds.effective_default_limit(), bounds.max_limit),
                 result.files_scanned,
                 result.truncated,
                 true,
                 "snippet",
+                .{
+                    .inline_bytes_max = bounds.effective_inline_bytes(),
+                    .body_bytes_max = body_cap,
+                },
             );
             var out = result;
-            out.text = fx2_text;
+            out.text = fx2_res.text;
+            out.truncated = result.truncated or fx2_res.trimmed;
             return out;
         },
     }
@@ -334,10 +360,9 @@ fn callee_matches(actual: []const u8, wanted: []const u8) bool {
     return false;
 }
 
-fn cap_snippet(s: []const u8) []const u8 {
+fn cap_snippet(s: []const u8, max_bytes: usize) []const u8 {
     const trimmed = std.mem.trim(u8, s, " \t\r\n");
-    if (trimmed.len <= SNIPPET_BYTES_MAX) return trimmed;
-    return trimmed[0..SNIPPET_BYTES_MAX];
+    return file_query.cap_text(trimmed, max_bytes);
 }
 
 // ============================================================================

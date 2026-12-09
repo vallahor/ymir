@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const catalog_module = @import("../codemode/catalog.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
@@ -2435,7 +2436,114 @@ fn is_known_handle(coordination: *Coordination, id: []const u8) bool {
     return false;
 }
 
+const ALL_UNIFIED_TABLES = [_][]const u8{
+    // Ymir entities
+    "runs",        "events",           "mail",           "messages",
+    "settings",    "session_settings", "kv",             "lessons",
+    "plans",       "steps",            "criteria",       "entries",
+    "decisions",   "plan_runs",        "plan_sessions",  "reports",
+    "checks",      "projects",         "sessions",       "branches",
+    "reviews",     "created",          "backlog",        "requests",
+    "commitments", "commitment_parts", "strategies",
+    // Repo / AST entities
+        "files",
+    "symbols",     "calls",            "strings",        "comments",
+    "imports",     "refs",             "headings",       "code_blocks",
+    "links",       "pairs",            "ast",
+    // Structured file tables
+               "json",
+    "jsonl",       "sections",         "zon",            "toml",
+    "csv",         "env",
+    // Graph tables
+                 "callers",
+    // Git tables
+           "commits",
+    "diff",        "hunks",            "blame",          "status",
+    "git_coupled", "git_churn",        "symbol_history",
+    // Obs tables
+    "logs",
+    "procs",       "diagnostics",
+};
+
+const VirtualArgKey = enum {
+    from,
+    path,
+    paths,
+    files,
+    where,
+    select,
+    group,
+    agg,
+    order,
+    limit,
+    offset,
+    grouped,
+    @"continue",
+    recall,
+    to,
+    pipe,
+    callee,
+    rev,
+    range,
+    base,
+    symbol,
+    from_line,
+    to_line,
+    window,
+    tail,
+
+    const ALL_NAMES: []const []const u8 = blk: {
+        const fields = @typeInfo(VirtualArgKey).@"enum".field_names;
+        var arr: [fields.len][]const u8 = undefined;
+        for (fields, 0..) |f, i| arr[i] = f;
+        const final = arr;
+        break :blk &final;
+    };
+};
+
+fn validate_virtual_keys(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    from_name: []const u8,
+) Allocator.Error!?[]const u8 {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.meta.stringToEnum(VirtualArgKey, key) == null) {
+            const sug = file_query.suggest_closest_name(key, VirtualArgKey.ALL_NAMES);
+            const tbl = if (from_name.len > 0) from_name else "files";
+            if (sug.len > 0) {
+                return try arena.print(
+                    "Error: query: unknown field '{s}'; did you mean '{s}'?\n" ++
+                        "Next step: query{{from=\"{s}\", {s}=...}}",
+                    .{ key, sug, tbl, sug },
+                );
+            }
+            return try arena.print(
+                "Error: query: unknown field '{s}' on '{s}'.\n" ++
+                    "Next step: query{{from=\"{s}\", limit=20}}",
+                .{ key, tbl, tbl },
+            );
+        }
+    }
+    return null;
+}
+
 fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    const sug = file_query.suggest_closest_name(name, &ALL_UNIFIED_TABLES);
+    if (sug.len > 0) {
+        return arena.print(
+            "Error: query: unknown table '{s}'; did you mean '{s}'?\n" ++
+                "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
+                "entries, lessons, settings), Repo/AST (files, symbols, calls, strings, " ++
+                "comments, imports, refs, headings, code_blocks, links, pairs, ast), " ++
+                "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
+                "callers), Git (commits, diff, hunks, blame, status, branches, " ++
+                "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
+                "Next step: query{{from=\"{s}\", limit=20}}",
+            .{ name, sug, sug },
+        );
+    }
     return arena.print(
         "Error: query: unknown table '{s}'.\n" ++
             "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
@@ -2444,8 +2552,7 @@ fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]con
             "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
             "callers), Git (commits, diff, hunks, blame, status, branches, " ++
             "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
-            "Next step: call contract(\"query\") or pass a valid table in " ++
-            "query{{from=\"...\"}}.",
+            "Next step: query{{from=\"runs\", limit=20}} or call contract(\"query\").",
         .{name},
     );
 }
@@ -2564,8 +2671,9 @@ fn classify_batch(
     }
     if (saw_sql and saw_repo) {
         return .{
-            .err = "query: mixed SQL and repo items in queries batch are not supported; " ++
-                "split SQL/Ymir queries and repo/AST queries into separate query{} calls",
+            .err = "Error: query: mixed SQL and repo items in queries batch are not supported.\n" ++
+                "Next step: split SQL/Ymir queries and repo/AST queries into separate " ++
+                "query{} calls.",
         };
     }
     if (saw_repo) return .{ .backend = .repo };
@@ -2605,8 +2713,9 @@ fn classify_query(
             if (query_session.looks_like_qid(fv.string) or looks_like_scout_handle(fv.string)) {
                 return route_handle(coordination, arena, fv.string);
             }
+            if (query_sql.is_ymir_entity(fv.string)) return .{ .backend = .sql };
             if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
-            return .{ .backend = .sql };
+            return .{ .err = try unknown_table_error(arena, fv.string) };
         }
     }
     if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
@@ -3121,6 +3230,16 @@ fn run_virtual_query(
         .obs, .sql, .repo => {},
     }
 
+    const from_hint = if (effective_obj.get("from")) |fv|
+        (if (fv == .string) fv.string else "")
+    else
+        "";
+    if (try validate_virtual_keys(arena, effective_obj, from_hint)) |key_err| {
+        return .{ .failed = true, .text = key_err };
+    }
+
+    const budget = context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
+    const vbounds = file_query.Bounds.for_budget(budget);
     const root_path = if (coordination.root.len > 0) coordination.root else ".";
     const effective_val: std.json.Value = .{ .object = effective_obj };
 
@@ -3141,7 +3260,7 @@ fn run_virtual_query(
                 arena,
                 root_dir,
                 effective_val,
-                .{},
+                vbounds,
             );
         },
         .graph => blk: {
@@ -3160,7 +3279,7 @@ fn run_virtual_query(
                 arena,
                 root_dir,
                 effective_val,
-                .{},
+                vbounds,
             );
         },
         .git => try git_query.execute_json(
@@ -3169,7 +3288,7 @@ fn run_virtual_query(
             null,
             root_path,
             effective_val,
-            .{},
+            vbounds,
         ),
         .obs => blk: {
             var opened_dir: ?std.Io.Dir = std.Io.Dir.cwd().openDir(coordination.io, root_path, .{
@@ -3185,17 +3304,26 @@ fn run_virtual_query(
                 arena,
                 obs_ctx,
                 effective_val,
-                obs_query.DEFAULT_BOUNDS,
+                obs_query.bounds_for_budget(budget),
             );
         },
         .sql, .repo => unreachable,
     };
 
     if (qres.failed) {
-        return .{
-            .failed = true,
-            .text = if (qres.error_text.len > 0) qres.error_text else "query: virtual query failed",
-        };
+        const raw_err = if (qres.error_text.len > 0)
+            qres.error_text
+        else
+            "query: virtual query failed";
+        const err_out = if (std.mem.startsWith(u8, raw_err, "Error: ") and
+            std.mem.find(u8, raw_err, "Next step:") != null)
+            raw_err
+        else
+            try arena.print(
+                "Error: {s}\nNext step: query{{from=\"{s}\", limit=20}}",
+                .{ raw_err, if (from_hint.len > 0) from_hint else "files" },
+            );
+        return .{ .failed = true, .text = err_out };
     }
 
     const spec_json = if (continuing_qid.len > 0) blk: {
@@ -3220,15 +3348,37 @@ fn run_virtual_query(
         (if (lv == .integer and lv.integer > 0)
             @intCast(@min(lv.integer, std.math.maxInt(u32)))
         else
-            64)
+            budget.query_default_rows)
     else
-        64;
+        budget.query_default_rows;
     const returned_count: u32 = @intCast(@min(qres.shown, std.math.maxInt(u32)));
     const has_more = qres.truncated or (effective_offset + qres.shown < qres.total);
 
+    var rendered_text = qres.text;
+    if (has_more and qid.len > 0 and std.mem.find(u8, rendered_text, qid) == null) {
+        const cont_line = try arena.print("shown: continue=\"{s}\"\n", .{qid});
+        if (rendered_text.len + cont_line.len <= budget.query_inline_bytes) {
+            rendered_text = try std.mem.concat(arena, u8, &.{ rendered_text, cont_line });
+        } else {
+            rendered_text = (try file_query.trim_toon_to_budget(
+                arena,
+                rendered_text,
+                budget.query_inline_bytes,
+                qid,
+            )).text;
+        }
+    } else if (rendered_text.len > budget.query_inline_bytes) {
+        rendered_text = (try file_query.trim_toon_to_budget(
+            arena,
+            rendered_text,
+            budget.query_inline_bytes,
+            qid,
+        )).text;
+    }
+
     const details_json = try build_virtual_details_json(
         arena,
-        qres.text,
+        rendered_text,
         qres.rows,
         qres.total,
         has_more,
@@ -3239,7 +3389,7 @@ fn run_virtual_query(
         qid,
         backend,
         spec_json,
-        qres.text,
+        rendered_text,
         details_json,
         effective_offset,
         effective_limit,
@@ -3249,7 +3399,7 @@ fn run_virtual_query(
     );
 
     return .{
-        .text = qres.text,
+        .text = rendered_text,
         .details_json = details_json,
         .failed = false,
     };
@@ -3276,8 +3426,19 @@ pub fn query_with(
             "Next step: call query{from=\"...\"}.",
     };
 
-    // Fast path: recall=<qid> for cached virtual backend handles without re-executing.
-    if (parsed.object.get("recall")) |rv| {
+    // Normalize safe forgiving top-level aliases across all unified query backends
+    // (table->from, filter->where, fields/cols/columns->select, sort/order_by->order,
+    // max/take->limit, skip->offset) when the canonical key is absent.
+    const normalized_root: std.json.ObjectMap = switch (try query_sql.normalize_top_aliases(
+        arena,
+        parsed.object,
+    )) {
+        .ok => |obj| obj,
+        .err => |alias_err| return .{ .failed = true, .text = alias_err },
+    };
+
+    // Fast path: recall=<qid> for cached virtual/SQL backend handles without re-executing.
+    if (normalized_root.get("recall")) |rv| {
         if (rv == .string and rv.string.len > 0) {
             if (coordination.query_state.virtual_handles.get(rv.string)) |vh| {
                 if (vh.backend != .repo) {
@@ -3292,8 +3453,8 @@ pub fn query_with(
     }
 
     // Resolve cross-source qid pipelines (Syntax A: to/pipe; Syntax B: path/paths).
-    var effective_val = parsed;
-    switch (try resolve_pipeline(coordination, arena, parsed.object)) {
+    var effective_val: std.json.Value = .{ .object = normalized_root };
+    switch (try resolve_pipeline(coordination, arena, normalized_root)) {
         .none => {},
         .rewritten => |obj| effective_val = .{ .object = obj },
         .empty_result => |empty_res| return empty_res,
@@ -3327,7 +3488,8 @@ pub fn query_with(
             }
             const scout = coordination.active_scout() orelse return .{
                 .failed = true,
-                .text = "query: repository/AST queries require an active session scout",
+                .text = "Error: query: repository/AST queries require an active session scout.\n" ++
+                    "Next step: run inside an active session or query a SQLite/Ymir table.",
             };
             const res = try repo_query.run_repo_query_value(scout, arena, effective_val, true, .{
                 .stop = stop,
