@@ -145,15 +145,24 @@ pub const SearchResult = extern struct {
 
 comptime {
     assert(@sizeOf(CreateOptions) == 88);
+    assert(@offsetOf(CreateOptions, "ai_mode") == 35);
     assert(@offsetOf(MixedResult, "count") == 16);
     assert(@offsetOf(MixedResult, "total_dirs") == 28);
     assert(@offsetOf(MixedItem, "relative_path") == 8);
     assert(@offsetOf(MixedItem, "display") == 16);
     assert(@sizeOf(GrepMatch) == 136);
+    assert(@offsetOf(GrepMatch, "total_frecency") == 72);
     assert(@offsetOf(GrepMatch, "line_number") == 96);
     assert(@offsetOf(GrepMatch, "column") == 112);
+    assert(@offsetOf(GrepMatch, "fuzzy_score") == 128);
+    assert(@offsetOf(GrepMatch, "has_fuzzy") == 130);
+    assert(@offsetOf(GrepMatch, "is_binary") == 131);
+    assert(@offsetOf(GrepMatch, "is_definition") == 132);
     assert(@sizeOf(GrepResult) == 40);
     assert(@sizeOf(FileItem) == 72);
+    assert(@offsetOf(FileItem, "size") == 24);
+    assert(@offsetOf(FileItem, "total_frecency") == 56);
+    assert(@offsetOf(FileItem, "is_binary") == 64);
     assert(@sizeOf(SearchResult) == 48);
 }
 
@@ -205,6 +214,33 @@ pub const Api = struct {
         page_size: u32,
     ) callconv(.c) ?*FfiResult,
     free_search_result: *const fn (result: *SearchResult) callconv(.c) void,
+    /// Optional 0.11.0 AI symbol (`fff_search`): frecency-ranked fuzzy file search.
+    search: ?*const fn (
+        handle: *anyopaque,
+        query: [*:0]const u8,
+        current: ?[*:0]const u8,
+        max_threads: u32,
+        page_index: u32,
+        page_size: u32,
+        combo_boost: i32,
+        min_combo: u32,
+    ) callconv(.c) ?*FfiResult = null,
+    /// Optional 0.11.0 AI symbol (`fff_multi_grep_ex`): single-pass multi-pattern grep.
+    multi_grep_ex: ?*const fn (
+        handle: *anyopaque,
+        patterns: [*:0]const u8,
+        constraints: ?[*:0]const u8,
+        max_file_size: u64,
+        max_per_file: u32,
+        smart_case: bool,
+        file_offset: u32,
+        page_limit: u32,
+        budget_ms: u64,
+        enforce_budget: bool,
+        before: u32,
+        after: u32,
+        classify: u8,
+    ) callconv(.c) ?*FfiResult = null,
 };
 
 // The library ----------------------------------------------------------------------------------
@@ -237,10 +273,16 @@ pub const Library = struct {
         var api: Api = undefined;
         const field_names = @typeInfo(Api).@"struct".field_names;
         inline for (field_names) |name| {
-            @field(api, name) = library.lookup(@FieldType(Api, name), "fff_" ++ name) orelse {
-                std.log.debug("fff: {s} has no fff_{s}", .{ path, name });
-                return error.SymbolMissing;
-            };
+            const FieldType = @FieldType(Api, name);
+            if (@typeInfo(FieldType) == .optional) {
+                const ChildType = @typeInfo(FieldType).optional.child;
+                @field(api, name) = library.lookup(ChildType, "fff_" ++ name);
+            } else {
+                @field(api, name) = library.lookup(FieldType, "fff_" ++ name) orelse {
+                    std.log.debug("fff: {s} has no fff_{s}", .{ path, name });
+                    return error.SymbolMissing;
+                };
+            }
         }
         return .{ .library = library, .api = api };
     }
@@ -347,6 +389,9 @@ pub const IndexOptions = struct {
     /// fff's index of file contents and its mmap cache: a grep skips the files that cannot
     /// match, for more memory.
     content: bool = false,
+    /// Activates libfff_c 0.11.0 AI features (`CreateOptions.ai_mode`); falls back to `false`
+    /// if the loaded library rejects `ai_mode = true`.
+    ai_mode: bool = true,
 };
 
 pub const CallError = error{
@@ -355,10 +400,60 @@ pub const CallError = error{
     OutOfMemory,
 };
 
-pub const GrepMode = enum(u8) { plain = 0, regex = 1 };
+pub const AiCallError = CallError || error{
+    /// Optional 0.11.0 AI symbol is absent in the loaded library.
+    Unsupported,
+};
+
+pub const GrepMode = enum(u8) { plain = 0, regex = 1, fuzzy = 2 };
+
+/// Definition/usage classification mode for `fff_live_grep_ex` and `fff_multi_grep_ex`.
+pub const ClassifyMode = enum(u8) {
+    none = 0,
+    classify = 1,
+    definition_only = 2,
+    usage_only = 3,
+};
+
+pub const GrepOptions = struct {
+    mode: GrepMode = .plain,
+    limit: u32 = 64,
+    per_file: u32 = 0,
+    smart_case: bool = false,
+    before: u32 = 0,
+    after: u32 = 0,
+    classify: ClassifyMode = .none,
+};
 
 /// One matched line. `path` is relative to the index's folder, with `/` separators.
-pub const Hit = struct { path: []const u8, line: u32, column: u32, text: []const u8 };
+pub const Hit = struct {
+    path: []const u8,
+    line: u32,
+    column: u32,
+    text: []const u8,
+    is_definition: bool = false,
+    total_frecency: i64 = 0,
+    fuzzy_score: u16 = 0,
+    has_fuzzy: bool = false,
+};
+
+/// One frecency-ranked file returned by `fff_search`.
+pub const FileHit = struct {
+    relative_path: []const u8,
+    size: u64,
+    modified: u64,
+    total_frecency: i64,
+    access_frecency: i64,
+    modification_frecency: i64,
+    git_status: []const u8,
+    is_binary: bool,
+};
+
+pub const FileSearch = struct {
+    files: []const FileHit,
+    total_matched: u64,
+    total_files: u64,
+};
 
 pub const Grep = struct {
     hits: []const Hit,
@@ -389,17 +484,30 @@ pub const Index = struct {
         options: IndexOptions,
     ) CallError!Index {
         assert(root.len > 0);
+        if (has_nul(root)) return error.Failed;
         const base = try scratch.dupeSentinel(u8, root, 0);
         const create: CreateOptions = .{
             .base_path = base.ptr,
             .watch = options.watch,
             .enable_content_indexing = options.content,
             .enable_mmap_cache = options.content,
+            .ai_mode = options.ai_mode,
         };
-        const result = api.create_instance_with(&create) orelse return error.Failed;
+        if (try_open_with(api, &create)) |handle| return .{ .handle = handle };
+        if (options.ai_mode) {
+            std.log.debug("fff: ai_mode=true failed for {s}; retrying with ai_mode=false", .{root});
+            var fallback = create;
+            fallback.ai_mode = false;
+            if (try_open_with(api, &fallback)) |handle| return .{ .handle = handle };
+        }
+        return error.Failed;
+    }
+
+    fn try_open_with(api: *const Api, create: *const CreateOptions) ?*anyopaque {
+        const result = api.create_instance_with(create) orelse return null;
         defer api.free_result(result);
-        if (!result.success) return error.Failed;
-        return .{ .handle = result.handle orelse return error.Failed };
+        if (!result.success) return null;
+        return result.handle;
     }
 
     /// fff's threads stop; the library may close after.
@@ -446,7 +554,26 @@ pub const Index = struct {
         per_file: u32,
         stop: Stop,
     ) (CallError || Stop.Error)!Grep {
+        return index.grep_ex(api, arena, query, .{
+            .mode = mode,
+            .limit = limit,
+            .per_file = per_file,
+        }, stop);
+    }
+
+    /// Extended `live_grep_ex` wrapper supporting plain/regex/fuzzy modes, definition
+    /// classification (`classify`), smart-case, and context lines.
+    pub fn grep_ex(
+        index: Index,
+        api: *const Api,
+        arena: Allocator,
+        query: []const u8,
+        options: GrepOptions,
+        stop: Stop,
+    ) (CallError || Stop.Error)!Grep {
+        const limit = options.limit;
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(query)) return error.Failed;
         const text = try arena.dupeSentinel(u8, query, 0);
         var hits: std.ArrayList(Hit) = .empty;
         var total: u64 = 0;
@@ -460,17 +587,17 @@ pub const Index = struct {
             const result = api.live_grep_ex(
                 index.handle,
                 text.ptr,
-                @backingInt(mode),
+                @backingInt(options.mode),
                 0,
-                per_file,
-                false,
+                options.per_file,
+                options.smart_case,
                 offset,
                 wanted,
                 stop.left_ms(GREP_PAGE_MS),
                 true,
-                0,
-                0,
-                0,
+                options.before,
+                options.after,
+                @backingInt(options.classify),
             ) orelse return error.Failed;
             defer api.free_result(result);
             if (!result.success) return error.Failed;
@@ -507,6 +634,138 @@ pub const Index = struct {
         };
     }
 
+    /// Single-pass multi-pattern grep via optional `fff_multi_grep_ex`.
+    /// Returns `error.Unsupported` when the loaded library lacks `fff_multi_grep_ex`.
+    pub fn multi_grep(
+        index: Index,
+        api: *const Api,
+        arena: Allocator,
+        patterns: []const []const u8,
+        constraints: ?[]const u8,
+        options: GrepOptions,
+        stop: Stop,
+    ) (AiCallError || Stop.Error)!Grep {
+        const multi_fn = api.multi_grep_ex orelse return error.Unsupported;
+        const limit = options.limit;
+        assert(limit >= 1 and limit <= RESULTS_MAX);
+        const joined = (try join_patterns_sentinel(arena, patterns)) orelse return .{
+            .hits = &.{},
+            .total = 0,
+            .complete = true,
+            .regex_error = null,
+        };
+        const constraint_c: ?[:0]const u8 = if (constraints) |c| blk: {
+            if (has_nul(c)) return error.Failed;
+            break :blk if (c.len > 0) try arena.dupeSentinel(u8, c, 0) else null;
+        } else null;
+        var hits: std.ArrayList(Hit) = .empty;
+        var total: u64 = 0;
+        var complete = false;
+        var regex_error: ?[]const u8 = null;
+        var offset: u32 = 0;
+        var pages: u32 = 0;
+        while (pages < GREP_PAGES_MAX) : (pages += 1) {
+            try stop.check();
+            const wanted: u32 = limit - @as(u32, @intCast(hits.items.len));
+            const result = multi_fn(
+                index.handle,
+                joined.ptr,
+                if (constraint_c) |c| c.ptr else null,
+                0,
+                options.per_file,
+                options.smart_case,
+                offset,
+                wanted,
+                stop.left_ms(GREP_PAGE_MS),
+                true,
+                options.before,
+                options.after,
+                @backingInt(options.classify),
+            ) orelse return error.Failed;
+            defer api.free_result(result);
+            if (!result.success) return error.Failed;
+            const page: *GrepResult = @ptrCast(
+                @alignCast(result.handle orelse return error.Failed),
+            );
+            defer api.free_grep_result(page);
+            const taken = @min(page.count, wanted);
+            if (taken > 0) {
+                const items = page.items orelse return error.Failed;
+                try hits.ensureUnusedCapacity(arena, taken);
+                for (items[0..taken]) |match| hits.appendAssumeCapacity(try hit_of(arena, match));
+            }
+            total += page.total_matched;
+            if (page.regex_fallback_error) |why| {
+                if (regex_error == null) regex_error = try arena.dupe(u8, std.mem.span(why));
+            }
+            offset = page.next_offset;
+            if (page.count > taken) break;
+            if (offset == 0) {
+                complete = true;
+                break;
+            }
+            if (hits.items.len >= limit) break;
+        }
+        try stop.check();
+        return .{
+            .hits = hits.items,
+            .total = @max(total, hits.items.len),
+            .complete = complete,
+            .regex_error = regex_error,
+        };
+    }
+
+    /// Frecency-ranked fuzzy file search via optional `fff_search`.
+    /// Returns `error.Unsupported` when the loaded library lacks `fff_search`.
+    pub fn search_files(
+        index: Index,
+        api: *const Api,
+        arena: Allocator,
+        query: []const u8,
+        limit: u32,
+    ) AiCallError!FileSearch {
+        const search_fn = api.search orelse return error.Unsupported;
+        assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(query)) return error.Failed;
+        const text = try arena.dupeSentinel(u8, query, 0);
+        const result = search_fn(
+            index.handle,
+            text.ptr,
+            null,
+            0,
+            0,
+            limit,
+            0,
+            0,
+        ) orelse return error.Failed;
+        defer api.free_result(result);
+        if (!result.success) return error.Failed;
+        const found: *SearchResult = @ptrCast(@alignCast(result.handle orelse return error.Failed));
+        defer api.free_search_result(found);
+        const count = @min(found.count, limit);
+        const files = try arena.alloc(FileHit, count);
+        if (count > 0) {
+            const items = found.items orelse return error.Failed;
+            for (items[0..count], files) |item, *out| {
+                out.* = .{
+                    .relative_path = try owned(arena, item.relative_path),
+                    .size = item.size,
+                    .modified = item.modified,
+                    .total_frecency = item.total_frecency,
+                    .access_frecency = item.access_frecency,
+                    .modification_frecency = item.modification_frecency,
+                    .git_status = try owned(arena, item.git_status),
+                    .is_binary = item.is_binary,
+                };
+            }
+        }
+        return .{
+            .files = files,
+            .total_matched = @max(found.total_matched, count),
+            .total_files = found.total_files,
+        };
+    }
+
     /// The indexed files that `pattern` matches (`*` also crosses `/`), at most `limit`.
     pub fn glob(
         index: Index,
@@ -516,6 +775,7 @@ pub const Index = struct {
         limit: u32,
     ) CallError!Glob {
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(pattern)) return error.Failed;
         const text = try arena.dupeSentinel(u8, pattern, 0);
         const result = api.glob(
             index.handle,
@@ -552,6 +812,7 @@ pub const Index = struct {
         limit: u32,
     ) CallError![]const Entry {
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(query)) return error.Failed;
         const text = try arena.dupeSentinel(u8, query, 0);
         const result = api.search_mixed(
             index.handle,
@@ -591,12 +852,50 @@ fn owned(arena: Allocator, text: ?[*:0]const u8) error{OutOfMemory}![]const u8 {
     return arena.dupe(u8, std.mem.span(text orelse return ""));
 }
 
+fn has_nul(text: []const u8) bool {
+    return std.mem.findScalar(u8, text, 0) != null;
+}
+
+fn join_patterns_sentinel(
+    arena: Allocator,
+    patterns: []const []const u8,
+) CallError!?[:0]const u8 {
+    var total_len: usize = 0;
+    var count: usize = 0;
+    for (patterns) |pat| {
+        if (pat.len == 0) continue;
+        if (has_nul(pat) or std.mem.findScalar(u8, pat, '\n') != null) return error.Failed;
+        if (count > 0) total_len += 1;
+        total_len += pat.len;
+        count += 1;
+    }
+    if (count == 0) return null;
+    const buf = try arena.allocSentinel(u8, total_len, 0);
+    var pos: usize = 0;
+    var written: usize = 0;
+    for (patterns) |pat| {
+        if (pat.len == 0) continue;
+        if (written > 0) {
+            buf[pos] = '\n';
+            pos += 1;
+        }
+        @memcpy(buf[pos .. pos + pat.len], pat);
+        pos += pat.len;
+        written += 1;
+    }
+    return buf;
+}
+
 fn hit_of(arena: Allocator, match: GrepMatch) error{OutOfMemory}!Hit {
     return .{
         .path = try owned(arena, match.relative_path),
         .line = @intCast(@min(match.line_number, std.math.maxInt(u32))),
         .column = match.column,
         .text = try owned(arena, match.line_content),
+        .is_definition = match.is_definition,
+        .total_frecency = match.total_frecency,
+        .fuzzy_score = match.fuzzy_score,
+        .has_fuzzy = match.has_fuzzy,
     };
 }
 
@@ -741,11 +1040,18 @@ const Fake = struct {
     page_ms: u64 = 0,
     calls: u32 = 0,
     budget_ms: u64 = 0,
+    last_mode: u8 = 0,
+    last_classify: u8 = 0,
+    last_smart_case: bool = false,
+    last_multi_patterns: []const u8 = "",
+    last_multi_constraints: []const u8 = "",
     fail: bool = false,
     stop_flag: ?*std.atomic.Value(bool) = null,
     result: FfiResult = undefined,
     page: GrepResult = undefined,
     matches: [8]GrepMatch = undefined,
+    search_result: SearchResult = undefined,
+    file_items: [4]FileItem = undefined,
 
     const API: Api = .{
         .create_instance_with = create_instance_with,
@@ -760,6 +1066,23 @@ const Fake = struct {
         .free_grep_result = free_grep,
         .glob = glob_files,
         .free_search_result = free_search,
+    };
+
+    const API_WITH_AI: Api = .{
+        .create_instance_with = create_instance_with,
+        .destroy = destroy,
+        .wait_for_scan = wait_for_scan,
+        .scan_files = scan_files,
+        .search_mixed = search_mixed,
+        .mixed_search_result_get_item = mixed_item,
+        .free_mixed_search_result = free_mixed,
+        .free_result = free_result,
+        .live_grep_ex = live_grep_ex,
+        .free_grep_result = free_grep,
+        .glob = glob_files,
+        .free_search_result = free_search,
+        .search = search_files_c,
+        .multi_grep_ex = multi_grep_ex_c,
     };
 
     fn create_instance_with(_: *const CreateOptions) callconv(.c) ?*FfiResult {
@@ -805,21 +1128,24 @@ const Fake = struct {
     fn live_grep_ex(
         handle: *anyopaque,
         _: [*:0]const u8,
-        _: u8,
+        mode: u8,
         _: u64,
         _: u32,
-        _: bool,
+        smart_case: bool,
         offset: u32,
         page_limit: u32,
         budget_ms: u64,
         _: bool,
         _: u32,
         _: u32,
-        _: u8,
+        classify: u8,
     ) callconv(.c) ?*FfiResult {
         const fake: *Fake = @ptrCast(@alignCast(handle));
         fake.calls += 1;
         fake.budget_ms = budget_ms;
+        fake.last_mode = mode;
+        fake.last_classify = classify;
+        fake.last_smart_case = smart_case;
         if (fake.page_ms > 0) testing.io.sleep(
             .fromMilliseconds(@intCast(fake.page_ms)),
             .awake,
@@ -831,6 +1157,10 @@ const Fake = struct {
             match.relative_path = "src/a.txt";
             match.line_content = "word";
             match.line_number = offset * 100 + position + 1;
+            match.total_frecency = 42 - @as(i64, @intCast(position));
+            match.is_definition = classify != 0 and position == 0;
+            match.has_fuzzy = mode == @backingInt(GrepMode.fuzzy);
+            match.fuzzy_score = if (match.has_fuzzy) 95 - @as(u16, @intCast(position)) else 0;
         }
         _ = page_limit;
         const next = offset + 1;
@@ -852,7 +1182,203 @@ const Fake = struct {
         };
         return &fake.result;
     }
+
+    fn search_files_c(
+        handle: *anyopaque,
+        _: [*:0]const u8,
+        _: ?[*:0]const u8,
+        _: u32,
+        _: u32,
+        page_size: u32,
+        _: i32,
+        _: u32,
+    ) callconv(.c) ?*FfiResult {
+        const fake: *Fake = @ptrCast(@alignCast(handle));
+        fake.calls += 1;
+        const count = @min(@min(fake.per_page, fake.file_items.len), page_size);
+        for (fake.file_items[0..count], 0..) |*item, i| {
+            item.* = std.mem.zeroes(FileItem);
+            item.relative_path = if (i == 0) "src/hot.zig" else "src/cold.zig";
+            item.file_name = if (i == 0) "hot.zig" else "cold.zig";
+            item.git_status = if (i == 0) "M" else "";
+            item.size = 1024 + i * 256;
+            item.modified = 1_700_000_000 + i;
+            item.access_frecency = 30 - @as(i64, @intCast(i * 10));
+            item.modification_frecency = 20 - @as(i64, @intCast(i * 5));
+            item.total_frecency = 50 - @as(i64, @intCast(i * 15));
+            item.is_binary = false;
+        }
+        fake.search_result = .{
+            .items = &fake.file_items,
+            .count = count,
+            .total_matched = count,
+            .total_files = count,
+            .scores = null,
+            .location = .{ .tag = 0, .line = 0, .column = 0, .end_line = 0, .end_column = 0 },
+        };
+        fake.result = .{
+            .success = !fake.fail,
+            .error_text = null,
+            .handle = &fake.search_result,
+            .int_value = 0,
+        };
+        return &fake.result;
+    }
+
+    fn multi_grep_ex_c(
+        handle: *anyopaque,
+        patterns: [*:0]const u8,
+        constraints: ?[*:0]const u8,
+        _: u64,
+        _: u32,
+        smart_case: bool,
+        offset: u32,
+        page_limit: u32,
+        budget_ms: u64,
+        _: bool,
+        _: u32,
+        _: u32,
+        classify: u8,
+    ) callconv(.c) ?*FfiResult {
+        const fake: *Fake = @ptrCast(@alignCast(handle));
+        fake.last_multi_patterns = std.mem.span(patterns);
+        fake.last_multi_constraints = if (constraints) |c| std.mem.span(c) else "";
+        return live_grep_ex(
+            handle,
+            patterns,
+            0,
+            0,
+            0,
+            smart_case,
+            offset,
+            page_limit,
+            budget_ms,
+            true,
+            0,
+            0,
+            classify,
+        );
+    }
 };
+
+test "fff: ai_mode defaults true and falls back cleanly to ai_mode=false on rejection" {
+    const State = struct {
+        var saw_true: u32 = 0;
+        var saw_false: u32 = 0;
+        var reject_ai: bool = true;
+        var dummy_handle: u8 = 7;
+        var res_fail: FfiResult = .{
+            .success = false,
+            .error_text = "no ai",
+            .handle = null,
+            .int_value = 0,
+        };
+        var res_ok: FfiResult = .{
+            .success = true,
+            .error_text = null,
+            .handle = &dummy_handle,
+            .int_value = 0,
+        };
+
+        fn create(opts: *const CreateOptions) callconv(.c) ?*FfiResult {
+            if (opts.ai_mode) {
+                saw_true += 1;
+                if (reject_ai) return &res_fail;
+                return &res_ok;
+            }
+            saw_false += 1;
+            return &res_ok;
+        }
+    };
+    State.saw_true = 0;
+    State.saw_false = 0;
+    State.reject_ai = true;
+
+    var api = Fake.API;
+    api.create_instance_with = State.create;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Default IndexOptions has ai_mode = true; rejection retries once with ai_mode = false.
+    var idx = try Index.open(&api, arena, "/tmp/demo", .{});
+    defer idx.close(&api);
+    try testing.expectEqual(@as(u32, 1), State.saw_true);
+    try testing.expectEqual(@as(u32, 1), State.saw_false);
+
+    // When ai_mode = true succeeds, no fallback call happens.
+    State.saw_true = 0;
+    State.saw_false = 0;
+    State.reject_ai = false;
+    var idx2 = try Index.open(&api, arena, "/tmp/demo", .{});
+    defer idx2.close(&api);
+    try testing.expectEqual(@as(u32, 1), State.saw_true);
+    try testing.expectEqual(@as(u32, 0), State.saw_false);
+}
+
+test "fff: optional 0.11.0 AI symbols degrade and populate metadata" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const open_stop: Stop = .{ .io = testing.io };
+
+    // fake_fff lacks fff_search and fff_multi_grep_ex: Library.open still succeeds.
+    var fake_lib = try Library.open(arena, test_options.fake_fff);
+    defer fake_lib.close();
+    try testing.expect(fake_lib.api.search == null);
+    try testing.expect(fake_lib.api.multi_grep_ex == null);
+
+    var fake: Fake = .{ .pages = 1, .per_page = 2 };
+    const idx: Index = .{ .handle = &fake };
+    // Missing optional symbols return error.Unsupported cleanly.
+    try testing.expectError(error.Unsupported, idx.search_files(&Fake.API, arena, "hot", 10));
+    try testing.expectError(
+        error.Unsupported,
+        idx.multi_grep(&Fake.API, arena, &.{ "alpha", "beta" }, null, .{ .limit = 10 }, open_stop),
+    );
+
+    // grep_ex with classify + fuzzy populates definition, frecency, and fuzzy score fields.
+    const fuzzy = try idx.grep_ex(&Fake.API_WITH_AI, arena, "wrod", .{
+        .mode = .fuzzy,
+        .limit = 10,
+        .smart_case = true,
+        .classify = .classify,
+    }, open_stop);
+    try testing.expectEqual(@backingInt(GrepMode.fuzzy), fake.last_mode);
+    try testing.expectEqual(@backingInt(ClassifyMode.classify), fake.last_classify);
+    try testing.expect(fake.last_smart_case);
+    try testing.expectEqual(@as(usize, 2), fuzzy.hits.len);
+    try testing.expect(fuzzy.hits[0].is_definition);
+    try testing.expect(!fuzzy.hits[1].is_definition);
+    try testing.expectEqual(@as(i64, 42), fuzzy.hits[0].total_frecency);
+    try testing.expect(fuzzy.hits[0].has_fuzzy);
+    try testing.expectEqual(@as(u16, 95), fuzzy.hits[0].fuzzy_score);
+
+    // search_files copies frecency, size, modified, git_status, and is_binary.
+    const files = try idx.search_files(&Fake.API_WITH_AI, arena, "hot", 10);
+    try testing.expectEqual(@as(usize, 2), files.files.len);
+    try testing.expectEqualStrings("src/hot.zig", files.files[0].relative_path);
+    try testing.expectEqual(@as(i64, 50), files.files[0].total_frecency);
+    try testing.expectEqual(@as(i64, 30), files.files[0].access_frecency);
+    try testing.expectEqual(@as(i64, 20), files.files[0].modification_frecency);
+    try testing.expectEqualStrings("M", files.files[0].git_status);
+    try testing.expect(!files.files[0].is_binary);
+
+    // multi_grep joins patterns with newline and forwards constraints + classify.
+    const multi = try idx.multi_grep(
+        &Fake.API_WITH_AI,
+        arena,
+        &.{ "alpha", "", "beta" },
+        "src/ *.zig",
+        .{ .limit = 10, .classify = .definition_only, .smart_case = true },
+        open_stop,
+    );
+    try testing.expectEqualStrings("alpha\nbeta", fake.last_multi_patterns);
+    try testing.expectEqualStrings("src/ *.zig", fake.last_multi_constraints);
+    try testing.expectEqual(@backingInt(ClassifyMode.definition_only), fake.last_classify);
+    try testing.expectEqual(@as(usize, 2), multi.hits.len);
+}
 
 test "fff: grep reads every page; the limit, a failure, a cancel and the deadline end it" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -938,19 +1464,29 @@ test "fff: the real library indexes a folder, greps a word, globs and ranks path
         testing.io,
         .{
             .sub_path = "src/trigger.zig",
-            .data = "const a = 1;\nymir probe word here\nprobe word again\n",
+            .data = "pub fn start_engine() void {}\n" ++
+                "const a = 1;\nymir probe word here\nprobe word again\n",
+        },
+    );
+    try tmp.dir.writeFile(
+        testing.io,
+        .{
+            .sub_path = "src/engine.rs",
+            .data = "pub fn start_engine() {}\nfn call() { start_engine(); }\n",
         },
     );
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "docs/other.md", .data = "nothing\n" });
-    var index = try Index.open(&library.api, arena, root, .{ .content = true });
+    var index = try Index.open(&library.api, arena, root, .{ .content = true, .ai_mode = true });
     defer index.close(&library.api);
     try index.wait_scan(&library.api, Stop.after_ms(testing.io, null, 20_000));
     const api = &library.api;
+    try testing.expect(api.search != null);
+    try testing.expect(api.multi_grep_ex != null);
     const found = try index.grep(api, arena, "probe word", .plain, 10, 0, .{ .io = testing.io });
     try testing.expect(found.complete);
     try testing.expectEqual(2, found.hits.len);
     try testing.expectEqualStrings("src/trigger.zig", found.hits[0].path);
-    try testing.expectEqual(2, found.hits[0].line);
+    try testing.expectEqual(3, found.hits[0].line);
     try testing.expectEqual(5, found.hits[0].column);
     try testing.expectEqualStrings("ymir probe word here", found.hits[0].text);
     // One hit a file: the files that hold a match.
@@ -959,6 +1495,32 @@ test "fff: the real library indexes a folder, greps a word, globs and ranks path
     const none = try index.grep(api, arena, "absentword", .plain, 10, 0, .{ .io = testing.io });
     try testing.expect(none.complete);
     try testing.expectEqual(0, none.hits.len);
+    // 0.11.0 AI features: classify definitions, fuzzy grep, multi_grep, and search_files.
+    const classified = try index.grep_ex(api, arena, "start_engine", .{
+        .mode = .plain,
+        .limit = 10,
+        .classify = .classify,
+    }, .{ .io = testing.io });
+    try testing.expect(classified.hits.len >= 2);
+    const fuzzy = try index.grep_ex(api, arena, "start_engne", .{
+        .mode = .fuzzy,
+        .limit = 10,
+        .classify = .classify,
+    }, .{ .io = testing.io });
+    try testing.expect(fuzzy.hits.len >= 1);
+    const multi = try index.multi_grep(
+        api,
+        arena,
+        &.{ "start_engine", "nothing" },
+        null,
+        .{ .limit = 10, .classify = .classify },
+        .{ .io = testing.io },
+    );
+    try testing.expect(multi.hits.len >= 2);
+    const file_hits = try index.search_files(api, arena, "trigger", 8);
+    try testing.expect(file_hits.files.len >= 1);
+    try testing.expectEqualStrings("src/trigger.zig", file_hits.files[0].relative_path);
+    try testing.expect(file_hits.files[0].size > 0);
     const zig_files = try index.glob(api, arena, "**/*.zig", 10);
     try testing.expectEqual(1, zig_files.files.len);
     try testing.expectEqualStrings("src/trigger.zig", zig_files.files[0].path);
@@ -968,4 +1530,43 @@ test "fff: the real library indexes a folder, greps a word, globs and ranks path
         if (std.mem.eql(u8, entry.path, "src/trigger.zig") and !entry.folder) seen = true;
     }
     try testing.expect(seen);
+}
+
+test "fff: rejects embedded NUL bytes and embedded newlines in multi_grep patterns" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const open_stop: Stop = .{ .io = testing.io };
+
+    var fake: Fake = .{ .pages = 1, .per_page = 1 };
+    const idx: Index = .{ .handle = &fake };
+
+    try testing.expectError(
+        error.Failed,
+        idx.grep_ex(&Fake.API_WITH_AI, arena, "bad\x00query", .{}, open_stop),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.search_files(&Fake.API_WITH_AI, arena, "bad\x00query", 10),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.glob(&Fake.API_WITH_AI, arena, "bad\x00glob", 10),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.search(&Fake.API_WITH_AI, arena, "bad\x00search", 10),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.multi_grep(&Fake.API_WITH_AI, arena, &.{ "ok", "bad\x00pat" }, null, .{}, open_stop),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.multi_grep(&Fake.API_WITH_AI, arena, &.{"line1\nline2"}, null, .{}, open_stop),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.multi_grep(&Fake.API_WITH_AI, arena, &.{"ok"}, "src/\x00extra", .{}, open_stop),
+    );
 }
