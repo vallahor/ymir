@@ -113,6 +113,8 @@ pub const Data = union(enum) {
 pub const PointMark = enum { circle, square, triangle };
 pub const Orientation = enum { vertical, horizontal };
 pub const LegendMode = enum { auto, show, hide };
+pub const TickFormat = enum { number, usd, compact };
+pub const GridLines = enum { both, horizontal, none };
 
 pub const Options = struct {
     key: Key = .none,
@@ -126,6 +128,10 @@ pub const Options = struct {
     x_label: []const u8 = "",
     y_label: []const u8 = "",
     axes: bool = true,
+    x_ticks: u8 = 6,
+    y_ticks: u8 = 6,
+    y_tick_format: TickFormat = .number,
+    grid_lines: GridLines = .both,
     legend: LegendMode = .auto,
     /// Styles line, area, bar, scatter, sparkline, and radar series and their legend.
     series_colors: ?plot.Ordinal(ColorToken) = null,
@@ -135,6 +141,7 @@ pub const Options = struct {
     /// Stacks share x positions. Positive and negative values use separate stacks.
     stacked: bool = false,
     area_alpha: f32 = 0.32,
+    area_stroke: bool = false,
     orientation: Orientation = .vertical,
     point_mark: PointMark = .circle,
     slice_label_angle: f32 = std.math.pi / 9.0,
@@ -415,10 +422,27 @@ fn draw_chart(
     return draw_view(ctx, src, view, bounds, height, options);
 }
 
+const CustomTick = struct {
+    part: f32 = 0,
+    bytes: [plot.LABEL_BYTES_MAX]u8 = undefined,
+    len: u8 = 0,
+
+    fn text(tick: *const CustomTick) []const u8 {
+        return tick.bytes[0..tick.len];
+    }
+};
+
+const CustomYTicks = struct {
+    items: [plot.TICKS_MAX]CustomTick = undefined,
+    len: u8 = 0,
+    width: f32 = 0,
+};
+
 const Drawing = struct {
     mapping: Mapping,
     layout_options: plot.LayoutOptions,
     geometry: plot.Layout,
+    custom_y: CustomYTicks = .{},
     buckets: Radial,
     flow: FlowLayout = .{},
 };
@@ -467,6 +491,7 @@ fn draw_view(
         result.hovered, cursor = try interact(canvas, src, interaction, view, &drawing, options);
         try draw_marks(canvas, view, bounds, &drawing, options, cursor);
         try drawing.geometry.labels(canvas, drawing.layout_options);
+        if (drawing.custom_y.len > 0) try draw_custom_y_labels(canvas, &drawing);
         if (interaction.ring) {
             try canvas.draw_rect(local, .{
                 .stroke = .focus,
@@ -516,23 +541,45 @@ fn prepare_drawing(
             count += 1;
         }
     }
+    const use_custom_y = axes and !horizontal and options.y_tick_format != .number;
+    const x_tick_count = if (horizontal) options.y_ticks else options.x_ticks;
+    const y_tick_count = if (horizontal) options.x_ticks else options.y_ticks;
+    const gap = ctx.metrics.gap(.sm);
+    var custom_y: CustomYTicks = .{};
+    var plot_box = box;
+    if (use_custom_y) {
+        custom_y = try measure_custom_y(
+            ctx,
+            y,
+            y_tick_count,
+            options.y_tick_format,
+            @max(0, box.width / 3 - gap),
+        );
+        if (custom_y.width > 0) {
+            plot_box.x += custom_y.width;
+            plot_box.width = @max(0, plot_box.width - custom_y.width);
+        }
+    }
     const layout_options: plot.LayoutOptions = .{
         .title = if (inline_plot) "" else options.title,
         .x = if (axes) .{
             .scale = x,
             .name = if (horizontal) options.y_label else options.x_label,
+            .ticks = x_tick_count,
         } else null,
-        .y = if (axes) .{
+        .y = if (axes and !use_custom_y) .{
             .scale = y,
             .name = if (horizontal) options.x_label else options.y_label,
+            .ticks = y_tick_count,
         } else null,
         .legend = entries[0..count],
     };
-    const geometry = try plot.axis_layout(ctx, box, layout_options);
+    const geometry = try plot.axis_layout(ctx, plot_box, layout_options);
     return .{
         .mapping = .{ .box = geometry.area, .x = x, .y = y, .horizontal = horizontal },
         .layout_options = layout_options,
         .geometry = geometry,
+        .custom_y = custom_y,
         .buckets = if (view.radial() and !bounds.empty()) Radial.init(view.series[0].y) else .{},
         .flow = if (view.sankey) |flow| try FlowLayout.init(flow, geometry.area) else .{},
     };
@@ -589,7 +636,7 @@ fn draw_marks(
     const area = drawing.geometry.area;
     try canvas.clip_push(area);
     defer canvas.clip_pop();
-    try drawing.geometry.grid(canvas);
+    try draw_grid(canvas, drawing, options.grid_lines);
     switch (view.kind) {
         .line, .area, .bar, .scatter, .sparkline => {
             try draw_series(canvas, view, bounds, drawing.mapping, options);
@@ -637,7 +684,7 @@ fn draw_series(
             .square => 4,
             .triangle => 3,
         },
-        .area => if (smooth) 8 else 2,
+        .area => if (options.area_stroke) (if (smooth) 12 else 3) else (if (smooth) 8 else 2),
         .bar => 4,
         .line, .sparkline => if (smooth) 4 else 1,
         else => unreachable,
@@ -667,7 +714,15 @@ fn draw_series(
         const color = series_color(series, s, options.series_colors);
         switch (view.kind) {
             .line, .sparkline => try draw_line(canvas, selected, color, smooth, radius),
-            .area => try draw_area(canvas, selected, color, options.area_alpha, smooth, radius),
+            .area => try draw_area(
+                canvas,
+                selected,
+                color,
+                options.area_alpha,
+                smooth,
+                options.area_stroke,
+                radius,
+            ),
             .bar => {
                 const groups = if (options.stacked) 1 else view.series.len;
                 const group = if (options.stacked) 0 else s;
@@ -775,17 +830,13 @@ fn draw_area(
     color: ColorToken,
     alpha: f32,
     smooth: bool,
+    stroke: bool,
     radius: f32,
 ) DrawError!void {
     if (marks.len == 1) {
         const mark = marks[0];
-        const box = rect_between(mark.base, .{ .x = mark.point.x + radius, .y = mark.point.y });
-        return canvas.draw_rect(.{
-            .x = box.x - radius,
-            .y = box.y,
-            .width = 2 * radius,
-            .height = box.height,
-        }, .{ .fill = color, .alpha = alpha });
+        try canvas.circle(mark.point, radius * 2.0, .{ .fill = color, .alpha = alpha });
+        return canvas.circle(mark.point, radius, .{ .fill = color });
     }
     std.mem.sort(Mark, marks, false, shape_less);
     const edge_count: usize = if (smooth) 4 * marks.len - 3 else marks.len;
@@ -822,6 +873,154 @@ fn draw_area(
     }
     std.debug.assert(count == edge_count);
     try canvas.polygon(polygon[0 .. 2 * edge_count], .{ .fill = color, .alpha = alpha });
+    if (stroke) {
+        try canvas.polyline(polygon[0..edge_count], .{
+            .color = color,
+            .width = plot.stroke_width(canvas.ctx),
+        });
+    }
+}
+
+fn format_tick_value(
+    tick_format: TickFormat,
+    value: f64,
+    buffer: *[plot.LABEL_BYTES_MAX]u8,
+) plot.Error![]const u8 {
+    if (!std.math.isFinite(value)) return error.InvalidValue;
+    return switch (tick_format) {
+        .number => plot.number_label(value, buffer),
+        .usd => blk: {
+            if (@abs(value) < 1e-9) break :blk "0";
+            if (value > 0 and value < 0.005) break :blk "<$0.01";
+            if (value < 0) {
+                break :blk std.mem.print(buffer, "-${d:.2}", .{-value}) catch error.NoSpaceLeft;
+            }
+            break :blk std.mem.print(buffer, "${d:.2}", .{value}) catch error.NoSpaceLeft;
+        },
+        .compact => blk: {
+            if (@abs(value) < 1e-9) break :blk "0";
+            const mag = @abs(value);
+            const sign: []const u8 = if (value < 0) "-" else "";
+            if (mag < 1_000) {
+                break :blk std.mem.print(buffer, "{s}{d:.0}", .{ sign, mag }) catch
+                    error.NoSpaceLeft;
+            }
+            if (mag < 1_000_000) {
+                const k = mag / 1e3;
+                if (mag >= 100_000 or @abs(k - @round(k)) < 0.05) {
+                    break :blk std.mem.print(buffer, "{s}{d:.0}K", .{ sign, @round(k) }) catch
+                        error.NoSpaceLeft;
+                }
+                break :blk std.mem.print(buffer, "{s}{d:.1}K", .{ sign, k }) catch
+                    error.NoSpaceLeft;
+            }
+            if (mag < 1_000_000_000) {
+                const m = mag / 1e6;
+                if (@abs(m - @round(m)) < 0.05) {
+                    break :blk std.mem.print(buffer, "{s}{d:.0}M", .{ sign, @round(m) }) catch
+                        error.NoSpaceLeft;
+                }
+                break :blk std.mem.print(buffer, "{s}{d:.1}M", .{ sign, m }) catch
+                    error.NoSpaceLeft;
+            }
+            const b = mag / 1e9;
+            break :blk std.mem.print(buffer, "{s}{d:.1}B", .{ sign, b }) catch error.NoSpaceLeft;
+        },
+    };
+}
+
+fn measure_custom_y(
+    ctx: *const context.Context,
+    scale: plot.Scale,
+    wanted: u8,
+    tick_format: TickFormat,
+    max_width: f32,
+) plot.Error!CustomYTicks {
+    var result: CustomYTicks = .{};
+    const ticks = try scale.ticks(wanted);
+    for (ticks.slice()) |tick| {
+        var item: CustomTick = .{ .part = @floatCast(try scale.unit_part(tick)) };
+        var raw_buf: [plot.LABEL_BYTES_MAX]u8 = undefined;
+        const formatted = try format_tick_value(tick_format, tick, &raw_buf);
+        const fit = plot.fit_text(ctx, .small, formatted, max_width);
+        @memcpy(item.bytes[0..fit.len], fit);
+        item.len = @intCast(fit.len);
+        result.width = @max(result.width, ctx.text_size(.small, fit).width);
+        result.items[result.len] = item;
+        result.len += 1;
+    }
+    return result;
+}
+
+fn draw_grid(canvas: Canvas, drawing: *const Drawing, mode: GridLines) Canvas.Error!void {
+    const area = drawing.geometry.area;
+    if (area.width <= 0 or area.height <= 0) return;
+    switch (mode) {
+        .none => return,
+        .both => {
+            if (drawing.custom_y.len == 0) return drawing.geometry.grid(canvas);
+            const dash = @max(drawing.geometry.gap, drawing.geometry.line / 5);
+            const ink: Canvas.LineOptions = .{
+                .color = .border,
+                .width = plot.stroke_width(canvas.ctx),
+                .dash = .{ .on = dash, .off = dash },
+            };
+            const x_end = area.x + area.width;
+            const y_end = area.y + area.height;
+            for (drawing.custom_y.items[0..drawing.custom_y.len]) |item| {
+                const y = area.y + (1 - item.part) * area.height;
+                try canvas.line(.{ .x = area.x, .y = y }, .{ .x = x_end, .y = y }, ink);
+            }
+            for (drawing.geometry.x_labels.items[0..drawing.geometry.x_labels.len]) |label| {
+                const x = area.x + label.part * area.width;
+                try canvas.line(.{ .x = x, .y = area.y }, .{ .x = x, .y = y_end }, ink);
+            }
+        },
+        .horizontal => {
+            const ink: Canvas.LineOptions = .{
+                .color = .border_variant,
+                .width = plot.stroke_width(canvas.ctx),
+            };
+            const x_end = area.x + area.width;
+            if (drawing.custom_y.len > 0) {
+                for (drawing.custom_y.items[0..drawing.custom_y.len]) |item| {
+                    const y = area.y + (1 - item.part) * area.height;
+                    try canvas.line(.{ .x = area.x, .y = y }, .{ .x = x_end, .y = y }, ink);
+                }
+            } else {
+                for (drawing.geometry.y_labels.items[0..drawing.geometry.y_labels.len]) |label| {
+                    const y = area.y + (1 - label.part) * area.height;
+                    try canvas.line(.{ .x = area.x, .y = y }, .{ .x = x_end, .y = y }, ink);
+                }
+            }
+        },
+    }
+}
+
+fn custom_tick_less(_: void, a: CustomTick, b: CustomTick) bool {
+    return a.part < b.part;
+}
+
+fn draw_custom_y_labels(canvas: Canvas, drawing: *const Drawing) Canvas.Error!void {
+    const area = drawing.geometry.area;
+    if (area.width <= 0 or area.height <= 0) return;
+    const bottom = area.y + area.height;
+    const line = drawing.geometry.line;
+    var previous_y = bottom + line;
+    var labels = drawing.custom_y;
+    std.mem.sort(CustomTick, labels.items[0..labels.len], {}, custom_tick_less);
+    for (labels.items[0..labels.len]) |item| {
+        if (item.len == 0) continue;
+        const centered = bottom - item.part * area.height - line / 2;
+        const y = std.math.clamp(centered, area.y, @max(area.y, bottom - line));
+        if (y + line > previous_y) continue;
+        previous_y = y;
+        try canvas.text(.{ .x = area.x - drawing.geometry.gap, .y = y }, item.text(), .{
+            .role = .small,
+            .color = .muted,
+            .anchor = .end,
+        });
+    }
 }
 
 fn rect_between(a: Point, b: Point) Rect {
@@ -1728,7 +1927,7 @@ fn hover_tip(
     }
     name = plot.fit_text(ctx, .small, name, screen.width);
     var value_buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
-    const text = try plot.number_label(value, &value_buffer);
+    const text = try format_tick_value(options.y_tick_format, value, &value_buffer);
     var buffer: [2 * plot.LABEL_BYTES_MAX + 8]u8 = undefined;
     const message = std.mem.print(&buffer, "{s}: {s}", .{ name, text }) catch unreachable;
     try request_tip(canvas, message, cursor, hovered, keyboard);

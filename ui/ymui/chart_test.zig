@@ -542,3 +542,85 @@ test "ymui chart: smooth area interpolates curves, clamps baseline, and supports
     try equal(@as(usize, chart.SERIES_MAX), shape_commands(dense_frame));
     try expect(dense_frame.shape_points.len <= Canvas.POINTS_MAX);
 }
+
+test "ymui chart: single-point area renders dot markers and custom USD/compact ticks" {
+    const single: []const chart.Series = &.{
+        .{ .name = "Alpha", .y = &.{0.75} },
+    };
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, FRAMES[1]);
+    defer testing.deinit();
+    var screen: Screen = .{
+        .data = .{ .area = single },
+        .options = .{
+            .axes = true,
+            .x_scale = .{ .point = &.{"DEC 8"} },
+            .y_scale = .{ .linear = .{ .start = 0, .end = 1 } },
+            .x_ticks = 1,
+            .y_ticks = 3,
+            .y_tick_format = .usd,
+            .grid_lines = .horizontal,
+            .smooth = true,
+            .area_alpha = 0.16,
+            .area_stroke = true,
+            .legend = .hide,
+        },
+    };
+    _ = try testing.settle(ctx, &screen);
+    const frame = try renderer.run_frame(ctx, &testing, &screen);
+    var circles: usize = 0;
+    var polys: usize = 0;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .shape) continue;
+        switch (frame.shape(cmd.kind.shape).kind) {
+            .circle => circles += 1,
+            .polygon => polys += 1,
+            else => {},
+        }
+    }
+    // Single-point area emits circular halo + dot, not a tall vertical rectangle.
+    try equal(@as(usize, 2), circles);
+    try equal(@as(usize, 0), polys);
+    try expect(has(testing.recorded(), "$1.00"));
+    try expect(has(testing.recorded(), "$0.50"));
+    try expect(has(testing.recorded(), "DEC 8"));
+
+    // Multi-point area with area_stroke emits fill polygon, top stroke, and compact ticks.
+    const multi: []const chart.Series = &.{
+        .{ .name = "Alpha", .y = &.{ 0, 500_000, 1_000_000 } },
+    };
+    var multi_screen: Screen = .{
+        .data = .{ .area = multi },
+        .options = .{
+            .axes = true,
+            .x_scale = .{ .point = &.{ "NOV 9", "NOV 24", "DEC 8" } },
+            .y_scale = .{ .linear = .{ .start = 0, .end = 1_000_000 } },
+            .x_ticks = 3,
+            .y_ticks = 3,
+            .y_tick_format = .compact,
+            .grid_lines = .horizontal,
+            .smooth = true,
+            .area_alpha = 0.16,
+            .area_stroke = true,
+            .legend = .hide,
+        },
+    };
+    _ = try testing.settle(ctx, &multi_screen);
+    const multi_frame = try renderer.run_frame(ctx, &testing, &multi_screen);
+    var fill_polys: usize = 0;
+    var stroke_lines: usize = 0;
+    for (multi_frame.commands) |cmd| {
+        if (cmd.kind != .shape) continue;
+        const s = multi_frame.shape(cmd.kind.shape);
+        if (s.kind == .polygon) fill_polys += 1;
+        if (s.kind == .polyline) stroke_lines += 1;
+    }
+    try equal(@as(usize, 1), fill_polys);
+    try equal(@as(usize, 1), stroke_lines);
+    try expect(has(testing.recorded(), "1M"));
+    try expect(has(testing.recorded(), "500K"));
+    try expect(has(testing.recorded(), "NOV 9"));
+    try expect(has(testing.recorded(), "NOV 24"));
+    try expect(has(testing.recorded(), "DEC 8"));
+}
