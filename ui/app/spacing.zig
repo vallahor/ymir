@@ -10,14 +10,14 @@ run: i32 = 8,
 tool_row: i32 = 2,
 notice: i32 = 3,
 queue: i32 = 12,
-worker_row: i32 = 24,
+subagent_row: i32 = 24,
 
 pub const DEFAULT: Spacing = .{};
 pub const SCALE_MIN = 25;
 pub const SCALE_MAX = 200;
 pub const GAP_MAX = 40;
-pub const WORKER_ROW_MIN = 18;
-pub const WORKER_ROW_MAX = 40;
+pub const SUBAGENT_ROW_MIN = 18;
+pub const SUBAGENT_ROW_MAX = 40;
 pub const UI_FONT_DEFAULT = 14;
 pub const UI_FONT_MIN = 11;
 pub const UI_FONT_MAX = 20;
@@ -54,9 +54,9 @@ pub fn pixels(spacing: Spacing, metrics: *const ymui.Metrics, gap: Gap) f32 {
     return scaled / 100 * (metrics.line / 20);
 }
 
-/// Worker rows do not use the gap scale.
-pub fn worker_height(spacing: Spacing, metrics: *const ymui.Metrics, base: f32) f32 {
+/// Subagent rows do not use the gap scale.
+pub fn subagent_height(spacing: Spacing, metrics: *const ymui.Metrics, base: f32) f32 {
     if (metrics.unit == .cell) return base;
-    const change: f32 = @floatFromInt(spacing.worker_row - DEFAULT.worker_row);
+    const change: f32 = @floatFromInt(spacing.subagent_row - DEFAULT.subagent_row);
     return base + change * (metrics.line / 20);
 }

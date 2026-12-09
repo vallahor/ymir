@@ -1,8 +1,8 @@
-//! The pinned worker binary. A worker runs the host's own build, never a newer file at the
-//! same path: the build renames a new binary over the old path, so a worker that starts or
+//! The pinned subagent binary. A subagent runs the host's own build, never a newer file at the
+//! same path: the build renames a new binary over the old path, so a subagent that starts or
 //! resumes after a rebuild would else run the new build under the old host.
 //!
-//! The pin is `<workers dir>/bin/<build id>/<binary name>`: the host's
+//! The pin is `<subagents dir>/bin/<build id>/<binary name>`: the host's
 //! binary's contents, copied from the handle held at project open. The fff library that sits beside
 //! the host's binary goes beside the pin the same way: the fff loader looks in the binary's
 //! folder; a library that does not go there is logged, and the pin has none. The folder is
@@ -85,13 +85,13 @@ pub const Source = struct {
     }
 };
 
-/// Pins `exe` into `workers_dir` under `id` and returns the pinned path (in `buffer`).
+/// Pins `exe` into `subagents_dir` under `id` and returns the pinned path (in `buffer`).
 /// `tag` makes the temporary folder name unique to this caller (a pid or a seed).
 pub fn pin(
     source: Source,
     io: Io,
     buffer: []u8,
-    workers_dir: []const u8,
+    subagents_dir: []const u8,
     exe: []const u8,
     id: []const u8,
     tag: u64,
@@ -100,12 +100,12 @@ pub fn pin(
     const sep = std.fs.path.sep_str;
     const base = std.fs.path.basename(exe);
     const final = std.mem.print(buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}" ++ sep ++
-        "{s}", .{ workers_dir, id, base }) catch return error.NameTooLong;
+        "{s}", .{ subagents_dir, id, base }) catch return error.NameTooLong;
     if (cwd.statFile(io, final, .{})) |_| return final else |_| {}
 
     var dir_buffer: [PATH_MAX]u8 = undefined;
     const dir = std.mem.print(&dir_buffer, "{s}" ++ sep ++ "bin" ++ sep ++
-        "{s}", .{ workers_dir, id }) catch return error.NameTooLong;
+        "{s}", .{ subagents_dir, id }) catch return error.NameTooLong;
     var tmp_buffer: [PATH_MAX]u8 = undefined;
     const tmp = std.mem.print(
         &tmp_buffer,
@@ -127,7 +127,7 @@ pub fn pin(
             cwd.deleteFile(io, target) catch |e| {
                 if (e != error.FileNotFound) return error.PinFailed;
             };
-            std.log.warn("workers: the pin has no fff library: {t}", .{err});
+            std.log.warn("subagents: the pin has no fff library: {t}", .{err});
         };
     }
     cwd.rename(tmp, cwd, dir, io) catch {
@@ -144,16 +144,16 @@ pub fn pin(
 /// the same tag removes; the log names it.
 fn drop_tmp(io: Io, tmp: []const u8) void {
     Io.Dir.cwd().deleteTree(io, tmp) catch |err|
-        std.log.warn("workers: the pin folder {s} was not removed: {t}", .{ tmp, err });
+        std.log.warn("subagents: the pin folder {s} was not removed: {t}", .{ tmp, err });
 }
 
-/// Removes every entry of `<workers dir>/bin` except `keep` (a build id). Call it only when
-/// no other live scheduler uses the workers dir. A running worker keeps its open file.
+/// Removes every entry of `<subagents dir>/bin` except `keep` (a build id). Call it only when
+/// no other live scheduler uses the subagents dir. A running subagent keeps its open file.
 /// Returns the count removed.
-pub fn prune(io: Io, workers_dir: []const u8, keep: []const u8) u32 {
+pub fn prune(io: Io, subagents_dir: []const u8, keep: []const u8) u32 {
     var path_buffer: [PATH_MAX]u8 = undefined;
     const bin = std.mem.print(&path_buffer, "{s}" ++ std.fs.path.sep_str ++
-        "bin", .{workers_dir}) catch return 0;
+        "bin", .{subagents_dir}) catch return 0;
     var folder = Io.Dir.cwd().openDir(io, bin, .{ .iterate = true }) catch return 0;
     defer folder.close(io);
     // Names first, then removal: a folder does not change under its own iterator.
@@ -184,7 +184,7 @@ fn tmp_path(buffer: []u8, tmp: *const testing.TmpDir) []const u8 {
         std.fs.path.sep_str ++ "{s}", .{&tmp.sub_path}) catch unreachable;
 }
 
-test "workers pin: the pin is the host's own binary, made once and reused; prune keeps it" {
+test "subagents pin: the pin is the host's own binary, made once and reused; prune keeps it" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -221,9 +221,9 @@ test "workers pin: the pin is the host's own binary, made once and reused; prune
     _ = try Io.Dir.cwd().statFile(io, pinned, .{});
 }
 
-// reference: src/worker_host/runner_pin_test.odin:13
-// The reference's runner_pin also prunes; here the host calls prune after pin (host/workers.zig).
-test "workers pin: reference test_runner_pin: pin, library, stale folder, reuse, missing source" {
+// reference: src/subagent_host/runner_pin_test.odin:13
+// The reference's runner_pin also prunes; here the host calls prune after pin (host/subagents.zig).
+test "subagents pin: reference test_runner_pin: pin, library, stale folder, reuse, missing source" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -231,16 +231,16 @@ test "workers pin: reference test_runner_pin: pin, library, stale folder, reuse,
     const root = tmp_path(&root_buffer, &tmp);
     const sep = std.fs.path.sep_str;
     try tmp.dir.createDirPath(io, "build");
-    try tmp.dir.createDirPath(io, "workers/bin/oldbuild");
+    try tmp.dir.createDirPath(io, "subagents/bin/oldbuild");
     try tmp.dir.writeFile(io, .{ .sub_path = "build/ymir-server", .data = "binary v1" });
     try tmp.dir.writeFile(io, .{ .sub_path = "build/" ++ fff.LIBRARY_NAME, .data = "library v1" });
-    const stale_file = "workers/bin/oldbuild/ymir-server";
+    const stale_file = "subagents/bin/oldbuild/ymir-server";
     try tmp.dir.writeFile(io, .{ .sub_path = stale_file, .data = "binary v0" });
     var src_buffer: [PATH_MAX]u8 = undefined;
     const in_build = "{s}" ++ sep ++ "build" ++ sep ++ "ymir-server";
     const src = try std.mem.print(&src_buffer, in_build, .{root});
     var dir_buffer: [PATH_MAX]u8 = undefined;
-    const dir = try std.mem.print(&dir_buffer, "{s}" ++ sep ++ "workers", .{root});
+    const dir = try std.mem.print(&dir_buffer, "{s}" ++ sep ++ "subagents", .{root});
     var bin_buffer: [PATH_MAX]u8 = undefined;
     const bin = try std.mem.print(&bin_buffer, "{s}" ++ sep ++ "bin", .{dir});
 
@@ -263,13 +263,16 @@ test "workers pin: reference test_runner_pin: pin, library, stale folder, reuse,
     const got_library = try Io.Dir.cwd().readFile(io, library, &content_buffer);
     try testing.expectEqualStrings("library v1", got_library);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, stale_file, .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "workers/bin/oldbuild", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "subagents/bin/oldbuild", .{}),
+    );
 
     var again_buffer: [PATH_MAX]u8 = undefined;
     const again = try pin(source, io, &again_buffer, dir, src, id, 1);
     _ = prune(io, dir, id);
     try testing.expectEqualStrings(pinned, again);
-    var folder = try tmp.dir.openDir(io, "workers/bin", .{ .iterate = true });
+    var folder = try tmp.dir.openDir(io, "subagents/bin", .{ .iterate = true });
     defer folder.close(io);
     var entries: u32 = 0;
     var iterator = folder.iterate();
@@ -282,7 +285,7 @@ test "workers pin: reference test_runner_pin: pin, library, stale folder, reuse,
     try testing.expectError(error.PinFailed, Source.open(io, none));
 }
 
-test "workers pin: the fff library beside the host's binary goes beside the pin" {
+test "subagents pin: the fff library beside the host's binary goes beside the pin" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -342,7 +345,7 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, odd_library, .{}));
 }
 
-test "workers pin: on another volume the pin is a copy (RAM disk)" {
+test "subagents pin: on another volume the pin is a copy (RAM disk)" {
     // skip: macOS-only test.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
@@ -389,7 +392,7 @@ test "workers pin: on another volume the pin is a copy (RAM disk)" {
     defer gpa.free(erase.stderr);
     try testing.expect(erase.term.success());
     var root_buffer: [PATH_MAX]u8 = undefined;
-    const root = try std.mem.print(&root_buffer, "/Volumes/{s}/workers", .{name});
+    const root = try std.mem.print(&root_buffer, "/Volumes/{s}/subagents", .{name});
 
     var buffer: [PATH_MAX]u8 = undefined;
     const source5 = try Source.open(io, exe);

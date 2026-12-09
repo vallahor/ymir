@@ -15,14 +15,14 @@ const types = @import("types.zig");
 const store = @import("store.zig");
 const sqlite = @import("../store/sqlite.zig");
 
-/// Prefix identifying a root human-approved supervisor session principal (`"sup:<session>"`).
+/// Prefix identifying a root human-approved orchestrator session principal (`"sup:<session>"`).
 pub const ROOT_PREFIX = "sup:";
 /// Prefix of a root project principal (`"sup:project:<hash>"`); a session ID never holds `:`,
 /// so a session principal never takes this form.
 pub const PROJECT_PRINCIPAL_PREFIX = ROOT_PREFIX ++ "project:";
 /// `granted_by` marker for root human-approved session grants.
 pub const ROOT_GRANTED_BY = "user";
-/// Maximum byte length of a principal identifier (`"sup:<session>"` or worker `run_id`).
+/// Maximum byte length of a principal identifier (`"sup:<session>"` or subagent `run_id`).
 pub const PRINCIPAL_ID_BYTES_MAX: u32 = types.OWNER_ID_BYTES_MAX;
 /// Maximum byte length accepted for a JSON column read from SQLite.
 pub const JSON_COLUMN_BYTES_MAX: usize = 64 * 1024;
@@ -32,7 +32,7 @@ const PLACEMENT_COUNT_MAX: usize = @typeInfo(types.FillPlacement).@"enum".field_
 /// Borrowed view of a single hop's credential grant record.
 pub const CredentialGrant = struct {
     grant_id: i64,
-    /// Scope owner: `"sup:<session>"` for main, or worker `run_id`.
+    /// Scope owner: `"sup:<session>"` for main, or subagent `run_id`.
     principal_id: []const u8,
     credential_id: []const u8,
     /// Explicit host allowlist for this hop; empty fails closed during evaluation.
@@ -236,7 +236,7 @@ const WireHostRule = struct {
     allow_http: bool,
 };
 
-/// Returns true iff `principal_id` is a non-empty root supervisor principal (`"sup:<session>"`).
+/// Returns true iff `principal_id` is a non-empty root orchestrator principal (`"sup:<session>"`).
 pub fn is_root_principal(principal_id: []const u8) bool {
     return std.mem.startsWith(u8, principal_id, ROOT_PREFIX) and
         principal_id.len > ROOT_PREFIX.len;
@@ -1049,14 +1049,14 @@ fn insert_run_edge(db: sqlite.Db, id: []const u8, parent: []const u8) !void {
     _ = try stmt.step();
 }
 
-test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
+test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> subagent" {
     const gpa = testing.allocator;
     var db = try open_test_db();
     defer db.close();
 
     try insert_run_edge(db, "yw_orch", "sup:s1");
     try insert_run_edge(db, "yw_wf", "yw_orch");
-    try insert_run_edge(db, "yw_worker", "yw_wf");
+    try insert_run_edge(db, "yw_subagent", "yw_wf");
 
     var run_lookup: RunTableLookup = .{ .db = db };
 
@@ -1113,10 +1113,10 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
         .now_ms = 1_200,
     });
 
-    // Hop 3: worker keeps only uploads.github.com (allow_http=false), headers_only, TTL 5000.
+    // Hop 3: subagent keeps only uploads.github.com (allow_http=false), headers_only, TTL 5000.
     _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "yw_wf",
-        .child_principal_id = "yw_worker",
+        .child_principal_id = "yw_subagent",
         .credential_id = "gh_token",
         .allowed_hosts = &.{
             .{ .host = "uploads.github.com", .port = 443, .allow_http = false },
@@ -1131,7 +1131,7 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
         gpa,
         run_lookup.lookup(),
         baseline,
-        "yw_worker",
+        "yw_subagent",
         "gh_token",
         2_000,
     );
@@ -1155,7 +1155,7 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
         },
     }
 
-    // If vault baseline narrows out uploads.github.com, worker fails closed.
+    // If vault baseline narrows out uploads.github.com, subagent fails closed.
     const narrow_baseline: VaultBaseline = .{
         .allowed_hosts = &.{
             .{ .host = "api.github.com", .port = 443, .allow_http = false },
@@ -1167,14 +1167,15 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
         gpa,
         run_lookup.lookup(),
         narrow_baseline,
-        "yw_worker",
+        "yw_subagent",
         "gh_token",
         2_000,
     );
     defer denied_host.deinit(gpa);
     try testing.expectEqual(EvaluateResult{ .deny = .deny_host_not_allowed }, denied_host);
 
-    // If vault baseline only allows .query while worker chain requires .headers_only, fail closed.
+    // If vault baseline only allows .query while subagent chain requires .headers_only,
+    // fail closed.
     const query_only_baseline: VaultBaseline = .{
         .allowed_hosts = &.{
             .{ .host = "uploads.github.com", .port = 443, .allow_http = false },
@@ -1186,7 +1187,7 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
         gpa,
         run_lookup.lookup(),
         query_only_baseline,
-        "yw_worker",
+        "yw_subagent",
         "gh_token",
         2_000,
     );
@@ -1203,7 +1204,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
         .edges = &.{
             .{ .child = "yw_orch", .parent = "sup:s1" },
             .{ .child = "yw_wf", .parent = "yw_orch" },
-            .{ .child = "yw_worker", .parent = "yw_wf" },
+            .{ .child = "yw_subagent", .parent = "yw_wf" },
         },
     };
 
@@ -1237,7 +1238,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
     });
     _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "yw_wf",
-        .child_principal_id = "yw_worker",
+        .child_principal_id = "yw_subagent",
         .credential_id = "cred_a",
         .allowed_hosts = hosts,
         .now_ms = 130,
@@ -1250,7 +1251,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
             gpa,
             map.lookup(),
             baseline,
-            "yw_worker",
+            "yw_subagent",
             "cred_a",
             200,
         );
@@ -1258,7 +1259,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
         try testing.expect(ok == .allow);
     }
 
-    // Revoke orchestrator: leaf worker is immediately denied on the very next call.
+    // Revoke orchestrator: leaf subagent is immediately denied on the very next call.
     try testing.expect(try revoke_grant(db, "yw_orch", "cred_a", 250));
     // Re-revoking returns false (already revoked).
     try testing.expect(!try revoke_grant(db, "yw_orch", "cred_a", 260));
@@ -1276,7 +1277,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
         gpa,
         map.lookup(),
         baseline,
-        "yw_worker",
+        "yw_subagent",
         "cred_a",
         300,
     );
@@ -1343,7 +1344,7 @@ test "vault grants case 3: live expiry of ancestor denies leaf even if leaf TTL 
     var map: MapLookup = .{
         .edges = &.{
             .{ .child = "yw_orch", .parent = "sup:s1" },
-            .{ .child = "yw_worker", .parent = "yw_orch" },
+            .{ .child = "yw_subagent", .parent = "yw_orch" },
         },
     };
     const hosts: []const types.HostRule = &.{
@@ -1371,7 +1372,7 @@ test "vault grants case 3: live expiry of ancestor denies leaf even if leaf TTL 
     });
     _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "yw_orch",
-        .child_principal_id = "yw_worker",
+        .child_principal_id = "yw_subagent",
         .credential_id = "cred_ttl",
         .allowed_hosts = hosts,
         .expires_at_ms = 3_000,
@@ -1388,7 +1389,7 @@ test "vault grants case 3: live expiry of ancestor denies leaf even if leaf TTL 
             gpa,
             map.lookup(),
             baseline,
-            "yw_worker",
+            "yw_subagent",
             "cred_ttl",
             2_499,
         );
@@ -1403,7 +1404,7 @@ test "vault grants case 3: live expiry of ancestor denies leaf even if leaf TTL 
         gpa,
         map.lookup(),
         baseline,
-        "yw_worker",
+        "yw_subagent",
         "cred_ttl",
         2_500,
     );
@@ -1810,7 +1811,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     var db = try open_test_db();
     defer db.close();
 
-    try insert_run_edge(db, "yw_worker", "sup:s1");
+    try insert_run_edge(db, "yw_subagent", "sup:s1");
     var run_lookup: RunTableLookup = .{ .db = db };
 
     // Vault CredentialMeta allows two hosts and two placements.
@@ -1854,7 +1855,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     });
     _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "sup:s1",
-        .child_principal_id = "yw_worker",
+        .child_principal_id = "yw_subagent",
         .credential_id = "gh_pat",
         .allowed_hosts = &.{
             .{ .host = "api.github.com", .port = 443, .allow_http = false },
@@ -1869,7 +1870,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
         gpa,
         run_lookup.lookup(),
         &meta_list,
-        "yw_worker",
+        "yw_subagent",
         "gh_pat",
         1_000,
     );
@@ -1880,7 +1881,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     var table: handles.HandleTable = .{};
     defer table.deinit(gpa);
     const handle_text = try table.mint(gpa, testing.io, .{
-        .run_id = "yw_worker",
+        .run_id = "yw_subagent",
         .credential_id = "gh_pat",
         .created_at_ms = 1_000,
         .expires_at_ms = 10_000,
@@ -1893,7 +1894,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     // Allowed host + allowed placement -> allow.
     const allowed = egress.evaluate(&table, &meta_list, .{
         .handle_text = handle_text.slice(),
-        .calling_run_id = "yw_worker",
+        .calling_run_id = "yw_subagent",
         .target_url = "https://api.github.com/user",
         .resolved_ips = &public_ips,
         .placement = .headers_only,
@@ -1904,10 +1905,10 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     });
     try testing.expectEqual(types.EgressDecision.allow, allowed.decision);
 
-    // Host allowed in vault baseline but narrowed out by worker grant -> deny_host_not_allowed.
+    // Host allowed in vault baseline but narrowed out by subagent grant -> deny_host_not_allowed.
     const narrowed_host = egress.evaluate(&table, &meta_list, .{
         .handle_text = handle_text.slice(),
-        .calling_run_id = "yw_worker",
+        .calling_run_id = "yw_subagent",
         .target_url = "https://uploads.github.com/releases",
         .resolved_ips = &public_ips,
         .placement = .headers_only,
@@ -1921,7 +1922,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     // Placement allowed in baseline (.query) but narrowed out -> deny_placement_not_allowed.
     const narrowed_place = egress.evaluate(&table, &meta_list, .{
         .handle_text = handle_text.slice(),
-        .calling_run_id = "yw_worker",
+        .calling_run_id = "yw_subagent",
         .target_url = "https://api.github.com/user",
         .resolved_ips = &public_ips,
         .placement = .query,
@@ -1938,7 +1939,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
     // Past narrowed grant expiry -> deny_expired even though handle expires at 10_000.
     const expired = egress.evaluate(&table, &meta_list, .{
         .handle_text = handle_text.slice(),
-        .calling_run_id = "yw_worker",
+        .calling_run_id = "yw_subagent",
         .target_url = "https://api.github.com/user",
         .resolved_ips = &public_ips,
         .placement = .headers_only,
@@ -1957,7 +1958,7 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
 
     try insert_run_edge(db, "yw_orch", "sup:s1");
     try insert_run_edge(db, "yw_sibling", "sup:s1");
-    try insert_run_edge(db, "yw_worker", "yw_orch");
+    try insert_run_edge(db, "yw_subagent", "yw_orch");
 
     var run_lookup: RunTableLookup = .{ .db = db };
     const hosts: []const types.HostRule = &.{
@@ -1989,16 +1990,16 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
         .now_ms = 115,
     });
 
-    // 8a. Sibling attempting to delegate to non-child yw_worker is rejected before inserting any
+    // 8a. Sibling attempting to delegate to non-child yw_subagent is rejected before inserting any
     // row (cannot steal the UNIQUE(principal_id, credential_id) slot).
     try testing.expectError(error.NotDirectParent, delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "yw_sibling",
-        .child_principal_id = "yw_worker",
+        .child_principal_id = "yw_subagent",
         .credential_id = "c_auth",
         .allowed_hosts = hosts,
         .now_ms = 120,
     }));
-    try testing.expect((try get_grant(db, gpa, "yw_worker", "c_auth")) == null);
+    try testing.expect((try get_grant(db, gpa, "yw_subagent", "c_auth")) == null);
 
     // 8b. Delegating to an unknown run with no parent row is rejected with NotDirectParent.
     try testing.expectError(error.NotDirectParent, delegate_grant(db, gpa, run_lookup.lookup(), .{
@@ -2009,10 +2010,10 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
         .now_ms = 121,
     }));
 
-    // 8c. Legitimate direct parent yw_orch can still delegate to yw_worker cleanly.
+    // 8c. Legitimate direct parent yw_orch can still delegate to yw_subagent cleanly.
     _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "yw_orch",
-        .child_principal_id = "yw_worker",
+        .child_principal_id = "yw_subagent",
         .credential_id = "c_auth",
         .allowed_hosts = hosts,
         .now_ms = 125,
@@ -2023,7 +2024,7 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
             gpa,
             run_lookup.lookup(),
             baseline,
-            "yw_worker",
+            "yw_subagent",
             "c_auth",
             200,
         );
@@ -2036,7 +2037,7 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
     try db.exec(
         \\UPDATE credential_grant
         \\SET granted_by = 'yw_sibling'
-        \\WHERE principal_id = 'yw_worker' AND credential_id = 'c_auth'
+        \\WHERE principal_id = 'yw_subagent' AND credential_id = 'c_auth'
     );
     {
         var forged_child = evaluate_live_baseline(
@@ -2044,7 +2045,7 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
             gpa,
             run_lookup.lookup(),
             baseline,
-            "yw_worker",
+            "yw_subagent",
             "c_auth",
             200,
         );
@@ -2056,7 +2057,7 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
     try db.exec(
         \\UPDATE credential_grant
         \\SET granted_by = 'yw_orch'
-        \\WHERE principal_id = 'yw_worker' AND credential_id = 'c_auth'
+        \\WHERE principal_id = 'yw_subagent' AND credential_id = 'c_auth'
     );
     try db.exec(
         \\UPDATE credential_grant
@@ -2069,7 +2070,7 @@ test "vault grants case 8: granted_by lineage verification and sibling delegatio
             gpa,
             run_lookup.lookup(),
             baseline,
-            "yw_worker",
+            "yw_subagent",
             "c_auth",
             200,
         );

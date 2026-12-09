@@ -17,7 +17,7 @@ pub const Kind = enum(u8) {
     net,
     /// A git sub-command, with its risky flag: `push.force`, `reset.hard`, `worktree.remove`.
     git,
-    /// A worker id that gets a signal.
+    /// A subagent id that gets a signal.
     signal,
     /// A named secret set.
     secret,
@@ -104,7 +104,7 @@ pub const DECISION_WORDS = std.EnumArray(Decision, []const u8).init(.{
 
 /// Where a decision comes from, lowest first. The floor runs first and nothing overrides it.
 /// The user-owned layers (global, project local, session) decide: the most local one with a
-/// matching rule wins. The narrow layers (project shared, worker chain, role) only add a deny
+/// matching rule wins. The narrow layers (project shared, subagent chain, role) only add a deny
 /// or an ask. The mode decides when no rule does.
 pub const Layer = enum(u8) {
     floor,
@@ -112,7 +112,7 @@ pub const Layer = enum(u8) {
     project_shared,
     project_local,
     session,
-    worker_chain,
+    subagent_chain,
     role,
     mode,
     /// The inline-code policy (`inline_code.zig`): a refusal before any rule.
@@ -126,7 +126,7 @@ pub const LAYER_NAMES = std.EnumArray(Layer, []const u8).init(.{
     .project_shared = "project_shared",
     .project_local = "project",
     .session = "session",
-    .worker_chain = "worker",
+    .subagent_chain = "subagent",
     .role = "role",
     .mode = "mode",
     .inline_code = "inline_code",
@@ -142,19 +142,19 @@ pub const TEXT_LAYERS = [_]Layer{
     .project_shared,
     .project_local,
     .session,
-    .worker_chain,
+    .subagent_chain,
 };
 
 /// Does the layer belong to the user (it decides), or does it only narrow?
 pub fn is_user_owned(layer: Layer) bool {
     return switch (layer) {
         .global, .project_local, .session => true,
-        .floor, .project_shared, .worker_chain, .role, .mode, .inline_code => false,
+        .floor, .project_shared, .subagent_chain, .role, .mode, .inline_code => false,
     };
 }
 
 /// The roots that the named path sets expand to. Empty: the set has no root here and matches
-/// nothing. `workspace` is the worker's worktree, else the project.
+/// nothing. `workspace` is the subagent's worktree, else the project.
 pub const Roots = struct {
     home: []const u8 = "",
     /// An additional lock root, never used to expand a tool argument.
@@ -166,7 +166,7 @@ pub const Roots = struct {
     tmp: []const u8 = "",
     /// The per-run folder exported as YMIR_SCRATCH, not the system @tmp root.
     scratch: []const u8 = "",
-    /// The worker's own writable run output folder (`<project>/.ymir/local/runs/<own-id>/out`).
+    /// The subagent's own writable run output folder (`<project>/.ymir/local/runs/<own-id>/out`).
     run_dir: []const u8 = "",
 };
 

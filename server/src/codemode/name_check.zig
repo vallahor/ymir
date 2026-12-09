@@ -295,13 +295,15 @@ fn call_problem(
         if (defined.runtime_names) return null;
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
-        if (value.raw_get_str(reach.objects, reach.globals, name).kind != .nil) return null;
+        const existing = value.raw_get_str(reach.objects, reach.globals, name);
+        if (existing.kind != .nil and existing.kind != .table) return null;
         if (route.RemovedCall.parse_global(name)) |removed| {
             return try arena.print(
                 "[string \"codemode\"]:{d}: {s}",
                 .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
             );
         }
+        if (existing.kind != .nil) return null;
         return try arena.print(
             "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')",
             .{ node.line, name },

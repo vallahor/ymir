@@ -112,7 +112,7 @@ pub const ClientSettings = struct {
     images_folded: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
-    worker_bar_bottom: bool = false,
+    subagent_bar_bottom: bool = false,
     send: state.SendKey = .enter,
     word_edit_mode: state.WordEditMode = .granular,
     triggers: state.TriggerTable = state.TRIGGERS_DEFAULT,
@@ -472,15 +472,15 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             .description("A subagent's transcript is read-only: its bar " ++
                 "(status, Back to session) sits above it. Off: at the bottom, " ++
                 "in the composer's place")
-            .dirty(cs.worker_bar_bottom)
+            .dirty(cs.subagent_bar_bottom)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
-        var on_top = !cs.worker_bar_bottom;
+        var on_top = !cs.subagent_bar_bottom;
         if (row.reset) {
-            cs.worker_bar_bottom = false;
+            cs.subagent_bar_bottom = false;
             ctx.refresh(@src());
-        } else if (try ymui.Toggle.draw(ctx, @src(), "", &on_top, .{ .tag = "set_worker_bar" })) {
-            cs.worker_bar_bottom = !on_top;
+        } else if (try ymui.Toggle.draw(ctx, @src(), "", &on_top, .{ .tag = "set_subagent_bar" })) {
+            cs.subagent_bar_bottom = !on_top;
             ctx.refresh(@src());
         }
     }
@@ -509,8 +509,8 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
     {
         const mode_labels = [_][]const u8{ "Granular", "Standard" };
         const row = try SettingsRow.new("Word editing")
-            .description("Granular: ⌘ or Ctrl + arrows/delete steps sub-words " ++
-                "(camelCase, snake_case, punctuation) and Alt jumps to line edges. " ++
+            .description("Granular: ⌥ or Ctrl + arrows/delete steps sub-words " ++
+                "(camelCase, snake_case, punctuation) and ⌘ jumps to line edges. " ++
                 "Standard: OS word and line bindings")
             .dirty(cs.word_edit_mode != .granular)
             .begin(ctx, @src());

@@ -398,8 +398,8 @@ test "sidebar: asking Oracle row and card show needs you, title and description"
     });
     const idx = app.find_session("s_beta") orelse return error.MissingSession;
     app.sessions.items[idx].set_oracle(
-        "Resolve waiting worker questions",
-        "Answer waiting workers from the main session context.",
+        "Resolve waiting subagent questions",
+        "Answer waiting subagents from the main session context.",
     );
     app.sessions.items[idx].oracle_status = .waiting;
     const ctx = try Context.create(gpa, .{});
@@ -411,17 +411,17 @@ test "sidebar: asking Oracle row and card show needs you, title and description"
     try t.move_to(ctx, "oracle_row");
     _ = try t.settle(ctx, &app);
     try testing.expect(
-        std.mem.find(u8, t.recorded(), "\"Resolve waiting worker questions\"") != null,
+        std.mem.find(u8, t.recorded(), "\"Resolve waiting subagent questions\"") != null,
     );
     try testing.expect(std.mem.find(
         u8,
         t.recorded(),
-        "Description: Answer waiting workers from the main",
+        "Description: Answer waiting subagents from the",
     ) != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Now:") != null);
 }
 
-test "sidebar: sections, rows and worker tree" {
+test "sidebar: sections, rows and subagent tree" {
     var app: App = undefined;
     try sections_app(&app);
     defer app.deinit();
@@ -3167,7 +3167,7 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     try diff_app(&app);
     defer app.deinit();
     app.terminals.available = true;
-    try app.workers.update(.{ .session = "w_a", .state = "running", .name = "Parser" });
+    try app.subagents.update(.{ .session = "w_a", .state = "running", .name = "Parser" });
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));

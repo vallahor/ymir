@@ -49,7 +49,7 @@ pub fn verify(arena: Allocator, io: Io, runtime: ?Runtime, input: Input) Allocat
     const parent = try private_parent(arena, io, input.cwd, run.harness.spill.dir) orelse
         return .{ .detail = "the base worktree path is not private" };
     defer Io.Dir.cwd().deleteTree(io, parent) catch |err|
-        std.log.warn("workers: temporary test folder was not removed: {t}", .{err});
+        std.log.warn("subagents: temporary test folder was not removed: {t}", .{err});
     const base_tree = try std.fs.path.join(arena, &.{ parent, "base" });
     if (try git(arena, io, input.cwd, &.{
         "-c",       "core.hooksPath=/dev/null",
@@ -61,7 +61,9 @@ pub fn verify(arena: Allocator, io: Io, runtime: ?Runtime, input: Input) Allocat
         var cleanup: std.heap.ArenaAllocator = .init(arena);
         defer cleanup.deinit();
         const removed = git(cleanup.allocator(), io, input.cwd, &.{ "worktree", "remove", "--force", base_tree }) catch null;
-        if (removed == null) std.log.warn("workers: temporary test worktree was not unregistered", .{});
+        if (removed == null) {
+            std.log.warn("subagents: temporary test worktree was not unregistered", .{});
+        }
     }
     const patch = try std.fs.path.join(arena, &.{ parent, "test.patch" });
     const range = try arena.print("{s}..{s}", .{ fork, head });

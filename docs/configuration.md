@@ -39,7 +39,7 @@ denies everything until the file is fixed.
 Two settings add up instead of replacing: every layer keeps its `policy` rules (lowest layer
 first), and the `secret_grants` and `policy_grants` lists of the project and session layers join.
 
-The setting `workers_budget` was removed: ymir does not read it and refuses to write it.
+The setting `subagents_budget` was removed: ymir does not read it and refuses to write it.
 
 Keys that start with `x-ymir/` belong to the server: `settings/write` refuses them.
 
@@ -117,18 +117,18 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `codemode_preferred` | true or false | `true` | global, project shared, project local, session | The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool. |
 | `effort_escalate` | one of "off", "on", "force" | `"off"` | global, project shared, project local, session | After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never. |
 | `session_start` | one of "launch_folder", "git_root" | `"launch_folder"` | global, project shared, project local | Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry). |
-| `worker_start_context` | any JSON value | none | project local | Receiver-local files and role-specific signatures in a worker's first notice. |
-| `claim_policy` | any JSON value | none | global, project shared, project local | How workers claim files. |
+| `start_subagent_context` | any JSON value | none | project local | Receiver-local files and role-specific signatures in a subagent's first notice. |
+| `claim_policy` | any JSON value | none | global, project shared, project local | How subagents claim files. |
 | `checks` | any JSON value | none | global, project shared, project local | The project's checks. |
-| `gate` | any JSON value | none | global, project shared, project local | The gate a worker's result passes before a merge. |
+| `gate` | any JSON value | none | global, project shared, project local | The gate a subagent's result passes before a merge. |
 | `share_policy` | any JSON value | none | global, project shared, project local | What a shared session may show. |
 | `cross_read` | one of "open", "locked" | `"open"` | global, project shared, project local, session | Whether another session may read this session's or project's conversations, runs, mail and plans (open or locked). The shared project file applies it only when it narrows the layers below. |
-| `review_risky` | one of "off", "on" | `"off"` | global, project shared, project local, session | A risky diff in a worker's report gets an independent review. |
-| `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so). |
+| `review_risky` | one of "off", "on" | `"off"` | global, project shared, project local, session | A risky diff in a subagent's report gets an independent review. |
+| `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the next model of the subagent's provider after its own in the agent's model list, else the subagent's own model (the notice says so). |
 | `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |
 | `summarize_model` | a string "provider/id" | `"anthropic/claude-haiku-5-5"` | global, project shared, project local, session | The cheap model used by subagent.summarize{} and agent.summarize{} when model= is not given. |
 | `verb_models` | an object of start verb or "default" to {model, effort, allowed} | none | global, project shared, project local, session | The model per start verb: model is the verb's default model, effort its effort (low, medium, high, xhigh), allowed the only models a model= override may name. A field the verb does not set comes from default. A layer replaces the object of the layers below whole. |
-| `idle_alarm_min` | an integer from 0 to 4294967295 | `20` | global, project local | Minutes before a worker sends its parent an idle notice; 0 turns it off. |
+| `idle_alarm_min` | an integer from 0 to 4294967295 | `20` | global, project local | Minutes before a subagent sends its parent an idle notice; 0 turns it off. |
 | `keep_awake` | one of "when_working", "never" | `"when_working"` | global | Block system sleep. |
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
 | `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |
@@ -141,8 +141,9 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `claude_attribution` | one of "inherit", "off", "on" | `"inherit"` | global, project local | The attribution of the Claude Code backend's commits and pull requests. inherit adds nothing to the settings file ymir gives Claude, so Claude's own settings decide; off sets the commit and pr texts to empty and includeCoAuthoredBy to false; on adds nothing either and leaves Claude's default attribution. |
 | `backends` | an object of backend id ("claude-code", "antigravity") to {path, max_children} | none | global, project local | Agent backend overrides by backend id (claude-code, antigravity): path overrides the discovered executable (absolute path or starting with ~/), and max_children sets the concurrent child limit (positive integer). No setting adds argv. |
 | `retention_days` | an integer of 1 or more | `30` | global, project local | Days to keep stored bundles of rejected or superseded branches before automatic pruning. |
-| `handoff_on_resume` | true or false | `false` | global, project shared, project local, session | Append the deterministic handoff packet after the resume note when resuming a worker run. |
+| `handoff_on_resume` | true or false | `false` | global, project shared, project local, session | Append the deterministic handoff packet after the resume note when resuming a subagent run. |
 | `strategies` | an object of task kind (code, fix, review, investigate, design, docs, integrate, eval, summarize) to a strategy reference | none | project local, session | Strategy reference per task kind, overriding the baked default. A layer replaces the object of the layers below whole. |
 | `strategy_skill` | a non-empty skill name string | none | project local, session | Skill name consulted when a task kind has no entry in strategies. |
+| `strategy_trial` | an object of task kind (code, fix, review, investigate, design, docs, integrate, eval, summarize) to {"candidate": <strategy ref>, "every": <integer >= 1>} | none | project local | Candidate strategy and cadence ({candidate, every}) per task kind; every Nth start without explicit strategy= runs the candidate from trial. |
 | `subagent_routes` | an object of route role (exec, think, urgent) to a non-empty array of "provider/model@effort" strings (no Sonnet models) | none | global, project local, session | Ordered "provider/model@effort" routes per subagent role (exec, think, urgent); Sonnet model ids are refused. |
 <!-- end of settings table -->

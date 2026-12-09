@@ -854,12 +854,12 @@ pub fn thinking_level(
 
 /// Where the thinking level in force came from: `thinkingSource` of the session's
 /// `x-ymir/state`.
-pub const ThinkingSource = enum { session, worker_start, workers, project, general, default };
+pub const ThinkingSource = enum { session, start_subagent, subagents, project, general, default };
 
-/// The level a parent gave a worker run, and how: `start{effort=}` or Settings → Workers.
+/// The level a parent gave a subagent run, and how: `start{effort=}` or Settings → Subagents.
 pub const ThinkingParent = struct {
     level: ThinkingLevel,
-    from: enum { worker_start, workers },
+    from: enum { start_subagent, subagents },
 };
 
 pub const Thinking = struct { level: ThinkingLevel, source: ThinkingSource };
@@ -870,8 +870,8 @@ pub const Thinking = struct { level: ThinkingLevel, source: ThinkingSource };
 pub fn thinking_in_force(stack: *const Stack, parent: ?ThinkingParent) Thinking {
     if (layer_thinking(stack, .session)) |level| return .{ .level = level, .source = .session };
     if (parent) |given| return .{ .level = given.level, .source = switch (given.from) {
-        .worker_start => .worker_start,
-        .workers => .workers,
+        .start_subagent => .start_subagent,
+        .subagents => .subagents,
     } };
     // The project's local file first, then the shared one.
     const project = layer_thinking(stack, .project) orelse layer_thinking(stack, .project_shared);
@@ -1238,7 +1238,7 @@ pub const ContextScope = struct {
     }
 };
 
-pub const ContextRole = enum { main, workers };
+pub const ContextRole = enum { main, subagents };
 
 /// The app state in ymir.db supplies role settings, not the global settings file.
 pub fn context_role_scope(
@@ -1695,7 +1695,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         => null,
         .effort_escalate => null,
         .session_start,
-        .worker_start_context,
+        .start_subagent_context,
         .claim_policy,
         .checks,
         .gate,
@@ -2418,28 +2418,30 @@ test "settings merge: session_start" {
     );
 }
 
-test "settings merge: removed workers_budget" {
+test "settings merge: removed subagents_budget" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = "workers_budget", .value = "{\"rounds\":2}" }} });
+    stack.set(.global, .{
+        .members = &.{.{ .key = "subagents_budget", .value = "{\"rounds\":2}" }},
+    });
     stack.set(
         .project,
-        .{ .members = &.{.{ .key = "workers_budget", .value = "{\"rounds\":4}" }} },
+        .{ .members = &.{.{ .key = "subagents_budget", .value = "{\"rounds\":4}" }} },
     );
-    try testing.expect((try merge(gpa, &stack, "workers_budget")).value == null);
+    try testing.expect((try merge(gpa, &stack, "subagents_budget")).value == null);
     for (std.enums.values(Layer)) |layer| {
         try testing.expectEqual(
             WriteCheck.removed,
-            try write_check(gpa, layer, "workers_budget", "{}"),
+            try write_check(gpa, layer, "subagents_budget", "{}"),
         );
         try testing.expectEqual(
             WriteCheck.removed,
-            try write_check(gpa, layer, "workers_budget", null),
+            try write_check(gpa, layer, "subagents_budget", null),
         );
     }
     const all = try merge_all(gpa, &stack);
     defer gpa.free(all);
-    for (all) |value| try testing.expect(!std.mem.eql(u8, value.key, "workers_budget"));
+    for (all) |value| try testing.expect(!std.mem.eql(u8, value.key, "subagents_budget"));
 }
 
 test "settings merge: grants add up and changed keys" {

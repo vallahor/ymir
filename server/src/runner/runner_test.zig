@@ -1112,7 +1112,7 @@ fn answer_of(db_path: [:0]const u8) ![2][]u8 {
     return .{ answer, by };
 }
 
-test "runner: approval: a worker's ask opens the card at the top; the user's answer closes its row" {
+test "runner: approval: subagent ask opens card at top; user answer closes its row" {
     const approval_module = @import("../policy/approval.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1154,7 +1154,7 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
         opened,
         "\"id\":1,\"method\":\"request/dialog\"",
     ));
-    try testing.expect(count(opened, "Allow for worker yw_a (bash): exec make all?") >= 1);
+    try testing.expect(count(opened, "Allow for subagent yw_a (bash): exec make all?") >= 1);
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":\"Allow on" ++
         "ce\",\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
     try testing.expectEqualStrings("", runner.queue_card.request.items);
@@ -1167,10 +1167,10 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
 }
 
 /// The top session's approval queue: its runner, whose gate's policy is `policy`, and its
-/// workers mid, builder and sib. `cards` reads the cards from the wire.
+/// subagents mid, builder and sib. `cards` reads the cards from the wire.
 const QueueTop = struct {
     const approval_module = @import("../policy/approval.zig");
-    const workers_db = @import("../subagent/db.zig");
+    const subagents_db = @import("../subagent/db.zig");
 
     fixture: *Fixture,
     gate: PolicyGate,
@@ -1220,14 +1220,14 @@ const QueueTop = struct {
         errdefer top.runner.close();
         top.gate.db = top.runner.writer.db;
         top.runner.approvals = top.gate.approval_server();
-        for ([_][]const u8{ "mid", "builder", "sib" }) |id| try workers_db.run_put(
+        for ([_][]const u8{ "mid", "builder", "sib" }) |id| try subagents_db.run_put(
             top.runner.project_db,
             testing.allocator,
             &.{ .id = id, .parent = "sup:s_1", .state = .running },
             "s_1",
             null,
         );
-        try workers_db.bell_put(top.runner.project_db, 40001, "sup:s_1", 1);
+        try subagents_db.bell_put(top.runner.project_db, 40001, "sup:s_1", 1);
     }
 
     fn deinit(top: *QueueTop) void {
@@ -1241,7 +1241,7 @@ const QueueTop = struct {
         return top.arena_state.allocator();
     }
 
-    /// A worker's request held by the top; `deadline` 0: in a minute.
+    /// A subagent's request held by the top; `deadline` 0: in a minute.
     fn put(top: *QueueTop, origin: []const u8, action: []const u8, deadline: i64) !i64 {
         const body: approval_module.Body = .{
             .call = "c",
@@ -1324,10 +1324,10 @@ test "runner: approval queue: code and deadlines while a card is open; FIFO; who
     try top.pass();
     try testing.expectEqual(@as(u32, 1), top.cards.requests);
     try testing.expectEqualStrings("select", top.cards.kind);
-    try testing.expect(std.mem.find(u8, top.cards.title, "worker builder") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "subagent builder") != null);
     const r2 = try top.put("sib", "exec make all", 0);
     const r3 = try top.put("sib", "exec npm test", top.fixture.clock.wall - 1);
-    try QueueTop.workers_db.run_put(
+    try QueueTop.subagents_db.run_put(
         top.runner.project_db,
         testing.allocator,
         &.{ .id = "gone", .parent = "sup:s_1", .state = .done },
@@ -1344,7 +1344,7 @@ test "runner: approval queue: code and deadlines while a card is open; FIFO; who
     x = try top.row(r3);
     try testing.expectEqual(QueueTop.approval_module.Answer.timeout, x.answer);
     try testing.expectEqualStrings("policy", x.answered_by);
-    // An ended worker's ask.
+    // An ended subagent's ask.
     x = try top.row(r4);
     try testing.expectEqual(QueueTop.approval_module.Answer.unattended, x.answer);
     try testing.expectEqualStrings("policy", x.answered_by);
@@ -1364,16 +1364,16 @@ test "runner: approval queue: code and deadlines while a card is open; FIFO; who
     try testing.expectEqualStrings("user", x.answered_by);
     // The next card is the oldest ask, and it names who else waits.
     try testing.expectEqual(@as(u32, 2), top.cards.requests);
-    try testing.expect(std.mem.find(u8, top.cards.title, "worker sib") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "subagent sib") != null);
     try testing.expect(std.mem.find(u8, top.cards.title, "exec npm whoami") != null);
     try testing.expect(std.mem.find(u8, top.cards.title, "1 more waiting (mid)") != null);
-    // One ask, one worker.
+    // One ask, one subagent.
     try testing.expect(!top.cards.has("One by one"));
-    try testing.expect(!top.cards.has("Deny all from worker sib"));
+    try testing.expect(!top.cards.has("Deny all from subagent sib"));
     try top.choose("Allow once");
     try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, (try top.row(r5)).answer);
     try testing.expectEqual(@as(u32, 3), top.cards.requests);
-    try testing.expect(std.mem.find(u8, top.cards.title, "worker mid") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "subagent mid") != null);
     try testing.expect(std.mem.find(u8, top.cards.title, "more waiting") == null);
     try top.choose("Deny");
     try testing.expectEqualStrings("input", top.cards.kind);
@@ -1390,7 +1390,7 @@ test "runner: approval queue: code and deadlines while a card is open; FIFO; who
     try testing.expect(!top.card_open());
 }
 
-test "runner: approval queue: one answer settles a group; deny all from a worker; one by one" {
+test "runner: approval queue: one answer settles a group; deny all from a subagent; one by one" {
     var top: QueueTop = undefined;
     try top.init("{\"rules\":[{\"ask\":\"exec npm *\"}]}");
     defer top.deinit();
@@ -1405,17 +1405,17 @@ test "runner: approval queue: one answer settles a group; deny all from a worker
     try testing.expect(std.mem.find(
         u8,
         title,
-        "\n- worker builder: run exec npm publish (Chain: builder)",
+        "\n- subagent builder: run exec npm publish (Chain: builder)",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
         title,
-        "\n- worker sib: run exec npm publish (Chain: sib)",
+        "\n- subagent sib: run exec npm publish (Chain: sib)",
     ) != null);
     try testing.expect(std.mem.find(u8, title, "2 more waiting (sib)") != null);
     try testing.expect(top.cards.has("Allow once (all 2)"));
     try testing.expect(top.cards.has("One by one"));
-    try testing.expect(!top.cards.has("Deny all from worker builder"));
+    try testing.expect(!top.cards.has("Deny all from subagent builder"));
     try top.choose("Allow once (all 2)");
     for ([_]i64{ r1, r3 }) |id| {
         const x = try top.row(id);
@@ -1424,8 +1424,8 @@ test "runner: approval queue: one answer settles a group; deny all from a worker
     }
     // sib has two asks.
     try testing.expect(std.mem.find(u8, top.cards.title, "exec npm whoami") != null);
-    try testing.expect(top.cards.has("Deny all from worker sib"));
-    try top.choose("Deny all from worker sib");
+    try testing.expect(top.cards.has("Deny all from subagent sib"));
+    try top.choose("Deny all from subagent sib");
     try testing.expectEqualStrings("input", top.cards.kind);
     try top.choose("no tokens");
     for ([_]i64{ r2, r4 }) |id| {
@@ -1444,11 +1444,11 @@ test "runner: approval queue: one answer settles a group; deny all from a worker
     // The head alone.
     try testing.expect(top.cards.has("Allow once"));
     try testing.expect(std.mem.find(u8, top.cards.title, "asks of the same actions") == null);
-    try testing.expect(std.mem.find(u8, top.cards.title, "worker builder") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "subagent builder") != null);
     try top.choose("Allow once");
     try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, (try top.row(r5)).answer);
     try testing.expectEqual(QueueTop.approval_module.Answer.none, (try top.row(r6)).answer);
-    try testing.expect(std.mem.find(u8, top.cards.title, "worker sib") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "subagent sib") != null);
     // A card the app closes is a deny.
     try top.answer("{\"cancelled\":true}");
     const x = try top.row(r6);
@@ -1457,7 +1457,7 @@ test "runner: approval queue: one answer settles a group; deny all from a worker
     try testing.expect(!top.card_open());
 }
 
-test "runner: approval queue: a worker's ask carries its deadline; the card ends there" {
+test "runner: approval queue: a subagent's ask carries its deadline; the card ends there" {
     var top: QueueTop = undefined;
     const policy_json = "{\"ask_timeout_s\":1,\"rules\":[{\"ask\":\"exec npm *\"}]}";
     try top.init(policy_json);
@@ -1471,7 +1471,7 @@ test "runner: approval queue: a worker's ask carries its deadline; the card ends
         testing.allocator,
         testing.io,
         policy,
-        .worker,
+        .subagent,
         top.fixture.clock.clock(),
     );
     defer mid.deinit();
@@ -1506,7 +1506,7 @@ test "runner: approval queue: a worker's ask carries its deadline; the card ends
     try testing.expectEqualStrings("policy", x.answered_by);
     try testing.expectEqual(@as(u32, 1), top.cards.closures);
     try testing.expect(!top.card_open());
-    // The asking worker's model gets the timeout as a deny.
+    // The asking subagent's model gets the timeout as a deny.
     const settled = seam.settle(top.arena(), posted.pending);
     try testing.expect(std.mem.startsWith(
         u8,
@@ -2027,7 +2027,7 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
     try testing.expectEqual(@as(usize, 1), count(bad, "/ymir-sandbox on|off, not \\\"maybe\\\""));
     try testing.expectEqual(@as(usize, 0), count(bad, "\"type\":"));
 
-    // An agent's text (a worker's task) does not turn the sandbox off.
+    // An agent's text (a subagent's task) does not turn the sandbox off.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"},\"author\":" ++
         "{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
@@ -2176,7 +2176,7 @@ test "runner: another /ymir- text is no prompt: idle or busy, the reply has item
     defer runner.close();
 
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
-        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-subagents {}\"}}}");
     try testing.expect(!runner.busy());
     const idle = try fixture.take();
     defer testing.allocator.free(idle);
@@ -2191,7 +2191,7 @@ test "runner: another /ymir- text is no prompt: idle or busy, the reply has item
     const started = try fixture.take();
     testing.allocator.free(started);
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
-        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-subagents {}\"}}}");
     const busy = try fixture.take();
     defer testing.allocator.free(busy);
     try testing.expectEqual(@as(usize, 1), count(
@@ -2568,12 +2568,12 @@ test "runner: session/read names the thinking level in force and its source" {
     try expect_thinking(fixture, &runner, "low", "general");
     try put(fixture, "local.json", "{\"thinking\":\"medium\"}");
     try expect_thinking(fixture, &runner, "medium", "project");
-    runner.run_thinking = .{ .level = .high, .from = .workers };
-    try expect_thinking(fixture, &runner, "high", "workers");
-    runner.run_thinking = .{ .level = .xhigh, .from = .worker_start };
-    try expect_thinking(fixture, &runner, "xhigh", "worker_start");
+    runner.run_thinking = .{ .level = .high, .from = .subagents };
+    try expect_thinking(fixture, &runner, "high", "subagents");
+    runner.run_thinking = .{ .level = .xhigh, .from = .start_subagent };
+    try expect_thinking(fixture, &runner, "xhigh", "start_subagent");
     // A pick stored with an older name.
-    runner.run_thinking = .{ .level = .high, .from = .workers };
+    runner.run_thinking = .{ .level = .high, .from = .subagents };
     try put(fixture, "session.json", "{\"thinking\":\"max\"}");
     try expect_thinking(fixture, &runner, "xhigh", "session");
 }
@@ -3773,7 +3773,7 @@ test "runner: lua display: running codemode carries lua_display in item.started 
     const expected_text = "\"text\":\"local x = 1\\ntext(x)\"";
     try testing.expect(std.mem.find(u8, started_lines, "\"type\":\"item.started\"") != null);
     // The durable item.started line itself must carry x-ymir/lua_display so snapshots, replays
-    // and worker sessions (which discard non-durable runner stdout) show the formatted script
+    // and subagent sessions (which discard non-durable runner stdout) show the formatted script
     // while the call is still running.
     var started_has_display = false;
     var it = std.mem.splitScalar(u8, started_lines, '\n');
@@ -5935,7 +5935,7 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
         .guard = .{ .kind = .passthrough, .available = false },
         .profiles = &.{null},
         .root = fixture.root,
-        .env = &.{ "PATH=/usr/bin:/bin", "YMIR_WORKERS_DIR=/host/w", "YMIR_OLD=1" },
+        .env = &.{ "PATH=/usr/bin:/bin", "YMIR_SUBAGENTS_DIR=/host/w", "YMIR_OLD=1" },
         .spill_dir = fixture.root,
         .bash = "/bin/bash",
         .warm = false,
@@ -5949,14 +5949,14 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
     const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"setting" ++
         "s/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/" ++
         "start\",\"value\":{\"env\":" ++
-        "{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\",\"YMIR_WORKERS_DI" ++
-        "R\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
+        "{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\"," ++
+        "\"YMIR_SUBAGENTS_DIR\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
     defer testing.allocator.free(start);
     try testing.expectEqual(@as(usize, 1), count(start, "\"id\":2,\"result\":{\"rev\""));
     try testing.expectEqualStrings("odin", procs.env_get("YMIR_SEARCH").?);
     try testing.expect(procs.env_get("OPENAI_API_KEY") == null);
     try testing.expect(procs.env_get("gh_token") == null);
-    try testing.expectEqualStrings("/host/w", procs.env_get("YMIR_WORKERS_DIR").?);
+    try testing.expectEqualStrings("/host/w", procs.env_get("YMIR_SUBAGENTS_DIR").?);
     try testing.expect(procs.env_get("YMIR_OLD") == null);
     try testing.expect(procs.env_get("YMIR_NUMBER") == null);
     try testing.expectEqualStrings("/usr/bin:/bin", procs.env_get("PATH").?);
@@ -7174,7 +7174,7 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
 
 // reference: src/agent_core/queue_test.odin:555
 test "runner mail: an idle main takes its mail into a turn; a busy main's watch leaves it" {
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
@@ -7185,13 +7185,13 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     // Idle with no mail: no turn.
     try main.mail_watch();
     try testing.expect(!main.busy());
-    // Mail for a worker or another session is not main's.
-    _ = try worker_db.mail_send(
+    // Mail for a subagent or another session is not main's.
+    _ = try subagent_db.mail_send(
         main.project_db,
         .{ .event_kind = .notice, .sender = "ymir", .recipient = "yw_a", .text = "not main's" },
         T0,
     );
-    _ = try worker_db.mail_send(
+    _ = try subagent_db.mail_send(
         main.project_db,
         .{ .event_kind = .notice, .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" },
         T0,
@@ -7203,17 +7203,17 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     // (agent test "busy session mail joins the next provider request").
     try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"" ++
         "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
-    const notice = try worker_db.mail_send(
+    const notice = try subagent_db.mail_send(
         main.project_db,
         .{
             .event_kind = .notice,
             .sender = "ymir",
             .recipient = "sup:s_1",
-            .text = "[ymir_worker completed] wa",
+            .text = "[ymir_subagent completed] wa",
         },
         T0,
     );
-    const call = try worker_db.mail_send(
+    const call = try subagent_db.mail_send(
         main.project_db,
         .{
             .event_kind = .call,
@@ -7227,7 +7227,7 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
-    try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try testing.expectEqual(@as(u32, 2), try subagent_db.mail_unread(main.project_db, "sup:s_1"));
     try run_turn(&main);
     try testing.expect(!main.busy());
     fixture.out.clearRetainingCapacity();
@@ -7240,28 +7240,28 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     main.oracle_cycle.asked_ms = 0;
     try testing.expectEqual(
         @as(?u32, 0),
-        try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""),
+        try subagent_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""),
     );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(!main.busy());
-    try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try testing.expectEqual(@as(u32, 2), try subagent_db.mail_unread(main.project_db, "sup:s_1"));
     try testing.expectEqual(
         @as(?u32, 0),
-        try worker_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"),
+        try subagent_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"),
     );
     // Idle: one turn with both rows, in id order. As in the reference, ymir's notice is its
     // own text with no mail head; the call says how to answer.
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(main.busy());
-    try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try testing.expectEqual(@as(u32, 0), try subagent_db.mail_unread(main.project_db, "sup:s_1"));
     try testing.expect(notice < call);
     var buffer: [160]u8 = undefined;
     const turn_text = try std.mem.print(
         &buffer,
-        "\"[ymir_worker completed] wa\\n\\n#{d} from yw_a (a call: answer with msg reply id {d})" ++
-            ":\\nwhich db?\"",
+        "\"[ymir_subagent completed] wa\\n\\n#{d} from yw_a " ++
+            "(a call: answer with msg reply id {d}):\\nwhich db?\"",
         .{ call, call },
     );
     try testing.expect(count(fixture.out.written(), turn_text) > 0);
@@ -7276,17 +7276,17 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
 // reference: src/agent_core/agent_core.odin:849 (notice_message: held mail is a notice);
 //   audit 1202 M10 showed it as a user prompt.
 test "runner mail: the turn of an idle main's mail stores it as a notice, not a prompt" {
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
     defer main.close();
     main.mail_hold = false;
-    _ = try worker_db.mail_send(main.project_db, .{
+    _ = try subagent_db.mail_send(main.project_db, .{
         .event_kind = .notice,
         .sender = "ymir",
         .recipient = "sup:s_1",
-        .text = "[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nall done",
+        .text = "[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\nall done",
     }, T0);
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
@@ -7302,28 +7302,28 @@ const CONTINUE_LINE = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/start\",\
 // the count, the mail stays unread, and Continue starts exactly one turn with it. Mail after
 // that starts turns as before. The held entries are the runner's `held_updated` of the
 // agent's `held_tell` lines (reference: src/runner/translate.odin:360,
-// src/agent_core/workers.odin:1407).
+// src/agent_core/subagents.odin:1407).
 // reference: src/agent_core/continuation_test.odin:351
 test "runner mail: mail held at the open waits for Continue; later mail starts turns" {
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
     defer main.close();
-    _ = try worker_db.mail_send(main.project_db, .{
+    _ = try subagent_db.mail_send(main.project_db, .{
         .event_kind = .notice,
-        .sender = "worker",
+        .sender = "subagent",
         .recipient = "sup:s_1",
-        .text = "[ymir_worker completed] HELD_ONE",
+        .text = "[ymir_subagent completed] HELD_ONE",
     }, T0);
     try main.mail_watch();
     try testing.expect(!main.busy());
-    try testing.expectEqual(@as(u32, 1), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try testing.expectEqual(@as(u32, 1), try subagent_db.mail_unread(main.project_db, "sup:s_1"));
     var buffer: [160]u8 = undefined;
     const held = try std.mem.print(
         &buffer,
         "\"data\":{{\"count\":1,\"items\":[{{\"id\":\"held-1\"," ++
-            "\"from\":\"\",\"text\":\"worker: ymir_worker completed\",\"at\":\"{s}\"}}]}}",
+            "\"from\":\"\",\"text\":\"subagent: ymir_subagent completed\",\"at\":\"{s}\"}}]}}",
         .{"2026-01-02T03:05:00.000Z"},
     );
     try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
@@ -7346,7 +7346,7 @@ test "runner mail: mail held at the open waits for Continue; later mail starts t
     try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
     try testing.expectEqual(1, count(fixture.out.written(), "\"data\":{\"count\":0}}"));
     try testing.expect(count(fixture.out.written(), "HELD_ONE") > 0);
-    try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try testing.expectEqual(@as(u32, 0), try subagent_db.mail_unread(main.project_db, "sup:s_1"));
     try run_turn(&main);
     // Continue again: nothing held, nothing starts.
     fixture.out.clearRetainingCapacity();
@@ -7356,9 +7356,9 @@ test "runner mail: mail held at the open waits for Continue; later mail starts t
     try testing.expect(!main.busy());
     try testing.expectEqual(0, count(fixture.out.written(), "\"type\":\"inbox.updated\""));
     // Released: new mail starts its turn when idle, as before.
-    _ = try worker_db.mail_send(main.project_db, .{
+    _ = try subagent_db.mail_send(main.project_db, .{
         .event_kind = .notice,
-        .sender = "worker",
+        .sender = "subagent",
         .recipient = "sup:s_1",
         .text = "AFTER_ONE",
     }, T0);
@@ -7373,7 +7373,7 @@ test "runner mail: mail held at the open waits for Continue; later mail starts t
 // no prompt case. The reference's begin ends the hold for a user prompt, steer or follow-up
 // (src/agent_core/agent_core.odin:1419).
 test "runner mail: a user prompt ends the hold" {
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var main = try fixture.open();
@@ -7381,9 +7381,9 @@ test "runner mail: a user prompt ends the hold" {
     try testing.expect(main.mail_hold);
     try start_turn(&main, 1);
     try testing.expect(!main.mail_hold);
-    _ = try worker_db.mail_send(main.project_db, .{
+    _ = try subagent_db.mail_send(main.project_db, .{
         .event_kind = .notice,
-        .sender = "worker",
+        .sender = "subagent",
         .recipient = "sup:s_1",
         .text = "AFTER_PROMPT",
     }, T0);
@@ -7396,7 +7396,7 @@ test "runner mail: a user prompt ends the hold" {
 // reference: src/agent_core/oracle_test.odin:21
 test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
     const gpa = testing.allocator;
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const transcript = @import("../agent/transcript.zig");
     const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
@@ -7444,7 +7444,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"" ++
         "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
     try testing.expect(main.busy());
-    const call = try worker_db.mail_send(
+    const call = try subagent_db.mail_send(
         main.project_db,
         .{
             .event_kind = .call,
@@ -7606,7 +7606,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     var handler_buffer: [64]u8 = undefined;
     try testing.expectEqualStrings(
         "o_1",
-        (try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1")).?,
+        (try subagent_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1")).?,
     );
 
     // The oracle takes the call into a turn; main sees it routed, not waiting.
@@ -7628,7 +7628,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqual(@as(usize, 0), count(fixture.out.written(), "x-ymir/oracle"));
 
     // The oracle's reply answers the call: nothing is left for it, the cycle ends.
-    _ = try worker_db.mail_send(
+    _ = try subagent_db.mail_send(
         main.project_db,
         .{
             .event_kind = .reply,
@@ -7649,7 +7649,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1"),
+        try subagent_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1"),
     );
     // The end removes the seed file and its folder, which no fork can take now.
     try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
@@ -7657,7 +7657,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
 
     // A second cycle: the oracle takes a new call, then main goes idle. The end gives the
     // unanswered call back to main.
-    const second = try worker_db.mail_send(
+    const second = try subagent_db.mail_send(
         main.project_db,
         .{
             .event_kind = .call,
@@ -7678,7 +7678,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
     try testing.expectEqual(
         @as(?u32, 0),
-        try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""),
+        try subagent_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""),
     );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try oracle.oracle_check();
@@ -7687,7 +7687,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     var ids: [4]i64 = undefined;
     try testing.expectEqual(
         @as(usize, 0),
-        (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids.len,
+        (try subagent_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids.len,
     );
     try run_turn(&main);
     try testing.expect(!main.busy());
@@ -7699,7 +7699,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqualSlices(
         i64,
         &.{second},
-        (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids,
+        (try subagent_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids,
     );
     try testing.expect(!main.oracle_wants_check());
     try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
@@ -7708,7 +7708,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
 // no reference test: git grep -inE 'seed.*(remove|delet)' a0301b53d -- '*_test.odin'
 test "runner oracle: a new ask removes the seed of the ask before it; the close removes the last one" {
     const gpa = testing.allocator;
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const transcript = @import("../agent/transcript.zig");
     const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
@@ -7746,7 +7746,7 @@ test "runner oracle: a new ask removes the seed of the ask before it; the close 
         }
         try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\"" ++
             ":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
-        _ = try worker_db.mail_send(
+        _ = try subagent_db.mail_send(
             main.project_db,
             .{
                 .event_kind = .call,
@@ -7817,7 +7817,7 @@ const UndoSetup = struct {
         errdefer setup.env.deinit();
         setup.file_system = .{ .io = testing.io };
         const agent: Undo.Agent = .{
-            .worker = false,
+            .subagent = false,
             .oracle = false,
             .cwd = fixture.root,
             .home = null,
@@ -9272,7 +9272,7 @@ test "runner: tool_call events carry started_ms, ended_ms, duration_ms and tool_
         .{ .tool_end = .{ .call_id = "c2", .output = "done" } },
         .{ .tool_start = .{
             .call_id = "c3",
-            .name = "worker",
+            .name = "subagent",
             .args = "{\"action\":\"start\",\"name\":\"lexer\",\"task\":\"Write lexer\"}",
         } },
         .{ .tool_end = .{ .call_id = "c3", .output = "started" } },
@@ -9293,7 +9293,7 @@ test "runner: tool_call events carry started_ms, ended_ms, duration_ms and tool_
     const wire = fixture.out.written();
     try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Asked\""));
     try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Waited for\""));
-    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Started worker\""));
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Started subagent\""));
     try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"References of\""));
     try testing.expectEqual(@as(usize, 8), count(wire, "\"started_ms\":1767323100000"));
     try testing.expectEqual(
@@ -9425,13 +9425,13 @@ test "runner: fs/read enforces read policy and serves bounded line_range excerpt
     try testing.expectEqual(@as(usize, 1), count(bad2, "\"kind\":\"invalid_params\""));
 }
 
-fn record_read_worker(fixture: *Fixture, runner: *Runner) !void {
+fn record_read_subagent(fixture: *Fixture, runner: *Runner) !void {
     const folder = ".ymir/local/worktrees/yw_read";
     try fixture.tmp.dir.createDirPath(testing.io, folder);
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "notes", .data = "main file" });
     try fixture.tmp.dir.writeFile(testing.io, .{
         .sub_path = folder ++ "/notes",
-        .data = "worker",
+        .data = "subagent",
     });
     const path = try std.fs.path.join(testing.allocator, &.{ fixture.root, folder });
     defer testing.allocator.free(path);
@@ -9446,31 +9446,31 @@ fn record_read_worker(fixture: *Fixture, runner: *Runner) !void {
     }, "s_1", null);
 }
 
-const WORKER_READ = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read\",\"params\":{" ++
+const SUBAGENT_READ = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read\",\"params\":{" ++
     "\"session\":\"s_1\",";
 
-test "runner: fs/read worker selects the file from its worktree" {
+test "runner: fs/read subagent selects the file from its worktree" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var runner = try fixture.open();
     defer runner.close();
-    try record_read_worker(fixture, &runner);
-    const reply = try send(fixture, &runner, WORKER_READ ++
-        "\"worker\":\"yw_read\",\"path\":\"notes\"}}");
+    try record_read_subagent(fixture, &runner);
+    const reply = try send(fixture, &runner, SUBAGENT_READ ++
+        "\"subagent\":\"yw_read\",\"path\":\"notes\"}}");
     defer testing.allocator.free(reply);
-    try testing.expectEqual(1, count(reply, "\"text\":\"worker\""));
+    try testing.expectEqual(1, count(reply, "\"text\":\"subagent\""));
 }
 
-test "runner: fs/read worker checks policy on the worker copy, not the main copy" {
+test "runner: fs/read subagent checks policy on the subagent copy, not the main copy" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const worker_path = ".ymir/local/worktrees/yw_read/notes";
+    const subagent_path = ".ymir/local/worktrees/yw_read/notes";
     const rules = try arena.print(
         "{{\"rules\":[{{\"deny\":\"file.read {s}/{s}\"}}]}}",
-        .{ fixture.root, worker_path },
+        .{ fixture.root, subagent_path },
     );
     const roots: @import("../policy/action.zig").Roots = .{
         .project = fixture.root,
@@ -9490,21 +9490,21 @@ test "runner: fs/read worker checks policy on the worker copy, not the main copy
     options.policy = gate.policy_sink();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    try record_read_worker(fixture, &runner);
-    const private_text = "content from the denied worker file";
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = worker_path, .data = private_text });
-    const allowed = try send(fixture, &runner, WORKER_READ ++ "\"path\":\"notes\"}}");
+    try record_read_subagent(fixture, &runner);
+    const private_text = "content from the denied subagent file";
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = subagent_path, .data = private_text });
+    const allowed = try send(fixture, &runner, SUBAGENT_READ ++ "\"path\":\"notes\"}}");
     defer testing.allocator.free(allowed);
     try testing.expectEqual(1, count(allowed, "\"text\":\"main file\""));
-    const denied = try send(fixture, &runner, WORKER_READ ++
-        "\"worker\":\"yw_read\",\"path\":\"notes\"}}");
+    const denied = try send(fixture, &runner, SUBAGENT_READ ++
+        "\"subagent\":\"yw_read\",\"path\":\"notes\"}}");
     defer testing.allocator.free(denied);
     try testing.expectEqual(1, count(denied, "\"kind\":\"forbidden\""));
     try testing.expectEqual(0, count(denied, "\"result\":"));
     try testing.expectEqual(0, count(denied, private_text));
 }
 
-test "runner: fs/read worker refuses an unknown id and paths outside its worktree" {
+test "runner: fs/read subagent refuses an unknown id and paths outside its worktree" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var runner = try fixture.open();
@@ -9514,25 +9514,25 @@ test "runner: fs/read worker refuses an unknown id and paths outside its worktre
     defer other.deinit();
     var other_runner = try other.open();
     defer other_runner.close();
-    try record_read_worker(other, &other_runner);
-    const foreign = try send(fixture, &runner, WORKER_READ ++
-        "\"worker\":\"yw_read\",\"path\":\"notes\"}}");
+    try record_read_subagent(other, &other_runner);
+    const foreign = try send(fixture, &runner, SUBAGENT_READ ++
+        "\"subagent\":\"yw_read\",\"path\":\"notes\"}}");
     defer testing.allocator.free(foreign);
     try testing.expectEqual(1, count(foreign, "\"kind\":\"not_found\""));
     try testing.expectEqual(0, count(foreign, "\"result\":"));
 
-    try record_read_worker(fixture, &runner);
-    const absolute = try send(fixture, &runner, WORKER_READ ++
-        "\"worker\":\"yw_read\",\"path\":\"/notes\"}}");
+    try record_read_subagent(fixture, &runner);
+    const absolute = try send(fixture, &runner, SUBAGENT_READ ++
+        "\"subagent\":\"yw_read\",\"path\":\"/notes\"}}");
     defer testing.allocator.free(absolute);
     try testing.expectEqual(1, count(absolute, "\"kind\":\"invalid_params\""));
     try testing.expectEqual(0, count(absolute, "\"result\":"));
-    const missing = try send(fixture, &runner, WORKER_READ ++
-        "\"worker\":\"other\",\"path\":\"notes\"}}");
+    const missing = try send(fixture, &runner, SUBAGENT_READ ++
+        "\"subagent\":\"other\",\"path\":\"notes\"}}");
     defer testing.allocator.free(missing);
     try testing.expectEqual(1, count(missing, "\"kind\":\"not_found\""));
-    const parent = try send(fixture, &runner, WORKER_READ ++
-        "\"worker\":\"yw_read\",\"path\":\"../../../../notes\"}}");
+    const parent = try send(fixture, &runner, SUBAGENT_READ ++
+        "\"subagent\":\"yw_read\",\"path\":\"../../../../notes\"}}");
     defer testing.allocator.free(parent);
     try testing.expectEqual(1, count(parent, "\"kind\":\"invalid_params\""));
     if (@import("builtin").os.tag != .windows) {
@@ -9542,8 +9542,8 @@ test "runner: fs/read worker refuses an unknown id and paths outside its worktre
             ".ymir/local/worktrees/yw_read/link",
             .{},
         );
-        const link = try send(fixture, &runner, WORKER_READ ++
-            "\"worker\":\"yw_read\",\"path\":\"link\"}}");
+        const link = try send(fixture, &runner, SUBAGENT_READ ++
+            "\"subagent\":\"yw_read\",\"path\":\"link\"}}");
         defer testing.allocator.free(link);
         try testing.expectEqual(1, count(link, "\"kind\":\"forbidden\""));
         try testing.expectEqual(0, count(link, "main file"));
@@ -9553,8 +9553,8 @@ test "runner: fs/read worker refuses an unknown id and paths outside its worktre
             ".ymir/local/worktrees/yw_read/linked-dir",
             .{ .is_directory = true },
         );
-        const nested = try send(fixture, &runner, WORKER_READ ++
-            "\"worker\":\"yw_read\",\"path\":\"linked-dir/notes\"}}");
+        const nested = try send(fixture, &runner, SUBAGENT_READ ++
+            "\"subagent\":\"yw_read\",\"path\":\"linked-dir/notes\"}}");
         defer testing.allocator.free(nested);
         try testing.expectEqual(1, count(nested, "\"kind\":\"forbidden\""));
         try testing.expectEqual(0, count(nested, "\"result\":"));
@@ -9628,8 +9628,9 @@ test "runner: fs/read highlights fenced code blocks inside a markdown file" {
     try testing.expect(found);
 }
 
-// no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin' (vcs/diff metadata and worker selector are Zig wire extensions)
-test "runner: vcs/diff includes file status, is_test and optional worker worktree" {
+// no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin'
+// (vcs/diff metadata and subagent selector are Zig wire extensions)
+test "runner: vcs/diff includes file status, is_test and optional subagent worktree" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -9655,7 +9656,7 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     try run_git(arena, fixture.root, &.{ "add", "." });
     try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
 
-    // Create a worker worktree under .ymir/local/worktrees/yw_diff1 with a distinct edit.
+    // Create a subagent worktree under .ymir/local/worktrees/yw_diff1 with a distinct edit.
     const wt_dir = try std.fs.path.join(arena, &.{ fixture.root, ".ymir", "local", "worktrees", "yw_diff1" });
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir/local/worktrees");
     try run_git(arena, fixture.root, &.{ "worktree", "add", "-q", "-b", "w1", wt_dir });
@@ -9681,9 +9682,9 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     );
     defer runner.close();
 
-    // Insert worker rows (own worktree, shared cwd, and removed worktree) in project.db.
+    // Insert subagent rows (own worktree, shared cwd, and removed worktree) in project.db.
     const run_module = @import("../subagent/run.zig");
-    const workers_db = @import("../subagent/db.zig");
+    const subagents_db = @import("../subagent/db.zig");
     const r_own: run_module.Run = .{
         .id = "yw_diff1",
         .name = "w1",
@@ -9694,7 +9695,7 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
         .state = .running,
         .created_ms = T0,
     };
-    try workers_db.run_put(runner.project_db, testing.allocator, &r_own, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &r_own, "s_1", null);
     const r_shared: run_module.Run = .{
         .id = "yw_shared",
         .name = "shared",
@@ -9702,7 +9703,7 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
         .state = .running,
         .created_ms = T0,
     };
-    try workers_db.run_put(runner.project_db, testing.allocator, &r_shared, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &r_shared, "s_1", null);
     const gone_wt = try std.fs.path.join(arena, &.{ fixture.root, ".ymir", "local", "worktrees", "yw_gone" });
     const r_gone: run_module.Run = .{
         .id = "yw_gone",
@@ -9714,7 +9715,7 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
         .state = .done,
         .created_ms = T0,
     };
-    try workers_db.run_put(runner.project_db, testing.allocator, &r_gone, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &r_gone, "s_1", null);
 
     const Reply = struct { result: protocol.VcsDiffResult };
     const main_raw = try send(
@@ -9744,12 +9745,12 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     }
     try testing.expect(saw_mod and saw_del and saw_add_test);
 
-    // Worker with own worktree diffs that worktree.
+    // Subagent with own worktree diffs that worktree.
     const w_raw = try send(
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"vcs/diff\"," ++
-            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_diff1\"}}",
+            "\"params\":{\"session\":\"s_1\",\"subagent\":\"yw_diff1\"}}",
     );
     defer testing.allocator.free(w_raw);
     const w_res = (try codec.decode(Reply, arena, w_raw, null)).result;
@@ -9764,23 +9765,23 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     try testing.expectEqual(1, w_res.files[1].added);
     try testing.expectEqual(1, w_res.files[1].deleted);
 
-    // Worker without worktree reports shared=true.
+    // Subagent without worktree reports shared=true.
     const s_raw = try send(
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"vcs/diff\"," ++
-            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_shared\"}}",
+            "\"params\":{\"session\":\"s_1\",\"subagent\":\"yw_shared\"}}",
     );
     defer testing.allocator.free(s_raw);
     const s_res = (try codec.decode(Reply, arena, s_raw, null)).result;
     try testing.expect(s_res.shared);
 
-    // Worker whose worktree was removed reports removed=true.
+    // Subagent whose worktree was removed reports removed=true.
     const g_raw = try send(
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"vcs/diff\"," ++
-            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_gone\"}}",
+            "\"params\":{\"session\":\"s_1\",\"subagent\":\"yw_gone\"}}",
     );
     defer testing.allocator.free(g_raw);
     const g_res = (try codec.decode(Reply, arena, g_raw, null)).result;
@@ -10088,19 +10089,19 @@ test "user request S2 A2: user steer during a turn is captured as a said row" {
     try testing.expectEqualStrings("first prompt", items[1].text);
 }
 
-test "user request S2 A3: worker session user message lands with worker run and session" {
+test "user request S2 A3: subagent session user message lands with subagent run and session" {
     const backlog = @import("../subagent/backlog.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
     opts.session = "yw_child_42";
-    opts.worker = true;
+    opts.subagent = true;
     opts.state_root = fixture.root;
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
     defer runner.close();
 
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
-        "{\"session\":\"yw_child_42\",\"input\":{\"text\":\"worker direct user note\"}}}");
+        "{\"session\":\"yw_child_42\",\"input\":{\"text\":\"subagent direct user note\"}}}");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -10110,7 +10111,7 @@ test "user request S2 A3: worker session user message lands with worker run and 
     const items = try backlog.list(db, arena, runner.backlog_project(), .all, backlog.LIST_MAX);
     try testing.expectEqual(@as(usize, 1), items.len);
     try testing.expectEqual(backlog.Kind.said, items[0].kind);
-    try testing.expectEqualStrings("worker direct user note", items[0].text);
+    try testing.expectEqualStrings("subagent direct user note", items[0].text);
     try testing.expectEqualStrings("yw_child_42", items[0].session);
     try testing.expectEqualStrings("yw_child_42", items[0].run);
 }
@@ -10209,7 +10210,7 @@ test "user request S2 A6: reopen db keeps >4KiB said row whole while block line 
 
 test "user request S2 A7: ymir-made user rows are not captured as said" {
     const backlog = @import("../subagent/backlog.zig");
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var opts = fixture.options(fixture.root, null);
@@ -10217,7 +10218,7 @@ test "user request S2 A7: ymir-made user rows are not captured as said" {
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
     defer runner.close();
 
-    // 1. Agent-authored task prompt (worker start) -> NOT captured.
+    // 1. Agent-authored task prompt (subagent start) -> NOT captured.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"agent task prompt\"}," ++
         "\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
@@ -10231,11 +10232,11 @@ test "user request S2 A7: ymir-made user rows are not captured as said" {
 
     // 3. Mail delivered as user turn -> NOT captured.
     runner.mail_hold = false;
-    _ = try worker_db.mail_send(runner.project_db, .{
+    _ = try subagent_db.mail_send(runner.project_db, .{
         .event_kind = .notice,
         .sender = "ymir",
         .recipient = "sup:s_1",
-        .text = "[ymir_worker completed] done",
+        .text = "[ymir_subagent completed] done",
     }, T0);
     fixture.clock.advance_ns(std.time.ns_per_s);
     try runner.mail_watch();
@@ -10288,7 +10289,7 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
     try run_git(arena, fixture.root, &.{ "add", "." });
     try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
 
-    // Worker worktree with tracked edit + untracked text/test/binary files.
+    // Subagent worktree with tracked edit + untracked text/test/binary files.
     const wt_dir = try std.fs.path.join(
         arena,
         &.{ fixture.root, ".ymir", "local", "worktrees", "yw_stats1" },
@@ -10329,7 +10330,7 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
     defer runner.close();
 
     const run_module = @import("../subagent/run.zig");
-    const workers_db = @import("../subagent/db.zig");
+    const subagents_db = @import("../subagent/db.zig");
     const r_own: run_module.Run = .{
         .id = "yw_stats1",
         .name = "ws1",
@@ -10340,7 +10341,7 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
         .state = .running,
         .created_ms = T0,
     };
-    try workers_db.run_put(runner.project_db, testing.allocator, &r_own, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &r_own, "s_1", null);
     const gone_wt = try std.fs.path.join(
         arena,
         &.{ fixture.root, ".ymir", "local", "worktrees", "yw_stats_gone" },
@@ -10355,14 +10356,14 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
         .state = .done,
         .created_ms = T0,
     };
-    try workers_db.run_put(runner.project_db, testing.allocator, &r_gone, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &r_gone, "s_1", null);
 
     const Reply = struct { result: protocol.VcsDiffResult };
     const full_raw = try send(
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
-            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_stats1\"}}",
+            "\"params\":{\"session\":\"s_1\",\"subagent\":\"yw_stats1\"}}",
     );
     defer testing.allocator.free(full_raw);
     const full = (try codec.decode(Reply, arena, full_raw, null)).result;
@@ -10371,7 +10372,7 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"vcs/diff\"," ++
-            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_stats1\",\"stats_only\":true}}",
+            "\"params\":{\"session\":\"s_1\",\"subagent\":\"yw_stats1\",\"stats_only\":true}}",
     );
     defer testing.allocator.free(stats_raw);
     const stats_res = (try codec.decode(Reply, arena, stats_raw, null)).result;
@@ -10412,7 +10413,7 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"vcs/diff\"," ++
-            "\"params\":{\"session\":\"s_1\",\"worker\":\"yw_stats_gone\",\"stats_only\":true}}",
+            "\"params\":{\"session\":\"s_1\",\"subagent\":\"yw_stats_gone\",\"stats_only\":true}}",
     );
     defer testing.allocator.free(gone_raw);
     const gone = (try codec.decode(Reply, arena, gone_raw, null)).result;
@@ -10425,7 +10426,7 @@ test "runner: session_tree_cost subagent_cost_poll pushes throttled stats.update
     const prices = @import("../spend/prices.zig");
     const ledger = @import("../spend/usage_ledger.zig");
     const run_module = @import("../subagent/run.zig");
-    const workers_db = @import("../subagent/db.zig");
+    const subagents_db = @import("../subagent/db.zig");
 
     var home = try ymir_db.TestHome.init();
     defer home.deinit();
@@ -10444,12 +10445,12 @@ test "runner: session_tree_cost subagent_cost_poll pushes throttled stats.update
     // Active subagent run belonging to main session s_1.
     var sub: run_module.Run = .{
         .id = "yw_cost1",
-        .name = "worker-cost",
+        .name = "subagent-cost",
         .task = "work",
         .state = .running,
         .created_ms = T0,
     };
-    try workers_db.run_put(runner.project_db, testing.allocator, &sub, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &sub, "s_1", null);
 
     // Record subagent turn 1 -> first poll emits stats.updated.
     try testing.expect(try ledger.record(db, .{
@@ -10507,7 +10508,7 @@ test "runner: session_tree_cost subagent_cost_poll pushes throttled stats.update
 
     // Once subagent finishes (terminal), no active subagents remain => no poll emission.
     sub.state = .done;
-    try workers_db.run_put(runner.project_db, testing.allocator, &sub, "s_1", null);
+    try subagents_db.run_put(runner.project_db, testing.allocator, &sub, "s_1", null);
     try testing.expect(try ledger.record(db, .{
         .ts_ms = T0 + 15_000,
         .session_id = "yw_cost1",
@@ -10614,7 +10615,7 @@ test "runner: vcs/diff and usage_summary offload keeps lightweight RPCs responsi
     defer testing.allocator.free(sum_req);
     try testing.expectEqual(@as(usize, 0), count(sum_req, "\"id\":2,"));
 
-    // Lightweight RPCs reply immediately while offloaded jobs run on background workers.
+    // Lightweight RPCs reply immediately while offloaded jobs run on background subagents.
     const quick = try send(
         fixture,
         &runner,
@@ -10720,7 +10721,7 @@ test "runner: vcs/diff and usage_summary close joins in-flight and queued jobs c
     );
     defer testing.allocator.free(r3);
 
-    // Close without polling: must cancel, join all worker threads, and leak zero memory.
+    // Close without polling: must cancel, join all subagent threads, and leak zero memory.
     runner.close();
 }
 

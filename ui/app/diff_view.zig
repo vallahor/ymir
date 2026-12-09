@@ -14,7 +14,7 @@ const patch = @import("diff_patch.zig");
 const body_file = @import("diff_body.zig");
 const DiffFind = @import("diff_find.zig");
 const App = @import("app.zig").App;
-const worker_activity = @import("subagent_activity.zig");
+const subagent_activity = @import("subagent_activity.zig");
 const frame_layout = @import("frame_layout.zig");
 pub const git_panel = @import("git_panel.zig");
 pub const jj_panel = @import("jj_panel.zig");
@@ -118,7 +118,7 @@ pub const File = struct {
     scroll_x: f32 = 0,
 };
 
-/// Metadata for the active worker worktree diff source (`app_panel.odin:485-550`).
+/// Metadata for the active subagent worktree diff source (`app_panel.odin:485-550`).
 pub const SubagentContext = struct {
     active: bool = false,
     shared: bool = false,
@@ -214,7 +214,7 @@ pub const Action = union(enum) {
     close_terminal: TerminalTabs.Id,
 };
 
-pub const Launcher = enum { closed, center, right, worker, session };
+pub const Launcher = enum { closed, center, right, subagent, session };
 pub const Surface = enum(u8) { diff, git, files, plan, pulls };
 pub const LauncherChoice = enum(u8) { diff, files, plan, terminal };
 pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher };
@@ -383,7 +383,7 @@ pub const DiffView = struct {
     scroll_anchor: ?ScrollAnchor = null,
     layout_key: LayoutKey = .{},
     launcher: Launcher = .closed,
-    worker_menu_owner: ymui.Id = .none,
+    subagent_menu_owner: ymui.Id = .none,
     /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
     dock_main: ymui.Id = .none,
     dock_views: ymui.Id = .none,
@@ -408,7 +408,7 @@ pub const DiffView = struct {
     truncated: bool = false,
     error_bytes: [ERROR_BYTES_MAX]u8 = undefined,
     error_len: u16 = 0,
-    worker: SubagentContext = .{},
+    subagent: SubagentContext = .{},
     tree: bool = false,
     folded_dirs: [FOLDED_DIRS_MAX]u64 = undefined,
     folded_dirs_len: u8 = 0,
@@ -821,7 +821,7 @@ pub fn draw(
     const action = try panel_strip(view, ctx, sizes, maxed, app, options.files, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
-    if (view.worker.active) try draw_worker_source_context(view, ctx, sizes, pane_width);
+    if (view.subagent.active) try draw_subagent_source_context(view, ctx, sizes, pane_width);
     if (try source_menu(view, ctx, options.turns)) view.wants_refresh = true;
     if (try base_menu(view, ctx)) view.wants_refresh = true;
     if (view.request != null) {
@@ -884,7 +884,7 @@ pub fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn worker_menu(
+fn subagent_menu(
     view: *DiffView,
     ctx: *Context,
     id: ymui.Id,
@@ -895,25 +895,25 @@ fn worker_menu(
         const mouse = event.data.mouse;
         if (mouse.button != .right or mouse.action != .press) continue;
         ctx.handle(event, @src());
-        view.worker_menu_owner = id;
-        view.launcher = .worker;
+        view.subagent_menu_owner = id;
+        view.launcher = .subagent;
         ctx.refresh(@src());
     };
-    var open = view.launcher == .worker and view.worker_menu_owner == id;
+    var open = view.launcher == .subagent and view.subagent_menu_owner == id;
     const items = [_]ymui.Menu.Item{.{
         .label = if (pinned) "Unpin tab" else "Pin tab",
-        .tag = "worker_pin",
+        .tag = "subagent_pin",
         .icon = .oct_pin,
     }};
     const result = try ymui.Menu.new().tag("view_menu").key(.{ .number = @backingInt(id) })
         .show(ctx, @src(), id, &open, &items);
-    if (!open and view.launcher == .worker and view.worker_menu_owner == id) {
+    if (!open and view.launcher == .subagent and view.subagent_menu_owner == id) {
         view.launcher = .closed;
     }
     return result.picked != null;
 }
 
-/// What a click on a worker tab or its menu does.
+/// What a click on a subagent tab or its menu does.
 const TabAction = enum { none, select, close, pin };
 
 pub fn main_strip(
@@ -924,7 +924,7 @@ pub fn main_strip(
     underlined: bool,
 ) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
-    const active = app.active_worker_tab();
+    const active = app.active_subagent_tab();
     const btw_on = app.btw_active();
     const btw_shown = app.btw_tab();
     view.dock_main = try ctx.make_id(@src(), .none);
@@ -935,12 +935,12 @@ pub fn main_strip(
             .active = active == null and !btw_on,
             .underlined = underlined,
             .join = .flush_left,
-            // Main drags the chat panel anywhere; a worker tab moves along its strip.
+            // Main drags the chat panel anywhere; a subagent tab moves along its strip.
             .drag = .both,
         }).with_id(view.dock_main).tag("main_tab"));
     }
     if (Tab.action(ctx, view.dock_main) == .select) {
-        if (active != null) app.activate_worker_tab(null);
+        if (active != null) app.activate_subagent_tab(null);
         if (btw_on) app.ask(.btw_leave);
         if (active != null or btw_on) ctx.refresh(@src());
     }
@@ -961,7 +961,7 @@ pub fn main_strip(
         switch (Tab.action(ctx, btw_id)) {
             .none => {},
             .select => {
-                if (active != null) app.activate_worker_tab(null);
+                if (active != null) app.activate_subagent_tab(null);
                 if (!btw_on) app.ask(.{ .btw = .side });
                 ctx.refresh(@src());
             },
@@ -974,32 +974,32 @@ pub fn main_strip(
     const picked = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
     var act: TabAction = .none;
     var index: u32 = 0;
-    var ids: [@import("subagent_tabs.zig").WORKERS_MAX]ymui.Id = undefined;
-    for (0..app.worker_tab_count()) |i| {
-        const worker: u32 = @intCast(i);
+    var ids: [@import("subagent_tabs.zig").SUBAGENTS_MAX]ymui.Id = undefined;
+    for (0..app.subagent_tab_count()) |i| {
+        const subagent: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
-        // Use the session identity: a fresh roster may assign the worker another index.
+        // Use the session identity: a fresh roster may assign the subagent another index.
         ids[i] = try ctx.make_id(@src(), .{
-            .number = app.workers.view_keys[app.workers.index_at(worker)],
+            .number = app.subagents.view_keys[app.subagents.index_at(subagent)],
         });
-        var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
-        var label_buf: [WORKER_TAB_BYTES_MAX]u8 = undefined;
-        const pinned = app.worker_tab_pinned(worker);
-        const pin = try worker_menu(view, ctx, ids[i], pinned);
+        var title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+        var label_buf: [SUBAGENT_TAB_BYTES_MAX]u8 = undefined;
+        const pinned = app.subagent_tab_pinned(subagent);
+        const pin = try subagent_menu(view, ctx, ids[i], pinned);
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            const caption = worker_tab_caption(
-                app.worker_tab_display_title(worker, &title_buf),
+            const caption = subagent_tab_caption(
+                app.subagent_tab_display_title(subagent, &title_buf),
                 &label_buf,
             );
-            const tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable;
+            const tag = std.mem.print(&buf, "subagent_tab_{d}", .{subagent}) catch unreachable;
             try tree.lower(ctx, Tab.new(caption, .{
-                .active = active == worker,
-                .role_icon = app.workers.role_icon(worker),
-                .role_color = app.workers.icon_color(worker),
+                .active = active == subagent,
+                .role_icon = app.subagents.role_icon(subagent),
+                .role_color = app.subagents.icon_color(subagent),
                 .pinned = pinned,
-                .close_tag = "worker_close",
+                .close_tag = "subagent_close",
                 .drag = .horizontal,
             }).with_id(ids[i]).tag(tag));
         }
@@ -1010,31 +1010,32 @@ pub fn main_strip(
         };
         if (result != .none) {
             act = result;
-            index = worker;
+            index = subagent;
         }
     }
-    try drop_worker(ctx, app, ids[0..app.worker_tab_count()]);
+    try drop_subagent(ctx, app, ids[0..app.subagent_tab_count()]);
     strip_end(ctx);
     // The tab list must stay valid until all its elements close.
     switch (act) {
         .none => return picked,
-        .select => app.activate_worker_tab(index),
-        .close => app.close_worker_tab(index),
-        .pin => app.toggle_worker_tab_pin(index),
+        .select => app.activate_subagent_tab(index),
+        .close => app.close_subagent_tab(index),
+        .pin => app.toggle_subagent_tab_pin(index),
     }
     ctx.refresh(@src());
     return picked;
 }
 
-const WORKER_TAB_RUNES: usize = 28;
-const WORKER_TAB_BYTES_MAX: usize = WORKER_TAB_RUNES * 4 + 3;
+const SUBAGENT_TAB_RUNES: usize = 28;
+const SUBAGENT_TAB_BYTES_MAX: usize = SUBAGENT_TAB_RUNES * 4 + 3;
 
-/// Truncate a worker tab label to `WORKER_TAB_RUNES` codepoints with "…" (app_tabs.odin:397-407).
-fn worker_tab_caption(raw: []const u8, buffer: *[WORKER_TAB_BYTES_MAX]u8) []const u8 {
+/// Truncate a subagent tab label to `SUBAGENT_TAB_RUNES` codepoints with "…"
+/// (app_tabs.odin:397-407).
+fn subagent_tab_caption(raw: []const u8, buffer: *[SUBAGENT_TAB_BYTES_MAX]u8) []const u8 {
     var count: usize = 0;
     var index: usize = 0;
     while (index < raw.len) {
-        if (count == WORKER_TAB_RUNES) {
+        if (count == SUBAGENT_TAB_RUNES) {
             const trimmed = std.mem.trimEnd(u8, raw[0..index], " \t\r\n");
             const ellipsis = "…";
             @memcpy(buffer[0..trimmed.len], trimmed);
@@ -1050,7 +1051,7 @@ fn worker_tab_caption(raw: []const u8, buffer: *[WORKER_TAB_BYTES_MAX]u8) []cons
 
 /// Resolve both directions after all sources have seen the release. The insertion
 /// marker uses the same group-clamped slot that will receive the drop.
-fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
+fn drop_subagent(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     if (ctx.drag.name != .tab or ctx.drag.phase == .idle or ctx.drag.phase == .armed) return;
     const from: u32 = @intCast(std.mem.findScalar(ymui.Id, ids, ctx.drag.owner) orelse return);
     const strip_id = ctx.scope.items[ctx.scope.items.len - 1];
@@ -1062,9 +1063,9 @@ fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
         if (ctx.drag.position.x < box.center().x) break;
         slot += 1;
     }
-    const dest = app.workers.destination(from, slot);
+    const dest = app.subagents.destination(from, slot);
     if (ymui.drag.take(ctx, @src(), strip, .tab) != null) {
-        app.workers.move(from, dest);
+        app.subagents.move(from, dest);
         ctx.refresh(@src());
         return;
     }
@@ -1237,15 +1238,15 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    const workers_max = @import("subagent_tabs.zig").WORKERS_MAX;
-    const EntryAction = union(enum) { diff, files, plan, terminal, image, btw, worker: u32 };
-    const items_max = 6 + workers_max;
+    const subagents_max = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    const EntryAction = union(enum) { diff, files, plan, terminal, image, btw, subagent: u32 };
+    const items_max = 6 + subagents_max;
     comptime assert(items_max <= ymui.Menu.ITEMS_MAX);
     var open = view.launcher == owner;
     var items: [items_max]ymui.Menu.Item = undefined;
     var actions: [items_max]EntryAction = undefined;
-    var worker_tags: [workers_max][TAG_BYTES_MAX]u8 = undefined;
-    var worker_titles: [workers_max][worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    var subagent_tags: [subagents_max][TAG_BYTES_MAX]u8 = undefined;
+    var subagent_titles: [subagents_max][subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
     var count: usize = 0;
     if (open) {
         items[count] = .{ .label = "Diff", .tag = "view_diff", .icon = .file_diff };
@@ -1286,21 +1287,21 @@ fn view_launcher(
         actions[count] = .btw;
         count += 1;
         if (app) |current| {
-            const worker_n = @min(current.worker_count(), workers_max);
-            for (0..worker_n) |i| {
-                const worker: u32 = @intCast(i);
-                const meta = &current.workers.meta[worker];
-                const worker_tag = std.mem.print(
-                    &worker_tags[i],
-                    "worker_open_{d}",
-                    .{worker},
+            const subagent_n = @min(current.subagent_count(), subagents_max);
+            for (0..subagent_n) |i| {
+                const subagent: u32 = @intCast(i);
+                const meta = &current.subagents.meta[subagent];
+                const subagent_tag = std.mem.print(
+                    &subagent_tags[i],
+                    "subagent_open_{d}",
+                    .{subagent},
                 ) catch unreachable;
                 items[count] = .{
-                    .label = current.worker_display_title(worker, &worker_titles[i]),
-                    .tag = worker_tag,
-                    .icon = worker_activity.worker_role_icon(meta.role, meta.specialty),
+                    .label = current.subagent_display_title(subagent, &subagent_titles[i]),
+                    .tag = subagent_tag,
+                    .icon = subagent_activity.subagent_role_icon(meta.role, meta.specialty),
                 };
-                actions[count] = .{ .worker = worker };
+                actions[count] = .{ .subagent = subagent };
                 count += 1;
             }
         }
@@ -1341,8 +1342,8 @@ fn view_launcher(
                 view.launcher = .closed;
                 ctx.refresh(@src());
             },
-            .worker => |worker| if (app) |current| {
-                current.open_worker(worker);
+            .subagent => |subagent| if (app) |current| {
+                current.open_subagent(subagent);
                 view.launcher = .closed;
                 ctx.refresh(@src());
             },
@@ -1363,9 +1364,9 @@ pub fn empty_state_text(view: *const DiffView, buffer: *[192]u8) []const u8 {
     if (view.error_len > 0) return view.error_text();
     if (view.pick.recorded() or view.source == .recorded) return "No recorded patches.";
     if (view.pick == .uncommitted) return "No uncommitted changes";
-    if (view.worker.active and view.worker.removed) return "Subagent worktree was removed";
-    const base_name = if (view.worker.active and view.worker.base().len > 0)
-        view.worker.base()
+    if (view.subagent.active and view.subagent.removed) return "Subagent worktree was removed";
+    const base_name = if (view.subagent.active and view.subagent.base().len > 0)
+        view.subagent.base()
     else
         view.base();
     return std.mem.print(buffer, "No changes vs {s}", .{base_name}) catch "No changes vs HEAD";
@@ -1405,7 +1406,7 @@ fn toolbar_fit(
     measure: *const ToolbarMeasure,
 ) ToolbarFit {
     const m = &ctx.metrics;
-    const has_branches = view.head_len > 0 and !view.worker.active;
+    const has_branches = view.head_len > 0 and !view.subagent.active;
     const head_full: f32 = if (has_branches) blk: {
         const label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
         break :blk @min(m.text_width(label.width) + m.gap(.label_overhang), sizes.head_max);
@@ -1490,7 +1491,7 @@ fn draw_toolbar(
 ) Error!bool {
     const before = controls(view);
     const totals = view.totals();
-    const has_branches = view.head_len > 0 and !view.worker.active;
+    const has_branches = view.head_len > 0 and !view.subagent.active;
     const narrow = pane_width <= sizes.narrow;
     const toolbar_id = try ctx.make_id(@src(), .none);
     const measure = try ctx.state(ToolbarMeasure, toolbar_id, 0, .{});
@@ -1645,7 +1646,7 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
         .h(.{ .fixed = sizes.label_button }).on_click(cx.listener(toggle_source_menu));
     if (pass.source_max > 0) source_picker = source_picker.max_w(pass.source_max);
     row = row.child(source_picker);
-    if (view.head_len > 0 and !view.worker.active) {
+    if (view.head_len > 0 and !view.subagent.active) {
         row = row.child(toolbar_branches(pass, window, cx, gap));
     }
     row = row.child(div().flex_1());
@@ -1812,10 +1813,10 @@ fn toggle_tree(pass: *ToolbarPass, _: *ToolbarCx) void {
     pass.view.tree = !pass.view.tree;
 }
 
-/// Worker source context row: read-only worker Git or shared worktree notice, tail-clipped
+/// Subagent source context row: read-only subagent Git or shared worktree notice, tail-clipped
 /// worktree path, and `merge-base(base, HEAD)` comparison label.
-/// reference: src/gui/app_panel.odin:485-550 (worker_source_context, worker_source_detail)
-fn draw_worker_source_context(
+/// reference: src/gui/app_panel.odin:485-550 (subagent_source_context, subagent_source_detail)
+fn draw_subagent_source_context(
     view: *const DiffView,
     ctx: *Context,
     sizes: Sizes,
@@ -1824,22 +1825,22 @@ fn draw_worker_source_context(
     const git_source = !view.pick.recorded();
     const label = if (!git_source)
         "Transcript patches"
-    else if (view.worker.shared)
+    else if (view.subagent.shared)
         "Shared worktree changes"
     else
         "Read-only subagent Git";
     const help = if (!git_source)
         "Exact recorded edit/write patches only, not all worktree changes. " ++
             "Repeated edits count again. Shell commands and missing patches are not included."
-    else if (view.worker.shared)
+    else if (view.subagent.shared)
         "Changes in the shared worktree, including edits by other agents. " ++
             "These are not changes attributed to this subagent."
     else
         label;
     // The details share the row evenly and clip inside their share (app_panel.odin:489-492:
     // grow boxes with no minimum, 6 px side padding, 8 px gaps).
-    const wt = if (git_source) view.worker.worktree() else "";
-    const base_ref = if (git_source) view.worker.base() else "";
+    const wt = if (git_source) view.subagent.worktree() else "";
+    const base_ref = if (git_source) view.subagent.base() else "";
     const details: f32 = 1 + @as(f32, @floatFromInt(@intFromBool(wt.len > 0))) +
         @as(f32, @floatFromInt(@intFromBool(base_ref.len > 0)));
     const free = pane_width - 2 * ctx.metrics.gap(.toolbar_pad) -
@@ -1850,17 +1851,17 @@ fn draw_worker_source_context(
     const cmp = std.mem.print(&cmp_buf, "merge-base({s}, HEAD)", .{base_ref}) catch base_ref;
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, toolbar_row(sizes).at(@src()).tag("worker_source_context").gap(.md)
+    try tree.lower(ctx, toolbar_row(sizes).at(@src()).tag("subagent_source_context").gap(.md)
         .border(.thin).border_sides(.{ .left = false, .right = false, .top = false })
-        .child(worker_source_detail("worker_source_help", label, help, share))
-        .child(if (wt.len > 0) worker_source_detail(
-            "worker_path",
+        .child(subagent_source_detail("subagent_source_help", label, help, share))
+        .child(if (wt.len > 0) subagent_source_detail(
+            "subagent_path",
             clip_tail_utf8(ctx, wt, share, &clip_buf),
             wt,
             share,
         ) else .none)
         .child(if (base_ref.len > 0)
-        worker_source_detail("worker_comparison", cmp, cmp, share)
+        subagent_source_detail("subagent_comparison", cmp, cmp, share)
     else
         .none));
 }
@@ -1872,7 +1873,7 @@ fn toolbar_row(sizes: Sizes) Element {
 }
 
 /// Tail-clips `text` at a UTF-8 boundary with binary search so `"…tail"` fits in `budget`.
-/// reference: src/gui/app_panel.odin:531-544 (worker_source_detail.draw)
+/// reference: src/gui/app_panel.odin:531-544 (subagent_source_detail.draw)
 pub fn clip_tail_utf8(
     ctx: *const Context,
     text: []const u8,
@@ -1902,8 +1903,8 @@ pub fn clip_tail_utf8(
     return buffer[0 .. ellipsis.len + fit];
 }
 
-/// One detail of the worker source row: `shown` clipped in a box `width` wide, `tip` below it.
-fn worker_source_detail(tag: []const u8, shown: []const u8, tip: []const u8, width: f32) Element {
+/// One detail of the subagent source row: `shown` clipped in a box `width` wide, `tip` below it.
+fn subagent_source_detail(tag: []const u8, shown: []const u8, tip: []const u8, width: f32) Element {
     return div().tag(tag).w(.{ .fixed = width }).overflow_x_hidden()
         .tooltip(if (tip.len > 0) tip else shown)
         .child(elements.text(shown).text_role(.small).text_color(.muted).whitespace_nowrap());
@@ -3174,8 +3175,8 @@ fn frame_tag(window: *elements.Window, name: []const u8, n: u32) []const u8 {
 /// the texts are the i18n EN keys named on each row (src/i18n/i18n.odin:1511-1523).
 fn source_label(buffer: []u8, view: *const DiffView) []const u8 {
     assert(buffer.len >= SOURCE_LABEL_BYTES_MAX);
-    // A worker's Branch source names its worktree (app_diff.odin:357-361).
-    if (view.pick == .changes and view.worker.active) return branch_row_label(view).?;
+    // A subagent's Branch source names its worktree (app_diff.odin:357-361).
+    if (view.pick == .changes and view.subagent.active) return branch_row_label(view).?;
     return switch (view.pick) {
         .uncommitted => "Uncommitted", // tab_uncommitted
         .changes => "Changes", // diff_changes
@@ -3199,11 +3200,11 @@ fn turn_label(buffer: []u8, turn: TurnRef) []const u8 {
     return buffer[0 .. head.len + end];
 }
 
-/// The picker's row of the Branch source: a worker's names its worktree; null when the view
-/// has neither a worker nor a repository (src/gui/app_diff.odin:357-361 and 393).
+/// The picker's row of the Branch source: a subagent's names its worktree; null when the view
+/// has neither a subagent nor a repository (src/gui/app_diff.odin:357-361 and 393).
 fn branch_row_label(view: *const DiffView) ?[]const u8 {
-    if (view.worker.active) {
-        return if (view.worker.shared) "Shared worktree changes" else "Worktree changes";
+    if (view.subagent.active) {
+        return if (view.subagent.shared) "Shared worktree changes" else "Worktree changes";
     }
     if (view.no_git) return null;
     return "Changes";
@@ -3236,14 +3237,14 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
     } };
     entries[count] = .{ .pick = .all };
     count += 1;
-    if (repo and !view.worker.active) {
+    if (repo and !view.subagent.active) {
         items[count] = .{ .label = "Uncommitted", .tag = "source_uncommitted", .kind = .{
             .radio = pick == .uncommitted,
         } };
         entries[count] = .{ .pick = .uncommitted };
         count += 1;
     }
-    if (turns.len > 0 and !view.worker.active) {
+    if (turns.len > 0 and !view.subagent.active) {
         items[count] = .{ .label = "Last run", .tag = "source_last", .kind = .{
             .radio = pick == .last,
         } };
@@ -3287,7 +3288,7 @@ fn base_menu(view: *DiffView, ctx: *Context) Error!bool {
         candidates[count] = cand;
         count += 1;
     }
-    const extra = [_][]const u8{ cur, view.worker.base() };
+    const extra = [_][]const u8{ cur, view.subagent.base() };
     for (extra) |cand| {
         if (cand.len == 0 or count >= candidates.len) continue;
         var seen = false;
@@ -3430,7 +3431,7 @@ test "diff view: load keeps the files, and refuses too many" {
 }
 
 // reference: src/gui/app_panel.odin:595-621 (file_status, hide_tests, tree_layout)
-test "diff view: file_status badges, test-file filter, worker toolbar width, and folder tree" {
+test "diff view: file_status badges, test-file filter, subagent toolbar width, and folder tree" {
     const base_file: File = .{
         .icon = .default,
         .path_start = 0,
@@ -3488,10 +3489,10 @@ test "diff view: file_status badges, test-file filter, worker toolbar width, and
     const file_name = text_buf[nodes_buf[1].name_start..][0..nodes_buf[1].name_len];
     try std.testing.expectEqualStrings("app_panel.zig", file_name);
 
-    view.worker.set(true, "/repo/.ymir/worktrees/w1", "main", false, false);
-    try std.testing.expect(view.worker.active);
-    try std.testing.expectEqualStrings("/repo/.ymir/worktrees/w1", view.worker.worktree());
-    try std.testing.expectEqualStrings("main", view.worker.base());
+    view.subagent.set(true, "/repo/.ymir/worktrees/w1", "main", false, false);
+    try std.testing.expect(view.subagent.active);
+    try std.testing.expectEqualStrings("/repo/.ymir/worktrees/w1", view.subagent.worktree());
+    try std.testing.expectEqualStrings("main", view.subagent.base());
     const ctx = try Context.create(std.testing.allocator, .{});
     defer ctx.destroy(std.testing.allocator);
     var events: ymui.event.EventList = .{};
@@ -3513,19 +3514,19 @@ test "diff view: file_status badges, test-file filter, worker toolbar width, and
     try std.testing.expect(Picker.chrome_width(ctx) > 0);
 }
 
-// reference: src/gui/app_worker_git_test.odin:135 (source_label(.Branch) of a shared worker);
-// the picker row is source_label(.Branch) when repo or a worker (src/gui/app_diff.odin:393)
-test "diff view: a worker's picker row names its worktree" {
+// reference: src/gui/app_subagent_git_test.odin:135 (source_label(.Branch) of a shared subagent);
+// the picker row is source_label(.Branch) when repo or a subagent (src/gui/app_diff.odin:393)
+test "diff view: a subagent's picker row names its worktree" {
     var view: DiffView = .{ .gpa = std.testing.allocator };
     defer view.clear();
     view.no_git = true;
     try std.testing.expectEqual(null, branch_row_label(&view));
-    view.worker.set(true, "/shared", "base", true, false);
+    view.subagent.set(true, "/shared", "base", true, false);
     try std.testing.expectEqualStrings("Shared worktree changes", branch_row_label(&view).?);
-    view.worker.set(true, "/repo/.ymir/worktrees/w1", "main", false, false);
+    view.subagent.set(true, "/repo/.ymir/worktrees/w1", "main", false, false);
     try std.testing.expectEqualStrings("Worktree changes", branch_row_label(&view).?);
     view.no_git = false;
-    view.worker.active = false;
+    view.subagent.active = false;
     try std.testing.expectEqualStrings("Changes", branch_row_label(&view).?);
 }
 

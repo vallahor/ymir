@@ -51,8 +51,8 @@ test "view keep: restart restores the terminal tab, not the old shell" {
         defer app.deinit();
         try p.restore(&app, f.root);
         try app.set_current("root");
-        try app.update_worker(.{ .session = "worker", .state = "running" });
-        app.open_worker(0);
+        try app.update_subagent(.{ .session = "subagent", .state = "running" });
+        app.open_subagent(0);
         try app.terminals.open();
         try app.terminals.open();
         try p.save(io, gpa, &app, f.root);
@@ -63,8 +63,8 @@ test "view keep: restart restores the terminal tab, not the old shell" {
     defer app.deinit();
     try p.restore(&app, f.root);
     try app.set_current("root");
-    try app.update_worker(.{ .session = "worker", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "subagent", .state = "running" });
+    app.open_subagent(0);
     const tab = app.terminals.active() orelse return error.NoTerminal;
     try testing.expectEqual(2, @backingInt(tab.id));
     try testing.expect(tab.state != .opening and tab.state != .running);
@@ -80,11 +80,11 @@ test "view keep: restart restores changed card and notice folds" {
         defer app.deinit();
         try p.restore(&app, f.root);
         try app.set_current("root");
-        try app.update_worker(.{ .session = "worker", .state = "running" });
-        app.open_worker(0);
-        try app.worker_view.card_folds.put(gpa, 0xffffffffffffffff, false);
-        try app.worker_view.notice_open.put(gpa, 4, 3);
-        try app.worker_view.user_folds.user_more_set(gpa, 7, 2);
+        try app.update_subagent(.{ .session = "subagent", .state = "running" });
+        app.open_subagent(0);
+        try app.subagent_view.card_folds.put(gpa, 0xffffffffffffffff, false);
+        try app.subagent_view.notice_open.put(gpa, 4, 3);
+        try app.subagent_view.user_folds.user_more_set(gpa, 7, 2);
         try p.save(io, gpa, &app, f.root);
     }
     var p = try Persistence.open(gpa, io, &f.env, false);
@@ -93,14 +93,14 @@ test "view keep: restart restores changed card and notice folds" {
     defer app.deinit();
     try p.restore(&app, f.root);
     try app.set_current("root");
-    try app.update_worker(.{ .session = "worker", .state = "running" });
-    app.open_worker(0);
-    try testing.expectEqual(false, app.worker_view.card_folds.get(0xffffffffffffffff));
-    try testing.expectEqual(3, app.worker_view.notice_open.get(4));
-    try testing.expectEqual(2, app.worker_view.user_folds.user_more(7));
+    try app.update_subagent(.{ .session = "subagent", .state = "running" });
+    app.open_subagent(0);
+    try testing.expectEqual(false, app.subagent_view.card_folds.get(0xffffffffffffffff));
+    try testing.expectEqual(3, app.subagent_view.notice_open.get(4));
+    try testing.expectEqual(2, app.subagent_view.user_folds.user_more(7));
 }
 
-test "view keep: restart restores the active worker surface and file" {
+test "view keep: restart restores the active subagent surface and file" {
     var f = try Fixture.init();
     defer f.deinit();
     {
@@ -110,8 +110,8 @@ test "view keep: restart restores the active worker surface and file" {
         defer app.deinit();
         try p.restore(&app, f.root);
         try app.set_current("root");
-        try app.update_worker(.{ .session = "worker", .state = "running" });
-        app.open_worker(0);
+        try app.update_subagent(.{ .session = "subagent", .state = "running" });
+        app.open_subagent(0);
         app.diff.surface = .files;
         try testing.expect(app.files.open(.{ .path = "README.md" }));
         app.diff.file_shown = true;
@@ -123,8 +123,8 @@ test "view keep: restart restores the active worker surface and file" {
     defer app.deinit();
     try p.restore(&app, f.root);
     try app.set_current("root");
-    try app.update_worker(.{ .session = "worker", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "subagent", .state = "running" });
+    app.open_subagent(0);
     try testing.expectEqual(.files, app.diff.surface);
     try testing.expect(app.diff.file_shown);
     try testing.expectEqualStrings("README.md", app.files.open_path() orelse return error.NoFile);
@@ -618,11 +618,11 @@ test "Settings text controls: save a changed profile in the pinned state folder"
     defer p.close(io);
     var app: App = .init(gpa);
     defer app.deinit();
-    try p.restore_workers(io, &app);
+    try p.restore_subagents(io, &app);
     const config = &app.subagent_profiles.config;
     const copy = try @import("ymir_app").subagents.profile_copy(config, 0);
     app.subagent_profiles.changed = true;
     p.save_on_exit(io, gpa, &app, f.root);
-    try p.restore_workers(io, &app);
+    try p.restore_subagents(io, &app);
     try testing.expectEqualStrings("Balanced 2", config.profiles.items[copy].name);
 }

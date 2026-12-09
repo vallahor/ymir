@@ -1,8 +1,0 @@
-# Smoke journey for worker workflow progress line (detailed checks live in ui/app/worker_tab_test.zig).
-size 1400 900
-wait "workflow: review" 8000
-click "=workflow: review"
-wait "Running review workflow now." 5000
-expect "0s · zig build"
-expect "Workflow review step 4 check · failed: the check failed"
-quit

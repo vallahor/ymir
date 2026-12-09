@@ -3469,13 +3469,13 @@ test "harness files: grep treats hashes in regex alternatives as text" {
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
-    try fixture.put("workers.md", "## Integration\nIntegration\n## Branch\n## Other\n");
+    try fixture.put("subagents.md", "## Integration\nIntegration\n## Branch\n## Other\n");
     var flag: std.atomic.Value(bool) = .init(false);
     const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
     const result = try grep(
         arena,
         &fixture.context,
-        Args.parse(arena, "{\"pattern\":\"## Integration|## Branch\",\"path\":\"workers.md\"}"),
+        Args.parse(arena, "{\"pattern\":\"## Integration|## Branch\",\"path\":\"subagents.md\"}"),
         true,
         search,
     );
@@ -4213,9 +4213,9 @@ test "bound write: leaf symlink to denied file is refused and target stays uncha
     try tmp.dir.symLink(io, secret, "work/link.txt", .{});
 
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
-    policy.role = .worker;
+    policy.role = .subagent;
     var fake_clock: Clock.FakeClock = .{};
-    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, fake_clock.clock());
+    var gate = PolicyGate.init(testing.allocator, io, policy, .subagent, fake_clock.clock());
     defer gate.deinit();
 
     // 1. Existing leaf symlink to denied file is refused by policy gate (no handle returned).
@@ -4288,10 +4288,10 @@ test "bound write: parent folder swapped for link to denied folder after check" 
     const denied_dir = try std.fs.path.join(arena, &.{ base, "denied" });
     const Policy = @import("../policy/layers.zig").Policy;
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
-    policy.role = .worker;
+    policy.role = .subagent;
     const Clock = @import("../clock.zig");
     var fake_clock: Clock.FakeClock = .{};
-    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, fake_clock.clock());
+    var gate = PolicyGate.init(testing.allocator, io, policy, .subagent, fake_clock.clock());
     defer gate.deinit();
     const args_json = "{\"path\":\"sub/out.txt\",\"content\":\"hello\\n\"}";
     var bound = gate.agent_gate().check_bound(arena, .{
@@ -4697,7 +4697,7 @@ test "files G03+G09: native fallback grep parity, ordering, context, caps, and c
     try testing.expectEqual(@as(usize, 3), cap_parsed.value.object.get("items").?.array.items.len);
     try testing.expect(cap_parsed.value.object.get("truncated").?.bool);
 
-    // 3. Case-insensitive literal and regex both work across >= 64 parallel workers.
+    // 3. Case-insensitive literal and regex both work across >= 64 parallel subagents.
     const ci_res = try fixture.search(
         grep,
         "{\"pattern\":\"token_exact\",\"literal\":true,\"ignoreCase\":true,\"expand\":\"none\"}",

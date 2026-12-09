@@ -1,7 +1,7 @@
 //! The policy layers, their rules and the decision. The floor runs first and nothing
 //! overrides it. Then the most local user-owned layer with a matching rule decides (session,
 //! then project local, then global); inside it deny > ask > allow, then the longest pattern.
-//! Then each narrow layer (the shared project file, the worker chain, a layer whose policy does
+//! Then each narrow layer (the shared project file, the subagent chain, a layer whose policy does
 //! not parse, the role) adds its deny or ask over a weaker decision; its allow is ignored. When
 //! no rule decides, the mode does, and the verdict names the layer `.mode`.
 
@@ -29,7 +29,7 @@ pub const ASK_TIMEOUT_MS_DEFAULT: u32 = 600 * std.time.ms_per_s;
 /// The longest `ask_timeout_s`; a longer value counts as this.
 pub const ASK_TIMEOUT_S_MAX: u32 = 24 * 3600;
 
-/// What a worker that meets an ask does when the next hop is a top session with no live
+/// What a subagent that meets an ask does when the next hop is a top session with no live
 /// process (`unattended`): a deny at once (`deny`, the default) or a wait up to the ask
 /// timeout.
 pub const Unattended = enum { deny, wait };
@@ -64,11 +64,11 @@ pub const Mode = enum {
     });
 };
 
-/// The role adds a narrow layer: a worker writes only in its worktree, its temp folder and
+/// The role adds a narrow layer: a subagent writes only in its worktree, its temp folder and
 /// its own runs/<id>/out folder,
 /// and asks before a push, a branch delete or a worktree remove; a reviewer or a consultant
 /// does not write, runs only read-only programs and starts nobody.
-pub const Role = enum { main, worker, reviewer, consultant };
+pub const Role = enum { main, subagent, reviewer, consultant };
 
 /// Programs that only read. The read-only mode and the reviewer roles allow only these.
 pub const READ_ONLY_PROGRAMS = [_][]const u8{
@@ -114,7 +114,7 @@ pub const FloorPath = struct {
 
 const Range = struct { start: u32 = 0, count: u32 = 0 };
 
-/// Where a holder sends a worker's ask that its own policy allows (`escalate` entries).
+/// Where a holder sends a subagent's ask that its own policy allows (`escalate` entries).
 pub const EscalateTo = enum { user, parent_model };
 
 /// In ask mode, which bash calls that run in the OS sandbox skip the card (`sandbox_bash`):
@@ -167,7 +167,7 @@ pub const Policy = struct {
     reviewer_checks: []const []const []const u8 = &.{},
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
-    /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
+    /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, subagent
     /// chain); null or a missing item: that layer sets no policy. A text that does not parse
     /// makes its layer deny every action. The floor is always there.
     pub fn load(
@@ -295,9 +295,9 @@ pub const Policy = struct {
             .project_shared,
             .project_local,
             .session,
-            .worker_chain,
+            .subagent_chain,
         }) |layer| {
-            const narrow = layer == .project_shared or layer == .worker_chain or
+            const narrow = layer == .project_shared or layer == .subagent_chain or
                 policy.closed.contains(layer);
             if (!narrow and action_in.kind != .powershell) continue;
             const index = policy.layer_decide(layer, subject) orelse continue;
@@ -313,11 +313,11 @@ pub const Policy = struct {
     }
 
     fn opaque_shell_refusal(policy: *const Policy) ?Verdict {
-        if (policy.role == .worker) return .{
+        if (policy.role == .subagent) return .{
             .decision = .deny,
             .layer = .role,
-            .rule = "role worker",
-            .why = "cannot confine PowerShell writes to the worker's worktree and temp folder",
+            .rule = "role subagent",
+            .why = "cannot confine PowerShell writes to the subagent's worktree and temp folder",
         };
         for (policy.rules) |rule| {
             if (rule.layer == .floor or policy.closed.contains(rule.layer)) continue;
@@ -440,7 +440,7 @@ pub const Policy = struct {
         return false;
     }
 
-    fn worker_writable(policy: *const Policy, path: []const u8) bool {
+    fn subagent_writable(policy: *const Policy, path: []const u8) bool {
         const scratch = policy.roots.scratch;
         if (descendant(path, scratch)) return true;
         const run_dir = policy.roots.run_dir;
@@ -466,13 +466,13 @@ pub const Policy = struct {
         const allow: Verdict = .{ .decision = .allow, .layer = .role };
         switch (policy.role) {
             .main => return allow,
-            .worker => {
+            .subagent => {
                 if (subject.kind == .file_write) {
-                    if (!policy.worker_writable(subject.target)) return .{
+                    if (!policy.subagent_writable(subject.target)) return .{
                         .decision = .deny,
                         .layer = .role,
-                        .rule = "role worker",
-                        .why = "a worker writes only in its worktree, its temp folder and " ++
+                        .rule = "role subagent",
+                        .why = "a subagent writes only in its worktree, its temp folder and " ++
                             "its own runs/<id>/out folder",
                     };
                 }
@@ -482,9 +482,9 @@ pub const Policy = struct {
                 )) return .{
                     .decision = .ask,
                     .layer = .role,
-                    .rule = "role worker",
-                    .why = "the parent merges: a worker asks before a push, a branch delete or " ++
-                        "a worktree remove",
+                    .rule = "role subagent",
+                    .why = "the parent merges: a subagent asks before a push, a branch " ++
+                        "delete or a worktree remove",
                 };
                 return allow;
             },
@@ -654,13 +654,13 @@ fn failure_message(
     };
 }
 
-/// Why a start's own policy gives no worker chain.
+/// Why a start's own policy gives no subagent chain.
 pub const ChainDiagnostics = struct { why: []const u8 = "" };
 
 /// `OwnPolicy`: the start's own policy does not parse (`ChainDiagnostics.why`).
 pub const ChainError = std.mem.Allocator.Error || error{OwnPolicy};
 
-/// Where a coordinator gets the worker chain of a start: the caller's policy in force.
+/// Where a coordinator gets the subagent chain of a start: the caller's policy in force.
 pub const ChainSource = struct {
     context: *anyopaque,
     chain_fn: *const fn (
@@ -680,11 +680,11 @@ pub const ChainSource = struct {
     }
 };
 
-/// The worker-chain layer that a worker starts with, as policy JSON text: every deny and
-/// ask rule of the caller's text layers (its own chain too, so a worker's child gets the
+/// The subagent-chain layer that a subagent starts with, as policy JSON text: every deny and
+/// ask rule of the caller's text layers (its own chain too, so a subagent's child gets the
 /// chain again), then those of the start's own policy `own`. The allows are dropped: the
 /// layer only narrows. "" when there are none.
-pub fn worker_chain(
+pub fn subagent_chain(
     arena: std.mem.Allocator,
     policy: *const Policy,
     own: []const u8,
@@ -693,8 +693,8 @@ pub fn worker_chain(
     var builder: Builder = .{ .arena = arena, .roots = policy.roots };
     if (own.len > 0) {
         var parse_diagnostics: ParseDiagnostics = .{};
-        if (builder.parse(.worker_chain, own, &parse_diagnostics)) |_| {} else |err| {
-            diagnostics.why = try failure_message(arena, "worker start", err, parse_diagnostics);
+        if (builder.parse(.subagent_chain, own, &parse_diagnostics)) |_| {} else |err| {
+            diagnostics.why = try failure_message(arena, "subagent start", err, parse_diagnostics);
             return error.OwnPolicy;
         }
     }

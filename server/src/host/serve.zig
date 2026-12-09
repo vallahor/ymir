@@ -306,8 +306,8 @@ pub fn run(
         .records_dir = records_dir,
         .ready = on_ready,
         .ready_context = &ready,
-        .worker_exe = exe,
-        .worker_env = env.items,
+        .subagent_exe = exe,
+        .subagent_env = env.items,
         .state_dir = starter.state,
     });
 }
@@ -336,7 +336,7 @@ test "host serve: a bench variable at the start gives one warning line; none giv
     try testing.expectEqualStrings(line, out.written());
 }
 
-/// The YMIR_STATE_DB entry of the runners and workers the host starts: none when the host got
+/// The YMIR_STATE_DB entry of the runners and subagents the host starts: none when the host got
 /// one (it passes on), else `{"db":"<state>/ymir.db"}`, the form the reference app gives its
 /// sessions (src/gui/app_context_settings.odin:22). A runner without it refuses a global
 /// settings/write; the global file stays the state layout's settings.json.

@@ -12,8 +12,8 @@ agent {"type":"message_start","message":{"role":"assistant","content":[{"type":"
 wait "Working on it."
 agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"Your turn: src/test.odin is yours now. Release it (claim release) when done."}}
 agent {"type":"message_end","message":{"role":"user","ymirNotice":true,"content":"Your turn: src/test.odin is yours now. Release it (claim release) when done."}}
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"#1066 from yw_worker:\nchecked the patch"}}
-agent {"type":"message_end","message":{"role":"user","ymirNotice":true,"content":"#1066 from yw_worker:\nchecked the patch"}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"#1066 from yw_subagent:\nchecked the patch"}}
+agent {"type":"message_end","message":{"role":"user","ymirNotice":true,"content":"#1066 from yw_subagent:\nchecked the patch"}}
 wait "src/test.odin is yours now."
 wait "checked the patch"
 expect-not "=Steer"

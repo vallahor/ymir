@@ -291,7 +291,7 @@ pub const WINDOW_DEFAULT: u64 = 200_000;
 pub const MASK_OUT_OF_MEMORY = "the result is not shown: its secret masking ran out of memory";
 
 /// The tool payload ceilings in estimated tokens: the request's tool schemas never grow past
-/// them. Main without the outcome pieces (worker and none share it), and main with the
+/// them. Main without the outcome pieces (subagent and none share it), and main with the
 /// default outcome pieces.
 pub const TOOL_PAYLOAD_CEILING: usize = 3748;
 pub const TOOL_PAYLOAD_DEFAULT_CEILING: usize = 3942;
@@ -358,7 +358,7 @@ pub const ModelControl = struct {
     read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
 };
 
-/// A worker can sleep or return its filed report at a settled tool boundary.
+/// A subagent can sleep or return its filed report at a settled tool boundary.
 pub const TurnWait = struct {
     pub const End = enum { none, wait, report };
 
@@ -462,7 +462,7 @@ const provider_hook = @import("../plugin/provider_hook.zig");
 
 pub const Config = struct {
     model_control: ?ModelControl = null,
-    /// Null: no wait tool ends a turn (not a worker).
+    /// Null: no wait tool ends a turn (not a subagent).
     turn_wait: ?TurnWait = null,
     skills: ?*@import("../runner/skill_session.zig") = null,
     descriptor: *const Descriptor,
@@ -503,7 +503,7 @@ pub const Config = struct {
     pricer: prices.Pricer = .none,
     /// Records every model call (conversation, summary, keepwarm) into `usage_ledger`.
     usage_recorder: UsageRecorder = .none,
-    /// Optional worker run id included in deterministic `usage_ledger` dedupe keys.
+    /// Optional subagent run id included in deterministic `usage_ledger` dedupe keys.
     usage_run_id: []const u8 = "",
     /// The values ymir knows to be secret: masked in each tool result with the key shapes.
     secrets: ?*secret_mask.Known = null,
@@ -520,7 +520,7 @@ pub const Config = struct {
     rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
-    /// A copy of a busy main session that answers its workers' calls for it.
+    /// A copy of a busy main session that answers its subagents' calls for it.
     oracle: bool = false,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
     tools_mode: tools_module.Mode = .all,
@@ -1638,7 +1638,7 @@ fn turn(native: *Native) TurnError!TurnResult {
     while (step < STEPS_MAX) : (step += 1) {
         if (native.stopped()) return .ended;
         try native.take_steers();
-        _ = try native.take_supervisor_steers();
+        _ = try native.take_orchestrator_steers();
         _ = try native.take_mail();
         if (native.config.model_control) |control| try control.read(control.context, native);
         try native.triage_if_due();
@@ -1680,13 +1680,14 @@ fn turn(native: *Native) TurnError!TurnResult {
                 }
                 empty_continuations = 0;
                 if (calls == 0) {
-                    const supervisor_steered = try native.take_supervisor_steers();
+                    const orchestrator_steered = try native.take_orchestrator_steers();
                     native.lock();
                     const skills_pending = if (native.config.skills) |skills|
                         skills.pending()
                     else
                         false;
-                    const more = supervisor_steered or native.steers.items.len > 0 or skills_pending;
+                    const more = orchestrator_steered or
+                        native.steers.items.len > 0 or skills_pending;
                     if (!more) native.accepting_steers = false;
                     native.unlock();
                     if (more) continue;
@@ -1715,7 +1716,7 @@ fn wait_ends(native: *Native, report_candidate: bool) TurnError!bool {
     const more = switch (end) {
         .none => return false,
         .wait => false,
-        .report => try native.take_supervisor_steers() or try native.take_mail(),
+        .report => try native.take_orchestrator_steers() or try native.take_mail(),
     };
     native.lock();
     const skills_pending = if (native.config.skills) |skills| skills.pending() else false;
@@ -1726,7 +1727,7 @@ fn wait_ends(native: *Native, report_candidate: bool) TurnError!bool {
     return sleeps;
 }
 
-fn take_supervisor_steers(native: *Native) TurnError!bool {
+fn take_orchestrator_steers(native: *Native) TurnError!bool {
     var scratch: std.heap.ArenaAllocator = .init(native.gpa);
     defer scratch.deinit();
     const sources = native.notes;
@@ -2148,8 +2149,8 @@ fn cache_touched(native: *Native, long: bool) void {
     native.cache_generation = .{ native.run_stats.folds, native.run_stats.rewinds };
 }
 
-/// Anthropic's 1 h cache. A session with live workers waits for their mail longer than the
-/// 5 min cache, so its breakpoints live 1 h from the first request with a live worker. The
+/// Anthropic's 1 h cache. A session with live subagents waits for their mail longer than the
+/// 5 min cache, so its breakpoints live 1 h from the first request with a live subagent. The
 /// TTL is part of the cached entry: a request that changes it reads nothing, so 1 h stays
 /// until the cache is rewritten anyway (cold, a fold or a rewind). An oracle answers once.
 fn cache_long_due(native: *const Native) bool {
@@ -2163,7 +2164,7 @@ fn cache_long_due(native: *const Native) bool {
     }, native.notes);
 }
 
-/// What `long_due` reads besides the live workers.
+/// What `long_due` reads besides the live subagents.
 const LongFacts = struct {
     wire: @FieldType(Descriptor, "wire"),
     oracle: bool,
@@ -2173,7 +2174,7 @@ const LongFacts = struct {
     long_generation: [2]u32,
 };
 
-/// The live workers are counted only for an Anthropic request of an agent that is no oracle.
+/// The live subagents are counted only for an Anthropic request of an agent that is no oracle.
 fn long_due(facts: LongFacts, children: notes_module.Sources) bool {
     if (facts.wire != .anthropic or facts.oracle) return false;
     if (children.vtable.live_children(children.context) > 0) return true;
@@ -3559,7 +3560,7 @@ const Slot = struct {
     refused: bool = false,
     /// The policy check refused the call (a deny, or an ask the user did not allow).
     policy_refused: bool = false,
-    /// A worker's ask that the gate posted; the batch waits for its answer after every
+    /// A subagent's ask that the gate posted; the batch waits for its answer after every
     /// call met the gate. Null: none.
     pending: ?*anyopaque = null,
     /// What the answer's assembly decided about the call's arguments; "" when nothing.
@@ -3718,7 +3719,7 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         shown_calls += 1;
         if (!native.stopped()) slot.allowed = try native.admit(slot);
     }
-    // A worker's asks are all posted: each waits for its answer, in call order. A stop ends
+    // A subagent's asks are all posted: each waits for its answer, in call order. A stop ends
     // each wait at once and closes its row.
     for (slots[0..count_calls]) |*slot| {
         const pending = slot.pending orelse continue;
@@ -3963,9 +3964,10 @@ fn fold_notice_line(
 }
 
 const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
-    "worker start (worker_start in codemode), which creates and tracks a managed worktree and " ++
-    "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
-    "cleanup work, plus artifact copying. Use the assigned worker tree. Explicit " ++
+    "subagent start (start_subagent in codemode), which creates and tracks a managed " ++
+    "worktree and copies configured worktree-include paths. Manual worktrees add placement, " ++
+    "status and " ++
+    "cleanup work, plus artifact copying. Use the assigned subagent tree. Explicit " ++
     "user-requested Git operations remain allowed; this is advisory only.";
 
 // Check actual calls, including computed nested arguments, not examples in the script text.
@@ -4361,7 +4363,7 @@ fn result_notes(
     );
 }
 
-/// The gate's check of one call; a worker's ask is posted (`slot.pending`) and the batch waits
+/// The gate's check of one call; a subagent's ask is posted (`slot.pending`) and the batch waits
 /// for it later. False: the call does not run yet and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
@@ -4552,8 +4554,8 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
     }
 }
 
-/// A bash call that only sleeps while workers run waits on the note sources instead: mail or
-/// a worker's end ends it early. Null: the call runs.
+/// A bash call that only sleeps while subagents run waits on the note sources instead: mail or
+/// a subagent's end ends it early. Null: the call runs.
 fn sleep_wait(
     native: *Native,
     arena: Allocator,
@@ -4561,7 +4563,7 @@ fn sleep_wait(
 ) error{OutOfMemory}!?notes_module.SleepEnd {
     if (catalog.kind_of(call.name) != .bash) return null;
     const sources = native.notes;
-    // No live worker can end the sleep early: the call runs, and its arguments need no parse.
+    // No live subagent can end the sleep early: the call runs, and its arguments need no parse.
     if (sources.vtable.live_children(sources.context) == 0) return null;
     const Args = struct { command: []const u8 = "", background: bool = false };
     const args = std.json.parseFromSliceLeaky(Args, arena, call.args_json, .{
@@ -4607,7 +4609,7 @@ const Batch = struct {
     }
 };
 
-const BATCH_READ_WORKERS_MAX = 4;
+const BATCH_READ_THREADS_MAX = 4;
 const ReadJob = union(enum) { files: u32, scout };
 
 fn execute_batch(
@@ -4657,7 +4659,7 @@ fn execute_batch(
         batch.start.set(native.io);
     }
     // Each job handles one slice of the native reads.
-    for (0..@min(read_count, BATCH_READ_WORKERS_MAX)) |i| {
+    for (0..@min(read_count, BATCH_READ_THREADS_MAX)) |i| {
         const job: ReadJob = .{ .files = @intCast(i) };
         try jobs.concurrent(native.io, execute_reads, .{ native, slots, batch, job });
     }
@@ -4746,10 +4748,10 @@ fn execute_reads(native: *Native, slots: []Slot, batch: *Batch, job: ReadJob) vo
         if (!slot.allowed) continue;
         switch (job) {
             .scout => if (slot.lane != .scout) continue,
-            .files => |worker| {
+            .files => |lane_idx| {
                 if (slot.lane != .read) continue;
                 defer ordinal += 1;
-                if (ordinal % BATCH_READ_WORKERS_MAX != worker) continue;
+                if (ordinal % BATCH_READ_THREADS_MAX != lane_idx) continue;
             },
         }
         const i: u32 = @intCast(index);
@@ -5615,7 +5617,7 @@ fn offers_revert(schemas: []const types.ToolSchema) bool {
     return false;
 }
 
-/// Note sources whose live worker count is the `u32` that `context` points to.
+/// Note sources whose live subagent count is the `u32` that `context` points to.
 const CountSources = struct {
     fn sources(live: *u32) notes_module.Sources {
         return .{ .context = live, .vtable = &VTABLE };
@@ -6637,7 +6639,7 @@ fn reference_batch_result(blocks: []const types.Block, id: []const u8) ![]const 
     return error.MissingToolResult;
 }
 
-test "agent core: the 1 h cache: on with a live worker, kept until a fold, a rewind or cold" {
+test "agent core: the 1 h cache: on with a live subagent, kept until a fold, a rewind or cold" {
     var live: u32 = 0;
     const children = CountSources.sources(&live);
     var facts: LongFacts = .{
@@ -6648,16 +6650,16 @@ test "agent core: the 1 h cache: on with a live worker, kept until a fold, a rew
         .generation = .{ 0, 0 },
         .long_generation = .{ 0, 0 },
     };
-    // No worker.
+    // No subagent.
     try std.testing.expect(!long_due(facts, children));
-    // A live worker: 1 h.
+    // A live subagent: 1 h.
     live = 1;
     try std.testing.expect(long_due(facts, children));
     // OpenAI keeps its own cache an hour.
     var responses = facts;
     responses.wire = .responses;
     try std.testing.expect(!long_due(responses, children));
-    // The worker ended: a switch now would rewrite the cache.
+    // The subagent ended: a switch now would rewrite the cache.
     facts.long = true;
     live = 0;
     try std.testing.expect(long_due(facts, children));
@@ -6849,8 +6851,8 @@ test "agent core: a batch spawn failure runs no calls" {
 }
 
 // no reference test: git grep -nE 'run_batch|Refused' -- 'src/*_test.odin'
-// The existing gate fixture supplies the refusal; worker availability must not replace it.
-test "agent core: a denied read needs no worker to publish its refusal" {
+// The existing gate fixture supplies the refusal; subagent availability must not replace it.
+test "agent core: a denied read needs no subagent to publish its refusal" {
     const Deny = struct {
         const TEXT = "Blocked by the test probe";
 

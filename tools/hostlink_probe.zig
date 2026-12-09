@@ -6,8 +6,8 @@
 //! BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host
 //! with a private HOME and `--state` root under /tmp, connects to its socket and drives sessions
 //! with the wire methods. Nothing of the user's ~/.ymir is read or written. Cases: turn stop
-//! reopen approve orphan workers pin policy restart cleanup consult parentstart startpolicy
-//! oracle helpers (default: all). The other probe cases need more workers (parallel), the Claude
+//! reopen approve orphan subagents pin policy restart cleanup consult parentstart startpolicy
+//! oracle helpers (default: all). The other probe cases need more subagents (parallel), the Claude
 //! backend (claude) or the tool runtime and a client UI (parity, fallback, sidebar, endtrash,
 //! btw, fork, two, codemode, engine, order, stream); the probe prints them as skipped. Prints
 //! `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage
@@ -42,7 +42,7 @@ const CaseName = enum {
     reopen,
     approve,
     orphan,
-    workers,
+    subagents,
     pin,
     policy,
     restart,
@@ -74,7 +74,7 @@ const Skipped = enum {
 
     fn why(s: Skipped) []const u8 {
         return switch (s) {
-            .parallel => "needs workers (P7)",
+            .parallel => "needs subagents (P7)",
             .claude => "needs the Claude backend (P8)",
             .parity => "needs the tool runtime and a client",
             .fallback, .sidebar, .endtrash, .btw, .fork, .two => "needs a client",
@@ -555,7 +555,7 @@ const Probe = struct {
     }
 
     /// subagents/start of a task; the run id of the reply (null when it has none).
-    fn worker(p: *Probe, c: *Client, session: []const u8, task: []const u8) !?[]const u8 {
+    fn subagent(p: *Probe, c: *Client, session: []const u8, task: []const u8) !?[]const u8 {
         return text_of(get(try c.call(p, "subagents/start", try p.print(
             "{{\"session\":{s},\"task\":{s}}}",
             .{ try p.q(session), try p.q(task) },
@@ -668,7 +668,7 @@ const Probe = struct {
         return p.sqlite_run(try p.project_db(), sql, false);
     }
 
-    /// The dump of a worker session, empty when the case has no matching database.
+    /// The dump of a subagent session, empty when the case has no matching database.
     fn session_dump(p: *Probe, run_id: ?[]const u8) ![]const u8 {
         const state = try p.join(&.{ p.project, ".ymir" });
         try p.check(p.home, p.project, &.{state});
@@ -1005,16 +1005,16 @@ fn case_approve(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// workers: subagents/start admits a run of the session at once; the host starts its runner off
+/// subagents: subagents/start admits a run of the session at once; the host starts its runner off
 /// the request path, the runner's turn gets the fake provider's text, and the session gets the
 /// end notice as mail.
-fn case_workers(p: *Probe) !?[]const u8 {
+fn case_subagents(p: *Probe) !?[]const u8 {
     const fake = try p.fake_start(&.{ "--text", "WORKED" });
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
     const started = Io.Timestamp.now(p.io, .awake);
-    const run_id = try p.worker(c, session, "say WORKED");
+    const run_id = try p.subagent(c, session, "say WORKED");
     const reply_ms = p.ms_since(started);
     var row: RunRow = .{};
     var mail: ?[]const u8 = null;
@@ -1048,19 +1048,19 @@ fn case_workers(p: *Probe) !?[]const u8 {
             .{ session, Probe.opt(row.data) },
         );
     };
-    if (!contains(m, "[ymir_worker completed]") or !contains(m, "WORKED")) {
+    if (!contains(m, "[ymir_subagent completed]") or !contains(m, "WORKED")) {
         return try p.print("end notice: {s}", .{m});
     }
     try p.say(try p.print(
-        "workers: subagents/start reply {d:.1} ms; " ++
-            "the worker's turn and its end notice through the host",
+        "subagents: subagents/start reply {d:.1} ms; " ++
+            "the subagent's turn and its end notice through the host",
         .{reply_ms},
     ));
     return null;
 }
 
-/// pin: the host runs from a copy of BIN. Its first worker pins the binary in the project's
-/// .ymir/local/bin/<build id>/; the copy is then removed, and the next worker still starts,
+/// pin: the host runs from a copy of BIN. Its first subagent pins the binary in the project's
+/// .ymir/local/bin/<build id>/; the copy is then removed, and the next subagent still starts,
 /// from the pin.
 fn case_pin(p: *Probe) !?[]const u8 {
     const exe = try p.join(&.{ p.home, "ymir-server" });
@@ -1071,7 +1071,7 @@ fn case_pin(p: *Probe) !?[]const u8 {
     const host = try p.host_start(fake.url, null, exe);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const first = try p.run_end(try p.worker(c, session, "one"));
+    const first = try p.run_end(try p.subagent(c, session, "one"));
     var pins: u32 = 0;
     const bin_dir = try p.join(&.{ p.project, ".ymir", "local", "bin" });
     for (try p.list(bin_dir) orelse &.{}) |id| {
@@ -1079,7 +1079,7 @@ fn case_pin(p: *Probe) !?[]const u8 {
     }
     Io.Dir.cwd().deleteTree(p.io, exe) catch |err|
         return p.fail(try p.print("{s}: {t}", .{ exe, err }));
-    const second = try p.run_end(try p.worker(c, session, "two"));
+    const second = try p.run_end(try p.subagent(c, session, "two"));
     c.close(p);
     p.kill(host.proc);
     p.kill(fake.proc);
@@ -1098,10 +1098,11 @@ fn case_pin(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// policy: a worker whose run has a policy refuses what the policy denies. The fake model asks
-/// each worker for `rm -f victim.txt`. A worker from subagents/start (no policy) removes the file.
+/// policy: a subagent whose run has a policy refuses what the policy denies. The fake model asks
+/// each subagent for `rm -f victim.txt`. A subagent from subagents/start (no policy) removes
+/// the file.
 /// A start request row whose run has the policy `deny exec rm *` (as a parent's
-/// start{policy=...} writes it; the sqlite3 command line writes it here) gets a worker that
+/// start{policy=...} writes it; the sqlite3 command line writes it here) gets a subagent that
 /// keeps the file.
 fn case_policy(p: *Probe) !?[]const u8 {
     const victim = try p.join(&.{ p.project, "victim.txt" });
@@ -1110,7 +1111,7 @@ fn case_policy(p: *Probe) !?[]const u8 {
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const open = try p.run_end(try p.worker(c, session, "remove the file"));
+    const open = try p.run_end(try p.subagent(c, session, "remove the file"));
     const removed = !p.exists(victim);
     try p.write_file(victim, "keep");
     const run_id = "yw_00000000000000a1";
@@ -1147,8 +1148,8 @@ fn case_policy(p: *Probe) !?[]const u8 {
         );
     }
     if (!kept) return "the run with the policy removed the file";
-    if (!contains(dumped, "Blocked by the worker policy rule \\\"deny exec rm *\\\"")) {
-        return try p.print("no policy refusal in the worker's session.db {s}", .{
+    if (!contains(dumped, "Blocked by the subagent policy rule \\\"deny exec rm *\\\"")) {
+        return try p.print("no policy refusal in the subagent's session.db {s}", .{
             try tool_lines(p.arena, dumped),
         });
     }
@@ -1169,8 +1170,8 @@ fn case_consult(p: *Probe) !?[]const u8 {
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    // A first worker opens the project's scheduler and project.db.
-    _ = try p.run_end(try p.worker(c, session, "first"));
+    // A first subagent opens the project's scheduler and project.db.
+    _ = try p.run_end(try p.subagent(c, session, "first"));
     try p.write_file(victim, "keep");
     const run_id = "yw_00000000000000d1";
     const request = try p.print(
@@ -1292,8 +1293,8 @@ fn signal(p: *Probe, target: []const u8, sig: []const u8) !void {
     if (!r.ok()) return p.fail("failed to signal the fixture");
 }
 
-/// A real worker returns from the first foreground bash with a live service. Only then can the
-/// second call publish its PID. Keep the worker in its provider turn at the stop.
+/// A real subagent returns from the first foreground bash with a live service. Only then can the
+/// second call publish its PID. Keep the subagent in its provider turn at the stop.
 fn group_end(p: *Probe, end: GroupEnd) !?[]const u8 {
     const sibling = if (end == .restart) GROUP_SIBLING else "";
     const script = try p.print("{s}{s}{s}", .{ GROUP_SERVICE, sibling, GROUP_READY });
@@ -1304,11 +1305,13 @@ fn group_end(p: *Probe, end: GroupEnd) !?[]const u8 {
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const run_id = try p.worker(c, session, "start service") orelse "";
+    const run_id = try p.subagent(c, session, "start service") orelse "";
     if (!std.mem.startsWith(u8, run_id, "yw_") or run_id.len == 3) {
-        return p.fail("worker did not start");
+        return p.fail("subagent did not start");
     }
-    for (run_id[3..]) |ch| if (!std.ascii.isAlphanumeric(ch)) return p.fail("worker did not start");
+    for (run_id[3..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch)) return p.fail("subagent did not start");
+    }
     const ready = try p.join(&.{ p.project, "group.ready" });
     const receipt = try p.join(&.{ p.project, "group.term" });
     const release = try p.join(&.{ p.project, "group.release" });
@@ -1406,7 +1409,7 @@ fn group_checks(p: *Probe, g: *Group) !void {
             const pin_names = try p.list(pins) orelse return p.fail(
                 try p.print("{s}: cannot list", .{pins}),
             );
-            if (pin_names.len != 1) return p.fail("expected a single private worker pin");
+            if (pin_names.len != 1) return p.fail("expected a single private subagent pin");
             const exe = try p.join(&.{ pins, pin_names[0], "ymir-server" });
             try p.guard(&.{exe});
             const cmp = try p.run(
@@ -1414,9 +1417,9 @@ fn group_checks(p: *Probe, g: *Group) !void {
                 p.project,
                 5,
             );
-            if (!cmp.ok()) return p.fail("worker pin differs from the tested binary");
+            if (!cmp.ok()) return p.fail("subagent pin differs from the tested binary");
             const args = try p.print(
-                "{s} --run --worker --session {s} --cwd {s}",
+                "{s} --run --subagent --session {s} --cwd {s}",
                 .{ exe, g.run_id, p.project },
             );
             const ps_text = std.mem.trimStart(u8, identity.stdout, " \t");
@@ -1425,7 +1428,7 @@ fn group_checks(p: *Probe, g: *Group) !void {
             if (!identity.ok() or !std.mem.eql(u8, ps_text[0..digits], host_pid) or
                 !contains(identity.stdout, args))
             {
-                return p.fail("record does not name this host's worker runner");
+                return p.fail("record does not name this host's subagent runner");
             }
             try signal(p, owner_pid, "-KILL");
             try signal(p, host_pid, "-KILL");
@@ -1452,7 +1455,7 @@ fn group_checks(p: *Probe, g: *Group) !void {
             );
             const row = try p.run_end(g.run_id);
             if (std.meta.stringToEnum(RunEnd, row.state orelse "") != .cancelled) {
-                return p.fail("worker was not cancelled");
+                return p.fail("subagent was not cancelled");
             }
         },
     }
@@ -1460,7 +1463,10 @@ fn group_checks(p: *Probe, g: *Group) !void {
     while ((try running(p, service)) and p.left_ms(deadline) > 0) p.sleep(POLL_MS);
     if (try running(p, service)) {
         return p.fail(
-            if (g.end == .stop) "service survived host stop" else "service survived worker cancel",
+            if (g.end == .stop)
+                "service survived host stop"
+            else
+                "service survived subagent cancel",
         );
     }
     if (!same(try p.read_file(g.receipt), "term\n")) return p.fail("service did not receive TERM");
@@ -1476,8 +1482,8 @@ fn group_checks(p: *Probe, g: *Group) !void {
     }
 }
 
-/// parentstart: a parent start{}s a worker. A worker from subagents/start (the parent runner)
-/// calls start{} in codemode; the host starts the child with the worker as its parent, the
+/// parentstart: a parent start{}s a subagent. A subagent from subagents/start (the parent runner)
+/// calls start{} in codemode; the host starts the child with the subagent as its parent, the
 /// child's turn ends done, and the parent gets the child's end notice.
 fn case_parentstart(p: *Probe) !?[]const u8 {
     const fake = try fake_codemode(
@@ -1487,7 +1493,7 @@ fn case_parentstart(p: *Probe) !?[]const u8 {
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const parent = try p.worker(c, session, "start a child");
+    const parent = try p.subagent(c, session, "start a child");
     const parent_row = try p.run_end(parent);
     const child = try p.child_of(parent);
     var row: RunRow = .{};
@@ -1517,15 +1523,15 @@ fn case_parentstart(p: *Probe) !?[]const u8 {
         Probe.opt(row.data),
         "\"name\":\"kid\"",
     )) return try p.print("the child's row: {s}", .{Probe.opt(row.data)});
-    if (notice == null or !contains(notice.?, "[ymir_worker completed]")) {
+    if (notice == null or !contains(notice.?, "[ymir_subagent completed]")) {
         return try p.print("the parent's end notice of the child: {s}", .{Probe.opt(notice)});
     }
     return null;
 }
 
-/// helpers: the coordination helpers run in a real runner. A worker from subagents/start calls
+/// helpers: the coordination helpers run in a real runner. A subagent from subagents/start calls
 /// msg{} and me() in codemode (helpers, not tools.*); the mail reaches its session and the
-/// result names the worker's own run.
+/// result names the subagent's own run.
 fn case_helpers(p: *Probe) !?[]const u8 {
     const fake = try fake_codemode(
         p,
@@ -1534,7 +1540,7 @@ fn case_helpers(p: *Probe) !?[]const u8 {
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const run_id = try p.worker(c, session, "mail the session");
+    const run_id = try p.subagent(c, session, "mail the session");
     const row = try p.run_end(run_id);
     const mails = try p.project_rows(try p.print(
         "SELECT sender, text FROM mail WHERE recipient = 'sup:{s}' AND text = 'HELPER MAIL'",
@@ -1569,7 +1575,7 @@ fn case_helpers(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// startpolicy: a start{policy=...} worker refuses. The parent runner start{}s a child with the
+/// startpolicy: a start{policy=...} subagent refuses. The parent runner start{}s a child with the
 /// policy `deny exec rm *`; the fake model asks the child for `rm -f victim.txt` in codemode,
 /// and the file stays.
 fn case_startpolicy(p: *Probe) !?[]const u8 {
@@ -1583,7 +1589,7 @@ fn case_startpolicy(p: *Probe) !?[]const u8 {
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const parent = try p.worker(c, session, "start a guarded child");
+    const parent = try p.subagent(c, session, "start a guarded child");
     const parent_row = try p.run_end(parent);
     const child = try p.child_of(parent);
     var row: RunRow = .{};
@@ -1621,8 +1627,8 @@ fn case_startpolicy(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// restart: a waiting worker survives a host restart with no process, and mail wakes it in a
-/// new runner from its session. The run sleeps on a message wait as a worker's
+/// restart: a waiting subagent survives a host restart with no process, and mail wakes it in a
+/// new runner from its session. The run sleeps on a message wait as a subagent's
 /// wait{mail=true} leaves it (the sqlite3 command line writes the row here); a new host keeps
 /// it sleeping; a mail row wakes it; the new runner's prompt says why and has the mail.
 fn case_restart(p: *Probe) !?[]const u8 {
@@ -1630,7 +1636,7 @@ fn case_restart(p: *Probe) !?[]const u8 {
     var host = try p.host_start(fake.url, null, null);
     var c = try p.connect(host.socket, null);
     var session = try p.create(c);
-    const run_id = try p.worker(c, session, "first turn");
+    const run_id = try p.subagent(c, session, "first turn");
     const first = try p.run_end(run_id);
     c.close(p);
     p.kill(host.proc);
@@ -1714,13 +1720,13 @@ fn rows_text(arena: std.mem.Allocator, rows: ?Rows) ![]const u8 {
     return out.items;
 }
 
-/// cleanup: a worker in a worktree leaves a file there. When its run ends, the host checks the
+/// cleanup: a subagent in a worktree leaves a file there. When its run ends, the host checks the
 /// tree off the loop: it holds work, so the cleanup waits with a why in the run's row and the
 /// tree stays. No mail goes to the parent. The work is then committed on the run's branch (not
 /// merged), and the parent's approval (a cleanup request row; the sqlite3 command line writes
 /// it here) removes the tree. The branch, not merged, stays. The repository's
 /// .ymir/worktree-include list brings an ignored local file into the tree; a missing one is
-/// named in the worker's first prompt.
+/// named in the subagent's first prompt.
 fn case_cleanup(p: *Probe) !?[]const u8 {
     try p.write_file(try p.join(&.{ p.project, "README" }), "x");
     try p.write_file(try p.join(&.{ p.project, ".gitignore" }), "local.env\n.ymir/\n");
@@ -1738,8 +1744,8 @@ fn case_cleanup(p: *Probe) !?[]const u8 {
     const c = try p.connect(host.socket, null);
     const session = try p.create(c);
     const run_id = "yw_00000000000000c1";
-    // Opens the project's workers (project.db) before the row goes in.
-    _ = try p.worker(c, session, "warm up");
+    // Opens the project's subagents (project.db) before the row goes in.
+    _ = try p.subagent(c, session, "warm up");
     const started = try p.insert_call(session, try p.print(
         "{{\"kind\":\"start\",\"run\":{{\"id\":\"{s}\",\"parent\":{s},\"task\":\"make a file\"," ++
             "\"cwd\":{s},\"worktree\":true}}}}",
@@ -1771,7 +1777,7 @@ fn case_cleanup(p: *Probe) !?[]const u8 {
     const dumped = (try p.sqlite_run(session_db, ".dump", true)).stdout;
     _ = try git(p, tree, &.{ "add", "made.txt" });
     const committed = try git(p, tree, &.{ "commit", "-qm", "work" });
-    // Check that the worker received the input, then remove its ignored copy before approval.
+    // Check that the subagent received the input, then remove its ignored copy before approval.
     if (copied) {
         const removed = try p.run(try p.clean(null, &.{
             "/bin/rm", "--", try p.join(&.{ tree, "local.env" }),
@@ -1815,7 +1821,7 @@ fn case_cleanup(p: *Probe) !?[]const u8 {
     if (!contains(
         dumped,
         "skipped missing inputs: nope.txt",
-    )) return "no copy notice in the worker's prompt";
+    )) return "no copy notice in the subagent's prompt";
     if (!committed.ok()) return try p.print(
         "git commit in the tree: {s}",
         .{Probe.opt(committed.failure)},
@@ -1889,8 +1895,8 @@ fn case_orphan(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// oracle: a call waits on a busy main. Host 1 runs a first worker, so project.db is there when
-/// main's runner opens. Host 2 streams slowly, so main's turn runs on; a call from the worker to
+/// oracle: a call waits on a busy main. Host 1 runs a first subagent, so project.db is there when
+/// main's runner opens. Host 2 streams slowly, so main's turn runs on; a call from the subagent to
 /// main waits. After 30 s main publishes x-ymir/oracle {end false}; its seed is the path of a
 /// seed file that exists. The probe acts as the app: it calls session/fork {side oracle, seed};
 /// the host forks the oracle, whose oracleImport names the same seed, which becomes the handler
@@ -1903,14 +1909,14 @@ fn case_oracle(p: *Probe) !?[]const u8 {
     var host = try p.host_start(fake.url, null, null);
     var c = try p.connect(host.socket, null);
     const session = try p.create(c);
-    const run_id = try p.worker(c, session, "first");
+    const run_id = try p.subagent(c, session, "first");
     const first = try p.run_end(run_id);
     c.close(p);
     p.kill(host.proc);
     _ = p.wait(host.proc, 5000);
     p.kill(fake.proc);
     if (!is_done(first.state)) return try p.print(
-        "the first worker is {s}",
+        "the first subagent is {s}",
         .{Probe.opt(first.state)},
     );
 
@@ -2086,7 +2092,7 @@ fn run_body(p: *Probe, name: CaseName) !?[]const u8 {
         .reopen => case_reopen(p),
         .approve => case_approve(p),
         .orphan => case_orphan(p),
-        .workers => case_workers(p),
+        .subagents => case_subagents(p),
         .pin => case_pin(p),
         .policy => case_policy(p),
         .restart => case_restart(p),

@@ -13,7 +13,7 @@ bytes_out: u64,
 pub const Tool = union(enum) {
     builtin: @import("../harness/catalog.zig").Kind,
     helper: @import("helpers.zig").Helper,
-    worker: @import("../subagent/tools.zig").Name,
+    subagent: @import("../subagent/tools.zig").Name,
     native: enum { skill, lsp, git_state, test_run, checkpoint, rewind },
     scout,
     mcp,
@@ -25,7 +25,7 @@ pub const Tool = union(enum) {
             .scout => .scout,
             .mcp => .mcp,
             .other => |spelling| classify: {
-                inline for (.{ .helper, .worker, .native }) |tag| {
+                inline for (.{ .helper, .subagent, .native }) |tag| {
                     const T = @FieldType(Tool, @tagName(tag));
                     if (std.meta.stringToEnum(T, spelling)) |known|
                         break :classify @unionInit(Tool, @tagName(tag), known);
@@ -37,7 +37,7 @@ pub const Tool = union(enum) {
 
     pub fn name(tool: Tool) []const u8 {
         return switch (tool) {
-            inline .builtin, .helper, .worker, .native => |named| @tagName(named),
+            inline .builtin, .helper, .subagent, .native => |named| @tagName(named),
             .scout, .mcp, .other => @tagName(tool),
         };
     }

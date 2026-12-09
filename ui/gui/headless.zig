@@ -1398,7 +1398,7 @@ test "headless: lines decode into commands with typed arguments" {
         \\wait "Send a prompt" 2000
         \\wait "Ready" #2
         \\wait 500
-        \\click "=Workers" #2 cmd
+        \\click "=Subagents" #2 cmd
         \\click 10 20
         \\click "<Oct_Gear>"
         \\key cmd+a enter
@@ -1425,7 +1425,7 @@ test "headless: lines decode into commands with typed arguments" {
     try std.testing.expectEqual(500, commands[3].wait_ms);
     const click = commands[4].pointer;
     try std.testing.expectEqual(PointerAction.click, click.action);
-    try std.testing.expectEqualStrings("Workers", script.text(click.at.target.exact));
+    try std.testing.expectEqualStrings("Subagents", script.text(click.at.target.exact));
     try std.testing.expectEqual(2, click.at.nth);
     try std.testing.expect(click.mods.cmd);
     try std.testing.expectEqual(Point{ .x = 10, .y = 20 }, commands[5].pointer.at.target.point);

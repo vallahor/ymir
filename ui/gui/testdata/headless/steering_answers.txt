@@ -22,7 +22,7 @@ agent {"type":"tool_execution_end","toolCallId":"after","toolName":"bash","resul
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700005000}}
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Second complete answer."}],"timestamp":1761700005000}}
 expect "First complete answer."
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_worker completed] **lexer** (runId `yw_0123456789abcdef`, agent worker)\nTokens checked.","timestamp":1761700006000}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_subagent completed] **lexer** (runId `yw_0123456789abcdef`, agent subagent)\nTokens checked.","timestamp":1761700006000}}
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700007000}}
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Third complete answer."}],"timestamp":1761700007000}}
 agent {"type":"agent_end"}

@@ -264,7 +264,7 @@ pub fn renew_login(claude: *ClaudeLogin, refused: bool) bool {
     const seen = claude.renew_at_ms.load(.acquire);
     claude.mutex.lockUncancelable(io);
     defer claude.mutex.unlock(io);
-    // Workers that meet the same login wait here; the first one's renewal answers them.
+    // Subagents that meet the same login wait here; the first one's renewal answers them.
     if (claude.renew_at_ms.load(.acquire) != seen) return claude.renew_ok;
     if (!refused and claude.valid()) return true;
     const now = now_ms(io);

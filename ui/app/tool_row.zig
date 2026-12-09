@@ -33,7 +33,7 @@ const ICONS: std.StaticStringMap(Icon) = .initComptime(.{
     .{ "ymir_plan", .list_todo },                    .{ "plan", .list_todo },
     .{ "ymir_msg", .send },                          .{ "msg", .send },
     .{ "ymir_wait", .timer },                        .{ "wait", .timer },
-    .{ "ymir_worker", .box },                        .{ "worker", .box },
+    .{ "ymir_subagent", .box },                      .{ "subagent", .box },
     .{ "ymir_claim", .lock },                        .{ "claim", .lock },
     .{ "ymir_link", .link },                         .{ "read_link", .link },
     .{ "checkpoint", .history },                     .{ "rewind", .history },
@@ -64,7 +64,6 @@ const LABELS: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "ymir_msg", "Sent to" },             .{ "msg", "Sent to" },
     .{ "ymir_wait", "Waited for" },         .{ "wait", "Waited for" },
     .{ "ymir_subagent", "Subagent" },       .{ "subagent", "Subagent" },
-    .{ "ymir_worker", "Subagent" },         .{ "worker", "Subagent" },
     .{ "ymir_claim", "Claimed" },           .{ "claim", "Claimed" },
     .{ "ymir_link", "Read link" },          .{ "read_link", "Read link" },
     .{ "check", "Checked" },                .{ "lsp", "Looked up" },
@@ -374,7 +373,7 @@ pub fn ymir_tool_summary(
             const raw_to = json_string(obj, "to");
             const is_sup = raw_to.len == 0 or std.mem.startsWith(u8, raw_to, "sup:");
             const to_label: []const u8 = if (is_sup)
-                "supervisor"
+                "orchestrator"
             else if (std.mem.eql(u8, raw_to, "oracle"))
                 "oracle"
             else
@@ -469,9 +468,9 @@ pub fn is_delegate_ref(name: []const u8) bool {
     return std.meta.stringToEnum(RefTool, name) != null;
 }
 
-/// Formats a worker label as `"agent: task"` when `agent` is nonempty, else `task`.
-/// reference: src/gui/app_tools.odin:417-419 (worker_name)
-pub fn worker_name(agent: []const u8, task: []const u8, buffer: []u8) []const u8 {
+/// Formats a subagent label as `"agent: task"` when `agent` is nonempty, else `task`.
+/// reference: src/gui/app_tools.odin:417-419 (subagent_name)
+pub fn subagent_name(agent: []const u8, task: []const u8, buffer: []u8) []const u8 {
     if (agent.len == 0) {
         const len = @min(task.len, buffer.len);
         @memcpy(buffer[0..len], task[0..len]);
@@ -484,10 +483,10 @@ pub fn worker_name(agent: []const u8, task: []const u8, buffer: []u8) []const u8
     return writer.buffered();
 }
 
-/// Extracts the leading worker name from a worker tool row title (`"lexer · ..."`).
+/// Extracts the leading subagent name from a subagent tool row title (`"lexer · ..."`).
 /// Empty when the row has no run id or is an `acp_delegate*` row whose whole line opens it.
-/// reference: src/gui/app_tools.odin:445-451 (tool_worker_link)
-pub fn worker_link_name(tool_name: []const u8, run_id: []const u8, title: []const u8) []const u8 {
+/// reference: src/gui/app_tools.odin:445-451 (tool_subagent_link)
+pub fn subagent_link_name(tool_name: []const u8, run_id: []const u8, title: []const u8) []const u8 {
     if (run_id.len == 0 or std.mem.startsWith(u8, tool_name, "acp_delegate")) return "";
     const sep = std.mem.find(u8, title, " · ") orelse title.len;
     return title[0..sep];
@@ -1218,7 +1217,7 @@ test "tool_row: comm tool visibility and ymir_tool_summary verbs and subjects" {
         "\"action\":\"call\",\"text\":\"T2 scope question.\"}";
     const asked = ymir_tool_summary("msg", ask_args, .completed, &sbuf);
     try std.testing.expectEqualStrings("Asked", asked.verb);
-    try std.testing.expectEqualStrings("supervisor · T2 scope question.", asked.subject);
+    try std.testing.expectEqualStrings("orchestrator · T2 scope question.", asked.subject);
 
     const asking = ymir_tool_summary(
         "ymir_msg",

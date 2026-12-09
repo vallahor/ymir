@@ -1692,7 +1692,7 @@ pub fn connect(
     return connect_timed(client, detached, lookups, url, abort, timeout_ms, .pooled, &times);
 }
 
-/// Never fall back to inline DNS or TLS if a worker cannot start. The caller must arm
+/// Never fall back to inline DNS or TLS if a subagent cannot start. The caller must arm
 /// an abort deadline before this call; the task can complete after the caller leaves.
 pub fn connect_bounded(
     client: *std.http.Client,
@@ -2016,8 +2016,8 @@ fn transport_failure(
 }
 
 /// The text of a transfer failure: libcurl's code and error-buffer words for the same failure
-/// (libcurl 8.23, the `curl: (N) why` form). The parent of a worker reads this text, and the
-/// worker's end cause and the retry class come from its words. A failure that libcurl words
+/// (libcurl 8.23, the `curl: (N) why` form). The parent of a subagent reads this text, and the
+/// subagent's end cause and the retry class come from its words. A failure that libcurl words
 /// from its TLS library or its own parser details gets the code and the std error's name.
 fn transfer_text(
     arena: std.mem.Allocator,

@@ -107,12 +107,12 @@ const DispatchFixture = struct {
 
         // Seed Ymir run rows for backward-compatibility tests.
         try self.coord.db.exec(
-            \\INSERT INTO run(id, name, state, parent, supervisor, created, ended, plan, step,
+            \\INSERT INTO run(id, name, state, parent, session, created, ended, plan, step,
             \\  data, answer, cost_reported, cost_estimate) VALUES
             \\  ('yw_d1', 'first_run', 'done', 'sup:s_disp', 's_disp', 100, 150, '1', 1,
-            \\   '{"task":"Alpha task","role":"worker"}', 'ok', 0.5, 0.5),
+            \\   '{"task":"Alpha task","role":"subagent"}', 'ok', 0.5, 0.5),
             \\  ('yw_d2', 'second_run', 'failed', 'sup:s_disp', 's_disp', 200, 260, '1', 2,
-            \\   '{"task":"Beta task","role":"worker"}', 'boom', 1.2, 1.2);
+            \\   '{"task":"Beta task","role":"subagent"}', 'boom', 1.2, 1.2);
         );
 
         self.disk = .{ .io = testing.io, .root = self.tmp.dir };

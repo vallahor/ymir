@@ -9,7 +9,7 @@ const red_green = @import("../subagent/red_green.zig");
 const risk_review = @import("../subagent/risk_review.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const journal = @import("journal.zig");
 const native = @import("native.zig");
 const runtime = @import("runtime.zig");
@@ -55,12 +55,12 @@ const StartedSpec = struct {
 };
 
 const RecordedSteer = struct {
-    recipient: native.SteerRecipient = .worker,
+    recipient: native.SteerRecipient = .subagent,
     kind: native.SteerKind = .drift_level_1,
     target_buf: [64]u8 = undefined,
     target_len: usize = 0,
-    worker_buf: [64]u8 = undefined,
-    worker_len: usize = 0,
+    subagent_buf: [64]u8 = undefined,
+    subagent_len: usize = 0,
     text_buf: [256]u8 = undefined,
     text_len: usize = 0,
 
@@ -68,8 +68,8 @@ const RecordedSteer = struct {
         return self.target_buf[0..self.target_len];
     }
 
-    fn worker_run(self: *const RecordedSteer) []const u8 {
-        return self.worker_buf[0..self.worker_len];
+    fn subagent_run(self: *const RecordedSteer) []const u8 {
+        return self.subagent_buf[0..self.subagent_len];
     }
 
     fn text(self: *const RecordedSteer) []const u8 {
@@ -276,7 +276,7 @@ const LaneHost = struct {
             .kind = steer.kind,
         };
         rec.target_len = copy_trunc(&rec.target_buf, steer.target_run);
-        rec.worker_len = copy_trunc(&rec.worker_buf, steer.worker_run);
+        rec.subagent_len = copy_trunc(&rec.subagent_buf, steer.subagent_run);
         rec.text_len = copy_trunc(&rec.text_buf, steer.text);
         self.steers[idx] = rec;
     }
@@ -474,7 +474,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
 
     // Subcase A: rework_max = 1 reworks once, still missing proof -> blocked missing_red_green.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         const owner = "yw_0000000000005001";
 
@@ -501,12 +501,12 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
         var r1 = try native.step(gpa, opts);
         defer r1.deinit(gpa);
         try testing.expect(r1 == .wait);
-        const worker_id = try gpa.dupe(u8, r1.wait.arg);
-        defer gpa.free(worker_id);
+        const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+        defer gpa.free(subagent_id);
 
-        // Cycle 0 passes work + checks, fails prove -> resumes same worker once.
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        // Cycle 0 passes work + checks, fails prove -> resumes same subagent once.
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .pass,
             .result = "fixed parser",
@@ -516,14 +516,14 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
         var r2 = try native.step(gpa, opts);
         defer r2.deinit(gpa);
         try testing.expect(r2 == .wait);
-        try testing.expectEqualStrings(worker_id, r2.wait.arg);
+        try testing.expectEqualStrings(subagent_id, r2.wait.arg);
         try testing.expectEqual(@as(u32, 1), host.start_calls);
         try testing.expectEqual(@as(u32, 1), host.resume_calls);
-        try testing.expectEqualStrings(worker_id, host.resumes[0].id());
+        try testing.expectEqualStrings(subagent_id, host.resumes[0].id());
 
         // Cycle 1 still lacks verified proof -> blocked missing_red_green, never ready.
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .pass,
             .result = "still no red/green",
@@ -553,7 +553,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
 
     // Subcase B: fix with check_red_green == null never ends ready.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         const owner = "yw_0000000000005002";
 
@@ -575,11 +575,11 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
 
         var r1 = try native.step(gpa, opts);
         defer r1.deinit(gpa);
-        const worker_id = try gpa.dupe(u8, r1.wait.arg);
-        defer gpa.free(worker_id);
+        const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+        defer gpa.free(subagent_id);
 
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .pass,
             .result = "claimed fixed",
@@ -602,7 +602,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
 }
 
 test "native workflow: lane verified fix non-risky diff skips review and ends ready" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005003";
@@ -630,11 +630,11 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
     try testing.expectEqual(@as(?strategy.Effort, .medium), host.started[0].effort);
     try testing.expect(host.started[0].worktree);
 
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
 
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "race fixed",
@@ -677,7 +677,7 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
 }
 
 test "native workflow: lane code allows explicit not_checked reason when no named tests exist" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005004";
@@ -699,11 +699,11 @@ test "native workflow: lane code allows explicit not_checked reason when no name
 
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
 
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "comments updated",
@@ -724,7 +724,7 @@ test "native workflow: lane code allows explicit not_checked reason when no name
 }
 
 test "native workflow: lane risky deleted test starts think reviewer and approves" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005005";
@@ -746,11 +746,11 @@ test "native workflow: lane risky deleted test starts think reviewer and approve
 
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
 
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "refactored tests",
@@ -772,7 +772,7 @@ test "native workflow: lane risky deleted test starts think reviewer and approve
 
     const reviewer_id = try gpa.dupe(u8, r2.wait.arg);
     defer gpa.free(reviewer_id);
-    try testing.expect(!std.mem.eql(u8, worker_id, reviewer_id));
+    try testing.expect(!std.mem.eql(u8, subagent_id, reviewer_id));
 
     host.set_child_status(reviewer_id, .{
         .id = reviewer_id,
@@ -797,7 +797,7 @@ test "native workflow: lane risky deleted test starts think reviewer and approve
 }
 
 test "native workflow: lane design always runs reviewer even on non-risky diff" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005006";
@@ -818,11 +818,11 @@ test "native workflow: lane design always runs reviewer even on non-risky diff" 
 
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
 
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "design written",
@@ -852,8 +852,8 @@ test "native workflow: lane design always runs reviewer even on non-risky diff" 
     try testing.expect(r3 == .done and r3.done == .passed);
 }
 
-test "native workflow: lane reviewer changes resumes same worker then re-checks and approves" {
-    var tdb = try workers_db.TestDb.init();
+test "native workflow: lane reviewer changes resumes same subagent then re-checks and approves" {
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005007";
@@ -878,15 +878,15 @@ test "native workflow: lane reviewer changes resumes same worker then re-checks 
         .callbacks = host.callbacks(),
     };
 
-    // Start worker.
+    // Start subagent.
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
 
-    // Worker finishes cycle 0 -> risky diff starts reviewer 1.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // Subagent finishes cycle 0 -> risky diff starts reviewer 1.
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "v1 credential fix",
@@ -899,7 +899,7 @@ test "native workflow: lane reviewer changes resumes same worker then re-checks 
     defer gpa.free(rev1_id);
     try testing.expectEqual(@as(u32, 2), host.start_calls);
 
-    // Reviewer 1 requests changes -> resumes THE SAME coding worker (rework 1).
+    // Reviewer 1 requests changes -> resumes THE SAME coding subagent (rework 1).
     host.set_child_status(rev1_id, .{
         .id = rev1_id,
         .state = .done,
@@ -910,17 +910,17 @@ test "native workflow: lane reviewer changes resumes same worker then re-checks 
     var r3 = try native.step(gpa, opts);
     defer r3.deinit(gpa);
     try testing.expect(r3 == .wait);
-    try testing.expectEqualStrings(worker_id, r3.wait.arg);
+    try testing.expectEqualStrings(subagent_id, r3.wait.arg);
     try testing.expectEqual(@as(u32, 1), host.resume_calls);
-    try testing.expectEqualStrings(worker_id, host.resumes[0].id());
+    try testing.expectEqualStrings(subagent_id, host.resumes[0].id());
     try testing.expect(
         std.mem.indexOf(u8, host.resumes[0].message(), "missing bounds check") != null,
     );
     try testing.expectEqual(@as(u32, 2), host.start_calls);
 
-    // Resumed worker finishes cycle 1 -> re-runs check, prove, classify, starts reviewer 2.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // Resumed subagent finishes cycle 1 -> re-runs check, prove, classify, starts reviewer 2.
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "v2 with bounds check",
@@ -961,7 +961,7 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
 
     // Subcase A: reviewer requests changes with rework_max = 0 -> blocked review_changes_requested.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         const owner = "yw_0000000000005008";
 
@@ -1022,7 +1022,7 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
 
     // Subcase B: reviewer crashes (state = .failed) -> blocked review_failed.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         const owner = "yw_0000000000005009";
 
@@ -1079,9 +1079,9 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
 test "native workflow: lane issues twice and check fail twice rework once then block" {
     const gpa = testing.allocator;
 
-    // Subcase A: worker reports `issues` twice -> 1 same-run resume, then rework_exhausted.
+    // Subcase A: subagent reports `issues` twice -> 1 same-run resume, then rework_exhausted.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         const owner = "yw_0000000000005010";
 
@@ -1099,11 +1099,11 @@ test "native workflow: lane issues twice and check fail twice rework once then b
 
         var r1 = try native.step(gpa, opts);
         defer r1.deinit(gpa);
-        const worker_id = try gpa.dupe(u8, r1.wait.arg);
-        defer gpa.free(worker_id);
+        const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+        defer gpa.free(subagent_id);
 
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .issues,
             .result = "unit test A failed",
@@ -1112,13 +1112,13 @@ test "native workflow: lane issues twice and check fail twice rework once then b
         var r2 = try native.step(gpa, opts);
         defer r2.deinit(gpa);
         try testing.expect(r2 == .wait);
-        try testing.expectEqualStrings(worker_id, r2.wait.arg);
+        try testing.expectEqualStrings(subagent_id, r2.wait.arg);
         try testing.expectEqual(@as(u32, 1), host.start_calls);
         try testing.expectEqual(@as(u32, 1), host.resume_calls);
-        try testing.expectEqualStrings(worker_id, host.resumes[0].id());
+        try testing.expectEqualStrings(subagent_id, host.resumes[0].id());
 
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .issues,
             .result = "unit test A still fails",
@@ -1142,7 +1142,7 @@ test "native workflow: lane issues twice and check fail twice rework once then b
 
     // Subcase B: check fails twice -> 1 same-run resume with output, then blocked check_failed.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         const owner = "yw_0000000000005011";
 
@@ -1167,11 +1167,11 @@ test "native workflow: lane issues twice and check fail twice rework once then b
 
         var r1 = try native.step(gpa, opts);
         defer r1.deinit(gpa);
-        const worker_id = try gpa.dupe(u8, r1.wait.arg);
-        defer gpa.free(worker_id);
+        const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+        defer gpa.free(subagent_id);
 
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .pass,
             .result = "done attempt 1",
@@ -1181,12 +1181,12 @@ test "native workflow: lane issues twice and check fail twice rework once then b
         var r2 = try native.step(gpa, opts);
         defer r2.deinit(gpa);
         try testing.expect(r2 == .wait);
-        try testing.expectEqualStrings(worker_id, r2.wait.arg);
+        try testing.expectEqualStrings(subagent_id, r2.wait.arg);
         try testing.expectEqual(@as(u32, 1), host.resume_calls);
         try testing.expect(std.mem.indexOf(u8, host.resumes[0].message(), "compile error") != null);
 
-        host.set_child_status(worker_id, .{
-            .id = worker_id,
+        host.set_child_status(subagent_id, .{
+            .id = subagent_id,
             .state = .done,
             .status = .pass,
             .result = "done attempt 2",
@@ -1235,7 +1235,7 @@ test "native workflow: lane issues twice and check fail twice rework once then b
         },
     };
     for (cases) |tc| {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: LaneHost = .{
             .tree_state = tc.tree,
@@ -1276,7 +1276,7 @@ test "native workflow: lane issues twice and check fail twice rework once then b
 }
 
 test "native workflow: lane drift level 1, level 2, and turn budget send once" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005015";
@@ -1299,17 +1299,17 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
         .callbacks = host.callbacks(),
     };
 
-    // Replay 1: worker running cleanly (no drift, turn 5/25) -> 0 steers.
+    // Replay 1: subagent running cleanly (no drift, turn 5/25) -> 0 steers.
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
     try testing.expect(r1 == .wait);
     try testing.expectEqual(@as(u32, 0), host.steer_calls);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
 
-    // Replay 2: drift level 1 -> sends 1 steer mail to worker.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // Replay 2: drift level 1 -> sends 1 steer mail to subagent.
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .running,
         .branch = "feat/lane-s5",
         .drift = .reread,
@@ -1321,9 +1321,9 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     defer r2.deinit(gpa);
     try testing.expect(r2 == .wait);
     try testing.expectEqual(@as(u32, 1), host.steer_calls);
-    try testing.expectEqual(native.SteerRecipient.worker, host.steers[0].recipient);
+    try testing.expectEqual(native.SteerRecipient.subagent, host.steers[0].recipient);
     try testing.expectEqual(native.SteerKind.drift_level_1, host.steers[0].kind);
-    try testing.expectEqualStrings(worker_id, host.steers[0].target_run());
+    try testing.expectEqualStrings(subagent_id, host.steers[0].target_run());
 
     // Replay 3: same drift level 1 -> NOT sent again!
     var r3 = try native.step(gpa, opts);
@@ -1331,9 +1331,9 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     try testing.expect(r3 == .wait);
     try testing.expectEqual(@as(u32, 1), host.steer_calls);
 
-    // Replay 4: turn budget reaches 20/25 (80%) -> sends 1 wrap-up steer mail to worker.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // Replay 4: turn budget reaches 20/25 (80%) -> sends 1 wrap-up steer mail to subagent.
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .running,
         .branch = "feat/lane-s5",
         .drift = .reread,
@@ -1344,13 +1344,13 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     defer r4.deinit(gpa);
     try testing.expect(r4 == .wait);
     try testing.expectEqual(@as(u32, 2), host.steer_calls);
-    try testing.expectEqual(native.SteerRecipient.worker, host.steers[1].recipient);
+    try testing.expectEqual(native.SteerRecipient.subagent, host.steers[1].recipient);
     try testing.expectEqual(native.SteerKind.turn_budget, host.steers[1].kind);
-    try testing.expectEqualStrings(worker_id, host.steers[1].target_run());
+    try testing.expectEqualStrings(subagent_id, host.steers[1].target_run());
 
     // Replay 5: turn count 22/25 -> turn budget steer NOT repeated!
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .running,
         .branch = "feat/lane-s5",
         .drift = .reread,
@@ -1363,8 +1363,8 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     try testing.expectEqual(@as(u32, 2), host.steer_calls);
 
     // Replay 6: drift escalates to level 2 -> sends 1 parent notice!
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .running,
         .branch = "feat/lane-s5",
         .drift = .off_brief,
@@ -1379,7 +1379,7 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     try testing.expectEqual(native.SteerRecipient.parent, host.steers[2].recipient);
     try testing.expectEqual(native.SteerKind.drift_level_2, host.steers[2].kind);
     try testing.expectEqualStrings(parent_id, host.steers[2].target_run());
-    try testing.expectEqualStrings(worker_id, host.steers[2].worker_run());
+    try testing.expectEqualStrings(subagent_id, host.steers[2].subagent_run());
 
     // Replay 7: drift level 2 repeated -> parent notice NOT sent again!
     var r7 = try native.step(gpa, opts);
@@ -1387,9 +1387,10 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     try testing.expect(r7 == .wait);
     try testing.expectEqual(@as(u32, 3), host.steer_calls);
 
-    // Replay 8: worker finishes pass -> advances cleanly past all 3 steer rows without divergence!
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // Replay 8: subagent finishes pass -> advances cleanly past all 3 steer rows without
+    // divergence!
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "bug fixed after steer",
@@ -1420,7 +1421,7 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
 }
 
 test "native workflow: lane work and review support S4 route fallback on quota" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005016";
@@ -1519,7 +1520,7 @@ test "native workflow: lane work and review support S4 route fallback on quota" 
 }
 
 test "native workflow: lane crash recovery at every checkpoint converges cleanly" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000005017";
@@ -1553,21 +1554,21 @@ test "native workflow: lane crash recovery at every checkpoint converges cleanly
     // 1. Start work, then simulate crash between start_child and journal_child.
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
     try testing.expectEqual(@as(u32, 1), host.start_calls);
 
     try tdb.db.exec("UPDATE workflow_step SET child = '' WHERE n = 1");
     var r1_rec = try native.step(gpa, opts);
     defer r1_rec.deinit(gpa);
     try testing.expect(r1_rec == .wait);
-    try testing.expectEqualStrings(worker_id, r1_rec.wait.arg);
+    try testing.expectEqualStrings(subagent_id, r1_rec.wait.arg);
     // Must NOT call start_child a second time after crash recovery!
     try testing.expectEqual(@as(u32, 1), host.start_calls);
 
     // 2. Trigger drift level 1 steer; later replays must not re-send it.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .running,
         .branch = "feat/lane-s5",
         .drift = .idle,
@@ -1577,9 +1578,9 @@ test "native workflow: lane crash recovery at every checkpoint converges cleanly
     defer r_steer.deinit(gpa);
     try testing.expectEqual(@as(u32, 1), host.steer_calls);
 
-    // 3. Complete worker cycle 0 -> check fails -> rework resumes SAME worker.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // 3. Complete subagent cycle 0 -> check fails -> rework resumes SAME subagent.
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "v1",
@@ -1589,7 +1590,7 @@ test "native workflow: lane crash recovery at every checkpoint converges cleanly
     var r_rework = try native.step(gpa, opts);
     defer r_rework.deinit(gpa);
     try testing.expect(r_rework == .wait);
-    try testing.expectEqualStrings(worker_id, r_rework.wait.arg);
+    try testing.expectEqualStrings(subagent_id, r_rework.wait.arg);
     try testing.expectEqual(@as(u32, 1), host.check_calls);
     try testing.expectEqual(@as(u32, 1), host.resume_calls);
 
@@ -1598,16 +1599,16 @@ test "native workflow: lane crash recovery at every checkpoint converges cleanly
     var r_rework_rec = try native.step(gpa, opts);
     defer r_rework_rec.deinit(gpa);
     try testing.expect(r_rework_rec == .wait);
-    try testing.expectEqualStrings(worker_id, r_rework_rec.wait.arg);
-    // Must NOT call resume_child a second time while worker is already live!
+    try testing.expectEqualStrings(subagent_id, r_rework_rec.wait.arg);
+    // Must NOT call resume_child a second time while subagent is already live!
     try testing.expectEqual(@as(u32, 1), host.resume_calls);
     // Must NOT re-run cycle 0 check or drift steer!
     try testing.expectEqual(@as(u32, 1), host.check_calls);
     try testing.expectEqual(@as(u32, 1), host.steer_calls);
 
-    // 4. Reworked worker passes -> cycle 1 check/prove/classify pass -> starts review.
-    host.set_child_status(worker_id, .{
-        .id = worker_id,
+    // 4. Reworked subagent passes -> cycle 1 check/prove/classify pass -> starts review.
+    host.set_child_status(subagent_id, .{
+        .id = subagent_id,
         .state = .done,
         .status = .pass,
         .result = "v2 fixed",

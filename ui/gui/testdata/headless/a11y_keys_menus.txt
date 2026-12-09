@@ -42,7 +42,7 @@ key end up up up up enter
 expect-clip "=aab"
 # Wait for the second copy menu to close, as for the first above, before typing.
 wait-gone "Copy session id"
-# the session part's menu: Main, then its workers; End Enter opens the worker
+# the session part's menu: Main, then its subagents; End Enter opens the subagent
 type "go"
 key enter
 agent-expect prompt
@@ -53,10 +53,10 @@ agent {"type": "tool_execution_start", "toolCallId": "d1", "toolName": "acp_dele
 agent {"type": "tool_execution_end", "toolCallId": "d1", "toolName": "acp_delegate", "result": {"content": [{"type": "text", "text": "started"}], "details": {"kind": "delegate", "runId": "del_a11y_1", "agent": "reviewer", "task": "Review the parser", "status": "running"}}, "isError": false}
 wait "Main" 3000
 click "Main"
-wait "=Unnamed worker"
+wait "=Unnamed subagent"
 key end enter
 wait "Back to main" 3000
-expect "Unnamed worker"
+expect "Unnamed subagent"
 expect "Running"
 expect "Diff"
 quit

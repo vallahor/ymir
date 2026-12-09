@@ -1,4 +1,4 @@
-//! The sidebar and the worker tabs against a real host whose project.db holds many ended runs:
+//! The sidebar and the subagent tabs against a real host whose project.db holds many ended runs:
 //! only the live runs of the session show, with no fixed cut of the run history.
 
 const std = @import("std");
@@ -16,7 +16,7 @@ const ENDED_RUNS = 1000;
 const LIVE_RUNS = 3;
 
 // no reference test: user decision 2026-12-04 (the sidebar and the tabs list the live runs only).
-test "live workers: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 worker tabs" {
+test "live subagents: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 subagent tabs" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -28,7 +28,7 @@ test "live workers: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 wo
     defer memory.deinit();
     const arena = memory.allocator();
     var client: ymir_client.Client = try .init(gpa, io, .{
-        .name = "live-workers-test",
+        .name = "live-subagents-test",
         .timeout_ms = ymir_client.fixture.TIMEOUT_MS,
     });
     defer client.deinit();
@@ -52,10 +52,10 @@ test "live workers: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 wo
 
     try put_runs(fixture.project(), session);
     try link.open(&app, &client, arena, session);
-    try testing.expectEqual(LIVE_RUNS, app.worker_count());
+    try testing.expectEqual(LIVE_RUNS, app.subagent_count());
     _ = try t.settle(ctx, &app);
 
-    // Sidebar: one worker row per live run, drawn.
+    // Sidebar: one subagent row per live run, drawn.
     var rows: u32 = 0;
     for (app.side.lines()) |item| switch (item.line) {
         .child => rows += 1,
@@ -69,13 +69,13 @@ test "live workers: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 wo
         try testing.expectEqual(index < LIVE_RUNS, ctx.find_tag(tag) != null);
     }
 
-    // Worker tabs: each listed worker opens and keeps its tab.
-    for (0..app.worker_count()) |index| {
-        app.open_worker(@intCast(index));
-        const tab = app.active_worker_tab() orelse return error.TabMissing;
-        app.toggle_worker_tab_pin(tab);
+    // Subagent tabs: each listed subagent opens and keeps its tab.
+    for (0..app.subagent_count()) |index| {
+        app.open_subagent(@intCast(index));
+        const tab = app.active_subagent_tab() orelse return error.TabMissing;
+        app.toggle_subagent_tab_pin(tab);
     }
-    try testing.expectEqual(LIVE_RUNS, app.worker_tab_count());
+    try testing.expectEqual(LIVE_RUNS, app.subagent_tab_count());
 }
 
 /// Writes `ENDED_RUNS` ended runs and `LIVE_RUNS` running ones of `session` into the host's
@@ -92,8 +92,8 @@ fn put_runs(project: []const u8, session: []const u8) !void {
     var db = try state_db.open(.project, path, .read_write, &refusal);
     defer db.close();
     var statement = try db.prepare(
-        \\INSERT INTO run (id, parent, state, created, ended, data, session, supervisor)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+        \\INSERT INTO run (id, parent, state, created, ended, data, session)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
     );
     defer statement.finalize();
     var parent_buffer: [64]u8 = undefined;

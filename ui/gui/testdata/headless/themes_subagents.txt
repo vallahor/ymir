@@ -1,0 +1,27 @@
+# Orchestrator and subagent states use the selected UI palette through the normal Settings path.
+size 1400 1000
+wait "subagent: Waiting" 8000
+expect "<Diamond>"
+expect "<Square>"
+shot build/headless-shots/themes-subagents-amp.png 0 30 1390 900 scale 0.75
+click "<Oct_Gear>"
+click "=Appearance"
+wait "=Interface theme"
+click "=Server theme"
+wait "=Targino"
+click "=Targino"
+click "<Oct_Gear>"
+wait "subagent: Waiting"
+expect "<Diamond>"
+expect "<Square>"
+expect "Running"
+expect "=Done"
+shot build/headless-shots/themes-subagents-targino.png 0 30 1390 900 scale 0.75
+wait "subagent: Waiting" 5000
+click "subagent: Waiting"
+wait "Back to main"
+shot build/headless-shots/themes-subagent-detail-targino.png 260 30 1130 900 scale 0.75
+size 800 900
+expect "Back to main"
+shot build/headless-shots/themes-subagent-detail-narrow.png 0 30 790 840 scale 0.75
+quit

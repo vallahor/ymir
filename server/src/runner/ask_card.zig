@@ -65,7 +65,7 @@ pub const TIMED_OUT = "The user did not answer within 24 h; the card closed. Go 
     "you can, or say what you need.";
 pub const BUSY = "ask_user: another question card is open; wait for its answer.";
 pub const NO_CARD =
-    "ask_user: this run has no user card; a worker asks its parent: msg{call=true, text=...}";
+    "ask_user: this run has no user card; a subagent asks its parent: msg{call=true, text=...}";
 pub const DELEGATED = "(left to you: choose, and say what you chose and why)";
 
 pub const State = enum {
@@ -294,19 +294,19 @@ const DENIED_MAX = 64;
 const DENIED_BEFORE = "the user denied access to it earlier in this session";
 const DENIED = "the user denied access to it";
 const NOT_SAVED = "the grant could not be saved";
-const WORKER_NOTE = "a worker cannot allow it: ask your supervisor (msg); its own call on " ++
+const SUBAGENT_NOTE = "a subagent cannot allow it: ask your orchestrator (msg); its own call on " ++
     "the path asks the user, and an Allow for this project reaches you";
 
 /// The grant on deny of a hidden path that a sandbox-refused bash command's output names: the
 /// user's select card (GRANT_OPTIONS), whose answer the runner writes to the session's or the
 /// project's `secret_grants`, in force before it answers: the next shell does not hide the
 /// path, and a revoke there hides it again. A Deny holds for the session (no second card). A
-/// worker gets no card: it asks its supervisor.
+/// subagent gets no card: it asks its orchestrator.
 /// Must not move while the harness holds its `hook`.
 pub const GrantCard = struct {
     gpa: Allocator,
     io: std.Io,
-    /// Null: a worker; it gets WORKER_NOTE and no card.
+    /// Null: a subagent; it gets SUBAGENT_NOTE and no card.
     card: ?*Card,
     wait_ms_max: i64 = WAIT_MS_MAX,
     mutex: std.Io.Mutex = .init,
@@ -385,7 +385,7 @@ pub const GrantCard = struct {
         stop: *const std.atomic.Value(bool),
     ) Allocator.Error!?[]const u8 {
         if (grant.was_denied(path)) return DENIED_BEFORE;
-        const card = grant.card orelse return WORKER_NOTE;
+        const card = grant.card orelse return SUBAGENT_NOTE;
         const shown = what[0..@min(what.len, GRANT_COMMAND_BYTES_MAX)];
         const title = try arena.print(
             "Allow access to a hidden path?\n\n{s}\n\n{s}: {s}\n\nThe sandbox hides it: " ++
@@ -636,7 +636,7 @@ fn bool_of(value: ?std.json.Value) bool {
     return given == .bool and given.bool;
 }
 
-/// Where ask_user{} runs: the card (null: a run with no user, as a worker), the answer log and
+/// Where ask_user{} runs: the card (null: a run with no user, as a subagent), the answer log and
 /// who asks.
 pub const Place = struct {
     card: ?*Card,
@@ -914,7 +914,7 @@ test "ask card: the answer text names the picks, the typed text, a number, an or
         \\{"question":"Which database?","options":[{"label":"SQLite","recommended":true},{"label":"Postgres"}]},
         \\{"question":"Which ones?","multi":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]},
         \\{"question":"Name?","kind":"text"},
-        \\{"question":"How many?","kind":"number","unit":"workers"},
+        \\{"question":"How many?","kind":"number","unit":"subagents"},
         \\{"question":"Rate?","kind":"number"},
         \\{"question":"Order?","kind":"rank","options":[{"label":"X"},{"label":"Y"}]},
         \\{"question":"Skipped?","options":[{"label":"A"}]},
@@ -942,7 +942,7 @@ test "ask card: the answer text names the picks, the typed text, a number, an or
         \\Q: Name?
         \\A: ymir
         \\Q: How many?
-        \\A: 3 workers
+        \\A: 3 subagents
         \\Q: Rate?
         \\A: 2.50
         \\Q: Order?
@@ -1170,9 +1170,9 @@ test "ask card: a second card while one is open, a run with no card and bad ques
         try testing.expectEqualStrings(case.text, result.text);
     }
     place.card = null;
-    const worker = try ask_user(arena, place, DATABASE_ARGS, &stop);
-    try testing.expect(worker.failed);
-    try testing.expectEqualStrings(NO_CARD, worker.text);
+    const subagent = try ask_user(arena, place, DATABASE_ARGS, &stop);
+    try testing.expect(subagent.failed);
+    try testing.expectEqualStrings(NO_CARD, subagent.text);
 }
 
 test "ask card: a question that names an answered backlog item gets its answer and no card" {
@@ -1241,14 +1241,14 @@ test "ask card: a question that names an answered backlog item gets its answer a
     other.backlog = .{ .db = planner_db, .project = "p2" };
     try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, other, args, &stop)).text);
 }
-test "secret_grant_scopes: a worker gets no card and the note to ask its supervisor" {
+test "secret_grant_scopes: a subagent gets no card and the note to ask its orchestrator" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var grant: GrantCard = .{ .gpa = testing.allocator, .io = testing.io, .card = null };
     defer grant.deinit();
-    const note = "a worker cannot allow it: ask your supervisor (msg); its own call on the path " ++
-        "asks the user, and an Allow for this project reaches you";
+    const note = "a subagent cannot allow it: ask your orchestrator (msg); its own call on " ++
+        "the path asks the user, and an Allow for this project reaches you";
     const seam = grant.seam();
     for (0..2) |_| {
         const offered = try seam.offer_fn(seam.context, arena, "/h/.w", "read", "/h/.w");
@@ -1260,6 +1260,6 @@ test "secret_grant_scopes: a worker gets no card and the note to ask its supervi
         "ymir: /h/.w is hidden by the sandbox (only its owner can read it); " ++ note ++ ".\n",
         try grant.line(arena, "/h/.w", "cat /h/.w", &stop),
     );
-    // No denial is kept: the user may still allow the path through the supervisor.
+    // No denial is kept: the user may still allow the path through the orchestrator.
     try testing.expectEqual(0, grant.denied.items.len);
 }

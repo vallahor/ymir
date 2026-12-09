@@ -4,7 +4,7 @@
 //! parse holds every call node, so the list comes from the parse that runs the script. A deny
 //! refuses the whole script: no half-done effects, and
 //! the text names every refused call and each distinct rule once, so one rewrite fixes them
-//! all. An ask does not refuse, in a worker too: the call asks when it runs. A hard lock on
+//! all. An ask does not refuse, in a subagent too: the call asks when it runs. A hard lock on
 //! a write or an edit refuses that call when it runs. A computed
 //! argument is checked when its call runs; the per-call check stays as the backstop.
 
@@ -340,7 +340,7 @@ pub const Prerun = struct {
 /// The session's guide lines: the first refusal by a rule adds one (`section.Guide`).
 pub const Guided = struct {
     guide: *section.Guide,
-    worker: bool,
+    subagent: bool,
     on: bool,
 };
 
@@ -376,7 +376,7 @@ pub fn prerun(
         // The same entry as the per-call gate: the inline-code refusal comes first.
         var outcome =
             try check_module.check_call(arena, io, policy, call, session, resolver, grants);
-        // An ask, a worker's too, waits for its answer when the call runs.
+        // An ask, a subagent's too, waits for its answer when the call runs.
         if (outcome.verdict.decision != .deny) continue;
         if (locked_at_run(literal, outcome.verdict)) {
             // The hard lock refuses the call when it runs. A policy layer's deny refuses the
@@ -428,12 +428,12 @@ fn locked_at_run(literal: LiteralCall, verdict: check_module.Verdict) bool {
     }
 }
 
-/// A deny by a policy layer (a settings layer or the worker chain): not a floor rule, the
+/// A deny by a policy layer (a settings layer or the subagent chain): not a floor rule, the
 /// mode or the role.
 fn layer_denies(verdict: check_module.Verdict) bool {
     if (verdict.decision != .deny) return false;
     return switch (verdict.layer) {
-        .global, .project_shared, .project_local, .session, .worker_chain => true,
+        .global, .project_shared, .project_local, .session, .subagent_chain => true,
         .floor, .role, .mode, .inline_code => false,
     };
 }
@@ -492,7 +492,7 @@ fn name_call(
     const session_guide = guided orelse return;
     // A hard lock and a mode keep their own text, as in the per-call gate.
     if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) return;
-    const line = session_guide.guide.line(key, session_guide.worker, session_guide.on) orelse
+    const line = session_guide.guide.line(key, session_guide.subagent, session_guide.on) orelse
         return;
     try rules.append(arena, '\n');
     try rules.appendSlice(arena, line);
@@ -633,20 +633,20 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     // One rule, named once.
     const first = std.mem.find(u8, main.text, "docs are generated").?;
     try testing.expect(std.mem.find(u8, main.text[first + 1 ..], "docs are generated") == null);
-    // A worker's ask waits for its answer when the call runs: no pre-run refusal.
-    const worker = try prerun(
+    // A subagent's ask waits for its answer when the call runs: no pre-run refusal.
+    const subagent = try prerun(
         arena.allocator(),
         testing.io,
         &policy,
         calls,
-        .worker,
+        .subagent,
         .{},
         .{},
         .{},
         "c1",
         null,
     );
-    try testing.expectEqual(@as(usize, 2), worker.refused.len);
+    try testing.expectEqual(@as(usize, 2), subagent.refused.len);
     // No deny: the script runs.
     var open = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p" });
     defer open.deinit();
@@ -890,14 +890,14 @@ test "policy_prerun: subagent.code and agent.summarize refuse before earlier wri
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     var policy = try Policy.load(
         testing.allocator,
-        &.{"{\"rules\":[{\"deny\":\"spawn worker *\"},{\"deny\":\"spawn reviewer *\"}]}"},
+        &.{"{\"rules\":[{\"deny\":\"spawn subagent *\"},{\"deny\":\"spawn reviewer *\"}]}"},
         .{ .workspace = "/p" },
     );
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 2), result.refused.len);
-    try testing.expect(std.mem.find(u8, result.text, "deny spawn worker *") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn subagent *") != null);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn reviewer *") != null);
 }
 
@@ -919,14 +919,14 @@ test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier w
     try testing.expectEqual(@as(usize, 3), calls.len);
     var policy = try Policy.load(
         testing.allocator,
-        &.{"{\"rules\":[{\"deny\":\"spawn supervisor *\"},{\"deny\":\"spawn consultant *\"}]}"},
+        &.{"{\"rules\":[{\"deny\":\"spawn orchestrator *\"},{\"deny\":\"spawn consultant *\"}]}"},
         .{ .workspace = "/p" },
     );
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 2), result.refused.len);
-    try testing.expect(std.mem.find(u8, result.text, "deny spawn supervisor *") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn orchestrator *") != null);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn consultant *") != null);
 }
 

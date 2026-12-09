@@ -32,7 +32,8 @@ pub fn codepoint(icon: Icon) u21 {
         .arrow_up => 0xe04a,
         .arrow_down => 0xe042,
         .play => 0xe13c,
-        .circle => 0xe076,
+        // Geist geometric hierarchy icon (tools/icon_glyphs.zig).
+        .circle => 0xe909,
         .circle_dot => 0xe345,
         .circle_x => 0xe084,
         .eye => 0xe0ba,
@@ -49,9 +50,10 @@ pub fn codepoint(icon: Icon) u21 {
         .oct_pin => 0xf108,
         .oct_search => 0xf103,
         .paperclip => 0xe12d,
-        .pyramid => 0xe52c,
-        .diamond => 0xe2d2,
-        .square => 0xe167,
+        // Geist geometric hierarchy icons (tools/icon_glyphs.zig).
+        .pyramid => 0xe906,
+        .diamond => 0xe907,
+        .square => 0xe908,
         .square_pen => 0xe172,
         .terminal => 0xe181,
         .settings => 0xe154,
@@ -99,13 +101,15 @@ pub fn codepoint(icon: Icon) u21 {
         .image => 0xe0f6,
         // reference: src/ui/icons.odin:215 (brain)
         .brain => 0xe3c6,
-        // Not in the Lucide font: tools/lucide_glyphs.zig adds it at this private codepoint.
-        .triangle => 0xe902,
+        // Geist geometric hierarchy icon (tools/icon_glyphs.zig).
+        .triangle => 0xe90a,
         // reference: src/ui/icons.odin:151 (at-sign)
         .at_sign => 0xe04e,
-        // Not in the Lucide font: tools/lucide_glyphs.zig adds it at this private codepoint.
+        // Not in the Lucide font: tools/icon_glyphs.zig adds it at this private codepoint.
         .dot => 0xe903,
-        // Not in the Lucide font: tools/lucide_glyphs.zig adds it at this private codepoint.
+        // Not in the Lucide font: tools/icon_glyphs.zig adds it at this private codepoint.
         .chart_no_axes_column => 0xe904,
+        // Geist geometric hierarchy icon (tools/icon_glyphs.zig).
+        .layers_2 => 0xe905,
     };
 }

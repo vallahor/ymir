@@ -593,13 +593,13 @@ test "checks report: the undeclared name of an error, per checker's wording" {
         .{ "Undefined name `os`", "os" },
         .{ "name 'spam' is not defined", "spam" },
         .{ "use of undeclared identifier 'q'", "q" },
-        .{ "'Run_State' is not declared by 'worker_host'", "Run_State" },
+        .{ "'Run_State' is not declared by 'subagent_host'", "Run_State" },
         .{ "Cannot assign to 'x'", "" },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case[1], undeclared_name(case[0]));
     try std.testing.expectEqualStrings(
-        "worker_host",
-        undeclared_owner("'Run_State' is not declared by 'worker_host'"),
+        "subagent_host",
+        undeclared_owner("'Run_State' is not declared by 'subagent_host'"),
     );
     try std.testing.expectEqualStrings("", undeclared_owner("Undeclared name: helpr"));
 }

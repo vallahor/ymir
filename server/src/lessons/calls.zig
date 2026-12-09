@@ -1,6 +1,6 @@
 //! The answers of the codemode helpers search{}, lessons{} and lesson{}: their arguments as
 //! JSON in, a text and its details (JSON) out. The runner's coordination serves them over the
-//! project's project.db, so a worker and its session see the same lessons and index.
+//! project's project.db, so a subagent and its session see the same lessons and index.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -109,7 +109,7 @@ fn limit_of(args: ObjectMap, default: u32, max: u32) u32 {
 // ---- search{} -----------------------------------------------------------------------------
 
 /// search{query, in?, limit?}: the best hits of the project's index over its lessons, plan
-/// entries and worker reports; each asked source is brought level first. Details:
+/// entries and subagent reports; each asked source is brought level first. Details:
 /// {items=[{source, path, line, title, snippet, score}], text}.
 pub fn search_answer(arena: Allocator, place: Place, args_json: []const u8) Allocator.Error!Answer {
     const args = try object_of(
@@ -472,7 +472,7 @@ test "reference search: lesson index through the caller" {
     if (init.term != .exited or init.term.exited != 0) return error.SkipZigTest;
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/docs/lessons/folds.md",
-        .data = "# Fold brief\nA worker keeps its task across a fold.\n",
+        .data = "# Fold brief\nA subagent keeps its task across a fold.\n",
     });
     try tmp.dir.createDirPath(io, "state");
     const state = try tmp.dir.realPathFileAlloc(io, "state", arena);

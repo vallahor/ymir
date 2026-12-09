@@ -7,7 +7,7 @@
 //! - Other versions are refused for writing before any write, with a message naming both versions.
 //! - A read-only open reads a file at any version and writes nothing; `Refusal.newer` says
 //!   when a newer ymir wrote it.
-//! - Files without a version (consent databases, a worker run's session.db) get each missing
+//! - Files without a version (consent databases, a subagent run's session.db) get each missing
 //!   table on open; a table that exists with another definition is refused.
 //! - Read-write connections use WAL and synchronous NORMAL; read-only opens create nothing.
 

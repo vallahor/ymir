@@ -48,7 +48,7 @@ pub const Card = struct {
 pub const Error = Allocator.Error || error{TooManyNodes};
 
 /// The turn that has not ended; "" when none runs. `live`: the session runs, though its
-/// timeline may name no turn (a worker run read from its run folder): its last turn runs.
+/// timeline may name no turn (a subagent run read from its run folder): its last turn runs.
 pub fn running_turn(timeline: *const Timeline, live: bool) []const u8 {
     if (timeline.turn.len > 0) {
         return if (timeline.busy()) timeline.text(timeline.turn) else "";

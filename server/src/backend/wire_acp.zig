@@ -865,7 +865,7 @@ fn decode_error_response(
         return;
     }
 
-    // agy lost the conversation (another app's session, or a worker that ended): open a new
+    // agy lost the conversation (another app's session, or a subagent that ended): open a new
     // one, so the next prompt does not fail on the same id again.
     if (code == RESOURCE_NOT_FOUND_CODE) switch (kind) {
         .initialize, .authenticate, .session_new => {},

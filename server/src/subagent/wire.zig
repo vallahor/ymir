@@ -1,4 +1,4 @@
-//! The stdout lines of a worker runner (`ymir-server --run --worker`). After each model call
+//! The stdout lines of a subagent runner (`ymir-server --run --subagent`). After each model call
 //! it writes a usage line, which the host reads while the turn runs:
 //! `{"type":"usage","usage":USAGE}`. When its turn ends it writes the end line, which the host
 //! reads after the process exits:
@@ -60,7 +60,7 @@ pub const TOOL_CALL_BYTES_MAX = 120;
 pub const TOOL_SNAPSHOT_BYTES_MAX =
     6 * (TOOL_NAME_BYTES_MAX + TOOL_TAIL_BYTES_MAX + TOOL_CALL_BYTES_MAX) + 128;
 
-/// A worker's last tool still in flight. An empty name clears a previous snapshot.
+/// A subagent's last tool still in flight. An empty name clears a previous snapshot.
 /// `call`: the short form of the call; `bytes`: the output bytes of the call so far (0:
 /// unknown); `wait`: what the call says it waits for.
 pub const Tool = struct {
@@ -161,7 +161,7 @@ pub const Wait = struct {
     /// The kinds a wait tool gives; the others (none, paused, limit) are the host's own.
     fn valid(wait: Wait) bool {
         return switch (wait.kind) {
-            .message, .reply, .worker, .children, .timer => true,
+            .message, .reply, .subagent, .children, .timer => true,
             .typed => wait.until_ms > 0 and wait.arg.len > 0,
             .none, .paused, .limit => false,
         };
@@ -368,7 +368,7 @@ pub fn find_failed(arena: std.mem.Allocator, output: []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
-test "workers wire: the end line goes out and comes back; other lines are skipped" {
+test "subagents wire: the end line goes out and comes back; other lines are skipped" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try buffer.writer.writeAll("noise\n{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"param" ++
@@ -394,7 +394,7 @@ test "workers wire: the end line goes out and comes back; other lines are skippe
     ) == null);
 }
 
-test "workers wire: a failed end carries a typed end_cause" {
+test "subagents wire: a failed end carries a typed end_cause" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try write_end(&buffer.writer, .{
@@ -410,16 +410,16 @@ test "workers wire: a failed end carries a typed end_cause" {
     try testing.expectEqual(run_module.EndCause.step_limit, end.cause());
 }
 
-test "workers wire: a wait end carries its kind, argument and time limit" {
+test "subagents wire: a wait end carries its kind, argument and time limit" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try write_end(&buffer.writer, .{
         .status = .wait,
         .text = "",
-        .wait = .{ .kind = .worker, .arg = "yw_\"c\"", .until_ms = 1_700_000_060_000 },
+        .wait = .{ .kind = .subagent, .arg = "yw_\"c\"", .until_ms = 1_700_000_060_000 },
     });
     try testing.expectEqualStrings("{\"type\":\"end\",\"status\":\"wait\",\"text\":\"\"," ++
-        "\"wait\":{\"kind\":\"worker\",\"arg\":\"yw_\\\"c\\\"\",\"until_ms\":1700000060000}," ++
+        "\"wait\":{\"kind\":\"subagent\",\"arg\":\"yw_\\\"c\\\"\",\"until_ms\":1700000060000}," ++
         "\"usage\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0," ++
         "\"calls\":0}}\n", buffer.written());
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -427,7 +427,7 @@ test "workers wire: a wait end carries its kind, argument and time limit" {
     const end = find_end(arena.allocator(), buffer.written()) orelse return error.MissingEnd;
     try testing.expectEqual(Status.wait, end.status);
     const wait = end.wait orelse return error.MissingWait;
-    try testing.expectEqual(run_module.WaitKind.worker, wait.kind);
+    try testing.expectEqual(run_module.WaitKind.subagent, wait.kind);
     try testing.expectEqualStrings("yw_\"c\"", wait.arg);
     try testing.expectEqual(@as(i64, 1_700_000_060_000), wait.until_ms);
     // A wait end without its wait, with a kind the host owns, or a wait on another end: no end.
@@ -443,7 +443,7 @@ test "workers wire: a wait end carries its kind, argument and time limit" {
 }
 
 // no reference test: git grep -inE 'active_tool|tool snapshot' a0301b53d -- '*_test.odin'
-test "workers wire: only the last complete tool snapshot stays for the exit" {
+test "subagents wire: only the last complete tool snapshot stays for the exit" {
     const Sink = struct {
         fn call(_: *@This(), _: run_module.Usage) void {}
         snapshots: u32 = 0,
@@ -484,8 +484,8 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
     try testing.expectEqual(3, sink.running);
 }
 
-// no reference test: git grep -inE 'take_usage\(' a0301b53d -- 'src/worker_host/*test.odin'
-test "workers wire: usage and drift lines go to the sink in order; other lines and a partial line stay" {
+// no reference test: git grep -inE 'take_usage\(' a0301b53d -- 'src/subagent_host/*test.odin'
+test "subagents wire: usage and drift lines go to sink in order; other/partial lines stay" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try write_usage(&buffer.writer, .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 });
@@ -546,8 +546,8 @@ test "workers wire: usage and drift lines go to the sink in order; other lines a
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers wire: a tool snapshot carries the call, its output bytes and its wait" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents wire: a tool snapshot carries the call, its output bytes and its wait" {
     const Sink = struct {
         calls: [16]u8 = undefined,
         calls_len: usize = 0,
@@ -580,8 +580,8 @@ test "workers wire: a tool snapshot carries the call, its output bytes and its w
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers wire: a command that prints a build slot wait line waits for a build slot" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents wire: a command that prints a build slot wait line waits for a build slot" {
     try testing.expectEqual(run_module.LongWait.slot, output_wait("ymir-wait: build slot\n"));
     try testing.expectEqual(
         run_module.LongWait.slot,
@@ -601,8 +601,8 @@ test "workers wire: a command that prints a build slot wait line waits for a bui
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers wire: a command that prints a disk wait line waits for disk" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents wire: a command that prints a disk wait line waits for disk" {
     try testing.expectEqual(run_module.LongWait.disk, output_wait("ymir-wait: disk\n"));
     const after_slot = "ymir-wait: build slot\nymir-wait: disk";
     try testing.expectEqual(run_module.LongWait.disk, output_wait(after_slot));

@@ -523,7 +523,7 @@ held_prompt: ?OwnedPrompt = null,
 steer_queue: std.ArrayList(OwnedPrompt) = .empty,
 /// True on `acp` when `session/cancel` was sent to immediately reprompt `steer_queue`.
 cancel_for_steer: bool = false,
-/// True while the driver has an MCP tool call actively executing on its worker thread.
+/// True while the driver has an MCP tool call actively executing on its background thread.
 mcp_tool_in_flight: bool = false,
 /// Tool names already warned about in rule 3 (at most one warning per tool name per session).
 warned_tools: std.StringHashMapUnmanaged(void) = .empty,

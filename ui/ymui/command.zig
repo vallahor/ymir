@@ -300,14 +300,16 @@ pub const Icon = enum(u8) {
     image,
     /// reference: src/ui/icons.odin:82 (Brain: a thinking row)
     brain,
-    /// The oracle role (lesson 206); a glyph that `zig build lucide_glyphs` adds.
+    /// The oracle role (lesson 326); a glyph that `zig build icon_glyphs` adds.
     triangle,
     /// Symbol mention icon (reference: src/ui/icons.odin:18, 151).
     at_sign,
-    /// A small filled dot (tool row and fold summary marker); added by `zig build lucide_glyphs`.
+    /// A small filled dot (tool row and fold summary marker); added by `zig build icon_glyphs`.
     dot,
-    /// Three vertical bars (usage screen trigger); added by `zig build lucide_glyphs`.
+    /// Three vertical bars (usage screen trigger); added by `zig build icon_glyphs`.
     chart_no_axes_column,
+    /// Two stacked isometric planes (workflow role); added by `zig build icon_glyphs`.
+    layers_2,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -320,6 +322,7 @@ pub const Icon = enum(u8) {
             .oct_chevron_down,
             .pyramid,
             .diamond,
+            .layers_2,
             .plus,
             .expand,
             => 14,
@@ -408,6 +411,7 @@ pub const Icon = enum(u8) {
             .at_sign => "@",
             .dot => "●",
             .chart_no_axes_column => "⫴",
+            .layers_2 => "⧉",
             .none => "",
             .close => "×",
             .menu => "≡",
@@ -650,6 +654,8 @@ pub const Dash = struct { on: f32, off: f32 };
 pub const ShapePaint = struct {
     fill: ColorToken = .none,
     stroke: ColorToken = .none,
+    fill_rgba: ?Rgba = null,
+    stroke_rgba: ?Rgba = null,
     alpha: f32 = 1,
     width: f32 = 1,
     closed: bool = false,

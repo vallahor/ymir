@@ -1,5 +1,5 @@
 //! The disk floor and the build slots of a heavy build command (`zig build`, `zig build-exe`,
-//! `zig test`). Parallel workers each kept a build cache of 2 to 12 GiB and built at the same
+//! `zig test`). Parallel subagents each kept a build cache of 2 to 12 GiB and built at the same
 //! time, and free disk fell from 19 to 7 GiB. docs/resource-strategy.md (26151b2d), sections 2
 //! and 3, gives the values: 2 `build` slots, no new build below 8 GiB free.
 //!

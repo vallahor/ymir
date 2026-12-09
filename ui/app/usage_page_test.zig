@@ -197,10 +197,10 @@ test "usage page: hero, smooth area chart, totals, cost by type, breakdown and u
         try testing.expect(s.shows("prov-a"));
         try testing.expect(s.shows("2 sessions"));
         try testing.expect(s.shows("60% of cost · 700K tokens"));
-        try s.scroll_to("usage_daily_stats");
-        try testing.expect(s.shows("Peak $0.75"));
+        try testing.expect(!s.has("usage_daily_stats"));
+        try testing.expect(!s.shows("Peak "));
         try s.scroll_to("usage_daily_chart");
-        try testing.expect(s.shows("DEC 1"));
+        try testing.expect(s.shows("Daily cost"));
         try testing.expect(s.shows("DEC 2"));
         try testing.expect(s.shows("$0.50"));
 
@@ -215,16 +215,15 @@ test "usage page: hero, smooth area chart, totals, cost by type, breakdown and u
         }
 
         try s.scroll_to("usage_totals_strip");
-        try testing.expect(s.shows("Processed tokens"));
-        try testing.expect(s.shows("Cached input"));
-        try testing.expect(s.shows("Uncached input"));
+        try testing.expect(s.shows("Input"));
+        try testing.expect(s.shows("Cache read"));
+        try testing.expect(s.shows("Cache write"));
         try testing.expect(s.shows("Output"));
         try testing.expect(s.shows("Cache savings"));
-        try testing.expect(s.shows("350K"));
         try testing.expect(s.shows("700K"));
+        try testing.expect(s.shows("300K"));
+        try testing.expect(s.shows("50K"));
         try testing.expect(s.shows("150K"));
-        try s.scroll_to("usage_kpi_tokens");
-        try testing.expect(s.shows("1.2M"));
         try s.scroll_to("usage_kpi_savings");
         try testing.expect(s.shows("$0.90"));
 
@@ -347,14 +346,19 @@ test "usage page: scope, window, tab, group and provider switches ask for a summ
     try s.pick("usage_provider", 0);
     try testing.expectEqual(@as(?[]const u8, null), (try s.query()).provider);
 
+    // On 24h window, the second breakdown toggle selects Hour.
     try s.press("usage_group.1");
+    try testing.expectEqual(wire.UsageGroupBy.hour, (try s.query()).group_by);
+    // Switching back to 30d normalizes Hour to Day.
+    try s.press("usage_window.2");
     try testing.expectEqual(wire.UsageGroupBy.day, (try s.query()).group_by);
 
     try s.press("usage_tab.1");
     _ = try s.query();
     try testing.expectEqual(UsagePage.UsageTab.tokens, s.app.usage_page.tab);
     try s.scroll_to("usage_token_type");
-    try testing.expect(s.shows("Reasoning"));
+    try testing.expect(s.shows("Tokens by type"));
+    try testing.expect(s.shows("Cache read"));
 
     try s.press("usage_tab.2");
     _ = try s.query();
@@ -393,11 +397,12 @@ test "usage page: overrides expand, list, validate, submit and delete" {
     try testing.expect(s.app.usage_page.take_override_call() == null);
     try testing.expect(!s.has("usage_ov_save"));
 
-    try s.press("usage_overrides");
+    // Open Model prices from the Scope menu (index 3).
+    try s.pick("usage_scope", 3);
     const list = s.app.usage_page.take_override_call().?;
     try testing.expectEqual(wire.XPriceOverrideAction.list, list.action);
     try s.load_overrides();
-    try s.scroll_to("usage_override_delete_0");
+    try testing.expect(s.has("usage_override_delete_0"));
     try testing.expect(s.shows("prov-a · m-1"));
     try testing.expect(s.shows("Input $3.00"));
     try testing.expect(s.shows("Output $15.00"));
@@ -410,7 +415,7 @@ test "usage page: overrides expand, list, validate, submit and delete" {
 
     try s.press("usage_ov_save");
     try testing.expect(s.app.usage_page.take_override_call() == null);
-    try s.scroll_to("usage_ov_error");
+    try testing.expect(s.has("usage_ov_error"));
     try testing.expect(s.shows("Enter a provider and a model"));
 
     try s.type_into("usage_ov_provider", "prov-b");
@@ -442,7 +447,6 @@ test "usage page: overrides expand, list, validate, submit and delete" {
     try testing.expect(s.app.usage_page.take_fetch() != null);
     const model = s.app.usage_page.form[@backingInt(UsagePage.Field.model)];
     try testing.expectEqual(@as(u16, 0), model.len);
-    try s.scroll_to("usage_override_status");
     try testing.expect(s.shows("Saved the price of m-9"));
 }
 
@@ -507,21 +511,23 @@ test "usage page: compact modal cap, single-day chart, zero segments and overrid
     try testing.expect(s.shows("$0.50"));
     try testing.expect(s.shows("$1.00"));
 
-    // Zero segments are omitted from the Cost by type legend.
+    // Zero segments are omitted from the Cost by type bar (only Input, Cache read, Output).
     try s.scroll_to("usage_type_legend");
-    try testing.expect(s.shows("Input"));
-    try testing.expect(s.shows("Output"));
-    try testing.expect(!s.shows("Cache write"));
-    try testing.expect(!s.shows("Other"));
+    try testing.expect(s.has("usage_type_seg_0"));
+    try testing.expect(s.has("usage_type_seg_1"));
+    try testing.expect(s.has("usage_type_seg_2"));
+    try testing.expect(!s.has("usage_type_seg_3"));
 
-    // Price overrides starts collapsed, can open, and resets to collapsed when reopened.
+    // Model prices opens from the Scope menu and resets when Usage is reopened.
     try testing.expect(!s.app.usage_page.overrides_open);
     try testing.expect(!s.has("usage_ov_save"));
-    try s.press("usage_overrides");
+    try s.pick("usage_scope", 3);
     try testing.expect(s.app.usage_page.overrides_open);
     try testing.expect(s.has("usage_ov_save"));
     _ = s.app.usage_page.take_override_call();
 
+    try s.press("usage_overrides_close");
+    try testing.expect(!s.app.usage_page.overrides_open);
     try s.renderer.press_key(.escape, .{});
     try s.settle();
     try testing.expect(!s.app.usage_page.shown);
@@ -530,4 +536,64 @@ test "usage page: compact modal cap, single-day chart, zero segments and overrid
     try testing.expect(s.app.usage_page.shown);
     try testing.expect(!s.app.usage_page.overrides_open);
     try testing.expect(!s.has("usage_ov_save"));
+}
+
+test "usage page: brand labels, 24h hourly curve, and clicking a model opens UsageModelDialog" {
+    var s: Screen = undefined;
+    try s.init(WIDE);
+    defer s.deinit();
+    _ = try s.query();
+
+    const MULTI =
+        \\{"totals":{"input_tokens":500000,"cache_read_tokens":400000,"cache_write_tokens":100000,
+        \\"output_tokens":200000,"total_tokens":1200000,"model_calls":18,"sessions_count":4},
+        \\"cost":{"total":2.40,"input":0.80,"cache_read":0.20,"cache_write":0.30,"output":1.10,
+        \\"other":0,"cache_savings":1.20},
+        \\"resolution":"hour",
+        \\"hourly":[
+        \\{"hour_iso":"2026-12-08T10:00","provider":"antigravity",
+        \\"total_tokens":400000,"cost_usd":0.80},
+        \\{"hour_iso":"2026-12-08T12:00","provider":"claude","total_tokens":600000,"cost_usd":1.20},
+        \\{"hour_iso":"2026-12-08T14:00","provider":"pi","total_tokens":200000,"cost_usd":0.40}
+        \\],
+        \\"rows":[
+        \\{"key":"claude/claude-sonnet-4","label":"claude-sonnet-4","provider":"claude",
+        \\"totals":{"input_tokens":250000,"cache_read_tokens":200000,"cache_write_tokens":50000,
+        \\"output_tokens":100000,"total_tokens":600000,"model_calls":10},
+        \\"cost":{"total":1.20,"input":0.40,"cache_read":0.10,"cache_write":0.15,"output":0.55},
+        \\"sessions_count":2},
+        \\{"key":"antigravity/gemini-2.5-pro","label":"gemini-2.5-pro","provider":"antigravity",
+        \\"totals":{"input_tokens":150000,"cache_read_tokens":150000,"cache_write_tokens":50000,
+        \\"output_tokens":50000,"total_tokens":400000,"model_calls":5},
+        \\"cost":{"total":0.80,"input":0.25,"cache_read":0.07,"cache_write":0.10,"output":0.38},
+        \\"sessions_count":1},
+        \\{"key":"pi/pi-fast","label":"pi-fast","provider":"pi",
+        \\"totals":{"input_tokens":100000,"cache_read_tokens":50000,"cache_write_tokens":0,
+        \\"output_tokens":50000,"total_tokens":200000,"model_calls":3},
+        \\"cost":{"total":0.40,"input":0.15,"cache_read":0.03,"cache_write":0.05,"output":0.17},
+        \\"sessions_count":1}
+        \\],
+        \\"providers":["antigravity","claude","pi"]}
+    ;
+    s.app.usage_page.window = .h24;
+    try s.load(MULTI);
+
+    try testing.expect(s.shows("Antigravity"));
+    try testing.expect(s.shows("Claude Code"));
+    try testing.expect(s.shows("Pi"));
+    try testing.expect(s.shows("Hourly cost"));
+
+    // Click first Breakdown model row -> opens UsageModelDialog and requests per-model summary.
+    try s.scroll_to("usage_row_0");
+    try s.press("usage_row_0");
+    try testing.expect(s.has("usage_model_dialog"));
+    try testing.expect(s.shows("claude-sonnet-4"));
+    try testing.expect(s.shows("Per 1M tokens"));
+    try testing.expect(s.shows("Cache hit"));
+    const mq = s.app.usage_page.take_model_fetch().?;
+    try testing.expectEqualStrings("claude-sonnet-4", mq.model);
+    try testing.expectEqualStrings("claude", mq.provider.?);
+
+    try s.press("usage_model_dialog_close");
+    try testing.expect(!s.has("usage_model_dialog"));
 }

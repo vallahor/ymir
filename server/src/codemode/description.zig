@@ -1,4 +1,4 @@
-//! The codemode tool description that the model reads: the four agent forms (main, supervisor,
+//! The codemode tool description that the model reads: the four agent forms (main, orchestrator,
 //! subagent, oracle), built from fixed pieces in one order (docs 03b section 1).
 //!
 //! The bench numbers and the payload ceilings were measured with these bytes, so a change of a
@@ -130,7 +130,7 @@ pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
     TS_LINE ++ HEAD_SEARCH;
 
-/// Main sessions and supervisors only: an agent that cannot plan does not get it. It starts
+/// Main sessions and orchestrators only: an agent that cannot plan does not get it. It starts
 /// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
 pub const DELEGATE =
     "\nFor isolated implementation, use subagent.code{} in its managed worktree; " ++
@@ -688,10 +688,6 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "workflow.start") == null);
         try testing.expect(std.mem.find(u8, text, "commitment") == null);
         try testing.expect(std.mem.find(u8, text, "done{status=") != null);
-        try testing.expect(std.ascii.findIgnoreCase(text, "worker") == null);
-    }
-    for ([_]Form{ .main, .orchestrator, .subagent, .oracle }) |form| {
-        const text = try build(arena, .{ .form = form });
-        try testing.expect(std.ascii.findIgnoreCase(text, "worker") == null);
+        try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
     }
 }

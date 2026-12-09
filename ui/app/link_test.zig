@@ -608,14 +608,14 @@ test "link: a host that does not list project/sessions or settings/read gets nei
     try testing.expectEqual(null, try reader.interface.takeDelimiter('\n'));
 }
 
-test "worker objective: session/read display title wins over the session name and plan step" {
+test "subagent objective: session/read display title wins over the session name and plan step" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-title",
+        .name = "subagent-title",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -633,31 +633,31 @@ test "worker objective: session/read display title wins over the session name an
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    const worker: ymir_client.wire.SubagentInfo = .{
+    const subagent: ymir_client.wire.SubagentInfo = .{
         .session = "w",
         .state = "running",
         .plan = 8,
         .step = 3,
     };
-    try app.workers.update(worker);
-    app.open_worker(0);
+    try app.subagents.update(subagent);
+    app.open_subagent(0);
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
     try testing.expectEqualStrings("root", app.current().?);
-    try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
+    try testing.expectEqualStrings("Check the parser", app.subagent_tab_label(0));
     const roster: []const ymir_client.wire.SubagentInfo =
-        &.{ .{ .session = "w2", .state = "done" }, worker };
-    try testing.expect(!app.workers.load(roster, &.{}));
-    try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
+        &.{ .{ .session = "w2", .state = "done" }, subagent };
+    try testing.expect(!app.subagents.load(roster, &.{}));
+    try testing.expectEqualStrings("Check the parser", app.subagent_tab_label(0));
 }
 
-test "worker objective: invalid display titles leave the updated session name before the plan" {
+test "subagent objective: invalid display titles leave the updated session name before the plan" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "w", .state = "running", .plan = 3, .step = 1 });
+    try app.subagents.update(.{ .session = "w", .state = "running", .plan = 3, .step = 1 });
     var event: ymir_client.wire.Event = .{
         .session = "w",
         .type = .@"session.updated",
@@ -680,7 +680,7 @@ test "worker objective: invalid display titles leave the updated session name be
         const valid = prefix ++ "\"Display\"}}";
         event.data = try std.json.parseFromSliceLeaky(ymir_client.wire.Value, scratch, valid, .{});
         _ = try link.apply(&app, scratch, .{ .event = event });
-        try testing.expectEqualStrings("Display", app.worker_label(0));
+        try testing.expectEqualStrings("Display", app.subagent_label(0));
         const invalid = try std.mem.concat(scratch, u8, &.{ prefix, field, "}}" });
         event.data = try std.json.parseFromSliceLeaky(
             ymir_client.wire.Value,
@@ -689,11 +689,11 @@ test "worker objective: invalid display titles leave the updated session name be
             .{},
         );
         _ = try link.apply(&app, scratch, .{ .event = event });
-        try testing.expectEqualStrings("Review", app.worker_label(0));
+        try testing.expectEqualStrings("Review", app.subagent_label(0));
     }
 }
 
-test "worker objective: positive plan and step supply the label on the wire event" {
+test "subagent objective: positive plan and step supply the label on the wire event" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var app: App = .init(testing.allocator);
@@ -706,25 +706,25 @@ test "worker objective: positive plan and step supply the label on the wire even
             "\"data\":{\"session\":\"w\",\"state\":\"running\",\"plan\":7,\"step\":2}}}",
     )).?;
     try testing.expectEqual(.applied, try link.apply(&app, arena.allocator(), msg));
-    try testing.expectEqualStrings("P7 step 2", app.worker_label(0));
+    try testing.expectEqualStrings("P7 step 2", app.subagent_label(0));
 }
 
-test "worker objective: a missing name and incomplete plan never show the task or run ID" {
+test "subagent objective: a missing name and incomplete plan never show the task or run ID" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const worker = try std.json.parseFromSliceLeaky(
+    const subagent = try std.json.parseFromSliceLeaky(
         ymir_client.wire.SubagentInfo,
         arena.allocator(),
         "{\"session\":\"yw_one\",\"state\":\"queued\",\"plan\":1," ++
             "\"task\":\"Do not display this brief\"}",
         .{ .ignore_unknown_fields = true },
     );
-    try app.workers.update(worker);
-    try testing.expectEqualStrings("Unnamed subagent", app.worker_label(0));
-    try app.workers.update(.{ .session = "yw_one", .state = "done", .step = 3 });
-    try testing.expectEqualStrings("Unnamed subagent", app.worker_label(0));
+    try app.subagents.update(subagent);
+    try testing.expectEqualStrings("Unnamed subagent", app.subagent_label(0));
+    try app.subagents.update(.{ .session = "yw_one", .state = "done", .step = 3 });
+    try testing.expectEqualStrings("Unnamed subagent", app.subagent_label(0));
 }
 
 test "model tools: the link edits the global map and keeps local state on refusal" {
@@ -878,74 +878,74 @@ test "queue controls: the active composer sends the selected turn mode" {
 
 // no reference test: git grep -n -i -E 'wtab_pin|pinned|wtab_preview' a0301b53d --
 //   'src/gui/*_test.odin'
-test "worker tabs: snapshot, preview, pin, resync and close follow session ids" {
+test "subagent tabs: snapshot, preview, pin, resync and close follow session ids" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const snap = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, arena.allocator(),
         \\{"session":{"id":"s_1","status":"idle","last_seq":5},"snapshot_seq":5,
-        \\ "workers":[{"session":"w_a","state":"running"},{"session":"w_b","state":"queued"}]}
+        \\ "subagents":[{"session":"w_a","state":"running"},{"session":"w_b","state":"queued"}]}
     , .{});
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current(snap.session.id);
-    try testing.expect(!app.workers.load(snap.workers, &.{}));
-    try testing.expectEqual(2, app.worker_count());
-    try testing.expectEqual(0, app.worker_tab_count());
-    app.open_worker(0);
-    app.open_worker(1);
-    try testing.expectEqual(1, app.worker_tab_count());
-    try testing.expectEqualStrings("w_b", app.worker_tab_id(0));
-    app.toggle_worker_tab_pin(0);
-    app.open_worker(0);
-    try testing.expectEqual(2, app.worker_tab_count());
-    try testing.expectEqual(1, app.active_worker_tab());
-    app.activate_worker_tab(null);
-    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expect(!app.subagents.load(snap.subagents, &.{}));
+    try testing.expectEqual(2, app.subagent_count());
+    try testing.expectEqual(0, app.subagent_tab_count());
+    app.open_subagent(0);
+    app.open_subagent(1);
+    try testing.expectEqual(1, app.subagent_tab_count());
+    try testing.expectEqualStrings("w_b", app.subagent_tab_id(0));
+    app.toggle_subagent_tab_pin(0);
+    app.open_subagent(0);
+    try testing.expectEqual(2, app.subagent_tab_count());
+    try testing.expectEqual(1, app.active_subagent_tab());
+    app.activate_subagent_tab(null);
+    try testing.expectEqual(null, app.active_subagent_tab());
     // Leaving the unpinned w_a tab closes it (user decision 2026-12-02).
-    try testing.expectEqual(1, app.worker_tab_count());
-    app.activate_worker_tab(0);
-    try testing.expect(!app.workers.load(&.{ snap.workers[1], snap.workers[0] }, &.{}));
-    try testing.expect(app.worker_tab_pinned(0));
-    try testing.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
-    app.close_worker_tab(0);
-    try testing.expectEqual(null, app.active_worker_tab());
-    try testing.expectEqual(0, app.worker_tab_count());
-    app.open_worker(1);
-    try testing.expectEqualStrings("w_a", app.worker_tab_id(0));
-    try testing.expectEqualStrings("Unnamed subagent", app.worker_tab_label(0));
+    try testing.expectEqual(1, app.subagent_tab_count());
+    app.activate_subagent_tab(0);
+    try testing.expect(!app.subagents.load(&.{ snap.subagents[1], snap.subagents[0] }, &.{}));
+    try testing.expect(app.subagent_tab_pinned(0));
+    try testing.expectEqualStrings("w_b", app.subagent_tab_id(app.active_subagent_tab().?));
+    app.close_subagent_tab(0);
+    try testing.expectEqual(null, app.active_subagent_tab());
+    try testing.expectEqual(0, app.subagent_tab_count());
+    app.open_subagent(1);
+    try testing.expectEqualStrings("w_a", app.subagent_tab_id(0));
+    try testing.expectEqualStrings("Unnamed subagent", app.subagent_tab_label(0));
     try app.set_current("s_2");
-    try testing.expectEqual(0, app.worker_tab_count());
-    try testing.expectEqual(0, app.worker_count());
-    const capacity = @import("subagent_tabs.zig").WORKERS_MAX;
-    var workers: [capacity + 1]ymir_client.wire.SubagentInfo = undefined;
-    var ids: [workers.len][16]u8 = undefined;
-    for (&workers, &ids, 0..) |*worker, *bytes, i| {
-        worker.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "done" };
+    try testing.expectEqual(0, app.subagent_tab_count());
+    try testing.expectEqual(0, app.subagent_count());
+    const capacity = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    var subagents: [capacity + 1]ymir_client.wire.SubagentInfo = undefined;
+    var ids: [subagents.len][16]u8 = undefined;
+    for (&subagents, &ids, 0..) |*subagent, *bytes, i| {
+        subagent.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "done" };
     }
-    try testing.expect(app.workers.load(&workers, &.{}));
-    try testing.expectEqual(capacity, app.worker_count());
-    try testing.expectEqualStrings("w_1", app.workers.session_id(0));
+    try testing.expect(app.subagents.load(&subagents, &.{}));
+    try testing.expectEqual(capacity, app.subagent_count());
+    try testing.expectEqualStrings("w_1", app.subagents.session_id(0));
     try testing.expectEqualStrings("s_2", app.current().?);
 }
 
-// no reference test: git grep -n -i -E 'wbar|bar_bottom|worker_bar' a0301b53d --
+// no reference test: git grep -n -i -E 'wbar|bar_bottom|subagent_bar' a0301b53d --
 //   'src/gui/*_test.odin'
-test "worker tabs: the bar changes ends without changing content and Back restores Main" {
+test "subagent tabs: the bar changes ends without changing content and Back restores Main" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "worker_1", .state = "running" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "subagent_1", .state = "running" });
+    app.open_subagent(0);
     const ctx = try Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
     var t: Testing = .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     var top_y: f32 = 0;
     for ([_]bool{ false, true }) |bottom| {
-        app.take_setting(.{ .key = "worker_bar_bottom", .value = .{ .bool = bottom } });
+        app.take_setting(.{ .key = "subagent_bar_bottom", .value = .{ .bool = bottom } });
         _ = try t.settle(ctx, &app);
-        const title = ctx.box_of(ctx.find_tag("worker_bar_title").?).?;
-        const back = ctx.box_of(ctx.find_tag("worker_bar_back").?).?;
+        const title = ctx.box_of(ctx.find_tag("subagent_bar_title").?).?;
+        const back = ctx.box_of(ctx.find_tag("subagent_bar_back").?).?;
         const card = ctx.box_of(ctx.find_tag("center_card").?).?;
         try testing.expectApproxEqAbs(card.center().x, title.center().x, 1);
         try testing.expectApproxEqAbs(back.center().y, title.center().y, 1);
@@ -953,16 +953,16 @@ test "worker tabs: the bar changes ends without changing content and Back restor
         if (bottom) try testing.expect(title.center().y > card.center().y and title.y > top_y);
         if (!bottom) top_y = title.y;
     }
-    try t.click_tag(ctx, "worker_bar_back");
+    try t.click_tag(ctx, "subagent_bar_back");
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(null, app.active_subagent_tab());
     // Back closes the unpinned tab (user decision 2026-12-02).
-    try testing.expectEqual(0, app.worker_tab_count());
+    try testing.expectEqual(0, app.subagent_tab_count());
     try testing.expect(ctx.find_tag("prompt") != null);
 }
 
-test "worker bar: Back to main keeps padding, pane inset, and stays whole when narrow" {
-    const long_title = "Long worker title that overflows a narrow pane";
+test "subagent bar: Back to main keeps padding, pane inset, and stays whole when narrow" {
+    const long_title = "Long subagent title that overflows a narrow pane";
     for ([_]f32{ 1, 2 }) |scale| {
         const cases = [_]struct { width: f32, narrow: bool }{
             .{ .width = 1400, .narrow = false },
@@ -972,13 +972,13 @@ test "worker bar: Back to main keeps padding, pane inset, and stays whole when n
             var app: App = .init(testing.allocator);
             defer app.deinit();
             try app.set_current("root");
-            try app.workers.update(.{
-                .session = "worker_1",
+            try app.subagents.update(.{
+                .session = "subagent_1",
                 .name = long_title,
                 .state = "running",
                 .activity = "thinking",
             });
-            app.open_worker(0);
+            app.open_subagent(0);
             const ctx = try Context.create(testing.allocator, .{});
             defer ctx.destroy(testing.allocator);
             var t: Testing = .init(
@@ -989,9 +989,9 @@ test "worker bar: Back to main keeps padding, pane inset, and stays whole when n
             _ = try t.settle(ctx, &app);
 
             const card = ctx.box_of(ctx.find_tag("center_card").?).?;
-            const back = ctx.box_of(ctx.find_tag("worker_bar_back").?).?;
-            const title = ctx.box_of(ctx.find_tag("worker_bar_title").?).?;
-            const planner = ctx.box_of(ctx.find_tag("worker_planner").?).?;
+            const back = ctx.box_of(ctx.find_tag("subagent_bar_back").?).?;
+            const title = ctx.box_of(ctx.find_tag("subagent_bar_title").?).?;
+            const planner = ctx.box_of(ctx.find_tag("subagent_planner").?).?;
 
             var label_box: ?ymui.metrics.Rect = null;
             for (ctx.commands.items) |cmd| {
@@ -1042,25 +1042,25 @@ test "worker bar: Back to main keeps padding, pane inset, and stays whole when n
     }
 }
 
-// reference: src/gui/app_worker_activity_test.odin:224-265 (draw_worker_status_row: usage
+// reference: src/gui/app_subagent_activity_test.odin:224-265 (draw_subagent_status_row: usage
 // left in the order ctx, tokens, cost with its hover; the phase centered; the model right with
 // its hover) and src/gui/app_center.odin:124-126 (the row where the composer would be).
-test "worker status row: a worker tab ends in the read-only status row, with no empty box" {
+test "subagent status row: a subagent tab ends in the read-only status row, with no empty box" {
     for ([_]f32{ 1, 2 }) |scale| {
         var app: App = .init(testing.allocator);
         defer app.deinit();
         try app.set_current("root");
-        try app.workers.update(.{
-            .session = "worker_1",
+        try app.subagents.update(.{
+            .session = "subagent_1",
             .state = "running",
             .activity = "thinking",
             .model = "anthropic/claude-sonnet-4-6",
             .usage = .{ .input = 1234567, .output = 987654, .cost = 12.3456 },
         });
-        app.workers.meta[0].ctx_tokens = 55555;
-        app.workers.meta[0].ctx_window = 200000;
-        app.workers.meta[0].thinking.set("high");
-        app.open_worker(0);
+        app.subagents.meta[0].ctx_tokens = 55555;
+        app.subagents.meta[0].ctx_window = 200000;
+        app.subagents.meta[0].thinking.set("high");
+        app.open_subagent(0);
         const ctx = try Context.create(testing.allocator, .{});
         defer ctx.destroy(testing.allocator);
         const size: ymui.metrics.Size = .{ .width = 1400, .height = 900 };
@@ -1072,11 +1072,11 @@ test "worker status row: a worker tab ends in the read-only status row, with no 
         const card = ctx.box_of(ctx.find_tag("center_card").?).?;
         const timeline = ctx.box_of(ctx.find_tag("timeline") orelse
             return error.MissingTimeline).?;
-        const row = ctx.box_of(ctx.find_tag("worker_status") orelse
+        const row = ctx.box_of(ctx.find_tag("subagent_status") orelse
             return error.MissingStatusRow).?;
-        const usage = ctx.box_of(ctx.find_tag("worker_status_usage").?).?;
-        const activity = ctx.box_of(ctx.find_tag("worker_status_activity").?).?;
-        const model = ctx.box_of(ctx.find_tag("worker_status_model").?).?;
+        const usage = ctx.box_of(ctx.find_tag("subagent_status_usage").?).?;
+        const activity = ctx.box_of(ctx.find_tag("subagent_status_activity").?).?;
+        const model = ctx.box_of(ctx.find_tag("subagent_status_model").?).?;
         // The row sits at the bottom, under the timeline, inside the card.
         try testing.expect(timeline.y + timeline.height <= row.y + 0.5);
         try testing.expect(row.y + row.height <= card.y + card.height + 0.5);
@@ -1113,7 +1113,7 @@ test "worker status row: a worker tab ends in the read-only status row, with no 
         try testing.expect(ctx_x.? < input_x.? and input_x.? < output_x.?);
         try testing.expect(output_x.? < cost_x.?);
         // The hovers: the usage's numbers, then the model and its thinking level.
-        try t.move_to(ctx, "worker_status_usage");
+        try t.move_to(ctx, "subagent_status_usage");
         _ = try t.settle(ctx, &app);
         t.clock_ms += 500;
         _ = try t.settle(ctx, &app);
@@ -1123,7 +1123,7 @@ test "worker status row: a worker tab ends in the read-only status row, with no 
             "Answer cost: reported $12.35 (excludes summaries and keepwarm)", ctx.event_text(
             usage_tip.text,
         ));
-        try t.move_to(ctx, "worker_status_model");
+        try t.move_to(ctx, "subagent_status_model");
         _ = try t.settle(ctx, &app);
         t.clock_ms += 500;
         _ = try t.settle(ctx, &app);
@@ -1132,7 +1132,7 @@ test "worker status row: a worker tab ends in the read-only status row, with no 
     }
 }
 
-test "worker footer draws live worker facts from the host" {
+test "subagent footer draws live subagent facts from the host" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current("root");
@@ -1140,25 +1140,25 @@ test "worker footer draws live worker facts from the host" {
     defer ctx.destroy(testing.allocator);
     var t: Testing = .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
-    var worker: ymir_client.wire.SubagentInfo = .{
+    var subagent: ymir_client.wire.SubagentInfo = .{
         .session = "yw_live",
-        .agent = "worker",
+        .agent = "subagent",
         .state = "running",
         .phase = "running",
         .reason = "working",
         .model = "gpt-6.2-astra",
         .running_tool = .{ .call = "check", .since_ms = 1000 },
     };
-    try app.workers.update(worker);
-    app.open_worker(0);
+    try app.subagents.update(subagent);
+    app.open_subagent(0);
     // Older hosts send the running tool but omit the optional activity field.
     const activities = [_][]const u8{ "", "requesting", "thinking", "writing", "tool" };
     const labels = [_][]const u8{ "Working", "Requesting", "Thinking", "Working", "Working" };
     for (activities, labels) |activity, expected| {
-        worker.activity = activity;
-        try app.workers.update(worker);
+        subagent.activity = activity;
+        try app.subagents.update(subagent);
         _ = try t.settle(ctx, &app);
-        const id = ctx.find_tag("worker_status") orelse return error.MissingRow;
+        const id = ctx.find_tag("subagent_status") orelse return error.MissingRow;
         const slot = ctx.box_of(id) orelse return error.MissingCenter;
         for (ctx.commands.items) |cmd| {
             if (cmd.kind != .text or !slot.contains(cmd.box.center())) continue;
@@ -1166,15 +1166,15 @@ test "worker footer draws live worker facts from the host" {
             try testing.expectEqualStrings(expected, ctx.event_text(cmd.kind.text.text));
             break;
         } else return error.MissingCenterLabel;
-        worker.running_tool = null;
+        subagent.running_tool = null;
     }
     const states = [_][]const u8{ "done", "running", "sleeping", "queued" };
     for (states, [_]bool{ false, true, false, false }) |state, paused| {
-        worker.state = state;
-        worker.paused = paused;
-        try app.workers.update(worker);
+        subagent.state = state;
+        subagent.paused = paused;
+        try app.subagents.update(subagent);
         _ = try t.settle(ctx, &app);
-        const id = ctx.find_tag("worker_status") orelse return error.MissingRow;
+        const id = ctx.find_tag("subagent_status") orelse return error.MissingRow;
         const row = ctx.box_of(id) orelse return error.MissingRow;
         for (ctx.commands.items) |cmd| {
             if (cmd.kind != .text or !row.contains(cmd.box.center())) continue;
@@ -1183,7 +1183,7 @@ test "worker footer draws live worker facts from the host" {
     }
 }
 
-test "worker tabs: only the root's fresh updates change the roster; worker input stays local" {
+test "subagent tabs: only the root's fresh updates change the roster; subagent input stays local" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -1198,13 +1198,13 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
         .{},
     );
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
-    try testing.expectEqual(0, app.worker_count());
+    try testing.expectEqual(0, app.subagent_count());
     event.session = "s_1";
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
     app.intent = .{ .submit = .queue };
-    app.open_worker(0);
-    try testing.expectEqual(.worker_read, app.take_intent());
+    app.open_subagent(0);
+    try testing.expectEqual(.subagent_read, app.take_intent());
     app.intent = .interrupt;
     try testing.expectEqual(.none, app.take_intent());
     event.seq = null;
@@ -1212,39 +1212,39 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
         \\{"session":"w","state":"done"}
     , .{});
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
-    try testing.expectEqual(1, app.worker_count());
-    try testing.expectEqualStrings("Done", app.workers.status(0));
-    // Keyboard, paste and Escape on the read-only worker must not reach Main's draft.
+    try testing.expectEqual(1, app.subagent_count());
+    try testing.expectEqualStrings("Done", app.subagents.status(0));
+    // Keyboard, paste and Escape on the read-only subagent must not reach Main's draft.
     const ctx = try Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
     var t: Testing = .init(testing.allocator, .cells(100, 16));
     defer t.deinit();
     app.focus = .composer;
     _ = try t.settle(ctx, &app);
-    try t.paste("worker-only");
+    try t.paste("subagent-only");
     try t.press_key(.enter, .{});
     try t.press_key(.escape, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings("", app.composer.text());
     try testing.expectEqual(.none, app.take_intent());
-    app.close_worker_tab(0);
+    app.close_subagent_tab(0);
     _ = try link.apply(&app, scratch, .{ .event = event });
-    try testing.expectEqual(0, app.worker_tab_count());
+    try testing.expectEqual(0, app.subagent_tab_count());
     try testing.expectEqualStrings("s_1", app.current().?);
     app.intent = .{ .submit = .queue };
     try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
 }
 
-// reference: src/gui/app_workers.odin:867 (load_worker reads the worker's own transcript into
-// its view; worker_tick reads it again while it runs) and app_worker_refresh_test.odin:136.
-test "worker timeline: the tab shows its own transcript and its live events" {
+// reference: src/gui/app_subagents.odin:867 (load_subagent reads the subagent's own transcript into
+// its view; subagent_tick reads it again while it runs) and app_subagent_refresh_test.odin:136.
+test "subagent timeline: the tab shows its own transcript and its live events" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-timeline",
+        .name = "subagent-timeline",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -1257,19 +1257,19 @@ test "worker timeline: the tab shows its own transcript and its live events" {
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
         "\"snapshot_seq\":1,\"session\":{\"id\":\"w\",\"status\":\"running\",\"last_seq\":1}," ++
         "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Worker transcript\"}}]}}}\n");
+        "\"data\":{\"text\":\"Subagent transcript\"}}]}}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "w", .state = "running" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "w", .state = "running" });
+    app.open_subagent(0);
     var buffer: [@import("subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
+    try testing.expectEqualStrings("Loading…", app.subagent_empty_text(&buffer));
     try link.perform(&app, &client, scratch, .{ .id = "project" });
-    try testing.expectEqual(1, app.worker_timeline.row_count());
+    try testing.expectEqual(1, app.subagent_timeline.row_count());
     try testing.expectEqual(0, app.timeline.row_count());
     const event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch,
         \\{"session":"w","seq":2,"type":"item.started","item":"a_2",
@@ -1278,21 +1278,21 @@ test "worker timeline: the tab shows its own transcript and its live events" {
     , .{});
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
-    try testing.expectEqual(2, app.worker_timeline.row_count());
+    try testing.expectEqual(2, app.subagent_timeline.row_count());
     try testing.expectEqual(0, app.timeline.row_count());
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(100, 24));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    try testing.expect(std.mem.find(u8, t.recorded(), "Worker transcript") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Subagent transcript") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Live line") != null);
 }
 
-// reference: src/gui/app_worker_activity_test.odin:196 (the center layout of a running worker
-// whose phase is Tool draws "Working" in its status row) and app_layout.odin:957 (a worker tab
+// reference: src/gui/app_subagent_activity_test.odin:196 (the center layout of a running subagent
+// whose phase is Tool draws "Working" in its status row) and app_layout.odin:957 (a subagent tab
 // draws no working line: its live phase is the status row's).
-test "worker tab: a long bash call shows the running tool and the worker's live phase" {
+test "subagent tab: a long bash call shows the running tool and the subagent's live phase" {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1300,22 +1300,22 @@ test "worker tab: a long bash call shows the running tool and the worker's live 
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{
+    try app.subagents.update(.{
         .session = "w",
         .state = "running",
         .agent = "ymir",
         .activity = "tool",
         .model = "fake/fake-model",
     });
-    app.open_worker(0);
+    app.open_subagent(0);
     const own = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch,
         \\{"snapshot_seq":2,"session":{"id":"w","status":"running","last_seq":2},"items":[
         \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Run the build."}},
         \\{"id":"t","kind":"tool_call","status":"running","at":"2026-12-02T10:00:00.000Z",
         \\"data":{"tool":"bash","args":{"command":"zig build -j2"}}}]}
     , .{ .ignore_unknown_fields = true });
-    try app.worker_timeline.load(scratch, own);
-    app.set_worker_load("w", .ready);
+    try app.subagent_timeline.load(scratch, own);
+    app.set_subagent_load("w", .ready);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
@@ -1328,12 +1328,12 @@ test "worker tab: a long bash call shows the running tool and the worker's live 
     try testing.expect(std.mem.find(u8, recorded, "Working for") == null);
 }
 
-// no reference test: `git grep -n worker_id a0301b53d -- 'src/gui/*_test.odin'` finds only the
-// scroll key (app_diff_refresh_test.odin:10) and the counts (app_worker_diff_test.odin); the rule
-// is src/gui/app_panel.odin:182-217 (a worker tab lists its own view's recorded changes).
-test "worker diff: a worker tab lists the worker's own recorded edits, not the root's" {
+// no reference test: `git grep -n subagent_id a0301b53d -- 'src/gui/*_test.odin'` finds only the
+// scroll key (app_diff_refresh_test.odin:10) and the counts (app_subagent_diff_test.odin); the rule
+// is src/gui/app_panel.odin:182-217 (a subagent tab lists its own view's recorded changes).
+test "subagent diff: a subagent tab lists the subagent's own recorded edits, not the root's" {
     const gpa = testing.allocator;
-    var client: Client = try .init(gpa, testing.io, .{ .name = "worker-diff" });
+    var client: Client = try .init(gpa, testing.io, .{ .name = "subagent-diff" });
     defer client.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1349,18 +1349,18 @@ test "worker diff: a worker tab lists the worker's own recorded edits, not the r
         \\"kind":"modify","diff":"--- a/root.zig\n+++ b/root.zig\n@@ -1 +1 @@\n-a\n+b"}}]}
     , options);
     try app.timeline.load(scratch, root);
-    try app.workers.update(.{ .session = "w", .state = "running" });
+    try app.subagents.update(.{ .session = "w", .state = "running" });
     // The root's own view lists its recorded edits; that choice comes back on Main.
     app.diff.pick = .all;
-    app.open_worker(0);
+    app.open_subagent(0);
     const own = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch,
         \\{"snapshot_seq":2,"session":{"id":"w","status":"running","last_seq":2},"items":[
         \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"edit"}},
         \\{"id":"f","kind":"file_change","status":"completed","data":{"path":"own.zig",
         \\"kind":"modify","diff":"--- a/own.zig\n+++ b/own.zig\n@@ -1 +1,2 @@\n-a\n+b\n+c"}}]}
     , options);
-    try app.worker_timeline.load(scratch, own);
-    app.set_worker_load("w", .ready);
+    try app.subagent_timeline.load(scratch, own);
+    app.set_subagent_load("w", .ready);
     app.intent = .none;
     app.diff.pick = .all;
     app.panel_show();
@@ -1369,7 +1369,7 @@ test "worker diff: a worker tab lists the worker's own recorded edits, not the r
     try testing.expectEqualStrings("own.zig", app.diff.path(0));
     try testing.expectEqual(2, app.diff.files[0].add);
     try testing.expectEqual(1, app.diff.files[0].del);
-    // A live edit of the worker loads its diff again.
+    // A live edit of the subagent loads its diff again.
     try testing.expect(!app.diff_pending);
     for ([_][]const u8{ "item.started", "item.completed" }, 3..) |kind, seq| {
         const text = try std.fmt.allocPrint(scratch,
@@ -1384,7 +1384,7 @@ test "worker diff: a worker tab lists the worker's own recorded edits, not the r
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(2, app.diff.count);
     // Back on Main, the root's own edits list again.
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     app.intent = .none;
     app.diff_pending = true;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
@@ -1464,7 +1464,7 @@ fn budget_snapshot(scratch: std.mem.Allocator, case: BudgetCase) !ymir_client.wi
 }
 
 // no reference test: the Odin app groups recorded changes with no budget
-// (src/gui/app_worker_diff.odin:61, diff.group); a limit here cuts and says so.
+// (src/gui/app_subagent_diff.odin:61, diff.group); a limit here cuts and says so.
 test "recorded diff: a session past a patch budget lists what fits and shows the note" {
     const gpa = testing.allocator;
     for (std.enums.values(BudgetCase)) |case| {
@@ -1514,10 +1514,10 @@ test "recorded diff: a session past a patch budget lists what fits and shows the
 
 // reference: src/gui/app_diff.odin:180-189 (diff_view_switch: the Session source is the view's
 // own changes) and src/gui/app_panel_keep.odin:123-160 (panel_keep_save and panel_keep_load,
-// per worker id): session -> A -> B -> A -> session -> B.
-test "worker diff: each view lists its own changes and gets back its own panel choices" {
+// per subagent id): session -> A -> B -> A -> session -> B.
+test "subagent diff: each view lists its own changes and gets back its own panel choices" {
     const gpa = testing.allocator;
-    var client: Client = try .init(gpa, testing.io, .{ .name = "worker-diff-keep" });
+    var client: Client = try .init(gpa, testing.io, .{ .name = "subagent-diff-keep" });
     defer client.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1526,8 +1526,8 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     defer app.deinit();
     try app.set_current("root");
     try app.timeline.load(scratch, try edits_snapshot(scratch, "root", &.{ "r1.zig", "r2.zig" }));
-    try app.workers.update(.{ .session = "wa", .state = "running" });
-    try app.workers.update(.{ .session = "wb", .state = "running" });
+    try app.subagents.update(.{ .session = "wa", .state = "running" });
+    try app.subagents.update(.{ .session = "wb", .state = "running" });
     app.diff.pick = .all;
     app.panel_show();
     app.intent = .none;
@@ -1546,13 +1546,13 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     app.diff.picked_file = 1;
     app.diff.body.first = 3;
     app.diff.body.selection = selection;
-    // Session -> A: the worker's own changes, with none of the session's choices.
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
-    try app.worker_timeline.load(scratch, try edits_snapshot(scratch, "wa", &.{
+    // Session -> A: the subagent's own changes, with none of the session's choices.
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    try app.subagent_timeline.load(scratch, try edits_snapshot(scratch, "wa", &.{
         "a1.zig", "a2.zig", "a3.zig",
     }));
-    app.set_worker_load("wa", .ready);
+    app.set_subagent_load("wa", .ready);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(3, app.diff.count);
@@ -1564,10 +1564,10 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     app.diff.files[2].open = false;
     app.diff.body.first = 2;
     // A -> B: B's own changes; B picks its turn 1.
-    app.open_worker(1);
-    app.toggle_worker_tab_pin(1);
-    try app.worker_timeline.load(scratch, try edits_snapshot(scratch, "wb", &.{"b1.zig"}));
-    app.set_worker_load("wb", .ready);
+    app.open_subagent(1);
+    app.toggle_subagent_tab_pin(1);
+    try app.subagent_timeline.load(scratch, try edits_snapshot(scratch, "wb", &.{"b1.zig"}));
+    app.set_subagent_load("wb", .ready);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(1, app.diff.count);
@@ -1580,7 +1580,7 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     try testing.expectEqual(1, app.diff.count);
     app.diff.files[0].open = false;
     // B -> A: A's changes, its closed section and its scroll come back.
-    app.activate_worker_tab(0);
+    app.activate_subagent_tab(0);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(3, app.diff.count);
@@ -1590,7 +1590,7 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     try testing.expect(!app.diff.files[2].open);
     try testing.expectEqual(2, app.diff.body.first);
     // A -> session: the session's changes and all its choices come back.
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(2, app.diff.count);
@@ -1602,7 +1602,7 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     try testing.expectEqual(3, app.diff.body.first);
     try testing.expectEqual(selection, app.diff.body.selection);
     // Session -> B: B's turn and its closed section come back.
-    app.activate_worker_tab(1);
+    app.activate_subagent_tab(1);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(1, app.diff.count);
@@ -1613,41 +1613,41 @@ test "worker diff: each view lists its own changes and gets back its own panel c
 }
 
 // reference: src/gui/app_surfaces.odin:13 (each open session has its own surface tabs); the user
-// asked the same per worker view (lane FT, 2026-12-03), saved in the view's panel keep.
-test "worker diff: each view keeps its own file tab and Diff state over switches" {
+// asked the same per subagent view (lane FT, 2026-12-03), saved in the view's panel keep.
+test "subagent diff: each view keeps its own file tab and Diff state over switches" {
     const gpa = testing.allocator;
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "wx", .state = "running" });
+    try app.subagents.update(.{ .session = "wx", .state = "running" });
     // The session opens file A and shows it.
     try testing.expect(app.files.open(.{ .path = "src/a.zig" }));
     app.diff.file_shown = true;
     // Session -> X: X has no file tab yet.
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
     try testing.expectEqual(null, app.files.open_path());
     try testing.expect(!app.diff.file_shown);
     // X opens file B and goes back to its Diff.
     try testing.expect(app.files.open(.{ .path = "src/b.zig" }));
     app.diff.file_shown = false;
     // X -> session: file A, shown.
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     try testing.expectEqualStrings("src/a.zig", app.files.open_path().?);
     try testing.expect(app.diff.file_shown);
     try testing.expect(app.files.wanted_path() != null);
     // Session -> X: file B, with X's Diff on screen.
-    app.activate_worker_tab(0);
+    app.activate_subagent_tab(0);
     try testing.expectEqualStrings("src/b.zig", app.files.open_path().?);
     try testing.expect(!app.diff.file_shown);
     // X closes its file; the session keeps file A.
     app.files.open_len = 0;
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     try testing.expectEqualStrings("src/a.zig", app.files.open_path().?);
-    app.activate_worker_tab(0);
+    app.activate_subagent_tab(0);
     try testing.expectEqual(null, app.files.open_path());
     // A switch to another session and back keeps the session's file tab.
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     try app.set_current("other");
     try testing.expectEqual(null, app.files.open_path());
     try app.set_current("root");
@@ -1655,14 +1655,14 @@ test "worker diff: each view keeps its own file tab and Diff state over switches
     try testing.expect(app.diff.file_shown);
 }
 
-test "link: fs/read worker sends the parent and worker for a preview and an ask excerpt" {
+test "link: fs/read subagent sends the parent and subagent for a preview and an ask excerpt" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-files",
+        .name = "subagent-files",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -1680,8 +1680,8 @@ test "link: fs/read worker sends the parent and worker for a preview and an ask 
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "wa", .state = "done" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "wa", .state = "done" });
+    app.open_subagent(0);
     try testing.expect(app.files.open(.{ .path = "notes" }));
     _ = try app.card.ask.ref_text(gpa, "notes:1", "notes", 1);
     app.intent = .read_path;
@@ -1693,7 +1693,7 @@ test "link: fs/read worker sends the parent and worker for a preview and an ask 
         try testing.expect(std.mem.find(u8, req, "\"method\":\"fs/read\"") != null);
         try testing.expect(std.mem.find(u8, req, window) != null);
         try testing.expect(std.mem.find(u8, req, "\"session\":\"root\"") != null);
-        try testing.expect(std.mem.find(u8, req, "\"worker\":\"wa\"") != null);
+        try testing.expect(std.mem.find(u8, req, "\"subagent\":\"wa\"") != null);
     }
 }
 
@@ -1711,16 +1711,16 @@ fn git_reply(comptime id: u32, comptime paths: []const []const u8) []const u8 {
 }
 
 // reference: src/gui/app_panel_keep.odin:123-160 (panel_keep_save and panel_keep_load run for
-// every tab, Git ones too) and src/gui/app_worker_git.odin:75-96 (a view change asks the worker's
+// every tab, Git ones too) and app_subagent_git.odin:75-96 (a view change asks the subagent's
 // own Git source again): session -> A -> session -> A on the Changes source.
-test "worker diff: a Git source loads each view's own changes and gets back its panel choices" {
+test "subagent diff: a Git source loads each view's own changes and gets back its panel choices" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-git-keep",
+        .name = "subagent-git-keep",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -1734,7 +1734,7 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "wa", .state = "running" });
+    try app.subagents.update(.{ .session = "wa", .state = "running" });
     app.diff.pick = .changes;
     app.panel_show();
     app.intent = .none;
@@ -1747,8 +1747,8 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     app.diff.files[1].open = false;
     app.diff.body.first = 1;
     // Session -> A: A's own worktree changes, with none of the session's choices.
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
     app.intent = .none;
     try testing.expect(app.diff_pending);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
@@ -1761,7 +1761,7 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     try testing.expectEqual(0, app.diff.body.first);
     app.diff.files[0].open = false;
     // A -> session: the session's changes, its closed section and its scroll come back.
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     app.intent = .none;
     try testing.expect(app.diff_pending);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
@@ -1772,7 +1772,7 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     try testing.expect(!app.diff.files[1].open);
     try testing.expectEqual(1, app.diff.body.first);
     // Session -> A: A's changes and its closed section come back.
-    app.activate_worker_tab(0);
+    app.activate_subagent_tab(0);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try writer.interface.writeAll(comptime git_reply(4, &.{ "a.txt", "w_a.txt" }));
@@ -1780,37 +1780,37 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     try testing.expectEqualStrings("a.txt", app.diff.path(0));
     try testing.expect(!app.diff.files[0].open);
     try testing.expect(app.diff.files[1].open);
-    try app.workers.update(.{ .session = "wb", .state = "running" });
-    app.open_worker(1);
+    try app.subagents.update(.{ .session = "wb", .state = "running" });
+    app.open_subagent(1);
     app.intent = .none;
-    try testing.expect(!app.diff.worker.active);
+    try testing.expect(!app.diff.subagent.active);
     try testing.expectEqual(0, app.diff.count);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
-    try writer.interface.writeAll(comptime git_reply(5, &.{"worker-b.txt"}));
+    try writer.interface.writeAll(comptime git_reply(5, &.{"subagent-b.txt"}));
     try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
-    try testing.expectEqualStrings("worker-b.txt", app.diff.path(0));
-    // Each load asked for its own view: the worker's carries its id.
+    try testing.expectEqualStrings("subagent-b.txt", app.diff.path(0));
+    // Each load asked for its own view: the subagent's carries its id.
     var buffer: [8192]u8 = undefined;
     var reader = peer.reader(testing.io, &buffer);
-    for ([_]bool{ false, true, false, true }) |worker| {
+    for ([_]bool{ false, true, false, true }) |subagent| {
         const request = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
         try testing.expect(std.mem.find(u8, request, "\"method\":\"vcs/diff\"") != null);
-        try testing.expectEqual(worker, std.mem.find(u8, request, "\"worker\":\"wa\"") != null);
+        try testing.expectEqual(subagent, std.mem.find(u8, request, "\"subagent\":\"wa\"") != null);
     }
     const request = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
-    try testing.expect(std.mem.find(u8, request, "\"worker\":\"wb\"") != null);
+    try testing.expect(std.mem.find(u8, request, "\"subagent\":\"wb\"") != null);
 }
 
-// no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference
+// no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_subagents.odin (the reference
 //   reads the run folder itself; audit 1202 B4 showed "Transcript file not found")
-test "worker timeline: a finished worker with no session reads its transcript by subscribe" {
+test "subagent timeline: a finished subagent with no session reads its transcript by subscribe" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-run-folder",
+        .name = "subagent-run-folder",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -1823,23 +1823,23 @@ test "worker timeline: a finished worker with no session reads its transcript by
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
         "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
-        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"title\":\"audit worker\"," ++
+        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"title\":\"audit subagent\"," ++
         "\"status\":\"idle\",\"last_seq\":1}," ++
         "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Worker transcript\"}}]}}}\n");
+        "\"data\":{\"text\":\"Subagent transcript\"}}]}}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "yw_d", .state = "done" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "yw_d", .state = "done" });
+    app.open_subagent(0);
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
-    try testing.expectEqual(1, app.worker_timeline.row_count());
+    try testing.expectEqual(1, app.subagent_timeline.row_count());
     var buffer: [@import("subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("(empty)", app.worker_empty_text(&buffer));
-    // The run's own title names it, also after a restart (audit 1202 M9: "Unnamed worker").
-    try testing.expectEqualStrings("audit worker", app.worker_label(0));
+    try testing.expectEqualStrings("(empty)", app.subagent_empty_text(&buffer));
+    // The run's own title names it, also after a restart (audit 1202 M9: "Unnamed subagent").
+    try testing.expectEqualStrings("audit subagent", app.subagent_label(0));
 }
 
 /// Applies the events that came, up to a limit.
@@ -1853,7 +1853,7 @@ fn drain_events(app: *App, client: *Client, scratch: std.mem.Allocator) !u32 {
 }
 
 /// Lets the next ask for a run's events come due, then performs it.
-fn poll_worker(
+fn poll_subagent(
     t: *Testing,
     ctx: *Context,
     app: *App,
@@ -1861,23 +1861,23 @@ fn poll_worker(
     scratch: std.mem.Allocator,
 ) !void {
     _ = try t.settle(ctx, app);
-    t.clock_ms += app_file.WORKER_POLL_MS;
+    t.clock_ms += app_file.SUBAGENT_POLL_MS;
     _ = try t.settle(ctx, app);
-    try testing.expectEqual(app_file.Intent.worker_poll, app.intent);
+    try testing.expectEqual(app_file.Intent.subagent_poll, app.intent);
     try link.perform(app, client, scratch, .{ .id = "project" });
 }
 
-// reference: src/gui/app_workers.odin:902 (worker_tick reads the worker's transcript again while
+// reference: app_subagents.odin:902 (subagent_tick reads the subagent's transcript again while
 // it runs). The user's capture of 2026-12-04: "Thinking for 27m 11s" stayed the last row while
-// the worker ran dozens of tools; the host sends no event of a run read from its run folder.
-test "worker run: a run read from its run folder shows each new thought, tool row and result" {
+// the subagent ran dozens of tools; the host sends no event of a run read from its run folder.
+test "subagent run: a run read from its run folder shows each new thought, tool row and result" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-run-poll",
+        .name = "subagent-run-poll",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -1899,10 +1899,10 @@ test "worker run: a run read from its run folder shows each new thought, tool ro
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "yw_r", .state = "running" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "yw_r", .state = "running" });
+    app.open_subagent(0);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
-    try testing.expectEqual(2, app.worker_timeline.row_count());
+    try testing.expectEqual(2, app.subagent_timeline.row_count());
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(100, 30));
@@ -1920,10 +1920,10 @@ test "worker run: a run read from its run folder shows each new thought, tool ro
         "\"type\":\"item.started\",\"item\":\"c_1\",\"data\":{\"id\":\"c_1\"," ++
         "\"kind\":\"tool_call\",\"status\":\"running\",\"turn\":\"t1\"," ++
         "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"ls -la src\"}}}}}\n");
-    try poll_worker(&t, ctx, &app, &client, scratch);
+    try poll_subagent(&t, ctx, &app, &client, scratch);
     try testing.expectEqual(2, try drain_events(&app, &client, scratch));
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(3, app.worker_timeline.row_count());
+    try testing.expectEqual(3, app.subagent_timeline.row_count());
     try testing.expect(std.mem.find(u8, t.recorded(), "\"Thought\"") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Thinking") == null);
     try testing.expect(
@@ -1941,39 +1941,39 @@ test "worker run: a run read from its run folder shows each new thought, tool ro
         "\"type\":\"item.started\",\"item\":\"c_2\",\"data\":{\"id\":\"c_2\"," ++
         "\"kind\":\"tool_call\",\"status\":\"running\",\"turn\":\"t1\"," ++
         "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"wc -l src/main.zig\"}}}}}\n");
-    try poll_worker(&t, ctx, &app, &client, scratch);
+    try poll_subagent(&t, ctx, &app, &client, scratch);
     try testing.expectEqual(2, try drain_events(&app, &client, scratch));
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(4, app.worker_timeline.row_count());
+    try testing.expectEqual(4, app.subagent_timeline.row_count());
     try testing.expect(
         std.mem.find(u8, t.recorded(), "2 tools · ran 2 commands · 1 running\"") != null,
     );
 
-    // The worker ends: one more ask brings its last events, then the asks stop.
-    try app.workers.update(.{ .session = "yw_r", .state = "done" });
+    // The subagent ends: one more ask brings its last events, then the asks stop.
+    try app.subagents.update(.{ .session = "yw_r", .state = "done" });
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":5}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":6," ++
         "\"type\":\"item.started\",\"item\":\"a_1\",\"data\":{\"id\":\"a_1\"," ++
         "\"kind\":\"agent_message\",\"status\":\"completed\",\"turn\":\"t1\"," ++
         "\"data\":{\"text\":\"Scan done.\"}}}}\n");
-    try poll_worker(&t, ctx, &app, &client, scratch);
+    try poll_subagent(&t, ctx, &app, &client, scratch);
     try testing.expectEqual(1, try drain_events(&app, &client, scratch));
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Scan done.") != null);
-    t.clock_ms += 10 * app_file.WORKER_POLL_MS;
+    t.clock_ms += 10 * app_file.SUBAGENT_POLL_MS;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent.none, app.intent);
 }
 
-// reference: src/gui/app_worker_refresh_test.odin:485 (worker_tab_label uses worker name at once)
-test "worker objective: subagents/list name shows on tab at once and survives empty session/read" {
+// reference: app_subagent_refresh_test.odin:485 (subagent_tab_label uses name at once)
+test "subagent objective: subagents/list name shows on tab and survives empty session/read" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-name",
+        .name = "subagent-name",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -1993,51 +1993,57 @@ test "worker objective: subagents/list name shows on tab at once and survives em
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "yw_n", .state = "running", .name = "Refactor parser" });
-    app.open_worker(0);
-    // Before worker_read completes, the tab already shows the subagents/list run name.
-    try testing.expectEqualStrings("Refactor parser", app.worker_tab_label(0));
-    // An empty session/read title must not wipe the run name back to "Unnamed worker".
+    try app.subagents.update(.{ .session = "yw_n", .state = "running", .name = "Refactor parser" });
+    app.open_subagent(0);
+    // Before subagent_read completes, the tab already shows the subagents/list run name.
+    try testing.expectEqualStrings("Refactor parser", app.subagent_tab_label(0));
+    // An empty session/read title must not wipe the run name back to "Unnamed subagent".
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
-    try testing.expectEqualStrings("Refactor parser", app.worker_tab_label(0));
-    // A worker that first saw an empty name adopts the run name once subagent.updated brings it.
-    try app.workers.update(.{ .session = "yw_late", .state = "running" });
-    app.workers.set_name(app.workers.find("yw_late").?, "");
-    try testing.expectEqualStrings("Unnamed subagent", app.worker_label(1));
-    try app.workers.update(.{ .session = "yw_late", .state = "running", .name = "Late title" });
-    try testing.expectEqualStrings("Late title", app.worker_label(1));
+    try testing.expectEqualStrings("Refactor parser", app.subagent_tab_label(0));
+    // A subagent that first saw an empty name adopts the run name once subagent.updated brings it.
+    try app.subagents.update(.{ .session = "yw_late", .state = "running" });
+    app.subagents.set_name(app.subagents.find("yw_late").?, "");
+    try testing.expectEqualStrings("Unnamed subagent", app.subagent_label(1));
+    try app.subagents.update(.{ .session = "yw_late", .state = "running", .name = "Late title" });
+    try testing.expectEqualStrings("Late title", app.subagent_label(1));
 }
 
-// reference: src/gui/app_workers.odin:339 (worker_empty_text); the texts are
+// reference: src/gui/app_subagents.odin:339 (subagent_empty_text); the texts are
 // src/i18n/i18n.odin:800-802, 905 and 909 (EN).
-test "worker timeline: an empty view names why it has no rows" {
+test "subagent timeline: an empty view names why it has no rows" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current("root");
     var buffer: [@import("subagent_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("Transcript unavailable", app.worker_empty_text(&buffer));
-    try app.workers.update(.{ .session = "q", .state = "queued" });
-    try app.workers.update(.{ .session = "r", .state = "running" });
-    try app.workers.update(.{ .session = "d", .state = "done" });
-    app.open_worker(0);
+    try testing.expectEqualStrings("Transcript unavailable", app.subagent_empty_text(&buffer));
+    try app.subagents.update(.{ .session = "q", .state = "queued" });
+    try app.subagents.update(.{ .session = "r", .state = "running" });
+    try app.subagents.update(.{ .session = "d", .state = "done" });
+    app.open_subagent(0);
     try testing.expectEqualStrings("Queued: at most 4 subagents run at once; " ++
-        "it starts when one of them ends", app.worker_empty_text(&buffer));
-    app.open_worker(1);
-    try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
-    app.set_worker_load("r", .missing);
-    try testing.expectEqualStrings("Starting… its transcript shows once it writes", app.worker_empty_text(&buffer));
-    app.set_worker_load("r", .failed);
-    try testing.expectEqualStrings("Transcript could not be read", app.worker_empty_text(&buffer));
-    app.set_worker_load("r", .ready);
-    try testing.expectEqualStrings("(empty)", app.worker_empty_text(&buffer));
-    app.open_worker(2);
-    try testing.expectEqualStrings("Loading…", app.worker_empty_text(&buffer));
-    app.set_worker_load("d", .missing);
-    try testing.expectEqualStrings("Transcript file not found", app.worker_empty_text(&buffer));
+        "it starts when one of them ends", app.subagent_empty_text(&buffer));
+    app.open_subagent(1);
+    try testing.expectEqualStrings("Loading…", app.subagent_empty_text(&buffer));
+    app.set_subagent_load("r", .missing);
+    try testing.expectEqualStrings(
+        "Starting… its transcript shows once it writes",
+        app.subagent_empty_text(&buffer),
+    );
+    app.set_subagent_load("r", .failed);
+    try testing.expectEqualStrings(
+        "Transcript could not be read",
+        app.subagent_empty_text(&buffer),
+    );
+    app.set_subagent_load("r", .ready);
+    try testing.expectEqualStrings("(empty)", app.subagent_empty_text(&buffer));
+    app.open_subagent(2);
+    try testing.expectEqualStrings("Loading…", app.subagent_empty_text(&buffer));
+    app.set_subagent_load("d", .missing);
+    try testing.expectEqualStrings("Transcript file not found", app.subagent_empty_text(&buffer));
 }
 
 // no reference test: Zig GUI link S8 stubs replaced (subagents/pause, cleanup, trash, backend)
-test "link: quit_pause_workers calls subagents/pause for running workers and settles quit" {
+test "link: quit_pause_subagents calls subagents/pause for running subagents and settles quit" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2060,10 +2066,10 @@ test "link: quit_pause_workers calls subagents/pause for running workers and set
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    try app.workers.update(.{ .session = "yw_run", .state = "running" });
-    try app.workers.update(.{ .session = "yw_done", .state = "done" });
+    try app.subagents.update(.{ .session = "yw_run", .state = "running" });
+    try app.subagents.update(.{ .session = "yw_done", .state = "done" });
     app.quit_dialog.begin_stop(1, 100);
-    app.intent = .quit_pause_workers;
+    app.intent = .quit_pause_subagents;
 
     try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
     try testing.expect(app.quit_dialog.stop_settled(100, 10_000));
@@ -2075,19 +2081,19 @@ test "link: quit_pause_workers calls subagents/pause for running workers and set
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
 }
 
-// reference: src/gui/app_worker_model.odin:177 (worker_resume), :218 (toast "%s: %s").
-// no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
+// reference: src/gui/app_subagent_model.odin:177 (subagent_resume), :218 (toast "%s: %s").
+// no reference test: git grep -n -E 'target_resume|subagent_resume\(' a0301b53d
 //   -- 'src/gui/*_test.odin'
-// reference: src/agent/workers_test.odin:489 (test_limits_sync_two_windows): the first send
+// reference: src/agent/subagents_test.odin:489 (test_limits_sync_two_windows): the first send
 // writes only where no limits are yet, a scan without a change sends nothing, a change sends.
-test "link: Settings > Workers limits go to the host at the start and at each change" {
+test "link: Settings > Subagents limits go to the host at the start and at each change" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-limits-test",
+        .name = "subagent-limits-test",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2106,8 +2112,8 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    app.workers_max = 4;
-    app.workers_max_session = 4;
+    app.subagents_max = 4;
+    app.subagents_max_session = 4;
 
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
@@ -2118,7 +2124,7 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
     try testing.expect(std.mem.find(u8, first, "\"missing\":true") != null);
 
     for (0..3) |_| try link.sync_limits(&app, &client, arena.allocator());
-    app.workers_max = 12;
+    app.subagents_max = 12;
     try link.sync_limits(&app, &client, arena.allocator());
     const second = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
     try testing.expect(std.mem.find(u8, second, "\"global\":12,\"session\":4") != null);
@@ -2126,14 +2132,14 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
     try testing.expectEqual(@as(u32, 0), app.toasts.count);
 }
 
-test "link: worker_resume calls subagents/resume and toasts Resume with the run" {
+test "link: subagent_resume calls subagents/resume and toasts Resume with the run" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-resume-test",
+        .name = "subagent-resume-test",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2150,7 +2156,7 @@ test "link: worker_resume calls subagents/resume and toasts Resume with the run"
     var app: App = .init(gpa);
     defer app.deinit();
     app.pending_resume = try .from("yw_p");
-    app.intent = .worker_resume;
+    app.intent = .subagent_resume;
 
     try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
     try testing.expectEqual(null, app.pending_resume);
@@ -2164,17 +2170,17 @@ test "link: worker_resume calls subagents/resume and toasts Resume with the run"
     try testing.expectEqualStrings("Resume: yw_p", app.toasts.items()[0].text());
 }
 
-// no reference test: git grep -n -e worker_model_apply -e wm_tick a0301b53d --
-// 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_worker_model.odin:222-224
+// no reference test: git grep -n -e subagent_model_apply -e wm_tick a0301b53d --
+// 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_subagent_model.odin:222-224
 // (wm_tick) and src/i18n/i18n.odin:2112 (target_model).
-test "link: a worker's model pick calls subagents/set_model and toasts the change" {
+test "link: a subagent's model pick calls subagents/set_model and toasts the change" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-model-test",
+        .name = "subagent-model-test",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2186,17 +2192,17 @@ test "link: a worker's model pick calls subagents/set_model and toasts the chang
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32008," ++
-        "\"message\":\"no worker \\\"yw_run\\\"\",\"data\":{\"kind\":\"not_found\"}}}\n");
+        "\"message\":\"no subagent \\\"yw_run\\\"\",\"data\":{\"kind\":\"not_found\"}}}\n");
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    const worker = try @import("subagent_tabs.zig").RunId.from("yw_run");
+    const subagent = try @import("subagent_tabs.zig").RunId.from("yw_run");
     const typed = "fake/picked";
     @memcpy(app.palette.typed_bytes[0..typed.len], typed);
     app.palette.typed_len = typed.len;
-    app.intent = .{ .set_worker_model = .{ .worker = worker, .chosen = .typed } };
+    app.intent = .{ .set_subagent_model = .{ .subagent = subagent, .chosen = .typed } };
     try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
 
     var rbuf: [4096]u8 = undefined;
@@ -2208,28 +2214,30 @@ test "link: a worker's model pick calls subagents/set_model and toasts the chang
     try testing.expectEqual(1, app.toasts.count);
     try testing.expectEqualStrings("yw_run → fake/picked", app.toasts.list[0].text());
 
-    app.intent = .{ .set_worker_model = .{ .worker = worker, .chosen = .{ .thinking = .high } } };
+    app.intent = .{
+        .set_subagent_model = .{ .subagent = subagent, .chosen = .{ .thinking = .high } },
+    };
     try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
     const second = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
     try testing.expect(std.mem.find(u8, second, "\"thinking\":\"high\"") != null);
     try testing.expect(std.mem.find(u8, second, "\"model\"") == null);
     try testing.expectEqual(2, app.toasts.count);
     try testing.expectEqualStrings(
-        "Change model…: no worker \"yw_run\"",
+        "Change model…: no subagent \"yw_run\"",
         app.toasts.list[1].text(),
     );
 }
 
-// reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu: "Change model…" on a Ymir worker row)
-// and src/gui/app_worker_model.odin:53 (worker_model_open: palette picks for that worker).
-test "link: clicking Change model on a worker menu sends subagents/set_model" {
+// reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu: "Change model…" on a Ymir subagent row)
+// and src/gui/app_subagent_model.odin:53 (subagent_model_open: palette picks for that subagent).
+test "link: clicking Change model on a subagent menu sends subagents/set_model" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-model-click-test",
+        .name = "subagent-model-click-test",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2252,7 +2260,7 @@ test "link: clicking Change model on a worker menu sends subagents/set_model" {
 
     try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try app.set_current("root");
-    _ = app.load_workers(&.{.{
+    _ = app.load_subagents(&.{.{
         .session = "yw_run",
         .state = "running",
         .name = "Tune the model",
@@ -2264,7 +2272,7 @@ test "link: clicking Change model on a worker menu sends subagents/set_model" {
     }} }, &.{});
     _ = try t.settle(ctx, &app);
 
-    // Right-click the Ymir worker row, then click "Change model…" in its context menu.
+    // Right-click the Ymir subagent row, then click "Change model…" in its context menu.
     const row_center = try Testing.center_of(ctx, "child_0_0");
     try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = row_center } });
     _ = try t.settle(ctx, &app);
@@ -2280,7 +2288,7 @@ test "link: clicking Change model on a worker menu sends subagents/set_model" {
     // Pick the first model in the open palette and run the link to send subagents/set_model.
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(.set_worker_model, std.meta.activeTag(app.intent));
+    try testing.expectEqual(.set_subagent_model, std.meta.activeTag(app.intent));
     try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
 
     var rbuf: [4096]u8 = undefined;
@@ -2321,7 +2329,7 @@ test "link: cleanup_request dispatches x-ymir/subagents/cleanup plan and discard
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    app.cleanup.open_worker(.{ .id = "yw_1", .label = "lane", .needs_you = true });
+    app.cleanup.open_subagent(.{ .id = "yw_1", .label = "lane", .needs_you = true });
     app.cleanup.start(.plan);
     app.cleanup_pending = app.cleanup.take_request();
     app.intent = .cleanup_request;
@@ -2606,7 +2614,7 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
             "{\"item\":\"i_1\",\"queued\":false,\"seq\":1}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"session\":{\"id\":\"s_1\"," ++
             "\"status\":\"idle\",\"last_seq\":0}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"workers\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"subagents\":[]}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
             "\"snapshot_seq\":0,\"session\":{\"id\":\"s_0\"," ++
             "\"status\":\"idle\",\"last_seq\":0}}}}\n" ++
@@ -2615,14 +2623,14 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
             "{\"item\":\"i_2\",\"queued\":false,\"seq\":1}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"session\":{\"id\":\"s_0\"," ++
             "\"status\":\"idle\",\"last_seq\":0}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"workers\":[]}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"subagents\":[]}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
-    // The sidebar already shows s_0 with a worker.
+    // The sidebar already shows s_0 with a subagent.
     const listed = [_]ymir_client.wire.SessionSummary{.{ .id = "s_0", .status = .idle }};
     const roster = [_]ymir_client.wire.SubagentInfo{.{ .session = "w_0", .state = "running" }};
     var page: link.SessionPage = .{ .sessions = &listed };
@@ -2637,7 +2645,7 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
     try testing.expectEqualStrings("s_1", app.current().?);
     try testing.expect(app.open_details != null);
     try testing.expectEqualStrings("", app.composer.notice());
-    // The listing reads no roster per session, and s_0 keeps its worker row.
+    // The listing reads no roster per session, and s_0 keeps its subagent row.
     try testing.expectEqual(1, app.side.background.owner_count);
     try testing.expectEqualStrings("s_0", app.side.background.owners[0].get());
 
@@ -2682,17 +2690,17 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
     try testing.expectEqual(null, try reader.interface.takeDelimiter('\n'));
 }
 
-// Lesson sidebar-git-counts (the old app's docs/lessons/worker-view/sidebar-git-counts.md): a
-// worker row counts the worker's Diff view read (`vcs/diff` with the worker), not its
+// Lesson sidebar-git-counts (the old app's docs/lessons/subagent-view/sidebar-git-counts.md): a
+// subagent row counts the subagent's Diff view read (`vcs/diff` with the subagent), not its
 // transcript, and a refresh that fails keeps the count, marked pending.
-test "worker diff: poll_subagent_diffs counts vcs/diff and keeps count on failure" {
+test "subagent diff: poll_subagent_diffs counts vcs/diff and keeps count on failure" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-diff-git",
+        .name = "subagent-diff-git",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2713,7 +2721,7 @@ test "worker diff: poll_subagent_diffs counts vcs/diff and keeps count on failur
     defer app.deinit();
     try app.set_current("root");
     app.wall_ms = 1_800_000_000_000;
-    try app.workers.update(.{ .session = "w", .state = "running" });
+    try app.subagents.update(.{ .session = "w", .state = "running" });
     try link.poll_subagent_diffs(&app, &client, arena.allocator());
     var req_buf: [512]u8 = undefined;
     var peer_reader = peer.reader(testing.io, &req_buf);
@@ -2732,25 +2740,25 @@ test "worker diff: poll_subagent_diffs counts vcs/diff and keeps count on failur
     try testing.expect(kept.ready and kept.pending);
 }
 
-fn worker_questions(out: *std.Io.Writer, first: u32, end: u32) !void {
+fn subagent_questions(out: *std.Io.Writer, first: u32, end: u32) !void {
     for (first..end) |index| {
         if (index > first) try out.writeByte(',');
         try out.print(
             "{{\"id\":\"w_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-                "\"data\":{{\"text\":\"Worker Q {d}\"}}}}",
+                "\"data\":{{\"text\":\"Subagent Q {d}\"}}}}",
             .{ index, index },
         );
     }
 }
 
-test "worker timeline: the tab opens with the auto tail and loads older items at the top" {
+test "subagent timeline: the tab opens with the auto tail and loads older items at the top" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var host: FakeHost = try .init(io);
     defer host.deinit(io);
     var client: Client = try .init(gpa, io, .{
-        .name = "worker-tail",
+        .name = "subagent-tail",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2768,18 +2776,18 @@ test "worker timeline: the tab opens with the auto tail and loads older items at
     var replies: std.Io.Writer.Allocating = .init(scratch);
     try replies.writer.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
-            "\"session\":{\"id\":\"w\",\"title\":\"Worker\",\"status\":\"idle\"," ++
+            "\"session\":{\"id\":\"w\",\"title\":\"Subagent\",\"status\":\"idle\"," ++
             "\"last_seq\":140}}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":140,\"snapshot\":{" ++
             "\"snapshot_seq\":140,\"session\":{\"id\":\"w\",\"status\":\"idle\"," ++
             "\"last_seq\":140},\"items\":[",
     );
-    try worker_questions(&replies.writer, 100, 140);
+    try subagent_questions(&replies.writer, 100, 140);
     try replies.writer.writeAll(
         "],\"history_cursor\":\"100\"}}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"items\":[",
     );
-    try worker_questions(&replies.writer, 60, 100);
+    try subagent_questions(&replies.writer, 60, 100);
     try replies.writer.writeAll(
         "],\"next\":\"60\"}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{" ++
@@ -2794,13 +2802,13 @@ test "worker timeline: the tab opens with the auto tail and loads older items at
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.workers.update(.{ .session = "w", .state = "done" });
-    try app.workers.update(.{ .session = "w2", .state = "done" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "w", .state = "done" });
+    try app.subagents.update(.{ .session = "w2", .state = "done" });
+    app.open_subagent(0);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqualStrings("", app.composer.notice());
-    try testing.expectEqual(40, app.worker_timeline.row_count());
-    try testing.expectEqualStrings("100", app.worker_timeline.history_cursor().?);
+    try testing.expectEqual(40, app.subagent_timeline.row_count());
+    try testing.expectEqualStrings("100", app.subagent_timeline.history_cursor().?);
 
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(io, &rbuf);
@@ -2822,8 +2830,8 @@ test "worker timeline: the tab opens with the auto tail and loads older items at
     const pos = try Testing.center_of(ctx, "timeline");
     try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -1000 } } });
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(0, app.worker_view.last_first);
-    try testing.expectEqual(app_file.Intent{ .older_items = .worker }, app.intent);
+    try testing.expectEqual(0, app.subagent_view.last_first);
+    try testing.expectEqual(app_file.Intent{ .older_items = .subagent }, app.intent);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqualStrings("", app.composer.notice());
 
@@ -2832,17 +2840,17 @@ test "worker timeline: the tab opens with the auto tail and loads older items at
     try testing.expect(std.mem.find(u8, req3, "\"method\":\"session/items\"") != null);
     try testing.expect(std.mem.find(u8, req3, "\"session\":\"w\"") != null);
     try testing.expect(std.mem.find(u8, req3, "\"before\":\"100\"") != null);
-    try testing.expectEqual(80, app.worker_timeline.row_count());
+    try testing.expectEqual(80, app.subagent_timeline.row_count());
     try testing.expectEqual(0, app.timeline.row_count());
-    try testing.expectEqualStrings("60", app.worker_timeline.history_cursor().?);
+    try testing.expectEqualStrings("60", app.subagent_timeline.history_cursor().?);
 
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(40, app.worker_view.line_at(app.worker_view.last_first).row);
-    try testing.expect(std.mem.find(u8, t.recorded(), "Worker Q 100") != null);
+    try testing.expectEqual(40, app.subagent_view.line_at(app.subagent_view.last_first).row);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Subagent Q 100") != null);
 
-    // A host without session/items still gets a full worker snapshot.
+    // A host without session/items still gets a full subagent snapshot.
     client.served.remove(.@"session/items");
-    app.open_worker(1);
+    app.open_subagent(1);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqualStrings("", app.composer.notice());
     _ = try reader.interface.takeDelimiterExclusive('\n');
@@ -2883,14 +2891,14 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
         );
     }
     try replies.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"items\":[");
-    try worker_questions(&replies.writer, 60, 100);
+    try subagent_questions(&replies.writer, 60, 100);
     try replies.writer.writeAll(
         "],\"next\":\"60\"}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32603," ++
             "\"message\":\"temporary failure\"}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"items\":[",
     );
-    try worker_questions(&replies.writer, 20, 60);
+    try subagent_questions(&replies.writer, 20, 60);
     try replies.writer.writeAll("],\"next\":\"20\"}}\n");
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(replies.written());
@@ -2900,7 +2908,7 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
         "{\"snapshot_seq\":140,\"session\":{\"id\":\"s_r\",\"status\":\"idle\"," ++
             "\"last_seq\":140},\"items\":[",
     );
-    try worker_questions(&snap_json.writer, 100, 140);
+    try subagent_questions(&snap_json.writer, 100, 140);
     try snap_json.writer.writeAll("],\"history_cursor\":\"100\"}");
     const snap = try std.json.parseFromSliceLeaky(
         ymir_client.wire.Snapshot,
@@ -3172,7 +3180,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
     const open_replies =
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":3,\"snapshot\":" ++
         "{\"session\":{\"id\":\"s_1\",\"title\":\"One\",\"status\":\"idle\",\"last_seq\":3}," ++
-        "\"items\":[],\"snapshot_seq\":3,\"workers\":[]}}}\n" ++
+        "\"items\":[],\"snapshot_seq\":3,\"subagents\":[]}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n";
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(open_replies);
@@ -3192,7 +3200,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
             "{\"id\":\"s_1\",\"title\":\"One\"," ++
             "\"status\":\"idle\",\"last_seq\":3},\"settings\":[],\"stats\":{}}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"settings\":[]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"workers\":[]}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"subagents\":[]}}\n",
     );
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expect(app.open_details == null);
@@ -3217,7 +3225,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"last_seq\":1,\"snapshot\":" ++
             "{\"session\":{\"id\":\"s_unlisted\",\"title\":\"Unlisted\",\"status\":\"idle\"," ++
-            "\"last_seq\":1},\"items\":[],\"snapshot_seq\":1,\"workers\":[]}}}\n" ++
+            "\"last_seq\":1},\"items\":[],\"snapshot_seq\":1,\"subagents\":[]}}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"models\":[]}}\n",
     );
     app.intent = .restart_session;
@@ -3231,7 +3239,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
             "\"title\":\"Unlisted\",\"status\":\"idle\",\"last_seq\":1}," ++
             "\"settings\":[],\"stats\":{}}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"settings\":[]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"workers\":[]}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"subagents\":[]}}\n",
     );
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expect(app.open_details == null);
@@ -3248,7 +3256,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
     try testing.expect(std.mem.find(u8, req10, "\"method\":\"subagents/list\"") != null);
 }
 
-test "link: an opened folder keeps the worker rows of the left session" {
+test "link: an opened folder keeps the subagent rows of the left session" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3273,13 +3281,13 @@ test "link: an opened folder keeps the worker rows of the left session" {
     client.served.insert(.@"subagents/list");
     var peer = try host.server.accept(io);
     defer peer.close(io);
-    // Folder b lists one session with no workers; the left session s_a runs 2 workers.
+    // Folder b lists one session with no subagents; the left session s_a runs 2 subagents.
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessions\":[" ++
             "{\"id\":\"s_b\",\"status\":\"idle\"}]}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"workers\":[" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"subagents\":[" ++
             "{\"session\":\"w_1\",\"state\":\"running\"}," ++
             "{\"session\":\"w_2\",\"state\":\"running\"}]}}\n",
     );
@@ -3291,17 +3299,17 @@ test "link: an opened folder keeps the worker rows of the left session" {
     const page: link.SessionPage = .{ .sessions = &.{.{ .id = "s_a", .status = .running }} };
     try link.install_sessions(&app, &page);
     try app.set_current("s_a");
-    try app.workers.update(.{ .session = "w_1", .state = "running" });
-    try app.workers.update(.{ .session = "w_2", .state = "running" });
+    try app.subagents.update(.{ .session = "w_1", .state = "running" });
+    try app.subagents.update(.{ .session = "w_2", .state = "running" });
     const open_row = app.find_session("s_a") orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(2, app.worker_rows(open_row).count);
+    try testing.expectEqual(2, app.subagent_rows(open_row).count);
 
     try testing.expect(link.open_folder(&app, &client, arena, root_b));
     try testing.expectEqualStrings("", app.composer.notice());
     const row = app.find_session("s_a") orelse return error.TestUnexpectedResult;
     try testing.expect(!app.is_current(row));
-    try testing.expectEqual(2, app.worker_rows(row).count);
-    try testing.expectEqual(0, app.worker_counts(row).more);
+    try testing.expectEqual(2, app.subagent_rows(row).count);
+    try testing.expectEqual(0, app.subagent_counts(row).more);
 }
 
 test "link: load_project_draft starts async model/list with full timeout and applies on read" {
@@ -3436,8 +3444,8 @@ test "link: list_paths retries root session when subagent files/find returns no 
     defer app.deinit();
     try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try app.set_current("root");
-    _ = app.load_workers(&.{.{ .session = "yw_done", .state = "done", .name = "Reviewer" }});
-    app.open_worker(0);
+    _ = app.load_subagents(&.{.{ .session = "yw_done", .state = "done", .name = "Reviewer" }});
+    app.open_subagent(0);
     try testing.expectEqualStrings("yw_done", app.files_session().?);
     app.files.result = .loading;
     app.intent = .list_paths;
@@ -3487,8 +3495,8 @@ test "link: list_paths keeps remote refusal local on subagent and root and propa
     defer app.deinit();
     try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try app.set_current("root");
-    _ = app.load_workers(&.{.{ .session = "yw_done", .state = "done", .name = "Reviewer" }});
-    app.open_worker(0);
+    _ = app.load_subagents(&.{.{ .session = "yw_done", .state = "done", .name = "Reviewer" }});
+    app.open_subagent(0);
     app.files.result = .loading;
     app.intent = .list_paths;
 
@@ -3579,8 +3587,8 @@ test "link: notice policy hides background errors in release and formats subagen
     // 3. User-action failure triggered while viewing a subagent tab attributes the subagent.
     try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try app.set_current("root");
-    _ = app.load_workers(&.{.{ .session = "yw_sub", .state = "running", .name = "Helper" }});
-    app.open_worker(0);
+    _ = app.load_subagents(&.{.{ .session = "yw_sub", .state = "running", .name = "Helper" }});
+    app.open_subagent(0);
     app.pending_rename_id = try .from("yw_sub");
     @memcpy(app.pending_rename_title[0..5], "Title");
     app.pending_rename_len = 5;
@@ -3640,29 +3648,29 @@ test "link: switching subagent tabs or active session clears stale failure notic
         .{ .id = "s_2", .title = "Second", .status = .idle },
     });
     try app.set_current("s_1");
-    _ = app.load_workers(&.{.{ .session = "yw_1", .state = "done", .name = "Reviewer" }});
+    _ = app.load_subagents(&.{.{ .session = "yw_1", .state = "done", .name = "Reviewer" }});
 
     // Failure notice on main clears when opening a subagent tab.
     app.composer.set_notice(.failure, "Compact context failed: busy", .{});
-    app.open_worker(0);
+    app.open_subagent(0);
     try testing.expectEqualStrings("", app.composer.notice());
 
     // Failure notice on a subagent tab clears when switching back to main.
     app.composer.set_notice(.failure, "Subagent: Compact context failed: no such session", .{});
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     try testing.expectEqualStrings("", app.composer.notice());
 
     // Failure notice on a subagent tab clears when closing that active tab.
-    app.open_worker(0);
+    app.open_subagent(0);
     app.composer.set_notice(.failure, "Subagent: Resume subagent failed: closed", .{});
-    app.close_worker_tab(0);
+    app.close_subagent_tab(0);
     try testing.expectEqualStrings("", app.composer.notice());
 
     // Informational notices stay across tab switches.
     app.composer.set_notice(.info, "Subagent list is partial", .{});
-    app.open_worker(0);
+    app.open_subagent(0);
     try testing.expectEqualStrings("Subagent list is partial", app.composer.notice());
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     try testing.expectEqualStrings("Subagent list is partial", app.composer.notice());
 
     // Failure notice clears when switching active sessions and when leaving a session.
@@ -3711,7 +3719,7 @@ test "link: 1-shot subscribe snapshot applies model, settings, and stats without
             "\"cache_read_usd\":0,\"cache_write_usd\":0}," ++
             "\"tree_cost\":{\"main\":0.30,\"subagents\":0.45,\"total\":0.75,\"unknown\":0}}}}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"workers\":[]}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"subagents\":[]}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -3769,7 +3777,7 @@ test "link: poll_subagent_diffs dispatches non-blockingly and completes in read_
     defer app.deinit();
     try app.set_current("root");
     app.wall_ms = 1_800_000_000_000;
-    try app.workers.update(.{ .session = "w_async", .state = "running" });
+    try app.subagents.update(.{ .session = "w_async", .state = "running" });
 
     // Peer has not written a reply yet: poll_subagent_diffs returns without blocking.
     try link.poll_subagent_diffs(&app, &client, arena.allocator());
@@ -3858,7 +3866,7 @@ test "link: finish_open dispatches secondary hydration asynchronously and comple
 
     // Now peer replies OUT OF ORDER: subagents/list (5), settings/read (4), session/read (3).
     try writer.interface.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"workers\":[" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"subagents\":[" ++
             "{\"session\":\"w_9\",\"state\":\"done\"}]}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"settings\":[" ++
             "{\"key\":\"mode\",\"value\":\"full\",\"scope\":\"session\"}]}}\n" ++
@@ -3884,5 +3892,5 @@ test "link: finish_open dispatches secondary hydration asynchronously and comple
     try testing.expectEqual(@as(i64, 70), app.status.input);
     try testing.expectEqual(@as(i64, 29), app.status.output);
     try testing.expectEqual(@as(i64, 128_000), app.status.context_window);
-    try testing.expect(app.workers.find("w_9") != null);
+    try testing.expect(app.subagents.find("w_9") != null);
 }

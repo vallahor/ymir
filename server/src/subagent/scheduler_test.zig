@@ -139,7 +139,7 @@ fn expect_idle_mail(db: Db, expected: ?[]const u8) !void {
 }
 
 // no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
-test "workers scheduler idle alarm: waits for the threshold and no running children" {
+test "subagents scheduler idle alarm: waits for the threshold and no running children" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -160,7 +160,7 @@ test "workers scheduler idle alarm: waits for the threshold and no running child
     try expect_idle_mail(rig.t.db, null); // The child is still running.
     try s.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "ok" } } });
     try s.send(.tick);
-    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 40 min, 0 running children");
+    try expect_idle_mail(rig.t.db, "subagent (yw_p): idle 40 min, 0 running children");
 
     rig.fake_clock.wall += twenty_minutes;
     try s.send(.tick);
@@ -168,7 +168,7 @@ test "workers scheduler idle alarm: waits for the threshold and no running child
 }
 
 // no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
-test "workers scheduler idle alarm: fires at 20 minutes" {
+test "subagents scheduler idle alarm: fires at 20 minutes" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -182,11 +182,11 @@ test "workers scheduler idle alarm: fires at 20 minutes" {
     try expect_idle_mail(rig.t.db, null);
     rig.fake_clock.wall += 1;
     try s.send(.tick);
-    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+    try expect_idle_mail(rig.t.db, "subagent (yw_p): idle 20 min, 0 running children");
 }
 
 // no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
-test "workers scheduler idle alarm: activity starts a new period" {
+test "subagents scheduler idle alarm: activity starts a new period" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -198,7 +198,7 @@ test "workers scheduler idle alarm: activity starts a new period" {
     const twenty_minutes = 20 * 60 * 1000;
     rig.fake_clock.wall += twenty_minutes;
     try s.send(.tick);
-    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+    try expect_idle_mail(rig.t.db, "subagent (yw_p): idle 20 min, 0 running children");
 
     rig.fake_clock.wall += twenty_minutes;
     try s.send(.{ .activity = .{ .run = parent, .tool = true } });
@@ -209,11 +209,11 @@ test "workers scheduler idle alarm: activity starts a new period" {
     try expect_idle_mail(rig.t.db, null); // Almost, but not yet.
     rig.fake_clock.wall += 1;
     try s.send(.tick);
-    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+    try expect_idle_mail(rig.t.db, "subagent (yw_p): idle 20 min, 0 running children");
 }
 
 // no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
-test "workers scheduler idle alarm: a timer wake starts a new period" {
+test "subagents scheduler idle alarm: a timer wake starts a new period" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -241,11 +241,11 @@ test "workers scheduler idle alarm: a timer wake starts a new period" {
     try expect_idle_mail(rig.t.db, null);
     rig.fake_clock.wall += 1;
     try s.send(.tick);
-    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+    try expect_idle_mail(rig.t.db, "subagent (yw_p): idle 20 min, 0 running children");
 }
 
 // no reference test: git grep -inE 'idle_alarm|0 running children' a0301b53d -- src
-test "workers scheduler idle alarm: zero disables it" {
+test "subagents scheduler idle alarm: zero disables it" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -261,12 +261,13 @@ test "workers scheduler idle alarm: zero disables it" {
 
     s.actor.config.idle_alarm_min = 20;
     try s.send(.tick);
-    try expect_idle_mail(rig.t.db, "worker (yw_p): idle 20 min, 0 running children");
+    try expect_idle_mail(rig.t.db, "subagent (yw_p): idle 20 min, 0 running children");
 }
 
-// reference: src/worker_host/actor.odin:362 (the text), src/worker_host/scheduler.odin:1039
-// (urgent mail from ymir to the parent); src/worker_host/actor_test.odin:288 checks "said nothing".
-test "workers scheduler: a stalled run's parent gets one urgent mail" {
+// reference: src/subagent_host/actor.odin:362 (the text), src/subagent_host/scheduler.odin:1039
+// (urgent mail from ymir to the parent); src/subagent_host/actor_test.odin:288 checks
+// "said nothing".
+test "subagents scheduler: a stalled run's parent gets one urgent mail" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -280,13 +281,13 @@ test "workers scheduler: a stalled run's parent gets one urgent mail" {
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expect(mails[0].urgent);
-    try testing.expectEqualStrings("[ymir] worker yw_q has said nothing for 10 min while no " ++
-        "tool runs (stalled): check on it (worker status), steer or cancel it.", mails[0].text);
+    try testing.expectEqualStrings("[ymir] subagent yw_q has said nothing for 10 min while no " ++
+        "tool runs (stalled): check on it (subagent status), steer or cancel it.", mails[0].text);
 }
 
-// reference: src/agent_core/workers_test.odin:782
-// reference: src/worker_host/limits_test.odin:40 (test_limits_global)
-test "workers scheduler limits: the global limit counts every tree; a change holds at once" {
+// reference: src/agent_core/subagents_test.odin:782
+// reference: src/subagent_host/limits_test.odin:40 (test_limits_global)
+test "subagents scheduler limits: the global limit counts every tree; a change holds at once" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -308,7 +309,7 @@ test "workers scheduler limits: the global limit counts every tree; a change hol
     try testing.expectEqual(@as(u32, 0), s.actor.get(b1).held_max);
 }
 
-test "workers scheduler limits: supervisors use own budget and never wait on worker slots" {
+test "subagents scheduler limits: orchestrators use own budget and never wait on subagent slots" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -327,19 +328,19 @@ test "workers scheduler limits: supervisors use own budget and never wait on wor
     try testing.expectEqual(run_module.State.queued, s.actor.get(w3).state);
     try testing.expectEqual(run_module.Held.global, s.actor.get(w3).held);
 
-    // Supervisors have their own cap separate from worker slots.
-    s.actor.config.supervisor_slots_max = 1;
+    // Orchestrators have their own cap separate from subagent slots.
+    s.actor.config.orchestrator_slots_max = 1;
     var sup2_run = try new_run("yw_s2", "sup:b", false);
     sup2_run.role = .orchestrator;
     const s2 = try s.start(sup2_run);
     try s.send(.tick);
     try testing.expectEqual(run_module.State.queued, s.actor.get(s2).state);
-    try testing.expectEqual(run_module.Held.supervisor, s.actor.get(s2).held);
+    try testing.expectEqual(run_module.Held.orchestrator, s.actor.get(s2).held);
     try testing.expectEqual(@as(u32, 1), s.actor.get(s2).held_max);
 }
 
-// reference: src/worker_host/limits_test.odin:62 (test_limits_session)
-test "workers scheduler limits: the session limit counts one tree; another session still starts" {
+// reference: src/subagent_host/limits_test.odin:62 (test_limits_session)
+test "subagents scheduler limits: the session limit counts one tree; another session still starts" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -360,7 +361,7 @@ test "workers scheduler limits: the session limit counts one tree; another sessi
     try testing.expectEqual(run_module.State.running, s.actor.get(b1).state);
 }
 
-test "workers scheduler: runs a request; the end notice is mail to the parent" {
+test "subagents scheduler: runs a request; the end notice is mail to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -370,7 +371,7 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
     try s.send(.{ .turn_ended = .{
         .run = p,
-        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
     } });
     // Two model calls in the turn: a tool call, then the answer.
     try s.send(.{ .turn_ended = .{
@@ -386,9 +387,12 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.child_end, mails[0].kind());
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
-        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\n" ++
+            "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+            "unknown (excludes summaries and keepwarm)\n\nchild result",
+        mails[0].text,
+    );
 }
 
 /// The child end notices in `recipient`'s mail that name run `id`.
@@ -406,9 +410,9 @@ fn child_ends_of(db: Db, recipient: []const u8, id: []const u8) !usize {
 }
 
 // no reference test: the reference cancels the children of a failed parent
-// (src/worker_host/scheduler.odin:844 at a0301b53d), so no child end outlives it. User
+// (src/subagent_host/scheduler.odin:844 at a0301b53d), so no child end outlives it. User
 // decision 2026-12-03: the end goes to the nearest live ancestor, else the session.
-test "workers scheduler: a child of a failed parent reports to the nearest live ancestor" {
+test "subagents scheduler: a child of a failed parent reports to the nearest live ancestor" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -436,8 +440,8 @@ test "workers scheduler: a child of a failed parent reports to the nearest live 
     try testing.expectEqual(@as(usize, 1), try child_ends_of(rig.t.db, "sup:s1", "yw_g2"));
 }
 
-// no reference test: git grep -n 'MailKind\|child_end' a0301b53d -- src/worker_host
-test "supervisor stall A1: scheduler stores child end with its notice" {
+// no reference test: git grep -n 'MailKind\|child_end' a0301b53d -- src/subagent_host
+test "orchestrator stall A1: scheduler stores child end with its notice" {
     var rig = try Rig.init();
     defer rig.deinit();
     var scheduler = rig.scheduler(NoticeHook.none);
@@ -462,9 +466,9 @@ test "supervisor stall A1: scheduler stores child end with its notice" {
     try testing.expectEqualStrings("0123456789012345678901234567890123456789", tip);
 }
 
-// no reference test: git grep -n 'child_end' a0301b53d -- src/worker_host
+// no reference test: git grep -n 'child_end' a0301b53d -- src/subagent_host
 // The planner stores the verdict independently of the review's prose.
-test "supervisor stall A1: reviewer end keeps the verdict from the plan" {
+test "orchestrator stall A1: reviewer end keeps the verdict from the plan" {
     var rig = try Rig.init();
     defer rig.deinit();
     var tmp = testing.tmpDir(.{});
@@ -494,13 +498,13 @@ test "supervisor stall A1: reviewer end keeps the verdict from the plan" {
     try testing.expectEqual(.changes, event.verdict orelse return error.TestUnexpectedResult);
 }
 
-test "workers scheduler: the end notice counts a turn per assistant message, not per turn end" {
+test "subagents scheduler: the end notice counts a turn per assistant message, not per turn end" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     const c = try s.start(try new_run("yw_c", "sup:s1", false));
-    // Two model calls in one turn, as a worker that reads its mail mid-turn.
+    // Two model calls in one turn, as a subagent that reads its mail mid-turn.
     try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 3, .output = 1, .calls = 1 } } });
     try s.send(.{ .turn_ended = .{
         .run = c,
@@ -513,7 +517,7 @@ test "workers scheduler: the end notice counts a turn per assistant message, not
     try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 2 turns, 10 tokens,") != null);
 }
 
-test "workers scheduler: each message counts the active time of the running runs" {
+test "subagents scheduler: each message counts the active time of the running runs" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -527,9 +531,12 @@ test "workers scheduler: each message counts the active time of the running runs
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 1 turns, 0 tokens, 1 s active; answer cost own: cost unknown; subtree: cost " ++
-        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\n" ++
+            "Usage: 1 turns, 0 tokens, 1 s active; answer cost own: cost unknown; subtree: cost " ++
+            "unknown (excludes summaries and keepwarm)\n\nchild result",
+        mails[0].text,
+    );
 }
 
 /// The states of the updates that went out, in order.
@@ -548,7 +555,7 @@ const UpdateLog = struct {
     }
 };
 
-test "workers scheduler: a failed run's update goes out once; its told write sends none" {
+test "subagents scheduler: a failed run's update goes out once; its told write sends none" {
     var rig = try Rig.init();
     defer rig.deinit();
     var log: UpdateLog = .{};
@@ -572,7 +579,7 @@ test "workers scheduler: a failed run's update goes out once; its told write sen
     );
 }
 
-test "workers scheduler: end notice subtree cost/tokens sum children; own is run's" {
+test "subagents scheduler: end notice subtree cost/tokens sum children; own is run's" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -614,7 +621,7 @@ test "workers scheduler: end notice subtree cost/tokens sum children; own is run
     try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 1 turns, 137 tokens,") != null);
 }
 
-test "workers scheduler: a run's end lets its claims go; the next in line gets them" {
+test "subagents scheduler: a run's end lets its claims go; the next in line gets them" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -647,7 +654,7 @@ test "workers scheduler: a run's end lets its claims go; the next in line gets t
     try testing.expectEqual(@as(usize, 0), bus.wants.items.len);
 }
 
-test "workers scheduler: the end notice shows the open steps of the run's plan before the answer" {
+test "subagents scheduler: end notice shows open steps of run plan before answer" {
     var rig = try Rig.init();
     defer rig.deinit();
     var tmp = testing.tmpDir(.{});
@@ -680,7 +687,7 @@ test "workers scheduler: the end notice shows the open steps of the run's plan b
     var want_buffer: [512]u8 = undefined;
     const want = try std.mem.print(&want_buffer, "(excludes summaries and keepwarm)\n\n" ++
         "P{d}.1 Build: incomplete\nThis snapshot is status: it authorizes no restart or " ++
-        "resend by itself; your task decides whether to resume this worker.\n\nok", .{plan});
+        "resend by itself; your task decides whether to resume this subagent.\n\nok", .{plan});
     try testing.expect(std.mem.endsWith(u8, mails[0].text, want));
     // A review run that wrote no review entry: its notice says its report is no approval.
     var review = try new_run("yw_r", "sup:s1", false);
@@ -690,11 +697,11 @@ test "workers scheduler: the end notice shows the open steps of the run's plan b
     const told = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, told);
     try testing.expectEqual(@as(usize, 1), told.len);
-    try testing.expect(std.mem.startsWith(u8, told[0].text, "[ymir_worker completed] " ++
-        "**worker** (runId `yw_r`, exit 0)\nNo verdict recorded: this review run ended"));
+    try testing.expect(std.mem.startsWith(u8, told[0].text, "[ymir_subagent completed] " ++
+        "**subagent** (runId `yw_r`, exit 0)\nNo verdict recorded: this review run ended"));
 }
 
-test "workers scheduler: a drift sets the status; its second level tells the parent once" {
+test "subagents scheduler: a drift sets the status; its second level tells the parent once" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -717,8 +724,8 @@ test "workers scheduler: a drift sets the status; its second level tells the par
         const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
-        try testing.expectEqualStrings("[ymir focus] worker yw_d drifts (idle, past its " ++
-            "threshold twice): t2. Read its activity (worker activity id=yw_d), then steer it " ++
+        try testing.expectEqualStrings("[ymir focus] subagent yw_d drifts (idle, past its " ++
+            "threshold twice): t2. Read its activity (subagent activity id=yw_d), then steer it " ++
             "back to one concrete deliverable and check, or one bounded finding for read-only " ++
             "work. Do not force edits or cancel solely on this heuristic.", mails[0].text);
         try testing.expect(mails[0].urgent);
@@ -730,7 +737,7 @@ test "workers scheduler: a drift sets the status; its second level tells the par
     try testing.expectEqual(Status.Reason.working, Status.status_of(s.actor.get(w), .{}).reason);
 }
 
-test "workers scheduler: a turn without report tells the parent its last text, then its end" {
+test "subagents scheduler: a turn without report tells the parent its last text, then its end" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -747,10 +754,13 @@ test "workers scheduler: a turn without report tells the parent its last text, t
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
         try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
-        try testing.expectEqualStrings("[ymir_worker no_report] **worker** (runId `yw_w`) wa\n\n" ++
-            "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it " ++
-            "once to call report{}. Next: wait for its end (it comes next), or steer or " ++
-            "cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
+        try testing.expectEqualStrings(
+            "[ymir_subagent no_report] **subagent** (runId `yw_w`) wa\n\n" ++
+                "Status: queued: report_nudge\nIts turn ended without report{}; the host asked " ++
+                "it once to call report{}. Next: wait for its end (it comes next), or steer or " ++
+                "cancel it.\n\nLast text:\nREPORT ALPHA",
+            mails[0].text,
+        );
     }
     // The nudged turn ends: the end notice follows; no second nudge.
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
@@ -760,7 +770,7 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     try testing.expect(std.mem.startsWith(
         u8,
         mails[0].text,
-        "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
+        "[ymir_subagent completed] **subagent** (runId `yw_w`, exit 0) wa",
     ));
     // The status leads, then the answers of both turns.
     try testing.expect(std.mem.endsWith(
@@ -774,7 +784,7 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     try testing.expect(mails[0].urgent);
 }
 
-test "workers scheduler: a cancelled run's notice names who cancelled it and its status" {
+test "subagents scheduler: a cancelled run's notice names who cancelled it and its status" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -784,13 +794,16 @@ test "workers scheduler: a cancelled run's notice names who cancelled it and its
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir_worker cancelled] **worker** (runId `yw_c`, exit 1) " ++
-        "(cancelled: cancelled by sup:s1)\nUsage: 0 turns, 0 tokens, 0 s active; answer cost " ++
-        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-        "Status: failed: cancelled\n\n", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir_subagent cancelled] **subagent** (runId `yw_c`, exit 1) " ++
+            "(cancelled: cancelled by sup:s1)\nUsage: 0 turns, 0 tokens, 0 s active; answer " ++
+            "cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+            "keepwarm)\n\nStatus: failed: cancelled\n\n",
+        mails[0].text,
+    );
 }
 
-test "workers scheduler: start with unwritten row fails with cause start; no leaks" {
+test "subagents scheduler: start with unwritten row fails with cause start; no leaks" {
     var rig = try Rig.init();
     defer rig.deinit();
     // The warnings of the lost start failure and of the close (the row is still lost) are
@@ -816,7 +829,7 @@ test "workers scheduler: start with unwritten row fails with cause start; no lea
     try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
 }
 
-test "workers scheduler: a provider 429 ends the run with an error the parent sees; no quota gate" {
+test "subagents scheduler: provider 429 ends run with error parent sees; no quota gate" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -837,13 +850,17 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     try testing.expectEqual(run_module.EndCause.quota, run.cause);
     // Not retried by the host: one spawn only.
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
-    // A session's own worker reports to `sup:<session>`, nobody else.
-    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "supervisor"));
+    // A session's own subagent reports to `sup:<session>`, nobody else.
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "orchestrator"));
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** " ++
-        "(runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        mails[0].text,
+        "[ymir_subagent FAILED] **subagent** " ++
+            "(runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n",
+    ));
     // The run row keeps the error for every client that reads it.
     const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
     defer {
@@ -853,8 +870,8 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
 }
 
-// reference: src/worker_host/report_nudge_test.odin:94
-test "workers scheduler: the row keeps the host's status: a planned retry, a call to the parent" {
+// reference: src/subagent_host/report_nudge_test.odin:94
+test "subagents scheduler: the row keeps the host's status: a planned retry, a call to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -907,7 +924,7 @@ test "workers scheduler: the row keeps the host's status: a planned retry, a cal
     try testing.expectEqualStrings("queued: retry_wait (connection)", events.column_text(0));
 }
 
-test "workers scheduler: a turn end whose row writes fail still ends the run and tells the parent" {
+test "subagents scheduler: turn end with failed row writes still ends run and tells parent" {
     var rig = try Rig.init();
     defer rig.deinit();
     // The warnings of the failed writes and of the close (the rows and the answer are still
@@ -942,7 +959,7 @@ fn row_state(db: Db, id: []const u8) !run_module.State {
     return std.meta.stringToEnum(run_module.State, statement.column_text(0)) orelse error.BadRow;
 }
 
-test "workers scheduler: a row write that fails keeps the change; a later tick writes it again" {
+test "subagents scheduler: a row write that fails keeps the change; a later tick writes it again" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -971,7 +988,7 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
 
-test "workers scheduler: spawn flushes deferred save and refuses an unpersisted run" {
+test "subagents scheduler: spawn flushes deferred save and refuses an unpersisted run" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1003,7 +1020,7 @@ test "workers scheduler: spawn flushes deferred save and refuses an unpersisted 
     try testing.expectEqual(run_module.State.running, try row_state(rig.t.db, "yw_unwritten"));
 }
 
-test "workers scheduler: row is visible in project.db before any consumer sees the run id" {
+test "subagents scheduler: row is visible in project.db before any consumer sees the run id" {
     var rig = try Rig.init();
     defer rig.deinit();
     var path_buf: [256]u8 = undefined;
@@ -1149,7 +1166,7 @@ fn row_writes(db: Db) !i64 {
     return statement.column_int(0);
 }
 
-test "workers scheduler: usage inside the save interval writes the run row once, after it" {
+test "subagents scheduler: usage inside the save interval writes the run row once, after it" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1189,7 +1206,7 @@ const RowAtNotice = struct {
     }
 };
 
-test "workers scheduler: a change of state is on the row before its end notice goes" {
+test "subagents scheduler: a change of state is on the row before its end notice goes" {
     var rig = try Rig.init();
     defer rig.deinit();
     var seen: RowAtNotice = .{ .db = rig.t.db };
@@ -1213,7 +1230,7 @@ fn row_answer(db: Db, id: []const u8) ![]u8 {
     return (try db_module.run_answer(db, testing.allocator, id)) orelse error.NoRow;
 }
 
-test "workers scheduler: failed answer write retries on later tick and indexes search" {
+test "subagents scheduler: failed answer write retries on later tick and indexes search" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1285,7 +1302,7 @@ test "workers scheduler: failed answer write retries on later tick and indexes s
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
 
-test "workers scheduler: the close writes a waiting answer with its row once more" {
+test "subagents scheduler: the close writes a waiting answer with its row once more" {
     var rig = try Rig.init();
     defer rig.deinit();
     // The warning of the unsaved answer is expected here: only errors go to the test output.
@@ -1319,7 +1336,7 @@ fn lost_row(db: Db, id: []const u8, state: run_module.State) !void {
     try db_module.run_put(db, testing.allocator, &run, "s1", null);
 }
 
-test "workers scheduler: resume a failed worker from its row after restart" {
+test "subagents scheduler: resume a failed subagent from its row after restart" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1365,7 +1382,7 @@ fn adopted_events(db: Db) !i64 {
     return statement.column_int(0);
 }
 
-test "workers scheduler: tick adopts unowned live rows; running row dies as crash" {
+test "subagents scheduler: tick adopts unowned live rows; running row dies as crash" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1391,7 +1408,7 @@ test "workers scheduler: tick adopts unowned live rows; running row dies as cras
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
         try testing.expectEqualStrings(
-            "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: the agent exited " ++
+            "[ymir_subagent FAILED] **subagent** (runId `yw_r`, exit 1) (died: the agent exited " ++
                 "(code -1) before finishing: no scheduler held it (its record was lost); " ++
                 "its agent is gone) · cause crash\n\nIt was temporary: not restarted.\n" ++
                 "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
@@ -1417,7 +1434,7 @@ test "workers scheduler: tick adopts unowned live rows; running row dies as cras
     try testing.expectEqual(@as(i64, 4), try adopted_events(rig.t.db));
 }
 
-test "workers scheduler: recover live rows with blank defaults" {
+test "subagents scheduler: recover live rows with blank defaults" {
     var rig = try Rig.init();
     defer rig.deinit();
     var scheduler = rig.scheduler(NoticeHook.none);
@@ -1426,7 +1443,7 @@ test "workers scheduler: recover live rows with blank defaults" {
     try rig.t.db.exec(
         \\INSERT INTO run (id, parent, state, created, data) VALUES
         \\('yw_r', 'sup:s1', 'running', 1, '{"id":"yw_r","parent":"sup:s1","cwd":".",
-        \\ "agent":"worker","thinking":"high","thinking_from":"worker_start",
+        \\ "agent":"subagent","thinking":"high","thinking_from":"start_subagent",
         \\ "state":"running","created_ms":1,"security":"full","restart":"","wait_kind":"",
         \\ "strategy":"","cleanup":"","held":"","cause":"none","retries":{"none":0,
         \\ "done":0,"login":0,"connection":0,"overload":0,"context_limit":0,"start":0,
@@ -1459,7 +1476,7 @@ test "workers scheduler: recover live rows with blank defaults" {
     try testing.expectEqualStrings("yw_r", rig.runners.spawned.items[0]);
 }
 
-test "workers scheduler: recovered host loss tells the parent why the process is gone" {
+test "subagents scheduler: recovered host loss tells the parent why the process is gone" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1470,18 +1487,18 @@ test "workers scheduler: recovered host loss tells the parent why the process is
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings(
-        "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: the agent exited " ++
+        "[ymir_subagent FAILED] **subagent** (runId `yw_r`, exit 1) (died: the agent exited " ++
             "(code -1) before finishing: the host that ran it stopped) · cause host_restart" ++
             "\n\nIt was temporary: not restarted.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
             "Status: failed: host_restart\n" ++
-            "Next: resume it: worker{action=\"resume\", id=\"yw_r\"}\n\n",
+            "Next: resume it: subagent{action=\"resume\", id=\"yw_r\"}\n\n",
         mails[0].text,
     );
 }
 
-test "workers scheduler: the parent and monitor hear only the crash that stays down" {
+test "subagents scheduler: the parent and monitor hear only the crash that stays down" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1499,10 +1516,10 @@ test "workers scheduler: the parent and monitor hear only the crash that stays d
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings(
-        "[ymir_worker FAILED] **worker** (runId `yw_crash`, exit 1) (died: the agent exited " ++
+        "[ymir_subagent FAILED] **subagent** (runId `yw_crash`, exit 1) (died: the agent exited " ++
             "(code 9) before finishing) · attempt 3 · cause crash\n\nIt crashed again after 2 " ++
             "automatic restart(s) (at most 2 in 10 min): it stays down. " ++
-            "Resume it (worker resume) " ++
+            "Resume it (subagent resume) " ++
             "once what kills it is fixed, or do its task another way.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
@@ -1514,12 +1531,13 @@ test "workers scheduler: the parent and monitor hear only the crash that stays d
     defer db_module.Mail.free_all(testing.allocator, down);
     try testing.expectEqual(@as(usize, 1), down.len);
     try testing.expectEqualStrings(
-        "[ymir down] yw_crash (worker) ended: died — the agent exited (code 9) before finishing",
+        "[ymir down] yw_crash (subagent) ended: died — " ++
+            "the agent exited (code 9) before finishing",
         down[0].text,
     );
 }
 
-test "workers scheduler: a monitor gets the down notice; there is no other end text" {
+test "subagents scheduler: a monitor gets the down notice; there is no other end text" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1535,7 +1553,7 @@ test "workers scheduler: a monitor gets the down notice; there is no other end t
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings(
-        "[ymir down] yw_w (worker) ended: failed — bad tool",
+        "[ymir down] yw_w (subagent) ended: failed — bad tool",
         mails[0].text,
     );
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_x"));
@@ -1545,7 +1563,7 @@ test "workers scheduler: a monitor gets the down notice; there is no other end t
     try testing.expectEqual(@as(i64, 0), old.column_int(0));
 }
 
-test "workers scheduler: the hook holds an end notice until release" {
+test "subagents scheduler: the hook holds an end notice until release" {
     var rig = try Rig.init();
     defer rig.deinit();
     var hold_context: u8 = 0;
@@ -1596,8 +1614,8 @@ test "typed wait scheduler: a full inbox cannot block a match or the deadline" {
     try testing.expectEqual(run_module.State.running, s.actor.get(matched).state);
 }
 
-// reference: src/worker_host/mail_state_test.odin:156
-test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared first" {
+// reference: src/subagent_host/mail_state_test.odin:156
+test "subagents scheduler: a mail row wakes a sleeping run; worktrees are prepared first" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1623,7 +1641,7 @@ test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
-test "workers scheduler: a pause ends the process; the run sleeps through ticks until a resume" {
+test "subagents scheduler: a pause ends the process; the run sleeps through ticks until a resume" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1644,7 +1662,7 @@ test "workers scheduler: a pause ends the process; the run sleeps through ticks 
     try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
 }
 
-test "workers scheduler: cancel and reload after a restart" {
+test "subagents scheduler: cancel and reload after a restart" {
     var rig = try Rig.init();
     defer rig.deinit();
     {
@@ -1678,8 +1696,8 @@ test {
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers scheduler: a long call with no progress gets one urgent mail with the evidence" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents scheduler: a long call with no progress gets one urgent mail with the evidence" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -1705,13 +1723,16 @@ test "workers scheduler: a long call with no progress gets one urgent mail with 
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expect(mails[0].urgent);
-    try testing.expectEqualStrings("[ymir] worker yw_h shows no progress in one long tool call " ++
-        "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: check on " ++
-        "it (worker status), steer or cancel it.", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir] subagent yw_h shows no progress in one long tool call " ++
+            "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: " ++
+            "check on it (subagent status), steer or cancel it.",
+        mails[0].text,
+    );
 }
 
-// no reference test: automatic overnight worker failover via CredentialPool is new in Ymir
-test "workers scheduler: failover rotates on login within SafetyCap without escalating" {
+// no reference test: automatic overnight subagent failover via CredentialPool is new in Ymir
+test "subagents scheduler: failover rotates on login within SafetyCap without escalating" {
     var rig = try Rig.init();
     defer rig.deinit();
 
@@ -1788,7 +1809,7 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
         .@"error" = "antigravity: Authentication required",
     } } } });
 
-    // Worker automatically rotated within SafetyCap (never xhigh!) and re-spawned.
+    // Subagent automatically rotated within SafetyCap (never xhigh!) and re-spawned.
     const run = s.actor.get(w);
     try testing.expectEqual(run_module.State.running, run.state);
     try testing.expectEqualStrings("openai-chatgpt/gpt-5.4", run.model);
@@ -1814,8 +1835,8 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
     );
 }
 
-// no reference test: automatic overnight worker failover on 5h quota and all_exhausted is new
-test "workers scheduler: failover rotates on 5h quota and fails clearly when all_exhausted" {
+// no reference test: automatic overnight subagent failover on 5h quota and all_exhausted is new
+test "subagents scheduler: failover rotates on 5h quota and fails clearly when all_exhausted" {
     var rig = try Rig.init();
     defer rig.deinit();
     rig.fake_clock.wall = 1_700_000_000_000;
@@ -1904,7 +1925,7 @@ test "workers scheduler: failover rotates on 5h quota and fails clearly when all
     try testing.expect(std.mem.find(u8, after_second.@"error", expected_next) != null);
 }
 
-test "workers scheduler: subscription cost estimate lands on run row and end notice" {
+test "subagents scheduler: subscription cost estimate lands on run row and end notice" {
     var rig = try Rig.init();
     defer rig.deinit();
     var tmp = testing.tmpDir(.{});
@@ -2027,7 +2048,7 @@ test "workers scheduler: subscription cost estimate lands on run row and end not
     }
 }
 
-test "workers scheduler: cost_text formats small estimates and unknown" {
+test "subagents scheduler: cost_text formats small estimates and unknown" {
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try cost_text(&w, 0, 0.001);
@@ -2040,7 +2061,7 @@ test "workers scheduler: cost_text formats small estimates and unknown" {
     try testing.expectEqualStrings("reported <$0.01", w.buffered());
 }
 
-test "worker model change: known provider id is not refused when a slot shares its label" {
+test "subagent model change: known provider id is not refused when a slot shares its label" {
     var rig = try Rig.init();
     defer rig.deinit();
     var tmp = testing.tmpDir(.{});
@@ -2105,7 +2126,7 @@ test "worker model change: known provider id is not refused when a slot shares i
     try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
 }
 
-test "workers scheduler: auto-sleeping parent wakes on first child end mail or incoming mail" {
+test "subagents scheduler: auto-sleeping parent wakes on first child end mail or incoming mail" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -2153,7 +2174,7 @@ test "workers scheduler: auto-sleeping parent wakes on first child end mail or i
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
 }
 
-test "workers scheduler: patch_workflow accepts matching journaled cleanup step" {
+test "subagents scheduler: patch_workflow accepts matching journaled cleanup step" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -2202,7 +2223,7 @@ test "workers scheduler: patch_workflow accepts matching journaled cleanup step"
     try testing.expectEqual(workflow_journal.Verb.sleep, steps[1].verb);
 }
 
-test "workers scheduler: patch_workflow refuses diverging journaled cleanup step" {
+test "subagents scheduler: patch_workflow refuses diverging journaled cleanup step" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -2291,7 +2312,7 @@ test "S8 C11: default config nudges once with deliver_hint then fails EndCause.n
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.find(u8, mails[0].text, "[ymir_worker FAILED]") != null);
+    try testing.expect(std.mem.find(u8, mails[0].text, "[ymir_subagent FAILED]") != null);
     try testing.expect(std.mem.find(u8, mails[0].text, "cause no_report") != null);
     try testing.expect(
         std.mem.find(u8, mails[0].text, "Status: failed: no_report (nudged once)") != null,
@@ -2308,7 +2329,7 @@ test "S8 C13: parent auto-sleeps with live children and wakes per child" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Start parent orchestrator (no done{} yet) and two child workers.
+    // Start parent orchestrator (no done{} yet) and two child subagents.
     var p_run = try new_run("yw_orch", "sup:s1", false);
     p_run.role = .orchestrator;
     p_run.report = .none;

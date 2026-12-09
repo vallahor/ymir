@@ -323,8 +323,8 @@ test "settings window: the nav lists every page in its group; narrow shows the i
     defer s.deinit();
     try testing.expect(s.shows("\"Agent\"") and s.shows("\"Providers\""));
     const pages = [_][]const u8{
-        "general", "appearance", "chat",    "keyboard",    "providers",
-        "models",  "security",   "workers", "code_checks",
+        "general", "appearance", "chat",      "keyboard",    "providers",
+        "models",  "security",   "subagents", "code_checks",
     };
     var bottom: f32 = (try s.rect("settings_nav")).y;
     for (pages) |page| {
@@ -522,7 +522,7 @@ test "settings window: a select pads its value 8 px and ends with a chevron 6 px
 }
 
 // reference: src/gui/app_settings_test.odin:17 (test_settings_index_rows_exist)
-test "settings window: search lands on security and worker fields in their actual pages" {
+test "settings window: search lands on security and subagent fields in their actual pages" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -863,10 +863,10 @@ test "settings window: gear needs a main session before it offers writable field
     try s.click("settings_close");
     try testing.expect(!s.has("settings_window"));
     try s.app.set_current("s_main");
-    try s.app.workers.update(.{ .session = "s_worker", .state = "running" });
-    s.app.workers.open(0);
+    try s.app.subagents.update(.{ .session = "s_subagent", .state = "running" });
+    s.app.subagents.open(0);
     try s.settle();
-    try testing.expect(s.app.active_worker_tab() != null);
+    try testing.expect(s.app.active_subagent_tab() != null);
     try s.click("side_settings");
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
     try testing.expect(!s.has("settings_session_note"));
@@ -1153,7 +1153,7 @@ test "settings window: page edits keep boolean number text model theme and choic
     const toggle = try s.take_write();
     try testing.expectEqual(.project, toggle.scope);
     try testing.expect(toggle.value.bool);
-    try s.click("workers");
+    try s.click("subagents");
     try s.click("review_timeout");
     try s.renderer.type_char('0');
     try s.press(.enter);
@@ -1747,15 +1747,15 @@ test "Settings text controls: duplicate the selected profile and stack narrow ch
     try s.init();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
-    s.app.settings_window.open_page(.workers);
+    s.app.settings_window.open_page(.subagents);
     try s.settle();
     try s.renderer.push(.{ .wheel = .{
         .position = (try s.rect("settings_rows")).center(),
         .delta = .{ .x = 0, .y = 20 },
     } });
     try s.settle();
-    try s.click("worker_profile_1");
-    try s.click("worker_profile_duplicate");
+    try s.click("subagent_profile_1");
+    try s.click("subagent_profile_duplicate");
     const profiles = &s.app.subagent_profiles;
     const items = profiles.config.profiles.items;
     try testing.expectEqual(5, items.len);
@@ -1765,8 +1765,8 @@ test "Settings text controls: duplicate the selected profile and stack narrow ch
     try testing.expect(profiles.changed);
     s.renderer.frame_metrics = .pixels(.{ .width = 560, .height = 1000 }, 1);
     try s.settle();
-    const first = try s.rect("worker_profile_0");
-    const second = try s.rect("worker_profile_1");
+    const first = try s.rect("subagent_profile_0");
+    const second = try s.rect("subagent_profile_1");
     try testing.expectEqual(first.x, second.x);
     try testing.expect(first.y + first.height <= second.y);
 }
@@ -1814,21 +1814,21 @@ test "Settings text controls: button widths and painted side insets at both dens
         try screen.renderer.move_to(screen.ctx, "storage_refresh");
         try screen.settle();
         try expect_button_insets(&screen, "storage_refresh", "Refresh sizes", 12);
-        screen.app.settings_window.open_page(.workers);
+        screen.app.settings_window.open_page(.subagents);
         try screen.settle();
-        try screen.scroll_to("worker_profile_duplicate");
-        try expect_button_insets(&screen, "worker_profile_duplicate", "Duplicate", 12);
+        try screen.scroll_to("subagent_profile_duplicate");
+        try expect_button_insets(&screen, "subagent_profile_duplicate", "Duplicate", 12);
         const narrow = ymui.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);
         screen.renderer.frame_metrics = narrow.with_density(density);
         try screen.settle();
-        try screen.scroll_to("worker_profile_1");
-        try screen.renderer.move_to(screen.ctx, "worker_profile_1");
+        try screen.scroll_to("subagent_profile_1");
+        try screen.renderer.move_to(screen.ctx, "subagent_profile_1");
         try screen.settle();
-        try expect_button_insets(&screen, "worker_profile_1", "Save Claude", 10);
-        try screen.scroll_to("worker_profile_3");
-        try screen.renderer.move_to(screen.ctx, "worker_profile_3");
+        try expect_button_insets(&screen, "subagent_profile_1", "Save Claude", 10);
+        try screen.scroll_to("subagent_profile_3");
+        try screen.renderer.move_to(screen.ctx, "subagent_profile_3");
         try screen.settle();
-        try expect_button_insets(&screen, "worker_profile_3", "Fast", 10);
+        try expect_button_insets(&screen, "subagent_profile_3", "Fast", 10);
     }
 }
 
@@ -2000,22 +2000,25 @@ test "settings nav: caret stays in search and disappears on every page button" {
 
 // reference: src/gui/app_sidebar_detail.odin:85-86 (THEME.add is the add ink, THEME.del the
 // remove ink): the role dots take the ink tokens, not the diff fills.
-test "settings workers: reviewer and planner dots use ink tokens, not diff fills" {
+test "settings subagents: reviewer and planner dots use ink tokens, not diff fills" {
     const SubagentProfiles = @import("SubagentProfiles.zig");
     try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.reviewer));
     try testing.expectEqual(ymui.command.ColorToken.success, SubagentProfiles.role_color(.planner));
 }
 
-// reference: src/gui/app_settings_workers.odin:61 (role_color, model_short, pill_name,
+// reference: src/gui/app_settings_subagents.odin:61 (role_color, model_short, pill_name,
 // quota/cleanup labels, cell_bounds, collect_providers, account_anchor, curve_points).
-test "settings workers: role color, model_short, pill_name, labels, map providers, and curves" {
+test "settings subagents: role color, model_short, pill_name, labels, map providers, and curves" {
     const SubagentProfiles = @import("SubagentProfiles.zig");
-    const workers_model = @import("subagents.zig");
+    const subagents_model = @import("subagents.zig");
 
     // role_color and role_name: distinct tokens and user-visible names per role
     try testing.expectEqual(ymui.command.ColorToken.accent, SubagentProfiles.role_color(.main));
-    try testing.expectEqual(ymui.command.ColorToken.success, SubagentProfiles.role_color(.worker));
-    try testing.expectEqualStrings("Subagent", SubagentProfiles.role_name(.worker));
+    try testing.expectEqual(
+        ymui.command.ColorToken.success,
+        SubagentProfiles.role_color(.subagent),
+    );
+    try testing.expectEqualStrings("Subagent", SubagentProfiles.role_name(.subagent));
     try testing.expectEqual(ymui.command.ColorToken.warning, SubagentProfiles.role_color(.scout));
     try testing.expectEqual(ymui.command.ColorToken.danger, SubagentProfiles.role_color(.oracle));
 
@@ -2061,9 +2064,9 @@ test "settings workers: role color, model_short, pill_name, labels, map provider
     try testing.expectApproxEqAbs(@as(f32, 26), cell.height, 0.01);
 
     // collect_providers deduplicates providers across primary and fallback routes
-    var profile: workers_model.Profile = .{ .name = "Test", .routes = .initFill(.{}) };
+    var profile: subagents_model.Profile = .{ .name = "Test", .routes = .initFill(.{}) };
     profile.routes.set(.main, .{ .model = "anthropic/claude-opus" });
-    profile.routes.set(.worker, .{
+    profile.routes.set(.subagent, .{
         .model = "openai/gpt-5",
         .fallback = "anthropic/claude-sonnet",
     });
@@ -2089,14 +2092,14 @@ test "settings workers: role color, model_short, pill_name, labels, map provider
     try testing.expectApproxEqAbs(@as(f32, 50), pts[pts.len - 1].y, 0.01);
 }
 
-// reference: src/gui/app_settings_workers.odin:100 (page_workers, settings_workers,
-// rename, wk_field, wk_table_draw, settings_workers_menu, wk_map_draw).
-test "settings workers: profiles, rename, delete, scopes, route picker, route map, and limits" {
+// reference: src/gui/app_settings_subagents.odin:100 (page_subagents, settings_subagents,
+// rename, wk_field, wk_table_draw, settings_subagents_menu, wk_map_draw).
+test "settings subagents: profiles, rename, delete, scopes, route picker, route map, and limits" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
-    s.app.settings_window.open_page(.workers);
+    s.app.settings_window.open_page(.subagents);
     try s.settle();
 
     // Sections, route table, route map, and limits render
@@ -2107,7 +2110,7 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try testing.expect(s.has("wk_scope_global"));
     try testing.expect(s.has("wk_scope_project"));
     try testing.expect(s.has("wk_scope_session"));
-    // reference: src/gui/app_settings_workers.odin:183-189 (wk_field with the scope notes,
+    // reference: src/gui/app_settings_subagents.odin:183-189 (wk_field with the scope notes,
     // src/i18n/i18n.odin:2453-2455)
     try testing.expect(s.shows("The profile every project uses unless one is picked for it"));
     try testing.expect(s.shows("Overrides All projects for this project only"));
@@ -2119,12 +2122,12 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try testing.expect(s.has("wk_prewalk"));
 
     // Duplicate -> Rename inline -> Commit with Enter -> Delete with confirmation
-    try s.scroll_to("worker_profile_duplicate");
-    try s.click("worker_profile_duplicate");
+    try s.scroll_to("subagent_profile_duplicate");
+    try s.click("subagent_profile_duplicate");
     try testing.expectEqual(@as(usize, 5), s.app.subagent_profiles.config.profiles.items.len);
-    try s.scroll_to("worker_profile_rename");
-    try s.click("worker_profile_rename");
-    try testing.expect(s.has("worker_profile_name"));
+    try s.scroll_to("subagent_profile_rename");
+    try s.click("subagent_profile_rename");
+    try testing.expect(s.has("subagent_profile_name"));
     try s.renderer.write_text(" Custom");
     try s.press(.enter);
     try testing.expect(!s.app.subagent_profiles.renaming);
@@ -2134,24 +2137,24 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
         " Custom",
     ));
     // Two-click delete confirmation
-    try s.scroll_to("worker_profile_delete");
-    try s.click("worker_profile_delete");
+    try s.scroll_to("subagent_profile_delete");
+    try s.click("subagent_profile_delete");
     try testing.expect(s.app.subagent_profiles.deleting);
-    try s.click("worker_profile_delete");
+    try s.click("subagent_profile_delete");
     try testing.expectEqual(@as(usize, 4), s.app.subagent_profiles.config.profiles.items.len);
 
     // Select profile 0, open route model menu, and pick "Agent's default" via Enter
-    try s.scroll_to("worker_profile_0");
-    try s.click("worker_profile_0");
-    try s.scroll_to("wk_model_worker");
-    try s.click("wk_model_worker");
-    try testing.expect(s.has("wk_model_worker.list"));
-    try testing.expect(s.has("wk_model_worker.filter"));
+    try s.scroll_to("subagent_profile_0");
+    try s.click("subagent_profile_0");
+    try s.scroll_to("wk_model_subagent");
+    try s.click("wk_model_subagent");
+    try testing.expect(s.has("wk_model_subagent.list"));
+    try testing.expect(s.has("wk_model_subagent.filter"));
     try s.press(.up);
     try s.press(.enter);
     try testing.expectEqualStrings(
         "",
-        s.app.subagent_profiles.config.profiles.items[0].routes.get(.worker).model,
+        s.app.subagent_profiles.config.profiles.items[0].routes.get(.subagent).model,
     );
 
     // Prewalk toggle updates app.prewalk
@@ -2539,7 +2542,7 @@ test "settings window: general controls appear above session note when no main s
     try testing.expect(start_box.y < note_box.y);
 }
 
-fn expect_settings_modal_over_worker(s: *Screen) !void {
+fn expect_settings_modal_over_subagent(s: *Screen) !void {
     const id = s.ctx.find_tag("settings_window") orelse return error.TagNotFound;
     var drawn_on_modal = false;
     for (s.ctx.commands.items) |cmd| {
@@ -2554,25 +2557,25 @@ fn expect_settings_modal_over_worker(s: *Screen) !void {
     var close_target = s.ctx.target_of(close_id) orelse return error.TargetNotFound;
     close_target.layer = .modal;
     try testing.expectEqual(.yes, s.ctx.match_point(close_target.box.center(), close_target));
-    const bar_id = s.ctx.find_tag("worker_bar") orelse return error.TagNotFound;
+    const bar_id = s.ctx.find_tag("subagent_bar") orelse return error.TagNotFound;
     const bar = s.ctx.target_of(bar_id) orelse return error.TargetNotFound;
     try testing.expectEqual(.occluded, s.ctx.match_point(bar.box.center(), bar));
     try testing.expect(s.has("settings_row") and !s.has("settings_session_note"));
 }
 
-test "settings window: worker tab opens Settings from gear, shortcut and palette" {
+test "settings window: subagent tab opens Settings from gear, shortcut and palette" {
     var s: Screen = undefined;
     try s.workspace();
     defer s.deinit();
     try s.app.set_sessions(&.{.{ .id = "s_main", .title = "Main", .status = .idle }});
     try s.app.set_current("s_main");
-    try s.app.workers.update(.{ .session = "w_1", .state = "running", .name = "Worker" });
-    s.app.open_worker(0);
+    try s.app.subagents.update(.{ .session = "w_1", .state = "running", .name = "Subagent" });
+    s.app.open_subagent(0);
     s.app.diff_pending = false;
     try s.settle();
-    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
-    try testing.expect(s.has("worker_bar"));
-    try testing.expectEqual(.worker_read, s.app.take_intent());
+    try testing.expectEqual(@as(?u32, 0), s.app.active_subagent_tab());
+    try testing.expect(s.has("subagent_bar"));
+    try testing.expectEqual(.subagent_read, s.app.take_intent());
 
     // 1. Gear button opens Settings on the modal layer and loads the schema.
     try s.click("side_settings");
@@ -2582,7 +2585,7 @@ test "settings window: worker tab opens Settings from gear, shortcut and palette
         .{ .key = "codemode_preferred", .type = .boolean, .scopes = &.{.project} },
     });
     try s.settle();
-    try expect_settings_modal_over_worker(&s);
+    try expect_settings_modal_over_subagent(&s);
     try s.click("codemode_preferred");
     const toggle = try s.take_write();
     try testing.expectEqualStrings("codemode_preferred", toggle.key);
@@ -2591,10 +2594,10 @@ test "settings window: worker tab opens Settings from gear, shortcut and palette
     try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
     try s.click("settings_close");
     try testing.expect(!s.has("settings_window"));
-    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
-    try testing.expect(s.has("worker_bar"));
+    try testing.expectEqual(@as(?u32, 0), s.app.active_subagent_tab());
+    try testing.expect(s.has("subagent_bar"));
 
-    // 2. Shortcut (Cmd+, / Ctrl+,) opens Settings, takes clicks, and closes back to worker tab.
+    // 2. Shortcut (Cmd+, / Ctrl+,) opens Settings, takes clicks, and closes back to subagent tab.
     const mac = @import("builtin").os.tag == .macos;
     const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
     const comma: ymui.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
@@ -2602,14 +2605,14 @@ test "settings window: worker tab opens Settings from gear, shortcut and palette
     try s.settle();
     try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
     try s.click("general");
-    try expect_settings_modal_over_worker(&s);
+    try expect_settings_modal_over_subagent(&s);
     try s.renderer.push(.{ .key = comma });
     try s.settle();
     try testing.expect(!s.has("settings_window"));
-    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
-    try testing.expect(s.has("worker_bar"));
+    try testing.expectEqual(@as(?u32, 0), s.app.active_subagent_tab());
+    try testing.expect(s.has("subagent_bar"));
 
-    // 3. Command palette action opens Settings on the modal layer and closes back to worker tab.
+    // 3. Command palette action opens Settings on the modal layer and closes back to subagent tab.
     const cmd_k: ymui.event.Key = .{ .code = .codepoint, .codepoint = 'k', .mods = command };
     try s.renderer.push(.{ .key = cmd_k });
     try s.settle();
@@ -2617,13 +2620,13 @@ test "settings window: worker tab opens Settings from gear, shortcut and palette
     try s.renderer.write_text("Settings");
     try s.settle();
     try s.press(.enter);
-    try expect_settings_modal_over_worker(&s);
-    try s.click("workers");
-    try testing.expectEqual(.workers, s.app.settings_window.schema_page);
+    try expect_settings_modal_over_subagent(&s);
+    try s.click("subagents");
+    try testing.expectEqual(.subagents, s.app.settings_window.schema_page);
     try s.press(.escape);
     try testing.expect(!s.has("settings_window"));
-    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
-    try testing.expect(s.has("worker_bar"));
+    try testing.expectEqual(@as(?u32, 0), s.app.active_subagent_tab());
+    try testing.expect(s.has("subagent_bar"));
 }
 
 test "settings theme color editor: rows, live pick, save custom theme, and reset" {
@@ -2860,7 +2863,7 @@ test "settings window: K2 controls use kit Select, NumberInput, and Button with 
         try testing.expectEqual(@as(i32, 42), s.app.client_settings.full_access_highlight_s);
     }
 
-    // 3. Workers: kit Select combobox + kit Select limits + D3 alignment + kit Button.
+    // 3. Subagents: kit Select combobox + kit Select limits + D3 alignment + kit Button.
     for ([_]struct { w: f32, h: f32, scale: f32 }{
         .{ .w = 1280, .h = 900, .scale = 1 },
         .{ .w = 560, .h = 600, .scale = 1 },
@@ -2869,16 +2872,16 @@ test "settings window: K2 controls use kit Select, NumberInput, and Button with 
         try s.init();
         defer s.deinit();
         s.renderer.frame_metrics = .pixels(.{ .width = cfg.w, .height = cfg.h }, cfg.scale);
-        s.app.settings_window.open_page(.workers);
+        s.app.settings_window.open_page(.subagents);
         try s.settle();
 
-        try s.scroll_to("wk_model_worker");
-        try s.click("wk_model_worker");
-        try testing.expect(s.has("wk_model_worker.list"));
-        try testing.expect(s.has("wk_model_worker.filter"));
+        try s.scroll_to("wk_model_subagent");
+        try s.click("wk_model_subagent");
+        try testing.expect(s.has("wk_model_subagent.list"));
+        try testing.expect(s.has("wk_model_subagent.filter"));
         try testing.expect(!s.has("wk_menu"));
         try s.press(.escape);
-        try testing.expect(!s.has("wk_model_worker.list"));
+        try testing.expect(!s.has("wk_model_subagent.list"));
         try testing.expect(s.has("settings_window"));
 
         try s.scroll_to("wk_quota");
@@ -2969,11 +2972,20 @@ test "settings chat: word editing mode toggles granular vs standard and updates 
     s.app.focus = .composer;
     s.app.composer.set_text("foo_bar");
     try s.settle();
-    try s.renderer.press_key(.backspace, .{ .super = true });
+    try s.renderer.press_key(.backspace, .{ .alt = true });
     try s.settle();
     try testing.expectEqualStrings("foo_", s.app.composer.text());
+    try s.renderer.press_key(.backspace, .{ .super = true });
+    try s.settle();
+    try testing.expectEqualStrings("", s.app.composer.text());
 
     s.app.client_settings.word_edit_mode = .default;
+    s.app.composer.set_text("foo_bar");
+    try s.settle();
+    try s.renderer.press_key(.backspace, .{ .alt = true });
+    try s.settle();
+    try testing.expectEqualStrings("", s.app.composer.text());
+
     s.app.composer.set_text("foo_bar");
     try s.settle();
     try s.renderer.press_key(.backspace, .{ .super = true });

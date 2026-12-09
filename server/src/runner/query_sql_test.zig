@@ -46,23 +46,23 @@ const Fixture = struct {
         errdefer f.project.close();
         try f.project.exec(
             \\CREATE TABLE run (
-            \\  id TEXT PRIMARY KEY, name TEXT, state TEXT, parent TEXT, supervisor TEXT,
+            \\  id TEXT PRIMARY KEY, name TEXT, state TEXT, parent TEXT, session TEXT,
             \\  created INTEGER, ended INTEGER, plan TEXT, step INTEGER, data TEXT,
             \\  answer TEXT, cost_reported REAL, cost_estimate REAL
             \\);
-            \\INSERT INTO run(id, name, state, parent, supervisor, created, ended, plan, step,
+            \\INSERT INTO run(id, name, state, parent, session, created, ended, plan, step,
             \\  data, answer, cost_reported, cost_estimate) VALUES
             \\  ('yw_a1', 'alpha_build', 'done', 'sup:s_one', 's_one', 100, 150, '1', 1,
-            \\   '{"task":"Build Alpha","cost":1.5,"input":100,"output":50,"role":"worker"}',
+            \\   '{"task":"Build Alpha","cost":1.5,"input":100,"output":50,"role":"subagent"}',
             \\   'ok alpha', 1.5, 1.5),
             \\  ('yw_a2', 'beta_test', 'failed', 'sup:s_one', 's_one', 200, 260, '1', 2,
-            \\   '{"task":"Test Beta_100%","cost":3.0,"input":200,"output":80,"role":"worker"}',
+            \\   '{"task":"Test Beta_100%","cost":3.0,"input":200,"output":80,"role":"subagent"}',
             \\   'fail beta', 3.0, 3.0),
             \\  ('yw_a3', 'gamma_lint', 'done', 'sup:s_one', 's_one', 300, 310, '1', 3,
             \\   '{"task":"Lint Gamma","cost":0.5,"input":50,"output":20,"role":"reviewer"}',
             \\   'ok gamma', 0.5, 0.5),
             \\  ('yw_a4', 'delta_fix', 'running', 'sup:s_one', 's_one', 400, 0, '2', 1,
-            \\   '{"task":"Fix Delta","cost":2.0,"input":150,"output":60,"role":"worker"}',
+            \\   '{"task":"Fix Delta","cost":2.0,"input":150,"output":60,"role":"subagent"}',
             \\   NULL, 2.0, 2.0);
         );
 
@@ -979,13 +979,13 @@ test "query_sql: forgiving ergonomics, aliases, partial select, errors, and TOON
         \\  id INTEGER PRIMARY KEY, at INTEGER, sender TEXT, recipient TEXT,
         \\  urgent INTEGER DEFAULT 0, text TEXT
         \\);
-        \\INSERT INTO run(id, name, state, supervisor, created, answer, data) VALUES
+        \\INSERT INTO run(id, name, state, session, created, answer, data) VALUES
         \\  ('yw_s1', 'one', 'running', 's_one', 500, 'shipped v1',
-        \\   '{"role":"worker","wt_branch":"feat/one"}'),
+        \\   '{"role":"subagent","wt_branch":"feat/one"}'),
         \\  ('yw_s2', 'two', 'sleeping', 's_one', 600, 'waiting review',
-        \\   '{"role":"worker","wt_branch":"feat/two"}'),
+        \\   '{"role":"subagent","wt_branch":"feat/two"}'),
         \\  ('yw_s3', 'three', 'done', 's_one', 700, 'merged',
-        \\   '{"role":"worker","wt_branch":"feat/three"}');
+        \\   '{"role":"subagent","wt_branch":"feat/three"}');
         \\INSERT INTO mail(id, at, sender, recipient, urgent, text) VALUES
         \\  (1, 50, 'yw_s1', 'sup:s_one', 0, 'hello from one'),
         \\  (2, 60, 'sup:s_one', 'yw_s2', 0, 'reply to two');

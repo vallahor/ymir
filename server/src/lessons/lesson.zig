@@ -939,7 +939,7 @@ const LESSON_MD =
     \\
     \\## Symptoms and cause
     \\
-    \\After a fold the worker forgets its task.
+    \\After a fold the subagent forgets its task.
     \\The fold summary drops the brief: `fold_brief` in src/a.zig is not called.
     \\
     \\## Fix
@@ -959,7 +959,7 @@ test "lesson: a record's title, symptom, cause and fix come from its sections" {
     try testing.expectEqualStrings("codemode", l.topic);
     try testing.expectEqualStrings("fold", l.slug);
     try testing.expectEqualStrings("Fold loses the brief", l.title);
-    try testing.expectEqualStrings("After a fold the worker forgets its task.", l.symptom);
+    try testing.expectEqualStrings("After a fold the subagent forgets its task.", l.symptom);
     try testing.expectEqualStrings(
         "The fold summary drops the brief: `fold_brief` in src/a.zig is not called.",
         l.cause,

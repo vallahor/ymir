@@ -375,7 +375,7 @@ test "diff selection: Prompt sends without altering draft and Add to prompt does
         _ = screen.app.take_intent();
         try screen.t.write_text("why this line");
         try screen.settle();
-        screen.app.intent = .worker_poll;
+        screen.app.intent = .subagent_poll;
         try screen.t.press_key(.enter, .{ .super = true });
         try screen.settle();
         try testing.expect(!screen.app.diff.body.comment_open);
@@ -2617,7 +2617,7 @@ test "composer chips: image chip draws image icon and queue edit/restore restore
     try testing.expect(std.mem.find(u8, screen.app.composer.text(), "Quote") != null);
 }
 
-fn add_test_worker(app: *App, json_text: []const u8) !void {
+fn add_test_subagent(app: *App, json_text: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const info = try std.json.parseFromSliceLeaky(
@@ -2626,19 +2626,19 @@ fn add_test_worker(app: *App, json_text: []const u8) !void {
         json_text,
         .{ .ignore_unknown_fields = true },
     );
-    try app.update_worker(info);
+    try app.update_subagent(info);
 }
 
 test "composer chips: ‹agent:…› and @subagent:yw_… draw role icon and derived title" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 900, .height = 400 }, 1));
     defer screen.deinit();
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
-        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"orchestrator\"," ++
             "\"name\":\"NM1: Check parser\"}",
     );
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
         "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"reviewer\"," ++
             "\"name\":\"Audit gates\"}",
@@ -2648,7 +2648,7 @@ test "composer chips: ‹agent:…› and @subagent:yw_… draw role icon and de
     screen.app.composer.set_text(prompt);
     try screen.settle();
     try testing.expectEqualStrings(prompt, screen.app.composer.text());
-    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingSubagentChip;
+    _ = screen.ctx.find_tag("subagent_mention_chip") orelse return error.MissingSubagentChip;
     var saw_diamond = false;
     var saw_circle = false;
     var saw_sup_title = false;
@@ -2678,16 +2678,16 @@ test "composer chips: ‹agent:…› and @subagent:yw_… draw role icon and de
     try testing.expectEqualStrings(prompt, input.text);
 }
 
-test "composer chips: @ popup lists matching workers and inserts @worker reference" {
+test "composer chips: @ popup lists matching subagents and inserts @subagent reference" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 900, .height = 500 }, 1));
     defer screen.deinit();
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
-        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"orchestrator\"," ++
             "\"name\":\"NM1: Check parser\"}",
     );
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
         "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"reviewer\"," ++
             "\"name\":\"Audit gates\"}",
@@ -2700,7 +2700,7 @@ test "composer chips: @ popup lists matching workers and inserts @worker referen
     try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
     try screen.settle();
     try testing.expectEqualStrings("ask @subagent:yw_2222222222222222", screen.app.composer.text());
-    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingSubagentChip;
+    _ = screen.ctx.find_tag("subagent_mention_chip") orelse return error.MissingSubagentChip;
 
     // Explicit `@subagent:` prefix lists subagents without waiting on files/find.
     screen.app.composer.set_text("");
@@ -2818,42 +2818,42 @@ test "composer chips: symbol chip click and focused Enter open file at symbol li
     try testing.expectEqual(@as(?u32, 106), screen.app.files.reveal_line);
 }
 
-test "composer chips: worker chip click and focused Enter select worker tab" {
+test "composer chips: subagent chip click and focused Enter select subagent tab" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
     defer screen.deinit();
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
-        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"orchestrator\"," ++
             "\"display_title\":\"Check parser\"}",
     );
     screen.app.composer.set_text("ping @subagent:yw_1111111111111111 ");
     try screen.settle();
-    const chip_id = screen.ctx.find_tag("worker_mention_chip") orelse
+    const chip_id = screen.ctx.find_tag("subagent_mention_chip") orelse
         return error.MissingSubagentChip;
     const chip = screen.ctx.box_of(chip_id) orelse return error.MissingSubagentChip;
     try screen.t.click(chip.center());
     try screen.settle();
-    const tab = screen.app.active_worker_tab() orelse return error.SubagentTabNotSelected;
-    const wi = screen.app.workers.index_at(tab);
-    try testing.expectEqualStrings("yw_1111111111111111", screen.app.workers.session_id(wi));
+    const tab = screen.app.active_subagent_tab() orelse return error.SubagentTabNotSelected;
+    const wi = screen.app.subagents.index_at(tab);
+    try testing.expectEqualStrings("yw_1111111111111111", screen.app.subagents.session_id(wi));
 
     // Switch back to Main and activate ‹agent:…› via keyboard focus + Enter.
-    screen.app.activate_worker_tab(null);
+    screen.app.activate_subagent_tab(null);
     screen.app.composer.set_text("ping ‹agent:yw_1111111111111111› ");
     screen.ctx.focus = .none;
     screen.app.focus = .composer;
     try screen.settle();
     try screen.t.push(.{ .key = .{ .code = .tab, .action = .press } });
     try screen.settle();
-    const focused_id = screen.ctx.find_tag("worker_mention_chip") orelse
+    const focused_id = screen.ctx.find_tag("subagent_mention_chip") orelse
         return error.MissingSubagentChip;
     try testing.expectEqual(focused_id, screen.ctx.focus);
     try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
     try screen.settle();
-    const tab2 = screen.app.active_worker_tab() orelse return error.SubagentTabNotSelected;
-    const wi2 = screen.app.workers.index_at(tab2);
-    try testing.expectEqualStrings("yw_1111111111111111", screen.app.workers.session_id(wi2));
+    const tab2 = screen.app.active_subagent_tab() orelse return error.SubagentTabNotSelected;
+    const wi2 = screen.app.subagents.index_at(tab2);
+    try testing.expectEqualStrings("yw_1111111111111111", screen.app.subagents.session_id(wi2));
 }
 
 test "composer chips: uncached symbol chip click queues find_symbol_nav over wire" {
@@ -3231,14 +3231,14 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 600 }, 1));
     defer screen.deinit();
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
-        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"orchestrator\"," ++
             "\"name\":\"Sup\"}",
     );
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
-        "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"worker\"," ++
+        "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"subagent\"," ++
             "\"name\":\"Wrk\"}",
     );
     _ = try screen.app.composer.append_cite(gpa, "> quoted\n\n", 0);
@@ -3275,8 +3275,8 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     var saw_quote = false;
     var saw_paste = false;
     var saw_symbol = false;
-    var saw_supervisor = false;
-    var saw_worker = false;
+    var saw_orchestrator = false;
+    var saw_subagent = false;
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
@@ -3287,8 +3287,8 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
         if (data.icon == .message_square and data.file_icon == null) saw_quote = true;
         if (data.icon == .file and data.file_icon == null) saw_paste = true;
         if (data.icon == .at_sign and data.file_icon == null) saw_symbol = true;
-        if (data.icon == .diamond and data.file_icon == null) saw_supervisor = true;
-        if (data.icon == .square and data.file_icon == null) saw_worker = true;
+        if (data.icon == .diamond and data.file_icon == null) saw_orchestrator = true;
+        if (data.icon == .square and data.file_icon == null) saw_subagent = true;
         try testing.expectEqual(expected, cmd.box.width);
         try testing.expectEqual(expected, cmd.box.height);
     }
@@ -3298,8 +3298,8 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
     try testing.expect(saw_quote);
     try testing.expect(saw_paste);
     try testing.expect(saw_symbol);
-    try testing.expect(saw_supervisor);
-    try testing.expect(saw_worker);
+    try testing.expect(saw_orchestrator);
+    try testing.expect(saw_subagent);
     for (screen.ctx.commands.items) |cmd| {
         if (cmd.kind != .text or cmd.data == .none) continue;
         const data = screen.ctx.data.items[@backingInt(cmd.data)];
@@ -3318,7 +3318,7 @@ test "composer chips: inline chips keep line pitch on same and following line" {
         .{ .draft = "see @b.zig:fn@ ok\nnext line", .tag = "symbol_mention_chip" },
         .{
             .draft = "see @subagent:yw_1111111111111111 ok\nnext line",
-            .tag = "worker_mention_chip",
+            .tag = "subagent_mention_chip",
         },
     };
     for ([_]f32{ 1, 2 }) |scale| {
@@ -3326,9 +3326,10 @@ test "composer chips: inline chips keep line pitch on same and following line" {
             var screen: Screen = .{};
             try screen.init(.pixels(.{ .width = 1200, .height = 500 }, scale));
             defer screen.deinit();
-            try add_test_worker(
+            try add_test_subagent(
                 &screen.app,
-                "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"worker\"," ++
+                "{\"session\":\"yw_1111111111111111\",\"state\":\"running\"," ++
+                    "\"role\":\"subagent\"," ++
                     "\"name\":\"Wrk\"}",
             );
             screen.app.composer.set_text(c.draft);
@@ -3362,9 +3363,9 @@ test "composer chips: extent line count uses rendered chip width" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 640, .height = 500 }, 1));
     defer screen.deinit();
-    try add_test_worker(
+    try add_test_subagent(
         &screen.app,
-        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"worker\"," ++
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"subagent\"," ++
             "\"name\":\"Wrk\"}",
     );
     // Raw "@subagent:yw_1111111111111111" is 29 chars (232 px), but renders as 88 px.

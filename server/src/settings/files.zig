@@ -786,21 +786,21 @@ test "settings files: state round trip with a null mode keeps the default" {
     try expect_default_mode(tmp.dir, "{\"mode\":null}");
 }
 
-test "settings files: worker context survives reopen without setting the global scope" {
+test "settings files: subagent context survives reopen without setting the global scope" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const io = testing.io;
-    const session_file = ".ymir/local/runs/yw_worker/settings.json";
+    const session_file = ".ymir/local/runs/yw_subagent/settings.json";
     const global_file = "global/settings.json";
-    const worker: Files = .{ .global = global_file, .session = session_file };
+    const subagent: Files = .{ .global = global_file, .session = session_file };
     const setting: Pair = .{ .key = "context", .value = "{\"at\":190000,\"keep\":120000}" };
     const refusal = try write(arena, io, tmp.dir, session_file, .session, &.{setting});
     try testing.expectEqual(null, refusal);
     _ = memory.reset(.free_all);
-    const loaded = try load(arena, io, tmp.dir, worker, .{ .trusted = null });
+    const loaded = try load(arena, io, tmp.dir, subagent, .{ .trusted = null });
     try testing.expectEqual(0, loaded.bad.len);
     try testing.expectEqual(190_000, try layers.context_at(arena, &loaded.stack));
     try testing.expectEqual(120_000, try layers.context_keep(arena, &loaded.stack));
@@ -896,10 +896,10 @@ test "settings files: write keeps the other keys" {
         tmp.dir,
         path,
         .global,
-        &.{.{ .key = "workers_budget", .value = "{}" }},
+        &.{.{ .key = "subagents_budget", .value = "{}" }},
     )).?;
     try testing.expectEqualStrings(
-        "a/b/settings.json: \"workers_budget\": this setting was removed and is not read",
+        "a/b/settings.json: \"subagents_budget\": this setting was removed and is not read",
         removed,
     );
     const after = try read_file(tmp.dir, path);
@@ -1064,7 +1064,7 @@ test "settings files: bad values name the file and the key" {
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "s");
     try put_file(tmp.dir, "s/settings.json", "{\"mode\": \"lax\", \"env\": {}, \"thinking\": " ++
-        "\"low\", \"workers_budget\": {}, \"x-ymir/start\": 1}");
+        "\"low\", \"subagents_budget\": {}, \"x-ymir/start\": 1}");
     const loaded = try load(
         arena,
         testing.io,
@@ -1083,7 +1083,7 @@ test "settings files: bad values name the file and the key" {
         loaded.errors[1],
     );
     try testing.expectEqualStrings(
-        "s/settings.json: \"workers_budget\": this setting was removed and is not read",
+        "s/settings.json: \"subagents_budget\": this setting was removed and is not read",
         loaded.errors[2],
     );
     try testing.expectEqualStrings(

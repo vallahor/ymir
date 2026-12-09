@@ -1,4 +1,4 @@
-# The oracle: a busy session whose worker waits on it asks for one (its agent's "oracle" event). It starts in the
+# The oracle: a busy session whose subagent waits on it asks for one (its agent's "oracle" event). It starts in the
 # background: Main stays on screen, an "Oracle" tab (circle) and a sidebar row show. It asks the user: the row says so.
 # Shown, it is in Ask mode. The session free again ("oracle_end") and the oracle idle: it goes, its copy deleted.
 size 1400 900
@@ -28,7 +28,7 @@ wait "=Oracle: needs you" 3000
 click "=Oracle: needs you"
 wait "=Ask · sandbox ▾" 3000
 expect "Allow edit?"
-# the call it answers names its worker
+# the call it answers names its subagent
 expect "yw_9 · Message → me"
 click "=Main"
 wait "=Auto · sandbox ▾" 3000

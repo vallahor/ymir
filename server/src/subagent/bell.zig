@@ -22,7 +22,7 @@ const ReadinessWatch = struct {
 
     pub fn stop(_: *ReadinessWatch, bell: *Bell, loop: *Loop) void {
         loop.unwatch_fd(bell.socket.handle) catch |err| std.log.warn(
-            "workers: the bell unwatch failed: {t}",
+            "subagents: the bell unwatch failed: {t}",
             .{err},
         );
     }
@@ -68,7 +68,7 @@ const SignalWatch = struct {
             _ = bell.socket.receive(loop.io, &buffer) catch |err| switch (err) {
                 error.Canceled => return,
                 else => {
-                    std.log.warn("workers: the bell receive failed: {t}", .{err});
+                    std.log.warn("subagents: the bell receive failed: {t}", .{err});
                     return;
                 },
             };
@@ -159,7 +159,7 @@ pub fn await_row(
 
 const testing = std.testing;
 
-test "workers bell: a ring wakes a wait; no ring times out" {
+test "subagents bell: a ring wakes a wait; no ring times out" {
     const io = testing.io;
     var a = try Bell.open(io);
     defer a.close(io);
@@ -191,7 +191,7 @@ fn set_and_ring(box: *Box, bell_port: u16) void {
     other.ring(io, bell_port);
 }
 
-test "workers bell: await_row returns the row after a ring, null after the timeout" {
+test "subagents bell: await_row returns the row after a ring, null after the timeout" {
     const io = testing.io;
     var bell = try Bell.open(io);
     defer bell.close(io);

@@ -238,7 +238,7 @@ test "reference receivers: stacks on an owned shell child" {
             .id = "yw_stacks",
             .session = "s_reference",
             .cwd = project.harness.context.root,
-            .role = .worker,
+            .role = .subagent,
         },
     });
     defer coordination.deinit();
@@ -307,7 +307,7 @@ test "reference receivers: git and git_data on a real repository" {
             .id = "yw_git",
             .session = "s_reference",
             .cwd = project.harness.context.root,
-            .role = .worker,
+            .role = .subagent,
         },
     });
     defer coordination.deinit();
@@ -781,9 +781,9 @@ test "reference: read and grep admit an external session spill" {
 }
 
 // reference: src/agent_core/tool_catalog_test.odin:14
-test "reference: native catalog checks model schemas and worker wait availability" {
+test "reference: native catalog checks model schemas and subagent wait availability" {
     const Role = @import("../subagent/tools.zig").Role;
-    for ([_]Role{ .main, .worker }) |role| {
+    for ([_]Role{ .main, .subagent }) |role| {
         var project: ReferenceProject = undefined;
         try project.init(.auto);
         defer project.deinit();
@@ -792,7 +792,7 @@ test "reference: native catalog checks model schemas and worker wait availabilit
             .project_db = ":memory:",
             .planner_db = ":memory:",
             .caller = .{
-                .id = if (role == .worker) "fixture-worker" else "sup:s_reference",
+                .id = if (role == .subagent) "fixture-subagent" else "sup:s_reference",
                 .session = "s_reference",
                 .cwd = project.harness.context.root,
                 .role = role,
@@ -801,7 +801,7 @@ test "reference: native catalog checks model schemas and worker wait availabilit
         defer coordination.deinit();
         try project.start_with(.{}, null, &coordination);
         defer project.session.deinit();
-        try project.session.describe(.{ .form = if (role == .worker) .subagent else .main });
+        try project.session.describe(.{ .form = if (role == .subagent) .subagent else .main });
         const schemas = project.session.tools().schemas();
         const arena = project.memory.allocator();
         for (schemas, 0..) |schema, i| {
@@ -824,11 +824,11 @@ test "reference: native catalog checks model schemas and worker wait availabilit
         var has_wait = false;
         for (nested) |tool| {
             if (std.mem.eql(u8, tool.name, "wait")) has_wait = tool.listed;
-            if (std.mem.eql(u8, tool.name, "worker")) {
+            if (std.mem.eql(u8, tool.name, "subagent")) {
                 try testing.expect(std.mem.find(u8, tool.schema_json, "task_context") == null);
             }
         }
-        try testing.expectEqual(role == .worker, has_wait);
+        try testing.expectEqual(role == .subagent, has_wait);
     }
 }
 
@@ -2114,8 +2114,8 @@ test "ledger harness reference: a fold carries only shown scout evidence" {
     try testing.expect(std.mem.find(u8, other, "scout context") == null);
 }
 
-// reference: src/agent_core/worker_scout_stop_test.odin:10
-test "ledger harness reference: worker stop needs no source" {
+// reference: src/agent_core/subagent_scout_stop_test.odin:10
+test "ledger harness reference: subagent stop needs no source" {
     var project: ReferenceProject = undefined;
     try project.init(.read_only);
     defer project.deinit();
@@ -2129,7 +2129,7 @@ test "ledger harness reference: worker stop needs no source" {
     const key = (try scout_tool.Watches.key(arena, project.harness.context.root, request)) orelse
         return error.MissingWatchKey;
     try watches.capture(key, start, false, "retained local data");
-    const worker = @import("../subagent/start_scout.zig");
+    const subagent = @import("../subagent/start_scout.zig");
     const Agent = @import("agent.zig");
     const refusal: Agent.Gate = .{ .check_fn = struct {
         fn check(_: ?*anyopaque, _: Agent.ToolCall) Agent.GateResult {
@@ -2137,10 +2137,10 @@ test "ledger harness reference: worker stop needs no source" {
         }
     }.check };
     const stop = "[{\"recipe\":{" ++ paths ++ ",\"watch\":false}}]";
-    const refused: worker.Context = .{ .scout = &project.session.scout, .gate = refusal };
-    _ = try worker.receive_bounded(arena, refused, stop, "", 0);
+    const refused: subagent.Context = .{ .scout = &project.session.scout, .gate = refusal };
+    _ = try subagent.receive_bounded(arena, refused, stop, "", 0);
     try testing.expectEqual(1, watches.count);
-    const notice = try worker.receive_bounded(arena, .{
+    const notice = try subagent.receive_bounded(arena, .{
         .scout = &project.session.scout,
         .gate = project.gate.agent_gate(),
     }, stop, "", 0);
@@ -2150,8 +2150,8 @@ test "ledger harness reference: worker stop needs no source" {
 }
 
 // reference: src/agent_core/scout_clone_test.odin:15
-test "reference scout: clone evidence into a worker session" {
-    const worker = @import("../subagent/start_scout.zig");
+test "reference scout: clone evidence into a subagent session" {
+    const subagent = @import("../subagent/start_scout.zig");
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
@@ -2159,7 +2159,7 @@ test "reference scout: clone evidence into a worker session" {
     try project.start_with_session("clone-parent");
     defer project.session.deinit();
     const arena = project.memory.allocator();
-    const sender: worker.Context = .{
+    const sender: subagent.Context = .{
         .scout = &project.session.scout,
         .gate = project.gate.agent_gate(),
     };
@@ -2171,20 +2171,20 @@ test "reference scout: clone evidence into a worker session" {
         .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired scout id" },
     }) |case| {
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
-        const refused = try worker.prepare(arena, sender, value, null, "");
+        const refused = try subagent.prepare(arena, sender, value, null, "");
         try testing.expect(refused.failed);
         try reference_contains(refused.text, case[1]);
     }
-    const seed = try worker.prepare(arena, sender, try clone_selection(arena, id), null, "");
+    const seed = try subagent.prepare(arena, sender, try clone_selection(arena, id), null, "");
     try testing.expect(!seed.failed);
     try reference_contains(seed.text, "return 7");
     var receiver_store: RecallStore = .init(testing.allocator, "wk".*);
     defer receiver_store.deinit();
     var receiver_scout = project.session.scout;
     receiver_scout.store = &receiver_store;
-    receiver_scout.session = "clone-worker";
-    const receiver: worker.Context = .{ .scout = &receiver_scout, .gate = sender.gate };
-    const notice = try worker.receive_bounded(arena, receiver, seed.text, "", 0);
+    receiver_scout.session = "clone-subagent";
+    const receiver: subagent.Context = .{ .scout = &receiver_scout, .gate = sender.gate };
+    const notice = try subagent.receive_bounded(arena, receiver, seed.text, "", 0);
     try reference_contains(notice, try arena.print(
         "(scope: src; clone of parent {s}, not rerun)",
         .{id},
@@ -2202,17 +2202,17 @@ test "reference scout: clone evidence into a worker session" {
     try reference_contains(recall.text, "return 7");
     try reference_contains(recall.text, try arena.print("clone of parent {s}", .{id}));
 
-    // Normal oversized scout clone auto-trims text to fit the 7,936-byte worker start budget.
+    // Normal oversized scout clone auto-trims text to fit the 7,936-byte subagent start budget.
     const padding: [9000]u8 = @splat('y');
     try project.write("src/big.odin", "package a\nbig :: proc() {\n /* " ++ padding ++ " */\n}\n");
     const large = try sender.scout.call(arena, try clone_fixture_args(arena, "big"), false);
     const big = try clone_selection(arena, try clone_evidence_id(large.text));
-    const trimmed = try worker.prepare(arena, sender, big, null, "");
+    const trimmed = try subagent.prepare(arena, sender, big, null, "");
     try testing.expect(!trimmed.failed);
     try testing.expect(trimmed.text.len + 256 <= 8192);
-    try reference_contains(trimmed.text, "trimmed to fit worker start budget");
-    const received_big = try worker.receive_bounded(arena, receiver, trimmed.text, "", 0);
-    try reference_contains(received_big, "trimmed to fit worker start budget");
+    try reference_contains(trimmed.text, "trimmed to fit subagent start budget");
+    const received_big = try subagent.receive_bounded(arena, receiver, trimmed.text, "", 0);
+    try reference_contains(received_big, "trimmed to fit subagent start budget");
 
     // Un-trimmable oversize clones (metadata alone exceeds budget) keep the exact oversize refusal.
     var many_files: std.ArrayList(RecallStore.File) = .empty;
@@ -2245,7 +2245,7 @@ test "reference scout: clone evidence into a worker session" {
         four_clones_json,
         .{},
     );
-    const too_large = try worker.prepare(arena, sender, four_clones, null, "");
+    const too_large = try subagent.prepare(arena, sender, four_clones, null, "");
     try testing.expect(too_large.failed);
     try reference_contains(too_large.text, "scout clones encode to");
     try reference_contains(too_large.text, "clone a narrower result");
@@ -2258,7 +2258,7 @@ test "reference scout: clone evidence into a worker session" {
             .roots = &.{"src"},
             .files = &.{.{ .path = path, .version = 1 }},
         } }}, .{});
-        const received = try worker.receive_bounded(arena, receiver, wire, "", 0);
+        const received = try subagent.receive_bounded(arena, receiver, wire, "", 0);
         try testing.expectEqual(
             std.mem.eql(u8, path, "src/a.odin"),
             std.mem.find(u8, received, "clone of parent s1-ab, not rerun") != null,
@@ -2286,9 +2286,9 @@ fn clone_evidence_id(body: []const u8) error{MissingEvidence}![]const u8 {
     return std.mem.sliceTo(body[start + prefix.len ..], ' ');
 }
 
-// reference: src/agent_core/worker_scout_bounds_test.odin:109
-test "reference worker scout: receiver cannot see denied source" {
-    const worker = @import("../subagent/start_scout.zig");
+// reference: src/agent_core/subagent_scout_bounds_test.odin:109
+test "reference subagent scout: receiver cannot see denied source" {
+    const subagent = @import("../subagent/start_scout.zig");
     var project: ReferenceProject = undefined;
     try project.init(.read_only);
     defer project.deinit();
@@ -2304,9 +2304,9 @@ test "reference worker scout: receiver cannot see denied source" {
     const selection = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[ {"path":".ymir/session.db","watch":true} ]
     , .{});
-    const seed = try worker.prepare(arena, null, selection, null, "");
+    const seed = try subagent.prepare(arena, null, selection, null, "");
     try testing.expect(!seed.failed);
-    const body = try worker.receive_bounded(arena, .{
+    const body = try subagent.receive_bounded(arena, .{
         .scout = &project.session.scout,
         .gate = project.gate.agent_gate(),
     }, seed.text, "", 0);
@@ -2335,13 +2335,13 @@ test "ledger harness reference: a fold keeps scout evidence still shown by a clo
     const prefix = "Evidence ";
     const start = std.mem.find(u8, result.text, prefix) orelse return error.MissingEvidence;
     const id = std.mem.sliceTo(result.text[start + prefix.len ..], ' ');
-    const worker = @import("../subagent/start_scout.zig");
-    const context: worker.Context = .{ .scout = &project.session.scout, .gate = .none };
+    const subagent = @import("../subagent/start_scout.zig");
+    const context: subagent.Context = .{ .scout = &project.session.scout, .gate = .none };
     const bytes = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = id }}, .{});
     const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
-    const seed = try worker.prepare(arena, context, request, null, "");
+    const seed = try subagent.prepare(arena, context, request, null, "");
     try testing.expect(!seed.failed);
-    const cloned = try worker.receive(arena, context, seed.text);
+    const cloned = try subagent.receive(arena, context, seed.text);
     const cloned_start = std.mem.find(u8, cloned, prefix) orelse return error.MissingEvidence;
     const cloned_id = std.mem.sliceTo(cloned[cloned_start + prefix.len ..], ' ');
     const shown: types.Message = .{ .role = .user, .blocks = &.{.{ .tool_result = .{
@@ -3131,7 +3131,7 @@ pub fn ledger_schema(schemas: []const types.ToolSchema, name: []const u8) !types
 }
 
 // reference: src/agent_core/tool_catalog_test.odin:371
-test "ledger tools: worker provider catalog in codemode-only mode" {
+test "ledger tools: subagent provider catalog in codemode-only mode" {
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
@@ -4946,7 +4946,7 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
 
-    const worker = try described_codemode(
+    const subagent = try described_codemode(
         arena,
         .{ .form = .subagent, .tree_sitter = true, .report = true },
     );
@@ -4954,13 +4954,16 @@ test "session catalog: codemode descriptions gate delegation and report helper b
         arena,
         .{ .form = prompt.Role.reviewer.form(), .tree_sitter = true, .report = true },
     );
-    try testing.expectEqualStrings(worker, reviewer);
-    try testing.expect(std.mem.find(u8, worker, description.DELEGATE) == null);
-    try testing.expect(std.mem.find(u8, worker, description.REPORT_HELPER) != null);
+    try testing.expectEqualStrings(subagent, reviewer);
+    try testing.expect(std.mem.find(u8, subagent, description.DELEGATE) == null);
+    try testing.expect(std.mem.find(u8, subagent, description.REPORT_HELPER) != null);
 
-    const worker_plain = try described_codemode(arena, .{ .form = .subagent, .tree_sitter = true });
+    const subagent_plain = try described_codemode(
+        arena,
+        .{ .form = .subagent, .tree_sitter = true },
+    );
     const oracle = try described_codemode(arena, .{ .form = .oracle, .tree_sitter = true });
-    try testing.expectEqualStrings(worker_plain, oracle);
+    try testing.expectEqualStrings(subagent_plain, oracle);
     try testing.expect(std.mem.find(u8, oracle, description.DELEGATE) == null);
     try testing.expect(std.mem.find(u8, oracle, description.REPORT_HELPER) == null);
 }
@@ -6682,25 +6685,25 @@ fn reference_tool_payload(options: description.Options) !usize {
     return native_agent.tool_payload(schemas);
 }
 
-test "reference: main and worker tool payload are each at most 3763" {
+test "reference: main and subagent tool payload are each at most 3763" {
     const main = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
-    const worker = try reference_tool_payload(.{ .form = .subagent, .outcome = .empty });
-    errdefer std.debug.print("tool payload: main {d}, worker {d} (ceiling 3763)\n", .{
-        main, worker,
+    const subagent = try reference_tool_payload(.{ .form = .subagent, .outcome = .empty });
+    errdefer std.debug.print("tool payload: main {d}, subagent {d} (ceiling 3763)\n", .{
+        main, subagent,
     });
     try testing.expect(main <= 3763);
-    try testing.expect(worker <= 3763);
+    try testing.expect(subagent <= 3763);
 }
 
 test "reference: default tool payload is at most 3957 without silent pieces adding bytes" {
     const main = try reference_tool_payload(.{ .form = .main });
-    const worker = try reference_tool_payload(.{ .form = .subagent });
+    const subagent = try reference_tool_payload(.{ .form = .subagent });
     const none = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
-    errdefer std.debug.print("default tool payload: main {d}, worker {d}, none {d}\n", .{
-        main, worker, none,
+    errdefer std.debug.print("default tool payload: main {d}, subagent {d}, none {d}\n", .{
+        main, subagent, none,
     });
     try testing.expect(main <= 3957);
-    try testing.expect(worker <= 3957);
+    try testing.expect(subagent <= 3957);
     const old = try reference_tool_payload(.{
         .form = .main,
         .outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite })),

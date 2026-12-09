@@ -14,7 +14,7 @@ const env_file = @import("../runner/env_file.zig");
 
 const CredentialPool = credential_pool.CredentialPool;
 
-/// Maximum length of a single `KEY=VAL` entry read from `worker_env`.
+/// Maximum length of a single `KEY=VAL` entry read from `subagent_env`.
 const ENV_ENTRY_MAX: usize = 64 * 1024;
 
 pub const Job = struct {
@@ -23,7 +23,7 @@ pub const Job = struct {
     id: []const u8,
     io: std.Io,
     state_root: []const u8,
-    worker_env: []const []const u8,
+    subagent_env: []const []const u8,
     params: protocol.XPoolParams,
     reply: ?Reply = null,
 };
@@ -73,7 +73,7 @@ pub fn submit(
         .id = id_copy,
         .io = h.io,
         .state_root = h.config.state_root,
-        .worker_env = h.config.worker_env,
+        .subagent_env = h.config.subagent_env,
         .params = params,
     };
     h.pool.submit(.{
@@ -99,7 +99,7 @@ fn reply_of(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
         arena,
         job.io,
         job.state_root,
-        job.worker_env,
+        job.subagent_env,
         job.params,
         &err_msg,
     ) catch |err| {
@@ -125,7 +125,7 @@ pub fn execute(
     arena: Allocator,
     io: std.Io,
     state_root: []const u8,
-    worker_env: []const []const u8,
+    subagent_env: []const []const u8,
     params: protocol.XPoolParams,
     err_out: *[]const u8,
 ) ExecuteError!protocol.XPoolResult {
@@ -242,7 +242,7 @@ pub fn execute(
         },
         .import_env => {
             var env_map: std.process.Environ.Map = .init(arena);
-            try load_env_sources(arena, io, worker_env, &env_map);
+            try load_env_sources(arena, io, subagent_env, &env_map);
             imported = pool.import_from_env(&env_map) catch |err|
                 return map_pool_err(err, err_out);
             message = try std.fmt.allocPrint(arena, "Imported {d} key(s) from environment", .{
@@ -257,20 +257,20 @@ pub fn execute(
 fn load_env_sources(
     arena: Allocator,
     io: std.Io,
-    worker_env: []const []const u8,
+    subagent_env: []const []const u8,
     env_map: *std.process.Environ.Map,
 ) error{OutOfMemory}!void {
-    var worker: std.process.Environ.Map = .init(arena);
-    for (worker_env) |entry| {
+    var subagent: std.process.Environ.Map = .init(arena);
+    for (subagent_env) |entry| {
         if (entry.len > ENV_ENTRY_MAX) continue;
         const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
         if (eq == 0) continue;
-        try worker.put(entry[0..eq], entry[eq + 1 ..]);
+        try subagent.put(entry[0..eq], entry[eq + 1 ..]);
     }
     const env_path = try env_file.file_path(
         arena,
-        worker.get(env_file.PATH_ENV),
-        worker.get("HOME"),
+        subagent.get(env_file.PATH_ENV),
+        subagent.get("HOME"),
     );
     if (std.Io.Dir.cwd().readFileAlloc(
         io,
@@ -289,8 +289,8 @@ fn load_env_sources(
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     }
-    var worker_entries = worker.iterator();
-    while (worker_entries.next()) |entry| {
+    var subagent_entries = subagent.iterator();
+    while (subagent_entries.next()) |entry| {
         try env_map.put(entry.key_ptr.*, entry.value_ptr.*);
     }
 }
@@ -510,7 +510,7 @@ test "pool_settings: CRUD, safety cap, env import, and secret masking" {
     try testing.expect(cap_res.safety_cap.allow_provider_escalation);
     try testing.expect(!cap_res.safety_cap.allow_cross_tier_model_escalation);
 
-    // Import from worker_env.
+    // Import from subagent_env.
     const env_res = try execute(arena, io, state_root, &.{
         "OPENAI_API_KEY=sk-oai-imported-9999",
     }, .{ .action = .import_env }, &err_msg);

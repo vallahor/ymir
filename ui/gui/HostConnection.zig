@@ -1,4 +1,4 @@
-//! Drive attach and reconnect outside the frame loop. The worker owns the client until joined.
+//! Drive attach and reconnect outside the frame loop. The thread owns the client until joined.
 const HostConnection = @This();
 const std = @import("std");
 const builtin = @import("builtin");
@@ -110,7 +110,7 @@ pub fn online(app: *const App) bool {
     };
 }
 
-/// Do not use the client while the attach worker owns it.
+/// Do not use the client while the attach task owns it.
 pub fn open_folder(
     connection: *HostConnection,
     app: *App,
@@ -163,10 +163,10 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
                 return connection.lost(app, now);
             if (link.perform(app, &connection.client, arena, connection.project)) |_| {
                 if (app.open_details != null) return;
-                if (app.workers.count == 0 or now >= connection.subagent_diff_next_ms) {
+                if (app.subagents.count == 0 or now >= connection.subagent_diff_next_ms) {
                     link.poll_subagent_diffs(app, &connection.client, arena) catch
                         connection.lost(app, now);
-                    if (app.workers.count > 0) {
+                    if (app.subagents.count > 0) {
                         connection.subagent_diff_next_ms = now + SUBAGENT_DIFF_POLL_MIN_MS;
                     }
                 }

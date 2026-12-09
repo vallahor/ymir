@@ -585,7 +585,7 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
         arena,
         null,
         null,
-        "{\"role\":\"worker\",\"kind\":\"bogus\",\"task\":\"t\",\"accept\":[\"c\"]}",
+        "{\"role\":\"subagent\",\"kind\":\"bogus\",\"task\":\"t\",\"accept\":[\"c\"]}",
     )) {
         .refused => |msg| {
             try testing.expect(std.mem.find(u8, msg, TaskKind.NAMES) != null);
@@ -596,7 +596,7 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
     // Valid strategy= parses cleanly and is stripped from payload_json.
     switch (try subagent.decode_start(
         arena,
-        .worker,
+        .subagent,
         .code,
         "{\"task\":\"t\",\"accept\":[\"c\"],\"strategy\":\"solo\"}",
     )) {
@@ -610,7 +610,7 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
     // Empty strategy= is refused at the decode edge.
     switch (try subagent.decode_start(
         arena,
-        .worker,
+        .subagent,
         .code,
         "{\"task\":\"t\",\"accept\":[\"c\"],\"strategy\":\"\"}",
     )) {

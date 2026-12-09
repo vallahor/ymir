@@ -359,7 +359,7 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             };
             continue;
         }
-        // The policy gate belongs to the caller. Workers only start approved commands.
+        // The policy gate belongs to the caller. Subagents only start approved commands.
         if (try check.refusal(arena, job.argv, unit.root)) |why| {
             job.refusal = why;
             outcome.* = .failed;

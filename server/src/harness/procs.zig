@@ -81,7 +81,7 @@ spill_run: u64,
 spill_number: u64 = 0,
 secrets: ?*secret_mask.Known,
 redactor: ?*const vault_redact.Redactor = null,
-worker_output: bool,
+subagent_output: bool,
 bash: []const u8,
 shell_kind: ShellKind,
 powershell_version: PowerShellVersion,
@@ -1003,9 +1003,9 @@ const Slot = struct {
     output: Output = .{},
     /// stderr of a `Streams.split` command.
     err_output: Output = .{},
-    /// A worker's masked stdout and stderr in the order they arrived.
+    /// A subagent's masked stdout and stderr in the order they arrived.
     recovery_tail: std.ArrayList(u8) = .empty,
-    /// The bytes of a worker's stdout and stderr so far, before the mask.
+    /// The bytes of a subagent's stdout and stderr so far, before the mask.
     recovery_bytes: u64 = 0,
     recovery_mask: secret_mask.FileMask = .{},
     recovery_vault: ?vault_redact.StreamRedactor = null,
@@ -1236,8 +1236,10 @@ const Slot = struct {
 
     /// Keeps bytes that came on `channel`. The caller holds the mutex.
     fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
-        if (procs.worker_output and channel != .cwd and !slot.job) slot.recovery_bytes += bytes.len;
-        if (procs.worker_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
+        if (procs.subagent_output and channel != .cwd and !slot.job) {
+            slot.recovery_bytes += bytes.len;
+        }
+        if (procs.subagent_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
             slot.keep_recovery(procs, bytes);
         }
         switch (channel) {
@@ -1488,8 +1490,8 @@ pub const Options = struct {
     /// Optional compiled Vault Layer 2 redactor applied to child stdout/stderr streams and spill
     /// files. Must outlive the thread.
     redactor: ?*const vault_redact.Redactor = null,
-    /// Keep the masked output of a worker command for recovery after an exit.
-    worker_output: bool = false,
+    /// Keep the masked output of a subagent command for recovery after an exit.
+    subagent_output: bool = false,
     /// The shell executable. Empty keeps the unavailable bash tool.
     bash: []const u8,
     shell_kind: ShellKind = .bash,
@@ -1540,7 +1542,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .spill_run = options.spill_run,
         .secrets = options.secrets,
         .redactor = options.redactor,
-        .worker_output = options.worker_output,
+        .subagent_output = options.subagent_output,
         .bash = options.bash,
         .shell_kind = options.shell_kind,
         .powershell_version = version_for_executable(options.bash),
@@ -2155,7 +2157,7 @@ pub fn job_number(procs: *Procs, id: SlotId) u32 {
     return procs.slots[@backingInt(id)].job_number;
 }
 
-/// A live foreground command as a worker's tool snapshot shows it: the end of its output, the
+/// A live foreground command as a subagent's tool snapshot shows it: the end of its output, the
 /// start of its command and the bytes of its output so far.
 pub const CommandTail = struct { output: []const u8, command: []const u8, bytes: u64 };
 
@@ -2163,7 +2165,7 @@ pub const CommandTail = struct { output: []const u8, command: []const u8, bytes:
 /// its caller command (without `status_export`) to `command_buffer`. Null means no foreground
 /// command is running.
 pub fn command_tail(procs: *Procs, buffer: []u8, command_buffer: []u8) ?CommandTail {
-    assert(procs.worker_output);
+    assert(procs.subagent_output);
     assert(buffer.len <= TAIL_MAX);
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
@@ -3044,7 +3046,7 @@ fn finish(procs: *Procs, index: usize) void {
 }
 
 fn finish_streams(procs: *Procs, slot: *Slot) void {
-    if (procs.worker_output and !slot.job and !slot.recovery_failed) {
+    if (procs.subagent_output and !slot.job and !slot.recovery_failed) {
         slot.finish_recovery_vault(procs);
     }
     slot.output.finish_redactor(procs);
@@ -3478,7 +3480,7 @@ test "V3B procs recovery finish_streams: preserves recovery_mask when redactor i
         procs.spill_number = 0;
         procs.secrets = null;
         procs.redactor = null;
-        procs.worker_output = true;
+        procs.subagent_output = true;
 
         var slot: Slot = .{};
         defer {
@@ -3524,7 +3526,7 @@ test "V3B procs recovery finish_streams: preserves recovery_mask when redactor i
         procs.spill_number = 0;
         procs.secrets = null;
         procs.redactor = &redactor;
-        procs.worker_output = true;
+        procs.subagent_output = true;
 
         var slot: Slot = .{};
         defer {
@@ -3569,7 +3571,7 @@ test "V3B procs merge_err: flushes output vault_stream before newline separator 
     procs.spill_number = 0;
     procs.secrets = null;
     procs.redactor = &redactor;
-    procs.worker_output = false;
+    procs.subagent_output = false;
 
     // Case 1: output ends with '\n' while still held inside vault_stream -> no duplicate '\n'.
     {

@@ -75,7 +75,7 @@ pub fn submit(h: *host.Host, ref: host.Ref, id: []const u8, project: u32) Admit 
             .root = h.projects.items[project].root,
             .state = h.config.state_root,
             .clock = h.config.clock,
-            .env = h.config.worker_env,
+            .env = h.config.subagent_env,
         },
     };
     h.pool.submit(.{

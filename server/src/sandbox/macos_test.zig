@@ -903,7 +903,7 @@ test "sandbox macos: hidden home keeps sibling folders denied while atomic renam
     }
 }
 
-test "sandbox macos: worker run output grant blocks case-variant writes in parent run folder" {
+test "sandbox macos: subagent run output grant blocks case-variant writes in parent run folder" {
     var fixture: Fixture = undefined;
     // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;

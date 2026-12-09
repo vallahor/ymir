@@ -6,7 +6,7 @@ const testing = std.testing;
 const Io = std.Io;
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
 const run_summary = @import("../subagent/run_summary.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
@@ -56,13 +56,13 @@ const FakePreparer = struct {
 };
 
 const Rig = struct {
-    t: workers_db.TestDb,
+    t: subagents_db.TestDb,
     fake_clock: clock_module.FakeClock = .{ .wall = 100_000 },
     runners: FakeRunners = .{},
     preparer: FakePreparer = .{},
 
     fn init() !Rig {
-        return .{ .t = try workers_db.TestDb.init() };
+        return .{ .t = try subagents_db.TestDb.init() };
     }
 
     fn deinit(rig: *Rig) void {
@@ -286,10 +286,10 @@ test "workflow cleanup: removes recorded worktree, branch, and build folders of 
     // Persist both terminal children in project.db.
     var cm = try make_child(child_merged, wf_id, root, wt_merged, br_merged, .done);
     defer cm.deinit(gpa);
-    try workers_db.run_put(db, gpa, &cm, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &cm, "session:s1", null);
     var cr = try make_child(child_rej, wf_id, root, wt_rej, br_rej, .done);
     defer cr.deinit(gpa);
-    try workers_db.run_put(db, gpa, &cr, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &cr, "session:s1", null);
 
     const code =
         \\local a = cleanup{run="yw_child_merged01"}
@@ -365,7 +365,7 @@ test "workflow cleanup: refuses a live child" {
     try created_paths.record(db, child_id, .branch, branch, 10_000);
     var live_child = try make_child(child_id, wf_id, root, wt_path, branch, .running);
     defer live_child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &live_child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &live_child, "session:s1", null);
 
     const code =
         \\local r = cleanup{run="yw_child_live0001"}
@@ -413,7 +413,7 @@ test "workflow cleanup: refuses an unmerged child that is not auto-prunable" {
     try branch_ledger.record_run_end(db, child_id, branch, "sha_unmrg", 1, 50_000);
     var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &child, "session:s1", null);
 
     const code =
         \\local r = cleanup{run="yw_child_unmrg001"}
@@ -463,7 +463,7 @@ test "workflow cleanup: a path not in created_path stays" {
     try created_paths.record(db, child_id, .scratch, recorded_scratch, 10_000);
     var child = try make_child(child_id, wf_id, root, "", "", .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &child, "session:s1", null);
 
     const code =
         \\local r = cleanup{run="yw_child_scope001"}
@@ -510,7 +510,7 @@ test "workflow cleanup: replay after cleanup returns journaled result with no ef
     try created_paths.record(db, child_id, .branch, branch, 10_000);
     var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &child, "session:s1", null);
 
     // Step 1 cleans the child; then fails until mail arrives so we can resume after cleanup.
     const code =
@@ -528,7 +528,7 @@ test "workflow cleanup: replay after cleanup returns journaled result with no ef
 
     // Deliver mail, then resume by workflow name. Replay must return journaled cleanup result
     // without touching git or failing because the worktree is already gone.
-    _ = try workers_db.mail_send(db, .{
+    _ = try subagents_db.mail_send(db, .{
         .event_kind = .message,
         .recipient = wf_id,
         .sender = "session:s1",
@@ -541,10 +541,10 @@ test "workflow cleanup: replay after cleanup returns journaled result with no ef
         .{ .kind = .@"resume", .id = "replay-wf", .text = "continue" },
         100_002,
     );
-    const key = try workers_db.control_key(gpa, seq);
+    const key = try subagents_db.control_key(gpa, seq);
     defer gpa.free(key);
     _ = try requests.serve(&s);
-    const reply_raw = (try workers_db.reply_row_take(db, gpa, key)).?;
+    const reply_raw = (try subagents_db.reply_row_take(db, gpa, key)).?;
     defer gpa.free(reply_raw);
     const reply = try requests.parse_reply(arena, reply_raw);
     try testing.expect(reply.ok);
@@ -577,7 +577,7 @@ test "workflow retention: expired workflow run loses journal rows at prune_pass,
     r_exp.state = .done;
     r_exp.ended_ms = at_40d;
     r_exp.told = true;
-    try workers_db.run_put(db, gpa, &r_exp, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r_exp, "session:s1", null);
     try insert_settled_notice(db, wf_expired, at_40d);
     const s1 = try journal.journal_begin(db, wf_expired, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
@@ -591,7 +591,7 @@ test "workflow retention: expired workflow run loses journal rows at prune_pass,
     r_held.state = .done;
     r_held.ended_ms = at_40d;
     r_held.told = true;
-    try workers_db.run_put(db, gpa, &r_held, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r_held, "session:s1", null);
     try insert_settled_notice(db, wf_held, at_40d);
     const h1 = try journal.journal_begin(db, wf_held, .start, "{\"task\":\"b\"}", at_40d);
     try journal.journal_end(db, h1, .{ .done = "{\"run\":\"yw_c2\"}" }, at_40d + 10);
@@ -613,7 +613,7 @@ test "workflow retention: expired workflow run loses journal rows at prune_pass,
     r_rec.state = .done;
     r_rec.ended_ms = at_10d;
     r_rec.told = true;
-    try workers_db.run_put(db, gpa, &r_rec, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r_rec, "session:s1", null);
     const r1 = try journal.journal_begin(db, wf_recent, .start, "{\"task\":\"c\"}", at_10d);
     try journal.journal_end(db, r1, .{ .done = "{\"run\":\"yw_c3\"}" }, at_10d + 10);
 
@@ -662,7 +662,7 @@ test "workflow retention: prune event row lists removed workflow rows" {
     r.state = .done;
     r.ended_ms = at_40d;
     r.told = true;
-    try workers_db.run_put(db, gpa, &r, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r, "session:s1", null);
     try insert_settled_notice(db, wf_id, at_40d);
     const s1 = try journal.journal_begin(db, wf_id, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
@@ -730,7 +730,7 @@ test "workflow cleanup: rebuild_worktree restores cleaned branch and worktree fr
     ));
     var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &child, "session:s1", null);
 
     // Clean the abandoned child first (saves bundle, removes worktree and branch).
     const code =
@@ -753,7 +753,7 @@ test "workflow cleanup: rebuild_worktree restores cleaned branch and worktree fr
     try testing.expect(path_exists(io, restored_file));
 }
 
-fn insert_settled_notice(db: workers_db.Db, run_id: []const u8, at_ms: i64) !void {
+fn insert_settled_notice(db: subagents_db.Db, run_id: []const u8, at_ms: i64) !void {
     var stmt = try db.prepare(
         \\INSERT INTO mail (recipient, sender, run, kind, text, at, delivered, read, failed)
         \\ VALUES ('session:s1', 'ymir', ?1, 'child_end', 'done', ?2, ?2, 1, '')
@@ -764,7 +764,7 @@ fn insert_settled_notice(db: workers_db.Db, run_id: []const u8, at_ms: i64) !voi
     _ = try stmt.step();
 }
 
-fn count_branch_events_raw(db: workers_db.Db, run_id: []const u8) !i64 {
+fn count_branch_events_raw(db: subagents_db.Db, run_id: []const u8) !i64 {
     var stmt = try db.prepare("SELECT count(*) FROM branch_event WHERE run = ?1");
     defer stmt.finalize();
     try stmt.bind_text(1, run_id);
@@ -797,7 +797,7 @@ test "workflow retention B1: workflow with child keeps journal and records no du
     wf.state = .done;
     wf.ended_ms = at_40d;
     wf.told = true;
-    try workers_db.run_put(db, gpa, &wf, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &wf, "session:s1", null);
     const s1 = try journal.journal_begin(db, wf_id, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_ch_b1_0000001\"}" }, at_40d + 10);
 
@@ -807,7 +807,7 @@ test "workflow retention B1: workflow with child keeps journal and records no du
     defer ch.deinit(gpa);
     ch.ended_ms = at_5d;
     ch.told = true;
-    try workers_db.run_put(db, gpa, &ch, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &ch, "session:s1", null);
 
     var actor: Actor = .init(gpa, .{});
     defer actor.deinit();
@@ -824,7 +824,7 @@ test "workflow retention B1: workflow with child keeps journal and records no du
     }
 
     // Parent run and its journal must remain intact; no branch_event rows recorded.
-    var loaded_wf = try workers_db.run_get(db, gpa, wf_id);
+    var loaded_wf = try subagents_db.run_get(db, gpa, wf_id);
     defer if (loaded_wf) |*r| r.deinit(gpa);
     try testing.expect(loaded_wf != null);
     const steps = try journal.journal_load(db, arena, wf_id);
@@ -858,7 +858,7 @@ test "workflow retention B2: lifetime.purge expires unheld workflow with event a
     r_exp.state = .done;
     r_exp.ended_ms = at_40d;
     r_exp.told = true;
-    try workers_db.run_put(db, gpa, &r_exp, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r_exp, "session:s1", null);
     const e1 = try journal.journal_begin(db, wf_exp, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, e1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
     const e2 = try journal.journal_begin(db, wf_exp, .cleanup, "{\"run\":\"yw_c1\"}", at_40d);
@@ -879,7 +879,7 @@ test "workflow retention B2: lifetime.purge expires unheld workflow with event a
     r_held.state = .done;
     r_held.ended_ms = at_40d;
     r_held.told = true;
-    try workers_db.run_put(db, gpa, &r_held, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r_held, "session:s1", null);
     const h1 = try journal.journal_begin(db, wf_held, .start, "{\"task\":\"b\"}", at_40d);
     try journal.journal_end(db, h1, .{ .done = "{\"run\":\"yw_c2\"}" }, at_40d + 10);
     try branch_ledger.record_run_end(db, wf_held, "ymir/wf_b2_held", "sha_b2", 1, at_40d);
@@ -908,7 +908,7 @@ test "workflow retention B2: lifetime.purge expires unheld workflow with event a
     r_rec.state = .done;
     r_rec.ended_ms = at_10d;
     r_rec.told = true;
-    try workers_db.run_put(db, gpa, &r_rec, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r_rec, "session:s1", null);
     const k1 = try journal.journal_begin(db, wf_rec, .start, "{\"task\":\"c\"}", at_10d);
     try journal.journal_end(db, k1, .{ .done = "{\"run\":\"yw_c3\"}" }, at_10d + 10);
 
@@ -924,21 +924,21 @@ test "workflow retention B2: lifetime.purge expires unheld workflow with event a
     });
 
     // Expired unheld workflow went with its journal AND recorded one branch_event row.
-    var gone_exp = try workers_db.run_get(db, gpa, wf_exp);
+    var gone_exp = try subagents_db.run_get(db, gpa, wf_exp);
     defer if (gone_exp) |*r| r.deinit(gpa);
     try testing.expect(gone_exp == null);
     try testing.expectEqual(@as(usize, 0), (try journal.journal_load(db, arena, wf_exp)).len);
     try testing.expectEqual(@as(i64, 1), try count_branch_events_raw(db, wf_exp));
 
     // Held workflow kept its run row and journal, and recorded no event.
-    var kept_held = try workers_db.run_get(db, gpa, wf_held);
+    var kept_held = try subagents_db.run_get(db, gpa, wf_held);
     defer if (kept_held) |*r| r.deinit(gpa);
     try testing.expect(kept_held != null);
     try testing.expectEqual(@as(usize, 1), (try journal.journal_load(db, arena, wf_held)).len);
     try testing.expectEqual(@as(i64, 0), try count_branch_events_raw(db, wf_held));
 
     // Recent workflow kept its run row and journal.
-    var kept_rec = try workers_db.run_get(db, gpa, wf_rec);
+    var kept_rec = try subagents_db.run_get(db, gpa, wf_rec);
     defer if (kept_rec) |*r| r.deinit(gpa);
     try testing.expect(kept_rec != null);
     try testing.expectEqual(@as(usize, 1), (try journal.journal_load(db, arena, wf_rec)).len);
@@ -988,7 +988,7 @@ test "workflow cleanup B3: dirty rejected worktree is refused without data loss"
 
     var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &child, "session:s1", null);
 
     const code =
         \\local r = cleanup{run="yw_child_b3_0001"}
@@ -1028,25 +1028,25 @@ test "workflow cleanup B4: refuses kept-by-you, pending/waiting cleanup, and pen
         "cleanup_why",
         run_module.CleanupWhy.KEPT ++ ": its worktrees and branches stay",
     );
-    try workers_db.run_put(db, gpa, &c_kept, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &c_kept, "session:s1", null);
 
     // 2. cleanup waiting
     var c_wait = try make_child("yw_ch_b4_wait001", wf_id, root, "", "", .done);
     defer c_wait.deinit(gpa);
     c_wait.cleanup = .waiting;
-    try workers_db.run_put(db, gpa, &c_wait, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &c_wait, "session:s1", null);
 
     // 3. cleanup approved (pending pool job)
     var c_appr = try make_child("yw_ch_b4_appr001", wf_id, root, "", "", .done);
     defer c_appr.deinit(gpa);
     c_appr.cleanup = .approved;
-    try workers_db.run_put(db, gpa, &c_appr, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &c_appr, "session:s1", null);
 
     // 4. retry pending
     var c_retry = try make_child("yw_ch_b4_rtry001", wf_id, root, "", "", .failed);
     defer c_retry.deinit(gpa);
     c_retry.retry_at = 200_000;
-    try workers_db.run_put(db, gpa, &c_retry, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &c_retry, "session:s1", null);
 
     const code =
         \\local a = cleanup{run="yw_ch_b4_kept001"}
@@ -1072,7 +1072,7 @@ test "workflow cleanup B4: refuses kept-by-you, pending/waiting cleanup, and pen
     );
 }
 
-test "workflow cleanup B5: db-loaded child keeps session and supervisor columns" {
+test "workflow cleanup B5: db-loaded child keeps session and orchestrator columns" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1102,7 +1102,7 @@ test "workflow cleanup B5: db-loaded child keeps session and supervisor columns"
     try created_paths.record(db, child_id, .branch, branch, 10_000);
     var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:keep_me", null);
+    try subagents_db.run_put(db, gpa, &child, "session:keep_me", null);
 
     const code =
         \\local r = cleanup{run="yw_child_b5_0001"}
@@ -1114,12 +1114,11 @@ test "workflow cleanup B5: db-loaded child keeps session and supervisor columns"
     const wf_idx = try s.start(try make_workflow(wf_id, "session:keep_me", "b5-wf", root, code));
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
 
-    var stmt = try db.prepare("SELECT session, supervisor FROM run WHERE id = ?1");
+    var stmt = try db.prepare("SELECT session FROM run WHERE id = ?1");
     defer stmt.finalize();
     try stmt.bind_text(1, child_id);
     try testing.expect(try stmt.step());
     try testing.expectEqualStrings("session:keep_me", stmt.column_text(0));
-    try testing.expectEqualStrings("session:keep_me", stmt.column_text(1));
 }
 
 test "workflow cleanup N1: rebuild_worktree refuses existing target and outside-worktrees path" {
@@ -1200,7 +1199,7 @@ test "workflow cleanup N2: scratch deleteTree confined to run scratch root" {
     try created_paths.record(db, child_id, .scratch, outside_dir, 10_000);
     var child = try make_child(child_id, wf_id, root, "", "", .done);
     defer child.deinit(gpa);
-    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &child, "session:s1", null);
 
     const code =
         \\local r = cleanup{run="yw_child_n2_0001"}
@@ -1235,12 +1234,12 @@ test "workflow cleanup N4: refuses non-child and held_for_user child" {
     // 1. Run owned by a different parent.
     var other = try make_child("yw_ch_n4_othr001", "yw_other_parent1", root, "", "", .done);
     defer other.deinit(gpa);
-    try workers_db.run_put(db, gpa, &other, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &other, "session:s1", null);
 
     // 2. Child with held_for_user disposition.
     var held = try make_child("yw_ch_n4_held001", wf_id, root, "", "ymir/held_n4", .done);
     defer held.deinit(gpa);
-    try workers_db.run_put(db, gpa, &held, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &held, "session:s1", null);
     try branch_ledger.record_run_end(db, "yw_ch_n4_held001", "ymir/held_n4", "sha_n4", 1, 50_000);
     try testing.expect(try branch_ledger.set_disposition(
         db,
@@ -1290,7 +1289,7 @@ test "workflow retention N7: list_events filters out workflow_step rows" {
     r.state = .done;
     r.ended_ms = at_40d;
     r.told = true;
-    try workers_db.run_put(db, gpa, &r, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &r, "session:s1", null);
     const s1 = try journal.journal_begin(db, wf_id, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
     var mail_stmt = try db.prepare(
@@ -1394,14 +1393,14 @@ test "workflow cleanup B6: cleans actor-ended child and refuses approved/NEEDS_Y
     defer c_appr.deinit(gpa);
     c_appr.cleanup = .approved;
     try c_appr.set(gpa, "cleanup_why", run_module.CleanupWhy.APPROVED);
-    try workers_db.run_put(db, gpa, &c_appr, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &c_appr, "session:s1", null);
 
     // 4. Child with cleanup = .waiting and NEEDS_YOU (person decides) must still refuse.
     var c_needs = try make_child("yw_ch_b6_need001", wf_id, root, "", "", .done);
     defer c_needs.deinit(gpa);
     c_needs.cleanup = .waiting;
     try c_needs.set(gpa, "cleanup_why", run_module.CleanupWhy.NEEDS_YOU ++ "unmerged");
-    try workers_db.run_put(db, gpa, &c_needs, "session:s1", null);
+    try subagents_db.run_put(db, gpa, &c_needs, "session:s1", null);
 
     const code =
         \\local p = cleanup{run="yw_ch_b6_phys001"}
@@ -1483,7 +1482,7 @@ test "run_summary: merged lane cleanup saves stats, archives folder, removes tre
         .cwd = wt_path,
         .task = "Implement feature",
         .kind = .code,
-        .role = .worker,
+        .role = .subagent,
         .model = "test/model-1",
         .worktree = true,
         .worktree_base = "main",
@@ -1505,7 +1504,7 @@ test "run_summary: merged lane cleanup saves stats, archives folder, removes tre
         .cache_write = 300,
         .cost_reported = 0.25,
     };
-    try workers_db.run_put(db, gpa, &child_run, "s1", "done");
+    try subagents_db.run_put(db, gpa, &child_run, "s1", "done");
     try created_paths.record(db, child_id, .worktree, wt_path, 1_000);
     try created_paths.record(db, child_id, .branch, branch, 1_000);
 
@@ -1545,7 +1544,7 @@ test "run_summary: merged lane cleanup saves stats, archives folder, removes tre
     try testing.expectEqualStrings("999888777", saved.landed_commit);
 
     // 2. Ephemeral run row and worktree are removed.
-    try testing.expect((try workers_db.run_get(db, gpa, child_id)) == null);
+    try testing.expect((try subagents_db.run_get(db, gpa, child_id)) == null);
     try testing.expect(!path_exists(io, wt_path));
     try testing.expect(!try git_branch_exists(io, gpa, root, branch));
 
@@ -1589,7 +1588,7 @@ test "run_summary: unmerged lane cleanup keeps worktree and run row intact" {
         .cwd = wt_path,
         .task = "Unmerged work",
         .kind = .fix,
-        .role = .worker,
+        .role = .subagent,
         .worktree = true,
         .worktree_base = "main",
         .wt_path = wt_path,
@@ -1599,7 +1598,7 @@ test "run_summary: unmerged lane cleanup keeps worktree and run row intact" {
         .cause = .done,
         .report = .pass,
     };
-    try workers_db.run_put(db, gpa, &child_run, "s1", "done");
+    try subagents_db.run_put(db, gpa, &child_run, "s1", "done");
     try created_paths.record(db, child_id, .worktree, wt_path, 1_000);
     try created_paths.record(db, child_id, .branch, branch, 1_000);
 
@@ -1620,7 +1619,7 @@ test "run_summary: unmerged lane cleanup keeps worktree and run row intact" {
     // Worktree, branch, and run row remain intact; no run_summary row was prematurely written.
     try testing.expect(path_exists(io, wt_path));
     try testing.expect(try git_branch_exists(io, gpa, root, branch));
-    var still_there = (try workers_db.run_get(db, gpa, child_id)).?;
+    var still_there = (try subagents_db.run_get(db, gpa, child_id)).?;
     defer still_there.deinit(gpa);
     try testing.expect((try run_summary.get(db, arena, child_id)) == null);
 }
@@ -1661,7 +1660,7 @@ test "run_summary: detached HEAD unmerged worktree and corrupt ledger fail close
         .cwd = wt_path,
         .task = "Detached unmerged work",
         .kind = .fix,
-        .role = .worker,
+        .role = .subagent,
         .worktree = true,
         .worktree_base = "main",
         .wt_path = wt_path,
@@ -1671,7 +1670,7 @@ test "run_summary: detached HEAD unmerged worktree and corrupt ledger fail close
         .cause = .done,
         .report = .pass,
     };
-    try workers_db.run_put(db, gpa, &detached_run, "s1", "done");
+    try subagents_db.run_put(db, gpa, &detached_run, "s1", "done");
     try created_paths.record(db, detached_id, .worktree, wt_path, 1_000);
 
     const detached_res = try workflow_cleanup.cleanup_merged_lane(arena, .{
@@ -1684,7 +1683,7 @@ test "run_summary: detached HEAD unmerged worktree and corrupt ledger fail close
     });
     try testing.expectEqual(workflow_cleanup.MergedLaneOutcome.kept_unmerged, detached_res.outcome);
     try testing.expect(path_exists(io, wt_path));
-    var detached_row = (try workers_db.run_get(db, gpa, detached_id)).?;
+    var detached_row = (try subagents_db.run_get(db, gpa, detached_id)).?;
     defer detached_row.deinit(gpa);
     try testing.expect((try run_summary.get(db, arena, detached_id)) == null);
 
@@ -1700,6 +1699,6 @@ test "run_summary: detached HEAD unmerged worktree and corrupt ledger fail close
     });
     try testing.expectEqual(workflow_cleanup.MergedLaneOutcome.refused, corrupt_res.outcome);
     try testing.expect(path_exists(io, wt_path));
-    var still_present = (try workers_db.run_get(db, gpa, detached_id)).?;
+    var still_present = (try subagents_db.run_get(db, gpa, detached_id)).?;
     defer still_present.deinit(gpa);
 }

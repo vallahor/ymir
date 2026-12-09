@@ -7,8 +7,8 @@ agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"conten
 agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir oracle] While you were busy, your oracle answered #9 from yw_0123456789abcdef.\nQ: which API?\nA: v2","timestamp":1761700002000}}
 agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"Your turn: src/lexer.odin is yours now. Release it (claim release) when done.","timestamp":1761700003000}}
 agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir wake] the time came","timestamp":1761700004000}}
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_worker completed] **lexer** (runId \u0060yw_0123456789abcdef\u0060, agent worker)\nTokens checked.","timestamp":1761700005000}}
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_worker FAILED] **tester** (runId \u0060yw_failed\u0060, agent worker)\nCould not run tests.","timestamp":1761700006000}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_subagent completed] **lexer** (runId \u0060yw_0123456789abcdef\u0060, agent subagent)\nTokens checked.","timestamp":1761700005000}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_subagent FAILED] **tester** (runId \u0060yw_failed\u0060, agent subagent)\nCould not run tests.","timestamp":1761700006000}}
 wait "Tokens checked."
 wait "Could not run tests."
 expect "The lexer is ready."

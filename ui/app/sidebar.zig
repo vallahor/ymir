@@ -2,7 +2,7 @@
 //! the busy sessions; open a folder; a new session), the Pinned sessions, a group per project
 //! (its name and branch, its newest sessions, "Show N more", a fold), No Project section for
 //! loose folders, each session row with its status icon, optional reason line, inline rename,
-//! title cut with "…" and age/pin/Cmd+N slot, nested workers and /btw/Oracle rows, drag reorder,
+//! title cut with "…" and age/pin/Cmd+N slot, nested subagents, /btw/Oracle rows, drag reorder,
 //! deferred hover cards, and the settings gear at the bottom.
 
 const std = @import("std");
@@ -12,8 +12,8 @@ const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const ask_file = @import("ask.zig");
 const markdown = ymui.markdown;
-const workers = @import("subagent_tabs.zig");
-const worker_activity = @import("subagent_activity.zig");
+const subagents = @import("subagent_tabs.zig");
+const subagent_activity = @import("subagent_activity.zig");
 const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 const sidebar_actions = @import("sidebar_actions.zig");
@@ -44,10 +44,10 @@ pub const PROJECTS_MAX: u32 = 32;
 /// A longer project name or branch shows its start.
 pub const NAME_BYTES_MAX: u32 = 64;
 /// The lines of the list: a row per session, a gap, a header and a "Show more" per project,
-/// Pinned header, No Project divider/header, child worker / btw / oracle rows, and the
+/// Pinned header, No Project divider/header, child subagent / btw / oracle rows, and the
 /// "+N more" and "N need you" rows of the open owner and each background owner.
 pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
-    4 + 3 * workers.WORKERS_MAX + 2 * (workers.Background.OWNERS_MAX + 1);
+    4 + 3 * subagents.SUBAGENTS_MAX + 2 * (subagents.Background.OWNERS_MAX + 1);
 /// The bytes of a cut title.
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
@@ -60,14 +60,14 @@ pub const DRAG_PX: f32 = 4;
 pub const REASON_H: f32 = 16;
 /// Height of the divider above the No Project section.
 pub const DIVIDER_H: f32 = 12;
-/// Horizontal nesting indent per worker depth level in logical pixels.
-pub const WORKER_INDENT: f32 = 14;
-/// The deepest indent: a worker below the fourth level keeps the fourth level's indent, so its
-/// label stays in the sidebar. The server starts no worker past the fourth level.
-pub const WORKER_INDENT_DEPTH_MAX: u32 = 3;
+/// Horizontal nesting indent per subagent depth level in logical pixels.
+pub const SUBAGENT_INDENT: f32 = 14;
+/// The deepest indent: a subagent below the fourth level keeps the fourth level's indent, so its
+/// label stays in the sidebar. The server starts no subagent past the fourth level.
+pub const SUBAGENT_INDENT_DEPTH_MAX: u32 = 3;
 comptime {
     // TreeLines.rails holds one bit per ancestor level.
-    assert(WORKER_INDENT_DEPTH_MAX <= 4);
+    assert(SUBAGENT_INDENT_DEPTH_MAX <= 4);
 }
 /// Maximum collapsed session IDs tracked across listing refreshes.
 const COLLAPSED_MAX: usize = 64;
@@ -80,7 +80,7 @@ const Sizes = struct {
     search: f32,
     action_button: f32,
     icon_tile: f32,
-    worker: f32,
+    subagent: f32,
     /// A project's header and the Pinned header.
     folder: f32,
     row: f32,
@@ -101,23 +101,23 @@ const Sizes = struct {
     age: f32,
     /// Where "Show N more" starts: under the titles.
     more_left: f32,
-    /// A worker row's room before its arrow, the arrow's slot, and the room from the arrow to
+    /// A subagent row's room before its arrow, the arrow's slot, and the room from the arrow to
     /// the title (a 4 px gap and the title's 2 px padding: src/gui/app_sidebar.odin:855-868).
-    worker_left: f32,
-    worker_arrow: f32,
-    worker_title_left: f32,
-    worker_indent: f32,
+    subagent_left: f32,
+    subagent_arrow: f32,
+    subagent_title_left: f32,
+    subagent_indent: f32,
     /// The width of a tree line; cells draw none.
     tree_line: f32,
-    /// The gap between two worker rows, so their fills never touch (user decision 2026-12-05).
-    worker_gap: f32,
+    /// The gap between two subagent rows, so their fills never touch (user decision 2026-12-05).
+    subagent_gap: f32,
 
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
         .search = 32,
         .action_button = kit.IconButton.DEFAULT_SIDE,
         .icon_tile = 16,
-        .worker = 48,
+        .subagent = 48,
         .folder = 32,
         .row = 30,
         .reason = REASON_H,
@@ -132,12 +132,12 @@ const Sizes = struct {
         .row_right = 8,
         .age = 24,
         .more_left = 30,
-        .worker_left = 12,
-        .worker_arrow = 14,
-        .worker_title_left = 6,
-        .worker_indent = WORKER_INDENT,
+        .subagent_left = 12,
+        .subagent_arrow = 14,
+        .subagent_title_left = 6,
+        .subagent_indent = SUBAGENT_INDENT,
         .tree_line = 1,
-        .worker_gap = 2,
+        .subagent_gap = 2,
     };
 
     /// In cells: one line per row, a line between two open projects.
@@ -145,7 +145,7 @@ const Sizes = struct {
         .search = 1,
         .action_button = 1,
         .icon_tile = 1,
-        .worker = 2,
+        .subagent = 2,
         .folder = 1,
         .row = 1,
         .reason = 1,
@@ -160,12 +160,12 @@ const Sizes = struct {
         .row_right = 0,
         .age = 3,
         .more_left = 2,
-        .worker_left = 1,
-        .worker_arrow = 1,
-        .worker_title_left = 1,
-        .worker_indent = 2,
+        .subagent_left = 1,
+        .subagent_arrow = 1,
+        .subagent_title_left = 1,
+        .subagent_indent = 2,
         .tree_line = 0,
-        .worker_gap = 0,
+        .subagent_gap = 0,
     };
 
     fn of(frame_metrics: *const ymui.Metrics) Sizes {
@@ -307,7 +307,7 @@ pub const Child = struct {
     index: u32,
     depth: u8 = 0,
     has_detail: bool = false,
-    /// A worker row follows: the worker gap parts the two rows (`link_tree` sets it).
+    /// A subagent row follows: the subagent gap parts the two rows (`link_tree` sets it).
     gap_after: bool = false,
     tree: TreeLines = .{},
 };
@@ -319,7 +319,7 @@ pub const SideChild = struct {
     tree: TreeLines = .{},
 };
 
-/// The tree lines of a worker or `/btw` row under its session (user decision 2026-12-04,
+/// The tree lines of a subagent or `/btw` row under its session (user decision 2026-12-04,
 /// lesson 205): a line from the parent's icon down to each child, with an elbow into the
 /// child's icon. `link_tree` fills them from the rows below.
 pub const TreeLines = packed struct(u8) {
@@ -332,13 +332,13 @@ pub const TreeLines = packed struct(u8) {
     _: u2 = 0,
 };
 
-/// An owner's workers with no row each, as one count row below its worker rows.
+/// An owner's subagents with no row each, as one count row below its subagent rows.
 pub const SubagentRest = struct {
     owner: u32,
     kind: enum(u8) {
-        /// Live workers past the roster slots.
+        /// Live subagents past the roster slots.
         more,
-        /// Workers whose cleanup waits for a person.
+        /// Subagents whose cleanup waits for a person.
         need_you,
     },
     count: u32,
@@ -368,18 +368,18 @@ pub const Item = struct {
     card_last: bool = false,
 };
 
-/// Ordered nested worker entry returned by `side_workers` and `nest_reviews`
-/// (Side_Worker, src/gui/app_sidebar.odin:373).
+/// Ordered nested subagent entry returned by `side_subagents` and `nest_reviews`
+/// (Side_Subagent, src/gui/app_sidebar.odin:373).
 pub const SideSubagent = struct {
     index: u32,
     depth: u8 = 0,
 };
 
-/// Cached forest of nested worker rows (src/gui/app_sidebar.odin:410-505).
+/// Cached forest of nested subagent rows (src/gui/app_sidebar.odin:410-505).
 pub const SubagentForestCache = struct {
-    rows: [workers.WORKERS_MAX]SideSubagent = undefined,
+    rows: [subagents.SUBAGENTS_MAX]SideSubagent = undefined,
     row_count: u32 = 0,
-    inputs: [workers.WORKERS_MAX]u32 = undefined,
+    inputs: [subagents.SUBAGENTS_MAX]u32 = undefined,
     input_count: u32 = 0,
     split: u32 = 0,
     view: ?u32 = null,
@@ -398,10 +398,10 @@ pub const SubagentForestCache = struct {
 /// (src/gui/app_sidebar.odin:1242-1260).
 pub const HoverCard = struct {
     active: bool = false,
-    kind: sidebar_card.CardKind = .worker,
+    kind: sidebar_card.CardKind = .subagent,
     row: Rect = .{},
     owner: u32 = 0,
-    worker_index: u32 = 0,
+    subagent_index: u32 = 0,
 };
 
 /// Project header drag state (side_drag, src/gui/app_sidebar.odin:671-710).
@@ -416,7 +416,7 @@ pub const DragState = struct {
 
 /// Inline session rename state (rename_start, rename_end, side_rename_field).
 pub const RenameState = struct {
-    target: ?workers.RunId = null,
+    target: ?subagents.RunId = null,
     buf: [app_file.TITLE_BYTES_MAX]u8 = undefined,
     len: u16 = 0,
     focus: bool = false,
@@ -460,17 +460,17 @@ pub const Side = struct {
     next_len: u16 = 0,
     /// The project group whose next page `next_bytes` asks for.
     next_group: u8 = 0,
-    background: workers.Background = .{},
-    folded_workers: [app_file.SESSIONS_MAX]bool = @splat(false),
-    /// Stable session-ID worker collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
-    collapsed_ids: [COLLAPSED_MAX]workers.RunId = undefined,
+    background: subagents.Background = .{},
+    folded_subagents: [app_file.SESSIONS_MAX]bool = @splat(false),
+    /// Stable session-ID subagent collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
+    collapsed_ids: [COLLAPSED_MAX]subagents.RunId = undefined,
     collapsed_count: u32 = 0,
-    pending: ?workers.RunId = null,
+    pending: ?subagents.RunId = null,
     wheeled: bool = false,
     revealed: u32 = 0,
     forest_cache: SubagentForestCache = .{},
     hover_card: HoverCard = .{},
-    /// The worker row that the pointer clicked: it shows no hover card over the opened tab
+    /// The subagent row that the pointer clicked: it shows no hover card over the opened tab
     /// until the pointer leaves it.
     card_closed: ymui.Id = .none,
     drag: DragState = .{},
@@ -788,21 +788,21 @@ pub fn elapsed_short(seconds: i64, buffer: *[TAG_BYTES_MAX]u8) []const u8 {
     return std.mem.print(buffer, "{d}h {d}m", .{ hours, mins }) catch unreachable;
 }
 
-/// Choose the worker's registered name or agent fallback
-/// (worker_who, src/gui/app_sidebar.odin:212-214).
-pub fn worker_who(name: []const u8, agent: []const u8) []const u8 {
+/// Choose the subagent's registered name or agent fallback
+/// (subagent_who, src/gui/app_sidebar.odin:212-214).
+pub fn subagent_who(name: []const u8, agent: []const u8) []const u8 {
     return if (name.len > 0) name else agent;
 }
 
-/// Combine worker identity and display title: "name: title" or "name"
-/// (fmt_worker, src/gui/app_sidebar.odin:217-219).
-pub fn fmt_worker(
+/// Combine subagent identity and display title: "name: title" or "name"
+/// (fmt_subagent, src/gui/app_sidebar.odin:217-219).
+pub fn fmt_subagent(
     name: []const u8,
     agent: []const u8,
     display_title: []const u8,
     buffer: *[TEXT_BYTES_MAX]u8,
 ) []const u8 {
-    const who = worker_who(name, agent);
+    const who = subagent_who(name, agent);
     if (display_title.len == 0) return who;
     if (who.len == 0) return display_title;
     return std.mem.print(buffer, "{s}: {s}", .{ who, display_title }) catch who;
@@ -860,7 +860,7 @@ pub fn new_title(first_user_text: []const u8, buffer: *[TEXT_BYTES_MAX]u8) []con
     return "New session";
 }
 
-/// Toggle a session's worker fold by stable session ID
+/// Toggle a session's subagent fold by stable session ID
 /// (toggle_collapsed, src/gui/app_sidebar.odin:252-259).
 pub fn toggle_collapsed(app: *App, session_id: []const u8) void {
     const side = &app.side;
@@ -868,21 +868,21 @@ pub fn toggle_collapsed(app: *App, session_id: []const u8) void {
         if (std.mem.eql(u8, side.collapsed_ids[i].get(), session_id)) {
             side.collapsed_count -= 1;
             side.collapsed_ids[i] = side.collapsed_ids[side.collapsed_count];
-            if (app.find_session(session_id)) |idx| side.folded_workers[idx] = false;
+            if (app.find_session(session_id)) |idx| side.folded_subagents[idx] = false;
             return;
         }
     }
     if (side.collapsed_count < COLLAPSED_MAX) {
-        if (workers.RunId.from(session_id)) |rid| {
+        if (subagents.RunId.from(session_id)) |rid| {
             side.collapsed_ids[side.collapsed_count] = rid;
             side.collapsed_count += 1;
         } else |_| {}
     }
-    if (app.find_session(session_id)) |idx| side.folded_workers[idx] = true;
+    if (app.find_session(session_id)) |idx| side.folded_subagents[idx] = true;
 }
 
-fn is_workers_collapsed(app: *const App, owner: u32) bool {
-    return app.side.folded_workers[owner] or app.side.is_collapsed_id(app.session_id(owner));
+fn is_subagents_collapsed(app: *const App, owner: u32) bool {
+    return app.side.folded_subagents[owner] or app.side.is_collapsed_id(app.session_id(owner));
 }
 
 /// Save a project fold choice into persistent state and request a redraw
@@ -934,7 +934,7 @@ pub fn mark_unread(app: *App, index: u32) void {
 pub fn rename_start(app: *App, ctx: ?*Context, index: u32) void {
     if (index >= app.session_count()) return;
     const id = app.session_id(index);
-    const rid = workers.RunId.from(id) catch return;
+    const rid = subagents.RunId.from(id) catch return;
     app.side.rename.target = rid;
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const current_title = row_title(app, index, &title_buf);
@@ -978,8 +978,8 @@ pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []con
         // Older builds offered the raw id in the rename field; a name kept from it is no name.
         if (override.len > 0 and !std.mem.eql(u8, override, id)) return override;
     }
-    if (app.workers.find(id)) |worker| {
-        return app.worker_label(@backingInt(worker));
+    if (app.subagents.find(id)) |subagent| {
+        return app.subagent_label(@backingInt(subagent));
     }
     const title = app.session_title(index);
     if (title.len > 0) return title_prose(title, buffer);
@@ -991,8 +991,8 @@ pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []con
 }
 
 /// Derive provider subagent depth from its session path ("/session/" count)
-/// (worker_depth, src/gui/app_sidebar.odin:510-512).
-pub fn worker_depth(kind: worker_activity.SubagentKind, id: []const u8) u8 {
+/// (subagent_depth, src/gui/app_sidebar.odin:510-512).
+pub fn subagent_depth(kind: subagent_activity.SubagentKind, id: []const u8) u8 {
     if (kind != .subagent) return 0;
     var count: u8 = 0;
     var pos: usize = 0;
@@ -1010,7 +1010,7 @@ pub const NestInput = struct {
     spawn_parent: []const u8 = "",
     running: bool = false,
     cleaning: bool = false,
-    kind: worker_activity.SubagentKind = .ymir,
+    kind: subagent_activity.SubagentKind = .ymir,
 };
 
 /// Build and cache a cycle-safe display forest from explicit review targets (`of`) or
@@ -1045,11 +1045,11 @@ pub fn nest_reviews(
     }
     if (same) return cache.slice();
 
-    const n = @min(all.len, workers.WORKERS_MAX);
-    var parent: [workers.WORKERS_MAX]?u32 = @splat(null);
-    var visible: [workers.WORKERS_MAX]bool = @splat(false);
+    const n = @min(all.len, subagents.SUBAGENTS_MAX);
+    var parent: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
+    var visible: [subagents.SUBAGENTS_MAX]bool = @splat(false);
 
-    // Helper lookups bounded by WORKERS_MAX (64): linear scan avoids heap allocation.
+    // Helper lookups bounded by SUBAGENTS_MAX (64): linear scan avoids heap allocation.
     const find_in_all = struct {
         fn find(items: []const NestInput, id: []const u8) ?u32 {
             if (id.len == 0) return null;
@@ -1098,8 +1098,8 @@ pub fn nest_reviews(
     }
 
     // Functional graph cycle flattening: every cycle member becomes a root (parent = null).
-    var visit_state: [workers.WORKERS_MAX]u8 = @splat(0);
-    var path: [workers.WORKERS_MAX]u32 = undefined;
+    var visit_state: [subagents.SUBAGENTS_MAX]u8 = @splat(0);
+    var path: [subagents.SUBAGENTS_MAX]u32 = undefined;
     for (tops) |i| {
         if (i >= n or visit_state[i] != 0) continue;
         var path_len: usize = 0;
@@ -1114,7 +1114,7 @@ pub fn nest_reviews(
         if (k) |cycle_start| {
             if (visit_state[cycle_start] == 1) {
                 var c = cycle_start;
-                for (0..workers.WORKERS_MAX) |_| {
+                for (0..subagents.SUBAGENTS_MAX) |_| {
                     const next_p = parent[c];
                     parent[c] = null;
                     c = next_p orelse break;
@@ -1126,9 +1126,9 @@ pub fn nest_reviews(
     }
 
     // Link children in source (creation) order.
-    var head: [workers.WORKERS_MAX]?u32 = @splat(null);
-    var tail: [workers.WORKERS_MAX]?u32 = @splat(null);
-    var next_sib: [workers.WORKERS_MAX]?u32 = @splat(null);
+    var head: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
+    var tail: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
+    var next_sib: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
     for (0..n) |idx| {
         const i: u32 = @intCast(idx);
         if (!visible[i]) continue;
@@ -1143,7 +1143,7 @@ pub fn nest_reviews(
 
     // Iterative DFS emitting roots and nested descendants.
     var out_count: u32 = 0;
-    var stack: [workers.WORKERS_MAX]SideSubagent = undefined;
+    var stack: [subagents.SUBAGENTS_MAX]SideSubagent = undefined;
     for (tops) |root| {
         if (root >= n or !visible[root] or parent[root] != null) continue;
         var sp: usize = 0;
@@ -1152,7 +1152,7 @@ pub fn nest_reviews(
         while (sp > 0) {
             sp -= 1;
             const r = stack[sp];
-            if (out_count < workers.WORKERS_MAX) {
+            if (out_count < subagents.SUBAGENTS_MAX) {
                 cache.rows[out_count] = r;
                 out_count += 1;
             }
@@ -1173,14 +1173,14 @@ pub fn nest_reviews(
         }
     }
     for (subs) |sub_idx| {
-        if (out_count < workers.WORKERS_MAX) {
+        if (out_count < subagents.SUBAGENTS_MAX) {
             cache.rows[out_count] = .{ .index = sub_idx, .depth = 0 };
             out_count += 1;
         }
     }
 
     cache.row_count = out_count;
-    const saved_inputs = @min(total_inputs, workers.WORKERS_MAX);
+    const saved_inputs = @min(total_inputs, subagents.SUBAGENTS_MAX);
     var pos: usize = 0;
     for (tops) |v| {
         if (pos >= saved_inputs) break;
@@ -1199,35 +1199,35 @@ pub fn nest_reviews(
     return cache.slice();
 }
 
-/// Choose and order workers below an open session (side_workers, src/gui/app_sidebar.odin:380-406).
-fn side_workers(app: *App, owner: u32) []const SideSubagent {
-    const range = app.worker_rows(owner);
+/// Choose and order subagents below an open session (side_subagents, app_sidebar.odin:380-406).
+fn side_subagents(app: *App, owner: u32) []const SideSubagent {
+    const range = app.subagent_rows(owner);
     if (range.count == 0) return &.{};
     const is_cur = app.is_current(owner);
-    var all: [workers.WORKERS_MAX]NestInput = undefined;
-    var tops: [workers.WORKERS_MAX]u32 = undefined;
+    var all: [subagents.SUBAGENTS_MAX]NestInput = undefined;
+    var tops: [subagents.SUBAGENTS_MAX]u32 = undefined;
     var top_count: usize = 0;
-    var subs: [workers.WORKERS_MAX]u32 = undefined;
+    var subs: [subagents.SUBAGENTS_MAX]u32 = undefined;
     var sub_count: usize = 0;
 
     if (is_cur) {
-        const n = @min(app.worker_count(), workers.WORKERS_MAX);
+        const n = @min(app.subagent_count(), subagents.SUBAGENTS_MAX);
         for (0..n) |i| {
             const idx: u32 = @intCast(i);
             all[i] = .{
-                .id = app.workers.session_id(idx),
-                .of = app.workers.meta[idx].of.get(),
-                .spawn_parent = app.workers.meta[idx].parent_id.get(),
-                .running = app.workers.states[idx].is_live(),
-                .cleaning = app.workers.meta[idx].cleanup != .none,
-                .kind = app.workers.meta[idx].kind,
+                .id = app.subagents.session_id(idx),
+                .of = app.subagents.meta[idx].of.get(),
+                .spawn_parent = app.subagents.meta[idx].parent_id.get(),
+                .running = app.subagents.states[idx].is_live(),
+                .cleaning = app.subagents.meta[idx].cleanup != .none,
+                .kind = app.subagents.meta[idx].kind,
             };
         }
         // Preserve roster order for legacy tests while supporting nesting edges.
         for (0..n) |i| {
             const idx: u32 = @intCast(i);
-            if (!app.worker_listed(owner, idx)) continue;
-            const run = app.workers.session_id(idx);
+            if (!app.subagent_listed(owner, idx)) continue;
+            const run = app.subagents.session_id(idx);
             if (app.find_session(run)) |session| {
                 if (session == owner or session_pinned(app, session)) continue;
             }
@@ -1251,12 +1251,15 @@ fn side_workers(app: *App, owner: u32) []const SideSubagent {
                 subs[y] = k;
             }
         }
-        const viewing: ?u32 = if (app.active_worker_tab()) |tab| app.workers.index_at(tab) else null;
+        const viewing: ?u32 = if (app.active_subagent_tab()) |tab|
+            app.subagents.index_at(tab)
+        else
+            null;
         return nest_reviews(&app.side.forest_cache, all[0..n], tops[0..top_count], subs[0..sub_count], viewing);
     }
 
-    // Background session workers.
-    const count = @min(range.count, workers.WORKERS_MAX);
+    // Background session subagents.
+    const count = @min(range.count, subagents.SUBAGENTS_MAX);
     var bg_cache: SubagentForestCache = .{};
     for (0..count) |offset| {
         const bg_idx = range.start + @as(u32, @intCast(offset));
@@ -1266,7 +1269,7 @@ fn side_workers(app: *App, owner: u32) []const SideSubagent {
             .spawn_parent = app.side.background.meta[bg_idx].parent_id.get(),
             .running = app.side.background.states[bg_idx].is_live(),
         };
-        if (app.worker_listed(owner, bg_idx)) {
+        if (app.subagent_listed(owner, bg_idx)) {
             tops[top_count] = @intCast(offset);
             top_count += 1;
         }
@@ -1290,13 +1293,13 @@ fn kept(app: *const App, index: u32, current: ?u32) bool {
     return app.sessions.items[index].status == .running;
 }
 
-/// A worker in the open session's roster belongs under its owner, not in the flat page too.
+/// A subagent in the open session's roster belongs under its owner, not in the flat page too.
 fn in_live_roster(app: *const App, index: u32, owner: ?u32) bool {
     const root = owner orelse return false;
-    return index != root and app.workers.find(app.session_id(index)) != null;
+    return index != root and app.subagents.find(app.session_id(index)) != null;
 }
 
-/// Add a numbered session row and its Oracle, /btw and worker children
+/// Add a numbered session row and its Oracle, /btw and subagent children
 /// (add_session, src/gui/app_sidebar.odin:350-367).
 fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u32) void {
     const entry = &app.sessions.items[index];
@@ -1338,17 +1341,17 @@ pub fn plan(app: *App) void {
     link_tree(app.side.items[0..app.side.item_count]);
 }
 
-/// The tree level of a line: a worker's clamped depth, 0 for a `/btw` row; null for a line
+/// The tree level of a line: a subagent's clamped depth, 0 for a `/btw` row; null for a line
 /// that is no tree row (it ends the tree above it).
 fn tree_level(line: Line) ?u3 {
     return switch (line) {
-        .child => |child| @intCast(@min(child.depth, WORKER_INDENT_DEPTH_MAX)),
+        .child => |child| @intCast(@min(child.depth, SUBAGENT_INDENT_DEPTH_MAX)),
         .btw => |btw| if (btw.oracle) null else 0,
         else => null,
     };
 }
 
-/// Fills the tree lines of each session, worker and `/btw` row in one pass from the end.
+/// Fills the tree lines of each session, subagent and `/btw` row in one pass from the end.
 fn link_tree(items: []Item) void {
     // Bit k: a later row at level k under the same parent follows the current row.
     var below: u8 = 0;
@@ -1600,15 +1603,18 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
 }
 
 fn add_children(app: *App, owner: u32, card: bool) void {
-    if (is_workers_collapsed(app, owner)) return;
+    if (is_subagents_collapsed(app, owner)) return;
     const is_cur = app.is_current(owner);
-    const list = side_workers(app, owner);
+    const list = side_subagents(app, owner);
     for (list) |entry| {
         const base_depth: u8 = if (is_cur)
-            worker_depth(app.workers.meta[entry.index].kind, app.workers.session_id(entry.index))
+            subagent_depth(
+                app.subagents.meta[entry.index].kind,
+                app.subagents.session_id(entry.index),
+            )
         else
             app.side.background.meta[entry.index].depth;
-        const has_detail = is_cur and app.workers.meta[entry.index].has_now_detail();
+        const has_detail = is_cur and app.subagents.meta[entry.index].has_now_detail();
         app.side.add(.{
             .line = .{ .child = .{
                 .owner = owner,
@@ -1619,7 +1625,7 @@ fn add_children(app: *App, owner: u32, card: bool) void {
             .card = card,
         });
     }
-    const counts = app.worker_counts(owner);
+    const counts = app.subagent_counts(owner);
     if (counts.more > 0) {
         app.side.add(.{
             .line = .{ .rest = .{ .owner = owner, .kind = .more, .count = counts.more } },
@@ -1832,7 +1838,7 @@ pub fn sync_active_session_attention(app: *App) void {
 
 pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     var sizes: Sizes = .of(&ctx.metrics);
-    sizes.worker = app.spacing.worker_height(&ctx.metrics, sizes.worker);
+    sizes.subagent = app.spacing.subagent_height(&ctx.metrics, sizes.subagent);
     const cells = ctx.metrics.unit == .cell;
     sync_active_session_attention(app);
     plan(app);
@@ -1864,8 +1870,8 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     column.end(ctx);
 }
 
-/// Draw the deferred hovered Worker or Oracle card above all columns
-/// (sidebar_post, worker_card, src/gui/app_sidebar.odin:1242-1260).
+/// Draw the deferred hovered Subagent or Oracle card above all columns
+/// (sidebar_post, subagent_card, src/gui/app_sidebar.odin:1242-1260).
 pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     sync_status_more_usage(app, ctx);
     try draw_target_menu(app, ctx);
@@ -1876,7 +1882,7 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     if (app.side.drag.dragging or ctx.pointer_down) return;
     const hc = app.side.hover_card;
     switch (hc.kind) {
-        .worker => try draw_worker_card(app, ctx, hc.row, hc.owner, hc.worker_index),
+        .subagent => try draw_subagent_card(app, ctx, hc.row, hc.owner, hc.subagent_index),
         .oracle => try draw_oracle_card(app, ctx, hc.row, hc.owner),
         .need_you => try draw_need_you_card(app, ctx, hc.row, hc.owner),
     }
@@ -1886,7 +1892,7 @@ fn draw_need_you_card(app: *const App, ctx: *Context, row: Rect, owner: u32) Err
     if (owner >= app.sessions.items.len) return;
     var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
     const waiting = cleanup_waiting_owner(app, owner, &waiting_buf);
-    const total = @max(app.worker_counts(owner).need_you, @as(u32, @intCast(waiting.len)));
+    const total = @max(app.subagent_counts(owner).need_you, @as(u32, @intCast(waiting.len)));
     if (total == 0) return;
     var items: [CleanupDialog.RUNS_MAX]sidebar_card.NeedYouItem = undefined;
     for (waiting, 0..) |w, idx| {
@@ -1896,50 +1902,50 @@ fn draw_need_you_card(app: *const App, ctx: *Context, row: Rect, owner: u32) Err
     try sidebar_card.draw_need_you(ctx, row, items[0..waiting.len], total, 8 * unit, 10 * unit);
 }
 
-/// Build and draw a hover card for a valid worker (worker_card, src/gui/app_sidebar.odin:1257).
-fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Error!void {
+/// Build and draw a hover card for a valid subagent (subagent_card, src/gui/app_sidebar.odin:1257).
+fn draw_subagent_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Error!void {
     const current = app.is_current(owner);
-    if (current and i >= app.worker_count()) return;
+    if (current and i >= app.subagent_count()) return;
     if (!current and i >= app.side.background.count) return;
-    const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    var derived_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    const run = if (current) app.subagents.session_id(i) else app.side.background.ids[i].get();
+    var derived_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
     const title = if (current)
-        app.worker_display_title(i, &derived_buf)
+        app.subagent_display_title(i, &derived_buf)
     else
-        app.background_worker_display_title(i, &derived_buf);
-    const state = if (current) app.workers.states[i] else app.side.background.states[i];
-    var now_buffers: worker_activity.NowBuffers = .{};
-    var worker: sidebar_card.Subagent = .{
+        app.background_subagent_display_title(i, &derived_buf);
+    const state = if (current) app.subagents.states[i] else app.side.background.states[i];
+    var now_buffers: subagent_activity.NowBuffers = .{};
+    var subagent: sidebar_card.Subagent = .{
         .title = title,
         .id = run,
         .state = state,
         .now_s = now_seconds(app),
     };
     if (current) {
-        const identity = &app.workers.identities[i];
-        if (identity.name_len) |len| worker.name = identity.name[0..len];
-        worker.display = identity.display_len > 0 or
-            (worker.name.len > 0 and !std.mem.eql(u8, title, worker.name));
-        worker.description = app.workers.description(i);
-        worker.task = app.workers.meta[i].task.get();
-        var snap = app.workers.snapshot(i);
-        snap.dependent_wait = app.worker_dependent_wait(owner, i);
-        worker.snapshot = snap;
-        worker.result = app.workers.meta[i].result.get();
-        worker.progress = app.workers.meta[i].plan_summary.get();
-        worker.now = worker_activity.worker_now(
-            app.workers.meta[i].now_facts(worker.snapshot.?, app.wall_ms),
+        const identity = &app.subagents.identities[i];
+        if (identity.name_len) |len| subagent.name = identity.name[0..len];
+        subagent.display = identity.display_len > 0 or
+            (subagent.name.len > 0 and !std.mem.eql(u8, title, subagent.name));
+        subagent.description = app.subagents.description(i);
+        subagent.task = app.subagents.meta[i].task.get();
+        var snap = app.subagents.snapshot(i);
+        snap.dependent_wait = app.subagent_dependent_wait(owner, i);
+        subagent.snapshot = snap;
+        subagent.result = app.subagents.meta[i].result.get();
+        subagent.progress = app.subagents.meta[i].plan_summary.get();
+        subagent.now = subagent_activity.subagent_now(
+            app.subagents.meta[i].now_facts(subagent.snapshot.?, app.wall_ms),
             &now_buffers,
         );
-        if (app.workers.meta[i].ended_ms > 0) {
-            worker.ended_s = @divTrunc(app.workers.meta[i].ended_ms, 1000);
+        if (app.subagents.meta[i].ended_ms > 0) {
+            subagent.ended_s = @divTrunc(app.subagents.meta[i].ended_ms, 1000);
         }
     } else {
         const bg = &app.side.background.meta[i];
-        worker.task = bg.task.get();
-        worker.name = bg.name.get();
-        worker.display = worker.name.len > 0 and !std.mem.eql(u8, title, worker.name);
-        worker.snapshot = .{
+        subagent.task = bg.task.get();
+        subagent.name = bg.name.get();
+        subagent.display = subagent.name.len > 0 and !std.mem.eql(u8, title, subagent.name);
+        subagent.snapshot = .{
             .state = state,
             .role = bg.role,
             .specialty = bg.specialty,
@@ -1948,15 +1954,15 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
             .thinking = bg.thinking.get(),
             .needs_you = bg.needs_you,
             .paused = bg.paused,
-            .dependent_wait = app.worker_dependent_wait(owner, i),
+            .dependent_wait = app.subagent_dependent_wait(owner, i),
         };
-        if (bg.ended_ms > 0) worker.ended_s = @divTrunc(bg.ended_ms, 1000);
+        if (bg.ended_ms > 0) subagent.ended_s = @divTrunc(bg.ended_ms, 1000);
     }
     var buffers: sidebar_card.Buffers = .{};
     try sidebar_card.draw(
         ctx,
         row,
-        sidebar_card.worker_view(worker, &buffers),
+        sidebar_card.subagent_view(subagent, &buffers),
         app.spacing.pixels(&ctx.metrics, .run),
         app.spacing.pixels(&ctx.metrics, .reply),
     );
@@ -2145,8 +2151,8 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project, .loose => sizes.folder,
         .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
-        .child => |c| sizes.worker + (if (c.has_detail) sizes.reason else 0) +
-            (if (c.gap_after) sizes.worker_gap else 0),
+        .child => |c| sizes.subagent + (if (c.has_detail) sizes.reason else 0) +
+            (if (c.gap_after) sizes.subagent_gap else 0),
         .btw => sizes.row,
         .rest, .more => sizes.more,
         .divider => sizes.divider,
@@ -2278,7 +2284,7 @@ fn draw_line(
 }
 
 /// A line of the list with no state of its own: the Pinned header, a divider, an owner's
-/// worker count row, or a project's Show more and Show less links. `at` is the line's index:
+/// subagent count row, or a project's Show more and Show less links. `at` is the line's index:
 /// it names the line's id.
 const PlainLine = struct {
     sizes: Sizes,
@@ -2311,8 +2317,8 @@ const PlainLine = struct {
                 const owner = line.rest.owner;
                 const count = line.rest.count;
                 const tag = switch (line.rest.kind) {
-                    .more => std.mem.print(&plain.tag, "worker_more_{d}", .{owner}),
-                    .need_you => std.mem.print(&plain.tag, "worker_need_you_{d}", .{owner}),
+                    .more => std.mem.print(&plain.tag, "subagent_more_{d}", .{owner}),
+                    .need_you => std.mem.print(&plain.tag, "subagent_need_you_{d}", .{owner}),
                 } catch unreachable;
                 const text = switch (line.rest.kind) {
                     .more => elements.fmt_text("+{d} more", .{count}),
@@ -2561,7 +2567,7 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
 }
 
 /// A session row: its status icon, its title cut with "…", optional waiting/failed reason line,
-/// inline rename field, worker fold pill, a pinned row's project, and its trailing slot (⌘N,
+/// inline rename field, subagent fold pill, a pinned row's project, and its trailing slot (⌘N,
 /// hover pin button, or age).
 fn draw_session(
     app: *App,
@@ -2573,7 +2579,7 @@ fn draw_session(
 ) Error!void {
     const index = session.index;
     const session_id = app.session_id(index);
-    const count = app.listed_worker_count(index);
+    const count = app.listed_subagent_count(index);
     const fold_id = try ctx.make_id(@src(), .{ .text = session_id });
     // The fold target consumes its click before the enclosing row sees it.
     if (count > 0) {
@@ -2596,8 +2602,8 @@ fn draw_session(
     if (hit.clicked and !renaming) {
         app.selected = index;
         app.side.pending = null;
-        if (app.is_current(index) and app.active_worker_tab() != null) {
-            app.activate_worker_tab(null);
+        if (app.is_current(index) and app.active_subagent_tab() != null) {
+            app.activate_subagent_tab(null);
             if (app.btw_active()) app.ask(.btw_leave);
             ctx.refresh(@src());
         } else app.intent = .{ .open = index };
@@ -2607,7 +2613,7 @@ fn draw_session(
     const cursor = index == app.selected and frame.focused;
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
-    const selected = current and app.active_worker_tab() == null;
+    const selected = current and app.active_subagent_tab() == null;
     const look: kit.SideRow.Look = .{
         .height = sizes.row + (if (session.has_reason) sizes.reason else 0),
         .hot = hit.hovered,
@@ -2667,7 +2673,7 @@ fn draw_session(
         base_room - detail_width - gap >= min_title;
     var room = if (show_detail) base_room - detail_width - gap else base_room;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
-    const arrow = kit.Chevron.icon_of(!is_workers_collapsed(app, index));
+    const arrow = kit.Chevron.icon_of(!is_subagents_collapsed(app, index));
     const fold_text = if (count > 0)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else
@@ -2710,7 +2716,7 @@ fn draw_session(
     }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
-        const fold_name = std.mem.print(&fold_tag, "worker_fold_{d}", .{index}) catch unreachable;
+        const fold_name = std.mem.print(&fold_tag, "subagent_fold_{d}", .{index}) catch unreachable;
         try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button).h(.grow)
             .items_center().child(elements.text(fold_text).text_role(.small).text_color(.muted)));
     }
@@ -2792,7 +2798,7 @@ fn side_target_row(
     owner: u32,
     kind: sidebar_actions.SideTargetKind,
     target_id: []const u8,
-    worker_kind: worker_activity.SubagentKind,
+    subagent_kind: subagent_activity.SubagentKind,
     enabled: bool,
 ) bool {
     if (!enabled) return false;
@@ -2805,7 +2811,7 @@ fn side_target_row(
             app.session_id(owner),
             kind,
             target_id,
-            worker_kind,
+            subagent_kind,
             ctx.pointer,
         );
         app.side.hover_card.active = false;
@@ -2832,23 +2838,23 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         return;
     };
     const is_cur = app.is_current(owner_idx);
-    var live_workers: [workers.WORKERS_MAX]sidebar_actions.LiveSubagent = undefined;
+    var live_subagents: [subagents.SUBAGENTS_MAX]sidebar_actions.LiveSubagent = undefined;
     var live_count: usize = 0;
-    // A paused worker's menu has Resume (src/gui/app_ctxmenu.odin:155).
+    // A paused subagent's menu has Resume (src/gui/app_ctxmenu.odin:155).
     var paused = false;
     const target_id = menu.target.target_id();
     if (is_cur) {
-        const n = @min(app.worker_count(), workers.WORKERS_MAX);
+        const n = @min(app.subagent_count(), subagents.SUBAGENTS_MAX);
         for (0..n) |k| {
             const idx: u32 = @intCast(k);
-            if (std.mem.eql(u8, app.workers.session_id(idx), target_id)) {
-                paused = app.workers.meta[idx].paused;
+            if (std.mem.eql(u8, app.subagents.session_id(idx), target_id)) {
+                paused = app.subagents.meta[idx].paused;
             }
-            live_workers[live_count] = .{
-                .id = app.workers.session_id(idx),
-                .name = app.worker_label(idx),
-                .kind = app.workers.meta[idx].kind,
-                .role = app.workers.meta[idx].role,
+            live_subagents[live_count] = .{
+                .id = app.subagents.session_id(idx),
+                .name = app.subagent_label(idx),
+                .kind = app.subagents.meta[idx].kind,
+                .role = app.subagents.meta[idx].role,
             };
             live_count += 1;
         }
@@ -2856,11 +2862,11 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         const range = app.side.background.range(owner_id);
         const end = @min(range.start + range.count, app.side.background.count);
         for (range.start..end) |k| {
-            if (live_count >= workers.WORKERS_MAX) break;
+            if (live_count >= subagents.SUBAGENTS_MAX) break;
             if (std.mem.eql(u8, app.side.background.ids[k].get(), target_id)) {
                 paused = app.side.background.meta[k].paused;
             }
-            live_workers[live_count] = .{
+            live_subagents[live_count] = .{
                 .id = app.side.background.ids[k].get(),
                 .name = app.side.background.meta[k].name.get(),
                 .role = app.side.background.meta[k].role,
@@ -2871,7 +2877,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const sessions = [_]sidebar_actions.LiveSession{.{
         .id = owner_id,
         .oracle_id = if (app.sessions.items[owner_idx].has_oracle) owner_id else "",
-        .workers = live_workers[0..live_count],
+        .subagents = live_subagents[0..live_count],
     }};
     const draft_state: sidebar_actions.DraftState = .{
         .owner_is_current = is_cur,
@@ -2880,11 +2886,11 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const resolved = sidebar_actions.side_target_resolve(&menu.target, &sessions);
     const cite_disabled = sidebar_actions.side_target_draft_reason(draft_state).len > 0;
     const ask_disabled = if (resolved) |r|
-        sidebar_actions.side_target_ask_reason(&menu.target, draft_state, r.worker).len > 0
+        sidebar_actions.side_target_ask_reason(&menu.target, draft_state, r.subagent).len > 0
     else
         true;
 
-    const TargetRow = enum { copy_id, cite, ask, model, resume_worker };
+    const TargetRow = enum { copy_id, cite, ask, model, resume_subagent };
     const ROWS_MAX = std.enums.values(TargetRow).len;
     var rows: [ROWS_MAX]TargetRow = undefined;
     var items: [ROWS_MAX]ymui.Menu.Item = undefined;
@@ -2929,16 +2935,16 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         };
         count += 1;
     }
-    // A Ymir worker's "Change model…": the models level picks the worker's model.
+    // A Ymir subagent's "Change model…": the models level picks the subagent's model.
     // reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu) and src/i18n/i18n.odin:2112.
-    const worker = if (menu.target.kind == .worker) menu.target.id else null;
-    if (worker != null and menu.target.worker_kind == .ymir) {
+    const subagent = if (menu.target.kind == .subagent) menu.target.id else null;
+    if (subagent != null and menu.target.subagent_kind == .ymir) {
         rows[count] = .model;
         items[count] = .{ .label = "Change model…", .tag = "target_model" };
         count += 1;
     }
-    if (menu.target.kind == .worker and paused) {
-        rows[count] = .resume_worker;
+    if (menu.target.kind == .subagent and paused) {
+        rows[count] = .resume_subagent;
         items[count] = .{ .label = "Resume", .tag = "target_resume" };
         count += 1;
     }
@@ -2955,7 +2961,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
                 action,
                 existing,
                 existing.len,
-                app.active_worker_tab() != null,
+                app.active_subagent_tab() != null,
                 &out_buf,
             );
             switch (outcome) {
@@ -2963,16 +2969,16 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
                 .copy => |copied| try ctx.copy(copied),
                 .insert => |ins| {
                     app.composer.set_text(ins.text);
-                    if (ins.close_worker) app.activate_worker_tab(null);
+                    if (ins.close_subagent) app.activate_subagent_tab(null);
                     app.focus = .composer;
                 },
             }
         },
         .model => {
-            app.palette.open_worker_models(worker.?);
+            app.palette.open_subagent_models(subagent.?);
             if (app.intent == .none) app.intent = .palette_load;
         },
-        .resume_worker => if (menu.target.id) |id| app.request_resume(id),
+        .resume_subagent => if (menu.target.id) |id| app.request_resume(id),
     }
     menu.clear();
     ctx.refresh(@src());
@@ -3007,11 +3013,14 @@ fn tree_trunk_x(sizes: Sizes, card: bool) f32 {
 /// icon data.
 fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
     const grid: ymui.metrics.Point = switch (icon) {
-        .square => .{ .x = 10, .y = 10 },
-        .pyramid => .{ .x = 10.8, .y = 11 },
-        // The left side runs from (10.27, 4) to (2.27, 18): on the middle row (y 12) its
-        // outer edge is at x 4.55, 7.45 from the center (lesson 206).
-        .triangle => .{ .x = 7.45, .y = 10 },
+        // Geist geometric hierarchy icons (tools/icon_glyphs.zig, 24-unit grid, stroke width 2):
+        // outer stroke edge from the glyph ink center on the middle row (x) and bottom center (y).
+        .layers_2 => .{ .x = 6.64, .y = 9.1 },
+        .pyramid => .{ .x = 7.03, .y = 10.15 },
+        .diamond => .{ .x = 10.3, .y = 10.3 },
+        .square => .{ .x = 9.25, .y = 9.25 },
+        .circle => .{ .x = 9.55, .y = 9.55 },
+        .triangle => .{ .x = 5.8, .y = 9.25 },
         .message_square => .{ .x = 11, .y = 10.4 },
         else => .{ .x = 11, .y = 11 },
     };
@@ -3061,7 +3070,7 @@ fn draw_tree_lines(
     const width = sizes.tree_line;
     const half = width / 2;
     const trunk = tree_trunk_x(sizes, card);
-    const parent = trunk + @as(f32, @floatFromInt(level)) * sizes.worker_indent;
+    const parent = trunk + @as(f32, @floatFromInt(level)) * sizes.subagent_indent;
     const middle = icon.center.y;
     // Each end stops on the outer edge of the icon's stroke.
     const left_ink = icon.center.x - icon.half.x;
@@ -3085,7 +3094,7 @@ fn draw_tree_lines(
     });
     for (0..level) |k| {
         if (lines.rails & (@as(u4, 1) << @intCast(k)) == 0) continue;
-        const x = trunk + @as(f32, @floatFromInt(k)) * sizes.worker_indent;
+        const x = trunk + @as(f32, @floatFromInt(k)) * sizes.subagent_indent;
         try tree_segment(ctx, 3 + @as(u32, @intCast(k)), .{
             .x = x - half,
             .y = 0,
@@ -3104,11 +3113,11 @@ fn draw_tree_lines(
     }
 }
 
-/// The leading icon of a nested row (worker_arrow_icon, src/gui/app_sidebar.odin:599-612): a
-/// worker row's role icon in its state color, or the `/btw` row's arrow in `.faint`.
+/// The leading icon of a nested row (subagent_arrow_icon, src/gui/app_sidebar.odin:599-612): a
+/// subagent row's role icon in its state color, or the `/btw` row's arrow in `.faint`.
 /// The icon's id: its caller places its ink on the title's capitals or on its line's middle.
-fn worker_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!ymui.Id {
-    const side: ymui.element.Sizing = .{ .fixed = sizes.worker_arrow };
+fn subagent_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!ymui.Id {
+    const side: ymui.element.Sizing = .{ .fixed = sizes.subagent_arrow };
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
         .justify_center().items_center());
     const arrow = try ymui.label(ctx, @src(), icon.glyph(), .{
@@ -3131,32 +3140,45 @@ fn draw_child(
 ) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
-    const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    var derived_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    const run = if (current) app.subagents.session_id(i) else app.side.background.ids[i].get();
+    var derived_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
     const title = if (current)
-        app.worker_display_title(i, &derived_buf)
+        app.subagent_display_title(i, &derived_buf)
     else
-        app.background_worker_display_title(i, &derived_buf);
-    const state = if (current) app.workers.states[i] else app.side.background.states[i];
-    const role: worker_activity.SubagentRole = if (current)
-        app.workers.meta[i].role
+        app.background_subagent_display_title(i, &derived_buf);
+    const state = if (current) app.subagents.states[i] else app.side.background.states[i];
+    const role: subagent_activity.SubagentRole = if (current)
+        app.subagents.meta[i].role
     else
         app.side.background.meta[i].role;
-    const needs_you = if (current) app.workers.meta[i].needs_you else app.side.background.meta[i].needs_you;
-    const cleaning = if (current) app.workers.meta[i].cleanup != .none else false;
-    const worker_kind: worker_activity.SubagentKind = if (current)
-        app.workers.meta[i].kind
+    const needs_you = if (current)
+        app.subagents.meta[i].needs_you
+    else
+        app.side.background.meta[i].needs_you;
+    const cleaning = if (current) app.subagents.meta[i].cleanup != .none else false;
+    const subagent_kind: subagent_activity.SubagentKind = if (current)
+        app.subagents.meta[i].kind
     else
         .ymir;
 
     const id = try ctx.make_id(@src(), .{ .text = run });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    const menu_hit = side_target_row(app, ctx, hit, null, child.owner, .worker, run, worker_kind, true);
+    const menu_hit = side_target_row(
+        app,
+        ctx,
+        hit,
+        null,
+        child.owner,
+        .subagent,
+        run,
+        subagent_kind,
+        true,
+    );
     if (!menu_hit and hit.clicked) {
         app.selected = child.owner;
         app.side.card_closed = id;
         if (current) {
-            app.open_worker(i);
+            app.open_subagent(i);
         } else {
             app.side.pending = app.side.background.ids[i];
             app.intent = .{ .open = child.owner };
@@ -3164,18 +3186,18 @@ fn draw_child(
         app.focus = .sidebar;
         ctx.refresh(@src());
     }
-    const selected = current and if (app.active_worker_tab()) |tab|
-        app.workers.index_at(tab) == i
+    const selected = current and if (app.active_subagent_tab()) |tab|
+        app.subagents.index_at(tab) == i
     else
         false;
     var tag: [TAG_BYTES_MAX]u8 = undefined;
     const look: kit.SideRow.Look = .{
-        .height = sizes.worker + (if (child.has_detail) sizes.reason else 0),
+        .height = sizes.subagent + (if (child.has_detail) sizes.reason else 0),
         .hot = hit.hovered,
         .selected = selected,
     };
     // The row and the gap under it; the tree lines run through both.
-    const gap = if (child.gap_after) sizes.worker_gap else 0;
+    const gap = if (child.gap_after) sizes.subagent_gap else 0;
     var tree = elements.open(ctx);
     defer tree.close();
     var outer = try tree.begin(ctx, div().key(@backingInt(id)).flex_col()
@@ -3185,19 +3207,19 @@ fn draw_child(
         .tag(std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable)
         .overflow_x_hidden());
     const level = tree_level(.{ .child = child }).?;
-    const depth_indent = @as(f32, @floatFromInt(level)) * sizes.worker_indent;
+    const depth_indent = @as(f32, @floatFromInt(level)) * sizes.subagent_indent;
     // In pixels the icon's center is one indent right of its parent's line (lesson 205); in
     // cells, which draw no lines, the icon starts at the row's room.
     const row_left = if (sizes.tree_line > 0)
-        tree_trunk_x(sizes, card) + depth_indent + sizes.worker_indent - sizes.worker_arrow / 2
+        tree_trunk_x(sizes, card) + depth_indent + sizes.subagent_indent - sizes.subagent_arrow / 2
     else
-        sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0;
+        sizes.subagent_left + depth_indent + if (card) sizes.card_indent else 0;
     try row.lower(ctx, kit.Gap.w(row_left));
     // The role icon sits on the name line, in the middle of the title (lesson 205); the state
     // line goes under the title. The name line has a fixed place in the row, so the tree
     // lines know the icon's middle.
     const label_h = ctx.label_size(.{ .role = .small }, " ").height;
-    const name_h = @max(label_h, sizes.worker_arrow);
+    const name_h = @max(label_h, sizes.subagent_arrow);
     const detail_lines: f32 = if (child.has_detail) 2 else 1;
     const detail_h = ctx.label_size(.{ .role = .mono, .style = .stat }, "M").height;
     // The icon's ink centers on the title's capitals (align_icon_to_capital): the lines take
@@ -3227,17 +3249,17 @@ fn draw_child(
         break :blk @max(0, @round(exact * density) / density);
     } else @max(0, @floor((look.height - name_h - detail_lines * detail_h) / 2));
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
-    const specialty: worker_activity.SubagentSpecialty = if (current)
-        app.workers.meta[i].specialty
+    const specialty: subagent_activity.SubagentSpecialty = if (current)
+        app.subagents.meta[i].specialty
     else
         app.side.background.meta[i].specialty;
-    const role_icon = worker_activity.worker_role_icon(role, specialty);
+    const role_icon = subagent_activity.subagent_role_icon(role, specialty);
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
         .w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden());
     try kit.Gap.put_h(ctx, @src(), name_top);
     var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
         .w(.grow).h(.{ .fixed = name_h }).items_center());
-    const arrow = try worker_arrow_icon(ctx, sizes, role_icon, col);
+    const arrow = try subagent_arrow_icon(ctx, sizes, role_icon, col);
     var extra_indent: f32 = 0;
     if (needs_you) {
         try line.lower(ctx, kit.IconTile.new(.triangle_alert, sizes.icon_tile)
@@ -3248,11 +3270,11 @@ fn draw_child(
     const now_s = now_seconds(app);
     const took: []const u8 = if (now_s > 0) blk: {
         const started_ms = if (current)
-            app.workers.meta[i].started_ms
+            app.subagents.meta[i].started_ms
         else
             app.side.background.meta[i].started_ms;
         const ended_ms = if (current)
-            app.workers.meta[i].ended_ms
+            app.subagents.meta[i].ended_ms
         else
             app.side.background.meta[i].ended_ms;
         if (state == .running and started_ms > 0) {
@@ -3264,14 +3286,14 @@ fn draw_child(
         break :blk "";
     } else "";
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
-    const left_used = row_left + sizes.worker_arrow + extra_indent + sizes.worker_title_left;
+    const left_used = row_left + sizes.subagent_arrow + extra_indent + sizes.subagent_title_left;
     const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
     const title_room = @max(0, row_width - inset - left_used - sizes.row_right - time_w);
     const raw_title = if (title.len > 0) title else "Unnamed subagent";
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
-    try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+    try line.lower(ctx, kit.Gap.w(sizes.subagent_title_left));
     // SideRow.label's clip box, opened here so the title's own id takes the icon's ink.
     var clip = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
         .overflow_x_hidden());
@@ -3282,31 +3304,34 @@ fn draw_child(
     line.end(ctx);
 
     // Second line: status, plan progress hover, and verified diff counts via sidebar_detail.
-    var snap = if (current) app.workers.snapshot(i) else worker_activity.Snapshot{
+    var snap = if (current) app.subagents.snapshot(i) else subagent_activity.Snapshot{
         .state = state,
         .role = role,
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
-    snap.dependent_wait = app.worker_dependent_wait(child.owner, i);
-    // The worker's Diff view read wins (same files and hide-tests switch as the view); without
+    snap.dependent_wait = app.subagent_dependent_wait(child.owner, i);
+    // The subagent's Diff view read wins (same files and hide-tests switch as the view); without
     // a read, the host's counts show.
     const live = if (current) app.subagent_diff.shown(run, app.diff.hide_tests) else null;
     const counts: sidebar_detail.DiffCounts = if (live) |transcript| transcript else if (current) .{
-        .added = app.workers.meta[i].diff_add,
-        .deleted = app.workers.meta[i].diff_del,
-        .ready = app.workers.meta[i].diff_ready,
-        .pending = app.workers.meta[i].diff_pending,
-        .shared = app.workers.meta[i].diff_shared,
+        .added = app.subagents.meta[i].diff_add,
+        .deleted = app.subagents.meta[i].diff_del,
+        .ready = app.subagents.meta[i].diff_ready,
+        .pending = app.subagents.meta[i].diff_pending,
+        .shared = app.subagents.meta[i].diff_shared,
     } else .{
         .added = app.side.background.meta[i].diff_add,
         .deleted = app.side.background.meta[i].diff_del,
         .ready = app.side.background.meta[i].diff_ready,
     };
-    const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
-    var now_buffers: worker_activity.NowBuffers = .{};
-    const now: worker_activity.Now = if (current)
-        worker_activity.worker_now(app.workers.meta[i].now_facts(snap, app.wall_ms), &now_buffers)
+    const progress_text = if (current) app.subagents.meta[i].plan_summary.get() else "";
+    var now_buffers: subagent_activity.NowBuffers = .{};
+    const now: subagent_activity.Now = if (current)
+        subagent_activity.subagent_now(
+            app.subagents.meta[i].now_facts(snap, app.wall_ms),
+            &now_buffers,
+        )
     else
         .{};
     const col_width = @max(0, row_width - inset - row_left - sizes.row_right);
@@ -3317,7 +3342,7 @@ fn draw_child(
         progress_text,
         now,
         col,
-        sizes.worker_arrow + extra_indent + sizes.worker_title_left,
+        sizes.subagent_arrow + extra_indent + sizes.subagent_title_left,
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
@@ -3326,7 +3351,7 @@ fn draw_child(
     row.end(ctx);
     // Over the row's fill, and on through the gap below it.
     try draw_tree_lines(ctx, sizes, card, look.height + gap, level, child.tree, snap_ink(.{
-        .center = .{ .x = row_left + sizes.worker_arrow / 2, .y = name_top + icon_middle },
+        .center = .{ .x = row_left + sizes.subagent_arrow / 2, .y = name_top + icon_middle },
         .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
     }, density));
     outer.end(ctx);
@@ -3338,10 +3363,10 @@ fn draw_child(
         if (ctx.box_of(id)) |box| {
             app.side.hover_card = .{
                 .active = true,
-                .kind = .worker,
+                .kind = .subagent,
                 .row = box,
                 .owner = child.owner,
-                .worker_index = i,
+                .subagent_index = i,
             };
         }
     }
@@ -3355,14 +3380,14 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const id = try ctx.make_id(src, .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     if (!btw.oracle and hit.clicked and app.is_current(owner)) {
-        if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+        if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
         if (!app.btw_active()) app.ask(.{ .btw = .side });
         app.focus = .composer;
         ctx.refresh(@src());
     }
     const color = status_color(row_status(app, owner));
     const ink: ColorToken = if (hit.hovered) .strong else .muted;
-    const indent = sizes.worker_left + if (card) sizes.card_indent else 0;
+    const indent = sizes.subagent_left + if (card) sizes.card_indent else 0;
     var tree = elements.open(ctx);
     defer tree.close();
     const look: kit.SideRow.Look = .{ .height = sizes.row, .hot = hit.hovered };
@@ -3376,23 +3401,23 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
         "/btw";
     if (!btw.oracle and sizes.tree_line > 0) {
         // A tree row at level 0: its line takes the arrow's place (lesson 205).
-        const center_x = tree_trunk_x(sizes, card) + sizes.worker_indent;
+        const center_x = tree_trunk_x(sizes, card) + sizes.subagent_indent;
         const icon_size = ymui.command.IconSize.medium.pixels(.message_square);
         try draw_tree_lines(ctx, sizes, card, sizes.row, 0, btw.tree, .{
             .center = .{ .x = center_x, .y = sizes.row / 2 },
             .half = ink_half(.message_square, icon_size),
         });
         try line.lower(ctx, kit.Gap.w(center_x - sizes.icon_tile / 2));
-        // A side conversation, not a worker: the square names a worker (lesson 205).
+        // A side conversation, not a subagent: the square names a subagent (lesson 205).
         try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
-        try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        try line.lower(ctx, kit.Gap.w(sizes.subagent_title_left));
         try line.lower(ctx, kit.SideRow.meta(btw_label, ink));
     } else if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));
-        const arrow = try worker_arrow_icon(ctx, sizes, .corner_down_right, .faint);
-        // A side conversation, not a worker: the square names a worker (lesson 205).
+        const arrow = try subagent_arrow_icon(ctx, sizes, .corner_down_right, .faint);
+        // A side conversation, not a subagent: the square names a subagent (lesson 205).
         try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
-        try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        try line.lower(ctx, kit.Gap.w(sizes.subagent_title_left));
         ctx.align_icon_to_capital(
             arrow,
             try line.lower_id(ctx, kit.SideRow.meta(btw_label, ink)),
@@ -3408,13 +3433,13 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
             "Oracle: needs you"
         else
             "Oracle";
-        try line.lower(ctx, kit.Gap.w(indent + sizes.worker_arrow));
-        const oracle_icon = worker_activity.worker_role_icon(.oracle, .unknown);
+        try line.lower(ctx, kit.Gap.w(indent + sizes.subagent_arrow));
+        const oracle_icon = subagent_activity.subagent_role_icon(.oracle, .unknown);
         try line.lower(
             ctx,
-            kit.IconTile.new(oracle_icon, sizes.worker_arrow).text_color(oracle_color),
+            kit.IconTile.new(oracle_icon, sizes.subagent_arrow).text_color(oracle_color),
         );
-        try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        try line.lower(ctx, kit.Gap.w(sizes.subagent_title_left));
         try line.lower(ctx, kit.SideRow.label(oracle_label, .small, ink));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
         _ = side_target_row(app, ctx, hit, btn_hit, owner, .oracle, session_id, .ymir, true);
@@ -3494,7 +3519,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             break :blk menu.session_rows(.{
                 .is_current = is_cur,
                 .is_open = is_open,
-                .has_workers = ctx.metrics.unit == .pixel and app.listed_worker_count(idx) > 0,
+                .has_subagents = ctx.metrics.unit == .pixel and app.listed_subagent_count(idx) > 0,
                 .turn_running = app.turn_runs(idx),
                 .is_listed_current = is_cur,
                 .pinned = pinned,
@@ -3549,9 +3574,9 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                 ctx.refresh(@src());
             }
         },
-        .dismiss_workers => {
+        .dismiss_subagents => {
             if (app.find_session(target_path)) |idx| {
-                app.dismiss_workers(idx) catch |err| switch (err) {
+                app.dismiss_subagents(idx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.TooManySubagents => app.composer.set_notice(
                         .info,
@@ -3665,7 +3690,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                 ctx.refresh(@src());
             }
         },
-        .worker_cleanup => {
+        .subagent_cleanup => {
             // wcu_open_project (src/gui/app_ctxmenu.odin:277, src/gui/app_cleanup.odin:155).
             if (find_project_by_key(app, target_path)) |p_idx| {
                 var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.SubagentInput = undefined;
@@ -3677,7 +3702,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
     }
 }
 
-/// The workers of project `project` whose cleanup waits for the user, over the sessions the
+/// The subagents of project `project` whose cleanup waits for the user, over the sessions the
 /// sidebar lists: the open one's roster and the others' (wcu_waiting_in,
 /// src/gui/app_cleanup.odin:140). It may repeat a run; `CleanupDialog.waiting_in` drops repeats.
 fn append_owner_waiting(
@@ -3687,16 +3712,16 @@ fn append_owner_waiting(
     count: *usize,
 ) void {
     const current = app.is_current(owner);
-    const range = app.worker_rows(owner);
+    const range = app.subagent_rows(owner);
     for (range.start..range.start + range.count) |row| {
         if (count.* == out.len) return;
         const index: u32 = @intCast(row);
         if (current) {
-            const meta = &app.workers.meta[index];
+            const meta = &app.subagents.meta[index];
             if (!meta.needs_you) continue;
             out[count.*] = .{
-                .id = app.workers.session_id(index),
-                .label = app.worker_label(index),
+                .id = app.subagents.session_id(index),
+                .label = app.subagent_label(index),
                 .result = meta.result.get(),
                 .needs_you = true,
             };
@@ -3711,10 +3736,10 @@ fn append_owner_waiting(
         }
         count.* += 1;
     }
-    // The workers that take no row: the open owner's roster and the others' rosters keep
+    // The subagents that take no row: the open owner's roster and the others' rosters keep
     // them apart.
     const need_you = if (current)
-        app.workers.need_you[0..app.workers.need_you_kept]
+        app.subagents.need_you[0..app.subagents.need_you_kept]
     else
         app.side.background.need_you_of(app.session_id(owner));
     for (need_you) |*run| {
@@ -3759,7 +3784,7 @@ pub fn draw_session_menu_card(
     index: u32,
     origin: ?ymui.metrics.Point,
 ) Error!void {
-    const can_dismiss = ctx.metrics.unit == .pixel and app.listed_worker_count(index) != 0;
+    const can_dismiss = ctx.metrics.unit == .pixel and app.listed_subagent_count(index) != 0;
     const width = @min(ctx.metrics.size.width, 8 * ctx.metrics.line);
     const menu = try ymui.Overlay.new()
         .origin(origin)
@@ -3824,14 +3849,14 @@ pub fn draw_session_menu_card(
     if (!can_dismiss) return;
     const source = @src();
     const dismiss = try ymui.list_item(ctx, source, "Dismiss subagents", .{
-        .tag = "session_dismiss_workers",
+        .tag = "session_dismiss_subagents",
         .tab_index = 1,
     });
     const id = ymui.id.make(menu, source, .none);
     const tip = "Remove this session's subagents from the sidebar and close their tabs";
     try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
     if (dismiss) {
-        app.dismiss_workers(index) catch |err| switch (err) {
+        app.dismiss_subagents(index) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooManySubagents => app.composer.set_notice(.info, "Subagent list is full", .{}),
         };
@@ -3840,7 +3865,7 @@ pub fn draw_session_menu_card(
     }
 }
 
-/// An owner's worker count row: "+N more" (plain) or "N need you" (hover card + cleanup modal).
+/// An owner's subagent count row: "+N more" (plain) or "N need you" (hover card + cleanup modal).
 fn draw_rest(
     app: *App,
     ctx: *Context,
@@ -3858,7 +3883,7 @@ fn draw_rest(
     try elements.mount(ctx, PlainLine, &line, PlainLine.render);
     if (rest.kind != .need_you) return;
     var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
-    const tag = std.mem.print(&tag_buf, "worker_need_you_{d}", .{rest.owner}) catch unreachable;
+    const tag = std.mem.print(&tag_buf, "subagent_need_you_{d}", .{rest.owner}) catch unreachable;
     if (ctx.find_tag(tag)) |id| {
         if (ctx.target_of(id)) |target| {
             if (ctx.hovered(target)) {
@@ -4054,14 +4079,18 @@ test "sidebar: elapsed_short, status_label and urgency follow reference ordering
     try testing.expect(urgency(.unread) > urgency(.idle));
 }
 
-// reference: src/gui/app_sidebar.odin:212 (worker_who), :217 (fmt_worker), :223 (title_prose), :239 (new_title)
-test "sidebar: worker_who, fmt_worker, title_prose and new_title format labels" {
-    try testing.expectEqualStrings("entry-store", worker_who("entry-store", "worker"));
-    try testing.expectEqualStrings("reviewer", worker_who("", "reviewer"));
+// reference: src/gui/app_sidebar.odin:212 (subagent_who), :217 (fmt_subagent),
+// :223 (title_prose), :239 (new_title)
+test "sidebar: subagent_who, fmt_subagent, title_prose and new_title format labels" {
+    try testing.expectEqualStrings("entry-store", subagent_who("entry-store", "subagent"));
+    try testing.expectEqualStrings("reviewer", subagent_who("", "reviewer"));
 
     var buf: [TEXT_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("entry-store: Add cache", fmt_worker("entry-store", "worker", "Add cache", &buf));
-    try testing.expectEqualStrings("worker", fmt_worker("", "worker", "", &buf));
+    try testing.expectEqualStrings(
+        "entry-store: Add cache",
+        fmt_subagent("entry-store", "subagent", "Add cache", &buf),
+    );
+    try testing.expectEqualStrings("subagent", fmt_subagent("", "subagent", "", &buf));
 
     try testing.expectEqualStrings("Fix parser", title_prose("  Fix\u{00a0}parser\u{00a0} ", &buf));
     try testing.expectEqualStrings("First line", new_title("First line\nSecond line", &buf));
@@ -4072,8 +4101,8 @@ test "sidebar: worker_who, fmt_worker, title_prose and new_title format labels" 
     try testing.expectEqualStrings("before chiplabel after", title_prose(with_ctx, &buf));
 }
 
-// reference: src/gui/app_sidebar.odin:410 (nest_reviews), :510 (worker_depth)
-test "sidebar: nest_reviews nests explicit reviews, flattens cycles, and worker_depth counts subagents" {
+// reference: src/gui/app_sidebar.odin:410 (nest_reviews), :510 (subagent_depth)
+test "sidebar: nest_reviews nests reviews, flattens cycles, and subagent_depth counts" {
     var cache: SubagentForestCache = .{};
     const inputs = [_]NestInput{
         .{ .id = "yw_a", .running = true },
@@ -4093,8 +4122,11 @@ test "sidebar: nest_reviews nests explicit reviews, flattens cycles, and worker_
     try testing.expectEqual(@as(u8, 0), forest[2].depth);
     try testing.expectEqual(@as(u8, 0), forest[3].depth);
 
-    try testing.expectEqual(@as(u8, 0), worker_depth(.ymir, "a/session/b"));
-    try testing.expectEqual(@as(u8, 2), worker_depth(.subagent, "root/session/child/session/leaf"));
+    try testing.expectEqual(@as(u8, 0), subagent_depth(.ymir, "a/session/b"));
+    try testing.expectEqual(
+        @as(u8, 2),
+        subagent_depth(.subagent, "root/session/child/session/leaf"),
+    );
 }
 
 // reference: src/agent/model.odin:233 (fail_msg is the agent's error while failed, "" otherwise:

@@ -51,7 +51,10 @@ pub const Window = enum {
 };
 
 /// Primary breakdown grouping axis.
-pub const GroupBy = enum { model, day, project, session, provider };
+pub const GroupBy = enum { model, day, hour, project, session, provider };
+
+/// Time-series bucketing resolution for the summary chart.
+pub const Resolution = enum { day, hour };
 
 /// Parameters for `summarize`.
 pub const Query = struct {
@@ -59,6 +62,7 @@ pub const Query = struct {
     window: Window = .d30,
     now_ms: i64,
     provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
     group_by: GroupBy = .model,
     include_summaries: bool = true,
     tz_offset_min: i32 = 0,
@@ -106,6 +110,16 @@ pub const DailyPoint = struct {
     records: u64 = 0,
 };
 
+/// One local hour-by-provider point (`YYYY-MM-DDTHH:00`) for 24h spend and token charts.
+pub const HourlyPoint = struct {
+    hour_iso: [16]u8,
+    provider: []const u8,
+    total_tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    cache_savings_usd: f64 = 0,
+    records: u64 = 0,
+};
+
 /// One grouped breakdown row.
 pub const BreakdownRow = struct {
     key: []const u8,
@@ -121,7 +135,9 @@ pub const BreakdownRow = struct {
 pub const Summary = struct {
     totals: TokenTotals = .{},
     cost: CostTotals = .{},
+    resolution: Resolution = .day,
     daily: []DailyPoint = &.{},
+    hourly: []HourlyPoint = &.{},
     rows: []BreakdownRow = &.{},
     providers: [][]const u8 = &.{},
     unlisted_models: [][]const u8 = &.{},
@@ -130,7 +146,7 @@ pub const Summary = struct {
 /// Maximum number of `usage_ledger` rows scanned by `session_tree_cost`.
 pub const SESSION_TREE_ROWS_MAX: u32 = 50_000;
 
-/// Effective USD cost breakdown for one root session and its subagent/worker subtree.
+/// Effective USD cost breakdown for one root session and its subagent/subagent subtree.
 pub const SessionTreeCost = struct {
     main_usd: f64 = 0,
     subagents_usd: f64 = 0,
@@ -151,7 +167,7 @@ const SESSION_TREE_COST_SQL =
 
 /// Computes effective USD cost (provider-reported when present, else estimated via `pricer`)
 /// split into main session rows (`run_id = ''` and `session_id = root_session_id`) versus
-/// subagent/worker/oracle rows (`run_id != ''` or `session_id != root_session_id`).
+/// subagent/subagent/oracle rows (`run_id != ''` or `session_id != root_session_id`).
 pub fn session_tree_cost(
     db: Db,
     pricer: prices.Pricer,
@@ -273,6 +289,7 @@ pub fn summarize(
         },
     }
     if (query.provider != null) try sql.appendSlice(arena, " AND provider = ?");
+    if (query.model != null) try sql.appendSlice(arena, " AND model = ?");
     if (!query.include_summaries) try sql.appendSlice(arena, " AND kind != 'summary'");
 
     var statement = try db.prepare(sql.items);
@@ -301,10 +318,15 @@ pub fn summarize(
         try statement.bind_text(param, prov);
         param += 1;
     }
+    if (query.model) |model_filter| {
+        try statement.bind_text(param, model_filter);
+        param += 1;
+    }
 
     var cached_pricer: prices.CachedPricer = .init(pricer);
     defer cached_pricer.deinit();
 
+    const resolution: Resolution = if (query.window == .h24) .hour else .day;
     var totals: TokenTotals = .{};
     var cost: CostTotals = .{};
     var all_sessions: std.StringHashMapUnmanaged(void) = .empty;
@@ -312,6 +334,7 @@ pub fn summarize(
     var providers_set: std.StringHashMapUnmanaged(void) = .empty;
     var unlisted_set: std.StringHashMapUnmanaged(void) = .empty;
     var daily_map: std.StringHashMapUnmanaged(DailyPoint) = .empty;
+    var hourly_map: std.StringHashMapUnmanaged(HourlyPoint) = .empty;
     var buckets: std.StringHashMapUnmanaged(BucketState) = .empty;
 
     while (try statement.step()) {
@@ -382,6 +405,7 @@ pub fn summarize(
         }
 
         const day_ymd = format_day_ymd(ts_ms, query.tz_offset_min);
+        const hour_iso = format_hour_iso(ts_ms, query.tz_offset_min);
         const daily_key = try std.mem.concat(arena, u8, &.{ &day_ymd, "\x00", provider });
         const daily_entry = try daily_map.getOrPut(arena, daily_key);
         if (!daily_entry.found_existing) {
@@ -395,6 +419,21 @@ pub fn summarize(
         daily_entry.value_ptr.cache_savings_usd += bd.cache_savings;
         daily_entry.value_ptr.records += 1;
 
+        if (resolution == .hour) {
+            const hourly_key = try std.mem.concat(arena, u8, &.{ &hour_iso, "\x00", provider });
+            const hourly_entry = try hourly_map.getOrPut(arena, hourly_key);
+            if (!hourly_entry.found_existing) {
+                hourly_entry.value_ptr.* = .{
+                    .hour_iso = hour_iso,
+                    .provider = try arena.dupe(u8, provider),
+                };
+            }
+            hourly_entry.value_ptr.total_tokens +|= row_tokens;
+            hourly_entry.value_ptr.cost_usd += bd.total;
+            hourly_entry.value_ptr.cache_savings_usd += bd.cache_savings;
+            hourly_entry.value_ptr.records += 1;
+        }
+
         const bucket_key = try make_bucket_key(
             arena,
             query.group_by,
@@ -402,6 +441,7 @@ pub fn summarize(
             provider,
             model,
             &day_ymd,
+            &hour_iso,
             project_id,
             session_id,
         );
@@ -414,6 +454,7 @@ pub fn summarize(
                 provider,
                 model,
                 &day_ymd,
+                &hour_iso,
                 project_id,
                 project_path,
                 session_id,
@@ -453,6 +494,14 @@ pub fn summarize(
     }
     std.mem.sort(DailyPoint, daily, {}, daily_less_than);
 
+    const hourly = try arena.alloc(HourlyPoint, hourly_map.count());
+    {
+        var it = hourly_map.valueIterator();
+        var i: usize = 0;
+        while (it.next()) |point| : (i += 1) hourly[i] = point.*;
+    }
+    std.mem.sort(HourlyPoint, hourly, {}, hourly_less_than);
+
     const rows = try arena.alloc(BreakdownRow, buckets.count());
     {
         var it = buckets.valueIterator();
@@ -480,7 +529,9 @@ pub fn summarize(
     return .{
         .totals = totals,
         .cost = cost,
+        .resolution = resolution,
         .daily = daily,
+        .hourly = hourly,
         .rows = rows,
         .providers = providers,
         .unlisted_models = unlisted_models,
@@ -508,17 +559,44 @@ pub fn format_day_ymd(ts_ms: i64, tz_offset_min: i32) [10]u8 {
     return buf;
 }
 
+/// Formats UTC milliseconds plus `tz_offset_min` minutes into local `YYYY-MM-DDTHH:00`.
+pub fn format_hour_iso(ts_ms: i64, tz_offset_min: i32) [16]u8 {
+    const offset_ms: i64 = @as(i64, tz_offset_min) * 60_000;
+    const local_ms = ts_ms +| offset_ms;
+    const day_ymd = format_day_ymd(ts_ms, tz_offset_min);
+    const ms_in_day: u64 = @intCast(@mod(local_ms, DAY_MS));
+    const hour: u64 = ms_in_day / @as(u64, HOUR_MS);
+    var buf: [16]u8 = undefined;
+    _ = std.fmt.bufPrint(&buf, "{s}T{d:0>2}:00", .{ &day_ymd, hour }) catch unreachable;
+    return buf;
+}
+
 /// Encodes `summary` as deterministic compact JSON into `writer`.
 pub fn encode_json(summary: Summary, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("{\"totals\":");
     try write_token_totals(writer, summary.totals);
     try writer.writeAll(",\"cost\":");
     try write_cost_totals(writer, summary.cost);
+    try writer.writeAll(",\"resolution\":");
+    try write_json_string(writer, @tagName(summary.resolution));
     try writer.writeAll(",\"daily\":[");
     for (summary.daily, 0..) |point, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"day_ymd\":");
         try write_json_string(writer, &point.day_ymd);
+        try writer.writeAll(",\"provider\":");
+        try write_json_string(writer, point.provider);
+        try writer.print(",\"total_tokens\":{d},\"cost_usd\":", .{point.total_tokens});
+        try write_json_float(writer, point.cost_usd);
+        try writer.writeAll(",\"cache_savings_usd\":");
+        try write_json_float(writer, point.cache_savings_usd);
+        try writer.print(",\"records\":{d}}}", .{point.records});
+    }
+    try writer.writeAll("],\"hourly\":[");
+    for (summary.hourly, 0..) |point, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"hour_iso\":");
+        try write_json_string(writer, &point.hour_iso);
         try writer.writeAll(",\"provider\":");
         try write_json_string(writer, point.provider);
         try writer.print(",\"total_tokens\":{d},\"cost_usd\":", .{point.total_tokens});
@@ -693,6 +771,7 @@ fn make_bucket_key(
     provider: []const u8,
     model: []const u8,
     day_ymd: []const u8,
+    hour_iso: []const u8,
     project_id: []const u8,
     session_id: []const u8,
 ) Allocator.Error![]const u8 {
@@ -702,6 +781,7 @@ fn make_bucket_key(
             .summary, .keepwarm, .tool => arena.dupe(u8, SUMMARY_GROUP_LABEL),
         },
         .day => arena.dupe(u8, day_ymd),
+        .hour => arena.dupe(u8, hour_iso),
         .project => arena.dupe(u8, project_id),
         .session => arena.dupe(u8, session_id),
         .provider => arena.dupe(u8, provider),
@@ -715,6 +795,7 @@ fn make_bucket_meta(
     provider: []const u8,
     model: []const u8,
     day_ymd: []const u8,
+    hour_iso: []const u8,
     project_id: []const u8,
     project_path: []const u8,
     session_id: []const u8,
@@ -731,6 +812,7 @@ fn make_bucket_meta(
             },
         },
         .day => .{ .label = try arena.dupe(u8, day_ymd), .provider = "" },
+        .hour => .{ .label = try arena.dupe(u8, hour_iso), .provider = "" },
         .project => .{
             .label = try arena.dupe(
                 u8,
@@ -790,6 +872,12 @@ fn string_less_than(_: void, a: []const u8, b: []const u8) bool {
 fn daily_less_than(_: void, a: DailyPoint, b: DailyPoint) bool {
     const day_order = std.mem.order(u8, &a.day_ymd, &b.day_ymd);
     if (day_order != .eq) return day_order == .lt;
+    return std.mem.order(u8, a.provider, b.provider) == .lt;
+}
+
+fn hourly_less_than(_: void, a: HourlyPoint, b: HourlyPoint) bool {
+    const hour_order = std.mem.order(u8, &a.hour_iso, &b.hour_iso);
+    if (hour_order != .eq) return hour_order == .lt;
     return std.mem.order(u8, a.provider, b.provider) == .lt;
 }
 

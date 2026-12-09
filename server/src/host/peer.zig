@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const host = @import("host.zig");
 const Host = host.Host;
 const session_index = @import("session_index.zig");
-const workers = @import("workers.zig");
+const subagents = @import("subagents.zig");
 const peer = @import("../policy/peer.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const project_module = @import("../platform/project.zig");
@@ -179,7 +179,7 @@ fn run_owner_session(
     defer db.close();
     db.busy_timeout(500) catch return error.DbError;
 
-    var stmt = db.prepare("SELECT supervisor FROM run WHERE id = ?1 LIMIT 1") catch
+    var stmt = db.prepare("SELECT session FROM run WHERE id = ?1 LIMIT 1") catch
         return error.DbError;
     defer stmt.finalize();
     stmt.bind_text(1, run_id) catch return error.DbError;
@@ -385,7 +385,7 @@ pub fn list_sessions(
     return .{ .status = .ok, .rows = rows.items };
 }
 
-fn caller_of_mail(project: *workers.Project, sender: []const u8) peer.Caller {
+fn caller_of_mail(project: *subagents.Project, sender: []const u8) peer.Caller {
     const root = project.h.projects.items[project.index].root;
     const session = if (std.mem.startsWith(u8, sender, "sup:"))
         sender["sup:".len..]
@@ -406,7 +406,7 @@ pub fn handle_request(
     mail: db_module.Mail,
     req: requests.Request,
 ) Scheduler.Error!requests.Reply {
-    const project: *workers.Project = @ptrCast(@alignCast(context));
+    const project: *subagents.Project = @ptrCast(@alignCast(context));
     const h = project.h;
     const caller = caller_of_mail(project, mail.sender);
     return switch (req.kind) {
@@ -619,7 +619,7 @@ const TwoProjectFixture = struct {
 
         try proj_b_db.exec(
             \\INSERT INTO run (
-            \\  id, parent, name, state, created, data, supervisor, plan, step, answer
+            \\  id, parent, name, state, created, data, session, plan, step, answer
             \\) VALUES
             \\  ('yw_b1', 'sup:s_b1', 'open-run', 'done', 100, '{}', 's_b1', '', 0, 'ok'),
             \\  (
@@ -1260,7 +1260,7 @@ test "peer: S2-B1 orphan run folder fails closed (cross and same-project)" {
         arena,
         &.{ f.root_b, ".ymir", "local", "runs", "yw_gone", "session.db" },
     );
-    try TwoProjectFixture.make_session_db(arena, pb, "yw_gone", "LOCKED-WORKER-CONTENT", false);
+    try TwoProjectFixture.make_session_db(arena, pb, "yw_gone", "LOCKED-SUBAGENT-CONTENT", false);
 
     // Cross-project orphan run folder must fail closed with S1 text.
     const tr = try db_read.transcript(
@@ -1274,7 +1274,7 @@ test "peer: S2-B1 orphan run folder fails closed (cross and same-project)" {
     );
     try testing.expect(tr.failed);
     try testing.expectEqualStrings(want_locked, tr.text);
-    try testing.expect(std.mem.find(u8, tr.text, "LOCKED-WORKER-CONTENT") == null);
+    try testing.expect(std.mem.find(u8, tr.text, "LOCKED-SUBAGENT-CONTENT") == null);
 
     // Cross-project query{of=} on orphan run folder must also fail closed.
     const q = try TwoProjectFixture.run_query(
@@ -1284,7 +1284,7 @@ test "peer: S2-B1 orphan run folder fails closed (cross and same-project)" {
     );
     try testing.expect(q.failed);
     try testing.expect(std.mem.find(u8, q.text, "session settings (cross_read)") != null);
-    try testing.expect(std.mem.find(u8, q.text, "LOCKED-WORKER-CONTENT") == null);
+    try testing.expect(std.mem.find(u8, q.text, "LOCKED-SUBAGENT-CONTENT") == null);
 
     // Same-project orphan in A: with resolver (S2 route) must match S1 route without resolver.
     try f.tmp.dir.createDirPath(testing.io, "home/proj_a/.ymir/local/runs/yw_gone_a");

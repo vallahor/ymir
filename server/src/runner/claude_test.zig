@@ -15,7 +15,7 @@ const test_options = @import("test_options");
 const Host = @import("../plugin/host.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const policy_layers = @import("../policy/layers.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const BackendDriver = @import("backend_driver.zig");
 
 const SKIP = builtin.os.tag == .windows;
@@ -363,7 +363,7 @@ test "runner claude: mail wake: a bare sleep of 5 s or more is denied; a short o
     try testing.expectEqualStrings(
         "tool deny: sleep refused: use the codemode helpers subagent.wait{ids={...}, " ++
             "seconds=N} or wait{mail=true, seconds=N} instead of a shell sleep: they end when a " ++
-            "worker ends or mail comes.",
+            "subagent ends or mail comes.",
         try agent_turn(&fixture.claude, arena, "sleep 30"),
     );
     const short = try agent_turn(&fixture.claude, arena, "sleep 2");
@@ -395,26 +395,26 @@ test "runner claude: lever check ask: an ask becomes an approval and the user's 
 
 // no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
 // (no hit; the stop path is policy_ask.odin:330 approval_wait).
-test "runner claude: ask stop: an abort ends a worker's open ask at once, as the deny the run was stopped" {
+test "runner claude: ask stop: abort ends subagent open ask at once as stopped deny" {
     // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
-    var t = try workers_db.TestDb.init();
+    var t = try subagents_db.TestDb.init();
     defer t.deinit();
-    try workers_db.run_put(
+    try subagents_db.run_put(
         t.db,
         testing.allocator,
         &.{ .id = "yw_b", .parent = "sup:s1", .state = .running },
         "s1",
         null,
     );
-    try workers_db.bell_put(t.db, 40001, "sup:s1", 1);
+    try subagents_db.bell_put(t.db, 40001, "sup:s1", 1);
     const policy = try policy_layers.Policy.load(
         testing.allocator,
         &.{"{\"rules\":[{\"ask\":\"exec git push *\"}]}"},
         .{ .workspace = "/p" },
     );
     var clock: SystemClock = .init(testing.io);
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.run = "yw_b";
     gate.asker = .{ .db = t.db };

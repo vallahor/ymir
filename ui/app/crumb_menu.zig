@@ -1,5 +1,5 @@
 //! Breadcrumb dropdown menus: project sessions (Open, Recent, New session) and session
-//! owners (Main, workers, and optional fork parent lineage).
+//! owners (Main, subagents, and optional fork parent lineage).
 const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
@@ -15,14 +15,14 @@ const Error = ymui.context.Error;
 const ROWS_VISIBLE_MAX = 8;
 pub const PROJECT_MENU_ROWS: u32 = 8;
 pub const PROJECT_ENTRIES_MAX: u32 = 24;
-const WORKER_TAG_PREFIX = "crumb_pick_";
-const TAG_BYTES_MAX = WORKER_TAG_PREFIX.len + @import("ymir_client").client.SESSION_ID_BYTES_MAX;
+const SUBAGENT_TAG_PREFIX = "crumb_pick_";
+const TAG_BYTES_MAX = SUBAGENT_TAG_PREFIX.len + @import("ymir_client").client.SESSION_ID_BYTES_MAX;
 
-pub const Kind = enum(u8) { none, workers, project };
+pub const Kind = enum(u8) { none, subagents, project };
 
 pub const Choice = union(enum) {
     main,
-    worker: u32,
+    subagent: u32,
     session: u32,
     new_session,
 };
@@ -70,10 +70,10 @@ pub fn menu_place(
     return rect;
 }
 
-/// Maps a keyboard item slot `item` to its visual row in the workers menu (skipping the
-/// empty-roster notice line when no workers exist and a parent row is shown).
-pub fn worker_item_row(item: u32, worker_count: u32) u32 {
-    return if (worker_count > 0 or item == 0) item else item + 1;
+/// Maps a keyboard item slot `item` to its visual row in the subagents menu (skipping the
+/// empty-roster notice line when no subagents exist and a parent row is shown).
+pub fn subagent_item_row(item: u32, subagent_count: u32) u32 {
+    return if (subagent_count > 0 or item == 0) item else item + 1;
 }
 
 pub const Menu = struct {
@@ -81,7 +81,7 @@ pub const Menu = struct {
     anchor: Id = .none,
     project: Id = .none,
     session: Id = .none,
-    worker: Id = .none,
+    subagent: Id = .none,
     card: Id = .none,
     cursor: u32 = 0,
 
@@ -89,11 +89,11 @@ pub const Menu = struct {
         menu.* = .{};
     }
 
-    pub fn toggle(menu: *Menu, ctx: *Context, id: Id, workers: *const Tabs) void {
+    pub fn toggle(menu: *Menu, ctx: *Context, id: Id, subagents: *const Tabs) void {
         menu.* = if (menu.anchor == id) .{} else .{
-            .kind = .workers,
+            .kind = .subagents,
             .anchor = id,
-            .cursor = if (workers.active) |tab| workers.index_at(tab) + 1 else 0,
+            .cursor = if (subagents.active) |tab| subagents.index_at(tab) + 1 else 0,
         };
         ctx.refresh(@src());
     }
@@ -107,17 +107,17 @@ pub const Menu = struct {
         ctx.refresh(@src());
     }
 
-    fn pick_worker(
+    fn pick_subagent(
         menu: *Menu,
         ctx: *Context,
         row: u32,
-        worker_count: u32,
+        subagent_count: u32,
         parent: ?ParentInfo,
     ) ?Choice {
         menu.* = .{};
         ctx.refresh(@src());
         if (row == 0) return .main;
-        if (row <= worker_count) return .{ .worker = row - 1 };
+        if (row <= subagent_count) return .{ .subagent = row - 1 };
         if (parent) |p| return .{ .session = p.session_index };
         return null;
     }
@@ -138,14 +138,14 @@ pub const Menu = struct {
     pub fn input(
         menu: *Menu,
         ctx: *Context,
-        worker_count: u32,
+        subagent_count: u32,
         parent: ?ParentInfo,
         project_entries: []const ProjectEntry,
     ) ?Choice {
         if (menu.anchor == .none) return null;
         const max_cursor: u32 = switch (menu.kind) {
             .none => return null,
-            .workers => worker_count + @as(u32, if (parent != null) 1 else 0),
+            .subagents => subagent_count + @as(u32, if (parent != null) 1 else 0),
             .project => @intCast(project_entries.len),
         };
         menu.cursor = @min(menu.cursor, max_cursor);
@@ -172,9 +172,14 @@ pub const Menu = struct {
                         .end => menu.cursor = max_cursor,
                         .enter => switch (menu.kind) {
                             .none => {},
-                            .workers => {
-                                if (worker_count != 0 or (parent != null and menu.cursor > 0)) {
-                                    return menu.pick_worker(ctx, menu.cursor, worker_count, parent);
+                            .subagents => {
+                                if (subagent_count != 0 or (parent != null and menu.cursor > 0)) {
+                                    return menu.pick_subagent(
+                                        ctx,
+                                        menu.cursor,
+                                        subagent_count,
+                                        parent,
+                                    );
                                 }
                             },
                             .project => return menu.pick_project(ctx, menu.cursor, project_entries),
@@ -210,7 +215,7 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *Context,
         sizes: Sizes,
-        workers: *const Tabs,
+        subagents: *const Tabs,
         session: []const u8,
         main_note: []const u8,
         parent: ?ParentInfo,
@@ -218,17 +223,17 @@ pub const Menu = struct {
     ) Error!?Choice {
         return switch (menu.kind) {
             .none => null,
-            .workers => menu.draw_workers(ctx, sizes, workers, session, main_note, parent),
+            .subagents => menu.draw_subagents(ctx, sizes, subagents, session, main_note, parent),
             .project => menu.draw_project(ctx, sizes, project_entries),
         };
     }
 
-    /// Only build a window of rows. A session id keys each clickable worker across resyncs.
-    fn draw_workers(
+    /// Only build a window of rows. A session id keys each clickable subagent across resyncs.
+    fn draw_subagents(
         menu: *Menu,
         ctx: *Context,
         sizes: Sizes,
-        workers: *const Tabs,
+        subagents: *const Tabs,
         session: []const u8,
         main_note: []const u8,
         parent: ?ParentInfo,
@@ -239,9 +244,9 @@ pub const Menu = struct {
         const padding = ctx.metrics.gap(.menu_hover_inset);
         const row_gap = ctx.metrics.gap(.menu_row_gap);
         const has_parent = parent != null;
-        const total_items: u32 = @as(u32, workers.count) + 1 + @as(u32, if (has_parent) 1 else 0);
-        const empty_rows: u32 = if (workers.count == 0)
-            (if (workers.loading) 1 else 2)
+        const total_items: u32 = @as(u32, subagents.count) + 1 + @as(u32, if (has_parent) 1 else 0);
+        const empty_rows: u32 = if (subagents.count == 0)
+            (if (subagents.loading) 1 else 2)
         else
             0;
         const est_rows: u32 = @min(ROWS_VISIBLE_MAX, total_items + empty_rows);
@@ -264,32 +269,32 @@ pub const Menu = struct {
             })
             .begin(ctx, @src());
         defer ymui.Overlay.end(ctx);
-        const count: u32 = @as(u32, workers.count) + 1;
+        const count: u32 = @as(u32, subagents.count) + 1;
         menu.cursor = @min(menu.cursor, total_items - 1);
         const available = @max(0, placed.height - 2 * padding);
         const fit = @max(1, @floor((available + row_gap) / (sizes.chip + row_gap)));
         const visible: u32 = @intFromFloat(@min(ROWS_VISIBLE_MAX, fit));
-        const worker_cursor = @min(menu.cursor, count - 1);
-        const first = worker_cursor -| (visible - 1);
-        const active = if (workers.active) |tab| workers.index_at(tab) + 1 else 0;
+        const subagent_cursor = @min(menu.cursor, count - 1);
+        const first = subagent_cursor -| (visible - 1);
+        const active = if (subagents.active) |tab| subagents.index_at(tab) + 1 else 0;
         for (first..@min(count, first + visible)) |i| {
             const row: u32 = @intCast(i);
             const main = row == 0;
-            const name = if (main) "Main" else workers.session_id(row - 1);
+            const name = if (main) "Main" else subagents.session_id(row - 1);
             const key: ymui.id.Key = if (main) .none else .{ .text = name };
             const id = try ctx.make_id(@src(), key);
             const hit = try ymui.element.interact(ctx, @src(), id, .{
                 .tab = null,
-                .disabled = workers.count == 0,
+                .disabled = subagents.count == 0,
             });
             // Row tags use the same durable identity as the interaction, not the list offset.
             var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
             const tag = if (main) "crumb_main" else std.mem.print(
                 &tag_bytes,
-                WORKER_TAG_PREFIX ++ "{s}",
+                SUBAGENT_TAG_PREFIX ++ "{s}",
                 .{name},
             ) catch unreachable; // Sized for the prefix and the longest accepted id.
-            const note = if (main) main_note else @tagName(workers.states[row - 1]);
+            const note = if (main) main_note else @tagName(subagents.states[row - 1]);
             {
                 var tree = elements.open(ctx);
                 defer tree.close();
@@ -304,10 +309,10 @@ pub const Menu = struct {
                 try tree.lower(ctx, line.child(elements.text(note).text_color(.muted)
                     .whitespace_nowrap()));
             }
-            if (hit.fired()) return menu.pick_worker(ctx, row, workers.count, parent);
+            if (hit.fired()) return menu.pick_subagent(ctx, row, subagents.count, parent);
         }
-        if (workers.count == 0) {
-            if (workers.loading) {
+        if (subagents.count == 0) {
+            if (subagents.loading) {
                 const loading = try elements.open(ctx).begin_and_close(
                     ctx,
                     div().at(@src()).tag("crumb_loading").w(.grow).p(.sm).gap(.sm).items_center(),
@@ -352,7 +357,7 @@ pub const Menu = struct {
                     .side(.above)
                     .show(ctx);
             }
-            if (phit.fired()) return menu.pick_worker(ctx, p_row, workers.count, parent);
+            if (phit.fired()) return menu.pick_subagent(ctx, p_row, subagents.count, parent);
         }
         return null;
     }

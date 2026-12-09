@@ -1,5 +1,5 @@
-# The upgrade keeps a hand-written weekly quota confirm line: saved settings without worker_quota_confirm take the
-# settings snapshot's value (fixture settings_quota_migrate.sh: 0), so Settings → Workers shows "off", not the default.
+# The upgrade keeps a hand-written weekly quota confirm line: saved settings without subagent_quota_confirm take the
+# settings snapshot's value (fixture settings_quota_migrate.sh: 0), so Settings → Subagents shows "off", not the default.
 size 1400 1400
 wait "Main"
 click "<Oct_Gear>"

@@ -8,14 +8,14 @@ wait "=Keep entry storage reliable" 3000
 dump
 expect "entry-store-slug · yw_s"
 expect "Description: Preserve saved entries"
-expect "=Worker"
+expect "=Subagent"
 expect "Now:"
 expect-not "INTERNAL ONLY"
 expect-not "/private/source"
 expect-not "AGENTS.md"
 dump "Description:"
-shot build/headless-shots/human_agent_cards-worker.png 285 60 470 500 scale 1
-# A legacy supervisor has an identity, not an invented human objective or leaked task.
+shot build/headless-shots/human_agent_cards-subagent.png 285 60 470 500 scale 1
+# A legacy orchestrator has an identity, not an invented human objective or leaked task.
 move 900 800
 wait 800
 move "=legacy-review-slug"
@@ -26,8 +26,8 @@ expect-not "Description: No description"
 expect-not "Description: Tally"
 expect-not "Description: Preserve saved entries"
 dump "Task:"
-shot build/headless-shots/human_agent_cards-legacy-supervisor.png 285 60 470 500 scale 1
-# Opening the worker still selects its unchanged execution transcript.
+shot build/headless-shots/human_agent_cards-legacy-orchestrator.png 285 60 470 500 scale 1
+# Opening the subagent still selects its unchanged execution transcript.
 click "=Keep entry storage reliable"
 wait "Counting now" 5000
 dclick "=Counting now"
@@ -44,7 +44,7 @@ click "=Main"
 wait "Supervise the stats" 5000
 # The correlated fake Oracle creates a separate conversation without a real prompt.
 agent {"type":"agent_start"}
-agent-oracle ppp "Resolve waiting worker questions" "Answer waiting workers from the main session context, and ask the user when a decision needs their input."
+agent-oracle ppp "Resolve waiting subagent questions" "Answer waiting subagents from the main session context, and ask the user when a decision needs their input."
 wait "=Oracle" 3000
 oracle-ready 5000
 # Fake get_state projects optional display fields from the native Oracle seed header.
@@ -55,8 +55,8 @@ move "=Oracle: needs you"
 dump "Oracle"
 dump "Description:"
 dump "Resolve waiting"
-wait "=Resolve waiting worker questions" 3000
-expect "Description: Answer waiting workers"
+wait "=Resolve waiting subagent questions" 3000
+expect "Description: Answer waiting subagents"
 expect "Now:"
 expect-not "[ymir oracle]"
 expect-not "INTERNAL ONLY"

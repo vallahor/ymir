@@ -74,7 +74,7 @@ pub const Context = struct {
     inner: ?catalog_module.Catalog = null,
     /// The call's stop, for the check call.
     stop: ?*const std.atomic.Value(bool) = null,
-    /// The worker's coordination: parse records each run for red-green evidence.
+    /// The subagent's coordination: parse records each run for red-green evidence.
     coordination: ?helpers.Coordination = null,
     /// Set only on the helper route, not on an explicit test_run command or parse.
     reuse: ?*Harness = null,
@@ -506,7 +506,7 @@ fn cached_check(
     try test_context.cached_failures(arena, root, cached, result.text, report);
 }
 
-/// A worker's run in its red-green history.
+/// A subagent's run in its red-green history.
 fn test_record(
     arena: Allocator,
     context: Context,
@@ -903,7 +903,7 @@ test "test run tool: the report JSON halves its list, then drops excerpts, to fi
     try testing.expectEqualStrings("", cut("é", 1));
 }
 
-/// The records of a fake worker coordination.
+/// The records of a fake subagent coordination.
 const Recorded = struct {
     count: u32 = 0,
     ok: bool = true,
@@ -937,7 +937,7 @@ const Recorded = struct {
     }
 };
 
-test "test run tool: parse records a worker's run, not a filter that matched no test" {
+test "test run tool: parse records a subagent's run, not a filter that matched no test" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

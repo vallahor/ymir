@@ -1,4 +1,4 @@
-# A worker completion alone must not open Oracle; a correlated call can open it without leaving Main.
+# A subagent completion alone must not open Oracle; a correlated call can open it without leaving Main.
 size 1400 900
 wait "=Auto · sandbox ▾" 5000
 agent {"type":"agent_start"}
@@ -9,6 +9,6 @@ expect-not "=Oracle"
 # The validated fake call/context handoff is required, as in oracle.txt.
 agent-oracle
 wait "=Oracle" 3000
-agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] Main is busy.\n\n#7 from yw_9 (a call: answer with msg reply id 7):\nWorker finished; may I proceed?"}],"timestamp":1761700000005,"ymirNotice":true}}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] Main is busy.\n\n#7 from yw_9 (a call: answer with msg reply id 7):\nSubagent finished; may I proceed?"}],"timestamp":1761700000005,"ymirNotice":true}}
 expect "=Auto · sandbox ▾"
 quit

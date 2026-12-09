@@ -33,7 +33,7 @@ const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
 const Btw = @import("Btw.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -186,7 +186,7 @@ fn fetch_rosters(
             if (err != error.Remote) break;
             continue;
         };
-        page.rosters[index] = rows.workers;
+        page.rosters[index] = rows.subagents;
         page.received[index] = true;
     }
     return page;
@@ -202,14 +202,14 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
     app.side.set_next_cursor(page.next);
     app.side.next_group = group;
     drop_group_rosters(app, page);
-    app.side.folded_workers = @splat(false);
+    app.side.folded_subagents = @splat(false);
     var partial = page.partial;
     for (page.sessions[0..@min(page.sessions.len, Rosters.OWNERS_MAX)], 0..) |summary, index| {
         if (!page.received[index]) continue;
         const rows = page.rosters[index];
         const view = app.view_index(summary.id);
-        // A dismissed ended worker takes no slot from a running one.
-        const dismissed: *const worker_tabs.Dismissals =
+        // A dismissed ended subagent takes no slot from a running one.
+        const dismissed: *const subagent_tabs.Dismissals =
             if (view) |found| &app.views.items[found].dismissed else &.{};
         app.side.background.append(summary.id, rows, dismissed) catch {
             partial = true;
@@ -244,7 +244,7 @@ fn page_lists(page: *const SessionPage, id: []const u8) bool {
     return false;
 }
 
-/// The left session's workers now: its rows in the sidebar were read when its group loaded.
+/// The left session's subagents now: its rows in the sidebar were read when its group loaded.
 /// A refused or failed list keeps those rows.
 fn left_roster(
     client: *Client,
@@ -260,14 +260,14 @@ fn left_roster(
         error.Remote => return null,
         else => |other| return other,
     };
-    return list.workers;
+    return list.subagents;
 }
 
 /// `owner` gets `rows` in place of its old sidebar rows.
 fn replace_roster(app: *App, owner: []const u8, rows: []const wire.SubagentInfo) void {
     app.side.background.remove(owner);
     const view = app.view_index(owner);
-    const dismissed: *const worker_tabs.Dismissals =
+    const dismissed: *const subagent_tabs.Dismissals =
         if (view) |found| &app.views.items[found].dismissed else &.{};
     app.side.background.append(owner, rows, dismissed) catch {
         app.composer.set_notice(.info, "Subagent list is partial", .{});
@@ -386,7 +386,7 @@ pub fn start_sessions(
 }
 
 /// The sessions of every saved project but the app's folder, each in its own sidebar group
-/// (src/gui/app_project_list.odin:17-31, src/gui/app_workers.odin:936-945): one
+/// (src/gui/app_project_list.odin:17-31, src/gui/app_subagents.odin:936-945): one
 /// `project/sessions` call each. A folder that is gone is left out; a folder the host refuses as
 /// not a project folder (for example `/` or `$HOME` persisted from an earlier bare launch) is
 /// pruned silently; any other failure is a notice and the rest load. It comes before
@@ -517,7 +517,7 @@ pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u
 }
 
 fn active_origin(app: *const App) ReportOrigin {
-    if (app.active_worker_tab()) |tab| return .{ .subagent = app.worker_tab_id(tab) };
+    if (app.active_subagent_tab()) |tab| return .{ .subagent = app.subagent_tab_id(tab) };
     if (app.current() != null) return .main;
     return .project;
 }
@@ -527,8 +527,8 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .none,
         .more_sessions,
         .older_items,
-        .worker_read,
-        .worker_poll,
+        .subagent_read,
+        .subagent_poll,
         .find_files,
         .load_diff,
         .list_paths,
@@ -536,7 +536,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .find_symbols,
         .read_plan,
         .cancel_dialogs,
-        .quit_pause_workers,
+        .quit_pause_subagents,
         .refresh_projects,
         => .background,
         .grammars_status => |reason| if (reason == .asked) .user_action else .background,
@@ -560,14 +560,14 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .inject_skill,
         .palette_load,
         .write_setting,
-        .set_worker_model,
+        .set_subagent_model,
         .trust,
         .find_symbol_nav,
         .grammars_install,
         .grammars_never,
         .end_request,
         .end_session,
-        .worker_resume,
+        .subagent_resume,
         .cleanup_request,
         .rename_session,
         .btw,
@@ -586,9 +586,9 @@ fn intent_report_origin(app: *const App, intent: app_file.Intent) ReportOrigin {
         .more_sessions,
         .refresh_projects,
         => .project,
-        .set_worker_model => |pick| .{ .subagent = pick.worker.get() },
+        .set_subagent_model => |pick| .{ .subagent = pick.subagent.get() },
         .older_items => |target| switch (target) {
-            .worker => active_origin(app),
+            .subagent => active_origin(app),
             .session => .main,
         },
         else => active_origin(app),
@@ -602,8 +602,8 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .restart_session => "Restart session",
         .more_sessions => "Load sessions",
         .older_items => "Load history",
-        .worker_read => "Load subagent",
-        .worker_poll => "Update subagent",
+        .subagent_read => "Load subagent",
+        .subagent_poll => "Update subagent",
         .create => "Create session",
         .start_chat => "Start session",
         .start_worktree => "Create worktree",
@@ -619,7 +619,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .inject_skill => "Add skill",
         .palette_load => "Load menu",
         .write_setting => "Update setting",
-        .set_worker_model => "Update subagent model",
+        .set_subagent_model => "Update subagent model",
         .find_files => "Find files",
         .load_diff => "Load changes",
         .trust => "Trust workspace",
@@ -632,8 +632,8 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .end_request, .end_session => "End session",
         .read_plan => "Read plan",
         .cancel_dialogs => "Cancel dialogs",
-        .quit_pause_workers => "Pause subagents",
-        .worker_resume => "Resume subagent",
+        .quit_pause_subagents => "Pause subagents",
+        .subagent_resume => "Resume subagent",
         .cleanup_request => "Clean up subagent",
         .rename_session => "Rename session",
         .refresh_projects => "Refresh projects",
@@ -894,17 +894,17 @@ fn open_session(
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
         try keep_left(app, client, arena, before);
     }
-    try leave_worker(app, client, arena, null);
+    try leave_subagent(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
-    // A `/btw` side tab shares its parent session's worker strip.
-    const worker_owner = app.btw.parent_of(id);
-    const same_owner = std.mem.eql(u8, worker_owner, id);
-    var workers = if (same_owner) snapshot.workers else &.{};
-    if (details == .connected and workers.len == 0 and client.serves(.@"subagents/list")) {
+    // A `/btw` side tab shares its parent session's subagent strip.
+    const subagent_owner = app.btw.parent_of(id);
+    const same_owner = std.mem.eql(u8, subagent_owner, id);
+    var subagents = if (same_owner) snapshot.subagents else &.{};
+    if (details == .connected and subagents.len == 0 and client.serves(.@"subagents/list")) {
         const list = client.call(
             arena,
             .@"subagents/list",
-            .{ .session = worker_owner },
+            .{ .session = subagent_owner },
         ) catch |err| return report_with(
             app,
             client,
@@ -913,10 +913,10 @@ fn open_session(
             .{ .method = .@"subagents/list" },
             err,
         );
-        workers = list.workers;
+        subagents = list.subagents;
     }
-    if (same_owner or workers.len > 0) {
-        if (app.load_workers(workers)) {
+    if (same_owner or subagents.len > 0) {
+        if (app.load_subagents(subagents)) {
             app.composer.set_notice(.info, "Subagent list is partial", .{});
         }
     }
@@ -936,7 +936,7 @@ fn keep_left(app: *App, client: *Client, arena: Allocator, before: []const u8) E
     const old = app.views.items[keep].session.text();
     if (kept_subscribed(app, old, keep)) return;
     if (client.delivered_seq(old) == null) return;
-    if (app.worker_loaded()) |shown| if (std.mem.eql(u8, shown, old)) return;
+    if (app.subagent_loaded()) |shown| if (std.mem.eql(u8, shown, old)) return;
     try client.unsubscribe(arena, try arena.dupe(u8, old));
 }
 
@@ -946,81 +946,87 @@ fn kept_subscribed(app: *App, id: []const u8, keep: u32) bool {
     return at < keep;
 }
 
-/// Leaves the worker whose timeline shows, unless it is `next`: its timeline empties and its
+/// Leaves the subagent whose timeline shows, unless it is `next`: its timeline empties and its
 /// subscription ends (the open session keeps its own).
-fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8) Error!void {
-    const shown = app.worker_loaded() orelse return;
+fn leave_subagent(app: *App, client: *Client, arena: Allocator, next: ?[]const u8) Error!void {
+    const shown = app.subagent_loaded() orelse return;
     if (next) |id| if (std.mem.eql(u8, id, shown)) return;
     const old = try arena.dupe(u8, shown);
     app.subagent_load = .{};
-    app.worker_timeline.clear();
-    app.worker_view.reset_content();
+    app.subagent_timeline.clear();
+    app.subagent_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
     if (client.delivered_seq(old) == null) return;
     try client.unsubscribe(arena, old);
 }
 
-/// Subscribes to the worker on screen with the snapshot tail (or full when `session/items` is
+/// Subscribes to the subagent on screen with the snapshot tail (or full when `session/items` is
 /// not served) into its own timeline; its events follow while it runs
-/// (src/gui/app_workers.odin:867 load_worker, 902 worker_tick). A timeline already read stays:
+/// (app_subagents.odin:867 load_subagent, 902 subagent_tick). A timeline already read stays:
 /// the events kept it current.
-/// `run`: the worker is a run read from its run folder; no event of it comes on its own.
-fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run: bool) Error!void {
-    if (app.worker_loaded()) |shown| {
+/// `run`: the subagent is a run read from its run folder; no event of it comes on its own.
+fn load_subagent(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+    run: bool,
+) Error!void {
+    if (app.subagent_loaded()) |shown| {
         if (std.mem.eql(u8, shown, id) and app.subagent_load.state == .ready) {
             app.subagent_load.polled = run;
             return;
         }
     }
-    app.set_worker_load(id, .loading);
-    // The tail opens the worker; the older items come by page as the list reaches its top.
+    app.set_subagent_load(id, .loading);
+    // The tail opens the subagent; the older items come by page as the list reaches its top.
     const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
     const params: wire.SubscribeParams = .{ .session = id, .snapshot = mode };
     const subscribed = client.subscribe(arena, params) catch |err| {
         if (err == error.Remote and client.last_error.kind == .not_found) {
-            return app.set_worker_load(id, .missing);
+            return app.set_subagent_load(id, .missing);
         }
-        app.set_worker_load(id, .failed);
+        app.set_subagent_load(id, .failed);
         return err;
     };
     const snapshot = subscribed.snapshot orelse {
-        app.set_worker_load(id, .failed);
+        app.set_subagent_load(id, .failed);
         return error.NoSnapshot;
     };
     if (!std.mem.eql(u8, snapshot.session.id, id)) {
-        app.set_worker_load(id, .failed);
+        app.set_subagent_load(id, .failed);
         return error.BadMessage;
     }
-    try app.worker_timeline.load(arena, snapshot);
-    app.worker_view.reset_content();
-    app.set_worker_load(id, .ready);
+    try app.subagent_timeline.load(arena, snapshot);
+    app.subagent_view.reset_content();
+    app.set_subagent_load(id, .ready);
     app.subagent_load.polled = run;
-    // The recorded diff of a worker tab lists the edits of the timeline just read.
+    // The recorded diff of a subagent tab lists the edits of the timeline just read.
     if (app.diff.pick.recorded()) app.diff_pending = true;
     // A run's session/read finds no session; its own title names it until a live title.
-    const worker = app.workers.find(id) orelse return;
-    const named = (app.workers.identities[@backingInt(worker)].name_len orelse 0) > 0;
+    const subagent = app.subagents.find(id) orelse return;
+    const named = (app.subagents.identities[@backingInt(subagent)].name_len orelse 0) > 0;
     if (!named and snapshot.session.title.len > 0) {
-        app.workers.set_name(worker, snapshot.session.title);
+        app.subagents.set_name(subagent, snapshot.session.title);
     }
 }
 
-/// An event of the worker on screen goes into its own timeline. A gap reads it again.
-fn apply_worker(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
+/// An event of the subagent on screen goes into its own timeline. A gap reads it again.
+fn apply_subagent(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     if (event.type == .resync) {
         app.subagent_load.state = .loading;
-        if (app.intent == .none and app.active_worker_tab() != null) app.intent = .worker_read;
+        if (app.intent == .none and app.active_subagent_tab() != null) app.intent = .subagent_read;
         return .applied;
     }
-    if (event.seq) |seq| if (seq <= app.worker_timeline.last_seq) return .ignored;
-    const change = try app.worker_timeline.apply(scratch, event);
+    if (event.seq) |seq| if (seq <= app.subagent_timeline.last_seq) return .ignored;
+    const change = try app.subagent_timeline.apply(scratch, event);
     if (change == .applied and event.type == .@"turn.completed" and app.diff.source == .git) {
         app.diff_pending = true;
     }
     if (change == .applied and event.type == .@"item.completed" and app.diff.source != .pending) {
         const item = event.item orelse return change;
-        const index = app.worker_timeline.find(item) orelse return change;
-        const row = app.worker_timeline.row(index);
+        const index = app.subagent_timeline.find(item) orelse return change;
+        const row = app.subagent_timeline.row(index);
         if (row.patch.len != 0 or row.detail == .file_change) app.diff_pending = true;
     }
     return change;
@@ -1113,7 +1119,7 @@ fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
     shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
 }
 
-/// Puts the page of items before the first row of the open session or worker tab above it.
+/// Puts the page of items before the first row of the open session or subagent tab above it.
 fn older_items(
     app: *App,
     client: *Client,
@@ -1122,10 +1128,10 @@ fn older_items(
 ) Error!void {
     const id, const timeline, const view = switch (target) {
         .session => .{ app.current() orelse return, &app.timeline, &app.view },
-        .worker => blk: {
+        .subagent => blk: {
             if (app.subagent_load.state != .ready) return;
-            const loaded = app.worker_loaded() orelse return;
-            break :blk .{ loaded, &app.worker_timeline, &app.worker_view };
+            const loaded = app.subagent_loaded() orelse return;
+            break :blk .{ loaded, &app.subagent_timeline, &app.subagent_view };
         },
     };
     const cursor = timeline.history_cursor() orelse return;
@@ -1203,7 +1209,7 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     if (!client.is_snapshot_hydrated(id)) {
         try begin_session_read_async(app, client, id);
     }
-    if (app.workers.count == 0 and client.serves(.@"subagents/list")) {
+    if (app.subagents.count == 0 and client.serves(.@"subagents/list")) {
         try begin_subagents_list_async(app, client, app.btw.parent_of(id), id);
     }
     app.offer_grammars();
@@ -1236,7 +1242,8 @@ fn perform_intent(
             // A session of another group makes that group's folder the app's folder.
             try sidebar.use_project_folder(app, group);
             if (pending) |run| {
-                if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
+                if (app.subagents.find(run.get())) |subagent|
+                    app.open_subagent(@backingInt(subagent));
             }
             return; // Draw the snapshot before any auxiliary session RPC.
         },
@@ -1246,43 +1253,43 @@ fn perform_intent(
             try open_sidebar(app, client, arena, id);
             return;
         },
-        .worker_read => {
-            const tab = app.active_worker_tab() orelse return;
-            const worker = app.workers.opened[tab];
-            const id = app.worker_tab_id(tab);
-            try leave_worker(app, client, arena, id);
+        .subagent_read => {
+            const tab = app.active_subagent_tab() orelse return;
+            const subagent = app.subagents.opened[tab];
+            const id = app.subagent_tab_id(tab);
+            try leave_subagent(app, client, arena, id);
             const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err| {
-                // A worker run has no session folder, so session/read finds none. Its
+                // A subagent run has no session folder, so session/read finds none. Its
                 // subscribe reads the run folder and sets `.missing` when that is gone too.
                 if (err == error.Remote and client.last_error.kind == .not_found) {
-                    return load_worker(app, client, arena, id, true);
+                    return load_subagent(app, client, arena, id, true);
                 }
                 return err;
             };
             if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
-            if (read.session.title.len > 0) app.workers.set_name(worker, read.session.title);
-            app.workers.set_display(worker, .null);
+            if (read.session.title.len > 0) app.subagents.set_name(subagent, read.session.title);
+            app.subagents.set_display(subagent, .null);
             for (read.settings) |setting| {
                 if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
-                    app.workers.set_display(worker, setting.value);
+                    app.subagents.set_display(subagent, setting.value);
                     break;
                 }
             }
-            try load_worker(app, client, arena, id, false);
+            try load_subagent(app, client, arena, id, false);
         },
-        .worker_poll => {
+        .subagent_poll => {
             if (app.subagent_load.state != .ready) return;
-            const id = try arena.dupe(u8, app.worker_loaded() orelse return);
+            const id = try arena.dupe(u8, app.subagent_loaded() orelse return);
             const params: wire.SubscribeParams = .{
                 .session = id,
-                .after_seq = app.worker_timeline.last_seq,
+                .after_seq = app.subagent_timeline.last_seq,
                 .snapshot = .none,
             };
             // The events come after the reply, through `apply`; more than one reply holds
             // comes as a resync, which reads the run again.
             _ = client.subscribe(arena, params) catch |err| {
                 if (err == error.Remote and client.last_error.kind == .not_found) {
-                    return app.set_worker_load(id, .missing);
+                    return app.set_subagent_load(id, .missing);
                 }
                 return err;
             };
@@ -1328,7 +1335,7 @@ fn perform_intent(
             try load_project_catalog(app, client, arena, project)
         else
             try load_palette(app, client, arena),
-        .set_worker_model => |pick| try set_worker_model(app, client, arena, pick),
+        .set_subagent_model => |pick| try set_subagent_model(app, client, arena, pick),
         .write_setting => |chosen| {
             if (app.current() == null) {
                 try write_project_draft(app, client, arena, project, chosen);
@@ -1353,8 +1360,8 @@ fn perform_intent(
         },
         .read_plan => try read_plan(app, client, arena, project),
         .cancel_dialogs => try cancel_pending_dialogs(app, client, arena),
-        .quit_pause_workers => try quit_pause_workers(app, client, arena),
-        .worker_resume => try worker_resume(app, client, arena),
+        .quit_pause_subagents => try quit_pause_subagents(app, client, arena),
+        .subagent_resume => try subagent_resume(app, client, arena),
         .cleanup_request => try dispatch_cleanup_request(app, client, arena, project),
         .rename_session => {
             if (app.pending_rename_id) |rid| {
@@ -1426,7 +1433,7 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const id = client.begin_diff(.{
         .session = session,
         .against = if (app.diff.pick == .uncommitted) "HEAD" else app.diff.base(),
-        .worker = if (app.active_worker_tab()) |tab| app.worker_tab_id(tab) else null,
+        .subagent = if (app.active_subagent_tab()) |tab| app.subagent_tab_id(tab) else null,
     }) catch |err| return diff_failure(app, client, arena, err);
     app.diff.request = .init(app, id);
 }
@@ -1475,8 +1482,8 @@ fn install_diff(app: *App, arena: Allocator, result: wire.Result(.@"vcs/diff")) 
         @import("diff_view.zig").FILES_MAX,
     );
     app.diff.truncated = result.truncated or files.truncated;
-    if (app.active_worker_tab() != null) {
-        app.diff.worker.set(
+    if (app.active_subagent_tab() != null) {
+        app.diff.subagent.set(
             true,
             result.worktree orelse "",
             result.base orelse "",
@@ -1485,7 +1492,7 @@ fn install_diff(app: *App, arena: Allocator, result: wire.Result(.@"vcs/diff")) 
         );
         app.take_diff(files.files);
     } else {
-        app.diff.worker.clear();
+        app.diff.subagent.clear();
         app.take_diff(files.files);
     }
     app.diff.probe_source = false;
@@ -1522,9 +1529,9 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
     app.use_recorded_source();
 }
 
-/// Reads the git counts of the open session's workers for the counts of their sidebar rows:
-/// each read is the worker's Diff view read (`vcs/diff` with the worker), at most
-/// `SubagentDiff.READS_MAX` per call, the most important due worker first. A failed read keeps
+/// Reads the git counts of the open session's subagents for the counts of their sidebar rows:
+/// each read is the subagent's Diff view read (`vcs/diff` with the subagent), at most
+/// `SubagentDiff.READS_MAX` per call, the most important due subagent first. A failed read keeps
 /// the last count, pending; only a lost link is an error.
 pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkError!void {
     const session = app.current() orelse return;
@@ -1544,18 +1551,18 @@ pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkErr
     }
     const now_ms = app.wall_ms;
     var candidates: [SubagentDiff.ENTRIES_MAX]SubagentDiff.Candidate = undefined;
-    const roster = app.workers.count;
+    const roster = app.subagents.count;
     for (candidates[0..roster], 0..) |*candidate, index| {
         const i: u32 = @intCast(index);
-        const id = app.workers.session_id(i);
-        candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], now_ms);
+        const id = app.subagents.session_id(i);
+        candidate.* = .of(id, app.subagents.states[i], &app.subagents.meta[i], now_ms);
     }
     var picks: [SubagentDiff.READS_MAX]u32 = undefined;
     for (app.subagent_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {
         const candidate = candidates[index];
         _ = client.begin_async(.subagent_diff, .@"vcs/diff", .{
             .session = session,
-            .worker = candidate.id,
+            .subagent = candidate.id,
             .stats_only = true,
         }, .{
             .tag = candidate.id,
@@ -1812,38 +1819,71 @@ fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Projec
             }
         }
     }
-    const query = page.take_fetch() orelse return;
     const offset_s = ymir_client.time.local_offset_s(@divTrunc(app.wall_ms, 1000));
-    const params: wire.XUsageSummaryParams = .{
-        .session = session,
-        .scope = query.scope,
-        .project_id = switch (query.scope) {
-            .project => switch (project) {
-                .id => |id| id,
-                // A folder the host did not list: the runner's own project.
-                .root => null,
+    const tz_offset_min: i32 = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840));
+    if (page.take_fetch()) |query| {
+        const params: wire.XUsageSummaryParams = .{
+            .session = session,
+            .scope = query.scope,
+            .project_id = switch (query.scope) {
+                .project => switch (project) {
+                    .id => |id| id,
+                    // A folder the host did not list: the runner's own project.
+                    .root => null,
+                },
+                .global, .session => null,
             },
-            .global, .session => null,
-        },
-        .session_id = switch (query.scope) {
-            .session => session,
-            .global, .project => null,
-        },
-        .include_subagents = query.include_subagents,
-        .window = query.window,
-        .provider = query.provider,
-        .group_by = query.group_by,
-        .tz_offset_min = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840)),
-    };
-    client.cancel_async(.usage_summary);
-    _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
-        .tag = session,
-        .aux_u8 = @backingInt(UsageSummaryTarget.page),
-    }) catch |err| switch (err) {
-        error.Remote => page.set_failed(client.last_error.message()),
-        error.Backlog => page.set_failed("Too many requests in flight"),
-        else => |rest| return rest,
-    };
+            .session_id = switch (query.scope) {
+                .session => session,
+                .global, .project => null,
+            },
+            .include_subagents = query.include_subagents,
+            .window = query.window,
+            .provider = query.provider,
+            .group_by = query.group_by,
+            .tz_offset_min = tz_offset_min,
+        };
+        client.cancel_async(.usage_summary);
+        _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
+            .tag = session,
+            .aux_u8 = @backingInt(UsageSummaryTarget.page),
+        }) catch |err| switch (err) {
+            error.Remote => page.set_failed(client.last_error.message()),
+            error.Backlog => page.set_failed("Too many requests in flight"),
+            else => |rest| return rest,
+        };
+    }
+    if (page.take_model_fetch()) |mq| {
+        const params: wire.XUsageSummaryParams = .{
+            .session = session,
+            .scope = mq.scope,
+            .project_id = switch (mq.scope) {
+                .project => switch (project) {
+                    .id => |id| id,
+                    .root => null,
+                },
+                .global, .session => null,
+            },
+            .session_id = switch (mq.scope) {
+                .session => session,
+                .global, .project => null,
+            },
+            .include_subagents = mq.include_subagents,
+            .window = mq.window,
+            .provider = mq.provider,
+            .model = mq.model,
+            .group_by = .model,
+            .tz_offset_min = tz_offset_min,
+        };
+        _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
+            .tag = session,
+            .aux_u8 = @backingInt(UsageSummaryTarget.model_dialog),
+        }) catch |err| switch (err) {
+            error.Remote => page.set_model_failed(),
+            error.Backlog => page.set_model_failed(),
+            else => |rest| return rest,
+        };
+    }
 }
 
 fn sync_storage_worktrees(
@@ -1914,8 +1954,8 @@ fn apply_host_summary(app: *App, summary: wire.XHostSummaryResult) void {
     const StoragePage = @import("StoragePage.zig");
     var entries: [StoragePage.WORKTREES_MAX]StoragePage.Worktree = undefined;
     var count: usize = 0;
-    // Active workers with worktrees (in_use = true).
-    for (summary.active_workers) |w| {
+    // Active subagents with worktrees (in_use = true).
+    for (summary.active_subagents) |w| {
         if (count >= entries.len) break;
         if (w.worktree.len == 0) continue;
         entries[count] = StoragePage.Worktree.init(
@@ -1931,7 +1971,7 @@ fn apply_host_summary(app: *App, summary: wire.XHostSummaryResult) void {
         count += 1;
     }
     // Cleanup candidates (clean or finished worktrees).
-    for (summary.cleanup_workers) |w| {
+    for (summary.cleanup_subagents) |w| {
         if (count >= entries.len) break;
         if (w.worktree.len == 0) continue;
         var bytes: u64 = 0;
@@ -2154,7 +2194,7 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
     if (app.btw.side_of(parent)) |known| {
         const side = try arena.dupe(u8, known);
-        if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+        if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
         if (!std.mem.eql(u8, side, current)) try open(app, client, arena, side);
         app.focus = .composer;
         return true;
@@ -2174,7 +2214,7 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
                 if (parent_mode) |mode| {
                     try apply_btw_mode(app, client, arena, side, mode);
                 }
-                if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+                if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
                 app.focus = .composer;
                 return true;
             } else |err| switch (err) {
@@ -2200,7 +2240,7 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
     };
     try app.btw.set(parent, forked.session.id);
     try open(app, client, arena, forked.session.id);
-    if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+    if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
     app.focus = .composer;
     return true;
 }
@@ -2208,7 +2248,7 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
 /// Returns from an active `/btw` side tab to its parent session, keeping the `/btw` tab open
 /// (src/gui/app_btw.odin:80, btw_leave).
 fn btw_leave(app: *App, client: *Client, arena: Allocator) Error!void {
-    if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+    if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
     const current = app.current() orelse return;
     if (!app.btw.is_side(current)) return;
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
@@ -2326,15 +2366,15 @@ fn end_request(app: *App, client: *Client, arena: Allocator, session: []const u8
 
 /// The dialog's End session (src/gui/app_end_session.odin:108): the host ends the runner with
 /// force; a refusal says why in a toast.
-fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
+fn quit_pause_subagents(app: *App, client: *Client, arena: Allocator) Error!void {
     defer app.quit_dialog.pause_completed();
     if (!client.serves(.@"subagents/pause")) return;
-    const n = app.worker_count();
+    const n = app.subagent_count();
     for (0..n) |i| {
         const idx: u32 = @intCast(i);
-        if (app.workers.states[idx] != .running) continue;
-        const worker_id = try arena.dupe(u8, app.workers.session_id(idx));
-        const pause_params: wire.Params(.@"subagents/pause") = .{ .session = worker_id };
+        if (app.subagents.states[idx] != .running) continue;
+        const subagent_id = try arena.dupe(u8, app.subagents.session_id(idx));
+        const pause_params: wire.Params(.@"subagents/pause") = .{ .session = subagent_id };
         _ = client.call(arena, .@"subagents/pause", pause_params) catch |err| switch (err) {
             error.Remote => continue,
             else => |other| return other,
@@ -2342,12 +2382,12 @@ fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
     }
 }
 
-/// Settings > Workers to the host (`x-ymir/subagents/limits`), which writes them where every
+/// Settings > Subagents to the host (`x-ymir/subagents/limits`), which writes them where every
 /// project's scheduler reads them. Edge-triggered, as limits_due
-/// (src/agent/ymir_workers.odin:248-266): the first send on a link writes only where no limits
+/// (src/agent/ymir_subagents.odin:248-266): the first send on a link writes only where no limits
 /// are yet, a later one only when the Settings change, so the last change of any window wins.
 pub fn sync_limits(app: *App, client: *Client, arena: Allocator) LinkError!void {
-    sync_worker_limits(app, client, arena) catch |err|
+    sync_subagent_limits(app, client, arena) catch |err|
         return report_with(
             app,
             client,
@@ -2358,11 +2398,11 @@ pub fn sync_limits(app: *App, client: *Client, arena: Allocator) LinkError!void 
         );
 }
 
-fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
+fn sync_subagent_limits(app: *App, client: *Client, arena: Allocator) Error!void {
     if (!client.serves(.@"x-ymir/subagents/limits")) return;
     const sync = &app.limits_sync;
-    const global = std.math.clamp(app.workers_max, 1, state_file.WORKERS_MAX);
-    const session = std.math.clamp(app.workers_max_session, 1, state_file.WORKERS_MAX);
+    const global = std.math.clamp(app.subagents_max, 1, state_file.SUBAGENTS_MAX);
+    const session = std.math.clamp(app.subagents_max_session, 1, state_file.SUBAGENTS_MAX);
     if (sync.started and sync.global == global and sync.session == session) return;
     const missing = !sync.started;
     // Marked first: a refusal is a notice once, not a request at every frame.
@@ -2375,9 +2415,9 @@ fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
     _ = try client.call(arena, .@"x-ymir/subagents/limits", params);
 }
 
-/// A paused worker's Resume (worker_resume and wm_tick, src/gui/app_worker_model.odin:177-221):
+/// A paused subagent's Resume (subagent_resume and wm_tick, app_subagent_model.odin:177-221):
 /// the host wakes it; a toast says "Resume: <run>", or "Resume: <why>" when the host refuses.
-fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
+fn subagent_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     const pending = app.pending_resume orelse return;
     app.pending_resume = null;
     if (!client.serves(.@"subagents/resume")) return;
@@ -2394,17 +2434,17 @@ fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     app.toasts.push(.info, try arena.print("Resume: {s}", .{run}), until);
 }
 
-/// A worker's model pick (`subagents/set_model`): a toast says the change, or why the host
+/// A subagent's model pick (`subagents/set_model`): a toast says the change, or why the host
 /// refused it.
-/// reference: src/gui/app_worker_model.odin:222-224 (wm_tick), :117 (worker_apply_text).
-fn set_worker_model(
+/// reference: src/gui/app_subagent_model.odin:222-224 (wm_tick), :117 (subagent_apply_text).
+fn set_subagent_model(
     app: *App,
     client: *Client,
     arena: Allocator,
     pick: palette_file.SubagentPick,
 ) Error!void {
     var params: wire.Params(.@"subagents/set_model") = .{
-        .session = try arena.dupe(u8, pick.worker.get()),
+        .session = try arena.dupe(u8, pick.subagent.get()),
     };
     const sent = switch (pick.chosen) {
         .model, .typed => blk: {
@@ -3295,7 +3335,7 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
     if (!client.serves(.@"fs/read")) return app.files.missing();
     const result = client.call(arena, .@"fs/read", .{
         .session = id,
-        .worker = if (app.active_worker_tab()) |tab| app.worker_tab_id(tab) else null,
+        .subagent = if (app.active_subagent_tab()) |tab| app.subagent_tab_id(tab) else null,
         .path = path,
         .range = .{ .offset = 0, .length = @import("files_view.zig").SOURCE_BYTES_MAX },
     }) catch |err| {
@@ -3378,7 +3418,7 @@ pub fn read_ask_excerpts(app: *App, client: *Client, arena: Allocator) Error!voi
         }
         const result = client.call(arena, .@"fs/read", .{
             .session = session,
-            .worker = if (app.active_worker_tab()) |tab| app.worker_tab_id(tab) else null,
+            .subagent = if (app.active_subagent_tab()) |tab| app.subagent_tab_id(tab) else null,
             .path = req.path,
             .line_range = .{
                 .start = req.start_line,
@@ -3816,21 +3856,21 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (event.type == .@"turn.started") app.btw.mark_used(event.session);
     const id = app.current() orelse return .ignored;
     if (!std.mem.eql(u8, event.session, id)) {
-        const worker = app.workers.find(event.session) orelse {
-            if (app.workers.find_need_you(event.session) != null) {
+        const subagent = app.subagents.find(event.session) orelse {
+            if (app.subagents.find_need_you(event.session) != null) {
                 switch (event.type) {
                     .@"session.updated" => {
                         const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
                             return .ignored;
                         const title = data.title orelse return .ignored;
-                        if (title.len > 0) app.workers.set_need_you_name(event.session, title);
+                        if (title.len > 0) app.subagents.set_need_you_name(event.session, title);
                         return .applied;
                     },
                     .@"settings.updated" => {
                         const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse
                             return .ignored;
                         if (!std.mem.eql(u8, data.key, "x-ymir/state")) return .ignored;
-                        app.workers.set_need_you_display(event.session, data.value);
+                        app.subagents.set_need_you_display(event.session, data.value);
                         return .applied;
                     },
                     else => {},
@@ -3838,23 +3878,23 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             }
             return apply_parked(app, scratch, event);
         };
-        const loaded = if (app.worker_loaded()) |shown|
+        const loaded = if (app.subagent_loaded()) |shown|
             std.mem.eql(u8, shown, event.session)
         else
             false;
-        const shown: Change = if (loaded) try apply_worker(app, scratch, event) else .ignored;
+        const shown: Change = if (loaded) try apply_subagent(app, scratch, event) else .ignored;
         switch (event.type) {
             .@"session.updated" => {
                 const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
                     return shown;
                 const title = data.title orelse return shown;
-                if (title.len > 0) app.workers.set_name(worker, title);
+                if (title.len > 0) app.subagents.set_name(subagent, title);
             },
             .@"settings.updated" => {
                 const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse
                     return shown;
                 if (!std.mem.eql(u8, data.key, "x-ymir/state")) return shown;
-                app.workers.set_display(worker, data.value);
+                app.subagents.set_display(subagent, data.value);
             },
             else => return shown,
         }
@@ -3913,7 +3953,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     if (event.type == .@"subagent.updated") {
         const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse return .ignored;
-        app.update_worker(data) catch
+        app.update_subagent(data) catch
             app.composer.set_notice(.info, "Subagent list is partial", .{});
         _ = try app.timeline.apply(scratch, event);
         return .applied;
@@ -3930,7 +3970,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (change == .applied and event.type == .@"turn.completed") {
         if (app.local_queue()) |q| q.due = true;
         app.paths.forget_misses();
-        if (app.diff.source == .git and app.active_worker_tab() == null) app.diff_pending = true;
+        if (app.diff.source == .git and app.active_subagent_tab() == null) app.diff_pending = true;
         if (decode(wire.TurnCompletedData, scratch, event.data)) |data| {
             app.observe_turn_usage(id, data.usage);
         }
@@ -3941,7 +3981,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         }
         if (draft_item) |item| take_draft(app, item);
         if (event.item) |item| {
-            if (app.diff.source != .pending and app.active_worker_tab() == null) {
+            if (app.diff.source != .pending and app.active_subagent_tab() == null) {
                 if (app.timeline.find(item)) |index| {
                     const row = app.timeline.row(index);
                     if (row.patch.len != 0 or row.detail == .file_change) app.diff_pending = true;
@@ -4158,7 +4198,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
     };
 }
 
-const UsageSummaryTarget = enum(u8) { popover, page };
+const UsageSummaryTarget = enum(u8) { popover, page, model_dialog };
 
 fn cancel_session_async(client: *Client) void {
     const kinds = [_]ymir_client.client.AsyncKind{
@@ -4274,10 +4314,10 @@ fn finish_subagent_diff_slot(
     arena: Allocator,
     view: ymir_client.client.AsyncSlotView,
 ) Error!bool {
-    var worker_buf: [128]u8 = undefined;
-    const worker_len = @min(view.tag.len, worker_buf.len);
-    @memcpy(worker_buf[0..worker_len], view.tag[0..worker_len]);
-    const worker_id = worker_buf[0..worker_len];
+    var subagent_buf: [128]u8 = undefined;
+    const subagent_len = @min(view.tag.len, subagent_buf.len);
+    @memcpy(subagent_buf[0..subagent_len], view.tag[0..subagent_len]);
+    const subagent_id = subagent_buf[0..subagent_len];
 
     var session_buf: [128]u8 = undefined;
     const session_len = @min(view.aux.len, session_buf.len);
@@ -4305,7 +4345,7 @@ fn finish_subagent_diff_slot(
     const current = app.current() orelse return false;
     if (!std.mem.eql(u8, current, session_id)) return false;
     app.subagent_diff.finish(.{
-        .id = worker_id,
+        .id = subagent_id,
         .started_ms = started_ms,
         .class = class,
     }, app.wall_ms, read);
@@ -4392,7 +4432,7 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                 };
                 const expected = if (aux.len > 0) aux else tag;
                 if (app.current()) |cur| if (std.mem.eql(u8, cur, expected)) {
-                    if (app.load_workers(list.workers)) {
+                    if (app.load_subagents(list.subagents)) {
                         app.composer.set_notice(.info, "Subagent list is partial", .{});
                     }
                     changed = true;
@@ -4537,6 +4577,23 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                                 error.Timeout => app.usage_page.set_failed(
                                     "Usage request timed out",
                                 ),
+                                else => return err,
+                            }
+                        }
+                    },
+                    .model_dialog => {
+                        var next: std.heap.ArenaAllocator = .init(app.gpa);
+                        const model_res = client.take_async(
+                            next.allocator(),
+                            view.id,
+                            .@"x-ymir/usage.summary",
+                        );
+                        if (model_res) |result| {
+                            app.usage_page.set_model_summary(next, result);
+                        } else |err| {
+                            next.deinit();
+                            switch (err) {
+                                error.Remote, error.Timeout => app.usage_page.set_model_failed(),
                                 else => return err,
                             }
                         }
@@ -4777,7 +4834,7 @@ fn relink(app: *App, client: *Client, arena: Allocator, project: Project) Relink
 
 /// Reconcile uncertain deliveries, rather than resending user actions after the gap.
 pub fn restore_link(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
-    // A host that started again has not had the Settings > Workers limits yet.
+    // A host that started again has not had the Settings > Subagents limits yet.
     app.limits_sync.started = false;
     app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
     if (app.current()) |current| {

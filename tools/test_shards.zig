@@ -117,7 +117,7 @@ fn run_in_root(
     try Io.Dir.cwd().copyFile(".gitignore", cwd, ".gitignore", io, .{});
     if (lane == .serial) try stage_inputs(io, project);
 
-    // Do not give child processes the worker's state DB, credentials, git overrides or caches.
+    // Do not give child processes the runner's state DB, credentials, git overrides or caches.
     var env: std.process.Environ.Map = .init(arena);
     for ([_][]const u8{
         "PATH",                     "YMIR_FFF_LIB",              "YMIR_TEST_CHATGPT_PACKAGE",
@@ -148,7 +148,7 @@ fn stage_inputs(io: Io, project: []const u8) !void {
     defer dest.close(io);
     for ([_][]const u8{
         "docs/design/round-table.md",
-        "docs/workers.md",
+        "docs/subagents.md",
         "docs/orchestration/lane.md",
         "docs/orchestration/integrate.md",
         "server/src/codemode/testdata/match_corpus.lua",

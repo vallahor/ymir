@@ -6,7 +6,7 @@
 //! bytes stay the same.
 //!
 //! The agent makes the argument notes, the chain hint and the sleep hint; the notes that need the
-//! project, the lessons or the workers come from a `Sources` the runner gives.
+//! project, the lessons or the subagents come from a `Sources` the runner gives.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,7 +18,7 @@ const sqlite = @import("../store/sqlite.zig");
 pub const KEY_MAX: usize = 512;
 /// The head of a grep result that a next read may take its path from.
 pub const SEEN_MAX: usize = 8192;
-/// A bash sleep this long or longer while workers run gets the sleep hint.
+/// A bash sleep this long or longer while subagents run gets the sleep hint.
 pub const SLEEP_POLL_MIN_S: f64 = 5;
 
 /// One call of the batch as the note sources see it: its masked result.
@@ -63,9 +63,9 @@ pub const Sources = struct {
             arena: Allocator,
             call: Call,
         ) Allocator.Error![]const u8,
-        /// The workers of this agent that are queued, run or sleep.
+        /// The subagents of this agent that are queued, run or sleep.
         live_children: *const fn (context: *anyopaque) u32,
-        /// The status lines of the workers that changed since the last push.
+        /// The status lines of the subagents that changed since the last push.
         status: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8,
         /// The focus note of the batch.
         focus: *const fn (
@@ -73,7 +73,7 @@ pub const Sources = struct {
             arena: Allocator,
             calls: []const Call,
         ) Allocator.Error![]const u8,
-        /// The supervisor steers that arrived before this request boundary.
+        /// The orchestrator steers that arrived before this request boundary.
         take_steers: TakeSteers = none_steers,
         /// The agent's mail that arrived before this request boundary, as notice texts.
         take_mail: TakeSteers = none_steers,
@@ -87,7 +87,7 @@ pub const Sources = struct {
         /// A fold took the old tool results out of the context.
         folded: *const fn (context: *anyopaque) void = none_folded,
         /// Waits up to `ms` and ends early when mail comes for this agent or one of its
-        /// workers ends, or at `stop`.
+        /// subagents ends, or at `stop`.
         sleep_wait: *const fn (
             context: *anyopaque,
             ms: u32,
@@ -198,7 +198,7 @@ const Direct = enum {
     lsp,
     msg,
     wait,
-    worker,
+    subagent,
     claim,
     plan,
 };
@@ -244,7 +244,7 @@ pub const Chain = struct {
             else => null,
         };
         const action: ChainAction = switch (name.?) {
-            .worker, .msg, .claim, .plan => CHAIN_ACTIONS.get(
+            .subagent, .msg, .claim, .plan => CHAIN_ACTIONS.get(
                 string_of(args, "action"),
             ) orelse .other,
             else => .other,
@@ -283,7 +283,7 @@ pub const Chain = struct {
             if (std.mem.find(u8, string_of(args, "command"), "test") != null) return .check_test;
             return null;
         }
-        const waits = name == .wait or (name == .worker and action == .wait);
+        const waits = name == .wait or (name == .subagent and action == .wait);
         if (prev == .msg and waits) {
             const to = string_of(args, if (name == .wait) "arg" else "id");
             if (to.len == 0 or std.mem.eql(u8, to, key)) return .send_wait;
@@ -341,7 +341,7 @@ pub const Chain = struct {
                 },
                 else => {},
             },
-            .wait, .worker => {},
+            .wait, .subagent => {},
         }
         if (name != .grep) assert(chain.seen_len == 0);
         if (name == .grep) {
@@ -461,18 +461,19 @@ pub fn command_of(arena: Allocator, args_json: []const u8) Allocator.Error![]con
     return string_of(args, "command");
 }
 
-/// The hint a bash sleep gets while `live` workers of this agent run; "" when none run.
+/// The hint a bash sleep gets while `live` subagents of this agent run; "" when none run.
 pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Error![]const u8 {
     if (live == 0 or !is_sleep_poll(command)) return "";
-    return arena.print("hint: {d} of your workers run. Their ends and messages come as mail and " ++
-        "their changes as [ymir status] lines in tool results: do other work, or end your " ++
+    return arena.print("hint: {d} of your subagents run. Their ends and messages come as " ++
+        "mail and their changes as [ymir status] lines in tool results: do other work, or end " ++
+        "your " ++
         "turn, instead of sleep polls.", .{live});
 }
 
 /// The pointer of a refused or ended shell sleep: the codemode waits that end at once.
 pub const SLEEP_POINTER = "use the codemode helpers subagent.wait{ids={...}, seconds=N} or " ++
     "wait{mail=true, seconds=N} instead of a shell sleep: " ++
-    "they end when a worker ends or mail comes.";
+    "they end when a subagent ends or mail comes.";
 /// The refusal of a command that only sleeps SLEEP_POLL_MIN_S or longer.
 pub const SLEEP_REFUSAL = "sleep refused: " ++ SLEEP_POINTER;
 /// The longest sleep that the note sources wait for; a longer one waits this long.
@@ -522,11 +523,11 @@ pub const SleepEnd = struct {
     waited_ms: i64 = 0,
 
     pub const Why = enum {
-        /// No workers' rows here: the caller runs the sleep itself.
+        /// No subagents' rows here: the caller runs the sleep itself.
         unavailable,
         elapsed,
         mail,
-        worker_ended,
+        subagent_ended,
         stopped,
     };
 };
@@ -537,17 +538,20 @@ pub fn sleep_text(arena: Allocator, end: SleepEnd) Allocator.Error![]const u8 {
     const seconds = @divFloor(@max(end.waited_ms, 0), std.time.ms_per_s);
     return switch (end.why) {
         .unavailable => unreachable,
-        .elapsed => arena.print("sleep: {d} s passed; no mail came and no worker ended.", .{
+        .elapsed => arena.print("sleep: {d} s passed; no mail came and no subagent ended.", .{
             seconds,
         }),
         .mail => arena.print("sleep: ended after {d} s: mail came. Next time {s}", .{
             seconds,
             SLEEP_POINTER,
         }),
-        .worker_ended => arena.print("sleep: ended after {d} s: a worker ended. Next time {s}", .{
-            seconds,
-            SLEEP_POINTER,
-        }),
+        .subagent_ended => arena.print(
+            "sleep: ended after {d} s: a subagent ended. Next time {s}",
+            .{
+                seconds,
+                SLEEP_POINTER,
+            },
+        ),
         .stopped => "sleep: stopped",
     };
 }
@@ -646,7 +650,7 @@ test "codemode reference: each direct call pattern hints once" {
             .args = "{\"action\":\"send\",\"to\":\"yw_1\",\"text\":\"x\"}",
         },
         .{
-            .name = "worker",
+            .name = "subagent",
             .args = "{\"action\":\"wait\",\"id\":\"yw_1\"}",
             .want = hint_text.get(.send_wait),
         },
@@ -831,7 +835,7 @@ test "notes: a chain of two direct calls gets its hint once; a batch or an error
     try testing.expectEqual(null, chain.prev);
 }
 
-test "notes: a bash sleep of 5 s or more while workers run gets the sleep hint" {
+test "notes: a bash sleep of 5 s or more while subagents run gets the sleep hint" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -841,7 +845,7 @@ test "notes: a bash sleep of 5 s or more while workers run gets the sleep hint" 
     try testing.expect(!is_sleep_poll("sleep 4.5"));
     try testing.expect(!is_sleep_poll("sleep"));
     try testing.expect(!is_sleep_poll("echo sleep 10"));
-    try testing.expectEqualStrings("hint: 2 of your workers run. Their ends and messages come " ++
+    try testing.expectEqualStrings("hint: 2 of your subagents run. Their ends and messages come " ++
         "as mail and their changes as [ymir status] lines in tool results: do other work, or " ++
         "end your turn, instead of sleep polls.", try sleep_hint(arena, "sleep 10", 2));
     try testing.expectEqualStrings("", try sleep_hint(arena, "sleep 10", 0));
@@ -976,7 +980,7 @@ test "reference contract: pattern hints once per pattern" {
         try reference_hint(
             &chain2,
             arena,
-            "worker",
+            "subagent",
             "{\"action\":\"wait\",\"id\":\"yw_1\"}",
             "ok",
             1,

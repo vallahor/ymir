@@ -1,4 +1,4 @@
-//! The pushed status of an agent's workers: the last result of a batch gets one
+//! The pushed status of an agent's subagents: the last result of a batch gets one
 //! "[ymir status]" line per live child whose status changed since the last push (its run
 //! state, what it waits for, its limit hold, its plan step, an unanswered call to this agent,
 //! idle too long). A child seen for the first time gets no line: its start told it. An ended
@@ -148,7 +148,7 @@ fn children(arena: Allocator, db: Db, me: []const u8) Error![]const Run {
     return out.items;
 }
 
-/// The workers of `me` that are queued, run or sleep.
+/// The subagents of `me` that are queued, run or sleep.
 pub fn live_children(arena: Allocator, db: Db, me: []const u8) Error!u32 {
     return @intCast((try children(arena, db, me)).len);
 }
@@ -238,7 +238,7 @@ pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64
     }
     if (more > 0) {
         if (out.items.len > 0) try out.append(arena, '\n');
-        try out.print(arena, "[ymir status] {d} more changed: worker list", .{more});
+        try out.print(arena, "[ymir status] {d} more changed: subagent list", .{more});
     }
     return out.items;
 }
@@ -351,7 +351,7 @@ test "status push: past the lines of one push one line counts the rest; an ended
     try testing.expect(std.mem.endsWith(
         u8,
         text,
-        "\n[ymir status] 2 more changed: worker list",
+        "\n[ymir status] 2 more changed: subagent list",
     ));
     // An ended child gets no line and leaves the push state.
     try put(db, .{ .id = "yw_1", .parent = ME, .state = .done });
@@ -374,7 +374,7 @@ test "status push: a long line is cut at a character boundary; a run id is shown
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
 test "status push: a long running call shows its tool, its time and its last check" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -407,7 +407,7 @@ test "status push: a long running call shows its tool, its time and its last che
     try testing.expectEqualStrings("running · long running · bash (zig build test) · " ++
         "7 min · no progress since 14:05 UTC", quiet.text);
     try testing.expect(quiet.signature != progress.signature);
-    // The worker status says the same.
+    // The subagent status says the same.
     var buffer: [160]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     try Status.write_text(&w, &run, Status.status_of(&run, .{}));

@@ -37,6 +37,8 @@ pub const CanvasOptions = struct {
 pub const AreaOptions = struct {
     fill: command.ColorToken = .none,
     stroke: command.ColorToken = .none,
+    fill_rgba: ?command.Rgba = null,
+    stroke_rgba: ?command.Rgba = null,
     alpha: f32 = 1,
     stroke_width: f32 = 1,
 };
@@ -44,6 +46,8 @@ pub const AreaOptions = struct {
 pub const RectOptions = struct {
     fill: command.ColorToken = .none,
     stroke: command.ColorToken = .none,
+    fill_rgba: ?command.Rgba = null,
+    stroke_rgba: ?command.Rgba = null,
     alpha: f32 = 1,
     stroke_width: f32 = 1,
     radius: f32 = 0,
@@ -51,6 +55,7 @@ pub const RectOptions = struct {
 
 pub const LineOptions = struct {
     color: command.ColorToken = .text,
+    color_rgba: ?command.Rgba = null,
     width: f32 = 1,
     dash: ?Dash = null,
 };
@@ -356,13 +361,16 @@ pub fn draw_rect(canvas: Canvas, bounds: Rect, options: RectOptions) Error!void 
     const paint = area_paint(.{
         .fill = options.fill,
         .stroke = options.stroke,
+        .fill_rgba = options.fill_rgba,
+        .stroke_rgba = options.stroke_rgba,
         .alpha = options.alpha,
         .stroke_width = options.stroke_width,
     });
     const radius = @min(options.radius, @min(bounds.width, bounds.height) / 2);
     const transform = canvas.transform_of();
+    const has_stroke = paint.stroke != .none or paint.stroke_rgba != null;
     if (std.meta.eql(transform, Transform{}) and
-        (paint.stroke == .none or (paint.width == @floor(paint.width) and paint.width <= 65535)))
+        (!has_stroke or (paint.width == @floor(paint.width) and paint.width <= 65535)))
         return canvas.native_rect(bounds, radius, paint);
 
     const x = bounds.x;
@@ -394,8 +402,8 @@ pub fn draw_rect(canvas: Canvas, bounds: Rect, options: RectOptions) Error!void 
 
 fn native_rect(canvas: Canvas, box: Rect, radius: f32, paint: command.ShapePaint) Error!void {
     if (!valid_paint(paint)) return error.InvalidGeometry;
-    const fill = paint.fill != .none and paint.alpha > 0;
-    const stroke = paint.stroke != .none and paint.width > 0;
+    const fill = (paint.fill != .none or paint.fill_rgba != null) and paint.alpha > 0;
+    const stroke = (paint.stroke != .none or paint.stroke_rgba != null) and paint.width > 0;
     try canvas.reserve_draw(@as(u16, @intFromBool(fill)) + @intFromBool(stroke), 0);
     if (canvas.last_box != null and (fill or stroke)) {
         const data = try canvas.paint_data(.{ .color = paint.fill, .border_color = paint.stroke });
@@ -406,7 +414,7 @@ fn native_rect(canvas: Canvas, box: Rect, radius: f32, paint: command.ShapePaint
         if (stroke) {
             const w: u16 = @intFromFloat(paint.width);
             storage.ops.appendAssumeCapacity(.{ .box = box, .data = data, .kind = .{ .border = .{
-                .color = canvas.ctx.options.theme.rgba(paint.stroke),
+                .color = canvas.stroke_color(paint),
                 .width = .{ .left = w, .right = w, .top = w, .bottom = w },
                 .radius = radius,
             } } });
@@ -502,7 +510,7 @@ fn path(
         lo = .{ .x = @min(lo.x, out.x), .y = @min(lo.y, out.y) };
         hi = .{ .x = @max(hi.x, out.x), .y = @max(hi.y, out.y) };
     }
-    const pad = if (paint.stroke == .none) 0 else paint.width / 2;
+    const pad = if (paint.stroke == .none and paint.stroke_rgba == null) 0 else paint.width / 2;
     const box: Rect = .{
         .x = lo.x - pad,
         .y = lo.y - pad,
@@ -521,22 +529,28 @@ fn path(
         .points = .{ .start = first, .len = @intCast(points.len) },
         .paint = paint,
         .fill = canvas.fill_color(paint),
-        .stroke = canvas.ctx.options.theme.rgba(paint.stroke),
+        .stroke = canvas.stroke_color(paint),
     });
     storage.ops.appendAssumeCapacity(.{ .box = box, .kind = .{ .shape = @fromBackingInt(index) } });
     canvas.count(points.len);
 }
 
 fn fill_color(canvas: Canvas, paint: command.ShapePaint) command.Rgba {
-    var fill = canvas.ctx.options.theme.rgba(paint.fill);
+    var fill = paint.fill_rgba orelse canvas.ctx.options.theme.rgba(paint.fill);
     fill.a = @intFromFloat(@round(@as(f32, @floatFromInt(fill.a)) * paint.alpha));
     return fill;
+}
+
+fn stroke_color(canvas: Canvas, paint: command.ShapePaint) command.Rgba {
+    return paint.stroke_rgba orelse canvas.ctx.options.theme.rgba(paint.stroke);
 }
 
 fn area_paint(options: AreaOptions) command.ShapePaint {
     return .{
         .fill = options.fill,
         .stroke = options.stroke,
+        .fill_rgba = options.fill_rgba,
+        .stroke_rgba = options.stroke_rgba,
         .alpha = options.alpha,
         .width = options.stroke_width,
         .closed = true,
@@ -544,7 +558,12 @@ fn area_paint(options: AreaOptions) command.ShapePaint {
 }
 
 fn line_paint(options: LineOptions) command.ShapePaint {
-    return .{ .stroke = options.color, .width = options.width, .dash = options.dash };
+    return .{
+        .stroke = options.color,
+        .stroke_rgba = options.color_rgba,
+        .width = options.width,
+        .dash = options.dash,
+    };
 }
 
 fn positive(value: f32) bool {

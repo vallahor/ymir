@@ -143,7 +143,7 @@ test "policy_decide_layers: the reference layer pairs, one layer's order, the ca
         .{
             .layers = &.{ null, null, null, session_allow, chain_deny },
             .decision = .deny,
-            .layer = "worker",
+            .layer = "subagent",
             .rule = "deny exec git push *",
         },
     };
@@ -278,7 +278,7 @@ test "policy_shared_file: the shared file only narrows" {
     try testing.expectEqual(policy_module.Layer.project_shared, pushed.layer);
 }
 
-test "policy_chain_refusal: the worker chain adds its deny and ask" {
+test "policy_chain_refusal: the subagent chain adds its deny and ask" {
     var policy = try load(&.{
         \\{"rules":[{"allow":"exec npm *"}]}
         ,
@@ -291,7 +291,7 @@ test "policy_chain_refusal: the worker chain adds its deny and ask" {
     defer policy.deinit();
     const published = decide(&policy, .exec, "npm publish");
     try testing.expectEqual(policy_module.Decision.ask, published.decision);
-    try testing.expectEqual(policy_module.Layer.worker_chain, published.layer);
+    try testing.expectEqual(policy_module.Layer.subagent_chain, published.layer);
     try testing.expectEqual(
         policy_module.Decision.allow,
         decide(&policy, .exec, "npm test").decision,
@@ -419,11 +419,11 @@ test "no rule: the mode decides and the verdict names the mode" {
     );
     try testing.expectEqual(
         policy_module.Decision.deny,
-        decide(&policy, .spawn, "worker model=a").decision,
+        decide(&policy, .spawn, "subagent model=a").decision,
     );
 }
 
-test "roles: a worker writes in its worktree and asks before a push" {
+test "roles: a subagent writes in its worktree and asks before a push" {
     var policy = try Policy.load(
         testing.allocator,
         &.{},
@@ -435,7 +435,7 @@ test "roles: a worker writes in its worktree and asks before a push" {
         },
     );
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
     try testing.expectEqual(
         policy_module.Decision.allow,
         decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a").decision,
@@ -469,15 +469,15 @@ test "roles: a worker writes in its worktree and asks before a push" {
     );
 }
 
-test "worker confinement: the workspace name is literal" {
+test "subagent confinement: the workspace name is literal" {
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/w*" });
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
     try testing.expectEqual(.deny, decide(&policy, .file_write, "/work/file").decision);
     try testing.expectEqual(.allow, decide(&policy, .file_write, "/w*/file").decision);
 }
 
-test "worker confinement: shared workspace reserves the scratch parent" {
+test "subagent confinement: shared workspace reserves the scratch parent" {
     const parent = "/project/.ymir/local/tmp";
     var policy = try Policy.load(testing.allocator, &.{}, .{
         .workspace = "/project",
@@ -485,13 +485,13 @@ test "worker confinement: shared workspace reserves the scratch parent" {
         .scratch = parent ++ "/own",
     });
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
     try testing.expectEqual(.deny, decide(&policy, .file_write, parent ++ "/other/file").decision);
     try testing.expectEqual(.allow, decide(&policy, .file_write, parent ++ "/own/file").decision);
     try testing.expectEqual(.allow, decide(&policy, .file_write, "/project/file").decision);
 }
 
-test "worker confinement: own run folder is writable; other runs and main checkout are refused" {
+test "subagent confinement: own run folder is writable; other runs and main checkout are refused" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -507,7 +507,7 @@ test "worker confinement: own run folder is writable; other runs and main checko
     const worktree = try std.fs.path.join(arena, &.{ project, ".ymir/local/worktrees/yw_own" });
     const scratch = try std.fs.path.join(arena, &.{ project, ".ymir/local/tmp/yw_own" });
     const expected_why =
-        "a worker writes only in its worktree, its temp folder and its own runs/<id>/out folder";
+        "a subagent writes only in its worktree, its temp folder and its own runs/<id>/out folder";
 
     var policy = try Policy.load(testing.allocator, &.{}, .{
         .home = "/h",
@@ -517,7 +517,7 @@ test "worker confinement: own run folder is writable; other runs and main checko
         .run_dir = own_out,
     });
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
 
     const own_out_file = try std.fs.path.join(arena, &.{ own_out, "x.md" });
     try testing.expectEqual(
@@ -587,7 +587,7 @@ test "worker confinement: own run folder is writable; other runs and main checko
         .run_dir = own_out,
     });
     defer shared.deinit();
-    shared.role = .worker;
+    shared.role = .subagent;
     try testing.expectEqual(
         policy_module.Decision.allow,
         decide(&shared, .file_write, own_out_file).decision,
@@ -600,7 +600,7 @@ test "worker confinement: own run folder is writable; other runs and main checko
     try testing.expectEqualStrings(expected_why, shared_other.why);
 }
 
-test "worker bash and write agree on runs/<other> and runs/<own>/out" {
+test "subagent bash and write agree on runs/<other> and runs/<own>/out" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -632,7 +632,7 @@ test "worker bash and write agree on runs/<other> and runs/<own>/out" {
         .run_dir = own_out,
     });
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
 
     const resolver: policy_module.check.Resolver = .{ .io = io };
     const own_out_f = try std.fs.path.join(arena, &.{ own_out, "f" });
@@ -651,7 +651,7 @@ test "worker bash and write agree on runs/<other> and runs/<own>/out" {
             io,
             &policy,
             .{ .tool = "write", .args = write_args },
-            .worker,
+            .subagent,
             resolver,
             .{},
         );
@@ -661,7 +661,7 @@ test "worker bash and write agree on runs/<other> and runs/<own>/out" {
             io,
             &policy,
             .{ .tool = "bash", .args = cp_args },
-            .worker,
+            .subagent,
             resolver,
             .{},
         );
@@ -671,7 +671,7 @@ test "worker bash and write agree on runs/<other> and runs/<own>/out" {
             io,
             &policy,
             .{ .tool = "bash", .args = redir_args },
-            .worker,
+            .subagent,
             resolver,
             .{},
         );
@@ -687,14 +687,14 @@ test "worker bash and write agree on runs/<other> and runs/<own>/out" {
         io,
         &policy,
         .{ .tool = "bash", .args = cp_t_args },
-        .worker,
+        .subagent,
         resolver,
         .{},
     );
     try testing.expectEqual(policy_module.Decision.deny, cp_t_out.decision);
 }
 
-test "worker run_dir locks claude-settings, db sidecars and mixed-case names" {
+test "subagent run_dir locks claude-settings, db sidecars and mixed-case names" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -716,7 +716,7 @@ test "worker run_dir locks claude-settings, db sidecars and mixed-case names" {
         .run_dir = own_out,
     });
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
 
     for ([_][]const u8{
         "claude-settings.json",
@@ -1214,8 +1214,8 @@ test "policy_match_mcp: the reference table" {
 }
 
 test "policy_match_coord: the reference table and the stored coordination rules" {
-    const opus = "worker model=anthropic/claude-opus-4 worktree=yes";
-    const sonnet = "worker model=anthropic/claude-sonnet-4 worktree=yes";
+    const opus = "subagent model=anthropic/claude-opus-4 worktree=yes";
+    const sonnet = "subagent model=anthropic/claude-sonnet-4 worktree=yes";
     try expect_cases(.{}, &.{
         .{ .kind = .spawn, .pattern = "* model=*opus*", .target = opus, .ok = true },
         .{ .kind = .spawn, .pattern = "* model=*opus*", .target = sonnet, .ok = false },
@@ -1229,18 +1229,18 @@ test "policy_match_coord: the reference table and the stored coordination rules"
         .{
             .kind = .spawn,
             .pattern = "* * worktree=yes",
-            .target = "worker model=x worktree=no",
+            .target = "subagent model=x worktree=no",
             .ok = false,
         },
-        .{ .kind = .msg, .pattern = "supervisor", .target = "supervisor", .ok = true },
-        .{ .kind = .msg, .pattern = "supervisor", .target = "yw_a", .ok = false },
+        .{ .kind = .msg, .pattern = "orchestrator", .target = "orchestrator", .ok = true },
+        .{ .kind = .msg, .pattern = "orchestrator", .target = "yw_a", .ok = false },
         .{ .kind = .plan, .pattern = "*", .target = "create", .ok = true },
         .{ .kind = .plan, .pattern = "close|review", .target = "step", .ok = false },
         .{ .kind = .signal, .pattern = "yw_*", .target = "yw_abc", .ok = true },
         .{ .kind = .signal, .pattern = "yw_a", .target = "", .ok = false },
     });
     var policy = try load(&.{"{\"rules\":[{\"deny\":\"spawn * model=*opus*\"}," ++
-        "{\"deny\":\"msg supervisor\"},{\"deny\":\"plan *\"},{\"deny\":\"signal yw_a\"}]}"});
+        "{\"deny\":\"msg orchestrator\"},{\"deny\":\"plan *\"},{\"deny\":\"signal yw_a\"}]}"});
     defer policy.deinit();
     try testing.expectEqual(@as(usize, 0), policy.errors.len);
     try testing.expectEqual(@as(usize, 4), policy.layer_rules(.global).len);

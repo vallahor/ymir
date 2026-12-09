@@ -436,7 +436,7 @@ test "plan/read wire params and result encode and decode enum states" {
 
     const raw =
         \\{"plans":[{"id":5,"title":"Rollout","state":"open","steps":[
-        \\{"step":1,"title":"Build","state":"done","worker":"yw_1"},
+        \\{"step":1,"title":"Build","state":"done","subagent":"yw_1"},
         \\{"step":2,"title":"Verify","state":"blocked"}]}]}
     ;
     const parsed = try std.json.parseFromSlice(wire.PlanReadResult, arena, raw, .{
@@ -449,9 +449,9 @@ test "plan/read wire params and result encode and decode enum states" {
     try testing.expectEqual(wire.PlanState.open, p.state);
     try testing.expectEqual(@as(usize, 2), p.steps.len);
     try testing.expectEqual(wire.PlanStepState.done, p.steps[0].state);
-    try testing.expectEqualStrings("yw_1", p.steps[0].worker.?);
+    try testing.expectEqualStrings("yw_1", p.steps[0].subagent.?);
     try testing.expectEqual(wire.PlanStepState.blocked, p.steps[1].state);
-    try testing.expectEqual(@as(?[]const u8, null), p.steps[1].worker);
+    try testing.expectEqual(@as(?[]const u8, null), p.steps[1].subagent);
 
     const params: wire.Params(.@"plan/read") = .{ .root = "/project", .plan = 5 };
     const encoded = try std.json.Stringify.valueAlloc(arena, params, .{
@@ -494,7 +494,7 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     );
     const id_diff = try client.begin_async(.subagent_diff, .@"vcs/diff", .{
         .session = "s_1",
-        .worker = "w_1",
+        .subagent = "w_1",
         .stats_only = true,
     }, .{ .tag = "w_1", .aux = "s_1" });
     const id_cancel = try client.begin_async(
@@ -520,7 +520,7 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     // 2. Peer replies out of order: cancelled + event + diff + sync call + stats.
     var writer = peer.writer(io, &.{});
     try writer.interface.print(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"workers\":[]}}}}\n" ++
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[]}}}}\n" ++
             "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"seq\":1," ++
             "\"session\":\"s_1\",\"type\":\"turn.started\",\"data\":{{\"id\":\"t_1\"}}}}}}\n" ++
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"diff\":\"\"," ++

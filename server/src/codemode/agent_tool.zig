@@ -168,7 +168,7 @@ pub fn deinit(tool: *AgentTool) void {
     tool.spec.deinit(tool.gpa);
 }
 
-/// The `<start_evidence>` section of a worker's start notice for the latest request (its
+/// The `<start_evidence>` section of a subagent's start notice for the latest request (its
 /// brief); `mapped`: the notice holds a <scout_map>. It takes the request's one block, so the
 /// brief's first search gets no second one. "" when there is nothing to say, or when the
 /// `handoff` piece is off: the brief's first search then gets the block.
@@ -212,7 +212,7 @@ fn start_targets(
 }
 
 /// Selects the block from the brief, without putting the notice in the brief itself.
-pub fn worker_evidence(
+pub fn subagent_evidence(
     tool: *AgentTool,
     arena: Allocator,
     brief: []const u8,
@@ -224,7 +224,7 @@ pub fn worker_evidence(
     return tool.start_targets(arena, mapped, stop, targets);
 }
 
-/// A worker's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
+/// A subagent's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
 /// selection read in this checkout, "" for none) and, after one blank line, its
 /// `<start_evidence>` section. The brief alone selects the block. The notice becomes the
 /// latest request with its block shown: when the agent sends it, the brief's first search

@@ -1,4 +1,4 @@
-//! The oracle cycle of a main session: while main is busy, a worker's call to main can wait
+//! The oracle cycle of a main session: while main is busy, a subagent's call to main can wait
 //! too long. Then main asks for an oracle, a session that answers the waiting calls from
 //! main's context. This file holds the pure decisions; the runner reads the rows, asks
 //! `check` and acts on the answer.

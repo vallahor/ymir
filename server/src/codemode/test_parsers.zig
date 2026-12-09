@@ -1478,8 +1478,8 @@ test "test_report odin: a pass with no test count and a cached one say what happ
         .{ "ok   a (2s) Finished 1 test in 2ms.\n", "ok 1 test, 0 leaks" },
         // A child test run's summary comes first in the package log; the package's own is the last.
         .{
-            "ok   worker_host (24s) Finished 1 test in 6.9s. The test was successful. Finished " ++
-                "226 tests in 18.4s. \n",
+            "ok   subagent_host (24s) Finished 1 test in 6.9s. The test was successful. " ++
+                "Finished 226 tests in 18.4s. \n",
             "ok 226 tests, 0 leaks",
         },
     };

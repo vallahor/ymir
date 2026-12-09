@@ -124,7 +124,7 @@ pub const Tools = struct {
         /// A fold dropped calls of the history (codemode drops its kept run). Null: nothing
         /// to do.
         folded: ?*const fn (context: *anyopaque) void = null,
-        /// A new request (a user prompt or a worker's brief) starts: codemode's explore block
+        /// A new request (a user prompt or a subagent's brief) starts: codemode's explore block
         /// follows its first search. Null: nothing to do.
         request: ?*const fn (context: *anyopaque, text: []const u8) void = null,
         /// The path tool's call for a shell command that greps, lists or reads under a

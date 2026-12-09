@@ -1,4 +1,4 @@
-//! Retention pass for stored worker artifacts using the `retention_days` setting.
+//! Retention pass for stored subagent artifacts using the `retention_days` setting.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -42,7 +42,7 @@ pub fn prune_pass(
 
 const testing = std.testing;
 
-test "workers retention: KEEP-A13 changed retention_days setting changes age limit" {
+test "subagents retention: KEEP-A13 changed retention_days setting changes age limit" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -109,7 +109,7 @@ test "workers retention: KEEP-A13 changed retention_days setting changes age lim
     try testing.expectEqual(branch_ledger.PruneReason.age, events[0].reason);
 }
 
-test "workers retention: KEEP-A13 over-limit warning throttled to once per hour" {
+test "subagents retention: KEEP-A13 over-limit warning throttled to once per hour" {
     const start: i64 = 10 * std.time.ms_per_hour;
     try testing.expect(should_warn_over_limit(0, start));
     try testing.expect(!should_warn_over_limit(start, start + 60 * std.time.ms_per_s));

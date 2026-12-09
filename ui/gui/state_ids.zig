@@ -43,6 +43,6 @@ pub const StripKey = struct {
         out.endObjectFieldRaw();
     }
 };
-pub const TabId = union(enum) { worker: SessionId, panel: Id(.tab) };
+pub const TabId = union(enum) { subagent: SessionId, panel: Id(.tab) };
 pub const MicModelId = Id(.mic_model);
 pub const LanguageId = Id(.language);

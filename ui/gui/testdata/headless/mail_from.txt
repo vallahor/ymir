@@ -9,7 +9,7 @@ agent {"type":"agent_settled"}
 wait "yw_1a1a3015b98_3703_1 · Message → me"
 expect-not "=Steer"
 expect "50401: corrigido"
-# a worker's view: main's steer into its running turn, a wake with mail, a wake with none
+# a subagent's view: main's steer into its running turn, a wake with mail, a wake with none
 agent {"type":"agent_start"}
 agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir steer from sup:/s/main.jsonl]\nuse the v2 API"}],"timestamp":1761700000001,"ymirNotice":true}}
 agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir steer from sup:/s/main.jsonl]\nuse the v2 API"}],"timestamp":1761700000001,"ymirNotice":true}}
@@ -23,7 +23,7 @@ agent {"type":"message_start","message":{"role":"user","content":[{"type":"text"
 agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] While you were busy, your oracle answered #9 from yw_4.\nQ: which API?\nA: v2"}],"timestamp":1761700000006,"ymirNotice":true}}
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
-wait "supervisor · Message → me"
+wait "orchestrator · Message → me"
 expect "yw_2 · Reply to #3 → me"
 expect "yw_5 · Message → me"
 expect "ymir · Wake"

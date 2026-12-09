@@ -13,7 +13,7 @@ pub const Role = enum {
     none,
     main,
     orchestrator,
-    worker,
+    subagent,
 };
 
 /// Subagent stage verbs.
@@ -275,7 +275,7 @@ fn hint_result(
     route: RouteContext,
 ) Allocator.Error!?[]const u8 {
     switch (route.role) {
-        .worker, .main => {},
+        .subagent, .main => {},
         .none, .orchestrator => return null,
     }
     const issue = route.result_issue orelse return null;
@@ -382,7 +382,7 @@ fn hint_clone(
 ) Allocator.Error!?[]const u8 {
     switch (route.role) {
         .main, .orchestrator => {},
-        .none, .worker => return null,
+        .none, .subagent => return null,
     }
     if (guide.scout_id.len == 0) return null;
     for (calls) |call| {
@@ -450,7 +450,7 @@ fn hint_status(
 ) Allocator.Error!?[]const u8 {
     switch (route.role) {
         .main, .orchestrator => {},
-        .none, .worker => return null,
+        .none, .subagent => return null,
     }
     var status_count: usize = 0;
     for (calls) |call| {
@@ -475,7 +475,7 @@ fn hint_review(
 ) Allocator.Error!?[]const u8 {
     switch (route.role) {
         .main, .orchestrator => {},
-        .none, .worker => return null,
+        .none, .subagent => return null,
     }
     const ended = route.ended_pass orelse return null;
     if (ended.id.len == 0 or ended.has_review or ended.delivered_inline) return null;

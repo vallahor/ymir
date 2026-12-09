@@ -255,7 +255,7 @@ pub const THEME_VALUES = [_][]const u8{
 };
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.
-pub const REMOVED = [_][]const u8{"workers_budget"};
+pub const REMOVED = [_][]const u8{"subagents_budget"};
 
 /// The settings the server knows, in the order docs/configuration.md lists them. Text enters
 /// as a key name only at the edge (`find`).
@@ -282,7 +282,7 @@ pub const Key = enum(u8) {
     codemode_preferred,
     effort_escalate,
     session_start,
-    worker_start_context,
+    start_subagent_context,
     claim_policy,
     checks,
     gate,
@@ -318,8 +318,8 @@ pub const KeepAwake = enum { when_working, never };
 pub const CROSS_READ_VALUES = [_][]const u8{ "open", "locked" };
 pub const CrossRead = enum { open, locked };
 
-/// What a worker run's folder keeps after the run went: its final report, or all of it.
-pub const WorkerRunFolder = enum { report, all };
+/// What a subagent run's folder keeps after the run went: its final report, or all of it.
+pub const SubagentRunFolder = enum { report, all };
 
 pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
 pub const RETENTION_DEFAULT_DAYS: u32 = 30;
@@ -490,21 +490,22 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
                 "path given), or the project root (the first folder at or above it with a " ++
                 ".git entry).",
         },
-        .worker_start_context = .{
+        .start_subagent_context = .{
             .kind = .any,
             .layers = .initOne(.project),
-            .effect = "Receiver-local files and role-specific signatures in a worker's first notice.",
+            .effect = "Receiver-local files and role-specific signatures in a " ++
+                "subagent's first notice.",
         },
         .claim_policy = .{
             .kind = .any,
             .layers = PROJECT_TOO,
-            .effect = "How workers claim files.",
+            .effect = "How subagents claim files.",
         },
         .checks = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "The project's checks." },
         .gate = .{
             .kind = .any,
             .layers = PROJECT_TOO,
-            .effect = "The gate a worker's result passes before a merge.",
+            .effect = "The gate a subagent's result passes before a merge.",
         },
         .share_policy = .{
             .kind = .any,
@@ -525,11 +526,11 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .choices = &OFF_ON,
             .default = "\"off\"",
             .layers = ALL,
-            .effect = "A risky diff in a worker's report gets an independent review.",
+            .effect = "A risky diff in a subagent's report gets an independent review.",
         },
         .review_model = .{ .kind = .model, .layers = ALL, .effect = "The model of that review; " ++
-            "unset: the next model of the worker's provider after its own in the agent's " ++
-            "model list, else the worker's own model (the notice says so)." },
+            "unset: the next model of the subagent's provider after its own in the agent's " ++
+            "model list, else the subagent's own model (the notice says so)." },
         .review_timeout = .{
             .kind = .positive_integer,
             .default = "15",
@@ -562,7 +563,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .kind = .unsigned_integer,
             .default = std.fmt.comptimePrint("{d}", .{IDLE_ALARM_DEFAULT_MIN}),
             .layers = NO_SESSION,
-            .effect = "Minutes before a worker sends its parent an idle notice; 0 turns it off.",
+            .effect = "Minutes before a subagent sends its parent an idle notice; 0 turns it off.",
         },
         .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per " ++
             "language, merged over the built-in list: an entry with a known id replaces the " ++
@@ -656,7 +657,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "false",
             .layers = ALL,
             .effect = "Append the deterministic handoff packet after the resume note when " ++
-                "resuming a worker run.",
+                "resuming a subagent run.",
         },
         .strategies = .{
             .kind = .strategies,
@@ -767,7 +768,7 @@ test "settings table: lookups and expect texts" {
     try testing.expect(layers_of("x").contains(.session));
     try testing.expect(!layers_of("env").contains(.session));
     try testing.expect(!layers_of("env").contains(.project_shared));
-    try testing.expect(is_removed("workers_budget"));
+    try testing.expect(is_removed("subagents_budget"));
     try testing.expect(is_own_key("x-ymir/start"));
 }
 

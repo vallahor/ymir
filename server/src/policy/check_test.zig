@@ -196,10 +196,10 @@ test "Windows review: PowerShell hard locks precede command approval" {
         try testing.expectEqual(Decision.ask, actual.decision);
     }
     const plain: Call = .{ .tool = "powershell", .args = "{\"command\":\"Write-Output x\"}" };
-    policy.role = .worker;
-    const worker = try check(arena, &policy, plain, .worker, .{}, .{});
-    try testing.expectEqual(Decision.deny, worker.decision);
-    try testing.expectEqual(action.Layer.role, worker.verdict.layer);
+    policy.role = .subagent;
+    const subagent = try check(arena, &policy, plain, .subagent, .{}, .{});
+    try testing.expectEqual(Decision.deny, subagent.decision);
+    try testing.expectEqual(action.Layer.role, subagent.verdict.layer);
 
     var restricted = try Policy.load(testing.allocator, &.{
         "{\"rules\":[{\"deny\":\"file.read private/**\"}]}",
@@ -266,13 +266,13 @@ test "one check: tools become actions, unknown tools are denied" {
     const checker = try check(a, &policy, .{
         .tool = "check",
         .args = "{\"paths\":[\"main.zig\"]}",
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(Decision.allow, checker.decision);
-    // A worker's codemode call passes: each of its nested calls meets this check.
+    // A subagent's codemode call passes: each of its nested calls meets this check.
     const script = try check(a, &policy, .{
         .tool = "codemode",
         .args = "{\"code\":\"tools.write{path=\\\"docs/a.md\\\"}\"}",
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(Decision.allow, script.decision);
     const locked = try check(a, &policy, .{
         .tool = "bash",
@@ -282,7 +282,7 @@ test "one check: tools become actions, unknown tools are denied" {
     try testing.expectEqual(action.Layer.floor, locked.verdict.layer);
 }
 
-test "one check: a consultant's start and consult reach the tool; its worker cancel is checked" {
+test "one check: a consultant's start and consult reach the tool; its subagent cancel is checked" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var policy = try Policy.load(testing.allocator, &.{}, .{
@@ -298,28 +298,28 @@ test "one check: a consultant's start and consult reach the tool; its worker can
         const outcome = try check(a, &policy, .{
             .tool = tool,
             .args = "{\"task\":\"x\",\"question\":\"y\"}",
-        }, .worker, .{}, .{});
+        }, .subagent, .{}, .{});
         try testing.expectEqual(Decision.allow, outcome.decision);
         try testing.expectEqual(0, outcome.actions.len);
     }
     const cancel = try check(a, &policy, .{
         .tool = "subagent_cancel",
         .args = "{\"id\":\"yw_1\"}",
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(1, cancel.actions.len);
     try testing.expectEqual(action.Kind.signal, cancel.actions[0].kind);
-    // A reviewer asks a consultant; it starts no worker.
+    // A reviewer asks a consultant; it starts no subagent.
     policy.role = .reviewer;
     policy.mode = .auto;
     const asked = try check(a, &policy, .{
         .tool = "consult",
         .args = "{\"question\":\"y\"}",
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(Decision.allow, asked.decision);
     const started = try check(a, &policy, .{
         .tool = "subagent",
-        .args = "{\"role\":\"worker\",\"task\":\"x\"}",
-    }, .worker, .{}, .{});
+        .args = "{\"role\":\"subagent\",\"task\":\"x\"}",
+    }, .subagent, .{}, .{});
     try testing.expectEqual(Decision.deny, started.decision);
     try testing.expectEqual(action.Layer.role, started.verdict.layer);
 }
@@ -683,7 +683,7 @@ test "one check: the secrets' names match in any case, with the lower-case form'
     }
 }
 
-test "one check: a worker's ask is a deny that names the asked action and the rule" {
+test "one check: a subagent's ask is a deny that names the asked action and the rule" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var policy = try Policy.load(
@@ -696,14 +696,14 @@ test "one check: a worker's ask is a deny that names the asked action and the ru
     const call: Call = .{ .tool = "bash", .args = "{\"command\":\"npm publish\"}", .id = "c9" };
     const main = try check(a, &policy, call, .main, .{}, .{});
     try testing.expectEqual(Decision.ask, main.decision);
-    const worker = try check(a, &policy, call, .worker, .{}, .{});
-    try testing.expectEqual(Decision.deny, worker.decision);
+    const subagent = try check(a, &policy, call, .subagent, .{}, .{});
+    try testing.expectEqual(Decision.deny, subagent.decision);
     try testing.expectEqualStrings(
         "Blocked: no user to ask; the policy needs approval for exec npm publish " ++
             "(the global policy rule \"ask exec npm publish *\").",
-        worker.text,
+        subagent.text,
     );
-    const row = (try audit_row(call, &worker, 5, "w1", a)).?;
+    const row = (try audit_row(call, &subagent, 5, "w1", a)).?;
     try testing.expectEqual(audit.Decision.deny, row.decision);
     try testing.expectEqual(audit.Answer.deny, row.answer);
     try testing.expectEqualStrings("exec npm publish", row.action);
@@ -1585,9 +1585,9 @@ test "coordination actions: each tool and helper gives the actions of its effect
     const cases = [_]Case{
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus-4\"," ++
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/opus-4\"," ++
                 "\"worktree\":true}",
-            .actions = "spawn worker model=p/opus-4 worktree=yes;",
+            .actions = "spawn subagent model=p/opus-4 worktree=yes;",
         },
         .{
             .tool = "subagent",
@@ -1622,8 +1622,8 @@ test "coordination actions: each tool and helper gives the actions of its effect
         },
         .{
             .tool = "msg",
-            .args = "{\"action\":\"send\",\"to\":\"supervisor\",\"text\":\"x\"}",
-            .actions = "msg supervisor;",
+            .args = "{\"action\":\"send\",\"to\":\"orchestrator\",\"text\":\"x\"}",
+            .actions = "msg orchestrator;",
         },
         .{
             .tool = "msg",
@@ -1663,10 +1663,10 @@ test "coordination actions: each tool and helper gives the actions of its effect
         // The codemode helpers.
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
-            .actions = "spawn worker model=m2 worktree=no;",
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
+            .actions = "spawn subagent model=m2 worktree=no;",
         },
-        .{ .tool = "msg", .args = "{\"text\":\"x\"}", .actions = "msg supervisor;" },
+        .{ .tool = "msg", .args = "{\"text\":\"x\"}", .actions = "msg orchestrator;" },
         .{ .tool = "msg", .args = "{\"reply\":3,\"text\":\"x\"}", .actions = "" },
         .{
             .tool = "subagent_handoff",
@@ -1721,7 +1721,7 @@ test "coordination actions: coord gives the actions of the helper its verb names
         },
         .{
             .id = "yw_live",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -1734,20 +1734,20 @@ test "coordination actions: coord gives the actions of the helper its verb names
     const cases = [_]Case{
         .{
             .args = "{\"verb\":\"start\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
-            .actions = "spawn worker model=m2 worktree=no;",
+            .actions = "spawn subagent model=m2 worktree=no;",
         },
         .{
             .args = "{\"verb\":\"start\",\"task\":\"x\"}",
-            .actions = "spawn worker model=main-model worktree=yes;",
+            .actions = "spawn subagent model=main-model worktree=yes;",
             .runs = &in_tree,
         },
         .{
             .args = "{\"verb\":\"start\",\"task\":\"x\",\"of\":\"yw_a\"}",
             .actions = "spawn reviewer model=main-model worktree=no;" ++
-                "spawn worker model=main-model worktree=no;",
+                "spawn subagent model=main-model worktree=no;",
             .runs = &in_tree,
         },
-        .{ .args = "{\"verb\":\"msg\",\"text\":\"x\"}", .actions = "msg supervisor;" },
+        .{ .args = "{\"verb\":\"msg\",\"text\":\"x\"}", .actions = "msg orchestrator;" },
         .{
             .args = "{\"verb\":\"msg\",\"to\":[\"a\",\"b\"],\"text\":\"x\"}",
             .actions = "msg a;msg b;",
@@ -1831,9 +1831,9 @@ test "coordination actions: a helper call is checked by the helper it is, whatev
         },
         .{
             .tool = "subagent",
-            .args = "{\"action\":\"status\",\"role\":\"worker\"," ++
+            .args = "{\"action\":\"status\",\"role\":\"subagent\"," ++
                 "\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
-            .actions = "spawn worker model=m2 worktree=no;",
+            .actions = "spawn subagent model=m2 worktree=no;",
         },
         .{
             .tool = "msg",
@@ -1873,7 +1873,7 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
     var policy = try Policy.load(
         testing.allocator,
         &.{"{\"rules\":[{\"deny\":\"spawn * model=*opus*\"," ++
-            "\"why\":\"workers run on cheaper models here\"}]}"},
+            "\"why\":\"subagents run on cheaper models here\"}]}"},
         .{ .home = "/h", .workspace = "/p" },
     );
     defer policy.deinit();
@@ -1888,7 +1888,7 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
         },
         .{
             .id = "yw_live",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -1898,17 +1898,17 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
     const fixed: FixedRuns = .{ .model = "p/caller-model", .rows = &rows };
     const runs = fixed.runs();
     const start_args =
-        "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}";
+        "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}";
     const direct = try check(arena, &policy, .{
         .tool = "subagent",
         .args = start_args,
         .runs = runs,
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     const coord = try check(arena, &policy, .{
         .tool = "coord",
         .args = "{\"verb\":\"start\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
         .runs = runs,
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(.deny, direct.decision);
     try testing.expectEqual(.deny, coord.decision);
     try testing.expectEqualStrings(direct.text, coord.text);
@@ -1916,14 +1916,14 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
         .tool = "coord",
         .args = "{\"verb\":\"msg\",\"to\":\"yw_r\",\"text\":\"go on\"}",
         .runs = runs,
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(.deny, resumed.decision);
     try testing.expect(std.mem.find(u8, resumed.text, "spawn * model=*opus*") != null);
     const live = try check(arena, &policy, .{
         .tool = "coord",
         .args = "{\"verb\":\"msg\",\"to\":\"yw_live\",\"text\":\"go on\"}",
         .runs = runs,
-    }, .worker, .{}, .{});
+    }, .subagent, .{}, .{});
     try testing.expectEqual(.allow, live.decision);
 }
 
@@ -1944,7 +1944,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_s",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/claude-sonnet-4",
             .worktree = false,
             .state = .done,
@@ -1952,7 +1952,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_live",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -1960,7 +1960,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_other",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .done,
@@ -1987,7 +1987,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         .{
             .tool = "subagent_handoff",
             .args = "{\"id\":\"yw_none\",\"restart\":true,\"text\":\"go\"}",
-            .spawns = "spawn worker model=p/caller-model worktree=no;",
+            .spawns = "spawn subagent model=p/caller-model worktree=no;",
         },
         // msg{} to an ended child: a msg and the spawn of its resume; to a live child, to a
         // run of another parent, as a call or a reply: no spawn.
@@ -2017,7 +2017,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         .{
             .tool = "subagent_handoff",
             .args = "{\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
-            .spawns = "spawn worker model=p/claude-opus-4 worktree=no;",
+            .spawns = "spawn subagent model=p/claude-opus-4 worktree=no;",
         },
         .{
             .tool = "subagent_handoff",
@@ -2105,7 +2105,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
     try testing.expectEqual(action.Decision.deny, padded_outcome.decision);
 }
 
-test "worker confinement: refuse an unresolved dangling chain" {
+test "subagent confinement: refuse an unresolved dangling chain" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2117,7 +2117,7 @@ test "worker confinement: refuse an unresolved dangling chain" {
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = base });
     defer policy.deinit();
-    policy.role = .worker;
+    policy.role = .subagent;
     for (0..9) |i| {
         const name = try arena.print("link{d}", .{i});
         const target = try arena.print("link{d}", .{i + 1});
@@ -2327,12 +2327,12 @@ test "pw3 b1: unreadable leaf case variant is denied on case-insensitive volume"
     try testing.expectEqualStrings("KEY=1\n", try tmp.dir.readFile(io, "work/secrets.env", &buf));
 }
 
-test "orch-role b2: spawn action derives from decoded role and keeps supervisor deny" {
+test "orch-role b2: spawn action derives from decoded role and keeps orchestrator deny" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const rule_layers = [_]?[]const u8{
-        "{\"rules\":[{\"deny\":\"spawn supervisor *\"}]}",
+        "{\"rules\":[{\"deny\":\"spawn orchestrator *\"}]}",
     };
     var policy = try Policy.load(
         testing.allocator,
@@ -2369,20 +2369,20 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
     );
     try testing.expectEqual(Decision.deny, agent_start.decision);
 
-    // The edge takes only the canonical role names: "supervisor" is no orchestrator.
+    // The edge takes only the canonical role names: an unknown role defaults to subagent.
     const legacy = try actions_of(
         arena,
         &policy,
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"supervisor\",\"task\":\"x\"}",
+            .args = "{\"role\":\"bogus\",\"task\":\"x\"}",
             .runs = fixed.runs(),
         },
         .{},
     );
     try testing.expect(legacy.refusal == null);
     try testing.expectEqual(@as(usize, 1), legacy.actions.len);
-    try testing.expect(std.mem.startsWith(u8, legacy.actions[0].target, "worker "));
+    try testing.expect(std.mem.startsWith(u8, legacy.actions[0].target, "subagent "));
 
     const res_orch = try check(
         arena,
@@ -2416,12 +2416,12 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
     );
 }
 
-test "orch-role b2: a deny spawn worker rule still refuses every start main named worker" {
+test "orch-role b2: a deny spawn subagent rule still refuses every start main named subagent" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const rule_layers = [_]?[]const u8{
-        "{\"rules\":[{\"deny\":\"spawn worker *\"}]}",
+        "{\"rules\":[{\"deny\":\"spawn subagent *\"}]}",
     };
     var policy = try Policy.load(
         testing.allocator,
@@ -2442,16 +2442,20 @@ test "orch-role b2: a deny spawn worker rule still refuses every start main name
     const fixed: FixedRuns = .{ .model = "main-model", .rows = &rows };
     const cases = [_]struct { tool: []const u8, args: []const u8 }{
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
+            .tool = "subagent",
+            .args = "{\"action\":\"start\",\"task\":\"x\"," ++
+                "\"metadata\":{\"role\":\"orchestrator\"}}",
         },
         .{
-            .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"supervisor\"}",
+            .tool = "subagent",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"orchestrator\"}",
         },
-        .{ .tool = "worker", .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}" },
-        .{ .tool = "worker", .args = "{\"action\":\"start\",\"task\":\"x\",\"of\":\"yw_o\"}" },
-        .{ .tool = "worker", .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}" },
+        .{
+            .tool = "subagent",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}",
+        },
+        .{ .tool = "subagent", .args = "{\"action\":\"start\",\"task\":\"x\",\"of\":\"yw_o\"}" },
+        .{ .tool = "subagent", .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}" },
     };
     for (cases) |c| {
         const outcome = try check(
@@ -2481,23 +2485,23 @@ test "orch-role b3: native subagent tools pass through policy gate" {
     defer policy.deinit();
     const fixed: FixedRuns = .{ .model = "main-model", .worktree = true };
 
-    const worker_out = try check(
+    const subagent_out = try check(
         arena,
         &policy,
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\"}",
+            .args = "{\"role\":\"subagent\",\"task\":\"x\"}",
             .runs = fixed.runs(),
         },
         .main,
         .{},
         .{},
     );
-    try testing.expectEqual(Decision.allow, worker_out.decision);
-    try testing.expectEqual(@as(usize, 1), worker_out.actions.len);
+    try testing.expectEqual(Decision.allow, subagent_out.decision);
+    try testing.expectEqual(@as(usize, 1), subagent_out.actions.len);
     try testing.expectEqualStrings(
-        "worker model=main-model worktree=yes",
-        worker_out.actions[0].target,
+        "subagent model=main-model worktree=yes",
+        subagent_out.actions[0].target,
     );
 
     const rev_out = try check(

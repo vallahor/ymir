@@ -187,11 +187,11 @@ pub fn record_in_project(
         rebase_to_project_root(alloc, io, project_root, path);
     var refusal: store.Refusal = .{};
     var db = store.open(.project, db_path_z, .read_write, &refusal) catch |err| {
-        std.log.warn("workers: created_paths open for {s} failed: {t}", .{ run_id, err });
+        std.log.warn("subagents: created_paths open for {s} failed: {t}", .{ run_id, err });
         return;
     };
     defer db.close();
     record(db, run_id, kind, record_path, now_ms) catch |err| {
-        std.log.warn("workers: created_paths record {t} for {s}: {t}", .{ kind, run_id, err });
+        std.log.warn("subagents: created_paths record {t} for {s}: {t}", .{ kind, run_id, err });
     };
 }

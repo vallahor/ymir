@@ -305,7 +305,7 @@ fn renew_internal(
     codex.mutex.lockUncancelable(io);
     defer codex.mutex.unlock(io);
 
-    // Workers that meet the same login wait here; the first one's renewal answers them.
+    // Subagents that meet the same login wait here; the first one's renewal answers them.
     if (codex.renew_at_ms.load(.acquire) != seen) {
         if (!codex.renew_ok) return .{ .failure = .expired };
         return codex.read(scratch);

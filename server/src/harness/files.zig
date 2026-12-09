@@ -3015,13 +3015,13 @@ const GREP_MAP_AT: u32 = 40;
 const GREP_MAP_ALTS: u32 = 3;
 /// Hit texts a map shows per file.
 const GREP_MAP_FIRST: u32 = 3;
-/// Minimum candidate files before native fallback grep splits work across worker threads.
+/// Minimum candidate files before native fallback grep splits work across pool threads.
 const NATIVE_GREP_PARALLEL_MIN: usize = 64;
-/// Upper bound on worker threads for parallel native fallback grep.
-const NATIVE_GREP_WORKERS_MAX: usize = 8;
+/// Upper bound on pool threads for parallel native fallback grep.
+const NATIVE_GREP_THREADS_MAX: usize = 8;
 /// Candidate files claimed per atomic work-stealing batch in parallel native fallback grep.
 const NATIVE_GREP_BATCH_SIZE: usize = 4;
-/// Scratch arena capacity retained per worker across non-matching files.
+/// Scratch arena capacity retained per thread across non-matching files.
 const NATIVE_GREP_SCRATCH_RETAIN_MAX: usize = 512 * 1024;
 
 /// Oracle line-by-line scanner: splits `bytes` into up to `LINES_MAX` lines and records the
@@ -3106,7 +3106,7 @@ const NativeScanSlot = struct {
 
 const NativeStopKind = enum(u8) { none, canceled, timeout };
 
-const NativeScanWorker = struct {
+const NativeScanThread = struct {
     shared: *NativeScanShared,
     kept: std.heap.ArenaAllocator,
 };
@@ -3143,8 +3143,8 @@ const NativeScanShared = struct {
             shared.stop_kind.load(.acquire) != @backingInt(NativeStopKind.none);
     }
 
-    fn run(worker: *NativeScanWorker) void {
-        const shared = worker.shared;
+    fn run(slot: *NativeScanThread) void {
+        const shared = slot.shared;
         var parent: SearchParent = .{};
         defer parent.close(shared.context.io);
 
@@ -3160,7 +3160,7 @@ const NativeScanShared = struct {
         };
         if (local_matcher.literal == null and !local_matcher.disabled) {
             local_matcher.machine = pike.Machine.init(
-                worker.kept.allocator(),
+                slot.kept.allocator(),
                 &local_matcher.program,
                 REGEX_BYTES_MAX,
             ) catch {
@@ -3218,7 +3218,7 @@ const NativeScanShared = struct {
                     else => |cause| {
                         if (shared.context.library_root != null or
                             is_link(shared.context.io, file_full)) continue;
-                        const kept_full = worker.kept.allocator().dupe(u8, file_full) catch {
+                        const kept_full = slot.kept.allocator().dupe(u8, file_full) catch {
                             shared.oom.store(true, .release);
                             return;
                         };
@@ -3242,7 +3242,7 @@ const NativeScanShared = struct {
                     };
                 } else {
                     scan_lines_matcher(
-                        worker.kept.allocator(),
+                        slot.kept.allocator(),
                         scratch,
                         data,
                         &local_matcher,
@@ -3255,7 +3255,7 @@ const NativeScanShared = struct {
                 }
                 if (matches.items.len == 0) continue;
 
-                const kept = worker.kept.allocator();
+                const kept = slot.kept.allocator();
                 const kept_full = kept.dupe(u8, file_full) catch {
                     shared.oom.store(true, .release);
                     return;
@@ -4457,12 +4457,12 @@ pub fn grep(
     }
 
     const cpu_count: usize = std.Thread.getCpuCount() catch 4;
-    const worker_count: usize = if (parallel_candidates.items.len >= NATIVE_GREP_PARALLEL_MIN)
-        @min(@min(cpu_count, NATIVE_GREP_WORKERS_MAX), parallel_candidates.items.len / 16)
+    const thread_count: usize = if (parallel_candidates.items.len >= NATIVE_GREP_PARALLEL_MIN)
+        @min(@min(cpu_count, NATIVE_GREP_THREADS_MAX), parallel_candidates.items.len / 16)
     else
         1;
 
-    if (worker_count > 1) {
+    if (thread_count > 1) {
         const candidates = parallel_candidates.items;
         const slots = try arena.alloc(NativeScanSlot, candidates.len);
         @memset(slots, .{});
@@ -4478,25 +4478,29 @@ pub fn grep(
             .slots = slots,
         };
 
-        var workers: [NATIVE_GREP_WORKERS_MAX]NativeScanWorker = undefined;
-        for (0..worker_count) |w| {
-            workers[w] = .{
+        var pool_threads: [NATIVE_GREP_THREADS_MAX]NativeScanThread = undefined;
+        for (0..thread_count) |w| {
+            pool_threads[w] = .{
                 .shared = &shared,
                 .kept = .init(arena),
             };
         }
-        defer for (0..worker_count) |w| workers[w].kept.deinit();
+        defer for (0..thread_count) |w| pool_threads[w].kept.deinit();
 
-        var threads: [NATIVE_GREP_WORKERS_MAX]?std.Thread = @splat(null);
-        for (1..worker_count) |w| {
-            threads[w] = std.Thread.spawn(.{}, NativeScanShared.run, .{&workers[w]}) catch null;
+        var threads: [NATIVE_GREP_THREADS_MAX]?std.Thread = @splat(null);
+        for (1..thread_count) |w| {
+            threads[w] = std.Thread.spawn(
+                .{},
+                NativeScanShared.run,
+                .{&pool_threads[w]},
+            ) catch null;
         }
-        defer for (1..worker_count) |w| {
+        defer for (1..thread_count) |w| {
             if (threads[w]) |thread| thread.join();
         };
 
-        NativeScanShared.run(&workers[0]);
-        for (1..worker_count) |w| {
+        NativeScanShared.run(&pool_threads[0]);
+        for (1..thread_count) |w| {
             if (threads[w]) |thread| {
                 thread.join();
                 threads[w] = null;

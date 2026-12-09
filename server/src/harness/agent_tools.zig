@@ -23,13 +23,13 @@ fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
     return catalog.lane_of(kind);
 }
 
-/// A call of a name the harness does not know: Ymir's own tools (msg, plan, worker...) run
+/// A call of a name the harness does not know: Ymir's own tools (msg, plan, subagent...) run
 /// only inside codemode, so the text names that way.
 fn unknown_tool(arena: std.mem.Allocator, name: []const u8) tools_module.Result {
     const prefix = "mcp__ymir__";
     const shown = if (std.mem.startsWith(u8, name, prefix)) name[prefix.len..] else name;
     const text = arena.print(
-        "no tool \"{s}\"; Ymir tools (msg, plan, worker...) run inside codemode as " ++
+        "no tool \"{s}\"; Ymir tools (msg, plan, subagent...) run inside codemode as " ++
             "tools.NAME{{...}}",
         .{shown},
     ) catch return .{ .text = "no such tool", .is_error = true };

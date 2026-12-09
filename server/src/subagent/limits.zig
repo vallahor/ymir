@@ -240,7 +240,7 @@ pub fn trees_step(
 
 const testing = std.testing;
 
-test "workers limits: settings limits read back clamped; missing or bad rows give the defaults" {
+test "subagents limits: settings limits read back clamped; missing or bad rows give the defaults" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -268,7 +268,7 @@ const Plans = struct {
     }
 };
 
-test "workers limits: a tree limit goes when its tree ends, when unused, or when its plan ends" {
+test "subagents limits: a tree limit goes when its tree ends, when unused, or when its plan ends" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -301,7 +301,7 @@ test "workers limits: a tree limit goes when its tree ends, when unused, or when
     try testing.expectEqual(@as(usize, 0), (try trees_read(t.db, a)).len);
 }
 
-test "workers limits: tree_root and tree_limit resolve session and nested runs" {
+test "subagents limits: tree_root and tree_limit resolve session and nested runs" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -325,7 +325,7 @@ test "workers limits: tree_root and tree_limit resolve session and nested runs" 
     try testing.expectEqual(@as(u32, 6), try tree_limit(t.db, a, "yw_child"));
 }
 
-test "workers limits: the persisted limit round trip (Debug timing)" {
+test "subagents limits: the persisted limit round trip (Debug timing)" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

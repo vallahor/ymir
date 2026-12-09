@@ -672,7 +672,7 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             };
             if (st) |status| {
                 if (status.state.live()) {
-                    return rt.trigger_suspend(ev, .worker, id, 0);
+                    return rt.trigger_suspend(ev, .subagent, id, 0);
                 }
                 try statuses.append(ev.arena, status);
             } else {

@@ -51,7 +51,7 @@ pub const ItemKind = enum {
     mail,
     compaction,
     reference,
-    worker,
+    subagent,
     @"x-ymir/custom",
 };
 pub const EventType = enum {
@@ -441,7 +441,7 @@ pub const Snapshot = struct {
     queue: []const QueueEntry = &.{},
     requests: []const Request = &.{},
     history_cursor: ?[]const u8 = null,
-    workers: []const SubagentInfo = &.{},
+    subagents: []const SubagentInfo = &.{},
     settings: []const SettingValue = &.{},
     stats: ?SessionStats = null,
 };
@@ -1124,8 +1124,8 @@ pub const VcsDiffParams = struct {
     session: []const u8,
     path: ?[]const u8 = null,
     against: ?[]const u8 = null,
-    /// Optional worker run id: diff that worker's worktree against its base (or `against`).
-    worker: ?[]const u8 = null,
+    /// Optional subagent run id: diff that subagent's worktree against its base (or `against`).
+    subagent: ?[]const u8 = null,
     /// Return only per-file line counts without patch bodies or syntax highlights.
     stats_only: bool = false,
 };
@@ -1160,8 +1160,8 @@ pub const LineRange = struct {
 
 pub const FsReadParams = struct {
     session: []const u8,
-    /// Optional worker run id: read relative to that worker's worktree.
-    worker: ?[]const u8 = null,
+    /// Optional subagent run id: read relative to that subagent's worktree.
+    subagent: ?[]const u8 = null,
     path: []const u8,
     range: ?struct { offset: i64, length: i64 } = null,
     line_range: ?LineRange = null,
@@ -1231,7 +1231,7 @@ pub const SubagentsStartParams = struct {
     model: ?[]const u8 = null,
 };
 
-/// `subagents/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
+/// `subagents/set_model`: the user's pick for a subagent; at least one of `model` and `thinking`.
 pub const SubagentsSetModelParams = struct {
     session: []const u8,
     /// `provider/id`.
@@ -1272,8 +1272,8 @@ pub const XDirtyWorktree = struct {
 };
 
 pub const XHostSummaryResult = struct {
-    active_workers: []const SubagentInfo = &.{},
-    cleanup_workers: []const SubagentInfo = &.{},
+    active_subagents: []const SubagentInfo = &.{},
+    cleanup_subagents: []const SubagentInfo = &.{},
     dirty_worktrees: []const XDirtyWorktree = &.{},
     caches: []const XCacheSummary = &.{},
     reclaimable_bytes: i64 = 0,
@@ -1300,7 +1300,7 @@ pub const XSubagentCleanupParams = struct {
     root: ?[]const u8 = null,
 };
 
-/// Settings > Workers: runs at once over every tree and in one main session's tree.
+/// Settings > Subagents: runs at once over every tree and in one main session's tree.
 /// `missing`: write only where a project has no limits yet.
 pub const XSubagentLimitsParams = struct {
     global: u32,
@@ -1422,7 +1422,8 @@ pub const UsageWindow = enum {
 };
 
 /// The key of the breakdown rows of a usage summary.
-pub const UsageGroupBy = enum { model, day, project, session, provider };
+pub const UsageGroupBy = enum { model, day, hour, project, session, provider };
+pub const UsageResolution = enum { day, hour };
 
 /// The params of `x-ymir/usage.summary`. `session` routes the call to a live runner.
 pub const XUsageSummaryParams = struct {
@@ -1433,6 +1434,7 @@ pub const XUsageSummaryParams = struct {
     include_subagents: bool = true,
     window: UsageWindow = .d30,
     provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
     group_by: UsageGroupBy = .model,
     include_summaries: bool = true,
     tz_offset_min: i32 = 0,
@@ -1479,6 +1481,16 @@ pub const XUsageDailyPoint = struct {
     records: u64 = 0,
 };
 
+/// One provider on one local hour (`YYYY-MM-DDTHH:00`).
+pub const XUsageHourlyPoint = struct {
+    hour_iso: []const u8 = "",
+    provider: []const u8 = "",
+    total_tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    cache_savings_usd: f64 = 0,
+    records: u64 = 0,
+};
+
 pub const XUsageBreakdownRow = struct {
     key: []const u8 = "",
     label: []const u8 = "",
@@ -1513,7 +1525,9 @@ pub const XUsageLimit = struct {
 pub const XUsageSummaryResult = struct {
     totals: XUsageTokenTotals = .{},
     cost: XUsageCostTotals = .{},
+    resolution: UsageResolution = .day,
     daily: []const XUsageDailyPoint = &.{},
+    hourly: []const XUsageHourlyPoint = &.{},
     rows: []const XUsageBreakdownRow = &.{},
     providers: []const []const u8 = &.{},
     unlisted_models: []const []const u8 = &.{},
@@ -1800,7 +1814,7 @@ pub const SettingsUpdatedData = struct {
     stored: bool = false,
 };
 
-/// `subagent.updated`: a worker session of this session and its run state.
+/// `subagent.updated`: a subagent session of this session and its run state.
 pub const MailEntry = struct {
     id: []const u8 = "",
     from: []const u8 = "",
@@ -1826,7 +1840,7 @@ pub const SubagentPlanSummary = struct {
     steps_done: i64 = 0,
 };
 
-/// Thinking/effort level of a worker run on the wire.
+/// Thinking/effort level of a subagent run on the wire.
 pub const SubagentEffort = enum { adaptive, off, low, medium, high, xhigh };
 
 /// The workflow progress of a workflow run on `SubagentInfo.workflow`.
@@ -1838,8 +1852,8 @@ pub const SubagentWorkflow = struct {
     reason: []const u8 = "",
 };
 
-/// One worker of `subagents/list`, `subagent.updated`, or a snapshot: its own session (the run id)
-/// and its run state plus optional S8 worker metadata, hierarchy, diff counts, timing and plan.
+/// One subagent of `subagents/list`, `subagent.updated`, or a snapshot: its session (the run id)
+/// and its run state plus optional S8 subagent metadata, hierarchy, diff counts, timing and plan.
 pub const SubagentInfo = struct {
     session: []const u8,
     state: []const u8,
@@ -1880,9 +1894,9 @@ pub const SubagentInfo = struct {
     context_tokens: i64 = 0,
 };
 
-/// `subagents/list`: the workers whose tree has the session at its root. An empty list is left out.
+/// `subagents/list`: subagents whose tree has the session at its root. An empty list is left out.
 pub const SubagentsListResult = struct {
-    workers: []const SubagentInfo = &.{},
+    subagents: []const SubagentInfo = &.{},
 };
 
 /// Closed set of plan lifecycle states returned by `plan/read`.
@@ -1903,7 +1917,7 @@ pub const PlanStep = struct {
     step: i64,
     title: []const u8,
     state: PlanStepState = .todo,
-    worker: ?[]const u8 = null,
+    subagent: ?[]const u8 = null,
 };
 
 /// One plan returned by `plan/read`.
@@ -2272,7 +2286,7 @@ test "wire: SubagentInfo decodes minimal legacy snapshots and full S8 records" {
     const full_json =
         \\{"session":"yw_full","state":"running","plan":4,"step":2,"model":"anthropic/claude-opus-5-5",
         \\"usage":{"input":12000,"output":1100,"cost":0.42},"name":"lane-a","task":"Fix sidebar",
-        \\"agent":"reviewer","role":"supervisor","phase":"active","reason":"waiting_lock",
+        \\"agent":"reviewer","role":"orchestrator","phase":"active","reason":"waiting_lock",
         \\"activity":"thinking","needs_you":true,"paused":false,"held_by":"session",
         \\"held_reason":"session_limit","diff_add":120,"diff_del":14,"diff_files":3,"diff_ready":true,
         \\"parent_id":"yw_parent","of":"yw_target","depth":2,"started_ms":1700000000000,
@@ -2287,7 +2301,7 @@ test "wire: SubagentInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqualStrings("anthropic/claude-opus-5-5", full.model);
     try testing.expectEqualStrings("lane-a", full.name);
     try testing.expectEqualStrings("reviewer", full.agent);
-    try testing.expectEqualStrings("supervisor", full.role);
+    try testing.expectEqualStrings("orchestrator", full.role);
     try testing.expectEqualStrings("waiting_lock", full.reason);
     try testing.expectEqualStrings("thinking", full.activity);
     try testing.expect(full.needs_you);

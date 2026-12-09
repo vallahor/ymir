@@ -21,8 +21,8 @@ test "tool row: exit code and label" {
     const delegate = tool_row.tool_label("mcp__agent__delegate_task", &buffer);
     try expectEqualStrings("Delegate task", delegate);
     try expectEqualStrings("Lsp diagnostics", tool_row.tool_label("lsp_diagnostics", &buffer));
-    try expectEqualStrings("Subagent", tool_row.tool_label("ymir_worker", &buffer));
-    try expectEqualStrings("Subagent", tool_row.tool_label("worker", &buffer));
+    try expectEqualStrings("Subagent", tool_row.tool_label("ymir_subagent", &buffer));
+    try expectEqualStrings("Subagent", tool_row.tool_label("subagent", &buffer));
     try expectEqualStrings("Subagent", tool_row.tool_label("ymir_subagent", &buffer));
     try expectEqualStrings("Subagent", tool_row.tool_label("subagent", &buffer));
     try expectEqual(.bot, tool_row.tool_icon("acp_delegate_wait"));
@@ -74,8 +74,8 @@ test "tool row: the last output line" {
     try expectEqualStrings("100%", tool_row.strip_ansi_line("50%\r100%", &buf));
 }
 
-// reference: src/gui/app_tools.odin:359-451 (tool_verb, worker_name, tool_worker_link)
-test "tool row: server tool_verb, delegate refs, worker names and links" {
+// reference: src/gui/app_tools.odin:359-451 (tool_verb, subagent_name, tool_subagent_link)
+test "tool row: server tool_verb, delegate refs, subagent names and links" {
     var buf: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
     try expectEqualStrings(
         "Asked",
@@ -103,18 +103,18 @@ test "tool row: server tool_verb, delegate refs, worker names and links" {
     var name_buf: [64]u8 = undefined;
     try expectEqualStrings(
         "lexer: Run tests",
-        tool_row.worker_name("lexer", "Run tests", &name_buf),
+        tool_row.subagent_name("lexer", "Run tests", &name_buf),
     );
-    try expectEqualStrings("Run tests", tool_row.worker_name("", "Run tests", &name_buf));
+    try expectEqualStrings("Run tests", tool_row.subagent_name("", "Run tests", &name_buf));
     try expectEqualStrings(
         "lexer",
-        tool_row.worker_link_name("msg", "run_1", "lexer · check logs"),
+        tool_row.subagent_link_name("msg", "run_1", "lexer · check logs"),
     );
     try expectEqualStrings(
         "",
-        tool_row.worker_link_name("acp_delegate", "run_1", "lexer · check logs"),
+        tool_row.subagent_link_name("acp_delegate", "run_1", "lexer · check logs"),
     );
-    try expectEqualStrings("", tool_row.worker_link_name("msg", "", "lexer · check logs"));
+    try expectEqualStrings("", tool_row.subagent_link_name("msg", "", "lexer · check logs"));
 }
 
 // reference: src/gui/app_tools.odin:603-633 (tool_clock, tool_silent, quiet_since_start)

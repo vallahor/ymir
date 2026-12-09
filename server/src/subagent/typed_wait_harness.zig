@@ -1,5 +1,5 @@
 //! Suspend and resume an admitted long harness wait (`wait_for`, `bash` job, or another
-//! long harness wait) when high-priority mail interrupts the worker, without replaying the
+//! long harness wait) when high-priority mail interrupts the subagent, without replaying the
 //! admitted command.
 //!
 //! Uses the approved typed wait result fields (`woke`, `matched`, `status`, `events`,
@@ -102,7 +102,7 @@ pub const Step = union(enum) {
     },
 };
 
-/// Checks the worker's inbox while an admitted harness wait is active.
+/// Checks the subagent's inbox while an admitted harness wait is active.
 /// Plain non-urgent messages from unrelated senders do not interrupt the wait.
 /// High-priority mail (`urgent`, `call`, or matching `child_end`) suspends the wait cleanly
 /// without cancelling or replaying the admitted handle, returning the approved typed result.
@@ -153,7 +153,7 @@ pub fn poll_interrupt(
     return .still_waiting;
 }
 
-/// Resumes a previously suspended admitted harness wait after the worker handles the
+/// Resumes a previously suspended admitted harness wait after the subagent handles the
 /// interrupting mail. Never replays the original command (`replay == false`).
 pub fn resume_admitted(
     arena: Allocator,
@@ -214,8 +214,14 @@ test "typed_wait_harness: urgent and call mail suspend admitted wait_for/bash wi
     ), .read_write, &refusal);
     defer db.close();
 
-    const worker_id = "yw_harness_wait";
-    try db_module.run_put(db, arena, &.{ .id = worker_id, .task = "long wait" }, worker_id, null);
+    const subagent_id = "yw_harness_wait";
+    try db_module.run_put(
+        db,
+        arena,
+        &.{ .id = subagent_id, .task = "long wait" },
+        subagent_id,
+        null,
+    );
 
     var wait: AdmittedWait = .{
         .kind = .wait_for,
@@ -228,12 +234,12 @@ test "typed_wait_harness: urgent and call mail suspend admitted wait_for/bash wi
     // 1. Plain non-urgent mail does not interrupt an admitted harness wait.
     _ = try db_module.mail_send(db, .{
         .event_kind = .message,
-        .recipient = worker_id,
+        .recipient = subagent_id,
         .sender = "yw_other",
         .text = "routine status note",
         .urgent = false,
     }, 1_500);
-    const plain = try poll_interrupt(db, arena, worker_id, &wait, 2_000, &fp);
+    const plain = try poll_interrupt(db, arena, subagent_id, &wait, 2_000, &fp);
     try testing.expect(plain == .still_waiting);
     try testing.expectEqual(State.active, wait.state);
 
@@ -241,12 +247,12 @@ test "typed_wait_harness: urgent and call mail suspend admitted wait_for/bash wi
     const urgent_id = try db_module.mail_send(db, .{
         .event_kind = .urgent,
         .priority = .interrupt,
-        .recipient = worker_id,
+        .recipient = subagent_id,
         .sender = "sup:s1",
         .text = "change direction",
         .urgent = true,
     }, 3_000);
-    const suspended = try poll_interrupt(db, arena, worker_id, &wait, 3_500, &fp);
+    const suspended = try poll_interrupt(db, arena, subagent_id, &wait, 3_500, &fp);
     try testing.expect(suspended == .suspended);
     const s = suspended.suspended;
     try testing.expect(s.result.woke);
@@ -288,12 +294,12 @@ test "typed_wait_harness: urgent and call mail suspend admitted wait_for/bash wi
     const call_id = try db_module.mail_send(db, .{
         .event_kind = .call,
         .priority = .interrupt,
-        .recipient = worker_id,
+        .recipient = subagent_id,
         .sender = "yw_child",
         .text = "blocking question",
         .call = true,
     }, 6_000);
-    const bash_susp = try poll_interrupt(db, arena, worker_id, &bash_wait, 6_500, &fp);
+    const bash_susp = try poll_interrupt(db, arena, subagent_id, &bash_wait, 6_500, &fp);
     try testing.expect(bash_susp == .suspended);
     try testing.expectEqual(db_module.MailKind.call, bash_susp.suspended.result.events[0].kind);
     try testing.expectEqual(call_id, bash_wait.delivery_call_id);

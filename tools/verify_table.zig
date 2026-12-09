@@ -42,7 +42,7 @@ const Area = struct {
 const AREAS = [_]Area{
     .{ .name = "server codemode", .folder = "server/src/codemode", .contracts = SERVER_TEXT },
     .{ .name = "harness", .folder = "server/src/harness", .contracts = SERVER_TEXT },
-    .{ .name = "workers", .folder = "server/src/subagent", .contracts = SERVER_TEXT },
+    .{ .name = "subagents", .folder = "server/src/subagent", .contracts = SERVER_TEXT },
     .{ .name = "runner text", .folder = "server/src/runner", .contracts = SERVER_TEXT },
     .{ .name = "policy", .folder = "server/src/policy" },
     .{ .name = "sandbox", .folder = "server/src/sandbox" },
@@ -1038,10 +1038,10 @@ test "verify table: DET-1 schema field list and changed text literal add cross-f
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
+    const subagents_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
     const runner_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, workers_dir);
+    try cwd.createDirPath(io, subagents_dir);
     try cwd.createDirPath(io, runner_dir);
 
     const git_cmds = [_][]const []const u8{
@@ -1053,12 +1053,12 @@ test "verify table: DET-1 schema field list and changed text literal add cross-f
         gpa.free(try text_detect.run_git_in(gpa, io, repo, cmd, 4096));
     }
 
-    const tools_path = try std.fs.path.join(arena, &.{ workers_dir, "tools.zig" });
+    const tools_path = try std.fs.path.join(arena, &.{ subagents_dir, "tools.zig" });
     const runner_path = try std.fs.path.join(arena, &.{ runner_dir, "process.zig" });
     try cwd.writeFile(io, .{
         .sub_path = tools_path,
         .data =
-        \\const WORKER_SCHEMA =
+        \\const SUBAGENT_SCHEMA =
         \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
         \\    "\"agent\":{\"type\":\"string\"}," ++
         \\    "\"discard\":{\"type\":\"boolean\"}," ++
@@ -1071,7 +1071,7 @@ test "verify table: DET-1 schema field list and changed text literal add cross-f
         .sub_path = runner_path,
         .data =
         \\const std = @import("std");
-        \\test "runner process: native worker reports field errors" {
+        \\test "runner process: native subagent reports field errors" {
         \\    const fields = "fields: action, agent, discard, task";
         \\    try std.testing.expect(fields.len > 0);
         \\}
@@ -1085,11 +1085,11 @@ test "verify table: DET-1 schema field list and changed text literal add cross-f
     gpa.free(try text_detect.run_git_in(gpa, io, repo, &.{ "git", "add", "." }, 4096));
     gpa.free(try text_detect.run_git_in(gpa, io, repo, &.{ "git", "commit", "-m", "base" }, 4096));
 
-    // DET-1 style change: add `base` field to WORKER_SCHEMA and change ERR_TEXT.
+    // DET-1 style change: add `base` field to SUBAGENT_SCHEMA and change ERR_TEXT.
     try cwd.writeFile(io, .{
         .sub_path = tools_path,
         .data =
-        \\const WORKER_SCHEMA =
+        \\const SUBAGENT_SCHEMA =
         \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
         \\    "\"agent\":{\"type\":\"string\"}," ++
         \\    "\"base\":{\"type\":\"string\"}," ++
@@ -1112,7 +1112,7 @@ test "verify table: DET-1 schema field list and changed text literal add cross-f
     var saw_text = false;
     for (extras) |extra| {
         if (std.mem.eql(u8, extra.filter, "runner process") and
-            std.mem.eql(u8, extra.reason, "prints the field list of WORKER_SCHEMA"))
+            std.mem.eql(u8, extra.reason, "prints the field list of SUBAGENT_SCHEMA"))
         {
             saw_schema = true;
         }
@@ -1145,15 +1145,15 @@ test "verify table: --json includes extra_filters and merges them into filters" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const areas = [_]JsonArea{.{
-        .name = "workers",
+        .name = "subagents",
         .folder = "server/src/subagent",
         .tests = 2,
-        .filters = &.{"workers"},
+        .filters = &.{"subagents"},
         .contracts = &.{},
     }};
     const extras = [_]text_detect.ExtraFilter{.{
         .filter = "runner process",
-        .reason = "prints the field list of WORKER_SCHEMA",
+        .reason = "prints the field list of SUBAGENT_SCHEMA",
     }};
     var out_buf: Io.Writer.Allocating = .init(arena);
     const clean_review: ReviewSummary = .{ .required = false, .reasons = &.{} };
@@ -1172,7 +1172,7 @@ test "verify table: --json includes extra_filters and merges them into filters" 
     try std.testing.expectEqualStrings("runner process", parsed.filters[1]);
     try std.testing.expectEqual(@as(usize, 1), parsed.extra_filters.len);
     try std.testing.expectEqualStrings(
-        "prints the field list of WORKER_SCHEMA",
+        "prints the field list of SUBAGENT_SCHEMA",
         parsed.extra_filters[0].reason,
     );
     try std.testing.expectEqual(@as(usize, 1), parsed.steps.len);

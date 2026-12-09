@@ -24,7 +24,7 @@ pub const Action = enum(u8) {
     export_session,
     rebuild_reload,
     close_session,
-    dismiss_workers,
+    dismiss_subagents,
     hide_session,
     trash_session,
     end_session,
@@ -34,7 +34,7 @@ pub const Action = enum(u8) {
     toggle_pin_project,
     hide_project,
     show_hidden_sessions,
-    worker_cleanup,
+    subagent_cleanup,
     copy_selection,
     toggle_image_inline,
     open_image_panel,
@@ -78,7 +78,7 @@ pub const Action = enum(u8) {
                 "folded, subagents",
             .rebuild_reload => "Build ymir again and reload it (sessions stay open)",
             .close_session => "End this session's agent (its file stays in the list)",
-            .dismiss_workers => "Remove this session's subagents from the sidebar and close " ++
+            .dismiss_subagents => "Remove this session's subagents from the sidebar and close " ++
                 "their tabs",
             .hide_session => "Never list this session (its project's menu shows hidden ones " ++
                 "again)",
@@ -91,7 +91,8 @@ pub const Action = enum(u8) {
             .toggle_pin_project => "Keep this project at the top of the sidebar",
             .hide_project => "Remove this project from the sidebar (⌘O adds it back)",
             .show_hidden_sessions => "List this project's hidden sessions again",
-            .worker_cleanup => "Subagents of this project whose cleanup waits for you: keep or " ++
+            .subagent_cleanup => "Subagents of this project whose cleanup waits for you: " ++
+                "keep or " ++
                 "retry them all",
             .field_attach => "Pick images or files to send with the prompt",
             .field_mention => "Mention a file of the project (type @ and a name)",
@@ -113,7 +114,7 @@ pub const Action = enum(u8) {
             .rename_session => "session_rename",
             .mark_unread => "session_mark_unread",
             .copy_session_id => "session_copy_id",
-            .dismiss_workers => "session_dismiss_workers",
+            .dismiss_subagents => "session_dismiss_subagents",
             .reveal_finder => "session_reveal_finder",
             .toggle_pin_session => "session_pin",
             .hide_session => "session_hide",
@@ -123,7 +124,7 @@ pub const Action = enum(u8) {
             .toggle_pin_project => "project_pin",
             .hide_project => "project_hide",
             .show_hidden_sessions => "project_show_hidden",
-            .worker_cleanup => "project_worker_cleanup",
+            .subagent_cleanup => "project_subagent_cleanup",
             else => "ctxm_row",
         };
     }
@@ -141,7 +142,7 @@ pub const TargetKind = enum(u8) {
     side_target,
 };
 
-pub const SideKind = enum(u8) { none, oracle, worker };
+pub const SideKind = enum(u8) { none, oracle, subagent };
 
 pub const MenuItem = struct {
     label: []const u8,
@@ -158,7 +159,7 @@ pub const SessionContext = struct {
     is_host_id: bool = false,
     pinned: bool = false,
     turn_running: bool = false,
-    has_workers: bool = false,
+    has_subagents: bool = false,
     clone_allowed: bool = false,
     dev_blocked: []const u8 = "",
     is_listed_current: bool = false,
@@ -185,7 +186,7 @@ pub const ImageContext = struct {
 
 pub const SideTargetContext = struct {
     kind: SideKind = .none,
-    is_ymir_worker: bool = false,
+    is_ymir_subagent: bool = false,
     paused: bool = false,
     draft_reason: []const u8 = "",
     ask_reason: []const u8 = "",
@@ -315,9 +316,9 @@ pub const CtxMenu = struct {
             .label = "Mark as unread",
             .action = .mark_unread,
         });
-        if (s.is_open and s.has_workers) append_item(out, &n, .{
+        if (s.is_open and s.has_subagents) append_item(out, &n, .{
             .label = "Dismiss subagents",
-            .action = .dismiss_workers,
+            .action = .dismiss_subagents,
         });
         if (s.turn_running) append_item(out, &n, .{
             .label = "Stop turn",
@@ -392,7 +393,7 @@ pub const CtxMenu = struct {
                 std.mem.print(cleanup_buf, "Clean up {d} subagents…", .{
                     p.cleanup_waiting,
                 }) catch unreachable;
-            append_item(out, &n, .{ .label = lbl, .action = .worker_cleanup });
+            append_item(out, &n, .{ .label = lbl, .action = .subagent_cleanup });
         }
         return out[0..n];
     }
@@ -450,7 +451,7 @@ pub const CtxMenu = struct {
         return out[0..n];
     }
 
-    /// Builds rows for a side target (Oracle or Worker).
+    /// Builds rows for a side target (Oracle or Subagent).
     /// reference: src/gui/app_ctxmenu.odin:145 (draw_ctx_menu).
     pub fn side_target_rows(st: SideTargetContext, out: *[ROWS_MAX]MenuItem) []const MenuItem {
         var n: usize = 0;
@@ -470,10 +471,10 @@ pub const CtxMenu = struct {
             .enabled = st.ask_reason.len == 0,
             .disabled_tip = st.ask_reason,
         });
-        if (st.kind == .worker and st.is_ymir_worker) {
+        if (st.kind == .subagent and st.is_ymir_subagent) {
             append_item(out, &n, .{ .label = "Change model…", .action = .target_model });
         }
-        if (st.kind == .worker and st.paused) {
+        if (st.kind == .subagent and st.paused) {
             append_item(out, &n, .{ .label = "Resume", .action = .target_resume });
         }
         return out[0..n];
@@ -632,7 +633,7 @@ test "ctx menu: session and project rows carry expected labels and tags" {
     const srows = menu.session_rows(.{
         .is_current = false,
         .is_open = true,
-        .has_workers = true,
+        .has_subagents = true,
     }, &sbuf);
     var saw_rename = false;
     var saw_unread = false;
@@ -659,9 +660,9 @@ test "ctx menu: session and project rows carry expected labels and tags" {
         } else if (row.action == .hide_session) {
             try testing.expectEqualStrings("Hide session", row.label);
             saw_hide = true;
-        } else if (row.action == .dismiss_workers) {
+        } else if (row.action == .dismiss_subagents) {
             try testing.expectEqualStrings("Dismiss subagents", row.label);
-            try testing.expectEqualStrings("session_dismiss_workers", row.action.tag());
+            try testing.expectEqualStrings("session_dismiss_subagents", row.action.tag());
             saw_dismiss = true;
         }
     }
@@ -692,16 +693,16 @@ test "ctx menu: session and project rows carry expected labels and tags" {
 
 // no reference test: git grep -n wcu_menu a0301b53d -- 'src/*_test.odin' finds none; the row is
 // src/gui/app_ctxmenu.odin:191 and its texts src/i18n/i18n.odin:956-957
-test "ctx menu: the project row of waiting workers says Clean up N workers…" {
+test "ctx menu: the project row of waiting subagents says Clean up N subagents…" {
     var pbuf: [ROWS_MAX]MenuItem = undefined;
     var hbuf: [64]u8 = undefined;
     var cbuf: [64]u8 = undefined;
     const none = CtxMenu.project_rows(.{}, &pbuf, &hbuf, &cbuf);
-    for (none) |row| try testing.expect(row.action != .worker_cleanup);
+    for (none) |row| try testing.expect(row.action != .subagent_cleanup);
     const one = CtxMenu.project_rows(.{ .cleanup_waiting = 1 }, &pbuf, &hbuf, &cbuf);
-    try testing.expectEqual(Action.worker_cleanup, one[one.len - 1].action);
+    try testing.expectEqual(Action.subagent_cleanup, one[one.len - 1].action);
     try testing.expectEqualStrings("Clean up 1 subagent…", one[one.len - 1].label);
     const three = CtxMenu.project_rows(.{ .cleanup_waiting = 3 }, &pbuf, &hbuf, &cbuf);
-    try testing.expectEqual(Action.worker_cleanup, three[three.len - 1].action);
+    try testing.expectEqual(Action.subagent_cleanup, three[three.len - 1].action);
     try testing.expectEqualStrings("Clean up 3 subagents…", three[three.len - 1].label);
 }

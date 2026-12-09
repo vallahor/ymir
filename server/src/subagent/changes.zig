@@ -602,7 +602,7 @@ fn collect_commits(
             try place.project.prepare(
                 \\WITH RECURSIVE sub(id) AS (
                 \\  SELECT id FROM run
-                \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
+                \\  WHERE session = ?1 OR parent = ?1 OR parent = ?2
                 \\  UNION
                 \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
                 \\)
@@ -781,7 +781,7 @@ fn collect_runs(
             try place.project.prepare(
                 \\WITH RECURSIVE sub(id) AS (
                 \\  SELECT id FROM run
-                \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
+                \\  WHERE session = ?1 OR parent = ?1 OR parent = ?2
                 \\  UNION
                 \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
                 \\)
@@ -1131,7 +1131,7 @@ fn collect_checks(
                 \\  SELECT ?2 WHERE ?2 <> ''
                 \\  UNION
                 \\  SELECT id FROM run
-                \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
+                \\  WHERE session = ?1 OR parent = ?1 OR parent = ?2
                 \\  UNION
                 \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
                 \\)
@@ -1314,7 +1314,7 @@ fn format_text(
 
 const testing = std.testing;
 
-test "workers changes: collects commit, run with typed result, mail, check in order and formats" {
+test "subagents changes: collects commit, run with typed result, mail, check in order and formats" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1395,7 +1395,7 @@ test "workers changes: collects commit, run with typed result, mail, check in or
     try testing.expectEqualStrings("no changes\ncursor 4000:check:yw_c1:1", again.text);
 }
 
-test "workers changes: limit cuts losslessly and next call continues without losing same-ms items" {
+test "subagents changes: limit cuts losslessly and next call keeps same-ms items" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1440,7 +1440,7 @@ test "workers changes: limit cuts losslessly and next call continues without los
     try testing.expectEqualStrings(exp2, page2.text);
 }
 
-test "workers changes: scopes to reader subtree and rejects bad since without moving cursor" {
+test "subagents changes: scopes to reader subtree and rejects bad since without moving cursor" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1534,7 +1534,7 @@ fn git_cmd(io: Io, cwd: []const u8, args: []const []const u8) !void {
     try testing.expect(out.term == .exited and out.term.exited == 0);
 }
 
-test "workers changes: collects commits from reader and child worktree branches" {
+test "subagents changes: collects commits from reader and child worktree branches" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1585,7 +1585,7 @@ test "workers changes: collects commits from reader and child worktree branches"
     try testing.expectEqual(@as(usize, 2), parsed.object.get("items").?.array.items.len);
 }
 
-test "workers changes: mail beyond ROWS_MAX is not lost after cursor advances" {
+test "subagents changes: mail beyond ROWS_MAX is not lost after cursor advances" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1628,7 +1628,7 @@ test "workers changes: mail beyond ROWS_MAX is not lost after cursor advances" {
     try testing.expectEqualStrings(expected, res.text);
 }
 
-test "workers changes: run ending after cursor in subtree larger than ROWS_MAX is listed" {
+test "subagents changes: run ending after cursor in subtree larger than ROWS_MAX is listed" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1677,7 +1677,7 @@ test "workers changes: run ending after cursor in subtree larger than ROWS_MAX i
     try testing.expectEqualStrings(expected, res.text);
 }
 
-test "workers changes: commit with git time older than cursor is listed once via seen set" {
+test "subagents changes: commit with git time older than cursor is listed once via seen set" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1765,7 +1765,7 @@ test "workers changes: commit with git time older than cursor is listed once via
     try testing.expect(std.mem.startsWith(u8, third.text, "no changes\ncursor "));
 }
 
-test "workers changes: since= peeks without moving stored cursor" {
+test "subagents changes: since= peeks without moving stored cursor" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1818,7 +1818,7 @@ test "workers changes: since= peeks without moving stored cursor" {
     try testing.expectEqualStrings(exp2, r2.text);
 }
 
-test "workers changes: worker reader uses its own wt_base for commits" {
+test "subagents changes: subagent reader uses its own wt_base for commits" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1866,7 +1866,7 @@ test "workers changes: worker reader uses its own wt_base for commits" {
     try testing.expect(std.mem.find(u8, res.text, "main base commit") == null);
 }
 
-test "workers changes: mail and check ids sort numerically on same-ms ties" {
+test "subagents changes: mail and check ids sort numerically on same-ms ties" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1918,7 +1918,7 @@ test "workers changes: mail and check ids sort numerically on same-ms ties" {
     try testing.expectEqualStrings("check cmd10 exit 0\ncursor 2000:check:yw_orch:10", c2.text);
 }
 
-test "workers changes: n1 pages past 64 unseen commits without losing older ones" {
+test "subagents changes: n1 pages past 64 unseen commits without losing older ones" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1969,7 +1969,7 @@ test "workers changes: n1 pages past 64 unseen commits without losing older ones
     try testing.expect(saw_oldest);
 }
 
-test "workers changes: n3 commit page does not move cursor past unread db items" {
+test "subagents changes: n3 commit page does not move cursor past unread db items" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

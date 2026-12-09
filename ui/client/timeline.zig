@@ -160,7 +160,7 @@ pub const Tool = struct {
     heard_ms: i64 = 0,
     /// Server-supplied verb for Ymir's own tools; empty: derive from `tool`.
     verb_text: Span = .{},
-    /// Worker run id referenced by this tool call (e.g. `msg`, `worker`, `wait`).
+    /// Subagent run id referenced by this tool call (e.g. `msg`, `subagent`, `wait`).
     run: Span = .{},
     /// Executed Lua form of a native codemode call; empty when absent.
     executed: Span = .{},
@@ -205,7 +205,7 @@ pub const Notice = struct {
 };
 
 pub const Detail = union(enum) {
-    /// Messages, reasoning, mail, a compaction, a reference, a worker, a custom row.
+    /// Messages, reasoning, mail, a compaction, a reference, a subagent, a custom row.
     text,
     tool: Tool,
     command: Command,
@@ -223,7 +223,7 @@ pub const Row = struct {
     kind: wire.ItemKind,
     state: State,
     /// The tool, the command, the path, the sender, the notice code, the reference, the
-    /// worker session, the custom type, or the request's reason or title.
+    /// subagent session, the custom type, or the request's reason or title.
     title: Span = .{},
     /// The text, the output, the diff, the summary, or the request's message.
     body: Span = .{},
@@ -298,7 +298,7 @@ pub const RowView = struct {
     patch: []const u8,
     /// Server-supplied tool verb (`Tool.verb_text`); empty for other rows.
     tool_verb: []const u8 = "",
-    /// Worker run id referenced by a tool row (`Tool.run`); empty for other rows.
+    /// Subagent run id referenced by a tool row (`Tool.run`); empty for other rows.
     tool_run: []const u8 = "",
     /// Executed Lua form of a native codemode call (`Tool.executed`); empty for other rows.
     executed: []const u8 = "",
@@ -913,7 +913,7 @@ pub const Timeline = struct {
                 try timeline.set(&data.body, fields.summary orelse "");
                 data.detail = .text;
             },
-            .worker => {
+            .subagent => {
                 const fields = try decode(wire.SubagentData, scratch, item.data);
                 try timeline.set(&data.title, fields.session);
                 data.detail = .text;

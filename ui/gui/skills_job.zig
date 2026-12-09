@@ -647,7 +647,7 @@ pub const SkillJob = struct {
         }
     }
 
-    /// Cancels, joins the worker thread, and frees all owned memory
+    /// Cancels, joins the background thread, and frees all owned memory
     /// (reference: src/gui/app_skills_job.odin:68).
     pub fn destroy(job: *SkillJob) void {
         if (job.thread) |th| {

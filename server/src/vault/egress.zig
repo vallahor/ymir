@@ -1554,7 +1554,7 @@ test "vault egress case 5: human-only approval gate and redacted audit summary" 
 
     // Redacted audit summary includes required fields and zero raw secret bytes.
     const raw_secret = "sk-live-never-in-audit-987654321";
-    const chain = [_][]const u8{ "main", "orchestrator", "worker" };
+    const chain = [_][]const u8{ "main", "orchestrator", "subagent" };
     const summary = try audit_summary_alloc(gpa, .{
         .credential_id = "stripe_live",
         .owner_kind = .project,
@@ -1573,7 +1573,7 @@ test "vault egress case 5: human-only approval gate and redacted audit summary" 
     try testing.expect(std.mem.indexOf(u8, summary, "target=https://api.stripe.com:443") != null);
     try testing.expect(std.mem.indexOf(u8, summary, "placement=headers_only") != null);
     try testing.expect(std.mem.indexOf(u8, summary, "decision=ask_user") != null);
-    try testing.expect(std.mem.indexOf(u8, summary, "chain=main->orchestrator->worker") != null);
+    try testing.expect(std.mem.indexOf(u8, summary, "chain=main->orchestrator->subagent") != null);
     try testing.expect(std.mem.indexOf(u8, summary, raw_secret) == null);
 }
 

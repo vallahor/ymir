@@ -17,7 +17,7 @@ pub const Kind = enum {
     project,
     /// `<root>/.ymir/local/sessions/<id>/session.db`
     session,
-    /// `<root>/.ymir/local/runs/<id>/session.db`: a worker run's conversation, no version.
+    /// `<root>/.ymir/local/runs/<id>/session.db`: a subagent run's conversation, no version.
     run_session,
     /// `<state>/planner.db`
     planner,
@@ -174,14 +174,15 @@ const project = [_]Object{
     .{ .name = "run", .sql =
     \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
     \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
-    \\ metadata TEXT, session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
+    \\ metadata TEXT, session TEXT NOT NULL DEFAULT '',
+    \\ orchestrator TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
     \\ step INTEGER NOT NULL DEFAULT 0, cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL)
     },
     .{ .name = "run_parent", .sql =
     \\CREATE INDEX run_parent ON run (parent)
     },
-    .{ .name = "run_supervisor", .sql =
-    \\CREATE INDEX run_supervisor ON run (supervisor)
+    .{ .name = "run_orchestrator", .sql =
+    \\CREATE INDEX run_orchestrator ON run (orchestrator)
     },
     .{ .name = "mail", .sql =
     \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
@@ -493,7 +494,7 @@ const plugins = [_]Object{
 
 /// The live runs of project.db: queued, running or sleeping; failed with a resume due; or ended
 /// with a cleanup that waits for a person (the server's `CleanupWhy.NEEDS_YOU`). The index
-/// `in_place.run_live` and the query that lists a session's workers hold this same text:
+/// `in_place.run_live` and the query that lists a session's subagents hold this same text:
 /// SQLite uses a partial index only when the query holds its condition.
 pub const RUN_LIVE_WHERE =
     \\(state IN ('queued', 'running', 'sleeping')
@@ -531,11 +532,11 @@ pub const in_place = struct {
         \\ author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, command TEXT NOT NULL,
         \\ exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
     };
-    /// project.db: worker approvals.
+    /// project.db: subagent approvals.
     pub const approval: Object = .{ .name = "approval", .sql =
         \\CREATE TABLE approval (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, origin TEXT NOT NULL, holder TEXT NOT NULL, nonce TEXT NOT NULL, body TEXT NOT NULL, taken INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', answered_by TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0)
     };
-    /// project.db: a worker's result.
+    /// project.db: a subagent's result.
     pub const run_result: Object = .{ .name = "run_result", .sql =
         \\CREATE TABLE run_result (run TEXT PRIMARY KEY, at INTEGER NOT NULL, data TEXT NOT NULL)
     };
@@ -555,7 +556,7 @@ pub const in_place = struct {
         \\ verb TEXT NOT NULL, started_ms INTEGER NOT NULL, start_rowid INTEGER NOT NULL,
         \\ base_head TEXT NOT NULL)
     };
-    /// project.db: a worker's test record; `run_test_run` goes with it.
+    /// project.db: a subagent's test record; `run_test_run` goes with it.
     pub const run_test: Object = .{ .name = "run_test", .sql =
         \\CREATE TABLE run_test (run TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL)
     };
@@ -607,10 +608,10 @@ pub const in_place = struct {
     pub const backlog_project: Object = .{ .name = "backlog_project", .sql =
         \\CREATE INDEX backlog_project ON backlog (project, state, id)
     };
-    /// project.db: the live runs of each session in creation order, for the worker list.
+    /// project.db: the live runs of each session in creation order, for the subagent list.
     pub const run_live: Object = .{
         .name = "run_live",
-        .sql = "CREATE INDEX run_live ON run (supervisor, created, id) WHERE " ++ RUN_LIVE_WHERE,
+        .sql = "CREATE INDEX run_live ON run (orchestrator, created, id) WHERE " ++ RUN_LIVE_WHERE,
     };
     /// project.db: the branch ledger (subagent/branch_ledger.zig).
     pub const branch: Object = .{ .name = "branch", .sql =
@@ -627,7 +628,7 @@ pub const in_place = struct {
     pub const branch_disposition: Object = .{ .name = "branch_disposition", .sql =
         \\CREATE INDEX branch_disposition ON branch (disposition, at)
     };
-    /// project.db: durable review verdicts for worker lanes (subagent/branch_ledger.zig).
+    /// project.db: durable review verdicts for subagent lanes (subagent/branch_ledger.zig).
     pub const review: Object = .{ .name = "review", .sql =
         \\CREATE TABLE review (id INTEGER PRIMARY KEY AUTOINCREMENT,
         \\ lane TEXT NOT NULL, reviewer TEXT NOT NULL,

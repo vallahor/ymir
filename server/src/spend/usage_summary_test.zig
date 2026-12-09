@@ -610,7 +610,7 @@ test "spend usage_ledger: DbUsageRecorder parent and subagent subtree rollup and
         .tokens = .{ .input = 500 },
         .dedupe_key = "sess-root::1:bad:conversation",
     });
-    // Two child workers on different providers sharing root_session_id = "sess-root".
+    // Two child subagents on different providers sharing root_session_id = "sess-root".
     a_sink.record(.{
         .ts_ms = BASE_TS + HOUR_MS,
         .provider = "openai",
@@ -736,13 +736,13 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
         .root_session_id = "sess-mix",
         .run_id = "",
     };
-    var worker_a: ledger.DbUsageRecorder = .{
+    var subagent_a: ledger.DbUsageRecorder = .{
         .db = db,
         .session_id = "yw-a",
         .root_session_id = "sess-mix",
         .run_id = "yw-a",
     };
-    var worker_b: ledger.DbUsageRecorder = .{
+    var subagent_b: ledger.DbUsageRecorder = .{
         .db = db,
         .session_id = "yw-b",
         .root_session_id = "sess-mix",
@@ -769,8 +769,8 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
         .tokens = .{ .input = 50_000, .output = 10_000 },
         .dedupe_key = "mix:main:1",
     });
-    // Worker A reported: 0.30.
-    worker_a.recorder().record(.{
+    // Subagent A reported: 0.30.
+    subagent_a.recorder().record(.{
         .ts_ms = BASE_TS + 11,
         .provider = "anthropic",
         .model = "model-alpha",
@@ -778,8 +778,8 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
         .reported_cost_usd = 0.30,
         .dedupe_key = "mix:wa:1",
     });
-    // Worker B estimated (openai model-beta): (200_000*2 + 25_000*8) / 1e6 = 0.60.
-    worker_b.recorder().record(.{
+    // Subagent B estimated (openai model-beta): (200_000*2 + 25_000*8) / 1e6 = 0.60.
+    subagent_b.recorder().record(.{
         .ts_ms = BASE_TS + 12,
         .provider = "openai",
         .model = "model-beta",
@@ -991,4 +991,63 @@ test "spend usage_summary: CachedPricer matches uncached pricing and caches SQLi
     const tree = try summary.session_tree_cost(db, uncached, "sess-cached");
     try testing.expectApproxEqAbs(@as(f64, 1.80), tree.main_usd, 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 1.80), tree.total_usd, 1e-12);
+}
+
+test "spend usage_summary: 24h window buckets by local hour and supports model filter" {
+    var t = try ymir_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+
+    const hour_ms: i64 = 3600 * 1000;
+    const h0: i64 = 1_765_152_000_000; // 2025-12-08T00:00:00Z
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = h0 + 2 * hour_ms + 10_000,
+        .session_id = "s-h1",
+        .root_session_id = "s-h1",
+        .provider = "antigravity",
+        .model = "gemini-2.5-pro",
+        .model_calls = 1,
+        .tokens = .{ .input = 100_000, .output = 20_000 },
+        .reported_cost_usd = 0.50,
+        .dedupe_key = "h24-1",
+    }));
+    try testing.expect(try ledger.record(db, .{
+        .ts_ms = h0 + 5 * hour_ms + 20_000,
+        .session_id = "s-h2",
+        .root_session_id = "s-h2",
+        .provider = "claude",
+        .model = "claude-sonnet-4",
+        .model_calls = 1,
+        .tokens = .{ .input = 200_000, .output = 40_000 },
+        .reported_cost_usd = 1.25,
+        .dedupe_key = "h24-2",
+    }));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const h24 = try summary.summarize(db, arena_state.allocator(), .none, .{
+        .window = .h24,
+        .now_ms = h0 + 10 * hour_ms,
+        .group_by = .hour,
+        .tz_offset_min = 0,
+    });
+    try testing.expectEqual(summary.Resolution.hour, h24.resolution);
+    try testing.expectEqual(@as(usize, 2), h24.hourly.len);
+    try testing.expectEqualStrings("2025-12-08T02:00", &h24.hourly[0].hour_iso);
+    try testing.expectEqualStrings("antigravity", h24.hourly[0].provider);
+    try testing.expectEqualStrings("2025-12-08T05:00", &h24.hourly[1].hour_iso);
+    try testing.expectEqualStrings("claude", h24.hourly[1].provider);
+    try testing.expectEqual(@as(usize, 2), h24.rows.len);
+
+    const only_model = try summary.summarize(db, arena_state.allocator(), .none, .{
+        .window = .h24,
+        .now_ms = h0 + 10 * hour_ms,
+        .model = "claude-sonnet-4",
+        .tz_offset_min = 0,
+    });
+    try testing.expectEqual(@as(usize, 1), only_model.hourly.len);
+    try testing.expectEqualStrings("claude", only_model.hourly[0].provider);
+    try testing.expectApproxEqAbs(@as(f64, 1.25), only_model.cost.total, 1e-12);
 }

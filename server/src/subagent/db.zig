@@ -1,5 +1,5 @@
-//! The worker rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite is the IPC
-//! between
+//! The subagent rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite
+//! is the IPC between
 //! the scheduler, the runners and the clients: a row is the message, a bell ring only says
 //! "look again". Every row survives a restart of any process.
 
@@ -27,8 +27,8 @@ pub const HOPS_MAX: u32 = 8;
 /// The `data` column of a run row up to this size encodes on the stack; a longer one allocates.
 const RUN_DATA_STACK_BYTES = 4096;
 
-/// Writes the whole run row. `session` and `supervisor` are the session id at the root of the
-/// run's tree (empty when unknown): the app finds a session's working runs by `supervisor`.
+/// Writes the whole run row. `session` and `orchestrator` are the session id at the root of the
+/// run's tree (empty when unknown): the app finds a session's working runs by `orchestrator`.
 /// `answer` is the full last answer, or null to keep it.
 pub fn run_put(
     db: Db,
@@ -48,11 +48,11 @@ pub fn run_put(
     };
     var statement = try db.prepare(
         \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session,
-        \\ supervisor, plan, step, cost_reported, cost_estimate)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12, ?13, ?14)
+        \\ plan, step, cost_reported, cost_estimate)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12, ?13)
         \\ ON CONFLICT(id) DO UPDATE SET parent=?2, name=?3, state=?4, ended=?6, data=?7,
-        \\ answer=coalesce(?8, answer), session=?9, supervisor=?10, plan=?11, step=?12,
-        \\ cost_reported=?13, cost_estimate=?14
+        \\ answer=coalesce(?8, answer), session=?9, plan=?10, step=?11,
+        \\ cost_reported=?12, cost_estimate=?13
     );
     defer statement.finalize();
     try statement.bind_text(1, run.id);
@@ -64,24 +64,23 @@ pub fn run_put(
     try statement.bind_text(7, data);
     if (answer) |text| try statement.bind_text(8, text) else try statement.bind_null(8);
     try statement.bind_text(9, session);
-    try statement.bind_text(10, session);
     var plan_buffer: [24]u8 = undefined;
     const plan = if (run.plan == 0)
         ""
     else
         std.mem.print(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
-    try statement.bind_text(11, plan);
-    try statement.bind_int(12, run.step);
+    try statement.bind_text(10, plan);
+    try statement.bind_int(11, run.step);
     const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
-    try statement.bind_float(13, if (std.math.isFinite(reported)) reported else 0);
+    try statement.bind_float(12, if (std.math.isFinite(reported)) reported else 0);
     if (run.cost_estimate) |est| {
         if (std.math.isFinite(est)) {
-            try statement.bind_float(14, est);
+            try statement.bind_float(13, est);
         } else {
-            try statement.bind_null(14);
+            try statement.bind_null(13);
         }
     } else {
-        try statement.bind_null(14);
+        try statement.bind_null(13);
     }
     _ = try statement.step();
 }
@@ -524,13 +523,13 @@ pub const MailKind = enum {
     reply,
     /// The host's own mail (sender `ymir`): end notices, down notices.
     notice,
-    /// A copy of mail to a supervisor's worker, for the supervisor (sender `ymir`).
+    /// A copy of mail to a orchestrator's subagent, for the orchestrator (sender `ymir`).
     copy,
     /// A concrete finding (`[ymir finding] `).
     finding,
     /// A relayed user decision (`[ymir decision] `).
     decision,
-    /// The wake of a worker approval's holder (`[ymir approval] `): no model sees it.
+    /// The wake of a subagent approval's holder (`[ymir approval] `): no model sees it.
     approval,
 };
 
@@ -1470,7 +1469,7 @@ fn kv_get(db: Db, buffer: []u8, key: []const u8) Error!?[]const u8 {
 
 // ---- request ids ----------------------------------------------------------------------
 
-/// The longest request id. A request id names one effect of one caller (docs/workers.md,
+/// The longest request id. A request id names one effect of one caller (docs/subagents.md,
 /// decision 11): a repeat with the same id finds the first effect and adds nothing.
 pub const REQUEST_ID_BYTES_MAX: u32 = 128;
 /// The longest first result that a request id keeps.
@@ -1938,7 +1937,7 @@ pub fn claim_pattern(
     return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
 }
 
-/// The holder uses the session's supervisor id. The process identity lets a later host
+/// The holder uses the session's orchestrator id. The process identity lets a later host
 /// release a dead runner's holds without confusing it with a new process of the same pid.
 pub const StandaloneClaimant = struct { holder: []const u8, process: lifeline.Ident };
 const KEY_STANDALONE_CLAIMANT = "standalone_claimant";
@@ -2219,7 +2218,7 @@ test "project sharing: app version 6 delivers legacy and typed mail" {
 }
 
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
-test "workers db: only the live standalone process can keep its holds" {
+test "subagents db: only the live standalone process can keep its holds" {
     const io = testing.io;
     // skip: process identity lookup unsupported on this OS.
     const process = lifeline.self(io) orelse return error.SkipZigTest;
@@ -2255,8 +2254,8 @@ test "workers db: only the live standalone process can keep its holds" {
     try testing.expectEqual(null, try kv_get(t.db, &buffer, KEY_STANDALONE_CLAIMANT));
 }
 
-// no reference test: git grep -n 'MailKind\|child_end' a0301b53d -- src/worker_host
-test "supervisor stall A1: mail kind round trips and unknown kind is rejected" {
+// no reference test: git grep -n 'MailKind\|child_end' a0301b53d -- src/subagent_host
+test "orchestrator stall A1: mail kind round trips and unknown kind is rejected" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();
@@ -2283,7 +2282,7 @@ test "supervisor stall A1: mail kind round trips and unknown kind is rejected" {
 }
 
 // no reference test: git grep -inE 'routing.*kv|route_get' a0301b53d -- '*_test.odin'
-test "workers db: routing lives in kv behind a typed API" {
+test "subagents db: routing lives in kv behind a typed API" {
     var t = try TestDb.init();
     defer t.deinit();
     var buffer: [256]u8 = undefined;
@@ -2308,7 +2307,7 @@ test "workers db: routing lives in kv behind a typed API" {
     try testing.expectEqualStrings("oracle:yw_o", statement.column_text(1));
 }
 
-test "workers db: a run row survives a reopen and loads live runs only" {
+test "subagents db: a run row survives a reopen and loads live runs only" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();
@@ -2342,14 +2341,14 @@ test "workers db: a run row survives a reopen and loads live runs only" {
         gpa.free(all);
     }
     try testing.expectEqual(@as(usize, 2), all.len);
-    // The supervisor is the root session's id, not the parent's mail name.
-    var statement = try t.db.prepare("SELECT supervisor FROM run WHERE id = 'yw_a'");
+    // The orchestrator is the root session's id, not the parent's mail name.
+    var statement = try t.db.prepare("SELECT session FROM run WHERE id = 'yw_a'");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqualStrings("s1", statement.column_text(0));
 }
 
-test "workers db: a run row longer than the stack buffer is written whole" {
+test "subagents db: a run row longer than the stack buffer is written whole" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();
@@ -2370,8 +2369,8 @@ test "workers db: a run row longer than the stack buffer is written whole" {
     try testing.expectEqualStrings(long, all[0].@"error");
 }
 
-// reference: src/worker_host/mail_state_test.odin:22
-test "workers db: mail is taken once, urgent first; a delivered call is not answered" {
+// reference: src/subagent_host/mail_state_test.odin:22
+test "subagents db: mail is taken once, urgent first; a delivered call is not answered" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();
@@ -2454,7 +2453,7 @@ fn alive_odd(_: *const anyopaque, pid: i64) bool {
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
-test "typed worker wait: delivery promotes an unrelated end to first class" {
+test "typed subagent wait: delivery promotes an unrelated end to first class" {
     const gpa = std.testing.allocator;
     var refusal: store.Refusal = undefined;
     var db = try store.open(.project, ":memory:", .read_write, &refusal);
@@ -2481,7 +2480,7 @@ test "typed worker wait: delivery promotes an unrelated end to first class" {
 }
 
 // no reference test: git grep -ni 'fingerprint' a0301b53d -- '*_test.odin'.
-// reference: src/worker_host/mail_state_test.odin:169-179 (non-urgent decision wakes the wait)
+// reference: src/subagent_host/mail_state_test.odin:169-179 (non-urgent decision wakes the wait)
 test "legacy project mail: a non-urgent app decision interrupts a wait" {
     var fixture = try TestDb.init();
     defer fixture.deinit();
@@ -2501,7 +2500,7 @@ test "legacy project mail: a non-urgent app decision interrupts a wait" {
     try testing.expectEqualStrings(body, ready.row.text);
 }
 
-test "typed worker wait: unchanged pending IDs skip the second mail pass" {
+test "typed subagent wait: unchanged pending IDs skip the second mail pass" {
     var fixture = try TestDb.init();
     defer fixture.deinit();
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2626,7 +2625,7 @@ test "wait review: an oracle take cannot poison the fingerprint miss" {
     try testing.expect(!held.read);
 }
 
-test "workers db: bells by owner, and rows of dead processes are pruned" {
+test "subagents db: bells by owner, and rows of dead processes are pruned" {
     var t = try TestDb.init();
     defer t.deinit();
     try bell_put(t.db, 5001, "yw_a", 11);
@@ -2639,10 +2638,10 @@ test "workers db: bells by owner, and rows of dead processes are pruned" {
     try testing.expectEqualSlices(u16, &.{5001}, try bell_ports(t.db, "yw_a", &ports));
 }
 
-// reference: src/worker_observe/observe_test.odin:82
-// The reference decides the pin prune by scheduler_identity (src/worker_host/scheduler.odin:144):
+// reference: src/subagent_observe/observe_test.odin:82
+// The reference decides the pin prune by scheduler_identity (src/subagent_host/scheduler.odin:144):
 // a scheduler row of a process that runs no more is no other live scheduler.
-test "workers db: a scheduler is alone when the other bell rows of its name are of gone processes" {
+test "subagents db: scheduler is alone when other bell rows of its name are gone processes" {
     var t = try TestDb.init();
     defer t.deinit();
     const liveness: Liveness = .{ .context = undefined, .alive_fn = alive_odd };
@@ -2659,7 +2658,7 @@ test "workers db: a scheduler is alone when the other bell rows of its name are 
     try testing.expect(!try bell_alone(t.db, "scheduler", 11, liveness));
 }
 
-test "workers db: claims live in kv bus; a busy claim waits and its holder gets mail; release grants it" {
+test "subagents db: claims live in kv bus; busy claim waits, holder gets mail, release grants" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2701,7 +2700,7 @@ test "workers db: claims live in kv bus; a busy claim waits and its holder gets 
 }
 
 // reference: src/agent_core/oracle_test.odin:76
-test "workers db: an oracle takes only waiting calls; the end routes them back to main; the rows survive a restart" {
+test "subagents db: oracle takes waiting calls; end routes back to main; survives restart" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();
@@ -2793,7 +2792,7 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
 }
 
 // reference: src/agent_core/question_runtime_test.odin:71
-test "workers db: the newest oracle owns main's calls; an older oracle's reply is refused" {
+test "subagents db: the newest oracle owns main's calls; an older oracle's reply is refused" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();
@@ -2837,7 +2836,7 @@ test "workers db: the newest oracle owns main's calls; an older oracle's reply i
     try testing.expectEqual(@as(u32, 1), try mail_unread(t.db, "yw_a"));
 }
 
-test "workers db: changes_cursor_get and changes_cursor_set persist per reader" {
+test "subagents db: changes_cursor_get and changes_cursor_set persist per reader" {
     var t: TestDb = try .init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2859,7 +2858,7 @@ test "workers db: changes_cursor_get and changes_cursor_set persist per reader" 
     );
 }
 
-test "workers db: run_load_children filters by parent and orders by created then id" {
+test "subagents db: run_load_children filters by parent and orders by created then id" {
     var t: TestDb = try .init();
     defer t.deinit();
     const gpa = testing.allocator;

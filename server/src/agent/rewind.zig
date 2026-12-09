@@ -194,13 +194,13 @@ pub const State = struct {
     }
 };
 
-/// Selects the active step at rewind time, not the title in the start prompt. A worker can
+/// Selects the active step at rewind time, not the title in the start prompt. A subagent can
 /// write a brief only to the step that still names it as the owner.
 pub const Plan = struct {
     db: planner.Db,
     target: union(enum) {
         main: struct { cwd: []const u8, session: []const u8 },
-        worker: struct { id: []const u8, plan: i64, step: u32 },
+        subagent: struct { id: []const u8, plan: i64, step: u32 },
     },
 
     /// The step a rewind writes, with its open plan.
@@ -248,17 +248,17 @@ pub const Plan = struct {
                 if (try rows.step()) return null;
                 break :blk found;
             },
-            .worker => |worker| worker.plan,
+            .subagent => |subagent| subagent.plan,
         };
         if (id == 0) return null;
         const plan = (try planner.load(source.db, arena, id)) orelse return null;
         if (plan.state != .open) return null;
         const step = switch (source.target) {
             .main => main_step(plan.steps) orelse return null,
-            .worker => |worker| blk: {
-                if (worker.step == 0 or worker.step > plan.steps.len) return null;
-                const step = plan.steps[worker.step - 1];
-                if (step.state != .active or !std.mem.eql(u8, step.who, worker.id)) return null;
+            .subagent => |subagent| blk: {
+                if (subagent.step == 0 or subagent.step > plan.steps.len) return null;
+                const step = plan.steps[subagent.step - 1];
+                if (step.state != .active or !std.mem.eql(u8, step.who, subagent.id)) return null;
                 break :blk step;
             },
         };
@@ -288,7 +288,7 @@ pub const Plan = struct {
     }
 
     /// With more than one open plan of the session a rewind saves nothing to a plan: the
-    /// text says so with the call that saves it ("": at most one open plan, or a worker).
+    /// text says so with the call that saves it ("": at most one open plan, or a subagent).
     /// `done`: the call ends the step too; `checkpoint`: said before the rewind.
     pub fn unclear(
         source: Plan,
@@ -298,7 +298,7 @@ pub const Plan = struct {
     ) planner.Error![]const u8 {
         const main = switch (source.target) {
             .main => |main| main,
-            .worker => return "",
+            .subagent => return "",
         };
         var rows = try source.db.prepare("SELECT id FROM plan WHERE cwd = ?1 AND session = ?2 " ++
             "AND state = 0 ORDER BY id DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{OPEN_MAX}));

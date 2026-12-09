@@ -1345,26 +1345,26 @@ const ApprovalReceiver = struct {
     }
 };
 
-test "host workers: an omitted model uses the parent's model at the provider and in stats" {
-    try expect_worker_model(.session_file);
+test "host subagents: an omitted model uses the parent's model at the provider and in stats" {
+    try expect_subagent_model(.session_file);
 }
 
-test "host workers: tools.worker_start inherits the one-shot model override" {
-    try expect_worker_model(.one_shot);
+test "host subagents: tools.start_subagent inherits the one-shot model override" {
+    try expect_subagent_model(.one_shot);
 }
 
-test "host workers: a host with --state and no YMIR_STATE_DIR gives its worker that state root" {
-    try expect_worker_model(.state_flag);
+test "host subagents: --state without YMIR_STATE_DIR gives subagent that state root" {
+    try expect_subagent_model(.state_flag);
 }
 
-test "host workers: settings refuse a worker id before and after a model pick and restart" {
-    try expect_worker_model(.worker_pick);
+test "host subagents: settings refuse a subagent id before and after a model pick and restart" {
+    try expect_subagent_model(.subagent_pick);
 }
 
 /// state_flag: as session_file, but the state root comes from the host's `--state` only.
-const WorkerModelInput = enum { session_file, one_shot, state_flag, worker_pick };
+const SubagentModelInput = enum { session_file, one_shot, state_flag, subagent_pick };
 
-const WorkerModelError = @import("safe_root").Error || project.Error || paths.Error ||
+const SubagentModelError = @import("safe_root").Error || project.Error || paths.Error ||
     session_module.OpenError || @import("../store/store.zig").OpenError ||
     @import("../subagent/db.zig").Error || @import("../providers/fake.zig").Server.ServeError ||
     std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError || std.Io.Dir.ReadFileAllocError ||
@@ -1384,7 +1384,7 @@ const WorkerModelError = @import("safe_root").Error || project.Error || paths.Er
         NoSpaceLeft,
     };
 
-fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
+fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
@@ -1398,7 +1398,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const arena = memory.allocator();
     const root = try safe_root.create(arena, io, null);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
-        std.log.warn("worker model test: remove {s}: {t}", .{ root, err });
+        std.log.warn("subagent model test: remove {s}: {t}", .{ root, err });
     const listen_dir = try arena.print("{s}/l", .{root});
     const home = try arena.print("{s}/h", .{root});
     const state = try arena.print("{s}/s", .{root});
@@ -1430,7 +1430,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{parent_folder}),
         .data = switch (input) {
-            .worker_pick => "{}",
+            .subagent_pick => "{}",
             .session_file,
             .state_flag,
             => "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
@@ -1444,19 +1444,19 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
 
     const fake = @import("../providers/fake.zig");
     const script =
-        \\local worker = subagent.code{task='Check the receiver', name='Receiver check',
+        \\local subagent = subagent.code{task='Check the receiver', name='Receiver check',
         \\    accept={'receiver checked'}, scout_skip='No files are needed', worktree=false}
-        \\return wait{ids={worker.run}, seconds=15}
+        \\return wait{ids={subagent.run}, seconds=15}
     ;
     const direct_script =
-        \\local started = tools.subagent{role='worker', task='Check the receiver',
+        \\local started = tools.subagent{role='subagent', task='Check the receiver',
         \\    name='Receiver check', accept={'receiver checked'},
         \\    scout_skip='No files are needed', worktree=true}
         \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
     ;
     const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
     // state_flag: a bash call of the session and a script it starts print the state root they
-    // see, before the worker starts.
+    // see, before the subagent starts.
     const seen_lua = try arena.print("{s}/seen.lua", .{root});
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = seen_lua,
@@ -1472,7 +1472,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const replies = [_]fake.Reply{
         .{ .script = .{
             .tool = switch (input) {
-                .session_file, .worker_pick => script,
+                .session_file, .subagent_pick => script,
                 .state_flag => state_script,
                 .one_shot => direct_script,
             },
@@ -1480,7 +1480,8 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
             .tool_arg = "code",
         } },
         .{ .script = .{
-            .tool = "done{status='pass', summary='Worker finished', checks={{cmd='true', exit=0}}}",
+            .tool = "done{status='pass', summary='Subagent finished', " ++
+                "checks={{cmd='true', exit=0}}}",
             .tool_name = "codemode",
             .tool_arg = "code",
         } },
@@ -1489,9 +1490,9 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const pick_replies = [_]fake.Reply{
         .{ .script = .{ .tool = "return 1", .tool_name = "codemode", .tool_arg = "code" } },
         .hang,
-        .{ .script = .{ .text = "Worker finished" } },
+        .{ .script = .{ .text = "Subagent finished" } },
     };
-    const responses = if (input == .worker_pick) &pick_replies else &replies;
+    const responses = if (input == .subagent_pick) &pick_replies else &replies;
     var provider = try fake.Server.init(io, 0, responses);
     defer provider.deinit(io, gpa);
     var url: [64]u8 = undefined;
@@ -1499,7 +1500,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const state_env: []const []const u8 = switch (input) {
         .session_file,
         .one_shot,
-        .worker_pick,
+        .subagent_pick,
         => &.{try arena.print("YMIR_STATE_DIR={s}", .{state})},
         .state_flag => &.{},
     };
@@ -1513,13 +1514,13 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
         "YMIR_PROVIDER_LOOPBACK_KEY=receiver-key",
         "YMIR_PROVIDER_LOOPBACK_MODELS=m-variant,m-picked",
-        "YMIR_WORKERS={\"worker\":{\"thinking\":\"high\"}}",
+        "YMIR_SUBAGENTS={\"subagent\":{\"thinking\":\"high\"}}",
         "YMIR_KEEPWARM=0",
         "PATH=/usr/bin:/bin",
     };
     const extra_env: []const []const u8 = switch (input) {
         .session_file, .state_flag => &.{ "YMIR_TOOLS=all", "YMIR_MODEL=fake/m-default" },
-        .one_shot, .worker_pick => &.{"YMIR_TOOLS=codemode"},
+        .one_shot, .subagent_pick => &.{"YMIR_TOOLS=codemode"},
     };
     const env = try std.mem.concat(arena, []const u8, &.{ state_env, base_env, extra_env });
     var starter: @import("runners.zig").ProcessStarter = .{
@@ -1535,8 +1536,8 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         .listen_dir = listen_dir,
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = starter.starter(),
-        .worker_exe = starter.exe,
-        .worker_env = env,
+        .subagent_exe = starter.exe,
+        .subagent_env = env,
         .state_dir = if (input == .state_flag) state else "",
         .clock = clock.clock(),
         .build = "test",
@@ -1556,7 +1557,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     var buffer: [1024]u8 = undefined;
     _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    if (input == .worker_pick) {
+    if (input == .subagent_pick) {
         try expect_pick_restart(arena, root, &client, &provider);
         return;
     }
@@ -1598,8 +1599,8 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     try testing.expectEqualStrings("loopback/m-variant", runs[0].model);
     if (input == .one_shot) try testing.expect(runs[0].worktree);
     const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
-    const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
-    try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);
+    const subagent_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
+    try expect_subagent_model_stats(arena, stats_path, parent_db, subagent_db);
     if (input == .state_flag) {
         const limit: std.Io.Limit = .limited(4096);
         const bash_saw = try std.Io.Dir.cwd().readFileAlloc(io, seen_bash, arena, limit);
@@ -1617,7 +1618,7 @@ fn expect_pick_restart(
     root: []const u8,
     client: *LineIn,
     provider: *@import("../providers/fake.zig").Server,
-) WorkerModelError!void {
+) SubagentModelError!void {
     const fake = @import("../providers/fake.zig");
     const store = @import("../store/store.zig");
     const requests = @import("../subagent/requests.zig");
@@ -1646,7 +1647,7 @@ fn expect_pick_restart(
         .revents = 0,
     }};
     if (c.poll(&fd, 1, WAIT_MS) <= 0) return error.Timeout;
-    try expect_worker_settings_refused(arena, client, run.session);
+    try expect_subagent_settings_refused(arena, client, run.session);
     var refusal: store.Refusal = .{};
     const path = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
     var db = try store.open(.project, path, .read_write, &refusal);
@@ -1670,7 +1671,7 @@ fn expect_pick_restart(
         }
         try wait_bell(&sup_bell);
     } else return error.Timeout;
-    try expect_worker_settings_refused(arena, client, run.session);
+    try expect_subagent_settings_refused(arena, client, run.session);
     var serving = try io.concurrent(fake.Server.serve, .{ provider, io, testing.allocator });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     try provider.hanging.waitTimeout(io, .{ .duration = .{
@@ -1682,7 +1683,7 @@ fn expect_pick_restart(
     try list_until_run(client, &buffer, &id, run.session, "sleeping");
     _ = try result_of(try send_request(client, &buffer, 9, "subagents/resume", params));
     try serving.await(io);
-    try expect_worker_settings_refused(arena, client, run.session);
+    try expect_subagent_settings_refused(arena, client, run.session);
     try testing.expectEqual(3, provider.bodies.items.len);
     const expected = [_][]const u8{ "m-variant", "m-picked", "m-picked" };
     for (provider.bodies.items, expected) |body, model| {
@@ -1692,11 +1693,11 @@ fn expect_pick_restart(
     }
 }
 
-fn expect_worker_settings_refused(
+fn expect_subagent_settings_refused(
     arena: std.mem.Allocator,
     client: *LineIn,
     run: []const u8,
-) WorkerModelError!void {
+) SubagentModelError!void {
     var buffer: [512]u8 = undefined;
     const read = try std.json.Stringify.valueAlloc(arena, .{
         .session = run,
@@ -1717,11 +1718,11 @@ fn expect_worker_settings_refused(
     try testing.expectEqualStrings(expected, got_write);
 }
 
-fn expect_worker_model_stats(
+fn expect_subagent_model_stats(
     arena: std.mem.Allocator,
     stats_path: []const u8,
     parent_db: []const u8,
-    worker_db: []const u8,
+    subagent_db: []const u8,
 ) !void {
     const data = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
@@ -1736,7 +1737,7 @@ fn expect_worker_model_stats(
         try testing.expectEqualStrings("loopback/m-variant", row.object.get("model").?.string);
         const session = row.object.get("session").?.string;
         const session_index: u1 = if (std.mem.eql(u8, session, parent_db)) 0 else index: {
-            try testing.expectEqualStrings(worker_db, session);
+            try testing.expectEqualStrings(subagent_db, session);
             break :index 1;
         };
         const kind = row.object.get("type").?.string;
@@ -1746,7 +1747,7 @@ fn expect_worker_model_stats(
         };
         counts[session_index][kind_index] += 1;
     }
-    // The worker's notice can start another parent turn before the host stops.
+    // The subagent's notice can start another parent turn before the host stops.
     try testing.expect(counts[0][0] >= 2);
     try testing.expect(counts[0][1] >= 1);
     try testing.expectEqualDeep([2]u32{ 1, 1 }, counts[1]);
@@ -1929,7 +1930,7 @@ test "host: pre-session project settings and catalog before create" {
         .state_root = state,
         .settings_file = global,
         .trust_roots = .{ .list = root },
-        .worker_env = env,
+        .subagent_env = env,
         .ready = Ready.on_ready,
         .ready_context = &ready,
         .pool_threads = 1,
@@ -3128,7 +3129,7 @@ test "host: a socket path over the limit fails before listen with the path and i
 
 // no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
 // a host test that read the real disk got a disk notice as its first mail.
-test "host workers: a test host reads a fixed disk with plenty free, not the real disk" {
+test "host subagents: a test host reads a fixed disk with plenty free, not the real disk" {
     var stub: StubStarter = .{};
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
     const prod_default: host.Config = .{
@@ -3233,15 +3234,15 @@ test "host: a second host for the same state folder stops before it listens; the
     var lock = try session_module.lock.WriterLock.acquire_file(gpa, lock_path);
     lock.release();
 }
-test "host workers: recover before a connection when the crash record names the root" {
-    try worker_recovery(true);
+test "host subagents: recover before a connection when the crash record names the root" {
+    try subagent_recovery(true);
 }
 
-test "host workers: without the crash record recover on the first runner request" {
-    try worker_recovery(false);
+test "host subagents: without the crash record recover on the first runner request" {
+    try subagent_recovery(false);
 }
 
-fn worker_recovery(recorded: bool) !void {
+fn subagent_recovery(recorded: bool) !void {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -3256,7 +3257,7 @@ fn worker_recovery(recorded: bool) !void {
     const root = try paths.real_path(arena, io, base);
     const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
     const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
-    const roots_file = try paths.join(arena, .native, &.{ records_dir, "worker_roots" });
+    const roots_file = try paths.join(arena, .native, &.{ records_dir, "subagent_roots" });
     if (recorded) {
         try cwd.createDirPath(io, records_dir);
         try cwd.writeFile(io, .{ .sub_path = roots_file, .data = try arena.print("{s}\n", .{root}) });
@@ -3277,9 +3278,9 @@ fn worker_recovery(recorded: bool) !void {
         .attempts = 1,
     }, SESSION, null);
 
-    const worker_exe = try arena.dupeSentinel(u8, try arena.print("{s}/worker", .{root}), 0);
-    try cwd.writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec /bin/sleep 30\n" });
-    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe, 0o755));
+    const subagent_exe = try arena.dupeSentinel(u8, try arena.print("{s}/subagent", .{root}), 0);
+    try cwd.writeFile(io, .{ .sub_path = subagent_exe, .data = "#!/bin/sh\nexec /bin/sleep 30\n" });
+    try testing.expectEqual(@as(c_int, 0), c.chmod(subagent_exe, 0o755));
     var stub: StubStarter = .{};
     var ready: Ready = .{};
     var clock: SystemClock = .init(io);
@@ -3292,7 +3293,7 @@ fn worker_recovery(recorded: bool) !void {
         .clock = clock.clock(),
         .ready = Ready.on_ready,
         .ready_context = &ready,
-        .worker_exe = worker_exe,
+        .subagent_exe = subagent_exe,
         .build = "test",
     }, &code });
     var joined = false;
@@ -3301,7 +3302,7 @@ fn worker_recovery(recorded: bool) !void {
         thread.join();
     };
     try ready.wait(testing.io);
-    try expect_worker_recovery(db, recorded);
+    try expect_subagent_recovery(db, recorded);
 
     if (!recorded) {
         const socket = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
@@ -3317,7 +3318,7 @@ fn worker_recovery(recorded: bool) !void {
             "session/subscribe",
             "{\"session\":\"" ++ SESSION ++ "\",\"snapshot\":\"none\"}",
         ));
-        try expect_worker_recovery(db, false);
+        try expect_subagent_recovery(db, false);
         try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
 
         try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/stats\"," ++
@@ -3327,7 +3328,7 @@ fn worker_recovery(recorded: bool) !void {
         try testing.expect(runner.fd >= 0);
         defer host.fd_module.close(runner.fd);
         _ = try runner.expect("\"method\":\"session/stats\"");
-        try expect_worker_recovery(db, true);
+        try expect_subagent_recovery(db, true);
     }
     const roots = try cwd.readFileAlloc(io, roots_file, arena, .limited(std.fs.max_path_bytes + 1));
     try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), roots);
@@ -3338,7 +3339,7 @@ fn worker_recovery(recorded: bool) !void {
     try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
 }
 
-fn expect_worker_recovery(db: @import("../subagent/db.zig").Db, recovered: bool) !void {
+fn expect_subagent_recovery(db: @import("../subagent/db.zig").Db, recovered: bool) !void {
     const gpa = testing.allocator;
     const rows = try @import("../subagent/db.zig").run_load(db, gpa, true);
     defer {
@@ -3352,36 +3353,37 @@ fn expect_worker_recovery(db: @import("../subagent/db.zig").Db, recovered: bool)
     try testing.expectEqual(@intFromBool(recovered), rows[0].retries.counts[@backingInt(cause)]);
 }
 
-test "host workers: a start request row gets its reply row through the host's bell" {
-    try worker_start_and_mail(null);
+test "host subagents: a start request row gets its reply row through the host's bell" {
+    try start_subagent_and_mail(null);
 }
 
-const WorkerExitFixture = struct {
+const SubagentExitFixture = struct {
     script: []const u8,
     reason: []const u8,
-    /// The script runs as YMIR_WORKER_AGENT (`/bin/sh <script>`), not as the worker binary.
+    /// The script runs as YMIR_SUBAGENT_AGENT (`/bin/sh <script>`), not as the subagent binary.
     agent: bool = false,
 };
 
-// reference: src/worker_host/scheduler_test.odin:24 (the fixture's YMIR_WORKER_AGENT command)
-// The command replaces `<runner> --run --worker` and its pin: src/worker_host/scheduler.odin:129.
-test "host workers: YMIR_WORKER_AGENT replaces the whole worker command, with no pin" {
-    try worker_start_and_mail(.{
+// reference: src/subagent_host/scheduler_test.odin:24 (the fixture's YMIR_SUBAGENT_AGENT command)
+// The command replaces `<runner> --run --subagent` and its pin:
+// src/subagent_host/scheduler.odin:129.
+test "host subagents: YMIR_SUBAGENT_AGENT replaces the whole subagent command, with no pin" {
+    try start_subagent_and_mail(.{
         .script = "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/agent_argv\"\nexit 7\n",
         .reason = "the agent exited (code 7) before finishing",
         .agent = true,
     });
 }
 
-test "host workers: the parent gets the exit code with no stderr reason" {
-    try worker_start_and_mail(.{
+test "host subagents: the parent gets the exit code with no stderr reason" {
+    try start_subagent_and_mail(.{
         .script = "exit 7\n",
         .reason = "the agent exited (code 7) before finishing",
     });
 }
 
-test "host workers: the parent gets the last meaningful stderr line and exit code" {
-    try worker_start_and_mail(.{
+test "host subagents: the parent gets the last meaningful stderr line and exit code" {
+    try start_subagent_and_mail(.{
         .script = "printf '%4200s\\n' '' >&2\n" ++
             "printf 'first\\n  Error: boom  \\r\\n  ^~~ \\n  at stack frame\\nNode.js v22\\n' >&2\n" ++
             "exit 12\n",
@@ -3389,29 +3391,29 @@ test "host workers: the parent gets the last meaningful stderr line and exit cod
     });
 }
 
-test "host workers: the parent gets a signal without stderr" {
-    try worker_start_and_mail(.{
+test "host subagents: the parent gets a signal without stderr" {
+    try start_subagent_and_mail(.{
         .script = "kill -TERM $$\n",
         .reason = "the agent exited (code 0) before finishing: killed by signal 15",
     });
 }
 
-test "host workers: the parent gets a signal with the last stderr reason" {
-    try worker_start_and_mail(.{
+test "host subagents: the parent gets a signal with the last stderr reason" {
+    try start_subagent_and_mail(.{
         .script = "printf 'last words\\n' >&2\nkill -TERM $$\n",
         .reason = "the agent exited (code 0) before finishing: killed by signal 15 · last words",
     });
 }
 
-test "host workers: the parent gets the worker runner's interrupted turn reason and code" {
-    try worker_start_and_mail(.{
+test "host subagents: the parent gets the subagent runner's interrupted turn reason and code" {
+    try start_subagent_and_mail(.{
         .script = "printf '%s\\n' '{\"type\":\"end\",\"status\":\"interrupted\",\"text\":" ++
             "\"the turn was interrupted\"}'\nexit 6\n",
         .reason = "the agent exited (code 6) before finishing: the turn was interrupted",
     });
 }
 
-fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
+fn start_subagent_and_mail(exit: ?SubagentExitFixture) !void {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3432,7 +3434,7 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
-        std.log.warn("cannot remove worker test folder: {t}", .{err});
+        std.log.warn("cannot remove subagent test folder: {t}", .{err});
     };
     const root = try paths.real_path(gpa, io, base);
     defer gpa.free(root);
@@ -3443,25 +3445,25 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const worker_exe: []const u8 = if (exit) |fixture| executable: {
-        const path = try paths.join(arena, .native, &.{ root, "fake_worker" });
+    const subagent_exe: []const u8 = if (exit) |fixture| executable: {
+        const path = try paths.join(arena, .native, &.{ root, "fake_subagent" });
         const script = try std.mem.concat(arena, u8, &.{ "#!/bin/sh\n", fixture.script });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = script });
         try testing.expectEqual(@as(c_int, 0), c.chmod(try arena.dupeSentinel(u8, path, 0), 0o755));
         break :executable path;
     } else "";
-    // The agent script has its own file: the rename below replaces the worker binary.
+    // The agent script has its own file: the rename below replaces the subagent binary.
     const agent_entry: []const u8 = if (exit != null and exit.?.agent) entry: {
         const path = try paths.join(arena, .native, &.{ root, "agent.sh" });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = exit.?.script });
-        break :entry try arena.print("YMIR_WORKER_AGENT=/bin/sh {s}", .{path});
+        break :entry try arena.print("YMIR_SUBAGENT_AGENT=/bin/sh {s}", .{path});
     } else "";
-    const worker_env: []const []const u8 = if (agent_entry.len > 0) &.{agent_entry} else &.{};
+    const subagent_env: []const []const u8 = if (agent_entry.len > 0) &.{agent_entry} else &.{};
 
     // A crash record opens the scheduler before the test rings its bell.
     const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
     try std.Io.Dir.cwd().createDirPath(io, records_dir);
-    try host.records.write_worker_roots(io, records_dir, &.{root});
+    try host.records.write_subagent_roots(io, records_dir, &.{root});
     const db_path = try paths.project_file(gpa, .native, root, .project_db);
     defer gpa.free(db_path);
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
@@ -3480,8 +3482,8 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
         .clock = clock.clock(),
-        .worker_exe = worker_exe,
-        .worker_env = worker_env,
+        .subagent_exe = subagent_exe,
+        .subagent_env = subagent_env,
         .records_dir = records_dir,
         .build = "test",
         .ready = Ready.on_ready,
@@ -3499,18 +3501,18 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     var ports_buffer: [4]u16 = undefined;
     const ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
-    // The open of the scheduler does not pin the worker binary: the first worker start does.
+    // The open of the scheduler does not pin the subagent binary: the first subagent start does.
     const state = try paths.project_file(arena, .native, root, .state);
     const pin_folder = try paths.join(arena, .native, &.{ state, "bin" });
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, pin_folder, .{}));
 
     // Install build B by rename. The parent must still receive the exit reason from A.
     if (exit != null) {
-        const next = try paths.join(arena, .native, &.{ root, "next_worker" });
+        const next = try paths.join(arena, .native, &.{ root, "next_subagent" });
         const cwd = std.Io.Dir.cwd();
         try cwd.writeFile(io, .{ .sub_path = next, .data = "#!/bin/sh\nexit 42\n" });
         try testing.expectEqual(0, c.chmod(try arena.dupeSentinel(u8, next, 0), 0o755));
-        try cwd.rename(next, cwd, worker_exe, io);
+        try cwd.rename(next, cwd, subagent_exe, io);
     }
     var run: Run = .{ .restart = .temporary, .worktree = false };
     defer run.deinit(gpa);
@@ -3542,7 +3544,7 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
 
     if (exit) |fixture| {
         const expected = try arena.print(
-            "[ymir_worker FAILED] **worker** (runId `yw_host1`, exit 1) one (died: {s})" ++
+            "[ymir_subagent FAILED] **subagent** (runId `yw_host1`, exit 1) one (died: {s})" ++
                 " · cause crash\n\nIt was temporary: not restarted.\n" ++
                 "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
                 "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
@@ -3575,8 +3577,12 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
             const cwd = std.Io.Dir.cwd();
             try testing.expectError(error.FileNotFound, cwd.statFile(io, pin_folder, .{}));
         } else {
-            // The worker started from the pin of this build.
-            const pinned = try paths.join(arena, .native, &.{ pin_folder, "test", "fake_worker" });
+            // The subagent started from the pin of this build.
+            const pinned = try paths.join(
+                arena,
+                .native,
+                &.{ pin_folder, "test", "fake_subagent" },
+            );
             _ = try std.Io.Dir.cwd().statFile(io, pinned, .{});
         }
     }
@@ -3592,26 +3598,26 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     );
 }
 
-/// Starts a host for `root` with `worker_exe` and waits until it listens; `ready` and `code`
+/// Starts a host for `root` with `subagent_exe` and waits until it listens; `ready` and `code`
 /// outlive the thread.
-fn start_worker_host(
+fn start_subagent_host(
     root: []const u8,
     resolved: *const project.Resolved,
     listen_dir: []const u8,
     records_dir: []const u8,
-    worker_exe: []const u8,
+    subagent_exe: []const u8,
     clock: *@import("../clock.zig").FakeClock,
     stub: *StubStarter,
     ready: *Ready,
     code: *u8,
 ) !std.Thread {
-    try host.records.write_worker_roots(testing.io, records_dir, &.{root});
+    try host.records.write_subagent_roots(testing.io, records_dir, &.{root});
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
         .clock = clock.clock(),
-        .worker_exe = worker_exe,
+        .subagent_exe = subagent_exe,
         .records_dir = records_dir,
         .build = "test",
         .ready = Ready.on_ready,
@@ -3632,8 +3638,8 @@ fn line_count(path: []const u8) !usize {
     return std.mem.count(u8, data, "\n");
 }
 
-// reference: src/worker_host/orphan_wait_test.odin:67
-test "host workers: a wait end sleeps without a process; mail wakes it after a restart" {
+// reference: src/subagent_host/orphan_wait_test.odin:67
+test "host subagents: a wait end sleeps without a process; mail wakes it after a restart" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3648,17 +3654,17 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     const arena = arena_state.allocator();
     const base = try @import("safe_root").create_host_root(arena, io);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
-        std.log.warn("cannot remove worker test folder: {t}", .{err});
+        std.log.warn("cannot remove subagent test folder: {t}", .{err});
     };
     const root = try paths.real_path(arena, io, base);
     const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
     const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
     try std.Io.Dir.cwd().createDirPath(io, records_dir);
     const resolved = try project.resolve(arena, io, root, true);
-    // Each start of the worker adds a line; the first turn ends in a wait for a message.
+    // Each start of the subagent adds a line; the first turn ends in a wait for a message.
     const starts = try paths.join(arena, .native, &.{ root, "starts" });
-    const worker_exe = try paths.join(arena, .native, &.{ root, "fake_worker" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = try arena.print(
+    const subagent_exe = try paths.join(arena, .native, &.{ root, "fake_subagent" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = subagent_exe, .data = try arena.print(
         "#!/bin/sh\necho start >> '{s}'\n" ++
             "if [ \"$(wc -l < '{s}')\" -eq 1 ]; then\n" ++
             "printf '%s\\n' '{{\"type\":\"end\",\"status\":\"wait\",\"text\":\"\"," ++
@@ -3667,7 +3673,7 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
             "\"text\":\"woke\"}}'\nfi\n",
         .{ starts, starts },
     ) });
-    const exe_z = try arena.dupeSentinel(u8, worker_exe, 0);
+    const exe_z = try arena.dupeSentinel(u8, subagent_exe, 0);
     try testing.expectEqual(@as(c_int, 0), c.chmod(exe_z, 0o755));
     {
         const s_db = try session_module.db_path(arena, root, SESSION);
@@ -3685,12 +3691,12 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     var stub: StubStarter = .{};
     var ready: Ready = .{};
     var code: u8 = 99;
-    var thread: ?std.Thread = try start_worker_host(
+    var thread: ?std.Thread = try start_subagent_host(
         root,
         &resolved,
         listen_dir,
         records_dir,
-        worker_exe,
+        subagent_exe,
         &clock,
         &stub,
         &ready,
@@ -3763,19 +3769,19 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     }
     try testing.expectEqual(@as(usize, 1), try line_count(starts));
 
-    // The host stops and starts again: recover_worker_roots runs before ready fires.
+    // The host stops and starts again: recover_subagent_roots runs before ready fires.
     host.request_stop();
     thread.?.join();
     thread = null;
     try testing.expectEqual(@as(u8, 0), code);
     ready = .{};
     code = 99;
-    thread = try start_worker_host(
+    thread = try start_subagent_host(
         root,
         &resolved,
         listen_dir,
         records_dir,
-        worker_exe,
+        subagent_exe,
         &clock,
         &stub,
         &ready,
@@ -3856,7 +3862,7 @@ fn request_and_update(
     return error.NotFound;
 }
 
-/// Asks subagents/list until the worker shows `state`. Returns the last list reply.
+/// Asks subagents/list until the subagent shows `state`. Returns the last list reply.
 fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]const u8 {
     var needle_buffer: [48]u8 = undefined;
     const needle = try std.mem.print(&needle_buffer, "\"state\":\"{s}\"", .{state});
@@ -3877,7 +3883,7 @@ fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]con
 }
 
 // no reference test: git grep -n 'subagents/list' a0301b53d -- 'src/*test*.odin'
-test "host workers: list, pause, resume, cancel and discard emit subagent.updated" {
+test "host subagents: list, pause, resume, cancel and discard emit subagent.updated" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3906,16 +3912,16 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
-    // The fake worker runner: it takes any arguments and runs until it is stopped.
-    const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
-    defer gpa.free(worker_exe);
+    // The fake subagent runner: it takes any arguments and runs until it is stopped.
+    const subagent_exe = try paths.join(gpa, .native, &.{ root, "fake_subagent" });
+    defer gpa.free(subagent_exe);
     try std.Io.Dir.cwd().writeFile(
         io,
-        .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
+        .{ .sub_path = subagent_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
     );
-    const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
-    defer gpa.free(worker_exe_z);
-    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
+    const subagent_exe_z = try gpa.dupeSentinel(u8, subagent_exe, 0);
+    defer gpa.free(subagent_exe_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(subagent_exe_z, 0o755));
 
     var stub: StubStarter = .{};
     var ready: Ready = .{};
@@ -3930,7 +3936,7 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         .ready = Ready.on_ready,
         .ready_context = &ready,
         .pool_threads = 1,
-        .worker_exe = worker_exe,
+        .subagent_exe = subagent_exe,
     }, &code });
     var joined = false;
     defer if (!joined) {
@@ -3957,7 +3963,7 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
     );
 
-    // No worker yet: an empty list, which leaves its member out.
+    // No subagent yet: an empty list, which leaves its member out.
     try testing.expectEqualStrings("{}", try result_of(try send_request(
         &client,
         &buffer,
@@ -3991,19 +3997,19 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const listed = try codec.decode(
-            protocol.WorkersListResult,
+            protocol.SubagentsListResult,
             arena_state.allocator(),
             try result_of(running),
             null,
         );
-        try testing.expectEqual(@as(usize, 1), listed.workers.len);
-        const w = listed.workers[0];
+        try testing.expectEqual(@as(usize, 1), listed.subagents.len);
+        const w = listed.subagents[0];
         try testing.expectEqualStrings(run_id, w.session);
         try testing.expectEqualStrings("running", w.state);
         try testing.expectEqual(@as(?i64, 2), w.plan);
         try testing.expectEqual(@as(?i64, 3), w.step);
         try testing.expectEqualStrings("do", w.task);
-        try testing.expectEqualStrings("worker", w.agent);
+        try testing.expectEqualStrings("subagent", w.agent);
         try testing.expectEqualStrings("running", w.phase);
         try testing.expectEqualStrings("working", w.reason);
         try testing.expectEqualStrings("sup:s_1", w.parent_id);
@@ -4032,10 +4038,10 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
     )));
     _ = try list_until(&client, &buffer, &id, "running");
 
-    // Change model: the user picks a running worker's model and thinking value; a bad model, a
-    // bad thinking value and an unknown worker are refused with the reference texts.
-    // reference: src/worker_host/set_model_test.odin:90 (test_set_model_refused: "bad model",
-    // "no worker", "the user may"); texts: src/worker_host/set_model.odin:51, :82, :116.
+    // Change model: the user picks a running subagent's model and thinking value; a bad model, a
+    // bad thinking value and an unknown subagent are refused with the reference texts.
+    // reference: src/subagent_host/set_model_test.odin:90 (test_set_model_refused: "bad model",
+    // "no subagent", "the user may"); texts: src/subagent_host/set_model.odin:51, :82, :116.
     var pick_buffer: [160]u8 = undefined;
     const pick = try std.mem.print(
         &pick_buffer,
@@ -4085,8 +4091,8 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         "subagents/set_model",
         "{\"session\":\"yw_none\",\"model\":\"a/b\"}",
     );
-    const no_worker = "\"message\":\"no worker \\\"yw_none\\\"\"";
-    try testing.expect(std.mem.find(u8, nobody, no_worker) != null);
+    const no_subagent = "\"message\":\"no subagent \\\"yw_none\\\"\"";
+    try testing.expect(std.mem.find(u8, nobody, no_subagent) != null);
     try testing.expect(std.mem.find(u8, nobody, "\"kind\":\"not_found\"") != null);
 
     // Cancel: it ends, and the event says so.
@@ -4099,10 +4105,10 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         params,
         "cancelled",
     )));
-    // An ended worker leaves the list: the list shows live workers only.
+    // An ended subagent leaves the list: the list shows live subagents only.
     try list_until_gone(&client, &buffer, &id, run_id);
-    // An ended worker keeps a new model for its next resume.
-    // reference: src/worker_host/set_model_test.odin:110 (test_set_model_ended_resumes)
+    // An ended subagent keeps a new model for its next resume.
+    // reference: src/subagent_host/set_model_test.odin:110 (test_set_model_ended_resumes)
     const ended_pick = try std.mem.print(
         &pick_buffer,
         "{{\"session\":\"{s}\",\"model\":\"fake/after\"}}",
@@ -4112,10 +4118,10 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         "{}",
         try result_of(try send_request(&client, &buffer, 115, "subagents/set_model", ended_pick)),
     );
-    // A person resumes an ended worker: it runs again. A cancel ends it again; a second cancel
+    // A person resumes an ended subagent: it runs again. A cancel ends it again; a second cancel
     // changes nothing; an unknown one is not found.
-    // reference: src/worker_host/scheduler.odin:488 (a user resume needs no command right),
-    // :528 and src/worker_host/actor.odin:298 (a resume queues an ended run again).
+    // reference: src/subagent_host/scheduler.odin:488 (a user resume needs no command right),
+    // :528 and src/subagent_host/actor.odin:298 (a resume queues an ended run again).
     try testing.expectEqualStrings("{}", try result_of(try request_and_update(
         &client,
         &buffer,
@@ -4141,7 +4147,7 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         "{}",
         try result_of(try send_request(&client, &buffer, 104, "subagents/cancel", params)),
     );
-    // reference: src/worker_host/scheduler.odin:487 (`no worker %q`)
+    // reference: src/subagent_host/scheduler.odin:487 (`no subagent %q`)
     const no_resume = try send_request(
         &client,
         &buffer,
@@ -4149,7 +4155,7 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
         "subagents/resume",
         "{\"session\":\"yw_none\"}",
     );
-    try testing.expect(std.mem.find(u8, no_resume, no_worker) != null);
+    try testing.expect(std.mem.find(u8, no_resume, no_subagent) != null);
     try testing.expect(std.mem.find(u8, no_resume, "\"kind\":\"not_found\"") != null);
     const unknown = try send_request(
         &client,
@@ -4160,7 +4166,7 @@ test "host workers: list, pause, resume, cancel and discard emit subagent.update
     );
     try testing.expect(std.mem.find(u8, unknown, "\"kind\":\"not_found\"") != null);
 
-    // Discard of a live worker ends it too.
+    // Discard of a live subagent ends it too.
     const second = try send_request(
         &client,
         &buffer,
@@ -4265,7 +4271,7 @@ fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !vo
     return error.NotFound;
 }
 
-test "host workers: discard of a worker whose tree holds an uncommitted file removes the tree and the branch; a refused cleanup gives conflict after the cancel" {
+test "host subagents: discard removes uncommitted tree and branch; refused cleanup conflicts" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -4304,15 +4310,15 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     try testing.expect(try git_ok(io, root, &(who ++
         [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" })));
 
-    const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
-    defer gpa.free(worker_exe);
+    const subagent_exe = try paths.join(gpa, .native, &.{ root, "fake_subagent" });
+    defer gpa.free(subagent_exe);
     try std.Io.Dir.cwd().writeFile(
         io,
-        .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
+        .{ .sub_path = subagent_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
     );
-    const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
-    defer gpa.free(worker_exe_z);
-    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
+    const subagent_exe_z = try gpa.dupeSentinel(u8, subagent_exe, 0);
+    defer gpa.free(subagent_exe_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(subagent_exe_z, 0o755));
 
     const db_path = try paths.project_file(gpa, .native, root, .project_db);
     defer gpa.free(db_path);
@@ -4326,7 +4332,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     const records_dir = try paths.join(gpa, .native, &.{ listen_dir, "procs" });
     defer gpa.free(records_dir);
     try std.Io.Dir.cwd().createDirPath(io, records_dir);
-    try host.records.write_worker_roots(io, records_dir, &.{root});
+    try host.records.write_subagent_roots(io, records_dir, &.{root});
 
     // A run whose tree a person kept, and that runs again (as after a resume): the host's
     // restart queues it, and it runs with its cleanup done.
@@ -4360,7 +4366,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         .ready = Ready.on_ready,
         .ready_context = &ready,
         .pool_threads = 1,
-        .worker_exe = worker_exe,
+        .subagent_exe = subagent_exe,
     }, &code });
     var joined = false;
     defer if (!joined) {
@@ -4387,7 +4393,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
     );
 
-    // A run with its own tree, as a worker's start tool asks for it.
+    // A run with its own tree, as a subagent's start tool asks for it.
     var run: Run = .{};
     defer run.deinit(gpa);
     try run.set(gpa, "id", "yw_gone");
@@ -4473,7 +4479,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     );
     try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
     try testing.expect(std.mem.find(u8, refused, "the run does not wait for its cleanup") != null);
-    // It ran before the discard: it leaves the list of live workers when the cancel ends it.
+    // It ran before the discard: it leaves the list of live subagents when the cancel ends it.
     try list_until_gone(&client, &buffer, &id, "yw_kept");
     _ = try std.Io.Dir.cwd().statFile(io, kept_tree, .{});
     try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++
@@ -4587,7 +4593,7 @@ test "host: session/read with root opens a session of a project the host did not
     try testing.expect(std.mem.find(u8, stats_reply, "\"result\":{}") != null);
 }
 
-test "host workers: subagent.updated is durable and replays via after_seq" {
+test "host subagents: subagent.updated is durable and replays via after_seq" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -4615,15 +4621,15 @@ test "host workers: subagent.updated is durable and replays via after_seq" {
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
-    const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
-    defer gpa.free(worker_exe);
+    const subagent_exe = try paths.join(gpa, .native, &.{ root, "fake_subagent" });
+    defer gpa.free(subagent_exe);
     try std.Io.Dir.cwd().writeFile(
         io,
-        .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
+        .{ .sub_path = subagent_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
     );
-    const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
-    defer gpa.free(worker_exe_z);
-    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
+    const subagent_exe_z = try gpa.dupeSentinel(u8, subagent_exe, 0);
+    defer gpa.free(subagent_exe_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(subagent_exe_z, 0o755));
 
     var stub: StubStarter = .{};
     var ready: Ready = .{};
@@ -4638,7 +4644,7 @@ test "host workers: subagent.updated is durable and replays via after_seq" {
         .ready = Ready.on_ready,
         .ready_context = &ready,
         .pool_threads = 1,
-        .worker_exe = worker_exe,
+        .subagent_exe = subagent_exe,
     }, &code });
     var joined = false;
     defer if (!joined) {
@@ -4685,7 +4691,7 @@ test "host workers: subagent.updated is durable and replays via after_seq" {
     ));
     _ = try client.expect("\"id\":3,");
 
-    // A worker starts and is cancelled: the runner gets each change as the host's note.
+    // A subagent starts and is cancelled: the runner gets each change as the host's note.
     const started = try send_request(
         &client,
         &buffer,
@@ -4712,14 +4718,17 @@ test "host workers: subagent.updated is durable and replays via after_seq" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const Note = struct { method: []const u8, params: struct { data: protocol.WorkerUpdatedData } };
+    const Note = struct {
+        method: []const u8,
+        params: struct { data: protocol.SubagentUpdatedData },
+    };
     var cancelled_seq: i64 = 0;
     for (0..LINES_MAX) |_| {
         const line = try runner.expect("\"method\":\"host/subagent.updated\"");
         try testing.expect(std.mem.find(u8, line, "\"id\"") == null);
         const note = try codec.decode(Note, arena, line, null);
         try testing.expectEqualStrings(run_id, note.params.data.session);
-        const seq = try writer.append(1, protocol.EventOf(protocol.WorkerUpdatedData){
+        const seq = try writer.append(1, protocol.EventOf(protocol.SubagentUpdatedData){
             .session = SESSION,
             .type = .@"subagent.updated",
             .at = "2026-01-02T03:05:00.000Z",
@@ -5128,7 +5137,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     try run_git(arena, root, &.{ "add", "README.md" });
     try run_git(arena, root, &.{ "commit", "-q", "-m", "init" });
 
-    // Create two session databases and a project.db with a completed worker candidate.
+    // Create two session databases and a project.db with a completed subagent candidate.
     const s1_db = try session_module.db_path(arena, root, "s_1");
     {
         var w1 = try session_module.Writer.open(gpa, io, s1_db, "s_1", 1);
@@ -5141,7 +5150,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     }
     const store = @import("../store/store.zig");
     const run_module = @import("../subagent/run.zig");
-    const workers_db = @import("../subagent/db.zig");
+    const subagents_db = @import("../subagent/db.zig");
     const wt_clean_dir = try paths.join(arena, .native, &.{ root, ".ymir", "local", "worktrees", "yw_clean1" });
     try std.Io.Dir.cwd().createDirPath(io, wt_clean_dir);
     {
@@ -5153,7 +5162,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         defer pdb.close();
         const r_clean: run_module.Run = .{
             .id = "yw_clean1",
-            .name = "worker-clean",
+            .name = "subagent-clean",
             .task = "finish task",
             .worktree = true,
             .wt_path = wt_clean_dir,
@@ -5164,7 +5173,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
             .created_ms = 1000,
             .ended_ms = 2000,
         };
-        try workers_db.run_put(pdb, gpa, &r_clean, "s_1", null);
+        try subagents_db.run_put(pdb, gpa, &r_clean, "s_1", null);
     }
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
@@ -5200,7 +5209,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     _ = try client.expect("\"id\":1,");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
 
-    // 1. session/subscribe snapshot includes rich workers from project.db.
+    // 1. session/subscribe snapshot includes rich subagents from project.db.
     const sub_reply = try send_request(
         &client,
         &buffer,
@@ -5208,9 +5217,9 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         "session/subscribe",
         "{\"session\":\"s_1\",\"snapshot\":\"full\"}",
     );
-    try testing.expect(std.mem.find(u8, sub_reply, "\"workers\":[") != null);
+    try testing.expect(std.mem.find(u8, sub_reply, "\"subagents\":[") != null);
     try testing.expect(std.mem.find(u8, sub_reply, "\"session\":\"yw_clean1\"") != null);
-    try testing.expect(std.mem.find(u8, sub_reply, "\"name\":\"worker-clean\"") != null);
+    try testing.expect(std.mem.find(u8, sub_reply, "\"name\":\"subagent-clean\"") != null);
 
     // 2. External flock on s_2 shows held_outside in session/close and x-ymir/session/trash.
     {
@@ -5310,9 +5319,9 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
             try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id}),
         ));
         const sum = try codec.decode(protocol.XHostSummaryResult, arena, sum_raw, null);
-        try testing.expectEqual(@as(usize, 0), sum.active_workers.len);
-        try testing.expectEqual(@as(usize, 1), sum.cleanup_workers.len);
-        try testing.expectEqualStrings("yw_clean1", sum.cleanup_workers[0].session);
+        try testing.expectEqual(@as(usize, 0), sum.active_subagents.len);
+        try testing.expectEqual(@as(usize, 1), sum.cleanup_subagents.len);
+        try testing.expectEqualStrings("yw_clean1", sum.cleanup_subagents[0].session);
 
         const plan_raw = try result_of(try send_request(
             &client,
@@ -5321,7 +5330,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
             "x-ymir/subagents/cleanup",
             "{\"action\":\"plan\",\"runs\":[\"yw_clean1\"]}",
         ));
-        const plan = try codec.decode(protocol.XWorkerCleanupResult, arena, plan_raw, null);
+        const plan = try codec.decode(protocol.XSubagentCleanupResult, arena, plan_raw, null);
         try testing.expectEqual(@as(usize, 1), plan.plan.len);
         try testing.expectEqualStrings("yw_clean1", plan.plan[0].run_id);
 
@@ -5332,11 +5341,11 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
             "x-ymir/subagents/cleanup",
             "{\"action\":\"keep\",\"runs\":[\"yw_clean1\"]}",
         ));
-        const kept = try codec.decode(protocol.XWorkerCleanupResult, arena, keep_raw, null);
+        const kept = try codec.decode(protocol.XSubagentCleanupResult, arena, keep_raw, null);
         try testing.expectEqual(@as(usize, 1), kept.ended.len);
     }
 
-    // 5b. x-ymir/subagents/limits: two windows, as src/agent/workers_test.odin:489. A first
+    // 5b. x-ymir/subagents/limits: two windows, as src/agent/subagents_test.odin:489. A first
     // send writes only where no limits are yet; the last change wins.
     {
         const limits_module = @import("../subagent/limits.zig");
@@ -5537,9 +5546,9 @@ test "host: session/create always starts on ymir and ignores driver and backend"
     try testing.expect(std.mem.find(u8, recorded, "--backend") == null);
 }
 
-// no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference GUI
-//   reads the worker's run folder itself; audit 1202 B4 "Transcript file not found")
-test "host worker transcript: a subscribe to a run id reads its run folder" {
+// no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_subagents.odin (the reference GUI
+//   reads the subagent's run folder itself; audit 1202 B4 "Transcript file not found")
+test "host subagent transcript: a subscribe to a run id reads its run folder" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -5566,13 +5575,13 @@ test "host worker transcript: a subscribe to a run id reads its run folder" {
     const listen_dir = try paths.join(arena, .native, &.{ base_real, "listen" });
     const state_root = try state_tmp.dir.realPathFileAlloc(io, ".", arena);
     try std.Io.Dir.cwd().createDirPath(io, root);
-    // The host gives a worker runner this file (workers.zig `start_options`).
+    // The host gives a subagent runner this file (subagents.zig `start_options`).
     const run_folder = try paths.run_file(arena, .native, root, .run, "yw_r1");
-    const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
+    const subagent_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     {
         var writer = try session_module.Writer.open(gpa, io, try arena.dupeSentinel(
             u8,
-            worker_db,
+            subagent_db,
             0,
         ), "yw_r1", 1);
         writer.close();
@@ -5662,8 +5671,8 @@ fn scan_for(fd: c.fd_t, needle: []const u8, after: *[64]u8) ![]const u8 {
 
 // no reference test: the reference GUI reads its runs from the project's db
 // (git grep -n 'subagents/list' a0301b53d -- src finds no wire method). The user's start view
-// lost its link on a session with many workers: the reply was over MESSAGE_BYTES_MAX.
-test "host workers: a list over the message limit keeps the link and answers with what fits" {
+// lost its link on a session with many subagents: the reply was over MESSAGE_BYTES_MAX.
+test "host subagents: a list over the message limit keeps the link and answers with what fits" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -5707,12 +5716,12 @@ test "host workers: a list over the message limit keeps the link and answers wit
         // with a task of 5000 bytes each: about 5 MB of rows.
         try db.exec(
             \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1024)
-            \\INSERT INTO run(id, parent, name, state, created, data, session, supervisor)
+            \\INSERT INTO run(id, parent, name, state, created, data, session)
             \\ SELECT 'yw_' || i, 'sup:s_1', 'w' || i, 'done', i,
             \\ '{"id":"yw_' || i || '","parent":"sup:s_1","cleanup":"waiting",' ||
             \\ '"cleanup_why":"needs you: the worktree holds files",' ||
             \\ '"task":"' || printf('%.5000c', 'x') ||
-            \\ '"}', 's_1', 's_1' FROM n
+            \\ '"}', 's_1' FROM n
         );
     }
 
@@ -5753,18 +5762,19 @@ test "host workers: a list over the message limit keeps the link and answers wit
     );
     var after: [64]u8 = undefined;
     const list = try scan_for(client.fd, "\"id\":3,", &after);
-    try testing.expect(std.mem.startsWith(u8, list, "\"result\":{\"workers\":[{"));
+    try testing.expect(std.mem.startsWith(u8, list, "\"result\":{\"subagents\":[{"));
     const next = try scan_for(client.fd, "\"id\":4,", &after);
     try testing.expect(std.mem.startsWith(u8, next, "\"result\":"));
     comptime std.debug.assert(5000 * 1024 > frame.MESSAGE_BYTES_MAX);
 }
 
-test "host: session/items serves a worker run folder before a cursor" {
+test "host: session/items serves a subagent run folder before a cursor" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
     const root_rel = try paths.join(gpa, .native, &.{ ".zig-cache/tmp", &tmp.sub_path });
     defer gpa.free(root_rel);
     const root = try paths.real_path(gpa, io, root_rel);
@@ -6730,7 +6740,7 @@ test "host: unknown or wrong-project session returns not_found without starting 
         try testing.expect(std.mem.find(u8, reply, "\"not_found\"") != null);
     }
 
-    // 3. Worker run folder: session/read & settings/read return not_found; items succeeds.
+    // 3. Subagent run folder: session/read & settings/read return not_found; items succeeds.
     const run_read = try send_request(
         &client,
         &line,

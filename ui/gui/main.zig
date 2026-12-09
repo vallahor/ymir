@@ -496,9 +496,9 @@ const Fixture = struct {
     /// The error toasts, oldest first, and the disk's free bytes.
     errors: []const []const u8 = &.{},
     disk_free: ?u64 = null,
-    /// A worker of the snapshot's roster whose tab is on screen, and its own snapshot.
-    worker_open: ?[]const u8 = null,
-    worker_snapshot: ?wire.Snapshot = null,
+    /// A subagent of the snapshot's roster whose tab is on screen, and its own snapshot.
+    subagent_open: ?[]const u8 = null,
+    subagent_snapshot: ?wire.Snapshot = null,
 };
 
 fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
@@ -511,8 +511,8 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
     if (fixture.snapshot) |snapshot| {
         try app.timeline.load(arena, snapshot);
-        // The snapshot's roster, as `session/subscribe` gives it: the sidebar's worker rows.
-        _ = app.load_workers(snapshot.workers);
+        // The snapshot's roster, as `session/subscribe` gives it: the sidebar's subagent rows.
+        _ = app.load_subagents(snapshot.subagents);
     }
     app.composer.set_text(fixture.draft);
     if (fixture.draft_image) |encoded| try load_draft_image(app, arena, encoded);
@@ -524,12 +524,12 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
     if (fixture.disk_free) |free| app.toasts.observe_disk(free);
-    const worker = fixture.worker_open orelse return;
-    const index = app.workers.find(worker) orelse return error.UnknownSubagent;
-    app.open_worker(@backingInt(index));
-    if (fixture.worker_snapshot) |snapshot| {
-        try app.worker_timeline.load(arena, snapshot);
-        app.set_worker_load(worker, .ready);
+    const subagent = fixture.subagent_open orelse return;
+    const index = app.subagents.find(subagent) orelse return error.UnknownSubagent;
+    app.open_subagent(@backingInt(index));
+    if (fixture.subagent_snapshot) |snapshot| {
+        try app.subagent_timeline.load(arena, snapshot);
+        app.set_subagent_load(subagent, .ready);
     }
 }
 
@@ -712,7 +712,7 @@ fn app_screen(
     const exe_len = std.process.executablePath(io, &exe_buffer) catch 0;
     app.settings_window.set_executable(exe_buffer[0..exe_len], init.environ_map.get("HOME") orelse "");
     try persistence.restore(&app, project_folder);
-    try persistence.restore_workers(io, &app);
+    try persistence.restore_subagents(io, &app);
     set_rebuild_source(&app, io, init.environ_map);
     app.alert_state.env_override = ymir_app.dialogs.AlertState.parse_env(
         init.environ_map.get("YMIR_NOTIFY"),
@@ -906,7 +906,7 @@ fn app_loop(
     arena_state: *std.heap.ArenaAllocator,
     loop: Loop,
 ) !LoopEnd {
-    var github: @import("github_worker.zig") = .{ .source = .{
+    var github: @import("github_loader.zig") = .{ .source = .{
         .mode = if (loop.environ.get("YMIR_GITHUB_FAKE")) |folder|
             .{ .fixtures = .{ .folder = folder } }
         else
@@ -1120,7 +1120,7 @@ fn app_loop(
             if (had_diff and !app.diff_pending) pending = .intent;
             if (app.host_status.state != before) pending = .host;
             if (had_host_work and !ymir_app.link.has_pending_work(app)) pending = .intent;
-            // New worker counts draw; a worker behind the read budget gets the next poll.
+            // New subagent counts draw; a subagent behind the read budget gets the next poll.
             if (app.subagent_diff.take_redraw()) pending = .intent;
             // Paths answered by the host: draw again with them.
             if (app.paths.take_changed()) pending = .intent;

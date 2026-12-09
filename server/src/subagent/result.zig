@@ -1,4 +1,4 @@
-//! Typed worker results per task kind, validated at done{} and stored with the run result.
+//! Typed subagent results per task kind, validated at done{} and stored with the run result.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -897,7 +897,7 @@ fn has_rework_for(
 
 const testing = std.testing;
 
-test "workers result: encode and decode round-trip for every task kind" {
+test "subagents result: encode and decode round-trip for every task kind" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -962,7 +962,7 @@ test "workers result: encode and decode round-trip for every task kind" {
     }
 }
 
-test "workers result: decode rejects invalid verdict and oversized lists" {
+test "subagents result: decode rejects invalid verdict and oversized lists" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -982,7 +982,7 @@ test "workers result: decode rejects invalid verdict and oversized lists" {
     try testing.expectError(error.LimitExceeded, decode(arena, .docs, big));
 }
 
-test "workers result: write_line_segment formats each kind and leaves code empty" {
+test "subagents result: write_line_segment formats each kind and leaves code empty" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

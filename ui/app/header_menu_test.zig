@@ -1,4 +1,4 @@
-//! Header controls: mode descriptions/highlight/gate chip, menu_place, project/worker menus.
+//! Header controls: mode descriptions/highlight/gate chip, menu_place, project/subagent menus.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -111,10 +111,10 @@ test "header: project crumb menu lists Open, Recent (capped at 8), and New sessi
 }
 
 // reference: src/gui/app_header.odin:539
-test "header: workers menu shows fork parent lineage and selects parent session" {
-    try testing.expectEqual(@as(u32, 0), crumb_menu.worker_item_row(0, 0));
-    try testing.expectEqual(@as(u32, 2), crumb_menu.worker_item_row(1, 0));
-    try testing.expectEqual(@as(u32, 1), crumb_menu.worker_item_row(1, 2));
+test "header: subagents menu shows fork parent lineage and selects parent session" {
+    try testing.expectEqual(@as(u32, 0), crumb_menu.subagent_item_row(0, 0));
+    try testing.expectEqual(@as(u32, 2), crumb_menu.subagent_item_row(1, 0));
+    try testing.expectEqual(@as(u32, 1), crumb_menu.subagent_item_row(1, 2));
 
     var app: App = .init(gpa);
     defer app.deinit();

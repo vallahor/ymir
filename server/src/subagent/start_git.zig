@@ -142,8 +142,8 @@ fn git(
     return if (result.term.success()) result.stdout else null;
 }
 
-// reference: src/agent_core/worker_scout_bounds_test.odin:12
-test "ledger harness reference: worker git state bounds and escapes dirty names" {
+// reference: src/agent_core/subagent_scout_bounds_test.odin:12
+test "ledger harness reference: subagent git state bounds and escapes dirty names" {
     const testing = std.testing;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

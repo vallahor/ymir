@@ -51,7 +51,7 @@ pub const SearchTool = enum {
     odin,
 };
 pub const Scope = struct { at: i32 = 0, keep: i32 = 0 };
-pub const Context = struct { main: Scope = .{}, workers: Scope = .{} };
+pub const Context = struct { main: Scope = .{}, subagents: Scope = .{} };
 pub const Trigger = struct { symbol: i32, action: enum { off, files, commands, skills, bash } };
 const TRIGGERS = [5]Trigger{
     .{ .symbol = '@', .action = .files },
@@ -73,10 +73,10 @@ pub const Budget = struct {
     growth_tokens: f64 = 20,
     growth_cost: f64 = 20,
     growth_time: f64 = 20,
-    multiplier_worker: f64 = 1,
+    multiplier_subagent: f64 = 1,
     multiplier_reviewer: f64 = 0.75,
     multiplier_small: f64 = 0.5,
-    multiplier_supervisor: f64 = 1.25,
+    multiplier_orchestrator: f64 = 1.25,
 };
 pub const Spacing = struct {
     scale: i32 = 100,
@@ -87,7 +87,7 @@ pub const Spacing = struct {
     tool_row: i32 = 2,
     notice: i32 = 3,
     queue: i32 = 12,
-    worker_row: i32 = 24,
+    subagent_row: i32 = 24,
 };
 pub const Settings = struct {
     codemode_preferred: bool = true,
@@ -123,20 +123,20 @@ pub const Settings = struct {
     images_folded: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
-    worker_bar_bottom: bool = false,
+    subagent_bar_bottom: bool = false,
     /// No choice yet: use the system default.
     reduce_motion: ?bool = null,
     chat_rich_blocks: bool = true,
     shadows: bool = true,
     vsync_off: bool = false,
     spacing: Spacing = .{},
-    workers_budget: Budget = .{},
-    workers_max: i32 = 4,
-    workers_max_session: i32 = 4,
-    workers_extra: i32 = 4,
-    quit_workers: QuitSubagents = .ask,
-    worker_quota_confirm: i32 = 80,
-    workers_cleanup_s: i32 = 10,
+    subagents_budget: Budget = .{},
+    subagents_max: i32 = 4,
+    subagents_max_session: i32 = 4,
+    subagents_extra: i32 = 4,
+    quit_subagents: QuitSubagents = .ask,
+    subagent_quota_confirm: i32 = 80,
+    subagents_cleanup_s: i32 = 10,
     vcs: VcsMode = .auto,
     side_active_only: bool = false,
     ctx: Context = .{},
@@ -152,7 +152,7 @@ pub const Settings = struct {
 };
 
 pub fn validate(settings: *Settings) error{InvalidState}!void {
-    const budget = settings.workers_budget;
+    const budget = settings.subagents_budget;
     if (budget.rounds < 0 or budget.rounds > 3) return error.InvalidState;
     if (budget.review_percent < 1 or budget.review_percent > 99) return error.InvalidState;
     if (budget.initial_turns < 1 or budget.initial_turns > 1_000_000) return error.InvalidState;
@@ -168,29 +168,29 @@ pub fn validate(settings: *Settings) error{InvalidState}!void {
         budget.growth_time,
     }) |n| if (!(n >= 0 and n <= 100)) return error.InvalidState;
     for ([_]f64{
-        budget.multiplier_worker,
+        budget.multiplier_subagent,
         budget.multiplier_reviewer,
         budget.multiplier_small,
-        budget.multiplier_supervisor,
+        budget.multiplier_orchestrator,
     }) |n| if (!(n >= 0 and n <= 10)) return error.InvalidState;
     settings.full_access_highlight_s = std.math.clamp(settings.full_access_highlight_s, 1, 300);
     settings.ui_scale = std.math.clamp(settings.ui_scale, 90, 130);
     settings.code_font = std.math.clamp(settings.code_font, 10, 20);
     settings.ui_font = std.math.clamp(settings.ui_font, 11, 20);
     settings.contrast = std.math.clamp(settings.contrast, 50, 200);
-    settings.workers_max = std.math.clamp(settings.workers_max, 1, 64);
-    settings.workers_max_session = std.math.clamp(settings.workers_max_session, 1, 64);
-    settings.workers_extra = std.math.clamp(settings.workers_extra, 0, 64);
-    settings.worker_quota_confirm = std.math.clamp(settings.worker_quota_confirm, 0, 100);
-    settings.workers_cleanup_s = std.math.clamp(settings.workers_cleanup_s, -1, 3600);
+    settings.subagents_max = std.math.clamp(settings.subagents_max, 1, 64);
+    settings.subagents_max_session = std.math.clamp(settings.subagents_max_session, 1, 64);
+    settings.subagents_extra = std.math.clamp(settings.subagents_extra, 0, 64);
+    settings.subagent_quota_confirm = std.math.clamp(settings.subagent_quota_confirm, 0, 100);
+    settings.subagents_cleanup_s = std.math.clamp(settings.subagents_cleanup_s, -1, 3600);
     settings.stub_days = std.math.clamp(settings.stub_days, 0, 3650);
     settings.spacing.scale = std.math.clamp(settings.spacing.scale, 25, 200);
-    settings.spacing.worker_row = std.math.clamp(settings.spacing.worker_row, 18, 40);
+    settings.spacing.subagent_row = std.math.clamp(settings.spacing.subagent_row, 18, 40);
     inline for (.{ "message", "footer", "reply", "run", "tool_row", "notice", "queue" }) |gap| {
         const field = &@field(settings.spacing, gap);
         field.* = std.math.clamp(field.*, 0, 40);
     }
-    for ([_]*Scope{ &settings.ctx.main, &settings.ctx.workers }) |scope| {
+    for ([_]*Scope{ &settings.ctx.main, &settings.ctx.subagents }) |scope| {
         scope.at = std.math.clamp(scope.at, 0, 10_000_000);
         scope.keep = std.math.clamp(scope.keep, 0, 10_000_000);
     }

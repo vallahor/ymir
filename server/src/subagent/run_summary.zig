@@ -1,6 +1,6 @@
 //! Persistent per-instance strategy stats in `run_summary` and durable run-folder archiving.
 //!
-//! Ephemeral worker runs are deleted from `run` after merge cleanup, so `record` writes one typed
+//! Ephemeral subagent runs are deleted from `run` after merge cleanup, so `record` writes one typed
 //! `run_summary` row before archiving and removing the worktree and `run` row.
 
 const std = @import("std");
@@ -665,7 +665,7 @@ test "run_summary: record and read typed strategy stats including nullable false
     const r: Run = .{
         .id = "yw_stats_1",
         .parent = "sup:s1",
-        .role = .worker,
+        .role = .subagent,
         .kind = .fix,
         .model = "test/model-a",
         .task = "Fix parser timeout\nsecond line ignored",
@@ -770,8 +770,8 @@ test "run_summary: delete_ephemeral_run refuses active run and purges terminal r
 
     // 1. Active (running) run MUST be refused and leave all rows intact.
     try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
-        \\ VALUES ('yw_live', 'sup:s1', 'live', 'running', 1, 0, '{}', 's1', 's1');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
+        \\ VALUES ('yw_live', 'sup:s1', 'live', 'running', 1, 0, '{}', 's1');
         \\INSERT INTO event (at, run, kind, text) VALUES (1, 'yw_live', 'note', 'active');
     );
     try testing.expectError(error.RunNotEnded, delete_ephemeral_run(db, "yw_live"));
@@ -786,18 +786,18 @@ test "run_summary: delete_ephemeral_run refuses active run and purges terminal r
 
     // Pending retry on a failed run MUST also be refused.
     try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
-        \\ VALUES ('yw_retry', 'sup:s1', 'retry', 'failed', 1, 2, '{"retry_at":9999}', 's1', 's1');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
+        \\ VALUES ('yw_retry', 'sup:s1', 'retry', 'failed', 1, 2, '{"retry_at":9999}', 's1');
     );
     try testing.expectError(error.RunNotEnded, delete_ephemeral_run(db, "yw_retry"));
 
     // 2. Terminal run purges ephemeral child tables + run row while keeping run_summary intact.
     try db.exec(
         \\CREATE TABLE workflow_step (run TEXT NOT NULL, step TEXT NOT NULL);
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
-        \\ VALUES ('yw_term', 'sup:s1', 'done', 'done', 1, 10, '{}', 's1', 's1');
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
-        \\ VALUES ('yw_other', 'sup:s1', 'other', 'done', 1, 10, '{}', 's1', 's1');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
+        \\ VALUES ('yw_term', 'sup:s1', 'done', 'done', 1, 10, '{}', 's1');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
+        \\ VALUES ('yw_other', 'sup:s1', 'other', 'done', 1, 10, '{}', 's1');
         \\INSERT INTO event (at, run, kind, text) VALUES (2, 'yw_term', 'note', 'e1');
         \\INSERT INTO event (at, run, kind, text) VALUES (2, 'yw_other', 'note', 'keep');
         \\INSERT INTO request (at, op, sender, run, body, reply)
@@ -810,14 +810,14 @@ test "run_summary: delete_ephemeral_run refuses active run and purges terminal r
     ++ REPORTS_SOURCE ++
         \\, 'yw_term', '1');
         \\INSERT INTO mail (at, sender, recipient, text, read, run)
-        \\ VALUES (2, 'sup:s1', 'yw_term', 'to worker', 0, 'yw_term');
+        \\ VALUES (2, 'sup:s1', 'yw_term', 'to subagent', 0, 'yw_term');
         \\INSERT INTO mail (at, sender, recipient, text, read, run)
         \\ VALUES (3, 'yw_term', 'sup:s1', 'read reply', 1, 'yw_term');
         \\INSERT INTO mail (at, sender, recipient, text, read, run)
         \\ VALUES (4, 'yw_term', 'sup:s1', 'unread notice', 0, 'yw_term');
         \\INSERT INTO summary (session, at, through_seq, text) VALUES ('yw_term', 2, 1, 'sum');
         \\INSERT INTO session (id, kind, title, parent, backend, created, last_seq, last_active)
-        \\ VALUES ('yw_term', 'run', 'worker', 's1', 'b', 1, 1, 2);
+        \\ VALUES ('yw_term', 'run', 'subagent', 's1', 'b', 1, 1, 2);
         \\INSERT INTO link (a, b, kind) VALUES ('yw_term', 's1', 'child');
         \\INSERT INTO workflow_step (run, step) VALUES ('yw_term', 's1');
     );

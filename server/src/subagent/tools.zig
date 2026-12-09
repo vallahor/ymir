@@ -1,9 +1,9 @@
-//! The coordination tools (start, worker_start, plan, close, review, msg, wait, query),
+//! The coordination tools (start, start_subagent, plan, close, review, msg, wait, query),
 //! bound into codemode through its catalog seam. `CoordCatalog` adds them to an inner
 //! catalog; a call runs when it starts and its result waits in a slot.
 //!
-//! `start{}`, `worker_start{}` and `plan{}` steps take the same `policy` field: the policy
-//! text becomes the run's worker-chain layer, joined to the caller's own chain, so a child
+//! `start{}`, `start_subagent{}` and `plan{}` steps take the same `policy` field: the policy
+//! text becomes the run's subagent-chain layer, joined to the caller's own chain, so a child
 //! is never wider than its parent.
 
 const Coordinator = @This();
@@ -25,7 +25,7 @@ const Scheduler = @import("scheduler.zig");
 const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
 const start_scout = @import("start_scout.zig");
-const worker_name = @import("worker_name.zig");
+const subagent_name = @import("subagent_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
 const changes_module = @import("changes.zig");
@@ -73,8 +73,8 @@ last_refusal: []const u8 = "",
 /// Project key for planner.db backlog/request rows; empty falls back to root/cwd.
 backlog_project: []const u8 = "",
 skills: ?*@import("../runner/skill_session.zig") = null,
-workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
-/// The model of the Workers' reviewer route (`YMIR_WORKERS`); empty: none.
+subagents_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
+/// The model of the Subagents' reviewer route (`YMIR_SUBAGENTS`); empty: none.
 reviewer_route: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
@@ -83,7 +83,7 @@ stop: ?*const std.atomic.Value(bool) = null,
 in_script: bool = false,
 /// Borrowed only for the admitted catalog call.
 wait_scope: ?catalog_module.WaitScope = null,
-/// The caller's policy in force, which a worker's chain takes its denies and asks from.
+/// The caller's policy in force, which a subagent's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
 
@@ -128,7 +128,6 @@ const START_FIELDS = [_][]const u8{
     "scout_skip",
     "query",
     "lessons",
-    "agent",
 };
 
 const MSG_SCHEMA =
@@ -149,7 +148,7 @@ const PLAN_DESCRIPTION =
     "task/report/review/fix (review needs verdict). decide: what, why, " ++
     "evidence (sha, file:line, doc, URL), result?; later decision=N result=. " ++
     "drop: end what you cannot finish. accept/checks: criteria; another agent " ++
-    "checks a worker's step. continuation: only on an explicit user request, " ++
+    "checks a subagent's step. continuation: only on an explicit user request, " ++
     "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
     "generation, plan, first, last, budget 1-32}.";
 
@@ -189,13 +188,14 @@ const PLAN_SCHEMA =
     " this id (next: N)\"}}}";
 
 const MSG_DESCRIPTION =
-    "to: worker id/name, supervisor or * (tree). progress: useful history only, no wake; do n" ++
-    "ot send routine progress or ACKs. send: next-request delivery; returns each id and state" ++
+    "to: subagent id/name, orchestrator or * (tree). progress: useful history only, no wake; " ++
+    "do not send routine progress or ACKs. send: next-request delivery; returns each id and " ++
+    "state" ++
     " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
     "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
     "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
     "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
-    " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
+    " your orchestrator when you cannot decide; text is your note. sent: your last messages and" ++
     " their states (queued, delivered, answered, undeliverable); id: one.";
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
@@ -312,7 +312,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "approval",
-        .description = "Answer a worker's ask that ymir handed to you ([ymir approval item] " ++
+        .description = "Answer a subagent's ask that ymir handed to you ([ymir approval item] " ++
             "#id): allow or deny, with a note.",
         .schema_json = schema_of(Coordinator.ApprovalArgs),
         .effect = .agents,
@@ -397,7 +397,7 @@ const DB_QUERY_SCHEMA =
     "\"},\"limit\":{\"type\":\"integer\"}}}";
 
 const SEARCH_INDEX_DESCRIPTION =
-    "Data side of the search{} helper: ranked hits over lessons, plan entries and worker " ++
+    "Data side of the search{} helper: ranked hits over lessons, plan entries and subagent " ++
     "reports. Use search{}.";
 const SEARCH_INDEX_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"" ++
@@ -493,7 +493,7 @@ pub const Control = struct {
     request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests
         .Request) RequestError!requests.Reply,
 
-    /// The active parent model, used only when a worker start does not name one.
+    /// The active parent model, used only when a subagent start does not name one.
     start_model_fn: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
 
     /// Sleeps until a ring or `timeout_ms`; a blocking tool (consult) reads its rows again
@@ -525,7 +525,7 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
-    /// Ends a worker's turn in `wait` after its batch, or refuses why it cannot (a background
+    /// Ends a subagent's turn in `wait` after its batch, or refuses why it cannot (a background
     /// job would stop). Null: this runner has no turn to end, as a session's.
     turn_wait_fn: ?*const fn (
         context: *anyopaque,
@@ -576,7 +576,7 @@ pub const Role = run_module.Role;
 const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for " ++
     "your answer in the same step. Your final message is the answer: make it direct and " ++
     "complete, with file paths and line numbers where they help. Read what you need, but do " ++
-    "not edit or write files, do not start workers and do not ask another consultant.";
+    "not edit or write files, do not start subagents and do not ask another consultant.";
 /// The brief's addition when the consultant starts from the caller's context.
 const CONSULT_FULL = " Your context above is the caller's own context up to this question.";
 /// What a consultant starts from: the handoff text only, or the caller's context too.
@@ -600,13 +600,13 @@ fn approval_like(text: []const u8) bool {
 
 /// Closed set of symbolic msg recipients.
 pub const RecipientAlias = enum {
-    supervisor,
+    orchestrator,
     parent,
     main,
 };
 
 /// The msg recipient that names the caller's parent.
-const SUPERVISOR = @tagName(RecipientAlias.supervisor);
+const ORCHESTRATOR = @tagName(RecipientAlias.orchestrator);
 
 /// Who calls the tools.
 pub const Caller = struct {
@@ -614,7 +614,7 @@ pub const Caller = struct {
     id: []const u8,
     session: []const u8,
     cwd: []const u8,
-    /// The caller's own worker chain (JSON policy text); empty: none.
+    /// The caller's own subagent chain (JSON policy text); empty: none.
     policy: []const u8 = "",
     /// Inherited skill names when `Coordinator.skills` is null (host-side workflow child starts).
     skills: []const u8 = "",
@@ -716,7 +716,7 @@ fn dispatch(
         .consult => {
             if (removed_consult_key(arena, args_json)) |key| return coordinator.refuse(
                 arena,
-                "consult: {s} has been removed with worker budgets",
+                "consult: {s} has been removed with subagent budgets",
                 .{key},
             );
             return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json));
@@ -793,7 +793,7 @@ fn route_call(name: Name) ?route_module.CoordCall {
     };
 }
 
-/// The folder of the worker runs: `runs` beside the project's database.
+/// The folder of the subagent runs: `runs` beside the project's database.
 fn runs_dir(coordinator: Coordinator, arena: Allocator) Allocator.Error![]const u8 {
     const folder = std.fs.path.dirname(coordinator.db.filename()) orelse return "";
     return std.fs.path.join(arena, &.{ folder, "runs" });
@@ -872,7 +872,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
     switch (coordinator.caller.role) {
         .oracle => return coordinator.refuse(
             arena,
-            "consult: an oracle only answers the workers' calls",
+            "consult: an oracle only answers the subagents' calls",
             .{},
         ),
         .consultant => return coordinator.refuse(
@@ -880,7 +880,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: a consultant asks no consultant (no recursion)",
             .{},
         ),
-        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
+        .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
     }
     const question = std.mem.trim(u8, args.question, " \t\r\n");
     if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
@@ -970,7 +970,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
     return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
 }
 
-/// The longest one bell wait of a sleep: then the mail and the workers are read again.
+/// The longest one bell wait of a sleep: then the mail and the subagents are read again.
 const SLEEP_SLICE_MS: i64 = 500;
 /// The most wakes of one sleep: a ring storm ends it as elapsed.
 const SLEEP_WAKES_MAX: u32 = 1 << 16;
@@ -978,7 +978,7 @@ const SLEEP_WAKES_MAX: u32 = 1 << 16;
 const SLEEP_SENDER_BYTES_MAX = 512;
 
 /// A codemode bash that only sleeps: it waits on the bell of wait_mail and ends at `ms`, at
-/// mail for the caller, at the end of one of its workers, or at `stop`. No bell: refused.
+/// mail for the caller, at the end of one of its subagents, or at `stop`. No bell: refused.
 fn sleep(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -1003,7 +1003,7 @@ fn sleep(
             break;
         }
         if (coordinator.sleep_live_children(arena) < live_before) {
-            end.why = .worker_ended;
+            end.why = .subagent_ended;
             break;
         }
         if (now >= deadline) break;
@@ -1012,10 +1012,10 @@ fn sleep(
     return .{ .text = try notes_module.sleep_text(arena, end), .failed = end.why == .stopped };
 }
 
-/// A failed read counts no workers: the sleep then ends only at mail, stop or its time.
+/// A failed read counts no subagents: the sleep then ends only at mail, stop or its time.
 fn sleep_live_children(coordinator: *Coordinator, arena: Allocator) u32 {
     return status_push.live_children(arena, coordinator.db, coordinator.caller.id) catch |err| {
-        std.log.warn("coordination: the workers of a sleep were not counted: {t}", .{err});
+        std.log.warn("coordination: the subagents of a sleep were not counted: {t}", .{err});
         return 0;
     };
 }
@@ -1037,7 +1037,7 @@ fn sleep_mail_waits(coordinator: *Coordinator) bool {
 }
 
 /// Ends child run `id` through the scheduler: a caller stop and a wait limit end a consultant,
-/// and a net stop ends the worker of an open operation.
+/// and a net stop ends the subagent of an open operation.
 pub fn cancel_run(coordinator: *Coordinator, arena: Allocator, id: []const u8) void {
     const reply = coordinator.control.request(arena, .{
         .kind = .cancel,
@@ -1069,8 +1069,8 @@ const StartArgs = struct {
     query: ?std.json.Value = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
-    /// Legacy alias for role ("worker" or "supervisor" -> orchestrator).
-    agent: []const u8 = "",
+    /// Removed field: kept only so `start_with_options` refuses it with a clear message.
+    agent: ?std.json.Value = null,
     goal: []const u8 = "",
     accept: ?std.json.Value = null,
     checks: ?std.json.Value = null,
@@ -1104,7 +1104,7 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
                 if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
                 const parsed = run_module.Role.parse(field.string) catch return null;
                 switch (parsed) {
-                    .worker, .orchestrator => declared.role = parsed,
+                    .subagent, .orchestrator => declared.role = parsed,
                     .main, .oracle, .consultant, .reviewer, .specialist, .workflow => return null,
                 }
             },
@@ -1120,7 +1120,7 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
     return declared;
 }
 
-pub const WorkerStartOptions = struct {
+pub const SubagentStartOptions = struct {
     skills: std.json.Value = .null,
     strategy: run_module.Strategy = .one_for_all,
     restart: run_module.Restart = .transient,
@@ -1133,7 +1133,7 @@ pub const WorkerStartOptions = struct {
 };
 
 /// Shared start route for workflow child starts: extracts `skills`, forwards `StartArgs`
-/// fields, and runs the same `worker_start` / `start_with_options` checks as the start route.
+/// fields, and runs the same `start_subagent` / `start_with_options` checks as the start route.
 pub fn start_child_json(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -1145,10 +1145,12 @@ pub fn start_child_json(
         arena,
         if (args_json.len == 0) "{}" else args_json,
         .{},
-    ) catch return .{ .text = "worker: the arguments are not JSON", .failed = true };
-    if (parsed != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
+    ) catch return .{ .text = "subagent: the arguments are not JSON", .failed = true };
+    if (parsed != .object) {
+        return .{ .text = "subagent: the arguments are not JSON", .failed = true };
+    }
     const object = parsed.object;
-    const options: WorkerStartOptions = .{
+    const options: SubagentStartOptions = .{
         .skills = object.get("skills") orelse .null,
         .request_id = request_id,
     };
@@ -1166,24 +1168,24 @@ pub fn start_child_json(
         std.json.Value{ .object = forwarded },
         .{},
     );
-    return coordinator.worker_start(arena, payload, options);
+    return coordinator.start_subagent(arena, payload, options);
 }
 
-/// Worker starts through codemode can leave the run unnamed outside a plan.
-pub fn worker_start(
+/// Subagent starts through codemode can leave the run unnamed outside a plan.
+pub fn start_subagent(
     coordinator: *Coordinator,
     arena: Allocator,
     args_json: []const u8,
-    options: WorkerStartOptions,
+    options: SubagentStartOptions,
 ) Allocator.Error!Result {
     const args = parse(StartArgs, arena, args_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = "worker: the arguments are not JSON", .failed = true },
+        else => return .{ .text = "subagent: the arguments are not JSON", .failed = true },
     };
     return coordinator.start_with_options(arena, args, options) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
-        else => .{ .text = try arena.print("worker start failed: {t}", .{err}), .failed = true },
+        else => .{ .text = try arena.print("subagent start failed: {t}", .{err}), .failed = true },
     };
 }
 
@@ -1197,15 +1199,18 @@ pub fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     return run_module.new_id(buffer, hasher.final());
 }
 
-pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
-pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
+pub const EFFORT_ERROR = "subagent: effort must be adaptive, off, low, medium, high or xhigh";
+pub const KIND_ERROR = "subagent: kind must be one of: " ++ run_module.TaskKind.NAMES;
+pub const AGENT_REMOVED_ERROR =
+    "agent is removed; use subagent.code{}, subagent.review{}, subagent.specialist{}, " ++
+    "agent.orchestrator{}, or agent.oracle{}";
 
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
 /// The client sends a JSON object of routes. All routes have the same thinking setting; the
 /// reviewer route's model picks the risk reviewer's model.
-pub fn workers_routes(
+pub fn subagents_routes(
     coordinator: *Coordinator,
     arena: Allocator,
     routes: []const u8,
@@ -1226,7 +1231,7 @@ pub fn workers_routes(
         if (value != .string) continue;
         if (Thinking.parse(value.string)) |level| break @fromBackingInt(@backingInt(level));
     } else .unset;
-    coordinator.workers_thinking.store(selected, .release);
+    coordinator.subagents_thinking.store(selected, .release);
 }
 
 fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
@@ -1257,7 +1262,7 @@ fn resolve_role(
     }
     if (of.len != 0) {
         if (declared_role) |r| switch (r) {
-            .reviewer, .worker => {},
+            .reviewer, .subagent => {},
             else => return error.OfRequiresReviewer,
         };
         return .reviewer;
@@ -1267,13 +1272,13 @@ fn resolve_role(
         step_kind == .review or step_kind == .eval or
         step_kind == .summarize)
     {
-        if (declared_role) |r| if (r != .worker) return error.OfRequiresReviewer;
+        if (declared_role) |r| if (r != .subagent) return error.OfRequiresReviewer;
         return .reviewer;
     }
     if (declared_role) |r| {
-        if (r != .worker) return r;
+        if (r != .subagent) return r;
     }
-    return declared_role orelse .worker;
+    return declared_role orelse .subagent;
 }
 
 fn resolve_task_kind(
@@ -1368,7 +1373,7 @@ fn blank_task(task: []const u8) bool {
     return true;
 }
 
-/// A skills field names only skills the user selected. The new worker inherits every selected
+/// A skills field names only skills the user selected. The new subagent inherits every selected
 /// skill, dormant (`SkillSession.inherited`), so the named ones reach it with the others.
 pub fn skill_names_problem(
     coordinator: *Coordinator,
@@ -1392,7 +1397,7 @@ fn start_with_options(
     coordinator: *Coordinator,
     arena: Allocator,
     args: StartArgs,
-    options: ?WorkerStartOptions,
+    options: ?SubagentStartOptions,
 ) CallError!Result {
     const explicit = start_effort(args.effort) catch return .{
         .text = EFFORT_ERROR,
@@ -1402,19 +1407,24 @@ fn start_with_options(
         .text = KIND_ERROR,
         .failed = true,
     };
+    if (args.agent != null) return .{
+        .text = AGENT_REMOVED_ERROR,
+        .failed = true,
+    };
 
     const declared = try start_metadata(arena, args.metadata) orelse return .{
-        .text = "worker: bad worker metadata or JSON",
+        .text = "subagent: bad subagent metadata or JSON",
         .failed = true,
     };
     if (coordinator.caller.role == .consultant) return coordinator.refuse(
         arena,
-        "worker start: a consultant starts and commands no workers",
+        "subagent start: a consultant starts and commands no subagents",
         .{},
     );
     if (options != null and coordinator.caller.role == .oracle) return coordinator.refuse(
         arena,
-        "worker start: an oracle only answers the workers' calls; the main session starts workers",
+        "subagent start: an oracle only answers the subagents' calls; " ++
+            "the main session starts subagents",
         .{},
     );
     const request_id = if (options) |extra| extra.request_id else "";
@@ -1422,7 +1432,7 @@ fn start_with_options(
     var request_run: []const u8 = "";
     if (request_id.len > 0) {
         if (!db_module.request_id_valid(request_id))
-            return coordinator.refuse(arena, "worker start: bad request id", .{});
+            return coordinator.refuse(arena, "subagent start: bad request id", .{});
         request_run = run_module.request_run_id(
             &request_buffer,
             coordinator.caller.id,
@@ -1436,17 +1446,17 @@ fn start_with_options(
     }
     try coordinator.may_call(arena, .start);
     if (explicit_kind != .eval and explicit_kind != .summarize and blank_task(args.task))
-        return coordinator.refuse(arena, "worker start: the task is empty", .{});
+        return coordinator.refuse(arena, "subagent start: the task is empty", .{});
     if (options != null) if (args.scout) |given| {
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
-            return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
+            return .{ .text = "subagent: scout must contain 1..4 selected slices", .failed = true };
     };
     // A name never refuses a start: an unusable one gives way to the step title or the task.
-    var name = try worker_name.standard(arena, args.name) orelse "";
+    var name = try subagent_name.standard(arena, args.name) orelse "";
     var step_kind: ?run_module.TaskKind = null;
     if (args.step != 0) {
         const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
-        if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
+        if (message) |why| return coordinator.refuse(arena, "subagent: not started: {s}", .{why});
     }
     const sub_role = if (options) |extra| extra.subagent_role else null;
     const role = resolve_role(
@@ -1457,7 +1467,7 @@ fn start_with_options(
         step_kind,
     ) catch return coordinator.refuse(
         arena,
-        "worker start: of= requires role reviewer",
+        "subagent start: of= requires role reviewer",
         .{},
     );
     const task_kind = resolve_task_kind(
@@ -1472,23 +1482,23 @@ fn start_with_options(
     const is_review = role == .reviewer or task_kind == .review or is_eval or is_summarize;
     const start_verb = subagent.resolve_start_verb(role, task_kind);
     if (is_eval and args.of.len == 0) {
-        return coordinator.refuse(arena, "worker start: eval requires of=<run id>", .{});
+        return coordinator.refuse(arena, "subagent start: eval requires of=<run id>", .{});
     }
     const sum_scope: ?subagent.SummarizeScope = if (args.scope.len > 0)
         subagent.SummarizeScope.parse(args.scope) catch return coordinator.refuse(
             arena,
-            "worker start: {s}",
+            "subagent start: {s}",
             .{subagent.AGENT_SUMMARIZE_OF_ERROR},
         )
     else
         null;
     if (is_summarize and sum_scope == null and args.of.len == 0) {
-        return coordinator.refuse(arena, "worker start: summarize requires of=<run id>", .{});
+        return coordinator.refuse(arena, "subagent start: summarize requires of=<run id>", .{});
     }
     if (is_summarize and sum_scope != null and args.of.len > 0) {
         return coordinator.refuse(
             arena,
-            "worker start: summarize takes either of=<run id> or scope, not both",
+            "subagent start: summarize takes either of=<run id> or scope, not both",
             .{},
         );
     }
@@ -1496,7 +1506,7 @@ fn start_with_options(
         _ = subagent.SummarizeAudience.parse(args.audience) catch
             return coordinator.refuse(
                 arena,
-                "worker start: {s}",
+                "subagent start: {s}",
                 .{subagent.AGENT_SUMMARIZE_AUDIENCE_ERROR},
             );
     }
@@ -1528,7 +1538,7 @@ fn start_with_options(
         } else if (is_review) {
             return coordinator.refuse(
                 arena,
-                "worker start: of={s} was not found",
+                "subagent start: of={s} was not found",
                 .{args.of},
             );
         }
@@ -1540,7 +1550,7 @@ fn start_with_options(
                 if (!try coordinator.of_tree_allowed(arena, of_tree)) {
                     return coordinator.refuse(
                         arena,
-                        "worker start: of={s} tree is outside the caller's project",
+                        "subagent start: of={s} tree is outside the caller's project",
                         .{args.of},
                     );
                 }
@@ -1567,21 +1577,21 @@ fn start_with_options(
             if (std.mem.startsWith(u8, scout.text, "subagent.")) {
                 return .{ .text = scout.text, .failed = true };
             }
-            return coordinator.refuse(arena, "worker: {s}", .{scout.text});
+            return coordinator.refuse(arena, "subagent: {s}", .{scout.text});
         }
         break :blk scout.text;
     };
     const eval_accept: ?[]const []const u8 = if (is_eval and args.accept != null)
         switch (try eval_string_list(arena, args.accept.?, "accept")) {
             .items => |items| items,
-            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+            .why => |why| return coordinator.refuse(arena, "subagent start: {s}", .{why}),
         }
     else
         null;
     const eval_checks: []const []const u8 = if (is_eval and args.checks != null)
         switch (try eval_string_list(arena, args.checks.?, "checks")) {
             .items => |items| items,
-            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+            .why => |why| return coordinator.refuse(arena, "subagent start: {s}", .{why}),
         }
     else
         &.{};
@@ -1595,7 +1605,7 @@ fn start_with_options(
         "summarize"
     else
         "eval";
-    const named = try worker_name.resolve(arena, name, name_source);
+    const named = try subagent_name.resolve(arena, name, name_source);
     // The start's own policy: an object, or a string that holds one; any other value is none.
     const policy_text = if (args.policy) |value| switch (value) {
         .object => try std.json.Stringify.valueAlloc(arena, value, .{}),
@@ -1603,24 +1613,24 @@ fn start_with_options(
         else => "",
     } else "";
     var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
-    const chain = coordinator.worker_chain(arena, policy_text, &chain_diagnostics) catch |err|
+    const chain = coordinator.subagent_chain(arena, policy_text, &chain_diagnostics) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.OwnPolicy => return coordinator.refuse(
                 arena,
-                "worker start: policy: {s}",
+                "subagent start: policy: {s}",
                 .{chain_diagnostics.why},
             ),
         };
     if (options) |extra| if (extra.skills != .null) {
         if (try coordinator.skill_names_problem(arena, extra.skills)) |why|
-            return coordinator.refuse(arena, "worker start: {s}", .{why});
+            return coordinator.refuse(arena, "subagent start: {s}", .{why});
     };
     const explicit_model = std.mem.trim(u8, args.model, " \t\r\n");
     if (explicit_model.len > 0 and !requests.valid_model(explicit_model)) {
         return coordinator.refuse(
             arena,
-            "worker start: model: {s} is not provider/id",
+            "subagent start: model: {s} is not provider/id",
             .{try link.quote_alloc(arena, args.model)},
         );
     }
@@ -1628,7 +1638,7 @@ fn start_with_options(
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
     const id = if (request_run.len > 0) request_run else coordinator.new_id(&buffer);
-    const route = coordinator.workers_thinking.load(.acquire);
+    const route = coordinator.subagents_thinking.load(.acquire);
     const thinking: Thinking = explicit orelse if (route != .unset)
         @as(Thinking, @fromBackingInt(@backingInt(route)))
     else if (task_kind == .review or is_eval)
@@ -1650,14 +1660,14 @@ fn start_with_options(
             eval_checks,
         )) {
             .ok => |built| built,
-            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+            .why => |why| return coordinator.refuse(arena, "subagent start: {s}", .{why}),
         }
     else
         null;
     const sum_built = if (is_summarize)
         switch (try coordinator.summarize_task(arena, args, sum_scope)) {
             .ok => |built| built,
-            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+            .why => |why| return coordinator.refuse(arena, "subagent start: {s}", .{why}),
         }
     else
         null;
@@ -1694,7 +1704,7 @@ fn start_with_options(
         .scout_seed = scout_text,
         .model = run_model,
         .thinking = @import("run.zig").Thinking.from(thinking),
-        .thinking_from = if (explicit != null) .worker_start else .workers,
+        .thinking_from = if (explicit != null) .start_subagent else .subagents,
         .skills = inherited,
         .policy = chain,
         .worktree = if (is_review) false else (args.worktree orelse (base != null)),
@@ -1729,7 +1739,7 @@ fn start_with_options(
     return started_result(arena, &run, named.source == .fallback, args);
 }
 
-/// The task of a worker started for step `n` of plan `plan_id`: its own task, the done contract,
+/// The task of a subagent started for step `n` of plan `plan_id`: its own task, the done contract,
 /// the outline of its step with the linked steps, and the step's criteria and notes. The task
 /// as given when there is no such plan or step.
 const EvalStringList = union(enum) { items: []const []const u8, why: []const u8 };
@@ -2094,7 +2104,7 @@ fn step_task(
 ) CallError![]const u8 {
     const current = (try planner.load(coordinator.planner_db, arena, plan_id)) orelse return task;
     if (n < 1 or n > current.steps.len) return task;
-    // The start gives the step to this run: the outline shows it as the worker finds it.
+    // The start gives the step to this run: the outline shows it as the subagent finds it.
     const step = &current.steps[n - 1];
     step.state = .active;
     step.who = id;
@@ -2104,8 +2114,8 @@ fn step_task(
         "{s} in codemode (status=\"blocked\" with the reason when " ++
         "you cannot go on); the host closes the step when that result validates as pass. Your " ++
         "final answer becomes the step's report: say what you did, the files and the gate " ++
-        "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan={d}}} shows " ++
-        "the plan.\n", .{ task, n, plan_id, done_hint, plan_id }) catch
+        "there. Ask the subagent of a step yours uses with msg{{to=...}}; " ++
+        "plan{{plan={d}}} shows the plan.\n", .{ task, n, plan_id, done_hint, plan_id }) catch
         return error.OutOfMemory;
     planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
@@ -2158,7 +2168,7 @@ fn of_in_caller_tree(
 ) db_module.Error!bool {
     switch (coordinator.caller.role) {
         .main, .orchestrator, .workflow => {},
-        .worker, .reviewer, .specialist, .consultant, .oracle => return false,
+        .subagent, .reviewer, .specialist, .consultant, .oracle => return false,
     }
     const fallback_session: ?[]const u8 = if (coordinator.caller.session.len > 0 and
         !std.mem.eql(u8, coordinator.caller.session, coordinator.caller.id))
@@ -2174,7 +2184,7 @@ fn of_in_caller_tree(
             arena,
             coordinator.caller.id,
         )) orelse fallback_session,
-        .worker, .reviewer, .specialist, .consultant, .oracle => unreachable,
+        .subagent, .reviewer, .specialist, .consultant, .oracle => unreachable,
     };
     const target_session = try coordinator.run_root_session(arena, id);
     if (caller_session) |cs| {
@@ -2523,9 +2533,12 @@ fn started_result(
         " Scout derived from the files the task names."
     else
         "";
-    // A fallback name: one later call renames the worker.
+    // A fallback name: one later call renames the subagent.
     const rename = if (unnamed)
-        try arena.print("\nIt needs a name: worker{{id=\"{s}\", name=\"...\"}} renames it.", .{id})
+        try arena.print(
+            "\nIt needs a name: subagent{{id=\"{s}\", name=\"...\"}} renames it.",
+            .{id},
+        )
     else
         "";
     const role_tag = if (run.role.is_subagent())
@@ -2627,7 +2640,7 @@ const PlanArgs = struct {
 };
 
 /// Why a skills field cannot name `raw`: no skill has the name, or the user did not select it.
-/// Plan and worker metadata never select a skill.
+/// Plan and subagent metadata never select a skill.
 pub fn skill_name_problem(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -3218,7 +3231,7 @@ pub const MsgArgs = struct {
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
     /// A send or call: a repeat with the same request id sends nothing and returns the
-    /// mail of the first (docs/workers.md, decision 11); "": none.
+    /// mail of the first (docs/subagents.md, decision 11); "": none.
     request_id: []const u8 = "",
 };
 
@@ -3350,14 +3363,14 @@ fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
     if (recipients.len == 0 or (action.? == .call and recipients.len > 1)) {
         if (std.mem.trim(u8, args.to, MSG_SPACE).len == 0) return coordinator.refuse(
             arena,
-            "msg {s}: to is required: \"supervisor\", parent(), a worker id or name, \"*\" " ++
+            "msg {s}: to is required: \"orchestrator\", parent(), a subagent id or name, \"*\" " ++
                 "(your tree) or an array of these",
             .{args.action},
         );
         return coordinator.refuse(
             arena,
-            "msg: nobody to {s} as {s} (\"supervisor\", parent(), a live worker's id or name, " ++
-                "\"*\" or an array of these)",
+            "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's " ++
+                "id or name, \"*\" or an array of these)",
             .{ args.action, try link.quote_alloc(arena, args.to) },
         );
     }
@@ -3407,7 +3420,7 @@ fn handle_error(db: db_module.Db, id: i64) CallError!?[]const u8 {
 }
 
 /// Where a msg to `to` goes: a run id (by id or a live run's name), a session address, `*`;
-/// "supervisor" is the caller's parent. null: nobody.
+/// "orchestrator" is the caller's parent. null: nobody.
 fn resolve_to(
     db: db_module.Db,
     arena: Allocator,
@@ -3451,7 +3464,7 @@ fn progress(
     return .{ .text = "Progress recorded in history; no recipient notified." };
 }
 
-/// msg forward: mail `id` of the caller goes to its supervisor as a call whose answer goes
+/// msg forward: mail `id` of the caller goes to its orchestrator as a call whose answer goes
 /// to the mail's writer; the caller gets a copy of the answer.
 fn forward(coordinator: *Coordinator, arena: Allocator, args: MsgToolArgs) CallError!Result {
     const db = coordinator.db;
@@ -3464,9 +3477,9 @@ fn forward(coordinator: *Coordinator, arena: Allocator, args: MsgToolArgs) CallE
     if (try handle_error(db, args.id)) |why| {
         return coordinator.refuse(arena, "msg forward: {s}", .{why});
     }
-    const up = (try resolve_to(db, arena, me, SUPERVISOR)) orelse return coordinator.refuse(
+    const up = (try resolve_to(db, arena, me, ORCHESTRATOR)) orelse return coordinator.refuse(
         arena,
-        "msg forward: you have no supervisor; decide it yourself or ask the user",
+        "msg forward: you have no orchestrator; decide it yourself or ask the user",
         .{},
     );
     var original = mail.id;
@@ -3707,7 +3720,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
     if (args.request_id.len > 0 and !db_module.request_id_valid(args.request_id))
         return coordinator.refuse(arena, "msg: bad request id", .{});
-    // Symbolic recipients: supervisor/parent (caller's parent), main (session root).
+    // Symbolic recipients: orchestrator/parent (caller's parent), main (session root).
     if (std.meta.stringToEnum(RecipientAlias, to)) |alias| {
         to = (try resolve_alias(
             coordinator.db,
@@ -3813,7 +3826,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     const recipients = try msg_recipients(coordinator.db, arena, coordinator.caller, to);
     if (recipients.len == 0 or (args.call and recipients.len > 1)) return coordinator.refuse(
         arena,
-        "msg: nobody to {s} as {s} (\"supervisor\", parent(), a live worker's id or name, " ++
+        "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's id or name, " ++
             "\"*\" or an array of these)",
         .{ action, try link.quote_alloc(arena, to) },
     );
@@ -3828,12 +3841,21 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         if (lines.written().len > 0) try lines.writer.writeByte('\n');
         // An ended recipient: undeliverable at once, kept with the reason.
         const dead = try dead_end(coordinator.db, arena, recipient);
+        const steer = args.urgent and !args.call and args.reply == 0 and kind == .message and
+            dead.len == 0 and try is_steer_target(coordinator.db, coordinator.caller, recipient);
+        const mail_text = if (steer)
+            try arena.print(
+                db_module.STEER_PREFIX ++ "{s}]\n{s}",
+                .{ coordinator.caller.id, args.text },
+            )
+        else
+            args.text;
         const mail: db_module.Mail = .{
-            .event_kind = kind,
+            .event_kind = if (steer) .steer else kind,
             .priority = priority,
             .sender = coordinator.caller.id,
             .recipient = recipient,
-            .text = args.text,
+            .text = mail_text,
             .call = args.call,
             .urgent = args.urgent,
             .read = dead.len > 0,
@@ -3860,7 +3882,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         // A repeat of a request id rang and copied with its first send.
         if (!first) continue;
         if (coordinator.ring) |ring| ring(recipient);
-        try coordinator.copy_to_supervisor(arena, recipient, id, args, now);
+        try coordinator.copy_to_orchestrator(arena, recipient, id, args, now);
     }
     if (undeliverable == recipients.len) {
         return coordinator.refuse(arena, "msg {s}: {s}", .{ action, lines.written() });
@@ -3893,9 +3915,9 @@ fn text_result(arena: Allocator, text: []const u8) Allocator.Error!Result {
     };
 }
 
-/// Main writes to the worker of a supervisor: that supervisor gets a copy, so it is not
+/// Main writes to the subagent of a orchestrator: that orchestrator gets a copy, so it is not
 /// surprised. The copy joins its next request and wakes no wait.
-fn copy_to_supervisor(
+fn copy_to_orchestrator(
     coordinator: *Coordinator,
     arena: Allocator,
     recipient: []const u8,
@@ -3906,34 +3928,37 @@ fn copy_to_supervisor(
     const me = coordinator.caller.id;
     if (!std.mem.startsWith(u8, me, SESSION_PREFIX)) return;
     if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return;
-    const supervisor = (try parent_of(coordinator.db, arena, recipient)) orelse return;
-    if (std.mem.eql(u8, supervisor, me)) return;
+    const orchestrator = (try parent_of(coordinator.db, arena, recipient)) orelse return;
+    if (std.mem.eql(u8, orchestrator, me)) return;
     _ = try db_module.mail_send(coordinator.db, .{
         .event_kind = .copy,
         .sender = db_module.SENDER_YMIR,
-        .recipient = supervisor,
-        .text = try arena.print(db_module.COPY_PREFIX ++ "main {s} your worker {s} (#{d}):\n{s}", .{
-            if (args.call) "asked" else "wrote to",
-            recipient,
-            id,
-            args.text,
-        }),
+        .recipient = orchestrator,
+        .text = try arena.print(
+            db_module.COPY_PREFIX ++ "main {s} your subagent {s} (#{d}):\n{s}",
+            .{
+                if (args.call) "asked" else "wrote to",
+                recipient,
+                id,
+                args.text,
+            },
+        ),
     }, now);
-    if (coordinator.ring) |ring| ring(supervisor);
+    if (coordinator.ring) |ring| ring(orchestrator);
 }
 
 const SESSION_PREFIX = @import("actor.zig").SESSION_PREFIX;
 /// The msg recipient that names everyone in the caller's tree.
 pub const EVERYONE = "*";
 
-/// Who a msg goes to, read: "supervisor" for a session's address.
+/// Who a msg goes to, read: "orchestrator" for a session's address.
 fn who_name(to: []const u8) []const u8 {
     if (std.mem.eql(u8, to, EVERYONE)) return "everyone";
     if (std.meta.stringToEnum(RecipientAlias, to)) |alias| return switch (alias) {
-        .supervisor, .parent => "supervisor",
+        .orchestrator, .parent => "orchestrator",
         .main => "main",
     };
-    return if (std.mem.startsWith(u8, to, SESSION_PREFIX)) "supervisor" else to;
+    return if (std.mem.startsWith(u8, to, SESSION_PREFIX)) "orchestrator" else to;
 }
 
 /// The recipients of a msg to `to` (a resolved id or `*`): `*` is the caller's session and
@@ -3948,7 +3973,7 @@ pub fn msg_recipients(
     var out: std.ArrayList([]const u8) = .empty;
     const session = try arena.print(SESSION_PREFIX ++ "{s}", .{caller.session});
     if (!std.mem.eql(u8, session, caller.id)) try out.append(arena, session);
-    var statement = try db.prepare("SELECT id FROM run WHERE supervisor = ?1 AND state IN " ++
+    var statement = try db.prepare("SELECT id FROM run WHERE session = ?1 AND state IN " ++
         "('queued', 'running', 'sleeping') ORDER BY created, id LIMIT ?2");
     defer statement.finalize();
     try statement.bind_text(1, caller.session);
@@ -3977,6 +4002,20 @@ fn run_state(db: db_module.Db, id: []const u8) db_module.Error!RunState {
     };
 }
 
+/// Whether urgent mail from `caller` to `recipient` is a steer: `caller` is `recipient`'s
+/// direct parent, or `caller` is the main session that owns `recipient`.
+fn is_steer_target(db: db_module.Db, caller: Caller, recipient: []const u8) CallError!bool {
+    if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return false;
+    var statement = try db.prepare("SELECT parent, session FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    if (!try statement.step()) return false;
+    if (std.mem.eql(u8, caller.id, statement.column_text(0))) return true;
+    return std.mem.startsWith(u8, caller.id, SESSION_PREFIX) and
+        caller.role == .main and caller.session.len > 0 and
+        std.mem.eql(u8, caller.session, statement.column_text(1));
+}
+
 /// Why a msg to `recipient` cannot be delivered now ("": it can): its run ended. A session
 /// never ends.
 fn dead_end(db: db_module.Db, arena: Allocator, recipient: []const u8) CallError![]const u8 {
@@ -4002,15 +4041,15 @@ fn recipient_wait(db: db_module.Db, arena: Allocator, to: []const u8) CallError!
 }
 
 const WAIT_DESCRIPTION = "End turn until message (arg: sender; its end wakes you too), " ++
-    "reply (#id), worker (id/name), children or timer. seconds: a time limit; only when you " ++
+    "reply (#id), subagent (id/name), children or timer. seconds: a time limit; only when you " ++
     "must act at that time.";
 const WAIT_SCHEMA = "{\"type\":\"object\",\"required\":[\"for\"],\"properties\":{\"for\":" ++
-    "{\"type\":\"string\",\"enum\":[\"message\",\"reply\",\"worker\",\"children\",\"timer\"]}," ++
+    "{\"type\":\"string\",\"enum\":[\"message\",\"reply\",\"subagent\",\"children\",\"timer\"]}," ++
     "\"arg\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\"}}}";
-pub const WAIT_NOT_WORKER = "wait is a worker's: a supervisor gets its workers' messages and " ++
-    "ends as they come (keep working, or end your turn).";
+pub const WAIT_NOT_SUBAGENT = "wait is a subagent's: a orchestrator gets its subagents' " ++
+    "messages and ends as they come (keep working, or end your turn).";
 
-/// A worker's checked wait: what wakes it, and its time limit in seconds (0 or less: none).
+/// A subagent's checked wait: what wakes it, and its time limit in seconds (0 or less: none).
 pub const TurnWait = struct {
     kind: run_module.WaitKind,
     arg: []const u8,
@@ -4073,18 +4112,18 @@ fn wait_text(field: ?std.json.Value) error{NotJson}![]const u8 {
     };
 }
 
-/// Whether the caller is a worker run: a session's caller is `sup:<session>`.
-pub fn worker_caller(coordinator: *const Coordinator) bool {
+/// Whether the caller is a subagent run: a session's caller is `sup:<session>`.
+pub fn subagent_caller(coordinator: *const Coordinator) bool {
     return !std.mem.startsWith(u8, coordinator.caller.id, SESSION_PREFIX);
 }
 
 /// The `for` values of wait, each a kind of run_module.WaitKind.
-const WaitFor = enum { message, reply, worker, children, timer };
+const WaitFor = enum { message, reply, subagent, children, timer };
 
-/// wait{for, arg?, seconds?}: a worker's turn ends after this batch and its run sleeps
+/// wait{for, arg?, seconds?}: a subagent's turn ends after this batch and its run sleeps
 /// without a process until what it names comes. The texts are the reference's (wait_tool).
 fn wait(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
-    if (!coordinator.worker_caller()) return .{ .text = WAIT_NOT_WORKER, .failed = true };
+    if (!coordinator.subagent_caller()) return .{ .text = WAIT_NOT_SUBAGENT, .failed = true };
     const args = wait_args(arena, args_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotJson => return .{ .text = "wait: the arguments are not JSON", .failed = true },
@@ -4100,7 +4139,7 @@ fn wait(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) Call
     const kind: run_module.WaitKind = switch (wait_for) {
         .message => .message,
         .reply => .reply,
-        .worker => .worker,
+        .subagent => .subagent,
         .children => .children,
         .timer => .timer,
     };
@@ -4108,14 +4147,14 @@ fn wait(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) Call
         .timer => if (args.seconds <= 0) {
             return .{ .text = "wait timer: how many seconds?", .failed = true };
         },
-        .reply, .worker => if (args.arg.len == 0) return .{
+        .reply, .subagent => if (args.arg.len == 0) return .{
             .text = try arena.print("wait {t}: which (arg)?", .{wait_for}),
             .failed = true,
         },
         .message, .children => {},
     }
     const turn_wait = coordinator.control.turn_wait_fn orelse
-        return .{ .text = WAIT_NOT_WORKER, .failed = true };
+        return .{ .text = WAIT_NOT_SUBAGENT, .failed = true };
     return turn_wait(coordinator.control.context, arena, .{
         .kind = kind,
         .arg = args.arg,
@@ -4189,7 +4228,7 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
     };
 }
 
-/// Shared peer read decision for `run_id` (a worker run or `net_<id>`).
+/// Shared peer read decision for `run_id` (a subagent run or `net_<id>`).
 pub fn peer_run_access(
     coordinator: Coordinator,
     arena: Allocator,
@@ -4200,7 +4239,7 @@ pub fn peer_run_access(
     return query_module.check_peer_read(place, arena, run_id, own);
 }
 
-/// Refuses a cross-session read of `run_id` (a worker run or `net_<id>`) when the target session
+/// Refuses a cross-session read of `run_id` (a subagent run or `net_<id>`) when the target session
 /// is locked by `cross_read`. Returns null when the caller may read it.
 pub fn admit_peer_run(
     coordinator: Coordinator,
@@ -4209,15 +4248,15 @@ pub fn admit_peer_run(
 ) Allocator.Error!?Result {
     const access = coordinator.peer_run_access(arena, run_id) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
+        error.Canceled => return .{ .text = "subagent: Canceled", .failed = true },
         else => |e| return .{
-            .text = try arena.print("worker failed: {t}", .{e}),
+            .text = try arena.print("subagent failed: {t}", .{e}),
             .failed = true,
         },
     };
     if (access == .locked) return .{
         .text = try arena.print(
-            "worker: {s} is locked by its {s} settings (cross_read); " ++
+            "subagent: {s} is locked by its {s} settings (cross_read); " ++
                 "another session cannot read it",
             .{ run_id, access.locked.name() },
         ),
@@ -4252,7 +4291,7 @@ pub fn call_of(
 
 const PARENT_CHAIN_MAX: usize = 64;
 
-/// Resolves a symbolic recipient alias ("supervisor", "parent", "main") for `me`.
+/// Resolves a symbolic recipient alias ("orchestrator", "parent", "main") for `me`.
 pub fn resolve_alias(
     db: db_module.Db,
     arena: Allocator,
@@ -4261,7 +4300,7 @@ pub fn resolve_alias(
 ) db_module.Error!?[]const u8 {
     if (std.mem.startsWith(u8, me, SESSION_PREFIX)) return null;
     return switch (alias) {
-        .supervisor, .parent => parent_of(db, arena, me),
+        .orchestrator, .parent => parent_of(db, arena, me),
         .main => main_of(db, arena, me),
     };
 }
@@ -4358,9 +4397,9 @@ fn parse_lenient(comptime T: type, arena: Allocator, args_json: []const u8) Args
     );
 }
 
-/// The worker chain of a start (`layers.worker_chain`): by the caller's policy in force,
+/// The subagent chain of a start (`layers.subagent_chain`): by the caller's policy in force,
 /// else by the caller's own chain alone.
-pub fn worker_chain(
+pub fn subagent_chain(
     coordinator: *Coordinator,
     arena: Allocator,
     own: []const u8,
@@ -4376,7 +4415,7 @@ pub fn worker_chain(
         &.{ null, null, null, null, caller_policy },
         .{},
     );
-    return policy_layers.worker_chain(arena, &policy, own, diagnostics);
+    return policy_layers.subagent_chain(arena, &policy, own, diagnostics);
 }
 
 /// Calls in flight in a coordination catalog at most; codemode waits for each call.
@@ -4418,7 +4457,7 @@ pub const CoordCatalog = struct {
         @memcpy(coordination_tools, &TOOLS);
         const wait_index = @backingInt(Name.wait);
         comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
-        coordination_tools[wait_index].listed = coordinator.worker_caller();
+        coordination_tools[wait_index].listed = coordinator.subagent_caller();
         const subagent_index = @backingInt(Name.subagent);
         comptime std.debug.assert(
             std.mem.eql(u8, TOOLS[subagent_index].name, @tagName(Name.subagent)),

@@ -3,22 +3,22 @@ size 1200 900
 wait "Main"
 type "Please keep this prose @src/agent_core/:ask_refs_parse"
 key esc
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Please keep this prose @src/agent_core/:ask_refs_"
 key right
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Please keep this prose @src/agent_core/:ask_refs"
 key right
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Please keep this prose @src/agent_core/:ask_"
 key right
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Please keep this prose @src/agent_core/:ask"
@@ -29,7 +29,7 @@ key cmd+c
 expect-clip "=Please keep this prose @src/agent_core/:ask_"
 # Replace selection with an unmatched query. No popup result is necessary.
 type "Preserved prompt @missing/:HTTPServer"
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @missing/:HTTP"
@@ -39,18 +39,18 @@ key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @missing/:HTTPServer"
 type "Preserved prompt @missing/:ask_refs_parse:OtherName@"
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @missing/:ask_refs_parse:OtherName"
 key right
-key alt+backspace
+key ctrl+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @missing/:ask_refs_parse:Other"
 type "Preserved prompt @\"世界 é/👩🏽‍💻 path.lua\":HTTPServer"
 key esc
-key cmd+backspace
+key alt+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @\"世界 é/👩🏽‍💻 path.lua\":HTTP"

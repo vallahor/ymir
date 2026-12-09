@@ -1,9 +1,9 @@
-# A worker whose cleanup waits for a person (src/worker_host/cleanup_resolve.odin): its row is amber "awaiting cleanup";
+# A subagent whose cleanup waits for a person (src/subagent_host/cleanup_resolve.odin): its row is amber "awaiting cleanup";
 # the hover card fits one physical cleanup line; the cleanup panel retains the full multiline reason;
 # Keep files ends it (the row goes) and leaves every file. The project header's menu cleans up the rest. Fixture
-# workers_cleanup_resolve.sh.
+# subagents_cleanup_resolve.sh.
 size 1400 900
-# Use full worker titles, not font-dependent ellipses. Keep default-width geometry in the in-process tests.
+# Use full subagent titles, not font-dependent ellipses. Keep default-width geometry in the in-process tests.
 drag 260 300 640 300
 wait "split the cleanup"
 click "split the cleanup"
@@ -19,7 +19,7 @@ expect-not "and a second line of why"
 dump "Its cleanup waits for you:"
 click "3 need you"
 wait "Keep files"
-# A modal covers the worker row: moving onto that row must not revive its hover card.
+# A modal covers the subagent row: moving onto that row must not revive its hover card.
 move "3 need you"
 expect-not "Description:"
 expect-not "Click to keep, retry or discard its files"

@@ -154,7 +154,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "table: local id, out = decision{...}. id:integer, out:string. decision{id=N, " ++
         "result=\"kept\"|\"reverted in <sha>\"} sets the result later; refusal raises. Shown by " ++
         "plan show, found by search{}." },
-    .{ "me", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, step} of " ++
+    .{ "me", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, step} of " ++
         "this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a subagent a session started, the " ++
@@ -306,7 +306,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "tools.grep({pattern=\"old_call(\", path=\"src\", literal=true}, " ++
         "{structured=true})\ntext(edit_files{paths=r.paths, steps={{find=\"old_call(\", " ++
         "with=\"new_call(\"}, {insert=\"import new_lib\", after=\"^import \", last=true}}})" },
-    .{ "parent", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, " ++
+    .{ "parent", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, " ++
         "step} of this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a subagent a session started, the " ++
@@ -314,7 +314,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "siblings() (the other runs of the same parent, a session too): array, " ++
         "live runs first." },
 
-    .{ "siblings", "me() -> {id, name, state, kind=\"worker\", phase, reason, plan, " ++
+    .{ "siblings", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, " ++
         "step} of this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
         "kind=\"session\"}. parent(): its parent run; for a subagent a session started, the " ++

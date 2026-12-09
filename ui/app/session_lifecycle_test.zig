@@ -300,20 +300,20 @@ test "sessions: close_session switches to MRU, close_key cascades, reopen_candid
     try testing.expectEqual(app_file.CloseOutcome.switched, app.close_session("s_3", false, 500));
     try testing.expectEqual(Intent{ .open = 1 }, app.take_intent());
 
-    // Cmd+W (close_key): Settings -> worker tab -> never closes Main.
+    // Cmd+W (close_key): Settings -> subagent tab -> never closes Main.
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     try app.set_current("s_2");
-    try app.workers.update(.{ .session = "w_1", .state = "running" });
-    app.open_worker(0);
+    try app.subagents.update(.{ .session = "w_1", .state = "running" });
+    app.open_subagent(0);
     app.settings_window.shown = true;
 
     try testing.expect(app.close_key(ctx));
     try testing.expect(!app.settings_window.shown);
-    try testing.expect(app.active_worker_tab() != null);
+    try testing.expect(app.active_subagent_tab() != null);
 
     try testing.expect(app.close_key(ctx));
-    try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+    try testing.expectEqual(@as(?u32, null), app.active_subagent_tab());
 
     try testing.expect(!app.close_key(ctx));
     try testing.expectEqualStrings("s_2", app.current().?);

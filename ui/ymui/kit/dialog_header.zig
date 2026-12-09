@@ -1,6 +1,6 @@
 //! DialogHeader: the title row of a modal card. The bold title sits at the left and clips to the
 //! space it has; the close button (Close (Esc)) sits at the right, md apart. `body` is the
-//! column under the row, toolbar_pad below it. The save layout, End session and worker cleanup
+//! column under the row, toolbar_pad below it. The save layout, End session and subagent cleanup
 //! dialogs open with them.
 // The close button keeps the reference's place: src/gui/app_dialogs.odin:267 (modal_close_btn).
 

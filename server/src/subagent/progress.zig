@@ -21,7 +21,7 @@ comptime {
 
 /// The one authority rule that the parent's guidance does not state.
 const AUTHORITY = "\nThis snapshot is status: it authorizes no restart or resend by itself; " ++
-    "your task decides whether to resume this worker.";
+    "your task decides whether to resume this subagent.";
 
 /// The snapshot of `run`'s plans, in `arena`; empty: no step to show, or `run` did not end.
 pub fn terminal_text(arena: std.mem.Allocator, db: planner.Db, run: *const Run) Error![]const u8 {
@@ -66,7 +66,7 @@ fn scope_write(
     out: *std.Io.Writer.Allocating,
     plan: *const planner.Plan,
     step: u32,
-    worker: []const u8,
+    subagent: []const u8,
 ) std.Io.Writer.Error!void {
     if (plan.state != .open) return;
     const w = &out.writer;
@@ -81,7 +81,7 @@ fn scope_write(
         }
         if (s.state == .skipped) continue;
         if (s.state == .done and pending == 0 and failed == 0) continue;
-        const other = s.who.len != 0 and !std.mem.eql(u8, s.who, worker);
+        const other = s.who.len != 0 and !std.mem.eql(u8, s.who, subagent);
         // Reassigned: its new owner reports it.
         if (step > 0 and other) continue;
         if (out.written().len > 0) try w.writeByte('\n');
@@ -203,7 +203,7 @@ test "progress: the open steps of the run's step and of its own plan, one line e
         .state = .blocked,
         .brief = "\nno key",
     }, 20);
-    // The run's own plan: an unowned step, a step of another worker with its links.
+    // The run's own plan: an unowned step, a step of another subagent with its links.
     const own_plan = (try planner.create(db, "/p", "yw_w", "Docs", "", &.{
         .{ .title = "Write docs", .who = "yw_x" },
         .{ .title = "Review", .who = "yw_r", .needs = &.{1} },

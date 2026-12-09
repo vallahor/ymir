@@ -74,7 +74,7 @@ pub const Side = enum {
     fork,
     /// A /btw side chat beside its parent.
     btw,
-    /// An oracle that answers its parent's workers.
+    /// An oracle that answers its parent's subagents.
     oracle,
 
     pub fn prefix(side: Side) []const u8 {
@@ -235,7 +235,7 @@ const ItemsReply = struct {
 
 pub const ItemsSource = enum { session, run };
 
-/// `session/items` for a session or worker run without a live ready runner: the host reads
+/// `session/items` for a session or subagent run without a live ready runner: the host reads
 /// the page from the read-only database using the same bounds and errors as a runner.
 pub fn serve_items(
     h: *Host,
@@ -321,7 +321,7 @@ pub fn subscribe(
         return;
     };
     const runner_slot = runners.runner_of(h, session);
-    // A worker run has no session folder: its transcript is in its run folder.
+    // A subagent run has no session folder: its transcript is in its run folder.
     var in_run_folder = false;
     const index = if (runner_slot) |slot|
         h.runners[slot].project
@@ -513,10 +513,10 @@ pub fn on_pool(h: *Host) void {
                 .snapshot_job => if (d.slot < SNAPSHOT_JOBS) snapshot_done(h, &h.jobs[d.slot]),
                 .fork_job => if (d.slot < FORK_JOBS) fork_done(h, d.slot),
                 .runner_launch => runners.launch_done(h, d.slot, d.gen),
-                .worker_prep => host.workers.prepared(h, d.slot, token),
-                .worker_clean => host.workers.cleaned(h, d.slot, token),
-                .worker_delete => host.workers.delete_ready(h, d.slot),
-                .worker_head => host.workers.head_read(h, d.slot, token),
+                .subagent_prep => host.subagents.prepared(h, d.slot, token),
+                .subagent_clean => host.subagents.cleaned(h, d.slot, token),
+                .subagent_delete => host.subagents.delete_ready(h, d.slot),
+                .subagent_head => host.subagents.head_read(h, d.slot, token),
                 .model_catalog => host.model_catalog.complete(h),
                 .provider_settings => host.provider_settings.complete(h),
                 .pool_settings => host.pool_settings.complete(h),
@@ -1279,7 +1279,7 @@ fn test_count(db: store.Db, sql: []const u8) !i64 {
     return statement.column_int(0);
 }
 
-test "fork worker: a fork copies the parent's history under its own meta without its queue or inbox; it never writes over a session; a missing parent makes nothing" {
+test "fork subagent: copies parent history without queue/inbox, no overwrite, missing parent" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

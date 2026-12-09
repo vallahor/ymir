@@ -1,4 +1,4 @@
-//! The coordination tools of a runner process (start{}, worker_start{}, plan{}, msg, wait,
+//! The coordination tools of a runner process (start{}, start_subagent{}, plan{}, msg, wait,
 //! query). A request to the host's scheduler goes as a request row in project.db; the host
 //! answers with a reply row and rings this runner's bell, so the call waits without a poll.
 //! `Coordination.catalog` puts the tools on top of the session's own catalog for codemode.
@@ -47,7 +47,7 @@ const limits_module = @import("../subagent/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../subagent/housekeeping.zig");
 const lane_report_module = @import("../subagent/lane_report.zig");
-const worker_query = @import("../subagent/query.zig");
+const subagent_query = @import("../subagent/query.zig");
 const query_session = @import("query_session.zig");
 const query_sql = @import("query_sql.zig");
 const repo_query = @import("../scout/repo_query.zig");
@@ -61,7 +61,7 @@ const PolicyGate = @import("../policy/gate.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const builtin = @import("builtin");
 const Procs = @import("../harness/procs.zig");
-const worker_wire = @import("../subagent/wire.zig");
+const subagent_wire = @import("../subagent/wire.zig");
 const native_module = @import("../agent/agent.zig");
 const look_module = @import("../subagent/look.zig");
 const link_module = @import("../subagent/link.zig");
@@ -87,15 +87,15 @@ coord_ready: bool = false,
 query_state: query_session.Session,
 /// Session scout for unified `query{}` repository/AST queries; null without a catalog.
 scout: ?*scout_tool.Scout = null,
-/// The user's question card of ask_user{}; null: this run has none (a worker).
+/// The user's question card of ask_user{}; null: this run has none (a subagent).
 ask_card: ?*ask_card_module.Card = null,
 /// The project key of the backlog in planner.db; empty: the backlog is not read.
 backlog_project: []const u8 = "",
-/// The risk review settings of a worker's done{}; off: no review.
+/// The risk review settings of a subagent's done{}; off: no review.
 risk: risk_review.Settings = .{},
 /// Append the deterministic handoff packet after a resume note when true.
 handoff_on_resume: bool = false,
-/// The worker's agent: with `review_model` unset and no reviewer route, its model is the
+/// The subagent's agent: with `review_model` unset and no reviewer route, its model is the
 /// reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
 agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
@@ -104,9 +104,9 @@ db_notes: db_read.Notes = .{},
 /// The harness's shells: stacks{} also reads a process in a running job's group. Null: none.
 /// Points into the harness, which is allocated once and outlives every call.
 shells: ?*Procs = null,
-/// The wait of the worker's wait tool: the turn ends after its batch and the run sleeps.
+/// The wait of the subagent's wait tool: the turn ends after its batch and the run sleeps.
 /// `arg` is owned (gpa). Null: none. Tool calls of a batch may run at once: `wait_mutex`.
-pending_wait: ?worker_wire.Wait = null,
+pending_wait: ?subagent_wire.Wait = null,
 /// Only the batch that filed the durable result can use it to end this attempt.
 report_end: std.atomic.Value(enum(u8) { none, filed, ending }) = .init(.none),
 wait_mutex: std.Io.Mutex = .init,
@@ -114,7 +114,7 @@ wait_mutex: std.Io.Mutex = .init,
 script_wait_mutex: std.Io.Mutex = .init,
 script_wait_done: std.Io.Condition = .init,
 script_wait_storage: std.Io.Condition = .init,
-script_wait_mode: enum { local, session, worker, closed } = .local,
+script_wait_mode: enum { local, session, subagent, closed } = .local,
 script_wait: ?ScriptWait = null,
 // Byte owners for the ticket. Their descriptors are not part of the request or reply.
 script_wait_request_bytes: std.ArrayList(u8) = .empty,
@@ -132,7 +132,7 @@ const HOST_PORTS_MAX = 8;
 pub const Options = struct {
     project_db: [:0]const u8,
     planner_db: [:0]const u8,
-    /// Who calls: a worker's run id, or `sup:<session>` for a session runner.
+    /// Who calls: a subagent's run id, or `sup:<session>` for a session runner.
     caller: Coordinator.Caller,
     reply_timeout_ms: i64 = REPLY_TIMEOUT_MS,
     /// ymir.db, where decisions{} reads the user's earlier answers; null: none.
@@ -324,7 +324,7 @@ fn wait_settle(context: *anyopaque, sleeps: bool) void {
 }
 
 /// The wait the turn ended in, for its end line; null: none. Its text lives until deinit.
-pub fn turn_wait(coordination: *Coordination) ?worker_wire.Wait {
+pub fn turn_wait(coordination: *Coordination) ?subagent_wire.Wait {
     coordination.wait_mutex.lockUncancelable(coordination.io);
     defer coordination.wait_mutex.unlock(coordination.io);
     return coordination.pending_wait;
@@ -347,7 +347,7 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .context = coordination,
         .native_wait = coordination.coord_ready,
         .wait_clock = coordination.clock,
-        .worker_wait = coordination.coordinator.worker_caller(),
+        .subagent_wait = coordination.coordinator.subagent_caller(),
         .call = owner_helper_call,
         .test_record = record_test,
         .claims = claims_of_caller,
@@ -450,7 +450,7 @@ fn owner_helper_call(
                 },
             };
             break :manage switch (helper) {
-                .subagent_list => coordination.worker_facts(
+                .subagent_list => coordination.subagent_facts(
                     arena,
                     .subagent_list,
                     .find,
@@ -458,7 +458,7 @@ fn owner_helper_call(
                 ),
                 .subagent_status => coordination.subagent_status(arena, args_json),
                 .subagent_cancel => coordination.subagent_cancel(arena, args_json),
-                .subagent_wait => coordination.wait_workers(arena, args_json, stop),
+                .subagent_wait => coordination.wait_subagents(arena, args_json, stop),
                 .subagent_handoff => coordination.subagent_handoff(arena, args_json),
                 .subagent_cleanup => coordination.subagent_cleanup(arena, args_json),
                 else => unreachable,
@@ -541,7 +541,7 @@ fn lessons_call(
 }
 
 /// The data tools: the call of the helper that serves the tool (db{} or query{}, search{},
-/// lessons{} or lesson{}, stacks{}, worker_activity{}, brief_of{} or report{}); its data as
+/// lessons{} or lesson{}, stacks{}, subagent_activity{}, brief_of{} or report{}); its data as
 /// the result's JSON text.
 fn native_data(
     context: *anyopaque,
@@ -612,7 +612,7 @@ fn native_data(
 /// The verbs of the coord tool: each is the helper of the same name.
 const CoordVerb = policy_check.CoordVerb;
 
-/// coord: the data side of plan{}, start{}, msg{} and worker{}. The verb
+/// coord: the data side of plan{}, start{}, msg{} and subagent{}. The verb
 /// picks the helper; the other fields are its arguments. The answer is JSON with text.
 fn coord_tool(
     context: *anyopaque,
@@ -732,7 +732,7 @@ fn proc_stack_with(
     return .{ .text = text };
 }
 
-/// worker_look action=result: report{}'s table of the run's current attempt as
+/// subagent_look action=result: report{}'s table of the run's current attempt as
 /// {"result":...}; {} when the run filed none.
 fn look_result(
     coordination: *Coordination,
@@ -741,14 +741,18 @@ fn look_result(
 ) Allocator.Error!catalog_module.Result {
     const given = input.object.get("id") orelse std.json.Value.null;
     const id = if (given == .string) given.string else "";
-    if (id.len == 0) return .{ .text = "worker_look result: which worker (id)?", .failed = true };
-    const found = coordination.run_state(arena, id) catch |err| return failed(arena, "worker", err);
-    if (found.state == null) return refused(arena, "worker: no worker {s}", .{id});
+    if (id.len == 0) {
+        return .{ .text = "subagent_look result: which subagent (id)?", .failed = true };
+    }
+    const found = coordination.run_state(arena, id) catch |err| {
+        return failed(arena, "subagent", err);
+    };
+    if (found.state == null) return refused(arena, "subagent: no subagent {s}", .{id});
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .text = "worker: project.db cannot be opened", .failed = true },
+            else => return .{ .text = "subagent: project.db cannot be opened", .failed = true },
         } orelse return .{ .text = "{}" };
     return .{ .text = try arena.print("{{\"result\":{s}}}", .{data}) };
 }
@@ -768,7 +772,7 @@ fn native_claim(
     const caller = coordination.coordinator.caller;
     switch (caller.role) {
         .consultant, .oracle => return .{ .text = "claim refused: read-only role", .failed = true },
-        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
+        .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
     }
     switch (args.action) {
         .claim => {
@@ -833,10 +837,10 @@ fn claim(
     switch (caller.role) {
         .consultant => return .{ .text = "claim refused: a consultant reads only", .failed = true },
         .oracle => return .{
-            .text = "claim refused: an oracle only answers the workers' calls",
+            .text = "claim refused: an oracle only answers the subagents' calls",
             .failed = true,
         },
-        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
+        .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
     }
     const args = std.json.parseFromSliceLeaky(
         ClaimArgs,
@@ -899,7 +903,7 @@ const MsgArgs = struct {
     urgent: bool = false,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
-    /// A repeat with the same request id sends nothing (docs/workers.md, decision 11).
+    /// A repeat with the same request id sends nothing (docs/subagents.md, decision 11).
     request_id: []const u8 = "",
 };
 
@@ -983,12 +987,12 @@ fn msg(
         .failed = true,
     };
     if (args.reply == 0) {
-        const given = if (args.to.len != 0) args.to else "supervisor";
+        const given = if (args.to.len != 0) args.to else "orchestrator";
         args.to = (coordination.msg_recipient(arena, given) catch |err|
             return failed(arena, "msg", err)) orelse return .{
             .text = try arena.print(
-                "msg: nobody to {s} as {s} (\"supervisor\", parent(), a live worker's id or name, " ++
-                    "\"*\" or an array of these)",
+                "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's " ++
+                    "id or name, \"*\" or an array of these)",
                 .{ if (args.call) "call" else "send", try link_module.quote_alloc(arena, given) },
             ),
             .failed = true,
@@ -1185,7 +1189,7 @@ fn forward(
         ),
         inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
     };
-    if (args == .start) return coordination.coordinator.worker_start(arena, json, .{});
+    if (args == .start) return coordination.coordinator.start_subagent(arena, json, .{});
     return coordination.coordinator.call(arena, args.name(), json);
 }
 
@@ -1313,7 +1317,7 @@ test "runner coordination: the policy reads the run rows, so a deny rule refuses
             arena,
             &policy,
             .{ .tool = case.tool, .args = case.args, .runs = runs },
-            .worker,
+            .subagent,
             .{},
             .{},
         );
@@ -1457,7 +1461,7 @@ test "runner coordination: consult requires a question before it checks the call
     );
 }
 
-/// C6: a worker, a reviewer or a specialist starts nothing; the route gives the text. A
+/// C6: a subagent, a reviewer or a specialist starts nothing; the route gives the text. A
 /// consultant and an oracle keep the start refusals of their own paths.
 fn subagent_start_refusal(
     coordination: *Coordination,
@@ -1499,7 +1503,7 @@ const StartArgs = struct {
     checks: ?std.json.Value = null,
 };
 
-/// Use the model in force when the caller did not select one for the worker.
+/// Use the model in force when the caller did not select one for the subagent.
 fn start_model(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
     const coordination: *const Coordination = @ptrCast(@alignCast(context));
     const agent = coordination.agent orelse return "";
@@ -1617,8 +1621,8 @@ fn subagent(
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
 }
 
-/// start{task, kind?, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a
-/// missing or unusable name is inferred (subagent/worker_name.zig). details: {run, text}.
+/// start{task, kind?, step?, of?, scout or scout_skip, name?, ...}: starts a subagent run; a
+/// missing or unusable name is inferred (subagent/subagent_name.zig). details: {run, text}.
 fn start(
     coordination: *Coordination,
     arena: Allocator,
@@ -1632,7 +1636,7 @@ fn start(
         return bad_args(arena, .subagent, err);
     if (fields != .object) return bad_args(arena, .subagent, error.UnexpectedToken);
     if (coordination.coordinator.caller.role == .consultant) return .{
-        .text = "worker start: a consultant starts and commands no workers",
+        .text = "subagent start: a consultant starts and commands no subagents",
         .failed = true,
     };
     if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
@@ -1706,28 +1710,28 @@ fn start_lessons(value: ?std.json.Value) LessonsError![]const u8 {
 
 fn lessons_refusal(arena: Allocator, err: LessonsError) Allocator.Error!catalog_module.Result {
     return .{ .failed = true, .text = switch (err) {
-        error.EmptyLessonQuery => "worker: lessons must be a nonempty about-query string",
+        error.EmptyLessonQuery => "subagent: lessons must be a nonempty about-query string",
         error.LessonQueryTooLong => try arena.print(
-            "worker: lessons is at most {d} bytes",
+            "subagent: lessons is at most {d} bytes",
             .{LESSONS_ABOUT_BYTES_MAX},
         ),
     } };
 }
 
 const LESSONS_ONLY_ON_START: catalog_module.Result = .{
-    .text = "worker: lessons is only valid on start",
+    .text = "subagent: lessons is only valid on start",
     .failed = true,
 };
 
-/// Validate the worker tool's input before scheduling it through the shared start path.
-fn worker_start(
+/// Validate the subagent tool's input before scheduling it through the shared start path.
+fn start_subagent(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     var args = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .worker, err);
-    if (args != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
+        return bad_args(arena, .subagent, err);
+    if (args != .object) return .{ .text = "subagent: the arguments are not JSON", .failed = true };
     const object = &args.object;
     if (object.get("effort")) |effort| {
         if (effort != .string or @import("../agent/thinking.zig").Level.parse(effort.string) == null) {
@@ -1738,13 +1742,13 @@ fn worker_start(
         return lessons_refusal(arena, err);
     if (object.get("metadata")) |metadata| {
         if (metadata != .object) {
-            return .{ .text = "worker: bad worker metadata or JSON", .failed = true };
+            return .{ .text = "subagent: bad subagent metadata or JSON", .failed = true };
         }
     }
     if (object.get("of")) |of| if (of == .object) {
         if (of.object.get("id")) |id| if (id == .string) try object.put(arena, "of", id);
     };
-    if (try worker_start_type_error(arena, object)) |problem| {
+    if (try start_subagent_type_error(arena, object)) |problem| {
         return .{ .text = problem, .failed = true };
     }
     const plan_id: i64 = if (object.get("plan")) |plan_field| switch (plan_field) {
@@ -1753,7 +1757,7 @@ fn worker_start(
             label[1..]
         else
             label, 10) catch return .{ .text = try arena.print(
-            "worker: plan {s} names no single plan: pass its number (696 or \"P696\"); " ++
+            "subagent: plan {s} names no single plan: pass its number (696 or \"P696\"); " ++
                 "plan{{}} shows it",
             .{try link_module.quote_alloc(arena, if (label.len <= PLAN_LABEL_SHOWN_MAX)
                 label
@@ -1763,7 +1767,7 @@ fn worker_start(
         else => 0,
     } else 0;
     const priority = if (object.get("priority")) |field| field.integer else 0;
-    const options: Coordinator.WorkerStartOptions = .{
+    const options: Coordinator.SubagentStartOptions = .{
         .skills = object.get("skills") orelse .null,
         .strategy = if (object.get("strategy")) |field|
             std.meta.stringToEnum(run_module.Strategy, field.string) orelse .one_for_all
@@ -1777,7 +1781,7 @@ fn worker_start(
     };
     if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
     if (plan_id != 0 or object.contains("step")) {
-        coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
+        coordination.use_plan(plan_id) catch |err| return failed(arena, "subagent", err);
     }
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
@@ -1789,7 +1793,7 @@ fn worker_start(
     if (lessons.len != 0) try forwarded.put(arena, "lessons", .{ .string = lessons });
     if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
-    return coordination.coordinator.worker_start(arena, payload, options);
+    return coordination.coordinator.start_subagent(arena, payload, options);
 }
 
 /// The names of a skills field that `skill_names_problem` took; the plan tool trims them.
@@ -1820,8 +1824,8 @@ fn step_skills(
 /// Bytes of a plan label that a refusal shows at most; a longer label is cut there.
 const PLAN_LABEL_SHOWN_MAX = 60;
 
-/// The worker argument reader reports the token's position in the compact tool arguments.
-fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
+/// The subagent argument reader reports the token's position in the compact tool arguments.
+fn start_subagent_type_error(arena: Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
     const FieldType = enum { string, int, bool };
     const types = std.StaticStringMap(FieldType).initComptime(.{
         .{ "task", .string },  .{ "kind", .string },     .{ "name", .string },
@@ -1852,7 +1856,7 @@ fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) 
                 else => .{ .kind = "Number", .text = encoded },
             };
             return try arena.print(
-                "worker: a field has the wrong type (Unsupported_Type_Error{{id = {t}, " ++
+                "subagent: a field has the wrong type (Unsupported_Type_Error{{id = {t}, " ++
                     "token = Token{{pos = Pos{{offset = {d}, line = 1, column = {d}}}, " ++
                     "kind = {s}, text = {s}}}, field = {s}}}): " ++
                     "id, of, name, model and task take text; plan and step take numbers",
@@ -2059,9 +2063,14 @@ const WAIT_SLICE_MS: i64 = 500;
 
 const WaitWake = enum { run, mail, timeout };
 
-const WaitArgs = struct { ids: ?std.json.Value = null, mail: bool = false, seconds: ?f64 =
-    null,
-    timeout: ?f64 = null, call: i64 = 0 };
+const WaitArgs = struct {
+    ids: ?std.json.Value = null,
+    mail: bool = false,
+    seconds: ?f64 = null,
+    timeout: ?f64 = null,
+    call: i64 = 0,
+    active_ms: ?i64 = null,
+};
 
 /// wait{ids, seconds?}: waits for each run (id or name) to end, `seconds` each (30 by
 /// default), and gives {[id]={id, state, status, text}}. Mail that comes while it waits
@@ -2153,6 +2162,7 @@ fn wait_helper(
     }, .{});
     const admitted_ms = coordination.clock.wall_ms();
     const deadline = if (scope) |native| native.deadline_ms else null;
+    const active_wait_ms = if (args.active_ms) |cap| @min(wait_ms, @max(0, cap)) else wait_ms;
     const active_until = if (scope) |native| native.active_until_ms else null;
     var entries: std.array_hash_map.String([]const u8) = .empty;
     for (ids) |item| {
@@ -2164,7 +2174,7 @@ fn wait_helper(
             },
         };
         // After mail woke a wait, the later runs give their status without a wait.
-        const view: WorkerView = if (outcome.event == null) .wait else .status;
+        const view: SubagentView = if (outcome.event == null) .wait else .status;
         const ended = if (view == .status)
             coordination.run_state(arena, id) catch |err| return failed(arena, "wait", err)
         else
@@ -2172,16 +2182,16 @@ fn wait_helper(
                 .name = id,
                 .targets_json = targets_json,
                 .deadline_ms = deadline orelse admitted_ms +| wait_ms,
-                .active_until_ms = active_until orelse admitted_ms +| wait_ms,
+                .active_until_ms = active_until orelse admitted_ms +| active_wait_ms,
                 .any_mail = args.mail,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
         if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
         if (ended.state == null) return .{
-            .text = try arena.print("worker: no worker {s}", .{id}),
+            .text = try arena.print("subagent: no subagent {s}", .{id}),
             .failed = true,
         };
-        const shown = coordination.worker_text(
+        const shown = coordination.subagent_text(
             arena,
             &ended,
             view,
@@ -2285,7 +2295,7 @@ fn wait_helper(
     return .{ .text = text.written(), .details_json = details, .mail_taken = mail_taken };
 }
 
-fn wait_workers(
+fn wait_subagents(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
@@ -2605,7 +2615,7 @@ fn handoff_call(
 }
 
 /// The entry of a main session, which has no run row: me() in the session, and the parent()
-/// of a worker it started. The reference names it "main" with the state "session".
+/// of a subagent it started. The reference names it "main" with the state "session".
 const SESSION_NAME = "main";
 const SESSION_STATE = "session";
 /// The JSON of the runs stays below this size, so the codemode metadata stays below 4 KiB.
@@ -2637,7 +2647,7 @@ fn runs_of(
                 return failed(arena, @tagName(helper), err);
             if (up == null) return .{
                 .text = try arena.print("{s} (" ++ SESSION_NAME ++ ") · " ++ SESSION_STATE ++
-                    " · the session that started you; msg to=\"{s}\" or to=\"supervisor\" " ++
+                    " · the session that started you; msg to=\"{s}\" or to=\"orchestrator\" " ++
                     "reaches it", .{ run.parent, run.parent }),
                 .details_json = try arena.print(session_entry, .{run.parent}),
             };
@@ -2688,7 +2698,7 @@ fn runs_of(
     for (ordered, 0..) |*run, shown| {
         const status = Status.read(run, .{}).status;
         const row = try arena.print("{{\"id\":{f},\"name\":{f},\"state\":\"{t}\"," ++
-            "\"kind\":\"worker\",\"role\":\"{t}\",\"phase\":\"{t}\",\"reason\":\"{t}\"," ++
+            "\"kind\":\"subagent\",\"role\":\"{t}\",\"phase\":\"{t}\",\"reason\":\"{t}\"," ++
             "\"plan\":{d},\"step\":{d}}}", .{
             std.json.fmt(run.id, .{}), std.json.fmt(run.name, .{}), run.state, run.role,
             status.phase,              status.reason,               run.plan,  run.step,
@@ -2731,7 +2741,7 @@ fn run_row(coordination: *Coordination, arena: Allocator, id: []const u8) !?run_
 
 const LookArgs = struct { id: []const u8 = "", minutes: f64 = 0 };
 const StatusLookKind = enum { activity, brief };
-const NO_LIVE_WORKERS = "No running or sleeping workers.";
+const NO_LIVE_SUBAGENTS = "No running or sleeping subagents.";
 
 fn read_status_look(
     coordination: *Coordination,
@@ -2758,8 +2768,8 @@ fn read_status_look(
             .failed = true,
         };
         return .{
-            .text = NO_LIVE_WORKERS,
-            .details_json = "{\"workers\":[],\"text\":\"" ++ NO_LIVE_WORKERS ++ "\"}",
+            .text = NO_LIVE_SUBAGENTS,
+            .details_json = "{\"subagents\":[],\"text\":\"" ++ NO_LIVE_SUBAGENTS ++ "\"}",
         };
     }
     if (!all) {
@@ -2767,10 +2777,10 @@ fn read_status_look(
         if (try coordination.admit_peer_run(arena, run.id)) |denied| return denied;
         if (kind == .brief) {
             const answer = try arena.dupe(u8, statement.column_text(1));
-            return coordination.worker_brief(arena, &run, answer);
+            return coordination.subagent_brief(arena, &run, answer);
         }
     }
-    return coordination.worker_activity(arena, &statement, args);
+    return coordination.subagent_activity(arena, &statement, args);
 }
 
 const BriefLater = struct {
@@ -2860,15 +2870,15 @@ fn exists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
-fn worker_brief(
+fn subagent_brief(
     coordination: *Coordination,
     arena: Allocator,
     run: *const run_module.Run,
     report: []const u8,
 ) !catalog_module.Result {
-    // A project-wide worker lookup must not bypass the session tree's mail scope.
+    // A project-wide subagent lookup must not bypass the session tree's mail scope.
     const place = coordination.coordinator.query_place();
-    const later = if (try worker_query.tree_id(place, run.id))
+    const later = if (try subagent_query.tree_id(place, run.id))
         try brief_mail(coordination.db, arena, run.id)
     else
         &.{};
@@ -2998,7 +3008,7 @@ fn json_items(value: ?std.json.Value) []const std.json.Value {
 
 /// The rows of run `id`'s transcript, oldest first; a transcript that does not read has none.
 fn look_rows(coordination: *Coordination, arena: Allocator, id: []const u8) ![]const []const u8 {
-    const path = try worker_query.session_path(coordination.coordinator.query_place(), arena, id);
+    const path = try subagent_query.session_path(coordination.coordinator.query_place(), arena, id);
     return look_module.read_rows(arena, path) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => &.{},
@@ -3031,11 +3041,11 @@ const LookPlan = struct {
     text: []const u8 = "",
 };
 
-/// A worker's progress, in the field order of worker_activity{}'s data.
-const WorkerActivity = struct {
+/// A subagent's progress, in the field order of subagent_activity{}'s data.
+const SubagentActivity = struct {
     id: []const u8,
     name: []const u8,
-    role: run_module.Role = .worker,
+    role: run_module.Role = .subagent,
     state: run_module.State,
     branch: []const u8 = "",
     base: []const u8 = "",
@@ -3071,7 +3081,7 @@ const WorkerActivity = struct {
 
 const LOOK_MINUTES = 20;
 
-fn worker_activity(
+fn subagent_activity(
     coordination: *Coordination,
     arena: Allocator,
     row: *sqlite.Statement,
@@ -3082,7 +3092,7 @@ fn worker_activity(
         @intFromFloat(args.minutes)
     else
         LOOK_MINUTES;
-    var rows: std.ArrayList(WorkerActivity) = .empty;
+    var rows: std.ArrayList(SubagentActivity) = .empty;
     const now = coordination.clock.wall_ms();
     const all = args.id.len == 0;
     while (true) {
@@ -3133,7 +3143,7 @@ fn worker_activity(
     for (rows.items, lines) |item, *line| line.* = item.line;
     const text = try std.mem.join(arena, "\n", lines);
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{
-        .workers = rows.items,
+        .subagents = rows.items,
         .text = text,
     }, .{}) };
 }
@@ -3146,10 +3156,10 @@ fn look_activity(
     run: *const run_module.Run,
     now: i64,
     minutes: i64,
-) !WorkerActivity {
+) !SubagentActivity {
     const io = coordination.io;
     const result = try coordination.filed_result(arena, run);
-    var x: WorkerActivity = .{
+    var x: SubagentActivity = .{
         .id = run.id,
         .name = run.name,
         .role = run.role,
@@ -3336,7 +3346,7 @@ fn subagent_status(
         return failed(arena, "subagent.status", err);
     if (found.state == null) return refused(arena, "subagent.status: no subagent {s}", .{args.id});
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
-    const shown = coordination.worker_text(arena, &found, .status, 0, "", false) catch |err|
+    const shown = coordination.subagent_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "subagent.status", err);
     const result: ?std.json.Value = if (shown.ended) result: {
         const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
@@ -3376,7 +3386,7 @@ fn subagent_cancel(
     };
     const found = coordination.run_state(arena, args.id) catch |err|
         return failed(arena, "subagent.cancel", err);
-    const state = found.state orelse return refused(arena, "no worker {s}", .{
+    const state = found.state orelse return refused(arena, "no subagent {s}", .{
         try std.json.Stringify.valueAlloc(arena, args.id, .{}),
     });
     if (!(coordination.is_child(found.id) catch |err| return failed(arena, "subagent.cancel", err)))
@@ -3400,7 +3410,7 @@ fn subagent_cancel(
         },
     ) catch |err| switch (err) {
         error.NoReply => return .{
-            .text = "subagent.cancel: the session host's worker scheduler did not answer",
+            .text = "subagent.cancel: the session host's subagent scheduler did not answer",
             .failed = true,
         },
         else => return failed(arena, "subagent.cancel", err),
@@ -3445,7 +3455,7 @@ fn subagent_handoff(
             }),
             .failed = true,
         };
-        return coordination.worker_limit(arena, max);
+        return coordination.subagent_limit(arena, max);
     }
     const id = std.mem.trim(u8, args.id, " \t\r\n");
     if (id.len == 0) return refused(
@@ -3460,7 +3470,7 @@ fn subagent_handoff(
         else => return refused(arena, "subagent.handoff: restart must be a boolean or string", .{}),
     };
     if (args.give) |target| {
-        return coordination.give_worker(arena, id, target);
+        return coordination.give_subagent(arena, id, target);
     }
     // Enforce restart route and direct-parent ownership before any .model mutation.
     var restart_target: ?[]const u8 = null;
@@ -3476,7 +3486,7 @@ fn subagent_handoff(
             return failed(arena, "subagent.handoff", err);
         if (found.state == null) return refused(
             arena,
-            "no worker {s}",
+            "no subagent {s}",
             .{try link_module.quote_alloc(arena, id)},
         );
         if (!(coordination.is_child(found.id) catch |err|
@@ -3493,7 +3503,7 @@ fn subagent_handoff(
                 .text = "subagent.handoff: a consultant or oracle commands no subagents",
                 .failed = true,
             },
-            .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
+            .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
         }
         const level: ?Thinking = if (args.effort) |effort| Thinking.parse(effort) orelse return .{
             .text = Coordinator.EFFORT_ERROR,
@@ -3529,7 +3539,7 @@ fn subagent_handoff(
             .thinking = level,
         }) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "subagent.handoff: the session host's worker scheduler did not answer",
+                .text = "subagent.handoff: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
             else => return failed(arena, "subagent.handoff", err),
@@ -3564,7 +3574,7 @@ fn subagent_handoff(
             .text = resume_text,
         }) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "subagent.handoff: the session host's worker scheduler did not answer",
+                .text = "subagent.handoff: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
             else => return failed(arena, "subagent.handoff", err),
@@ -3574,8 +3584,8 @@ fn subagent_handoff(
         return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (args.name) |given| {
-        const worker_name = @import("../subagent/worker_name.zig");
-        const new_name = try worker_name.standard(arena, given) orelse return .{
+        const subagent_name = @import("../subagent/subagent_name.zig");
+        const new_name = try subagent_name.standard(arena, given) orelse return .{
             .text = "subagent.handoff: give a short name with a letter or digit, at most 96 bytes",
             .failed = true,
         };
@@ -3588,7 +3598,7 @@ fn subagent_handoff(
             .name = new_name,
         }) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "subagent.handoff: the session host's worker scheduler did not answer",
+                .text = "subagent.handoff: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
             else => return failed(arena, "subagent.handoff", err),
@@ -3650,7 +3660,7 @@ fn subagent_cleanup(
         .housekeep = .{ .cwd = coordination.coordinator.caller.cwd, .args = args },
     }) catch |err| switch (err) {
         error.NoReply => return .{
-            .text = "subagent.cleanup: the session host's worker scheduler did not answer",
+            .text = "subagent.cleanup: the session host's subagent scheduler did not answer",
             .failed = true,
         },
         else => return failed(arena, "subagent.cleanup", err),
@@ -3663,9 +3673,9 @@ fn subagent_cleanup(
     return .{ .text = reply.@"error", .failed = true };
 }
 
-/// worker{action="purge", dry?}: the maintenance of ended runs; the host's scheduler counts
+/// subagent{action="purge", dry?}: the maintenance of ended runs; the host's scheduler counts
 /// (dry, the default) or removes them and answers with the counts.
-fn worker_purge(
+fn subagent_purge(
     coordination: *Coordination,
     arena: Allocator,
     dry: bool,
@@ -3673,33 +3683,33 @@ fn worker_purge(
     const reply = request(coordination, arena, .{ .kind = .purge, .dry = dry }) catch |err|
         switch (err) {
             error.NoReply => return .{
-                .text = "worker: the session host's worker scheduler did not answer",
+                .text = "subagent: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
-            else => return failed(arena, "worker", err),
+            else => return failed(arena, "subagent", err),
         };
     if (reply.housekeep) |result| return .{
         .text = result.text,
         .details_json = result.details_json,
         .failed = !reply.ok,
     };
-    return refused(arena, "worker: {s}", .{reply.@"error"});
+    return refused(arena, "subagent: {s}", .{reply.@"error"});
 }
 
 /// The tree's own concurrency limit: at or below the user's Settings it holds at once; above
 /// them the main session asks the user on ask_user's card, and a denied raise changes nothing.
-fn worker_limit(
+fn subagent_limit(
     coordination: *Coordination,
     arena: Allocator,
     max: i64,
 ) Allocator.Error!catalog_module.Result {
     if (max < 0) return .{
-        .text = "worker limit: max is a number of workers (0: back to the Settings)",
+        .text = "subagent limit: max is a number of subagents (0: back to the Settings)",
         .failed = true,
     };
     const n: u32 = @intCast(@min(max, limits_module.LIMIT_MAX));
     const caller = coordination.coordinator.caller;
-    // Only the main session: a worker or oracle must not change or undo the tree's limit (C14).
+    // Only the main session: a subagent or oracle must not change or undo the tree's limit (C14).
     if (caller.role != .main) return .{
         .text = try route.text(arena, .limit_main_only, .{
             .role = caller.role,
@@ -3708,9 +3718,9 @@ fn worker_limit(
         .failed = true,
     };
     const l = limits_module.read(coordination.db, arena) catch |err|
-        return failed(arena, "worker", err);
+        return failed(arena, "subagent", err);
     var cur = limits_module.tree_limit(coordination.db, arena, caller.id) catch |err|
-        return failed(arena, "worker", err);
+        return failed(arena, "subagent", err);
     if (cur == 0) cur = @min(l.session, l.global);
     if (n > l.session or n > l.global) {
         const which = if (n > l.session and n > l.global)
@@ -3720,7 +3730,7 @@ fn worker_limit(
         else
             try arena.print("global limit {d}", .{l.global});
         const question = try arena.print(
-            "The agent wants {d} workers at once ({s}). Allow until this task ends?",
+            "The agent wants {d} subagents at once ({s}). Allow until this task ends?",
             .{ n, which },
         );
         const LimitQuestion = struct {
@@ -3730,10 +3740,10 @@ fn worker_limit(
             context: []const u8,
         };
         const questions = [_]LimitQuestion{.{
-            .header = "Workers",
+            .header = "Subagents",
             .kind = "confirm",
             .question = question,
-            .context = "Until its plan ends or its last worker ends; " ++
+            .context = "Until its plan ends or its last subagent ends; " ++
                 "then your Settings hold again.",
         }};
         const ask_args = try std.json.Stringify.valueAlloc(
@@ -3749,35 +3759,36 @@ fn worker_limit(
         );
         if (res.failed) return .{
             .text = try arena.print(
-                "Interrupted: {s} The limit is unchanged: at most {d} of your workers run at once.",
+                "Interrupted: {s} The limit is unchanged: at most {d} of your subagents " ++
+                    "run at once.",
                 .{ res.text, cur },
             ),
             .failed = true,
         };
         if (std.mem.find(u8, res.text, "\nA: Yes") == null) return .{
             .text = try arena.print(
-                "Denied: the user kept the limit ({s}); at most {d} of your workers run at once.",
+                "Denied: the user kept the limit ({s}); at most {d} of your subagents run at once.",
                 .{ which, cur },
             ),
             .failed = false,
         };
     }
     const plan_id = coordination.main_plan_id() catch |err|
-        return failed(arena, "worker", err);
+        return failed(arena, "subagent", err);
     const reply = request(coordination, arena, .{
         .kind = .limit,
         .limit = .{ .max = n, .plan = plan_id },
     }) catch |err| switch (err) {
         error.NoReply => return .{
-            .text = "worker: the session host's worker scheduler did not answer",
+            .text = "subagent: the session host's subagent scheduler did not answer",
             .failed = true,
         },
-        else => return failed(arena, "worker", err),
+        else => return failed(arena, "subagent", err),
     };
     if (!reply.ok) return .{ .text = reply.@"error", .failed = true };
     if (n == 0) return .{
         .text = try arena.print(
-            "Back to the Settings: at most {d} of your workers run at once " ++
+            "Back to the Settings: at most {d} of your subagents run at once " ++
                 "({d} across every session).",
             .{ l.session, l.global },
         ),
@@ -3787,13 +3798,13 @@ fn worker_limit(
 
 fn limit_text(arena: Allocator, n: u32, plan_id: i64) Allocator.Error![]const u8 {
     if (plan_id == 0) return arena.print(
-        "At most {d} of your workers run at once until this task ends " ++
-            "(its plan or its last worker).",
+        "At most {d} of your subagents run at once until this task ends " ++
+            "(its plan or its last subagent).",
         .{n},
     );
     return arena.print(
-        "At most {d} of your workers run at once until this task ends " ++
-            "(P{d}, your newest open plan, or its last worker).",
+        "At most {d} of your subagents run at once until this task ends " ++
+            "(P{d}, your newest open plan, or its last subagent).",
         .{ n, plan_id },
     );
 }
@@ -3829,7 +3840,7 @@ fn main_plan_id(coordination: *Coordination) db_module.Error!i64 {
     return newest;
 }
 
-const WorkerArgs = struct {
+const SubagentArgs = struct {
     id: std.json.Value = .null,
     cancel: bool = false,
     force: bool = false,
@@ -3840,26 +3851,26 @@ const WorkerArgs = struct {
     name: ?[]const u8 = null,
 };
 
-fn give_worker(
+fn give_subagent(
     coordination: *Coordination,
     arena: Allocator,
     id: []const u8,
     to: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    if (id.len == 0) return refused(arena, "worker give: id is required", .{});
-    if (to.len == 0) return refused(arena, "worker give: to is required", .{});
+    if (id.len == 0) return refused(arena, "subagent give: id is required", .{});
+    if (to.len == 0) return refused(arena, "subagent give: to is required", .{});
     const found = coordination.run_state(arena, id) catch |err|
-        return failed(arena, "worker give", err);
+        return failed(arena, "subagent give", err);
     if (found.state == null) return refused(
         arena,
-        "no worker {s}",
+        "no subagent {s}",
         .{try link_module.quote_alloc(arena, id)},
     );
     const target = coordination.run_state(arena, to) catch |err|
-        return failed(arena, "worker give", err);
+        return failed(arena, "subagent give", err);
     if (target.state == null) return refused(
         arena,
-        "no worker {s}",
+        "no subagent {s}",
         .{try link_module.quote_alloc(arena, to)},
     );
     const reply = request(coordination, arena, .{
@@ -3868,16 +3879,16 @@ fn give_worker(
         .to = target.id,
     }) catch |err| switch (err) {
         error.NoReply => return .{
-            .text = "worker: the session host's worker scheduler did not answer",
+            .text = "subagent: the session host's subagent scheduler did not answer",
             .failed = true,
         },
-        else => return failed(arena, "worker give", err),
+        else => return failed(arena, "subagent give", err),
     };
-    if (!reply.ok) return refused(arena, "worker give: {s}", .{reply.@"error"});
+    if (!reply.ok) return refused(arena, "subagent give: {s}", .{reply.@"error"});
     return .{ .text = try arena.print("Done: gave {s} to {s}.", .{ found.id, target.id }) };
 }
 
-fn worker_facts(
+fn subagent_facts(
     coordination: *Coordination,
     arena: Allocator,
     helper: helpers_module.Helper,
@@ -3891,7 +3902,7 @@ fn worker_facts(
     const args = switch (decoded) {
         .args => |args| args,
         .refused => |reason| return .{
-            .text = try arena.print("worker {t}: {s}", .{ action, reason }),
+            .text = try arena.print("subagent {t}: {s}", .{ action, reason }),
             .failed = true,
         },
     };
@@ -3901,10 +3912,10 @@ fn worker_facts(
             .housekeep = .{ .cwd = coordination.coordinator.caller.cwd, .args = args },
         }) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "worker: the session host's worker scheduler did not answer",
+                .text = "subagent: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
-            else => return failed(arena, "worker", err),
+            else => return failed(arena, "subagent", err),
         };
         if (reply.housekeep) |result| return .{
             .text = result.text,
@@ -3922,33 +3933,33 @@ fn worker_facts(
     }, action, args) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => .{
-            .text = try arena.print("worker {t} failed: {t}", .{ action, err }),
+            .text = try arena.print("subagent {t} failed: {t}", .{ action, err }),
             .failed = true,
         },
     };
 }
 
-/// worker{id, cancel?|model?|brief?|name?}: the status of run `id` (an id, or the name of the
+/// subagent{id, cancel?|model?|brief?|name?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
 /// gives its task; name renames it. Model or effort changes take effect at the next request
 /// boundary.
-fn worker(
+fn subagent_control(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .subagent_status, err);
-    const args = std.json.parseFromValueLeaky(WorkerArgs, arena, input, .{
+    const args = std.json.parseFromValueLeaky(SubagentArgs, arena, input, .{
         .ignore_unknown_fields = true,
     }) catch |err| return bad_args(arena, .subagent_status, err);
     if (input.object.contains("lessons")) return LESSONS_ONLY_ON_START;
     const id = if (args.id == .string) args.id.string else "";
     if (id.len == 0) return .{
         .text = if (args.id == .null)
-            "worker: id is required; fields: id, cancel, model, effort, brief, name"
+            "subagent: id is required; fields: id, cancel, model, effort, brief, name"
         else
-            "worker: id is required: worker{id=" ++ "\"yw_...\", cancel=true}",
+            "subagent: id is required: subagent{id=" ++ "\"yw_...\", cancel=true}",
         .failed = true,
     };
     const act_model = !args.cancel and args.model != null;
@@ -3958,17 +3969,17 @@ fn worker(
         .failed = true,
     } else null;
     if (level != null and !act_model) return .{
-        .text = "worker: effort is only valid on start and model",
+        .text = "subagent: effort is only valid on start and model",
         .failed = true,
     };
     if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{
-        .text = "worker cancel: a consultant starts and commands no workers",
+        .text = "subagent cancel: a consultant starts and commands no subagents",
         .failed = true,
     };
-    const worker_name = @import("../subagent/worker_name.zig");
+    const subagent_name = @import("../subagent/subagent_name.zig");
     const new_name: ?[]const u8 = if (args.cancel or act_model) null else if (args.name) |given|
-        try worker_name.standard(arena, given) orelse return .{
-            .text = "worker name: give a short name with a letter or digit, at most 96 bytes",
+        try subagent_name.standard(arena, given) orelse return .{
+            .text = "subagent name: give a short name with a letter or digit, at most 96 bytes",
             .failed = true,
         }
     else
@@ -3977,41 +3988,41 @@ fn worker(
     if (act_model) {
         switch (coordination.coordinator.caller.role) {
             .consultant, .oracle => return .{
-                .text = "worker model: a consultant or oracle commands no workers",
+                .text = "subagent model: a consultant or oracle commands no subagents",
                 .failed = true,
             },
-            .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
+            .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
         }
         if (args.model) |given| {
             model = std.mem.trim(u8, given, " \t\r\n");
             if (given.len > 0 and !requests.valid_model(model)) return refused(
                 arena,
-                "worker model: {s} is not provider/id",
+                "subagent model: {s} is not provider/id",
                 .{try std.json.Stringify.valueAlloc(arena, given, .{})},
             );
         }
         if (model.len == 0 and level == null) return .{
-            .text = "worker model: give model, effort or both",
+            .text = "subagent model: give model, effort or both",
             .failed = true,
         };
     }
     const found = coordination.run_state(arena, id) catch |err|
-        return failed(arena, "worker", err);
+        return failed(arena, "subagent", err);
     const state = found.state orelse {
-        if (args.cancel) return refused(arena, "no worker {s}", .{
+        if (args.cancel) return refused(arena, "no subagent {s}", .{
             try std.json.Stringify.valueAlloc(arena, id, .{}),
         });
-        return refused(arena, "worker: no worker {s}", .{id});
+        return refused(arena, "subagent: no subagent {s}", .{id});
     };
     if (args.cancel) {
-        if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err)))
+        if (!(coordination.is_child(found.id) catch |err| return failed(arena, "subagent", err)))
             return .{ .text = try arena.print(
-                "worker cancel: {s} is not a run you started",
+                "subagent cancel: {s} is not a run you started",
                 .{found.id},
             ), .failed = true };
         // An ended run has nothing to cancel; a resume continues it.
         if (state.terminal()) return .{ .text = try arena.print(
-            "{s} has ended: worker action=resume id={s} text=... continues it with its context",
+            "{s} has ended: subagent action=resume id={s} text=... continues it with its context",
             .{ found.id, found.id },
         ), .failed = true };
         const reply = request(
@@ -4025,13 +4036,13 @@ fn worker(
             },
         ) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "worker: the session host's worker scheduler did not answer",
+                .text = "subagent: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
-            else => return failed(arena, "worker", err),
+            else => return failed(arena, "subagent", err),
         };
         if (!reply.ok) return .{ .text = try arena.print(
-            "worker cancel: {s}",
+            "subagent cancel: {s}",
             .{reply.@"error"},
         ), .failed = true };
         const text = try arena.print("Done: cancel {s}.", .{found.id});
@@ -4045,13 +4056,13 @@ fn worker(
             .thinking = level,
         }) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "worker: the session host's worker scheduler did not answer",
+                .text = "subagent: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
-            else => return failed(arena, "worker model", err),
+            else => return failed(arena, "subagent model", err),
         };
         if (!reply.ok) return .{
-            .text = try arena.print("worker model: {s}", .{reply.@"error"}),
+            .text = try arena.print("subagent model: {s}", .{reply.@"error"}),
             .failed = true,
         };
         const text = if (level) |thinking| message: {
@@ -4072,13 +4083,13 @@ fn worker(
             .name = name,
         }) catch |err| switch (err) {
             error.NoReply => return .{
-                .text = "worker: the session host's worker scheduler did not answer",
+                .text = "subagent: the session host's subagent scheduler did not answer",
                 .failed = true,
             },
-            else => return failed(arena, "worker name", err),
+            else => return failed(arena, "subagent name", err),
         };
         if (!reply.ok) return .{
-            .text = try arena.print("worker name: {s}", .{reply.@"error"}),
+            .text = try arena.print("subagent name: {s}", .{reply.@"error"}),
             .failed = true,
         };
         const text = try arena.print("Done: {s} is now named {s}.", .{ found.id, name });
@@ -4100,8 +4111,8 @@ fn worker(
         return with_text(arena, .{ .text = brief.text }, .{ .text = .{ .text = brief.text } });
     }
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
-    const shown = coordination.worker_text(arena, &found, .status, 0, "", false) catch |err|
-        return failed(arena, "worker", err);
+    const shown = coordination.subagent_text(arena, &found, .status, 0, "", false) catch |err|
+        return failed(arena, "subagent", err);
     const result: ?std.json.Value = if (shown.ended) result: {
         const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
             switch (err) {
@@ -4116,16 +4127,16 @@ fn worker(
     } });
 }
 
-fn steer_worker(
+fn steer_subagent(
     coordination: *Coordination,
     arena: Allocator,
     id: []const u8,
     body: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    if (id.len == 0) return .{ .text = "worker steer: which worker (id)?", .failed = true };
+    if (id.len == 0) return .{ .text = "subagent steer: which subagent (id)?", .failed = true };
     if (std.mem.trim(u8, body, " \t\r\n").len == 0)
-        return .{ .text = "worker steer: the text is empty", .failed = true };
-    return coordination.send_steer(arena, id, body) catch |err| failed(arena, "worker", err);
+        return .{ .text = "subagent steer: the text is empty", .failed = true };
+    return coordination.send_steer(arena, id, body) catch |err| failed(arena, "subagent", err);
 }
 
 fn send_steer(
@@ -4139,7 +4150,7 @@ fn send_steer(
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
-    var statement = try db.prepare("SELECT id, parent, state, supervisor FROM run " ++
+    var statement = try db.prepare("SELECT id, parent, state, session FROM run " ++
         "WHERE id = ?1 " ++
         "OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
@@ -4147,23 +4158,23 @@ fn send_steer(
     try statement.bind_text(2, caller.id);
     if (!try statement.step()) return refused(
         arena,
-        "no worker {s}",
+        "no subagent {s}",
         .{try link_module.quote_alloc(arena, id)},
     );
     const target = try arena.dupe(u8, statement.column_text(0));
     const state = std.meta.stringToEnum(run_module.State, statement.column_text(2)) orelse
         return error.BadRow;
     const parent = std.mem.eql(u8, caller.id, statement.column_text(1));
-    const supervisor = caller.role == .main and
+    const orchestrator = caller.role == .main and
         caller.session.len > 0 and std.mem.eql(u8, caller.session, statement.column_text(3));
-    if (!parent and !supervisor) return refused(
+    if (!parent and !orchestrator) return refused(
         arena,
-        "{s} may not steer {s}: only its parent or the supervisor of its tree",
+        "{s} may not steer {s}: only its parent or the orchestrator of its tree",
         .{ caller.id, target },
     );
     if (state.terminal()) return refused(
         arena,
-        "{s} has ended: worker action=resume id={s} text=... continues it with its context",
+        "{s} has ended: subagent action=resume id={s} text=... continues it with its context",
         .{ target, target },
     );
     statement.reset();
@@ -4183,26 +4194,26 @@ fn send_steer(
     return .{ .text = result };
 }
 
-/// worker{action="lane", id, base?}: bounded lane report built from git and the run row.
+/// subagent{action="lane", id, base?}: bounded lane report built from git and the run row.
 fn lane_report(
     coordination: *Coordination,
     arena: Allocator,
     id: []const u8,
     base: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    if (id.len == 0) return refused(arena, "worker lane: id is required", .{});
+    if (id.len == 0) return refused(arena, "subagent lane: id is required", .{});
     const found = coordination.run_state(arena, id) catch |err|
-        return failed(arena, "worker lane", err);
+        return failed(arena, "subagent lane", err);
     const run = found.run orelse return refused(
         arena,
-        "no worker {s}",
+        "no subagent {s}",
         .{try link_module.quote_alloc(arena, id)},
     );
     const admitted = coordination.is_ancestor_of(arena, run.parent) catch |err|
-        return failed(arena, "worker lane", err);
+        return failed(arena, "subagent lane", err);
     if (!admitted) return refused(
         arena,
-        "no worker {s}",
+        "no subagent {s}",
         .{try link_module.quote_alloc(arena, id)},
     );
     return lane_report_module.build(arena, .{
@@ -4759,7 +4770,7 @@ fn validate_and_build_report(
     } };
 }
 
-/// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
+/// done{status, summary, checks?, issues?, not_checked?}: a subagent run's result. The
 /// status goes to the host (the run's report); the result table comes back with its line.
 /// A pass needs checks, each with exit 0, unless the checkout has no commit since the
 /// base and no uncommitted file. The git facts of the checkout go with the result.
@@ -4772,10 +4783,10 @@ fn done(
 ) Allocator.Error!catalog_module.Result {
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => return .{
-            .text = "report{}: only a worker run reports a result; this session is not one.",
+            .text = "report{}: only a subagent run reports a result; this session is not one.",
             .failed = true,
         },
-        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => {},
+        .orchestrator, .subagent, .reviewer, .specialist, .consultant, .workflow => {},
     }
     const args = parse_args(DoneArgs, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
@@ -4851,10 +4862,10 @@ fn done(
                 built.at_ms,
             );
         }
-    } else |err| std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
+    } else |err| std.log.warn("subagents: the result of {s} was not saved: {t}", .{ me, err });
     if (built.status == .pass) if (caller_run) |row| {
         coordination.close_own_step(arena, row) catch |err| std.log.warn(
-            "workers: step {d} of {s} did not close: {t}",
+            "subagents: step {d} of {s} did not close: {t}",
             .{ row.step, me, err },
         );
     };
@@ -4891,7 +4902,7 @@ fn close_own_step(
     }, now_ms)) {
         .ok => {},
         .refused => |why| std.log.warn(
-            "workers: step {d} of plan {d} stays open: {t}",
+            "subagents: step {d} of plan {d} stays open: {t}",
             .{ row.step, plan_id, why },
         ),
     }
@@ -4910,9 +4921,9 @@ fn deliver(
     }
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => {},
-        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+        .orchestrator, .subagent, .reviewer, .specialist, .consultant, .workflow => return .{
             .text = "deliver{}: only a main or oracle session delivers an inline stage; " ++
-                "a worker run ends with done{}.",
+                "a subagent run ends with done{}.",
             .failed = true,
         },
     }
@@ -4995,7 +5006,7 @@ fn deliver(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => std.log.warn(
-            "workers: inline stage for {s} was not closed: {t}",
+            "subagents: inline stage for {s} was not closed: {t}",
             .{ caller.id, err },
         ),
     };
@@ -5006,7 +5017,7 @@ fn deliver(
     return .{ .text = reply_text, .details_json = built.data };
 }
 
-/// Read the same attempt-scoped row that wait{} uses. These are the worker's claims,
+/// Read the same attempt-scoped row that wait{} uses. These are the subagent's claims,
 /// not a verification of the current checkout. Evidence describes its recorded run.
 pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error ||
     store.OpenError || std.json.ParseError(std.json.Scanner) ||
@@ -5032,7 +5043,7 @@ pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error |
     });
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    try w.print("Worker report: {t}\n{s}", .{ record.status, record.summary });
+    try w.print("Subagent report: {t}\n{s}", .{ record.status, record.summary });
     for (record.checks) |c| try w.print("\nReported check: {s} (exit {d})", .{ c.cmd, c.exit });
     for (record.issues) |issue| try w.print("\nIssue: {s}", .{issue});
     for (record.not_checked) |gap| try w.print("\nNot checked: {s}", .{gap});
@@ -5070,7 +5081,7 @@ fn record_test(
     record.state = try red_green.tree_state(arena, coordination.io, checkout.path);
     red_green.save(coordination.db, arena, caller.id, coordination.clock.wall_ms(), record) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.log.warn("workers: test evidence was not saved: {t}", .{err}),
+        else => std.log.warn("subagents: test evidence was not saved: {t}", .{err}),
     };
 }
 
@@ -5155,7 +5166,7 @@ fn report_evidence(
     return evidence;
 }
 
-/// The pending risk review of a worker's done{} as JSON; empty: none (the setting is off,
+/// The pending risk review of a subagent's done{} as JSON; empty: none (the setting is off,
 /// the run has no worktree, or its diff gives no reasons).
 fn risk_classify(
     coordination: *Coordination,
@@ -5163,7 +5174,7 @@ fn risk_classify(
     line: []const u8,
     summary: []const u8,
 ) Allocator.Error![]const u8 {
-    if (!coordination.risk.on or coordination.coordinator.caller.role != .worker) return "";
+    if (!coordination.risk.on or coordination.coordinator.caller.role != .subagent) return "";
     const worktree = coordination.worktree_of(arena) catch |err| {
         std.log.warn("report: the worktree of the run was not read: {t}", .{err});
         return "";
@@ -5183,10 +5194,10 @@ fn risk_classify(
     return found.encode(arena);
 }
 
-/// The git facts of a worker's checkout: its worktree, else its cwd. Null: not a worker,
+/// The git facts of a subagent's checkout: its worktree, else its cwd. Null: not a subagent,
 /// or not a git checkout.
 fn git_read(coordination: *Coordination, arena: Allocator) Allocator.Error!?git_facts.GitFacts {
-    if (coordination.coordinator.caller.role != .worker) return null;
+    if (coordination.coordinator.caller.role != .subagent) return null;
     var checkout = coordination.worktree_of(arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => "",
@@ -5897,19 +5908,19 @@ fn advance_summarize_cursor(
     if (!facts.advance or facts.reader.len == 0) return;
     for (facts.commits) |c| {
         db_module.changes_seen_put(db, facts.reader, c.sha, c.at) catch |err| {
-            std.log.warn("workers: summarize seen commit save failed: {t}", .{err});
+            std.log.warn("subagents: summarize seen commit save failed: {t}", .{err});
         };
     }
     if (facts.cursor.len == 0) return;
     const stored = db_module.changes_cursor_get(db, arena, facts.reader) catch |err| {
-        std.log.warn("workers: summarize cursor read failed: {t}", .{err});
+        std.log.warn("subagents: summarize cursor read failed: {t}", .{err});
         return;
     };
     if (stored) |cur| {
         if (!changes_module.cursor_is_after(facts.cursor, cur)) return;
     }
     db_module.changes_cursor_set(db, facts.reader, facts.cursor, at_ms) catch |err| {
-        std.log.warn("workers: summarize cursor save failed: {t}", .{err});
+        std.log.warn("subagents: summarize cursor save failed: {t}", .{err});
     };
 }
 
@@ -6623,7 +6634,7 @@ fn ask_user(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     const caller = coordination.coordinator.caller;
-    // A repeat of a request id asks nothing: it returns the first answer (docs/workers.md,
+    // A repeat of a request id asks nothing: it returns the first answer (docs/subagents.md,
     // decision 11). The card reads only `questions`.
     const Keyed = struct { request_id: []const u8 = "" };
     const keyed = std.json.parseFromSliceLeaky(Keyed, arena, args_json, .{
@@ -6675,7 +6686,7 @@ test "runner coordination: tools.ask_user takes the reference questions" {
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_ask", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_ask", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -6725,7 +6736,7 @@ test "runner coordination: an ask_user with a request id returns the first answe
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_ask", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_ask", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -6765,7 +6776,7 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -6907,7 +6918,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
         .observer = capture.observer(),
         .files = .{ .context = &empty, .read = NoFiles.read, .display = NoFiles.display },
     });
-    const refusal = "worker start: model: \"bad\" is not provider/id";
+    const refusal = "subagent start: model: \"bad\" is not provider/id";
     try testing.expect(result.failed);
     try testing.expectEqualStrings("[tool error: coord]\n" ++ refusal ++
         "\nsummary: call 1 failed (line 1): coord; 0 ok; 0 not run\n\n" ++
@@ -7039,7 +7050,8 @@ test "runner coordination: reference start with no name checks the task type" {
 test "runner coordination: oracle refusal on subagent.code" {
     try expect_coordination_refusal(.oracle,
         \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known'}))
-    , "worker start: an oracle only answers the workers' calls; the main session starts workers");
+    , "subagent start: an oracle only answers the subagents' calls; " ++
+        "the main session starts subagents");
 }
 
 test "runner coordination: a vertical tab task is refused as empty" {
@@ -7053,7 +7065,7 @@ test "runner coordination: the start policy precedes the skills shape" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known',
         \\  policy='bad'}))
-    , "worker start: policy: worker start : not JSON");
+    , "subagent start: policy: subagent start : not JSON");
 }
 
 test "runner coordination: an empty task takes precedence over start skills" {
@@ -7126,14 +7138,14 @@ test "runner coordination: a plain send with a steer head keeps its brief displa
         "Result: none (no report{} in this attempt)\n\nNo branch of its own.", brief.text);
 }
 
-test "runner coordination: tools.worker_look and proc_stack give the reference text" {
+test "runner coordination: tools.subagent_look and proc_stack give the reference text" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var coordination: Coordination = undefined;
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_look", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_look", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -7146,12 +7158,12 @@ test "runner coordination: tools.worker_look and proc_stack give the reference t
     });
     var stop: std.atomic.Value(bool) = .init(false);
     const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
-    try testing.expect(tools_catalog.find("worker_look") == null);
+    try testing.expect(tools_catalog.find("subagent_look") == null);
     const not_started = "stacks: pid 1 is not a running process this agent started";
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
             .source = "return subagent.status{activity=true}.text",
-            .text = "No running or sleeping workers.",
+            .text = "No running or sleeping subagents.",
         },
         .{
             .source = "return select(2, pcall(subagent.status, {brief=true}))",
@@ -7202,7 +7214,7 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
     try coordination.open(gpa, io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -7267,10 +7279,10 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
 
     // A later wait replaces an earlier one of the same batch; the sleep keeps it.
     _ = try coordination.coordinator.call(arena, .wait, "{\"for\":\"message\",\"arg\":\"yw_b\"}");
-    _ = try coordination.coordinator.call(arena, .wait, "{\"for\":\"worker\",\"arg\":\"yw_c\"}");
+    _ = try coordination.coordinator.call(arena, .wait, "{\"for\":\"subagent\",\"arg\":\"yw_c\"}");
     hook.settle_fn(hook.context, true);
     const last = coordination.turn_wait() orelse return error.TestNoWait;
-    try testing.expectEqual(run_module.WaitKind.worker, last.kind);
+    try testing.expectEqual(run_module.WaitKind.subagent, last.kind);
     try testing.expectEqualStrings("yw_c", last.arg);
     try testing.expectEqual(@as(i64, 0), last.until_ms);
 }
@@ -7331,7 +7343,7 @@ const StackEffectFixture = struct {
         try coordination.open(gpa, io, clock.clock(), .{
             .project_db = ":memory:",
             .planner_db = ":memory:",
-            .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+            .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .subagent },
         });
         defer coordination.deinit();
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -7414,7 +7426,7 @@ test "runner coordination: refuse a reused foreground group before sampling" {
     try coordination.open(gpa, io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -7500,7 +7512,7 @@ test "runner coordination: stacks reads a process in a running job's group, not 
     try coordination.open(gpa, io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -7668,7 +7680,7 @@ test "runner coordination: a db miss names the tables or columns, in db{} and to
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = root, .role = .worker },
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = root, .role = .subagent },
     });
     defer coordination.deinit();
     var empty: u8 = 0;
@@ -7686,7 +7698,7 @@ test "runner coordination: a db miss names the tables or columns, in db{} and to
         "search_unit, session, setting, share, step, summary, task_context_bundle, " ++
         "task_context_record, task_context_task";
     const run_columns = "columns of run: id, parent, name, state, created, ended, data, " ++
-        "answer, metadata, session, supervisor, plan, step, cost_reported, cost_estimate";
+        "answer, metadata, session, orchestrator, plan, step, cost_reported, cost_estimate";
     const mail_columns = "columns of mail: id, at, sender, recipient, text, urgent, call, " ++
         "reply_to, read, hops, chain, delivered, failed";
     const cases = [_]struct { args: []const u8, text: []const u8 }{
@@ -7891,7 +7903,7 @@ fn branch_prune_call(
     const confirm = args.confirm orelse false;
     if (confirm and coordination.coordinator.caller.role != .main) return .{
         .text = "branch prune: only the main session deletes branch bundles; " ++
-            "ask your supervisor (msg) if you need one removed",
+            "ask your orchestrator (msg) if you need one removed",
         .failed = true,
     };
 
@@ -9083,9 +9095,9 @@ fn commitment_call(
         const run_str: []const u8 = if (args.run) |raw_run| blk: {
             switch (coordination.coordinator.caller.role) {
                 .main, .orchestrator => {},
-                .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+                .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => return .{
                     .text = "commitment: only main and orchestrator sessions may set run on " ++
-                        "add; ask your supervisor (msg) if you need one owned",
+                        "add; ask your orchestrator (msg) if you need one owned",
                     .failed = true,
                 },
             }
@@ -9109,12 +9121,12 @@ fn commitment_call(
         };
     }
 
-    // State change: main and orchestrator (supervisor) roles only.
+    // State change: main and orchestrator (orchestrator) roles only.
     switch (coordination.coordinator.caller.role) {
         .main, .orchestrator => {},
-        .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+        .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => return .{
             .text = "commitment: only main and orchestrator sessions may change " ++
-                "commitment state; ask your supervisor (msg) if you need one moved",
+                "commitment state; ask your orchestrator (msg) if you need one moved",
             .failed = true,
         },
     }
@@ -9319,11 +9331,11 @@ const RunState = struct {
 /// What a wait that mail ended says after the mail's name: the script goes on, the mail
 /// comes after it.
 const MAIL_WAIT_NOTE = "It joins your conversation when this script ends; a later wait in " ++
-    "this script raises. The worker wait is still pending: after handling the message, wait " ++
-    "again for unfinished workers. Earlier calls ran; do not replay them.";
+    "this script raises. The subagent wait is still pending: after handling the message, wait " ++
+    "again for unfinished subagents. Earlier calls ran; do not replay them.";
 
 const MAIL_SAVED_WAIT_NOTE = "It joins your conversation when this script ends; a later wait " ++
-    "in this script raises. The worker wait resumes after you handle the message. " ++
+    "in this script raises. The subagent wait resumes after you handle the message. " ++
     "Earlier calls ran; do not replay them.";
 
 const RunWait = struct {
@@ -9524,11 +9536,11 @@ fn wait_targets(
 }
 
 /// Start servicing script waits on the runner loop before starting the agent.
-pub fn serve_script_waits(coordination: *Coordination, worker_process: bool) void {
+pub fn serve_script_waits(coordination: *Coordination, subagent_process: bool) void {
     coordination.script_wait_mutex.lockUncancelable(coordination.io);
     defer coordination.script_wait_mutex.unlock(coordination.io);
     std.debug.assert(coordination.script_wait_mode == .local);
-    coordination.script_wait_mode = if (worker_process) .worker else .session;
+    coordination.script_wait_mode = if (subagent_process) .subagent else .session;
 }
 
 /// Release a waiting script before the runner joins the agent thread.
@@ -9675,7 +9687,7 @@ fn poll_wait(coordination: *Coordination, waiting: *ScriptWait) FailError!?Scrip
                 false,
             )) |found| {
                 const role = coordination.coordinator.caller.role;
-                if (outcome.event != null and (role == .worker or role == .main)) {
+                if (outcome.event != null and (role == .subagent or role == .main)) {
                     outcome.saved = !outcome.matched and outcome.remaining_ms > 0;
                     if (outcome.saved) try coordination.save_interrupted_wait(arena, .{
                         .targets_json = args.targets_json,
@@ -9747,8 +9759,8 @@ pub fn restore_saved_wait(coordination: *Coordination, run: *const run_module.Ru
     }
 }
 
-/// The same end line that puts a reference worker wait to sleep, with the original deadline.
-pub fn saved_worker_wait(coordination: *const Coordination) ?worker_wire.Wait {
+/// The same end line that puts a reference subagent wait to sleep, with the original deadline.
+pub fn saved_subagent_wait(coordination: *const Coordination) ?subagent_wire.Wait {
     const saved = coordination.saved_wait orelse return null;
     // The scheduler reports timeout even if the handling turn used up the time left.
     return .{ .kind = .typed, .arg = saved.targets_json, .until_ms = saved.deadline_ms };
@@ -9775,7 +9787,7 @@ pub fn clear_saved_wait(coordination: *Coordination) db_module.Error!void {
 
 pub const ResumeWait = union(enum) { none, pending, wake: []const u8 };
 
-/// An idle supervisor sleeps in its loop, without submitting a turn until a wake.
+/// An idle orchestrator sleeps in its loop, without submitting a turn until a wake.
 pub fn resume_script_wait(coordination: *Coordination, arena: Allocator) FailError!ResumeWait {
     coordination.script_wait_mutex.lockUncancelable(coordination.io);
     defer coordination.script_wait_mutex.unlock(coordination.io);
@@ -9891,11 +9903,11 @@ fn wait_notice(arena: Allocator, row: *const db_module.Mail) Allocator.Error![]c
     };
 }
 
-/// A mail address as a wait names it: main is the supervisor.
+/// A mail address as a wait names it: main is the orchestrator.
 fn mail_who(address: []const u8) []const u8 {
     if (std.mem.eql(u8, address, "*")) return "everyone";
-    if (std.mem.eql(u8, address, "supervisor") or std.mem.startsWith(u8, address, "sup:"))
-        return "supervisor";
+    if (std.mem.eql(u8, address, "orchestrator") or std.mem.startsWith(u8, address, "sup:"))
+        return "orchestrator";
     return address;
 }
 
@@ -9928,10 +9940,10 @@ fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !R
     };
 }
 
-/// What reads a run's text: worker{} status, or one entry of wait{}.
-const WorkerView = enum { status, wait };
+/// What reads a run's text: subagent{} status, or one entry of wait{}.
+const SubagentView = enum { status, wait };
 
-const WorkerText = struct {
+const SubagentText = struct {
     text: []const u8,
     status: Status,
     next: []const u8,
@@ -9987,15 +9999,15 @@ fn verdict_of(
 /// (status) its cleanup, worktree, branch and last events; report{}'s line and its risk
 /// review once it ended; then its answer once it ended, or why the wait ended before
 /// it. `notice`: the mail that ended this wait; `wait_s`: the wait's length.
-fn worker_text(
+fn subagent_text(
     coordination: *Coordination,
     arena: Allocator,
     found: *const RunState,
-    view: WorkerView,
+    view: SubagentView,
     wait_s: i64,
     notice: []const u8,
     saved: bool,
-) (db_module.Error || Allocator.Error)!WorkerText {
+) (db_module.Error || Allocator.Error)!SubagentText {
     const run = &found.run.?;
     // A wait does not end while the review of a done run holds its end notice.
     const end = run.state.terminal() and !(found.held and view == .wait);
@@ -10151,7 +10163,7 @@ fn run_line_write(
     if (show_end_cause(run)) try w.print(" · cause {t}", .{run.cause});
 }
 
-/// What worker{} status adds to a run's line: its cleanup state and why, its worktree and
+/// What subagent{} status adds to a run's line: its cleanup state and why, its worktree and
 /// branch, whether the branch is in its base, its last events. One item per line; reads git,
 /// changes nothing. A path under the caller's folder shows relative to it.
 fn status_lines_write(
@@ -10176,7 +10188,7 @@ fn status_lines_write(
     }
 }
 
-/// The events worker{} status shows.
+/// The events subagent{} status shows.
 const STATUS_EVENTS = 5;
 
 fn status_head_write(
@@ -10976,7 +10988,7 @@ pub fn workflow_call(
                 "";
 
             var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
-            const chain = coordination.coordinator.worker_chain(
+            const chain = coordination.coordinator.subagent_chain(
                 arena,
                 "",
                 &chain_diagnostics,
@@ -11049,14 +11061,14 @@ pub fn workflow_call(
                 try arena.print(
                     "Started {s} (workflow {s}); its end comes as mail. " ++
                         "wait{{ids={{\"{s}\"}}}}: wait; " ++
-                        "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+                        "subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
                     .{ run_id, name, run_id, run_id },
                 )
             else
                 try arena.print(
                     "Started {s} (workflow); its end comes as mail. " ++
                         "wait{{ids={{\"{s}\"}}}}: wait; " ++
-                        "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+                        "subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
                     .{ run_id, run_id, run_id },
                 );
             const details = try std.json.Stringify.valueAlloc(
@@ -11230,7 +11242,7 @@ fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.
             }
             return null;
         },
-        .worker => {
+        .subagent => {
             const own = (db_module.run_get(coordination.db, arena, caller.id) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -11417,8 +11429,8 @@ fn own_pid() i64 {
     };
 }
 
-// reference: src/agent_core/worker_model_test.odin:7 (the model check comes before the lookup)
-test "worker receiver validates model and effort before it looks up the worker" {
+// reference: src/agent_core/subagent_model_test.odin:7 (the model check comes before the lookup)
+test "subagent receiver validates model and effort before it looks up the subagent" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11474,11 +11486,11 @@ test "worker receiver validates model and effort before it looks up the worker" 
         &stop,
     );
     try testing.expect(cancel_res.failed);
-    try testing.expectEqualStrings("no worker \"w0\"", cancel_res.text);
+    try testing.expectEqualStrings("no subagent \"w0\"", cancel_res.text);
 }
 
-// worker{model=} validates provider/id with requests.valid_model (same as start{model=}).
-test "worker model: validates provider/id format before worker lookup" {
+// subagent{model=} validates provider/id with requests.valid_model (same as start{model=}).
+test "subagent model: validates provider/id format before subagent lookup" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11523,7 +11535,7 @@ test "worker model: validates provider/id format before worker lookup" {
     }
 }
 
-test "worker start: worker{id, name} takes a standard name before the worker lookup" {
+test "subagent start: subagent{id, name} takes a standard name before the subagent lookup" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11561,7 +11573,7 @@ test "worker start: worker{id, name} takes a standard name before the worker loo
     }
 }
 
-test "worker model: accepts openai-chatgpt models that start accepts" {
+test "subagent model: accepts openai-chatgpt models that start accepts" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11603,33 +11615,36 @@ test "worker model: accepts openai-chatgpt models that start accepts" {
     try testing.expectEqualStrings("subagent.handoff: no subagent w0", astra.text);
 
     // Both subagent.handoff{model=} and subagent start refuse non-provider/id via the same check.
-    const bad_worker = try Coordination.helper_call(
+    const bad_subagent = try Coordination.helper_call(
         &coordination,
         arena,
         .subagent_handoff,
         "{\"id\":\"w0\",\"model\":\"bad\"}",
         &stop,
     );
-    try testing.expect(bad_worker.failed);
-    try testing.expectEqualStrings("subagent.handoff: \"bad\" is not provider/id", bad_worker.text);
+    try testing.expect(bad_subagent.failed);
+    try testing.expectEqualStrings(
+        "subagent.handoff: \"bad\" is not provider/id",
+        bad_subagent.text,
+    );
 
     const bad_start = try Coordination.helper_call(
         &coordination,
         arena,
         .subagent,
-        "{\"role\":\"worker\",\"task\":\"work\",\"accept\":[\"ok\"],\"name\":\"check\"," ++
+        "{\"role\":\"subagent\",\"task\":\"work\",\"accept\":[\"ok\"],\"name\":\"check\"," ++
             "\"model\":\"bad\",\"scout_skip\":\"none\"}",
         &stop,
     );
     try testing.expect(bad_start.failed);
     try testing.expectEqualStrings(
-        "worker start: model: \"bad\" is not provider/id",
+        "subagent start: model: \"bad\" is not provider/id",
         bad_start.text,
     );
 }
 
-// reference: src/agent_core/worker_look_test.odin:26
-test "codemode helpers: worker look reads the stored task, mail, branch and children" {
+// reference: src/agent_core/subagent_look_test.odin:26
+test "codemode helpers: subagent look reads the stored task, mail, branch and children" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11699,9 +11714,9 @@ test "codemode helpers: worker look reads the stored task, mail, branch and chil
     const activity = try coordination.subagent_status(arena, "{\"activity\":true,\"minutes\":3}");
     try testing.expect(!activity.failed);
     const activity_data = (try parse_args(std.json.Value, arena, activity.details_json)).object;
-    const workers = activity_data.get("workers").?.array.items;
-    try testing.expectEqual(1, workers.len);
-    const active = workers[0].object;
+    const subagents = activity_data.get("subagents").?.array.items;
+    try testing.expectEqual(1, subagents.len);
+    const active = subagents[0].object;
     try testing.expectEqual(3, active.get("minutes").?.integer);
     try testing.expectEqual(60, active.get("started_s").?.integer);
     try testing.expectEqual(2, active.get("attempt").?.integer);
@@ -11711,10 +11726,10 @@ test "codemode helpers: worker look reads the stored task, mail, branch and chil
     try testing.expectEqualStrings("sleeping", children[0].object.get("state").?.string);
 }
 
-// The reference test of worker activity and brief: a running worker with 2 commits, an
+// The reference test of subagent activity and brief: a running subagent with 2 commits, an
 // uncommitted file, a plan step, a child, a steer, a mail and a transcript.
-// reference: src/agent_core/worker_look_test.odin:26
-test "worker look: the activity line and the brief give the reference text" {
+// reference: src/agent_core/subagent_look_test.odin:26
+test "subagent look: the activity line and the brief give the reference text" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -11843,7 +11858,7 @@ test "worker look: the activity line and the brief give the reference text" {
         "2 commits (2 in the last 20 min, last ",
         " · 2 calls in the last 20 min (run active 4 min, started 30 min ago)",
         " · child kid done",
-        try arena.print("looked (worker) running · {d} step 1 · 0/3 · 2 commits", .{plan_id}),
+        try arena.print("looked (subagent) running · {d} step 1 · 0/3 · 2 commits", .{plan_id}),
         "\nin the last 20 min: 2 calls (3 by its scripts), 0 edits, 1 reads, 2 tests; " ++
             "last edit 25 min ago\nymir/w on main: 2 files +2/-0 committed, " ++
             "1 files +1/-1 uncommitted\nlast commit: two",
@@ -11878,7 +11893,7 @@ test "worker look: the activity line and the brief give the reference text" {
     try testing.expect(std.mem.find(u8, nobody.text, "no subagent nobody") != null);
 }
 
-test "worker look: failed, died and cancelled activity and status lines end with cause" {
+test "subagent look: failed, died and cancelled activity and status lines end with cause" {
     const gpa = testing.allocator;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(gpa);
@@ -11968,7 +11983,7 @@ test "worker look: failed, died and cancelled activity and status lines end with
     }
 }
 
-test "runner coordination: plan create, the family and worker give the reference results" {
+test "runner coordination: plan create, the family and subagent give the reference results" {
     const gpa = testing.allocator;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(gpa);
@@ -12012,7 +12027,7 @@ test "runner coordination: plan create, the family and worker give the reference
         .{ .id = "yw_new", .parent = "sup:s_1", .name = "new", .state = .done, .created_ms = 3 },
     };
     for (&rows) |*row| try db_module.run_put(coordination.db, gpa, row, "s_1", null);
-    const listed = try coordination.worker_facts(arena, .subagent_list, .find, "{}");
+    const listed = try coordination.subagent_facts(arena, .subagent_list, .find, "{}");
     try testing.expect(!listed.failed);
     try testing.expect(std.mem.find(u8, listed.details_json, "yw_live") != null);
     try testing.expect(std.mem.find(u8, listed.details_json, "yw_new") != null);
@@ -12033,7 +12048,7 @@ test "runner coordination: plan create, the family and worker give the reference
     try testing.expectEqualStrings(status.text, status_data.get("text").?.string);
 }
 
-test "workers filters and bulk cleanup dry run keep rows, branches and files" {
+test "subagents filters and bulk cleanup dry run keep rows, branches and files" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -12143,7 +12158,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\assert(old.name == nil and old.subject == nil and old.head == nil)
         \\assert(#subagent.list{leftovers=true, id='yw_live_session'} == 0)
         \\assert(#subagent.list{tree='all', state='ended'} == 3)
-        \\return 'worker rows verified'
+        \\return 'subagent rows verified'
     ;
     var stop: std.atomic.Value(bool) = .init(false);
     const test_catalog = try coordination.catalog(.{
@@ -12152,21 +12167,21 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
     });
     const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
     const got = try codemode.run(gpa, arena, test_catalog, script, options);
-    try testing.expectEqualStrings("worker rows verified", got.text);
+    try testing.expectEqualStrings("subagent rows verified", got.text);
 
     coordination.coordinator.caller = .{
         .id = "yw_source",
         .session = "s_1",
         .cwd = root,
-        .role = .worker,
+        .role = .subagent,
     };
     const scoped = try codemode.run(gpa, arena, test_catalog,
         \\local rows = subagent.list{}
         \\assert(#rows == 1 and rows[1].id == 'yw_merge')
         \\assert(#subagent.list{tree='all'} == 4)
-        \\return 'worker scope verified'
+        \\return 'subagent scope verified'
     , options);
-    try testing.expectEqualStrings("worker scope verified", scoped.text);
+    try testing.expectEqualStrings("subagent scope verified", scoped.text);
 
     // This fixture has no host. Selection alone must keep out-of-tree runs refused.
     const preview = try housekeeping.inspect(arena, .{
@@ -12385,7 +12400,7 @@ const RetainedFixture = struct {
             \\return got.text
         , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
         try testing.expect(!result.failed);
-        const prefix = try arena.print("{s} · worker · done · ", .{original.id});
+        const prefix = try arena.print("{s} · subagent · done · ", .{original.id});
         try testing.expect(std.mem.startsWith(u8, result.text, prefix));
         const cleanup_line = try arena.print("\ncleanup approved, waiting: {s}\n", .{expected});
         try testing.expect(std.mem.find(u8, result.text, cleanup_line) != null);
@@ -12401,7 +12416,7 @@ const RetainedFixture = struct {
     }
 };
 
-test "workers retained source K: commit the generation before removing the checkout" {
+test "subagents retained source K: commit the generation before removing the checkout" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -12463,7 +12478,7 @@ test "workers retained source K: commit the generation before removing the check
     )).?);
 }
 
-test "workers retained source K: exact receiver refusals for repository, ref and identities" {
+test "subagents retained source K: exact receiver refusals for repository, ref and identities" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const cases = [_]struct { row: u8, expected: []const u8 }{
@@ -12529,7 +12544,7 @@ test "workers retained source K: exact receiver refusals for repository, ref and
     }
 }
 
-test "workers retained source K: confirm save, source and owner before any removal" {
+test "subagents retained source K: confirm save, source and owner before any removal" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const cases = [_]struct { row: u8, expected: []const u8 }{
@@ -12661,7 +12676,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.subagent({role='worker', task='t', accept={'ok'}, name='late', " ++
+        "return tools.subagent({role='subagent', task='t', accept={'ok'}, name='late', " ++
             "scout_skip='no files'}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
@@ -12698,22 +12713,22 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     );
     try testing.expect(invalid.failed);
     try testing.expect(std.mem.find(u8, invalid.text, "effort must be a string") != null);
-    try coordination.coordinator.workers_routes(
+    try coordination.coordinator.subagents_routes(
         arena.allocator(),
-        "{\"worker\":{\"thinking\":\"minimal\"}}",
+        "{\"subagent\":{\"thinking\":\"minimal\"}}",
     );
     const default = try codemode.run(
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return subagent.code{task='default',accept={'ok'},name='default worker'," ++
+        "return subagent.code{task='default',accept={'ok'},name='default subagent'," ++
             "scout_skip='no files'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!default.failed);
-    // reference: src/worker_host/start_metadata.odin:68 (a named supervisor agent keeps its
+    // reference: src/subagent_host/start_metadata.odin:68 (a named orchestrator agent keeps its
     //   role with no metadata object): the runner forwards agent to the host.
-    const supervisor = try codemode.run(
+    const orchestrator = try codemode.run(
         gpa,
         arena.allocator(),
         tools_catalog,
@@ -12721,7 +12736,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
             "return r.run",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
-    try testing.expect(!supervisor.failed);
+    try testing.expect(!orchestrator.failed);
     host.stop.store(true, .release);
     thread.join();
     joined = true;
@@ -12745,7 +12760,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqualStrings("subagent", (issued.object.get("verb") orelse
         return error.MissingVerb).string);
     const receipt = try arena.allocator().print(
-        "Started {s} (subagent, worker) in /p, with no worktree of its own. " ++
+        "Started {s} (subagent, subagent) in /p, with no worktree of its own. " ++
             "You get a message when it ends; keep working meanwhile. Scout skipped: \"no files\".",
         .{run.id},
     );
@@ -12759,20 +12774,20 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expect(std.mem.find(u8, run.policy, "exec rm *") != null);
     try testing.expect(std.mem.find(u8, run.policy, "exec git push *") != null);
     try testing.expectEqual(.xhigh, run.thinking);
-    try testing.expectEqual(.worker_start, run.thinking_from);
+    try testing.expectEqual(.start_subagent, run.thinking_from);
     const late = host.scheduler.actor.get(0);
     try testing.expectEqual(.medium, late.thinking);
-    try testing.expectEqual(.workers, late.thinking_from);
+    try testing.expectEqual(.subagents, late.thinking_from);
     const default_run = host.scheduler.actor.get(2);
     try testing.expectEqual(.low, default_run.thinking);
-    try testing.expectEqual(.workers, default_run.thinking_from);
+    try testing.expectEqual(.subagents, default_run.thinking_from);
     var stored = try run_module.Run.decode(gpa, try run.encode(arena.allocator()));
     defer stored.deinit(gpa);
     try testing.expectEqual(.xhigh, stored.thinking);
-    try testing.expectEqual(.worker_start, stored.thinking_from);
+    try testing.expectEqual(.start_subagent, stored.thinking_from);
 }
 
-test "runner coordination: worker start and plan steps name only selected skills" {
+test "runner coordination: subagent start and plan steps name only selected skills" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -12875,7 +12890,7 @@ test "runner coordination: worker start and plan steps name only selected skills
     joined = true;
     try testing.expect(!result.failed);
     try testing.expectEqualStrings(
-        "plan: skill other is not selected by the user; plan and worker " ++
+        "plan: skill other is not selected by the user; plan and subagent " ++
             "metadata cannot select it\n",
         result.text[0 .. std.mem.findLast(u8, result.text, "\n").? + 1],
     );
@@ -12891,14 +12906,14 @@ test "runner coordination: worker start and plan steps name only selected skills
         \\  skills={1}}}}) .. '\n' .. p({step=1, skills={'sample', 'a', 'b', 'c', 'd'}})
     , .{ .stop = &stop, .coordination = coordination.helpers() });
     try testing.expectEqualStrings(
-        "plan: skill other is not selected by the user; plan and worker metadata cannot " ++
+        "plan: skill other is not selected by the user; plan and subagent metadata cannot " ++
             "select it\nplan{title, steps} is removed. Several steps: workflow.start{...} " ++
             "(main) or workflow.run{...} (orchestrator).\n" ++
             "plan: skills: at most 4 names",
         helper.text[0 .. std.mem.findLast(u8, helper.text, "names").? + "names".len],
     );
     try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
-    // Only the started worker reaches the scheduler: it inherits the selected skill, dormant.
+    // Only the started subagent reaches the scheduler: it inherits the selected skill, dormant.
     try testing.expectEqual(@as(usize, 1), host.scheduler.actor.entries.items.len);
     const run = host.scheduler.actor.get(0);
     try testing.expectEqualStrings("w", run.name);
@@ -13167,7 +13182,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
     try env.put("HOME", try arena.print("{s}/home", .{root}));
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("YMIR_STATE_DIR", try arena.print("{s}/state", .{root}));
-    try env.put("YMIR_WORKERS_DIR", try arena.print("{s}/.ymir/local", .{root}));
+    try env.put("YMIR_SUBAGENTS_DIR", try arena.print("{s}/.ymir/local", .{root}));
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
     try env.put("YMIR_TRUST_ROOTS", root);
     const init = try std.process.run(arena, io, .{
@@ -13187,7 +13202,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
             .argv = &.{
                 try Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
                 "--run",
-                "--worker",
+                "--subagent",
                 "--cwd",
                 root,
                 "--session",
@@ -13202,9 +13217,9 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
             .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
         });
     };
-    errdefer std.debug.print("worker: {s}\n{s}\n", .{ child.stderr, child.stdout });
+    errdefer std.debug.print("subagent: {s}\n{s}\n", .{ child.stderr, child.stdout });
     try testing.expect(child.term.success());
-    const end = worker_wire.find_end(arena, child.stdout) orelse return error.MissingWorkerEnd;
+    const end = subagent_wire.find_end(arena, child.stdout) orelse return error.MissingSubagentEnd;
     try testing.expectEqual(.completed, end.status);
     host.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .done = end.text } } });
     var reader = try store.open(.project, path, .read_only, &refusal);
@@ -13214,7 +13229,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
     try testing.expectEqual(.done, saved.state);
     const record = (try db_module.result_get(reader, arena, &saved)) orelse return error.NoReport;
     const fields = try std.json.parseFromSliceLeaky(std.json.Value, arena, record, .{});
-    const expected = if (case != .clean) finding else try arena.print("Worker report: {s}\n{s}" ++
+    const expected = if (case != .clean) finding else try arena.print("Subagent report: {s}\n{s}" ++
         "\nReported check: inspect (exit 0)\nIssue: gap\nNot checked: remote", .{
         json_string(fields.object.get("status")), json_string(fields.object.get("summary")),
     });
@@ -13286,7 +13301,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     try coordination.open(gpa, io, system_clock.clock(), .{
         .project_db = project_db,
         .planner_db = planner_db,
-        .caller = .{ .id = "yw_c", .session = "s_c", .cwd = "/p", .policy = "", .role = .worker },
+        .caller = .{ .id = "yw_c", .session = "s_c", .cwd = "/p", .policy = "", .role = .subagent },
         .reply_timeout_ms = 10_000,
     });
     defer coordination.deinit();
@@ -13413,14 +13428,14 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     try testing.expectEqualStrings(before_trees, after_trees);
 
     try host.scheduler.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "all done" } } });
-    var supervisor: Coordination = undefined;
-    try supervisor.open(gpa, io, system_clock.clock(), .{
+    var orchestrator: Coordination = undefined;
+    try orchestrator.open(gpa, io, system_clock.clock(), .{
         .project_db = project_db,
         .planner_db = planner_db,
         .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = tree, .policy = "", .role = .main },
     });
-    defer supervisor.deinit();
-    provider_tool.coordination = supervisor.helpers();
+    defer orchestrator.deinit();
+    provider_tool.coordination = orchestrator.helpers();
     const mail = try call_codemode(provider_tool, arena, &stop,
         \\text(wait{mail=true,seconds=1})
     );
@@ -13443,7 +13458,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
 }
 
 // reference: src/agent_core/red_green_test.odin:43
-test "reference: worker report checks red and green evidence" {
+test "reference: subagent report checks red and green evidence" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -13490,7 +13505,7 @@ test "reference: worker report checks red and green evidence" {
     try coordination.open(gpa, io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "w1", .session = "s_c", .cwd = tree, .role = .worker },
+        .caller = .{ .id = "w1", .session = "s_c", .cwd = tree, .role = .subagent },
         .reply_timeout_ms = 10_000,
     });
     defer coordination.deinit();
@@ -13721,7 +13736,7 @@ test "runner coordination: done{} accepts recorded steps checks and refuses unru
     try coordination.open(gpa, io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "w_p8", .session = "s_c", .cwd = tree, .role = .worker },
+        .caller = .{ .id = "w_p8", .session = "s_c", .cwd = tree, .role = .subagent },
         .reply_timeout_ms = 10_000,
     });
     defer coordination.deinit();
@@ -13981,7 +13996,7 @@ const SteerWaitClock = struct {
         if (probe.reads == 2) {
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
-            const result = probe.sender.steer_worker(
+            const result = probe.sender.steer_subagent(
                 arena.allocator(),
                 "yw_wait",
                 "Change the task",
@@ -13992,7 +14007,7 @@ const SteerWaitClock = struct {
     }
 };
 
-test "steer during wait leaves the message for the worker input" {
+test "steer during wait leaves the message for the subagent input" {
     const gpa = testing.allocator;
     const io = testing.io;
     var time: clock_module.FakeClock = .{};
@@ -14097,8 +14112,8 @@ test "runner coordination: an awaited child's report nudge does not end the wait
     try testing.expect(std.mem.find(u8, interrupted.details_json, notice) != null);
 }
 
-// reference: src/agent_core/workers_test.odin:560
-// reference: src/agent_core/workers_test.odin:662
+// reference: src/agent_core/subagents_test.odin:560
+// reference: src/agent_core/subagents_test.odin:662
 test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -14132,7 +14147,7 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
         .child_end = .{ .run = "yw_other", .status = .pass, .exit = 0 },
         .sender = db_module.SENDER_YMIR,
         .recipient = "yw_wait",
-        .text = "[ymir_worker completed] **worker** (runId `yw_other`, exit 0)",
+        .text = "[ymir_subagent completed] **subagent** (runId `yw_other`, exit 0)",
     }, 1);
     const quiet = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!quiet.failed);
@@ -14159,7 +14174,7 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
         "conversation when this script ends;") != null);
 }
 
-test "ORCH-S1(a): wait{ids, mail=true} and worker wait wake on run end or new mail" {
+test "ORCH-S1(a): wait{ids, mail=true} and subagent wait wake on run end or new mail" {
     const gpa = testing.allocator;
     const io = testing.io;
     var time: clock_module.FakeClock = .{};
@@ -14228,14 +14243,14 @@ test "ORCH-S1(a): wait{ids, mail=true} and worker wait wake on run end or new ma
     try testing.expect(!after.failed);
     try testing.expectEqualStrings("No unread messages.", after.text);
 
-    // 4. worker{action="wait"} wakes on a plain message too and takes it.
+    // 4. subagent{action="wait"} wakes on a plain message too and takes it.
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .message,
         .sender = "sup:s_1",
         .recipient = "yw_sup",
         .text = "ping from main",
     }, 20);
-    const w_wait = try coordination.wait_workers(
+    const w_wait = try coordination.wait_subagents(
         alloc,
         "{\"ids\":[\"yw_child\"],\"seconds\":0,\"mail\":true}",
         &stop,
@@ -14410,7 +14425,7 @@ test "ORCH-S1 rework B2: wait{ids} without mail=true preserves mail and ignores 
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
-test "typed supervisor wait: the next tick returns named mail and keeps the absolute deadline" {
+test "typed orchestrator wait: the next tick returns named mail and keeps the absolute deadline" {
     const gpa = testing.allocator;
     const io = testing.io;
     var clock: clock_module.FakeClock = .{ .wall = 1_000 };
@@ -14461,7 +14476,7 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
     try testing.expectEqual(3_599_900, reply.run.outcome.remaining_ms);
     try testing.expect(reply.run.outcome.saved);
     // Lesson 110 keeps the advice that applies to the saved wait.
-    const shown = try coordination.worker_text(
+    const shown = try coordination.subagent_text(
         arena,
         &reply.run.found,
         .wait,
@@ -14470,7 +14485,7 @@ test "typed supervisor wait: the next tick returns named mail and keeps the abso
         true,
     );
     const suffix = "It joins your conversation when this script ends; a later wait " ++
-        "in this script raises. The worker wait resumes after you handle the message. " ++
+        "in this script raises. The subagent wait resumes after you handle the message. " ++
         "Earlier calls ran; do not replay them.";
     const suffix_at = std.mem.find(u8, shown.text, "It joins") orelse return error.NoWaitAdvice;
     try testing.expectEqualStrings(suffix, shown.text[suffix_at..]);
@@ -15044,7 +15059,8 @@ test "runner coordination: a review run that ended without a verdict says so in 
     const args = "{\"ids\":[\"yw_rev\"],\"seconds\":0}";
     const no_verdict = "No verdict recorded: this review run ended without a kind=review " ++
         "entry, so its report is not an approval. Resume the reviewer to record its verdict: " ++
-        "tools.worker{action=\\\"resume\\\", id=\\\"yw_rev\\\", text=\\\"record your verdict\\\"}.";
+        "tools.subagent{action=\\\"resume\\\", id=\\\"yw_rev\\\", " ++
+        "text=\\\"record your verdict\\\"}.";
     const bare = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!bare.failed);
     try testing.expect(std.mem.find(u8, bare.details_json, "\\n" ++ no_verdict) != null);
@@ -15158,7 +15174,7 @@ test "runner coordination: a stop ends wait{} at once" {
         &stop,
     );
     try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
-    try testing.expect(std.mem.startsWith(u8, run_wait.text, "yw_c · worker · running · "));
+    try testing.expect(std.mem.startsWith(u8, run_wait.text, "yw_c · subagent · running · "));
     try testing.expect(std.mem.endsWith(
         u8,
         run_wait.text,
@@ -15174,10 +15190,10 @@ test "runner coordination: a stop ends wait{} at once" {
         &stop,
     );
     try testing.expect(none.failed);
-    try testing.expectEqualStrings("worker: no worker w1", none.text);
+    try testing.expectEqualStrings("subagent: no subagent w1", none.text);
 }
 
-test "risk review: wait{} on a done worker says its review runs; a finished review follows its answer" {
+test "risk review: wait{} on done subagent says review runs; finished review follows answer" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -15209,13 +15225,13 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
 
-    const worker_review: risk_review.Review = .{
+    const subagent_review: risk_review.Review = .{
         .reasons = &.{"security: src/policy.zig"},
         .fork = "f0",
         .model = "m2",
         .verdict = "Verdict: approve",
     };
-    const record = try worker_review.encode(arena);
+    const record = try subagent_review.encode(arena);
     try db_module.run_put(coordination.db, gpa, &.{
         .id = "yw_held",
         .parent = "yw_w",
@@ -15231,7 +15247,7 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
         "{\"ids\":[\"yw_held\"],\"seconds\":0}",
         &stop,
     );
-    const line = " · worker · done · done: answered · answer cost own: cost unknown; " ++
+    const line = " · subagent · done · done: answered · answer cost own: cost unknown; " ++
         "subtree: cost unknown (excludes summaries and keepwarm) · usage own: 0 turns, " ++
         "0 tokens, 0 s active; subtree: 0 tokens · ";
     const review_line = "\nRisk review (security: src/policy.zig) by m2:\nVerdict: approve";
@@ -15287,7 +15303,7 @@ test "runner coordination: wait{mail=true} takes all the unread mail; a host not
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    const notice_text = "[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nall done";
+    const notice_text = "[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\nall done";
     _ = try db_module.mail_send(coordination.db, .{
         .event_kind = .notice,
         .sender = db_module.SENDER_YMIR,
@@ -15316,8 +15332,8 @@ test "runner coordination: wait{mail=true} takes all the unread mail; a host not
     try testing.expectEqualStrings(expected, waited.text);
 }
 
-// reference: src/agent_core/workers_test.odin:245
-test "typed worker wait: mail timeout keeps the exact reference bytes" {
+// reference: src/agent_core/subagents_test.odin:245
+test "typed subagent wait: mail timeout keeps the exact reference bytes" {
     var clock: clock_module.SystemClock = .init(testing.io);
     var coordination: Coordination = undefined;
     try coordination.open(testing.allocator, testing.io, clock.clock(), .{
@@ -15339,7 +15355,7 @@ test "typed worker wait: mail timeout keeps the exact reference bytes" {
     try testing.expectEqualStrings("{\"outcome\":\"timeout\"}", result.details_json);
 }
 
-test "worker status: the run's line, next, cleanup and worktree; a wait that times out says so" {
+test "subagent status: the run's line, next, cleanup and worktree; a wait that times out says so" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -15391,8 +15407,9 @@ test "worker status: the run's line, next, cleanup and worktree; a wait that tim
         .input = 10,
         .output = 5,
     }, "s_1", "");
-    const line = "yw_idle (fixer) · worker · sleeping · idle: waiting_message · answer cost " ++
-        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm) · usage " ++
+    const line = "yw_idle (fixer) · subagent · sleeping · idle: waiting_message · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage " ++
         "own: 1 turns, 5 tokens, 0 s active; subtree: 20 tokens · waits for message yw_w · " ++
         "fix it\nnext: a message wakes it (msg send)";
     const status = try Coordination.helper_call(
@@ -15437,11 +15454,11 @@ fn review_later_steps(host: *TestHost, run: u32) !void {
     risk_review.step(&host.scheduler, &reads);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const worker_review = try risk_review.Review.decode(
+    const subagent_review = try risk_review.Review.decode(
         arena_state.allocator(),
         host.scheduler.actor.get(run).risk_review,
     );
-    const reviewer = host.scheduler.actor.find(worker_review.run) orelse return error.NoReviewer;
+    const reviewer = host.scheduler.actor.find(subagent_review.run) orelse return error.NoReviewer;
     host.scheduler.actor.get(reviewer).report = .pass;
     try host.scheduler.send(.{ .turn_ended = .{
         .run = reviewer,
@@ -15450,7 +15467,7 @@ fn review_later_steps(host: *TestHost, run: u32) !void {
     risk_review.step(&host.scheduler, &reads);
 }
 
-test "risk review: wait{} on a held worker ends only at the release and gives the verdict" {
+test "risk review: wait{} on a held subagent ends only at the release and gives the verdict" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -15513,7 +15530,7 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
         break :draft run;
     };
     const c = try host.scheduler.start(draft);
-    const worker_review: risk_review.Review = .{
+    const subagent_review: risk_review.Review = .{
         .reasons = &.{"security: src/policy.zig"},
         .fork = "f0",
         .head = "h1",
@@ -15521,7 +15538,7 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
         .timeout_ms = 60_000,
     };
     try host.scheduler.send(.{
-        .report = .{ .run = c, .status = .pass, .review = try worker_review.encode(arena) },
+        .report = .{ .run = c, .status = .pass, .review = try subagent_review.encode(arena) },
     });
     try host.scheduler.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "all done" } } });
 
@@ -15533,7 +15550,7 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
         "{\"ids\":[\"yw_c\"],\"seconds\":0}",
         &stop,
     );
-    const head = "yw_c · worker · done · done: pass · ";
+    const head = "yw_c · subagent · done · done: pass · ";
     try testing.expect(std.mem.startsWith(u8, early.text, head));
     try testing.expect(std.mem.endsWith(u8, early.text, " by m2:\nreview pending\n\n" ++
         risk_review.HELD ++ "\n"));
@@ -15907,7 +15924,7 @@ const QueryFixture = struct {
             .state = .done,
             .task = "the task",
             .model = "m/x",
-            .role = .worker,
+            .role = .subagent,
             .cost = 0.5,
             .input = 10,
             .output = 2,
@@ -16058,13 +16075,13 @@ const QueryFixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn worker(fixture: *QueryFixture) void {
+    fn subagent(fixture: *QueryFixture) void {
         fixture.runner.coordinator.caller = .{
             .id = "yw_a",
             .session = "yw_a",
             .cwd = fixture.root,
             .plan = 7,
-            .role = .worker,
+            .role = .subagent,
         };
     }
 
@@ -16106,7 +16123,7 @@ fn expect_query_both(fixture: *QueryFixture, cases: []const QueryReferenceCase) 
         error.TestUnexpectedResult => pass = false,
         else => return err,
     };
-    fixture.worker();
+    fixture.subagent();
     expect_query_reference(fixture, cases) catch |err| switch (err) {
         error.TestUnexpectedResult => pass = false,
         else => return err,
@@ -16680,7 +16697,7 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
-            "role=\"worker\"}, select={\"run\",\"at\"}}; text(r.count .. \" \" .. " ++
+            "role=\"subagent\"}, select={\"run\",\"at\"}}; text(r.count .. \" \" .. " ++
             "tostring(r.rows[1].at))",
         .want = "1 nil",
     },
@@ -16705,11 +16722,11 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_x\", " ++
-            "role=\"worker\"}, " ++
+            "role=\"subagent\"}, " ++
             "select={\"run\",\"role\",\"state\",\"step\",\"run.task\"}}; " ++
             "text(r.rows[1].role .. \" \" .. r.rows[1].state .. \" \" .. " ++
             "r.rows[1].step .. \" \" .. tostring(r.rows[1][\"run.task\"]))",
-        .want = "worker running 1 nil",
+        .want = "subagent running 1 nil",
     },
     .{
         .code = "local r=query{from=\"plan_runs\", where={plan=9, run=\"yw_a\"}}; " ++
@@ -16784,7 +16801,7 @@ const QUERY_REFERENCE_MAIN = [_]QueryReferenceCase{
     },
 };
 
-const QUERY_REFERENCE_WORKER = [_]QueryReferenceCase{
+const QUERY_REFERENCE_SUBAGENT = [_]QueryReferenceCase{
     .{
         .code = "text(query{from=\"entries\"}.scope)",
         .want = "scope: your session tree; plan 7 step 1 (yours)",
@@ -16888,17 +16905,17 @@ fn expect_query_no_leak(fixture: *QueryFixture, who: []const u8) !void {
 }
 
 // reference: src/agent_core/query_test.odin:185
-test "query reference: session scope for main and worker" {
+test "query reference: session scope for main and subagent" {
     var fixture: QueryFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     try expect_query_no_leak(&fixture, "main");
     try expect_query_reference(&fixture, &QUERY_REFERENCE_HIDDEN);
     try expect_query_reference(&fixture, &QUERY_REFERENCE_MAIN);
-    fixture.worker();
-    try expect_query_no_leak(&fixture, "worker");
+    fixture.subagent();
+    try expect_query_no_leak(&fixture, "subagent");
     try expect_query_reference(&fixture, &QUERY_REFERENCE_HIDDEN);
-    try expect_query_reference(&fixture, &QUERY_REFERENCE_WORKER);
+    try expect_query_reference(&fixture, &QUERY_REFERENCE_SUBAGENT);
 }
 
 test "query reference: named message projection checks its owner and preserves types" {
@@ -16958,7 +16975,7 @@ test "descendant conversation scope through transcript, db and messages" {
         .sub_path = "repo/.ymir/local/sessions/s_one/settings.json",
         .data = "{\"cross_read\":\"locked\"}",
     });
-    fixture.worker();
+    fixture.subagent();
     const arena = fixture.memory.allocator();
     const ids = [_][]const u8{
         "yw_b", "yw_grandchild", "yw_sibling", "yw_x", "yw_wrong", "yw_unknown",
@@ -16991,8 +17008,8 @@ test "descendant conversation scope through transcript, db and messages" {
         ));
     }
     var pass = true;
-    for ([_]bool{ false, true }) |supervisor| {
-        if (supervisor) fixture.runner.coordinator.caller = .{
+    for ([_]bool{ false, true }) |orchestrator| {
+        if (orchestrator) fixture.runner.coordinator.caller = .{
             .id = "sup:s_one",
             .session = "s_one",
             .cwd = fixture.root,
@@ -17007,7 +17024,7 @@ test "descendant conversation scope through transcript, db and messages" {
             inline for (cases) |source| {
                 const code = try arena.print(source, .{id});
                 const result = try fixture.run(code);
-                const allowed = i < 2 or (supervisor and i == 2);
+                const allowed = i < 2 or (orchestrator and i == 2);
                 const payload = try arena.print("payload-{s}", .{id});
                 const marker = if (allowed)
                     payload
@@ -17151,7 +17168,7 @@ const QUERY_REFERENCE_MAP = [_]struct {
             .{ .name = "name", .column = "name" },
             .{ .name = "state", .column = "state" },
             .{ .name = "parent", .column = "parent" },
-            .{ .name = "supervisor", .column = "supervisor" },
+            .{ .name = "orchestrator", .column = "session" },
             .{ .name = "created", .column = "created" },
             .{ .name = "ended", .column = "ended" },
             .{ .name = "plan", .column = "data", .json_path = true },
@@ -17509,7 +17526,7 @@ fn tree_limit_of(db: db_module.Db, arena: Allocator, root: []const u8) !u32 {
     return 0;
 }
 
-test "runner coordination: worker limit sets tree limit, asks above Settings and resets" {
+test "runner coordination: subagent limit sets tree limit, asks above Settings and resets" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -17569,7 +17586,7 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Within Settings (4, 4) through codemode tools.worker: holds at once without asking.
+    // Within Settings (4, 4) through codemode tools.subagent: holds at once without asking.
     var empty: u8 = 0;
     const tools_catalog = try coordination.catalog(.{
         .context = &empty,
@@ -17585,8 +17602,8 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
     );
     try testing.expect(!within.failed);
     try testing.expectEqualStrings(
-        "At most 2 of your workers run at once until this task ends " ++
-            "(its plan or its last worker).",
+        "At most 2 of your subagents run at once until this task ends " ++
+            "(its plan or its last subagent).",
         within.text,
     );
     try testing.expectEqual(@as(u32, 2), try tree_limit_of(host.db, arena, "s_1"));
@@ -17606,12 +17623,12 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
             th.join();
             return error.TestUnexpectedResult;
         };
-        const expected_q = "The agent wants 6 workers at once " ++
+        const expected_q = "The agent wants 6 subagents at once " ++
             "(per-session limit 4, global limit 4). Allow until this task ends?";
         try testing.expect(std.mem.find(u8, posted, expected_q) != null);
-        try testing.expect(std.mem.find(u8, posted, "\"header\":\"Workers\"") != null);
+        try testing.expect(std.mem.find(u8, posted, "\"header\":\"Subagents\"") != null);
         try testing.expect(std.mem.find(u8, posted, "\"kind\":\"confirm\"") != null);
-        const expected_ctx = "Until its plan ends or its last worker ends; " ++
+        const expected_ctx = "Until its plan ends or its last subagent ends; " ++
             "then your Settings hold again.";
         try testing.expect(std.mem.find(u8, posted, expected_ctx) != null);
         const reply_json = try arena.print(
@@ -17624,15 +17641,15 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
             try testing.expect(!job.result.failed);
             try testing.expectEqualStrings(
                 "Denied: the user kept the limit (per-session limit 4, global limit 4); " ++
-                    "at most 2 of your workers run at once.",
+                    "at most 2 of your subagents run at once.",
                 job.result.text,
             );
             try testing.expectEqual(@as(u32, 2), try tree_limit_of(host.db, arena, "s_1"));
         } else {
             try testing.expect(!job.result.failed);
             try testing.expectEqualStrings(
-                "At most 6 of your workers run at once until this task ends " ++
-                    "(its plan or its last worker).",
+                "At most 6 of your subagents run at once until this task ends " ++
+                    "(its plan or its last subagent).",
                 job.result.text,
             );
             try testing.expectEqual(@as(u32, 6), try tree_limit_of(host.db, arena, "s_1"));
@@ -17657,14 +17674,15 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
         try testing.expect(std.mem.find(
             u8,
             posted,
-            "The agent wants 4 workers at once (per-session limit 2). Allow until this task ends?",
+            "The agent wants 4 subagents at once (per-session limit 2). " ++
+                "Allow until this task ends?",
         ) != null);
         try card.resolve("{\"answers\":[{\"picked\":[1]}]}");
         th.join();
         try testing.expect(!job.result.failed);
         try testing.expectEqualStrings(
             "Denied: the user kept the limit (per-session limit 2); " ++
-                "at most 6 of your workers run at once.",
+                "at most 6 of your subagents run at once.",
             job.result.text,
         );
     }
@@ -17685,14 +17703,14 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
         try testing.expect(std.mem.find(
             u8,
             posted,
-            "The agent wants 4 workers at once (global limit 2). Allow until this task ends?",
+            "The agent wants 4 subagents at once (global limit 2). Allow until this task ends?",
         ) != null);
         try card.resolve("{\"answers\":[{\"picked\":[1]}]}");
         th.join();
         try testing.expect(!job.result.failed);
         try testing.expectEqualStrings(
             "Denied: the user kept the limit (global limit 2); " ++
-                "at most 6 of your workers run at once.",
+                "at most 6 of your subagents run at once.",
             job.result.text,
         );
     }
@@ -17705,7 +17723,7 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
     );
     try testing.expect(!reset.failed);
     try testing.expectEqualStrings(
-        "Back to the Settings: at most 4 of your workers run at once " ++
+        "Back to the Settings: at most 4 of your subagents run at once " ++
             "(4 across every session).",
         reset.text,
     );
@@ -17729,8 +17747,8 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
     );
     try testing.expect(!with_plan.failed);
     const expected_plan = try arena.print(
-        "At most 3 of your workers run at once until this task ends " ++
-            "(P{d}, your newest open plan, or its last worker).",
+        "At most 3 of your subagents run at once until this task ends " ++
+            "(P{d}, your newest open plan, or its last subagent).",
         .{newest},
     );
     try testing.expectEqualStrings(expected_plan, with_plan.text);
@@ -17755,7 +17773,7 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
         try testing.expect(std.mem.find(
             u8,
             posted,
-            "The agent wants 64 workers at once (per-session limit 4, global limit 4).",
+            "The agent wants 64 subagents at once (per-session limit 4, global limit 4).",
         ) != null);
         try card.resolve("{\"answers\":[{\"picked\":[0]}]}");
         th.join();
@@ -17768,7 +17786,7 @@ test "runner coordination: worker limit sets tree limit, asks above Settings and
     }
 }
 
-test "runner coordination: worker limit refusal paths give exact Odin texts" {
+test "runner coordination: subagent limit refusal paths give exact Odin texts" {
     const gpa = testing.allocator;
     const io = testing.io;
     var clock: clock_module.FakeClock = .{ .wall = 1_000 };
@@ -17791,12 +17809,12 @@ test "runner coordination: worker limit refusal paths give exact Odin texts" {
     );
     try testing.expect(neg.failed);
     try testing.expectEqualStrings(
-        "worker limit: max is a number of workers (0: back to the Settings)",
+        "subagent limit: max is a number of subagents (0: back to the Settings)",
         neg.text,
     );
 
-    // Non-main roles (worker, oracle, reviewer, consultant, orchestrator) are refused with C14.
-    const roles = [_]Coordinator.Role{ .worker, .oracle, .reviewer, .consultant, .orchestrator };
+    // Non-main roles (subagent, oracle, reviewer, consultant, orchestrator) are refused with C14.
+    const roles = [_]Coordinator.Role{ .subagent, .oracle, .reviewer, .consultant, .orchestrator };
     for (roles) |role| {
         coordination.coordinator.caller.role = role;
         const refused_low = try coordination.subagent_handoff(
@@ -17828,7 +17846,7 @@ test "runner coordination: worker limit refusal paths give exact Odin texts" {
     try testing.expect(interrupted.failed);
     try testing.expectEqualStrings(
         "Interrupted: " ++ ask_card_module.NO_CARD ++
-            " The limit is unchanged: at most 4 of your workers run at once.",
+            " The limit is unchanged: at most 4 of your subagents run at once.",
         interrupted.text,
     );
 
@@ -17839,7 +17857,7 @@ test "runner coordination: worker limit refusal paths give exact Odin texts" {
     );
     try testing.expect(no_sched.failed);
     try testing.expectEqualStrings(
-        "worker: the session host's worker scheduler did not answer",
+        "subagent: the session host's subagent scheduler did not answer",
         no_sched.text,
     );
 }
@@ -17898,7 +17916,7 @@ test "peer: S1 wait refuses a run of a locked session and allows an open session
     }, "s_three", "open-session-answer");
 
     var stop: std.atomic.Value(bool) = .init(false);
-    const lock_text = "worker: yw_two is locked by its session settings (cross_read); " ++
+    const lock_text = "subagent: yw_two is locked by its session settings (cross_read); " ++
         "another session cannot read it";
 
     const locked_wait = try coordination.wait_helper(
@@ -18013,7 +18031,7 @@ test "KEEP-S6: review run done{pass} without review{} drops warning in notice an
     const notice_text = mail_stmt.column_text(0);
     try testing.expect(std.mem.find(u8, notice_text, "No verdict recorded") == null);
 
-    // 2. Parent wait{} and worker{} status also drop NO_VERDICT_TEXT and report approve.
+    // 2. Parent wait{} and subagent{} status also drop NO_VERDICT_TEXT and report approve.
     var parent_coord: Coordination = undefined;
     try parent_coord.open(gpa, io, fake_clock.clock(), .{
         .project_db = db_path,
@@ -18023,7 +18041,7 @@ test "KEEP-S6: review run done{pass} without review{} drops warning in notice an
     });
     defer parent_coord.deinit();
 
-    const status = try parent_coord.worker(arena, "{\"id\":\"yw_rev_b2\"}");
+    const status = try parent_coord.subagent_control(arena, "{\"id\":\"yw_rev_b2\"}");
     try testing.expect(!status.failed);
     try testing.expect(std.mem.find(u8, status.text, "No verdict recorded") == null);
 
@@ -18034,7 +18052,7 @@ test "KEEP-S6: review run done{pass} without review{} drops warning in notice an
     try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
 }
 
-test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
+test "ORCH-S2(a): subagent give transfers ownership to O and revokes P" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -18261,7 +18279,7 @@ test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
 
     // O can wait on ended yw_x (returns immediately without error).
     var wait_stop: std.atomic.Value(bool) = .init(false);
-    const o_wait = try coord_o.wait_workers(
+    const o_wait = try coord_o.wait_subagents(
         arena,
         "{\"ids\":[\"yw_x\"],\"seconds\":1}",
         &wait_stop,
@@ -18491,7 +18509,7 @@ test "ORCH-S1(b): msg to parent and main aliases" {
     try coordination.open(gpa, io, time.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_grand", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{ .id = "yw_grand", .session = "s_1", .cwd = "/p", .role = .subagent },
     });
     defer coordination.deinit();
     try db_module.run_put(coordination.db, gpa, &.{
@@ -18550,7 +18568,7 @@ test "ORCH-S1(b): msg to parent and main aliases" {
     try testing.expect(ses_main.failed);
 }
 
-test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
+test "ORCH-S1(d): subagent action=start accepts kind and effort like start" {
     const gpa = testing.allocator;
     const io = testing.io;
     var time: clock_module.FakeClock = .{};
@@ -18578,7 +18596,7 @@ test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
     // Invalid kind and effort produce the standard validation errors on subagent start.
     const bad_kind = try coordination.subagent(
         alloc,
-        "{\"role\":\"worker\",\"task\":\"x\",\"kind\":\"bogus\",\"scout_skip\":\"no files\"}",
+        "{\"role\":\"subagent\",\"task\":\"x\",\"kind\":\"bogus\",\"scout_skip\":\"no files\"}",
     );
     try testing.expect(bad_kind.failed);
     try testing.expectEqualStrings(
@@ -18589,7 +18607,7 @@ test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
 
     const bad_effort = try coordination.subagent(
         alloc,
-        "{\"role\":\"worker\",\"task\":\"x\",\"accept\":[\"ok\"],\"effort\":\"bogus\"," ++
+        "{\"role\":\"subagent\",\"task\":\"x\",\"accept\":[\"ok\"],\"effort\":\"bogus\"," ++
             "\"scout_skip\":\"no files\"}",
     );
     try testing.expect(bad_effort.failed);
@@ -18625,7 +18643,7 @@ test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
 
     const ok_start = try coordination.subagent(
         alloc,
-        "{\"role\":\"worker\",\"task\":\"implement fix\",\"kind\":\"fix\",\"accept\":[\"ok\"]," ++
+        "{\"role\":\"subagent\",\"task\":\"implement fix\",\"kind\":\"fix\",\"accept\":[\"ok\"]," ++
             "\"effort\":\"high\",\"worktree\":false,\"scout_skip\":\"no files\"}",
     );
     try testing.expect(!ok_start.failed);
@@ -18876,11 +18894,11 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
 
     // 1. Disallowed roles get the same refusal as start{}.
     inline for (.{
-        .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
+        .{ run_module.Role.consultant, "start refused: a consultant starts no subagents" },
         .{
             run_module.Role.oracle,
-            "start refused: an oracle only answers the workers' calls; " ++
-                "the main session starts workers",
+            "start refused: an oracle only answers the subagents' calls; " ++
+                "the main session starts subagents",
         },
         .{
             run_module.Role.reviewer,
@@ -19120,7 +19138,7 @@ test "runner coordination: workflow_call patch route and action texts" {
     try testing.expectEqualStrings(expected_receipt, native_res.text);
 }
 
-test "runner coordination: workflow.run receipt names wait and worker controls" {
+test "runner coordination: workflow.run receipt names wait and subagent controls" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -19186,7 +19204,7 @@ test "runner coordination: workflow.run receipt names wait and worker controls" 
     const named_id = named_obj.object.get("run").?.string;
     const want_named = try arena.print(
         "Started {s} (workflow three-slices); its end comes as mail. " ++
-            "wait{{ids={{\"{s}\"}}}}: wait; worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+            "wait{{ids={{\"{s}\"}}}}: wait; subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
         .{ named_id, named_id, named_id },
     );
     try testing.expectEqualStrings(want_named, named.text);
@@ -19205,7 +19223,7 @@ test "runner coordination: workflow.run receipt names wait and worker controls" 
     const unnamed_id = unnamed_obj.object.get("run").?.string;
     const want_unnamed = try arena.print(
         "Started {s} (workflow); its end comes as mail. " ++
-            "wait{{ids={{\"{s}\"}}}}: wait; worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+            "wait{{ids={{\"{s}\"}}}}: wait; subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
         .{ unnamed_id, unnamed_id, unnamed_id },
     );
     try testing.expectEqualStrings(want_unnamed, unnamed.text);
@@ -20601,7 +20619,7 @@ test "runner coordination: KEEP-A13 branch prune confirm deletes and records eve
     try testing.expectEqual(branch_ledger.PruneReason.user, events_held[0].reason);
 }
 
-test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
+test "runner coordination: KEEP-A13 subagent refused on branch prune delete" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -20620,7 +20638,7 @@ test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
         .project_db = db_path,
         .planner_db = planner_path,
         .root = root,
-        .caller = .{ .id = "yw_worker_1", .session = "s_a13", .cwd = root, .role = .worker },
+        .caller = .{ .id = "yw_subagent_1", .session = "s_a13", .cwd = root, .role = .subagent },
     });
     defer coord.deinit();
 
@@ -20628,7 +20646,7 @@ test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
     try branch_ledger.record_run_end(coord.db, "yw_keep_w", "ymir/kw", "sha_kw", 1, clock.wall);
     try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_keep_w", p1));
 
-    // Worker cannot delete with confirm=true.
+    // Subagent cannot delete with confirm=true.
     const denied = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
     try testing.expect(denied.failed);
     try testing.expect(std.mem.find(u8, denied.text, "only the main session") != null);
@@ -20742,7 +20760,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
     const RunSpec = struct {
         id: []const u8,
         kind: run_module.TaskKind,
-        role: run_module.Role = .worker,
+        role: run_module.Role = .subagent,
         of: []const u8 = "",
     };
     const specs = [_]RunSpec{
@@ -20781,7 +20799,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try coord.open(gpa, io, system_clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_code", .session = "s_1", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_code", .session = "s_1", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -20816,7 +20834,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try coord.open(gpa, io, system_clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_fix", .session = "s_1", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_fix", .session = "s_1", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -20878,7 +20896,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try coord.open(gpa, io, system_clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_inv", .session = "s_1", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_inv", .session = "s_1", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -20913,7 +20931,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try coord.open(gpa, io, system_clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_des", .session = "s_1", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_des", .session = "s_1", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -21014,7 +21032,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try coord.open(gpa, io, system_clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_blk", .session = "s_1", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_blk", .session = "s_1", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -21035,7 +21053,7 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try testing.expectEqualStrings("fix", json_string(parsed.object.get("kind")));
     }
 
-    // 7. End yw_fix and verify worker{id} (status) returns "result" in details and typed line.
+    // 7. End yw_fix and verify subagent{id} (status) returns "result" in details and typed line.
     host.stop.store(true, .release);
     thread.join();
     joined = true;
@@ -21103,7 +21121,7 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     var db = try store.open(.project, project_db, .read_write, &refusal);
     defer db.close();
 
-    var run: run_module.Run = .{ .kind = .design, .role = .worker };
+    var run: run_module.Run = .{ .kind = .design, .role = .subagent };
     defer run.deinit(gpa);
     try run.set(gpa, "id", "yw_des_b1");
     try run.set(gpa, "parent", "sup:s_1");
@@ -21113,7 +21131,7 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     try coord.open(gpa, io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_des_b1", .session = "s_1", .cwd = tree, .role = .worker },
+        .caller = .{ .id = "yw_des_b1", .session = "s_1", .cwd = tree, .role = .subagent },
     });
     defer coord.deinit();
 
@@ -21198,7 +21216,7 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
     };
     for (specs) |spec| {
         const draft: run_module.Run = draft: {
-            var run: run_module.Run = .{ .kind = spec.kind, .role = .worker };
+            var run: run_module.Run = .{ .kind = spec.kind, .role = .subagent };
             errdefer run.deinit(gpa);
             try run.set(gpa, "id", spec.id);
             try run.set(gpa, "parent", "sup:s_b2");
@@ -21222,7 +21240,7 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         try coord.open(gpa, io, clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_b2_fix", .session = "s_b2", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_b2_fix", .session = "s_b2", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -21283,7 +21301,7 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         try coord.open(gpa, io, clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_b2_inv", .session = "s_b2", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_b2_inv", .session = "s_b2", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -21347,7 +21365,7 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         try coord.open(gpa, io, clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_b2_des", .session = "s_b2", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_b2_des", .session = "s_b2", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -21428,7 +21446,7 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         try coord.open(gpa, io, clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_b2_rev", .session = "s_b2", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_b2_rev", .session = "s_b2", .cwd = tree, .role = .subagent },
             .reply_timeout_ms = 10_000,
         });
         defer coord.deinit();
@@ -21555,7 +21573,7 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     defer host.scheduler.deinit();
 
     const draft: run_module.Run = draft: {
-        var run: run_module.Run = .{ .kind = .fix, .role = .worker, .worktree = true };
+        var run: run_module.Run = .{ .kind = .fix, .role = .subagent, .worktree = true };
         errdefer run.deinit(gpa);
         try run.set(gpa, "id", "yw_fix_b3");
         try run.set(gpa, "parent", "sup:s_b3");
@@ -21577,7 +21595,7 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     try coord.open(gpa, io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_fix_b3", .session = "s_b3", .cwd = tree, .role = .worker },
+        .caller = .{ .id = "yw_fix_b3", .session = "s_b3", .cwd = tree, .role = .subagent },
         .reply_timeout_ms = 10_000,
     });
     defer coord.deinit();
@@ -21696,10 +21714,10 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         .{ .title = "step 2", .accept = &.{"docs"}, .who = "yw_w2" },
     }, 1000)).ok;
 
-    // Seed worker runs and start eval run in scheduler so report requests succeed.
+    // Seed subagent runs and start eval run in scheduler so report requests succeed.
     var w1: run_module.Run = .{
         .kind = .code,
-        .role = .worker,
+        .role = .subagent,
         .plan = plan_id,
         .step = 1,
         .ended_ms = 5,
@@ -21709,7 +21727,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try w1.set(gpa, "parent", "sup:s_1");
     try db_module.run_put(eval_coord.db, arena, &w1, "s_1", null);
 
-    var w2: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 2 };
+    var w2: run_module.Run = .{ .kind = .code, .role = .subagent, .plan = plan_id, .step = 2 };
     defer w2.deinit(gpa);
     try w2.set(gpa, "id", "yw_w2");
     try w2.set(gpa, "parent", "sup:s_1");
@@ -22030,7 +22048,7 @@ test "runner coordination: changes{} returns subtree items, pins help and advanc
         help_module.SIGNATURES.get("changes").?,
     );
 }
-test "orch-flow: deliver validates inline stages, records in run_result, and refuses workers" {
+test "orch-flow: deliver validates inline stages, records in run_result, and refuses subagents" {
     const gpa = testing.allocator;
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -22054,16 +22072,16 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     var clock: clock_module.FakeClock = .{ .wall = 5000 };
     var stop: std.atomic.Value(bool) = .init(false);
 
-    // 1. Worker calling deliver{} is refused and pointed to done{}.
-    var worker_coord: Coordination = undefined;
-    try worker_coord.open(gpa, io, clock.clock(), .{
+    // 1. Subagent calling deliver{} is refused and pointed to done{}.
+    var subagent_coord: Coordination = undefined;
+    try subagent_coord.open(gpa, io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = planner_db,
-        .caller = .{ .id = "yw_worker_1", .session = "s_flow", .cwd = tree, .role = .worker },
+        .caller = .{ .id = "yw_subagent_1", .session = "s_flow", .cwd = tree, .role = .subagent },
     });
-    defer worker_coord.deinit();
+    defer subagent_coord.deinit();
     const w_res = try Coordination.helper_call(
-        &worker_coord,
+        &subagent_coord,
         arena,
         .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"ok\"}",
@@ -22072,7 +22090,7 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     try testing.expect(w_res.failed);
     try testing.expectEqualStrings(
         "deliver{}: only a main or oracle session delivers an inline stage; " ++
-            "a worker run ends with done{}.",
+            "a subagent run ends with done{}.",
         w_res.text,
     );
 
@@ -23038,7 +23056,7 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
 
     // Case 5 (B2): done_since item outside the since= window is refused with pinned text.
-    var old_run: run_module.Run = .{ .kind = .code, .role = .worker };
+    var old_run: run_module.Run = .{ .kind = .code, .role = .subagent };
     defer old_run.deinit(gpa);
     try old_run.set(gpa, "id", "yw_win_old");
     try old_run.set(gpa, "parent", "yw_orch_1");
@@ -23046,7 +23064,7 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     old_run.ended_ms = 1000;
     try db_module.run_put(host.db, arena, &old_run, "s_rw", null);
 
-    var new_run: run_module.Run = .{ .kind = .code, .role = .worker };
+    var new_run: run_module.Run = .{ .kind = .code, .role = .subagent };
     defer new_run.deinit(gpa);
     try new_run.set(gpa, "id", "yw_win_new");
     try new_run.set(gpa, "parent", "yw_orch_1");
@@ -23138,7 +23156,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         .id = "yw_h_child",
         .parent = "sup:s_ho",
         .task = "Direct child task",
-        .role = .worker,
+        .role = .subagent,
         .kind = .fix,
         .state = .done,
         .cause = .done,
@@ -23161,7 +23179,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         .id = "yw_h_grand",
         .parent = "yw_h_orch",
         .task = "Grandchild task",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .died,
         .cause = .step_limit,
@@ -23173,7 +23191,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         .id = "yw_h_other",
         .parent = "sup:s_other",
         .task = "Other session secret task",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .done,
         .created_ms = 1300,
@@ -23193,7 +23211,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         "[handoff yw_h_child]\n" ++
             "Goal:\n" ++
             "  Direct child task\n" ++
-            "Role: worker (fix)\n" ++
+            "Role: subagent (fix)\n" ++
             "State: done (done)",
         r_child.text,
     );
@@ -23210,7 +23228,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         "[handoff yw_h_grand]\n" ++
             "Goal:\n" ++
             "  Grandchild task\n" ++
-            "Role: worker (code)\n" ++
+            "Role: subagent (code)\n" ++
             "State: died (step_limit)",
         r_grand.text,
     );
@@ -23273,7 +23291,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_ora_deny.text,
     );
 
-    // Orchestrator succeeds on its own descendant and itself; refuses sibling worker.
+    // Orchestrator succeeds on its own descendant and itself; refuses sibling subagent.
     var orch_coord: Coordination = undefined;
     try orch_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,
@@ -23305,26 +23323,26 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_orch_sib.text,
     );
 
-    // Worker and reviewer roles are refused with the pinned role text.
-    var worker_coord: Coordination = undefined;
-    try worker_coord.open(gpa, io, clock.clock(), .{
+    // Subagent and reviewer roles are refused with the pinned role text.
+    var subagent_coord: Coordination = undefined;
+    try subagent_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,
         .planner_db = planner_path,
         .root = root,
-        .caller = .{ .id = "yw_h_child", .session = "s_ho", .cwd = "", .role = .worker },
+        .caller = .{ .id = "yw_h_child", .session = "s_ho", .cwd = "", .role = .subagent },
     });
-    defer worker_coord.deinit();
-    const r_worker = try Coordination.helper_call(
-        &worker_coord,
+    defer subagent_coord.deinit();
+    const r_subagent = try Coordination.helper_call(
+        &subagent_coord,
         arena,
         .subagent_handoff,
         "{\"id\":\"yw_h_child\"}",
         &stop,
     );
-    try testing.expect(r_worker.failed);
+    try testing.expect(r_subagent.failed);
     try testing.expectEqualStrings(
         "handoff: only main, oracle or an orchestrator may build a handoff packet.",
-        r_worker.text,
+        r_subagent.text,
     );
 
     // Pin help/contract string for subagent.handoff{}.
@@ -23363,7 +23381,7 @@ test "runner coordination: brief_of appends handoff packet only when handoff_on_
         .id = "yw_hr_1",
         .parent = "sup:s_hr",
         .task = "Resume target task",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .died,
         .cause = .step_limit,
@@ -23414,7 +23432,7 @@ test "runner coordination: brief_of appends handoff packet only when handoff_on_
         .{},
     );
     const expected_on = try arena.print(
-        "{s}\n\n[handoff yw_hr_1]\nGoal:\n  Resume target task\nRole: worker (code)\n" ++
+        "{s}\n\n[handoff yw_hr_1]\nGoal:\n  Resume target task\nRole: subagent (code)\n" ++
             "State: died (step_limit)",
         .{base_note},
     );
@@ -23423,7 +23441,7 @@ test "runner coordination: brief_of appends handoff packet only when handoff_on_
 
 test "route: codemode msg resume refuses non-starter roles and sends no resume request" {
     const gpa = testing.allocator;
-    const roles = [_]run_module.Role{ .worker, .reviewer, .specialist, .consultant, .oracle };
+    const roles = [_]run_module.Role{ .subagent, .reviewer, .specialist, .consultant, .oracle };
     var stop: std.atomic.Value(bool) = .init(false);
     for (roles) |role| {
         var clock: clock_module.FakeClock = .{};
@@ -23439,7 +23457,7 @@ test "route: codemode msg resume refuses non-starter roles and sends no resume r
             .id = "yw_child",
             .parent = "caller_1",
             .name = "child",
-            .role = .worker,
+            .role = .subagent,
             .state = .done,
         }, "s_1", null);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -23468,9 +23486,9 @@ test "route: codemode msg resume refuses non-starter roles and sends no resume r
     }
 }
 
-test "route: native worker resume refuses non-starter roles and sends no resume request" {
+test "route: native subagent resume refuses non-starter roles and sends no resume request" {
     const gpa = testing.allocator;
-    const roles = [_]run_module.Role{ .worker, .reviewer, .specialist, .consultant, .oracle };
+    const roles = [_]run_module.Role{ .subagent, .reviewer, .specialist, .consultant, .oracle };
     for (roles) |role| {
         var clock: clock_module.FakeClock = .{};
         var coordination: Coordination = undefined;
@@ -23485,7 +23503,7 @@ test "route: native worker resume refuses non-starter roles and sends no resume 
             .id = "yw_child",
             .parent = "caller_1",
             .name = "child",
-            .role = .worker,
+            .role = .subagent,
             .state = .done,
         }, "s_1", null);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -23539,7 +23557,7 @@ test "runner coordination: S6 subagent.status activity=true and brief=true retur
         .parent = "sup:s_s6",
         .name = "builder",
         .task = "implement S6",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .running,
         .created_ms = 1_000,
@@ -23555,8 +23573,8 @@ test "runner coordination: S6 subagent.status activity=true and brief=true retur
     try testing.expect(!act.failed);
     const act_json = try std.json.parseFromSliceLeaky(std.json.Value, arena, act.details_json, .{});
     try testing.expect(act_json == .object);
-    try testing.expect(act_json.object.get("workers") != null);
-    try testing.expectEqual(@as(usize, 1), act_json.object.get("workers").?.array.items.len);
+    try testing.expect(act_json.object.get("subagents") != null);
+    try testing.expectEqual(@as(usize, 1), act_json.object.get("subagents").?.array.items.len);
 
     const brief = try Coordination.helper_call(
         &coordination,
@@ -23597,7 +23615,7 @@ test "runner coordination: S6 subagent.handoff reads packet and enforces C14 lim
             .parent = "sup:s_h1",
             .name = "lane",
             .task = "finish S6 handoff",
-            .role = .worker,
+            .role = .subagent,
             .kind = .code,
             .state = .done,
             .created_ms = 1_000,
@@ -23622,7 +23640,7 @@ test "runner coordination: S6 subagent.handoff reads packet and enforces C14 lim
     // C14: non-main callers setting limit are refused with RouteRefusal.limit_main_only.
     const non_main_roles = [_]run_module.Role{
         .orchestrator,
-        .worker,
+        .subagent,
         .reviewer,
         .specialist,
         .consultant,
@@ -23762,7 +23780,7 @@ test "runner coordination: refused subagent.handoff restart+model does not mutat
         try db_module.run_put(coordination.db, gpa, &.{
             .id = "yw_grand",
             .parent = "yw_orch",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/sonnet",
             .state = .done,
             .created_ms = 2_000,
@@ -23812,7 +23830,7 @@ test "runner coordination: refused subagent.handoff restart+model does not mutat
         try db_module.run_put(coordination.db, gpa, &.{
             .id = "yw_child",
             .parent = "yw_rev",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/sonnet",
             .state = .done,
             .created_ms = 1_000,
@@ -23869,19 +23887,19 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
     var clock: clock_module.FakeClock = .{ .wall = 9000 };
     var stop: std.atomic.Value(bool) = .init(false);
 
-    // 1. Worker done{}: missing_field (fix cause), bad_value (review verdict), no_checks (code).
+    // 1. Subagent done{}: missing_field (fix cause), bad_value (review verdict), no_checks (code).
     {
         var coord: Coordination = undefined;
         try coord.open(gpa, io, clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_s8_fix", .session = "s_s8", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_s8_fix", .session = "s_s8", .cwd = tree, .role = .subagent },
         });
         defer coord.deinit();
         try db_module.run_put(coord.db, gpa, &.{
             .id = "yw_s8_fix",
             .parent = "sup:s_s8",
-            .role = .worker,
+            .role = .subagent,
             .kind = .fix,
             .state = .running,
             .created_ms = 100,
@@ -23929,13 +23947,13 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         try coord.open(gpa, io, clock.clock(), .{
             .project_db = project_db,
             .planner_db = planner_db,
-            .caller = .{ .id = "yw_s8_code", .session = "s_s8", .cwd = tree, .role = .worker },
+            .caller = .{ .id = "yw_s8_code", .session = "s_s8", .cwd = tree, .role = .subagent },
         });
         defer coord.deinit();
         try db_module.run_put(coord.db, gpa, &.{
             .id = "yw_s8_code",
             .parent = "sup:s_s8",
-            .role = .worker,
+            .role = .subagent,
             .kind = .code,
             .state = .running,
             .created_ms = 102,
@@ -24081,7 +24099,7 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     try db_module.run_put(coord.db, gpa, &.{
         .id = "yw_ch1",
         .parent = "yw_parent",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .running,
         .created_ms = 101,
@@ -24089,7 +24107,7 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     try db_module.run_put(coord.db, gpa, &.{
         .id = "yw_ch2",
         .parent = "yw_parent",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .sleeping,
         .created_ms = 102,
@@ -24118,7 +24136,7 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     try db_module.run_put(coord.db, gpa, &.{
         .id = "yw_ch1",
         .parent = "yw_parent",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .done,
         .created_ms = 101,
@@ -24139,7 +24157,7 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     try db_module.run_put(coord.db, gpa, &.{
         .id = "yw_ch2",
         .parent = "yw_parent",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .cancelled,
         .created_ms = 102,

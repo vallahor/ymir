@@ -8,7 +8,7 @@ const branch_ledger = @import("../subagent/branch_ledger.zig");
 const risk_review = @import("../subagent/risk_review.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const journal = @import("journal.zig");
 const native = @import("native.zig");
 const runtime = @import("runtime.zig");
@@ -336,7 +336,7 @@ const StrategyHost = struct {
 };
 
 test "native workflow: review returns typed approve and changes with blockers and never writes" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -358,7 +358,7 @@ test "native workflow: review returns typed approve and changes with blockers an
         var r1 = try native.step(gpa, opts);
         defer r1.deinit(gpa);
         switch (r1) {
-            .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
             else => return error.TestUnexpectedResult,
         }
         try testing.expectEqual(@as(u32, 1), host.start_calls);
@@ -423,7 +423,7 @@ test "native workflow: review returns typed approve and changes with blockers an
         var r2 = try native.step(gpa, opts);
         defer r2.deinit(gpa);
         switch (r2) {
-            .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
             else => return error.TestUnexpectedResult,
         }
         try testing.expectEqual(@as(u32, 2), host.start_calls);
@@ -526,7 +526,7 @@ test "native workflow: review returns typed approve and changes with blockers an
 }
 
 test "native workflow: review_panel all approve, deduped changes merge, and one_for_all cancel" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -731,8 +731,8 @@ test "native workflow: review_panel all approve, deduped changes merge, and one_
     }
 }
 
-test "native workflow: finding read-only think worker and deterministic verifier attachment" {
-    var tdb = try workers_db.TestDb.init();
+test "native workflow: finding read-only think subagent and deterministic verifier attachment" {
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -827,7 +827,7 @@ test "native workflow: finding read-only think worker and deterministic verifier
             },
             else => return error.TestUnexpectedResult,
         }
-        // Exactly 1 worker round (no second model turn!) and 1 verifier invocation.
+        // Exactly 1 subagent round (no second model turn!) and 1 verifier invocation.
         try testing.expectEqual(@as(u32, 1), host.start_calls);
         try testing.expectEqual(@as(u32, 1), host.verifier_calls);
         try testing.expectEqualStrings(
@@ -903,7 +903,7 @@ test "native workflow: finding read-only think worker and deterministic verifier
 }
 
 test "native workflow: finding_fan runs exec fan before think synthesis and rest_for_one" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -969,7 +969,7 @@ test "native workflow: finding_fan runs exec fan before think synthesis and rest
         }
         try testing.expectEqual(@as(u32, 4), host.start_calls);
 
-        // Complete q4 -> now ONE think synthesis worker starts with all 4 answers in its brief!
+        // Complete q4 -> now ONE think synthesis subagent starts with all 4 answers in its brief!
         host.set_child_status(host.started[3].id(), .{
             .id = host.started[3].id(),
             .state = .done,
@@ -980,7 +980,7 @@ test "native workflow: finding_fan runs exec fan before think synthesis and rest
         var r3 = try native.step(gpa, opts);
         defer r3.deinit(gpa);
         switch (r3) {
-            .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
             else => return error.TestUnexpectedResult,
         }
         try testing.expectEqual(@as(u32, 5), host.start_calls);
@@ -1111,7 +1111,7 @@ test "native workflow: finding_fan runs exec fan before think synthesis and rest
 }
 
 test "native workflow: design runs on think, skips red/green, always reviews, surfaces decisions" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1134,11 +1134,11 @@ test "native workflow: design runs on think, skips red/green, always reviews, su
         .callbacks = host.callbacks(),
     };
 
-    // 1. Design worker starts on `think` route with worktree = true and kind = .design.
+    // 1. Design subagent starts on `think` route with worktree = true and kind = .design.
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
     switch (r1) {
-        .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+        .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
         else => return error.TestUnexpectedResult,
     }
     try testing.expectEqual(@as(u32, 1), host.start_calls);
@@ -1161,7 +1161,7 @@ test "native workflow: design runs on think, skips red/green, always reviews, su
     var r2 = try native.step(gpa, opts);
     defer r2.deinit(gpa);
     switch (r2) {
-        .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+        .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
         else => return error.TestUnexpectedResult,
     }
     try testing.expectEqual(@as(u32, 1), host.check_calls);
@@ -1197,7 +1197,7 @@ test "native workflow: design runs on think, skips red/green, always reviews, su
                     try testing.expect(
                         std.mem.indexOf(u8, summary, "Keep legacy bundle format") != null,
                     );
-                    // Duplicate decision across callback and worker answer appears only once.
+                    // Duplicate decision across callback and subagent answer appears only once.
                     const needle = "Allow user opt-out in project settings?";
                     const first = std.mem.indexOf(u8, summary, needle) orelse
                         return error.TestUnexpectedResult;
@@ -1210,13 +1210,13 @@ test "native workflow: design runs on think, skips red/green, always reviews, su
         },
         else => return error.TestUnexpectedResult,
     }
-    // No extra worker started to answer open decisions!
+    // No extra subagent started to answer open decisions!
     try testing.expectEqual(@as(u32, 2), host.start_calls);
     try testing.expectEqual(@as(u32, 1), host.decisions_calls);
 }
 
 test "native workflow: docs runs on exec, skips red/green, skips review when non-risky" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1303,7 +1303,7 @@ test "native workflow: docs runs on exec, skips red/green, skips review when non
         var r2 = try native.step(gpa, opts);
         defer r2.deinit(gpa);
         switch (r2) {
-            .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
             else => return error.TestUnexpectedResult,
         }
         try testing.expectEqual(@as(u32, 0), host.prove_calls);
@@ -1332,7 +1332,7 @@ test "native workflow: docs runs on exec, skips red/green, skips review when non
 }
 
 test "native workflow: crash recovery replay across review_panel and finding_fan checkpoints" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1492,7 +1492,7 @@ test "native workflow: crash recovery replay across review_panel and finding_fan
         var r4 = try native.step(gpa, opts);
         defer r4.deinit(gpa);
         switch (r4) {
-            .wait => |w| try testing.expectEqual(run_module.WaitKind.worker, w.kind),
+            .wait => |w| try testing.expectEqual(run_module.WaitKind.subagent, w.kind),
             else => return error.TestUnexpectedResult,
         }
         // Synthesis was NOT double-started!
@@ -1595,7 +1595,7 @@ test "native workflow: crash recovery replay across review_panel and finding_fan
 }
 
 test "native workflow: review_panel per-member S4 route fallback and exhaustion" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1839,7 +1839,7 @@ test "native workflow: review_panel per-member S4 route fallback and exhaustion"
 }
 
 test "native workflow: cancel plan journaled before cancel_child and mid-cancel crash replay" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 

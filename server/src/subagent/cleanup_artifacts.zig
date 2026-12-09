@@ -1,8 +1,8 @@
 //! Build outputs never hold physical cleanup: `git worktree remove` takes ignored files with
 //! the tree. Tracked changes, every untracked file and each ignored file that is not a build
 //! output (nor an exact copy of the main checkout's file) are work, and they hold it.
-//! The rule and the recognition of build outputs follow the Odin worker host at a0301b53d
-//! (src/worker_host/cleanup_artifacts.odin:10-13, 46-61, 82-210), which this server must match.
+//! The rule and the recognition of build outputs follow the Odin subagent host at a0301b53d
+//! (src/subagent_host/cleanup_artifacts.odin:10-13, 46-61, 82-210), which this server must match.
 //!
 //! Before that check, the regenerable folders of a merged tree are deleted (`REGENERABLE`):
 //! user decision docs/resource-strategy.md 4.1-4.2 (lesson resource-strategy-approved-disk-
@@ -30,7 +30,7 @@ const CHUNK_BYTES = 8 * 1024;
 
 pub const Error = error{Canceled};
 /// The folder has no `.git` of its own: git would walk up and report the repository above it.
-pub const WorkError = Error || error{NotWorktree};
+pub const WorkDirError = Error || error{NotWorktree};
 
 /// One look at a tree. `tree` and `main` live for the call only.
 const Scan = struct {
@@ -67,7 +67,7 @@ const Scan = struct {
 /// under an ignored path that is not a build output and not an exact copy of the main
 /// checkout's file at the same path. Null: git status failed. The text is in `out`;
 /// `memory` is git's scratch.
-pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) WorkError!?[]const u8 {
+pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) WorkDirError!?[]const u8 {
     return tree_work_for_run(io, memory, tree, "", out);
 }
 
@@ -77,7 +77,7 @@ pub fn tree_work_for_run(
     tree: []const u8,
     run_id: []const u8,
     out: []u8,
-) WorkError!?[]const u8 {
+) WorkDirError!?[]const u8 {
     std.debug.assert(out.len >= HELD_BYTES_MAX);
     var git_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
     const dot_git = std.mem.print(&git_buffer, "{s}/.git", .{tree}) catch return null;
@@ -911,8 +911,8 @@ test "cleanup artifacts: the regenerable folders of a tree outside the worktrees
     for (BUILD_FOLDERS) |folder| try testing.expect(!fixture.has(tree, folder));
 }
 
-// no reference test: git grep -n -E "symlink" a0301b53d -- src/worker_host finds only
-// src/worker_host/cleanup.odin:95 (lstat before an absence check); the reference deletes no
+// no reference test: git grep -n -E "symlink" a0301b53d -- src/subagent_host finds only
+// src/subagent_host/cleanup.odin:95 (lstat before an absence check); the reference deletes no
 // build folders. The link stands in for one swapped in after the check.
 test "cleanup artifacts: a link in the place of a tree is not followed by the deletion" {
     const io = testing.io;
@@ -928,7 +928,7 @@ test "cleanup artifacts: a link in the place of a tree is not followed by the de
 }
 
 // no reference test: git grep -n -E "status --ignored" a0301b53d -- src finds
-// src/worker_host/cleanup_artifacts.odin:51, which runs git in the folder without a `.git` check.
+// src/subagent_host/cleanup_artifacts.odin:51, which runs git in the folder without a `.git` check.
 // Lesson 159: the check is better behavior, and it stays.
 test "cleanup artifacts: a folder without .git is not a worktree; git does not read the parent" {
     const io = testing.io;
@@ -986,7 +986,7 @@ pub fn test_object(kind: []const u8, buffer: *[TEST_OBJECT_BYTES]u8) []const u8 
     return buffer[0..0];
 }
 
-// reference: src/worker_host/cleanup_data_test.odin:33
+// reference: src/subagent_host/cleanup_data_test.odin:33
 test "cleanup artifacts: a build output needs a whole header" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

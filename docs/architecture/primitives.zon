@@ -188,7 +188,7 @@
             .skill = .zig_lang,
             .test_filter = "workers",
             .code = .{ "server/src/subagent/", "server/src/lessons/", "server/src/checks/" },
-            .docs = .{ "docs/workers.md", "docs/backlog.md" },
+            .docs = .{ "docs/subagents.md", "docs/backlog.md" },
         },
         .{
             .id = "workflow_engine",
@@ -199,7 +199,7 @@
             .skill = .zig_lang,
             .test_filter = "workflow",
             .code = .{"server/src/workflow/"},
-            .docs = .{"docs/workers.md"},
+            .docs = .{"docs/subagents.md"},
         },
         .{
             .id = "wire_server",

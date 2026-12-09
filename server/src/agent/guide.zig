@@ -73,8 +73,8 @@ pub const Kind = enum {
     body,
     /// A bash command that sleeps 5 s or more: wait_for.
     wait,
-    /// 2 or more worker status or activity calls in one batch: subagent.status{activity=true}.
-    workers,
+    /// 2 or more subagent status or activity calls in one batch: subagent.status{activity=true}.
+    subagents,
     /// A shell grep, rg, find, ls or cat under a library root: the path tool's call in the root
     /// form.
     root,
@@ -83,9 +83,9 @@ pub const Kind = enum {
     search,
     /// A read-only call with one read op directly after another read-only call with one read op.
     single_read,
-    /// A worker start with scout_skip while a session scout id covers its task: the clone.
+    /// A subagent start with scout_skip while a session scout id covers its task: the clone.
     clone,
-    /// A main session created a plan and started no worker: the starts of its ready steps.
+    /// A main session created a plan and started no subagent: the starts of its ready steps.
     delegate,
     /// A read of a source file before the first edit whose sibling test file is not read: name it.
     tests,
@@ -142,8 +142,8 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "nothing.",
     .wait = "If this command waits for a job or a file: wait_for returns as soon as the line " ++
         "appears and stops at its timeout; a fixed sleep always waits the whole time.",
-    .workers = "If you check several workers: subagent.status{activity=true} gives one line " ++
-        "per running worker of yours, in one call. It only reads.",
+    .subagents = "If you check several subagents: subagent.status{activity=true} gives one line " ++
+        "per running subagent of yours, in one call. It only reads.",
     .root = "If the shell command failed or you look into this library folder again: this call " ++
         "does the same by its root path NAME:REL and needs no shell or absolute path. It only " ++
         "reads.",
@@ -154,12 +154,14 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .single_read = "The last 2 calls each held one read. Next, one script: every read you " ++
         "can name now, and the follow-up reads chosen in Lua from the first result " ++
         "(for _,h in ipairs(r.items) do ... end).",
-    .clone = "This start passes no code evidence, so the worker begins from the brief only. %s " ++
-        "(%s) is already in this session: a clone hands it to the next worker without a " ++
-        "rerun. Limit: a clone is the stored result; the worker sees which files changed " ++
+    .clone = "This start passes no code evidence, so the subagent begins from the brief " ++
+        "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
+        "without a " ++
+        "rerun. Limit: a clone is the stored result; the subagent sees which files changed " ++
         "since.",
-    .delegate = "If you delegate steps of this plan: one script starts the workers of the steps " ++
-        "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
+    .delegate = "If you delegate steps of this plan: one script starts the subagents of " ++
+        "the steps that can run now, and the turn can end after it; each report arrives as " ++
+        "mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
         "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
         "plan id.",
@@ -185,9 +187,9 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .route_status = "Each end arrives as mail with its typed result; a status call before that " ++
         "returns nothing new. subagent.list{} gives one row per subagent in one call; " ++
         "wait{mail=true} waits for the next end.",
-    .route_clone = "This start passes no code evidence, so the worker begins from the brief " ++
-        "only. %s (%s) is already in this session: a clone hands it to the next worker " ++
-        "without a rerun. Limit: a clone is the stored result; the worker sees which files " ++
+    .route_clone = "This start passes no code evidence, so the subagent begins from the brief " ++
+        "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
+        "without a rerun. Limit: a clone is the stored result; the subagent sees which files " ++
         "changed since.",
     .route_review = "%s (%s) passed its checks. A merge needs a review: " ++
         "subagent.review{of=\"%s\"}; or put both in one workflow next time.",
@@ -234,8 +236,8 @@ pub const Context = struct {
     cwd: []const u8 = "",
     /// The agent's tools: the Root hint asks them for a shell command's root form.
     tools: Tools = .none,
-    /// A worker session: no Delegate hint.
-    worker: bool = false,
+    /// A subagent session: no Delegate hint.
+    subagent: bool = false,
     /// The plan of the session (0: none).
     plan: i64 = 0,
     /// The text blocks of the answer that made the batch: its "Done when:" line.
@@ -480,11 +482,11 @@ pub fn hint(
     const consecutive_single_read = guide.prev_single_read and single_read;
     guide.prev_single_read = single_read;
 
-    // Workers: one status call per id.
+    // Subagents: one status call per id.
     var ids: [CALLS_MAX][]const u8 = undefined;
     var id_count: usize = 0;
     for (calls) |call| {
-        if (tool_of(call) != .worker) continue;
+        if (tool_of(call) != .subagent) continue;
         const args = parse(arena, call.args) orelse continue;
         const action = action_of(args);
         const id = text_of(args, "id");
@@ -493,10 +495,10 @@ pub fn hint(
         ids[id_count] = id;
         id_count += 1;
     }
-    if (id_count >= 2 and guide.pick(.workers)) return format_text(
+    if (id_count >= 2 and guide.pick(.subagents)) return format_text(
         arena,
         "{s}\ntext(subagent.status{{activity=true}})",
-        .{TEXT.get(.workers)},
+        .{TEXT.get(.subagents)},
     );
 
     for (calls) |call| {
@@ -531,7 +533,7 @@ pub fn hint(
     // Clone: a start that skips scout evidence while the session holds a scout id whose
     // scope its task names.
     if (guide.scout_id.len > 0) for (calls) |call| {
-        if (tool_of(call) != .worker) continue;
+        if (tool_of(call) != .subagent) continue;
         const args = parse(arena, call.args) orelse continue;
         if (action_of(args) != .start or field(args, "scout_skip") == null) continue;
         const scope = guide.scope;
@@ -598,12 +600,12 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
     try guide.set(&guide.scope, scope[0..end]);
 }
 
-/// Delegate: a main session's batch created a plan and started no worker: one start per
+/// Delegate: a main session's batch created a plan and started no subagent: one start per
 /// ready step (no needs), at most `STEPS_MAX`.
 fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
     OutOfMemory,
 }![]const u8 {
-    if (context.worker) return "";
+    if (context.subagent) return "";
     var plan = context.plan;
     var steps: []const Value = &.{};
     var created = false;
@@ -611,12 +613,11 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
         const tool = tool_of(call) orelse continue;
         switch (tool) {
             .subagent => return "",
-            .plan, .worker => {},
+            .plan => {},
             else => continue,
         }
         const args = parse(arena, call.args) orelse continue;
         const action = action_of(args);
-        if (tool == .worker and action == .start) return "";
         if (call.failed) continue;
         if (tool == .plan and action == .create and call.created_plan > 0) {
             plan = call.created_plan;
@@ -1196,7 +1197,6 @@ const Tool = enum {
     grep,
     scout,
     lsp,
-    worker,
     plan,
     codemode,
     subagent,

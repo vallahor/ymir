@@ -1474,7 +1474,7 @@ test "backlog: KEEP-SPOOF ymir notice, agent, and mail rows rejected" {
     try testing.expectEqual(State.dropped, items[0].state);
 }
 
-test "backlog: KEEP-SPOOF B1 worker task in agent_message refused for drop" {
+test "backlog: KEEP-SPOOF B1 subagent task in agent_message refused for drop" {
     var t = try TestDb.init();
     defer t.deinit();
 
@@ -1491,12 +1491,12 @@ test "backlog: KEEP-SPOOF B1 worker task in agent_message refused for drop" {
     var sdb = try store.open(.session, sess_path, .read_write, &sess_refusal);
     defer sdb.close();
     try store.ensure(sdb, schema.in_place.agent_message, &sess_refusal);
-    // Worker session: n=1 is the parent-written task (no author in agent_message; agent via in
+    // Subagent session: n=1 is the parent-written task (no author in agent_message; agent via in
     // item), n=2 is an orphan agent_message with no item row, n=3 is a peer message (session:),
     // and n=4 is a real user message with a matching real-user item row.
     try sdb.exec(
         "INSERT INTO agent_message (n, at, data) VALUES " ++
-            "(1,10,'{\"role\":\"user\",\"content\":\"worker task prompt\"," ++
+            "(1,10,'{\"role\":\"user\",\"content\":\"subagent task prompt\"," ++
             "\"ymirNotice\":false}')," ++
             "(2,20,'{\"role\":\"user\",\"content\":\"orphan transcript turn\"," ++
             "\"ymirNotice\":false}')," ++
@@ -1504,7 +1504,7 @@ test "backlog: KEEP-SPOOF B1 worker task in agent_message refused for drop" {
             "(4,40,'{\"role\":\"user\",\"content\":\"real user drop\",\"ymirNotice\":false}');" ++
             "INSERT INTO item (id, seq, kind, data) VALUES " ++
             "('u_task',10,'user_message','{\"author\":{\"via\":\"agent\"}," ++
-            "\"data\":{\"text\":\"worker task prompt\",\"client\":\"local\"}}')," ++
+            "\"data\":{\"text\":\"subagent task prompt\",\"client\":\"local\"}}')," ++
             "('u_peer',11,'user_message','{\"author\":{\"via\":\"session:s_other\"}," ++
             "\"data\":{\"text\":\"peer message\",\"client\":\"local\"}}')," ++
             "('u_real',12,'user_message','{\"author\":{\"via\":\"local\"}," ++

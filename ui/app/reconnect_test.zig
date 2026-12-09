@@ -22,9 +22,9 @@ const ROOT_READ = "{\"session\":" ++ ROOT ++ "}";
 const RUNS =
     \\[ {"session":"run-a","state":"running"} ]
 ;
-const ROSTER = "{\"workers\":" ++ RUNS ++ "}";
+const ROSTER = "{\"subagents\":" ++ RUNS ++ "}";
 const SNAPSHOT = "{\"last_seq\":7,\"snapshot\":{\"snapshot_seq\":7,\"session\":" ++ ROOT ++
-    ",\"workers\":" ++ RUNS ++ "}}";
+    ",\"subagents\":" ++ RUNS ++ "}}";
 const PAGE =
     \\{"sessions":[{"id":"root","title":"Root work","status":"idle"},
     \\ {"id":"other","title":"Other work","status":"idle"},
@@ -38,7 +38,7 @@ const NEW_PAGE =
     \\ "parent":{"session":"root","item":"call-a"}}]}
 ;
 const PARKED_RUNS =
-    \\{"workers":[{"session":"run-b","state":"running"}]}
+    \\{"subagents":[{"session":"run-b","state":"running"}]}
 ;
 const PeerError = std.Io.Writer.Error;
 
@@ -194,7 +194,7 @@ const Screen = struct {
             const row = switch (item.line) {
                 .session => |root| s.app.session_id(root.index),
                 .child => |child| if (s.app.is_current(child.owner))
-                    s.app.workers.session_id(child.index)
+                    s.app.subagents.session_id(child.index)
                 else
                     s.app.side.background.ids[child.index].get(),
                 else => continue,
@@ -256,7 +256,7 @@ const ROOTS_ONLY =
     \\ {"id":"other","title":"Other work","status":"idle"}]}
 ;
 
-fn name_worker(s: *Screen, title: []const u8) !void {
+fn name_subagent(s: *Screen, title: []const u8) !void {
     var buffer: [256]u8 = undefined;
     const event = try std.mem.print(&buffer, "{{\"session\":\"run-a\"," ++
         "\"type\":\"session.updated\",\"data\":{{\"title\":\"{s}\"}}}}", .{title});
@@ -270,7 +270,7 @@ test "reconnect receiver: draft bytes and image survive reconnect and full resub
     try s.init();
     defer s.deinit();
     try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
-    try name_worker(&s, "Plan A");
+    try name_subagent(&s, "Plan A");
     const draft_bytes = try s.draft();
     defer gpa.free(draft_bytes);
     const titles = &.{ "Root work", "Other work", "Plan A" };
@@ -294,7 +294,7 @@ test "session browsing: a timed out roster does not suppress root rows" {
     defer s.deinit();
     try s.start(ROOTS_ONLY, &.{ ROSTER, PARKED_RUNS });
     // The background roster is separate from the live roster. Its run id is not a title.
-    try name_worker(&s, "Plan A");
+    try name_subagent(&s, "Plan A");
     const draft_bytes = try s.draft();
     defer gpa.free(draft_bytes);
     const titles = &.{ "Root work", "Other work", "Plan A", "Unnamed subagent" };
@@ -360,8 +360,10 @@ test "session browsing: the first completed turn reads the server title" {
         \\{"session":"root","seq":8,"type":"turn.completed","data":{"status":"completed"}}
     ;
     try send_event(s.peer.?, event);
+    const page_id = s.client.next_id + 1;
     try s.reply(0, ROOT_READ); // The runner did not set a title.
-    try s.reply(1, PAGE); // The project list derives it from the first prompt.
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try write_reply(s.peer.?, page_id, PAGE); // The project list derives it from the first prompt.
     try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
     try s.frames(&.{"Root work"});
@@ -384,7 +386,7 @@ test "session stats: the token counters follow each completed turn" {
     _ = try s.client.handshake(s.arena.allocator());
     try s.reply(0, PAGE);
     try s.reply(1, ROSTER);
-    try s.reply(2, "{\"workers\":[]}");
+    try s.reply(2, "{\"subagents\":[]}");
     try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
     try s.open();
     const turns = [_][]const u8{
@@ -427,7 +429,7 @@ test "session stats: rendered up/down token counters update across three turns" 
     _ = try s.client.handshake(s.arena.allocator());
     try s.reply(0, PAGE);
     try s.reply(1, ROSTER);
-    try s.reply(2, "{\"workers\":[]}");
+    try s.reply(2, "{\"subagents\":[]}");
     try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
     try s.open();
     _ = try s.view.settle(s.ctx, &s.app);
@@ -601,7 +603,7 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
     try s.init();
     defer s.deinit();
     try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
-    try name_worker(&s, "Plan A");
+    try name_subagent(&s, "Plan A");
     const draft_bytes = try s.draft();
     defer gpa.free(draft_bytes);
     const titles = &.{ "Root work", "Other work", "Plan A" };
@@ -678,7 +680,7 @@ test "reconnect receiver: the rebuilt session tree keeps exact titles and unique
         \\{"session":"root","seq":8,"type":"subagent.updated",
         \\ "data":{"session":"run-a","state":"done"}}
     );
-    try name_worker(&s, "Plan A Δ");
+    try name_subagent(&s, "Plan A Δ");
     try s.frames(&.{ "Root work", "Other work", "Plan A Δ" });
     try s.expect_run("run-a");
     try testing.expectEqual(0, s.title_count("Plan A"));

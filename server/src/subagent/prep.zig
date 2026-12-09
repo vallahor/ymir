@@ -256,7 +256,10 @@ fn has_recovery(run: *const Run) bool {
 /// tree, and the log says so.
 fn wait(prep: *Prep, index: u32) void {
     prep.waiting.append(prep.gpa, index) catch |err|
-        std.log.warn("workers: run {d} lost its place in the worktree queue: {t}", .{ index, err });
+        std.log.warn(
+            "subagents: run {d} lost its place in the worktree queue: {t}",
+            .{ index, err },
+        );
 }
 
 /// Answers whether `token` belongs to this Prep.
@@ -304,7 +307,7 @@ pub fn finish(prep: *Prep, scheduler: *Scheduler, token: Token) Scheduler.Error!
             const now = scheduler.clock.wall_ms();
             if (job.created_worktree) {
                 created_paths.record(scheduler.db, run_id, .worktree, tree.path, now) catch |err| {
-                    std.log.warn("workers: created_paths worktree for {s} failed: {t}", .{
+                    std.log.warn("subagents: created_paths worktree for {s} failed: {t}", .{
                         run_id,
                         err,
                     });
@@ -312,7 +315,7 @@ pub fn finish(prep: *Prep, scheduler: *Scheduler, token: Token) Scheduler.Error!
             }
             if (job.created_branch) {
                 created_paths.record(scheduler.db, run_id, .branch, tree.branch, now) catch |err| {
-                    std.log.warn("workers: created_paths branch for {s} failed: {t}", .{
+                    std.log.warn("subagents: created_paths branch for {s} failed: {t}", .{
                         run_id,
                         err,
                     });
@@ -363,7 +366,7 @@ fn save_recovery(scheduler: *Scheduler, index: u32, recovery: *Recovery, save: r
             source.wt_saved_path,
             scheduler.clock.wall_ms(),
         ) catch |err| {
-            std.log.warn("workers: created_paths restored worktree for {s} failed: {t}", .{
+            std.log.warn("subagents: created_paths restored worktree for {s} failed: {t}", .{
                 run.id,
                 err,
             });
@@ -521,16 +524,16 @@ fn local_ignore(job: *Job) void {
         return;
     const cwd = Io.Dir.cwd();
     cwd.createDirPath(job.io, folder) catch |err| {
-        std.log.info("workers prep: {s}: {t}", .{ folder, err });
+        std.log.info("subagents prep: {s}: {t}", .{ folder, err });
         return;
     };
     var dir = cwd.openDir(job.io, folder, .{}) catch |err| {
-        std.log.info("workers prep: {s}: {t}", .{ folder, err });
+        std.log.info("subagents prep: {s}: {t}", .{ folder, err });
         return;
     };
     defer dir.close(job.io);
     dir.writeFile(job.io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch |err| {
-        std.log.info("workers prep: {s}/.gitignore: {t}", .{ folder, err });
+        std.log.info("subagents prep: {s}/.gitignore: {t}", .{ folder, err });
     };
 }
 
@@ -1317,7 +1320,7 @@ fn expect_single_add(layout: Checkout) !void {
         testing.allocator,
         memory.allocator(),
         catalog,
-        "return subagent.code{task='t', scout_skip='known'}",
+        "return subagent.code{task='t', accept={'ok'}, scout_skip='known'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!result.failed);
@@ -1327,15 +1330,15 @@ fn expect_single_add(layout: Checkout) !void {
     try testing.expectEqualStrings("topic", h.scheduler.actor.get(0).wt_base);
 }
 
-test "workers prep: linked checkout launches one Git command" {
+test "subagents prep: linked checkout launches one Git command" {
     try expect_single_add(.linked);
 }
 
-test "workers prep: unrelated packed tag launches one Git command" {
+test "subagents prep: unrelated packed tag launches one Git command" {
     try expect_single_add(.packed_tag);
 }
 
-test "workers prep: git worktree add runs off the request path, then the run takes a slot" {
+test "subagents prep: git worktree add runs off the request path, then the run takes a slot" {
     var counted = testing.io.vtable.*;
     counted.processSpawn = Launches.spawn;
     const io: Io = .{ .userdata = testing.io.userdata, .vtable = &counted };
@@ -1476,7 +1479,7 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try testing.expectEqual(run_module.State.running, scheduler.actor.get(c).state);
 }
 
-test "workers prep: a stop that cancels git worktree add keeps the run queued with no failure" {
+test "subagents prep: a stop that cancels git worktree add keeps the run queued with no failure" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1585,31 +1588,31 @@ const Harness = struct {
     }
 };
 
-test "workers retained restore: the saved intent and owner bracket Git add and unlock" {
+test "subagents retained restore: the saved intent and owner bracket Git add and unlock" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.restore);
 }
 
-test "workers retained restore K08: an unowned replacement is preserved and refused" {
+test "subagents retained restore K08: an unowned replacement is preserved and refused" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.replacement);
 }
 
-test "workers retained restore K12: a failed intent save prevents Git add" {
+test "subagents retained restore K12: a failed intent save prevents Git add" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.refuse_intent);
 }
 
-test "workers retained restore K19: a failed owner save leaves the restore locked" {
+test "subagents retained restore K19: a failed owner save leaves the restore locked" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.refuse_owner);
 }
 
-test "workers retained restore K22: a refused Git unlock keeps the restore pending" {
+test "subagents retained restore K22: a refused Git unlock keeps the restore pending" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     // skip: root ignores chmod 0o000 permissions.
@@ -1617,7 +1620,7 @@ test "workers retained restore K22: a refused Git unlock keeps the restore pendi
     try retained_restore_fixture(.blocked_unlock);
 }
 
-test "workers retained restore K23: an unreadable lock keeps the restore pending" {
+test "subagents retained restore K23: an unreadable lock keeps the restore pending" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     // skip: root ignores chmod 0o000 permissions.
@@ -1625,13 +1628,13 @@ test "workers retained restore K23: an unreadable lock keeps the restore pending
     try retained_restore_fixture(.unreadable_lock);
 }
 
-test "workers retained restore K24: a failed completion save prevents spawn" {
+test "subagents retained restore K24: a failed completion save prevents spawn" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.refuse_completion);
 }
 
-test "workers retained restore: exact early refusals preserve source" {
+test "subagents retained restore: exact early refusals preserve source" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     for ([_]RestoreCase{
@@ -1961,7 +1964,8 @@ fn expect_restore_refusal(receiver: *@import("../runner/coordination.zig"), aren
     );
     try testing.expect(!notice.failed);
     const line = try arena.print(
-        "[ymir_worker FAILED] **worker** (runId `yw_restore`, exit 1) (failed: {s}) · cause start",
+        "[ymir_subagent FAILED] **subagent** (runId `yw_restore`, exit 1) " ++
+            "(failed: {s}) · cause start",
         .{why},
     );
     // A host notice has no mail head: its first line is the notice.
@@ -1977,7 +1981,7 @@ fn restore_row(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) !Run 
     return Run.decode(arena, statement.column_text(0));
 }
 
-test "workers prep: no folder at the path and the run's branch there: the tree checks the branch out as it is" {
+test "subagents prep: no folder at path with branch present checks out branch as is" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2027,7 +2031,7 @@ test "workers prep: no folder at the path and the run's branch there: the tree c
     }
 }
 
-test "workers prep: a folder at the path that is the run's whole worktree on its branch is adopted" {
+test "subagents prep: folder at path that is run worktree on its branch is adopted" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2057,7 +2061,7 @@ test "workers prep: a folder at the path that is the run's whole worktree on its
     );
 }
 
-test "workers prep: a plain folder, a wrong tree, a partial add or a refused add fails the start and keeps everything" {
+test "subagents prep: plain folder, wrong tree, or failed add fails start and keeps state" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2157,7 +2161,7 @@ const CanceledOpen = struct {
     }
 };
 
-test "workers prep: a stop while the repair reads the run's folder keeps the run queued with no failure" {
+test "subagents prep: stop while repair reads run folder keeps run queued without failure" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2200,7 +2204,7 @@ test "workers prep: a stop while the repair reads the run's folder keeps the run
     );
 }
 
-test "workers prep: a prepare keeps git's link to another worktree whose folder is missing" {
+test "subagents prep: a prepare keeps git's link to another worktree whose folder is missing" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

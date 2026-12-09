@@ -344,13 +344,13 @@ pub fn build(b: *std.Build) void {
     plugin_check.has_side_effects = true;
     b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
         .dependOn(&plugin_check.step);
-    // `zig build lucide_glyphs`: add the glyphs the bundled Lucide subset lacks, in place.
-    const lucide_glyphs = b.addRunArtifact(tool_exe(b, "lucide_glyphs"));
-    lucide_glyphs.setCwd(b.path("."));
-    lucide_glyphs.addArg("ui/gui/icons/lucide.ttf");
-    lucide_glyphs.has_side_effects = true;
-    b.step("lucide_glyphs", "Add the missing glyphs to ui/gui/icons/lucide.ttf")
-        .dependOn(&lucide_glyphs.step);
+    // `zig build icon_glyphs`: add custom and Geist geometric glyphs to the icon font, in place.
+    const icon_glyphs = b.addRunArtifact(tool_exe(b, "icon_glyphs"));
+    icon_glyphs.setCwd(b.path("."));
+    icon_glyphs.addArg("ui/gui/icons/lucide.ttf");
+    icon_glyphs.has_side_effects = true;
+    b.step("icon_glyphs", "Add custom and Geist role glyphs to ui/gui/icons/lucide.ttf")
+        .dependOn(&icon_glyphs.step);
     // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
     // server, which also runs the fake provider (docs/metrics/p0.md).
     const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
@@ -506,24 +506,24 @@ pub fn build(b: *std.Build) void {
         "bench_lua_parse",
         "Run the Lua parse bench (REPS and FILE... after --)",
     ).dependOn(&parse_bench_run.step);
-    // The worker list bench: the read behind subagents/list on a project.db of many runs.
-    const worker_list_bench = b.addExecutable(.{
-        .name = "worker-list-bench",
+    // The subagent list bench: the read behind subagents/list on a project.db of many runs.
+    const subagent_list_bench = b.addExecutable(.{
+        .name = "subagent-list-bench",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/worker_list_bench.zig"),
+            .root_source_file = b.path("tools/subagent_list_bench.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "ymir_server", .module = server }},
         }),
     });
-    const worker_list_bench_run = b.addRunArtifact(worker_list_bench);
-    worker_list_bench_run.addPassthruArgs();
-    worker_list_bench_run.setCwd(b.path("."));
-    worker_list_bench_run.has_side_effects = true;
+    const subagent_list_bench_run = b.addRunArtifact(subagent_list_bench);
+    subagent_list_bench_run.addPassthruArgs();
+    subagent_list_bench_run.setCwd(b.path("."));
+    subagent_list_bench_run.has_side_effects = true;
     b.step(
-        "bench_worker_list",
-        "Time the worker list read (RUNS, LIVE and REPS after --)",
-    ).dependOn(&worker_list_bench_run.step);
+        "bench_subagent_list",
+        "Time the subagent list read (RUNS, LIVE and REPS after --)",
+    ).dependOn(&subagent_list_bench_run.step);
 
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
@@ -1953,7 +1953,7 @@ const TOOL_ROOTS = [_][]const u8{
     "codemode_bench",
     "hostlink_probe",
     "backend_conformance",
-    "lucide_glyphs",
+    "icon_glyphs",
     "diff_lint",
     "repo_lint",
     "verify_table",

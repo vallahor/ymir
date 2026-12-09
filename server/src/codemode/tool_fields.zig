@@ -1,7 +1,7 @@
 //! The field check of a strict catalog tool: its schema lists every field it takes. Before the
 //! call, a field one typo from a schema field is taken as that field, a missing required field
 //! fails the call, and an unknown field is dropped from the call with a note that names the
-//! fields (an error for plan). The coordination tools (worker, msg, plan, claim) also get their
+//! fields (an error for plan). The coordination tools (subagent, msg, plan, claim) also get their
 //! likely intent fixed first: an alias moved to its field, a default set, a mistake named. The
 //! fixes go into the script's table, so it shows what the call took.
 const std = @import("std");
@@ -547,13 +547,13 @@ fn intent(
                 if (is_str(ev, f, "action", "progress")) {
                     try problems.append(
                         arena,
-                        "progress goes to your supervisor: " ++
-                            "tools.msg{action=\"progress\", to=\"supervisor\", text=\"...\"}",
+                        "progress goes to your orchestrator: " ++
+                            "tools.msg{action=\"progress\", to=\"orchestrator\", text=\"...\"}",
                     );
                 } else if (is_str(ev, f, "action", "send") or is_str(ev, f, "action", "call")) {
                     try problems.append(
                         arena,
-                        "to is required: \"supervisor\", parent().id, a worker id or name, " ++
+                        "to is required: \"orchestrator\", parent().id, a subagent id or name, " ++
                             "\"*\" (your tree) or an array of ids",
                     );
                 }

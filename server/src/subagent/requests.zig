@@ -22,7 +22,7 @@ const Db = db_module.Db;
 
 /// The reserved host endpoint, not a model mail address.
 pub const HOST = "host";
-/// The bell name of the host's worker scheduler, which serves the request rows. The app reads
+/// The bell name of the host's subagent scheduler, which serves the request rows. The app reads
 /// its bell row: a running run whose scheduler has no live bell row shows as stopped.
 pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
@@ -275,7 +275,11 @@ fn dispatch(
         return try handler(current.context, arena, mail, parsed);
     }
     if (parsed.kind != .housekeep) return try handle(scheduler, arena, mail.sender, parsed);
-    const current = housekeeper orelse return .{ .ok = false, .@"error" = "the delete could not look at the runs (the workers' database does not open)" };
+    const current = housekeeper orelse return .{
+        .ok = false,
+        .@"error" = "the delete could not look at the runs " ++
+            "(the subagents' database does not open)",
+    };
     const args = parsed.housekeep orelse return .{ .ok = false, .@"error" = "bad request" };
     return current.begin(current.context, arena, mail, args);
 }
@@ -347,7 +351,7 @@ fn handle_cleanup(
         .{row.body},
     );
     const index = scheduler.actor.find(row.run) orelse return arena.print(
-        "no worker \"{s}\"",
+        "no subagent \"{s}\"",
         .{row.run},
     );
     cleanup.may_decide(
@@ -595,7 +599,7 @@ fn handle(
                 .ok = false,
                 .@"error" = "bad limit request",
             };
-            // Only a main session: a worker must not undo the raise the user allowed its tree.
+            // Only a main session: a subagent must not undo the raise the user allowed its tree.
             if (!std.mem.startsWith(u8, sender, actor_module.SESSION_PREFIX)) return .{
                 .ok = false,
                 .@"error" = "only the main session sets its tree's limit",
@@ -611,7 +615,7 @@ fn handle(
                     else => |e| return e,
                 };
             db_module.event_add(scheduler.db, now, "", .limit, root) catch |err|
-                std.log.warn("workers: the limit event of {s} was not written: {t}", .{
+                std.log.warn("subagents: the limit event of {s} was not written: {t}", .{
                     root,
                     err,
                 });
@@ -662,7 +666,7 @@ const NoRunners = struct {
     fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
 };
 
-test "workers requests: a reply row with an unknown member still reads" {
+test "subagents requests: a reply row with an unknown member still reads" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const reply = try parse_reply(
@@ -684,7 +688,7 @@ fn live_row(db: Db, id: []const u8, state: run_module.State) !void {
     try db_module.run_put(db, testing.allocator, &run, "", null);
 }
 
-test "workers requests: a cancel or a resume of a live row that no entry holds adopts it first" {
+test "subagents requests: a cancel or a resume of a live row that no entry holds adopts it first" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -720,7 +724,7 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_s").?).state);
 }
 
-test "workers requests: a later session resumes an ended plain run of an earlier session" {
+test "subagents requests: a later session resumes an ended plain run of an earlier session" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -757,8 +761,8 @@ test "workers requests: a later session resumes an ended plain run of an earlier
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_old").?).state);
 }
 
-// reference: src/worker_host/set_model_test.odin:90
-test "worker model change: scheduler rejects another session and keeps the run" {
+// reference: src/subagent_host/set_model_test.odin:90
+test "subagent model change: scheduler rejects another session and keeps the run" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -775,15 +779,15 @@ test "worker model change: scheduler rejects another session and keeps the run" 
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
     defer scheduler.deinit();
-    const worker: Run = .{
+    const subagent: Run = .{
         .id = "yw_1",
         .parent = "sup:s_1",
         .state = .running,
         .model = "fake/old",
     };
     try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
-    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try worker.clone(gpa) });
-    try db_module.run_put(t.db, gpa, &worker, "s_1", "keep this answer");
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try subagent.clone(gpa) });
+    try db_module.run_put(t.db, gpa, &subagent, "s_1", "keep this answer");
     const pick =
         "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"fake/new\",\"thinking\":\"high\"}";
     const refused = (try dispatch(&scheduler, arena, .{
@@ -803,7 +807,7 @@ test "worker model change: scheduler rejects another session and keeps the run" 
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("fake/new", rows[0].model);
     try testing.expectEqual(.high, rows[0].thinking);
-    try testing.expectEqual(.worker_start, rows[0].thinking_from);
+    try testing.expectEqual(.start_subagent, rows[0].thinking_from);
     try testing.expectEqual(.running, rows[0].state);
     try testing.expectEqualStrings("sup:s_1", rows[0].parent);
     try testing.expectEqualStrings("keep this answer", (try db_module.run_answer(
@@ -813,7 +817,7 @@ test "worker model change: scheduler rejects another session and keeps the run" 
     )).?);
 }
 
-test "worker start: a rename request renames the run of its parent only" {
+test "subagent start: a rename request renames the run of its parent only" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -830,15 +834,15 @@ test "worker start: a rename request renames the run of its parent only" {
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
     defer scheduler.deinit();
-    const worker: Run = .{
+    const subagent: Run = .{
         .id = "yw_1",
         .parent = "sup:s_1",
-        .name = "Unnamed worker",
+        .name = "Unnamed subagent",
         .state = .running,
     };
     try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
-    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try worker.clone(gpa) });
-    try db_module.run_put(t.db, gpa, &worker, "s_1", null);
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try subagent.clone(gpa) });
+    try db_module.run_put(t.db, gpa, &subagent, "s_1", null);
     const rename = "{\"kind\":\"rename\",\"id\":\"yw_1\",\"name\":\"fix parser\"}";
     const refused = (try dispatch(&scheduler, arena, .{
         .event_kind = .call,
@@ -847,10 +851,10 @@ test "worker start: a rename request renames the run of its parent only" {
     }, null)) orelse return error.NoReply;
     try testing.expect(!refused.ok);
     try testing.expectEqualStrings(
-        "only the parent or a supervisor of the worker can rename it",
+        "only the parent or a orchestrator of the subagent can rename it",
         refused.@"error",
     );
-    try testing.expectEqualStrings("Unnamed worker", scheduler.actor.get(0).name);
+    try testing.expectEqualStrings("Unnamed subagent", scheduler.actor.get(0).name);
     const accepted = (try dispatch(&scheduler, arena, .{
         .event_kind = .call,
         .sender = "sup:s_1",
@@ -864,7 +868,7 @@ test "worker start: a rename request renames the run of its parent only" {
     try testing.expectEqual(.running, rows[0].state);
 }
 
-test "workers requests: a start request survives until served and gets a reply row" {
+test "subagents requests: a start request survives until served and gets a reply row" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -910,7 +914,7 @@ test "workers requests: a start request survives until served and gets a reply r
     try testing.expect(std.mem.find(u8, unknown.text, "no such run") != null);
 }
 
-test "workers requests: limit sets tree slots, unblocks queued runs and refuses workers" {
+test "subagents requests: limit sets tree slots, unblocks queued runs and refuses subagents" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -942,7 +946,7 @@ test "workers requests: limit sets tree slots, unblocks queued runs and refuses 
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_1").?).state);
     try testing.expectEqual(run_module.State.queued, s.actor.get(s.actor.find("yw_2").?).state);
 
-    // A worker sender is refused by the scheduler.
+    // A subagent sender is refused by the scheduler.
     const denied = try send(t.db, gpa, "yw_1", .{
         .kind = .limit,
         .limit = .{ .max = 2, .plan = 0 },
@@ -969,8 +973,8 @@ test "workers requests: limit sets tree slots, unblocks queued runs and refuses 
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_2").?).state);
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers requests: purge counts by default, removes with dry=false and refuses workers" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents requests: purge counts by default, removes with dry=false and refuses subagents" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -1006,7 +1010,7 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 0 would keep " ++
         "only their cleanup data (run row, mail, run folder).\nrows: run 1.\n" ++
         "run folders: 0 would go, 0 server files (0 bytes) would go; other files stay.\n" ++
-        "worker{action=\"purge\", dry=false} removes them.", dry.housekeep.?.text);
+        "subagent{action=\"purge\", dry=false} removes them.", dry.housekeep.?.text);
     try testing.expectEqual(1, try run_rows(t.db, "yw_old"));
 
     const removed = try send(t.db, gpa, "sup:s1", .{ .kind = .purge, .dry = false }, 3);
@@ -1021,7 +1025,7 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     try testing.expectEqual(0, try run_rows(t.db, "yw_old"));
 }
 
-test "worker model change: refuses credential slot label as provider" {
+test "subagent model change: refuses credential slot label as provider" {
     const gpa = testing.allocator;
     const io = testing.io;
     var t = try db_module.TestDb.init();
@@ -1055,15 +1059,15 @@ test "worker model change: refuses credential slot label as provider" {
         .state_root = root,
     });
     defer scheduler.deinit();
-    const worker: Run = .{
+    const subagent: Run = .{
         .id = "yw_1",
         .parent = "sup:s_1",
         .state = .running,
         .model = "claude-subscription/claude-opus-5-5",
     };
     try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
-    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try worker.clone(gpa) });
-    try db_module.run_put(t.db, gpa, &worker, "s_1", null);
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try subagent.clone(gpa) });
+    try db_module.run_put(t.db, gpa, &subagent, "s_1", null);
 
     const pick =
         "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"claude1/claude-opus-5-5\"," ++
@@ -1085,7 +1089,7 @@ test "worker model change: refuses credential slot label as provider" {
     );
 }
 
-test "workers requests: pause sleeps a parent with its WIP and keeps 2 live children" {
+test "subagents requests: pause sleeps a parent with its WIP and keeps 2 live children" {
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();

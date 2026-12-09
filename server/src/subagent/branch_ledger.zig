@@ -1,4 +1,4 @@
-//! Durable branch ledger in project.db: tracks every worker branch that ends ahead of base,
+//! Durable branch ledger in project.db: tracks every subagent branch that ends ahead of base,
 //! its disposition, optional review verdict, and the git bundle written before any branch
 //! deletion.
 
@@ -296,7 +296,7 @@ pub fn mark_merged(db: Db, io: Io, run_id: []const u8, now_ms: i64) Error!bool {
         if (old_bundle) |path| {
             delete_file_quiet(io, path);
             _ = created_paths.mark_removed(db, run_id, .bundle, path, now_ms) catch |err| {
-                std.log.warn("workers: created_paths bundle removal for {s} failed: {t}", .{
+                std.log.warn("subagents: created_paths bundle removal for {s} failed: {t}", .{
                     run_id,
                     err,
                 });
@@ -495,7 +495,7 @@ fn stat_bundle_size(io: Io, path: []const u8) BundleStat {
         return switch (err) {
             error.FileNotFound => .{ .size = 0, .missing = true },
             else => {
-                std.log.warn("workers: could not stat bundle {s}: {t}", .{ path, err });
+                std.log.warn("subagents: could not stat bundle {s}: {t}", .{ path, err });
                 return .{ .size = 0, .missing = false };
             },
         };
@@ -624,14 +624,14 @@ pub fn prune_one(
     var expected_buf: [BUNDLE_PATH_MAX]u8 = undefined;
     const expected = bundle_path_for(&expected_buf, project_root, item.run) orelse {
         std.log.warn(
-            "workers: refusing bundle prune for run {s}: invalid bundle path",
+            "subagents: refusing bundle prune for run {s}: invalid bundle path",
             .{item.run},
         );
         return false;
     };
     if (!std.mem.eql(u8, item.bundle, expected)) {
         std.log.warn(
-            "workers: refusing bundle prune for run {s}: path {s} does not match expected {s}",
+            "subagents: refusing bundle prune for run {s}: path {s} does not match expected {s}",
             .{ item.run, item.bundle, expected },
         );
         return false;
@@ -639,7 +639,7 @@ pub fn prune_one(
     try ensure(db);
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch |err| {
-        std.log.warn("workers: branch bundle prune rollback failed: {t}", .{err});
+        std.log.warn("subagents: branch bundle prune rollback failed: {t}", .{err});
     };
     {
         var upd = try db.prepare(
@@ -672,7 +672,7 @@ pub fn prune_one(
     errdefer comptime unreachable;
     if (!item.missing) delete_file_quiet(io, item.bundle);
     _ = created_paths.mark_removed(db, item.run, .bundle, item.bundle, now_ms) catch |err| {
-        std.log.warn("workers: created_paths bundle removal for {s} failed: {t}", .{
+        std.log.warn("subagents: created_paths bundle removal for {s} failed: {t}", .{
             item.run,
             err,
         });
@@ -748,7 +748,7 @@ pub fn delete_file_quiet(io: Io, path: []const u8) void {
     if (path.len == 0) return;
     Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
         error.FileNotFound => {},
-        else => std.log.warn("workers: could not delete bundle {s}: {t}", .{ path, err }),
+        else => std.log.warn("subagents: could not delete bundle {s}: {t}", .{ path, err }),
     };
 }
 

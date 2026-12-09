@@ -298,6 +298,8 @@ pub const Line = struct {
     piece_end: u32 = 0,
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
+    /// A pixel-mode user bubble's `cite_chip` row replacing the first `> ...` blockquote.
+    cite: bool = false,
     heading_level: u8 = 0,
     section: Section = .calls,
     fence_icon: ymui.command.FileIcon = .default,
@@ -604,8 +606,8 @@ pub const View = struct {
     /// Bounded cache of ANSI-parsed, tab-expanded tool outputs (`app_tools.odin:45`).
     tool_outs: tool_row.ToolOuts = .{},
     tool_outs_reset: bool = false,
-    /// Worker index requested by clicking a tool header's worker link (`tool_worker_link`).
-    open_worker_index: ?u32 = null,
+    /// Subagent index requested by clicking a tool header's subagent link (`tool_subagent_link`).
+    open_subagent_index: ?u32 = null,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
     /// The user mark's width of the cached lines: a user line wraps to the width less it.
@@ -1110,10 +1112,10 @@ pub const View = struct {
         return request;
     }
 
-    /// Consumes the worker tab index requested by clicking a tool row's worker link.
-    pub fn take_open_worker(view: *View) ?u32 {
-        const index = view.open_worker_index orelse return null;
-        view.open_worker_index = null;
+    /// Consumes the subagent tab index requested by clicking a tool row's subagent link.
+    pub fn take_open_subagent(view: *View) ?u32 {
+        const index = view.open_subagent_index orelse return null;
+        view.open_subagent_index = null;
         return index;
     }
 
@@ -1316,7 +1318,7 @@ pub const View = struct {
         view.unseen_since_s = 0;
         view.unseen_reveal = false;
         view.loaded_seen_checked = false;
-        view.open_worker_index = null;
+        view.open_subagent_index = null;
         view.retry_row = null;
         view.working_since_ms = null;
         view.working_turn_hash = 0;
@@ -2775,6 +2777,19 @@ pub const View = struct {
             // Cache the width of the wrapped message, not just its visible suffix.
             for (view.cached.items[start..]) |line| {
                 if (line.kind != .user) continue;
+                if (line.cite) {
+                    const quote_slice = row.body[line.start..][0..line.len];
+                    var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+                    const chip_label = mention_file.Tokens.cite_label(
+                        quote_slice,
+                        false,
+                        &label_buf,
+                    );
+                    const advance = measure_width(layout.measure, chip_label) +
+                        measure_width(layout.measure, "    ");
+                    entry.bubble_text_width = @max(entry.bubble_text_width, advance);
+                    continue;
+                }
                 const piece = piece_of(part_of(line, row), line);
                 const advance = bubble_width(layout, piece, &chips);
                 entry.bubble_text_width = @max(entry.bubble_text_width, advance);
@@ -2969,7 +2984,7 @@ pub const View = struct {
             },
             .mail,
             .reference,
-            .worker,
+            .subagent,
             => _ = try view.add(gpa, .{
                 .row = row.index,
                 .kind = .note,
@@ -3243,7 +3258,7 @@ pub const View = struct {
         hasher.update(std.mem.asBytes(&timeline.rows.len));
         hasher.update(std.mem.asBytes(&view.wrap_width));
         hasher.update(std.mem.asBytes(&ctx.metrics.line));
-        hasher.update(&.{ @intFromBool(images.folded), @intFromBool(images.worker) });
+        hasher.update(&.{ @intFromBool(images.folded), @intFromBool(images.subagent) });
         const inputs = hasher.final();
         if (inputs == view.user_images_key) return;
         view.user_images_key = inputs;
@@ -3503,11 +3518,26 @@ pub const View = struct {
             try .of(arena.allocator(), row.body, row.mention_original_bytes)
         else
             .{};
-        var lines: markdown.Lines = .init(if (user) chips.prose() else row.body, !user);
+        const prose = if (user) chips.prose() else row.body;
+        const sent_quote = if (user and layout.pixel_scale > 0) quote_find(prose) else null;
+        if (sent_quote) |q| {
+            try view.cached.append(gpa, .{
+                .row = row.index,
+                .kind = .user,
+                .start = @intCast(q.lo),
+                .len = @intCast(q.hi - q.lo),
+                .piece_end = @intCast(q.hi - q.lo),
+                .cite = true,
+            });
+        }
+        var lines: markdown.Lines = .init(prose, !user);
         var block_index: u8 = 0;
         var diagnostic: ?Line = null;
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
+            if (sent_quote) |q| {
+                if (line.start >= q.lo and line.start < q.hi) continue;
+            }
             const part = lines.bytes(line);
             var base: Line = .{
                 .row = row.index,
@@ -4674,9 +4704,9 @@ pub const SubagentRef = struct {
     task: []const u8 = "",
 };
 
-fn find_worker(workers: []const SubagentRef, run_id: []const u8) ?SubagentRef {
+fn find_subagent(subagents: []const SubagentRef, run_id: []const u8) ?SubagentRef {
     if (run_id.len == 0) return null;
-    for (workers) |w| {
+    for (subagents) |w| {
         if (std.mem.eql(u8, w.run_id, run_id)) return w;
     }
     return null;
@@ -4716,8 +4746,8 @@ pub const DrawOptions = struct {
     has_dialog: bool = false,
     /// Default output wrap setting (`out_wraps`).
     wrap_lines: bool = false,
-    /// Optional worker lookup for delegate refs and tool header worker links.
-    workers: []const SubagentRef = &.{},
+    /// Optional subagent lookup for delegate refs and tool header subagent links.
+    subagents: []const SubagentRef = &.{},
     /// The user turned the minimap rail off (Settings, Outline).
     rail_hidden: bool = false,
     /// A fixed time zone offset for the notice times; null: the local offset.
@@ -4729,9 +4759,9 @@ pub const DrawOptions = struct {
     images: ?*ImagePipeline = null,
     /// Settings > Show images in the chat is off: an image shows only once the user shows it.
     images_folded: bool = false,
-    /// The view is a worker's: its images keep their own shown state.
-    worker_view: bool = false,
-    /// The session runs. A worker run read from its run folder has no runner, so its
+    /// The view is a subagent's: its images keep their own shown state.
+    subagent_view: bool = false,
+    /// The session runs. A subagent run read from its run folder has no runner, so its
     /// timeline names no running turn: its last turn runs while this is set.
     live: bool = false,
 };
@@ -4740,14 +4770,14 @@ pub const DrawOptions = struct {
 const UserImages = struct {
     pipeline: *ImagePipeline,
     folded: bool,
-    worker: bool,
+    subagent: bool,
 
     fn of(options: DrawOptions) ?UserImages {
         const pipeline = options.images orelse return null;
         return .{
             .pipeline = pipeline,
             .folded = options.images_folded,
-            .worker = options.worker_view,
+            .subagent = options.subagent_view,
         };
     }
 };
@@ -4765,7 +4795,7 @@ fn user_images(
 ) Error!f32 {
     const pipeline = images.pipeline;
     if (!pipeline.any_shown(images.folded)) return 0;
-    const scope = ImagePipeline.scope_of(row.index, images.worker);
+    const scope = ImagePipeline.scope_of(row.index, images.subagent);
     const ts_ms: i64 = if (row.at_s) |sec| sec * 1000 else 0;
     var src_bytes: [Images.COUNT_MAX][CHIP_SRC_BYTES_MAX]u8 = undefined;
     var srcs: [Images.COUNT_MAX][]const u8 = undefined;
@@ -5278,7 +5308,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             target_row = anc.row;
         } else if (view.rail_go) |r_row| {
             target_row = @min(r_row, rows_now - 1);
-        } else if (view.unseen_reveal and !view.follow_requested and !view.restore_top and
+        } else if (view.unseen_reveal and !view.restore_top and
             view.unseen_at != null and view.unseen_at.? > 0)
         {
             target_row = @min(@as(u32, @intCast(view.unseen_at.? - 1)), rows_now - 1);
@@ -5413,7 +5443,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else null;
     const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
         if (!vbar_changed) view.unseen_reveal = false;
-        if (view.follow_requested or view.restore_top) break :blk null;
+        if (view.restore_top) break :blk null;
         if (view.unseen_at) |unseen_idx| {
             const u_row = unseen_idx - 1;
             if (u_row < view.line_starts.items.len) {
@@ -5424,7 +5454,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         break :blk null;
     } else null;
-    // A loading worker can draw an empty frame before its snapshot arrives.
+    // A loading subagent can draw an empty frame before its snapshot arrives.
     const kept_top: ?u32 = if (view.restore_top and rows_now != 0)
         view.resolve_restore_top(timeline, count)
     else
@@ -5605,7 +5635,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             bookmark.state.offset = @min(bookmark.state.offset, last_first);
             try bookmark.restore(ctx, window.id);
         }
-        if (index >= count and (used < height or (following and window.first == last_first))) {
+        if (index >= count and (used <= height or (following and window.first == last_first))) {
             var prev_relayed = false;
             var prev_delta: i64 = 0;
             while (window.first > 0 and used < height) {
@@ -5643,7 +5673,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 );
                 try bookmark.restore(ctx, window.id);
             }
-            if (used > height) pin = height - used;
+            // A truncated top user bubble draws its 1px border outside band(window.first).
+            const leading_edge: f32 = if (window.first < message_count) edge: {
+                const top_line = view.line_at(window.first);
+                if (top_line.kind == .user and !top_line.first) break :edge bubble_edge(ctx, false);
+                break :edge 0;
+            } else 0;
+            if (used + leading_edge > height) pin = height - (used + leading_edge);
         }
     }
     const final_needs_vbar = !cells and last_first > 0;
@@ -7491,7 +7527,7 @@ fn note_label(kind: wire.ItemKind) []const u8 {
     return switch (kind) {
         .reasoning => "Thinking",
         .reference => "Reference",
-        .worker => "Subagent",
+        .subagent => "Subagent",
         else => "",
     };
 }
@@ -7776,55 +7812,57 @@ fn bubble(
         row.body,
         row.mention_original_bytes,
     );
-    const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(chips.prose()) else null;
-    if (sent_quote) |q| {
-        const quote_slice = row.body[q.lo..q.hi];
-        var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
-        const chip_label = mention_file.Tokens.cite_label(quote_slice, false, &label_buf);
-        const src_row = find_cite_source(view, quote_slice);
-        const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
-        view.selection.add_skip(chip_id);
-        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
-        {
-            var tree = elements.open(ctx);
-            defer tree.close();
-            try tree.lower(ctx, div().with_id(chip_id).hit(hit).tag("cite_chip").semantic(.button)
-                .bg(if (hit.hovered) .hover else .surface).border(.thin).rounded(.round).px(.sm)
-                .items_center().h(.{ .fixed = body })
-                .child(elements.text(chip_label).text_role(.small).text_color(.accent)
-                .whitespace_nowrap()));
-        }
-        var tip_buf: [512]u8 = undefined;
-        var tw: std.Io.Writer = .fixed(&tip_buf);
-        var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
-        var shown: usize = 0;
-        while (qlines.next()) |ql| {
-            if (shown >= 6) {
-                tw.writeAll("\n…") catch break;
-                break;
-            }
-            if (shown > 0) tw.writeByte('\n') catch break;
-            var stripped = ql;
-            if (std.mem.startsWith(u8, stripped, ">")) stripped = stripped[1..];
-            if (std.mem.startsWith(u8, stripped, " ")) stripped = stripped[1..];
-            tw.writeAll(stripped) catch break;
-            shown += 1;
-        }
-        if (src_row != null) {
-            tw.writeAll("\n\nClick to go to source") catch {};
-        }
-        try ymui.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
-        if (hit.fired()) {
-            if (src_row) |target_row| {
-                view.point(target_row);
-                ctx.refresh(@src());
-            }
-        }
-    }
     for (lines, 0..) |line, at| {
-        if (sent_quote) |q| {
-            const line_start: usize = line.start;
-            if (line_start >= q.lo and line_start < q.hi) continue;
+        if (line.cite) {
+            const quote_slice = row.body[line.start..][0..line.len];
+            var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+            const chip_label = mention_file.Tokens.cite_label(quote_slice, false, &label_buf);
+            const src_row = find_cite_source(view, quote_slice);
+            const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
+            view.selection.add_skip(chip_id);
+            const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(
+                    ctx,
+                    div().with_id(chip_id).hit(hit).tag("cite_chip").semantic(.button)
+                        .bg(if (hit.hovered) .hover else .surface)
+                        .border(.thin).rounded(.round).px(.sm)
+                        .items_center().h(.{ .fixed = body })
+                        .child(elements.text(chip_label).text_role(.small).text_color(.accent)
+                        .whitespace_nowrap()),
+                );
+            }
+            var tip_buf: [512]u8 = undefined;
+            var tw: std.Io.Writer = .fixed(&tip_buf);
+            var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
+            var shown: usize = 0;
+            while (qlines.next()) |ql| {
+                if (shown >= 6) {
+                    tw.writeAll("\n…") catch break;
+                    break;
+                }
+                if (shown > 0) tw.writeByte('\n') catch break;
+                var stripped = ql;
+                if (std.mem.startsWith(u8, stripped, ">")) stripped = stripped[1..];
+                if (std.mem.startsWith(u8, stripped, " ")) stripped = stripped[1..];
+                tw.writeAll(stripped) catch break;
+                shown += 1;
+            }
+            if (src_row != null) {
+                tw.writeAll("\n\nClick to go to source") catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            }
+            try ymui.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
+            if (hit.fired()) {
+                if (src_row) |target_row| {
+                    view.point(target_row);
+                    ctx.refresh(@src());
+                }
+            }
+            continue;
         }
         const line_text = piece_of(part_of(line, row), line);
         const box = try ctx.make_id(@src(), .{ .number = at });
@@ -8196,7 +8234,7 @@ fn bubble_text_images(
             .context => |record| {
                 const advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label);
                 const look: Images.ChipLook = switch (record.kind) {
-                    .quote, .worker => .{
+                    .quote, .subagent => .{
                         .pitch = ctx.metrics.chat.body_line,
                         .advance = advance,
                         .ink = .strong,
@@ -8695,8 +8733,8 @@ fn draw_line(
         },
         .auto_notice => {
             var wrefs: [64]timeline_layout.SubagentRef = undefined;
-            const wn = @min(draw_options.workers.len, wrefs.len);
-            for (draw_options.workers[0..wn], 0..) |w, wi| {
+            const wn = @min(draw_options.subagents.len, wrefs.len);
+            for (draw_options.subagents[0..wn], 0..) |w, wi| {
                 const lbl = if (w.agent.len > 0) w.agent else w.run_id;
                 wrefs[wi] = .{ .id = w.run_id, .label = lbl };
             }
@@ -8708,8 +8746,8 @@ fn draw_line(
                 .message => .message_square,
                 .claim => .lock,
                 .wake => .alarm_clock,
-                .worker_end => .circle_check,
-                .worker_failed => .circle_x,
+                .subagent_end => .circle_check,
+                .subagent_failed => .circle_x,
             };
             const notice_icon = icon_text(icon).icon_size(.small).text_color(.faint_text);
             // reference: src/gui/app_notices.odin:51-53 and 61 (the time at the end; the header
@@ -8785,8 +8823,8 @@ fn draw_line(
             },
             .mail => {
                 var wrefs: [64]timeline_layout.SubagentRef = undefined;
-                const wn = @min(draw_options.workers.len, wrefs.len);
-                for (draw_options.workers[0..wn], 0..) |w, wi| {
+                const wn = @min(draw_options.subagents.len, wrefs.len);
+                for (draw_options.subagents[0..wn], 0..) |w, wi| {
                     const lbl = if (w.agent.len > 0) w.agent else w.run_id;
                     wrefs[wi] = .{ .id = w.run_id, .label = lbl };
                 }
@@ -8916,19 +8954,19 @@ fn draw_line(
                 else
                     first_line(row.subject);
                 var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
-                var worker_buf: [LINE_BYTES_MAX]u8 = undefined;
+                var subagent_buf: [LINE_BYTES_MAX]u8 = undefined;
                 const subject = if (verb == .ask_user)
                     ask.plain_slice(raw_subject, &plain_buf)
                 else if (tool_row.is_delegate_ref(row.title)) blk: {
-                    if (find_worker(draw_options.workers, raw_subject)) |match| {
-                        break :blk tool_row.worker_name(match.agent, match.task, &worker_buf);
+                    if (find_subagent(draw_options.subagents, raw_subject)) |match| {
+                        break :blk tool_row.subagent_name(match.agent, match.task, &subagent_buf);
                     }
                     break :blk raw_subject;
                 } else raw_subject;
-                // Worker link in tool header (app_tools.odin:445-451, 576-597).
-                const link_who = tool_row.worker_link_name(row.title, row.tool_run, subject);
+                // Subagent link in tool header (app_tools.odin:445-451, 576-597).
+                const link_who = tool_row.subagent_link_name(row.title, row.tool_run, subject);
                 const link_match: ?SubagentRef = if (link_who.len > 0)
-                    find_worker(draw_options.workers, row.tool_run)
+                    find_subagent(draw_options.subagents, row.tool_run)
                 else
                     null;
                 var ans_buf: [LINE_BYTES_MAX]u8 = undefined;
@@ -9010,7 +9048,7 @@ fn draw_line(
                     else
                         .none;
                     var link_row = div().w(if (grow) .grow else .fit).items_center().px(pad_x)
-                        .child(div().with_id(link_id).tag("tool_worker_link").semantic(.button)
+                        .child(div().with_id(link_id).tag("tool_subagent_link").semantic(.button)
                             .items_center()
                             .child(elements.text(clip(link_who)).text_color(link_color)
                             .whitespace_nowrap()))
@@ -9025,7 +9063,7 @@ fn draw_line(
                     ) catch "Open subagent";
                     try ymui.Tooltip.new(link_id).text(tip).side(.above).show(ctx);
                     if (link_hit.fired()) {
-                        view.open_worker_index = match.index;
+                        view.open_subagent_index = match.index;
                         ctx.refresh(@src());
                     }
                 } else if (subject.len > 0) {
@@ -9580,8 +9618,7 @@ const CALL_LABELS: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "plan", "Plan" },                     .{ "ymir_msg", "Sent to" },
     .{ "msg", "Sent to" },                   .{ "ymir_wait", "Waited for" },
     .{ "wait", "Waited for" },               .{ "ymir_subagent", "Subagent" },
-    .{ "subagent", "Subagent" },             .{ "ymir_worker", "Subagent" },
-    .{ "worker", "Subagent" },               .{ "ymir_claim", "Claimed" },
+    .{ "subagent", "Subagent" },             .{ "ymir_claim", "Claimed" },
     .{ "claim", "Claimed" },                 .{ "ymir_link", "Read link" },
     .{ "read_link", "Read link" },           .{ "check", "Checked" },
     .{ "lsp", "Looked up" },                 .{ "ymir_decisions", "Decisions" },

@@ -1,12 +1,12 @@
 //! The host's process records and the project roots of the schedulers it opened.
 const std = @import("std");
 pub const groups = @import("../process/group_records.zig");
-const WORKER_ROOTS = "worker_roots";
+const SUBAGENT_ROOTS = "subagent_roots";
 
 const ReadRootsError = std.Io.Dir.OpenError || std.Io.Dir.ReadFileAllocError;
 
 /// The roots of the schedulers the last host opened. Null: no crash record.
-pub fn read_worker_roots(
+pub fn read_subagent_roots(
     gpa: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
@@ -18,7 +18,7 @@ pub fn read_worker_roots(
         else => |other| return other,
     };
     defer folder.close(io);
-    return folder.readFileAlloc(io, WORKER_ROOTS, gpa, .limited(limit)) catch |err| switch (err) {
+    return folder.readFileAlloc(io, SUBAGENT_ROOTS, gpa, .limited(limit)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => |other| return other,
     };
@@ -28,7 +28,7 @@ const WriteRootsError = std.Io.Dir.OpenError || std.Io.Dir.CreateFileAtomicError
     std.Io.Writer.Error || std.Io.File.Atomic.ReplaceError;
 
 /// Replace the record in one operation. A crash cannot leave part of a path.
-pub fn write_worker_roots(
+pub fn write_subagent_roots(
     io: std.Io,
     dir: []const u8,
     roots: []const []const u8,
@@ -36,7 +36,7 @@ pub fn write_worker_roots(
     if (dir.len == 0) return;
     var folder = try std.Io.Dir.cwd().openDir(io, dir, .{});
     defer folder.close(io);
-    var atomic = try folder.createFileAtomic(io, WORKER_ROOTS, .{ .replace = true });
+    var atomic = try folder.createFileAtomic(io, SUBAGENT_ROOTS, .{ .replace = true });
     defer atomic.deinit(io);
     var buffer: [4096]u8 = undefined;
     var writer = atomic.file.writer(io, &buffer);
@@ -66,9 +66,9 @@ pub fn finish(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) void {
     if (dir.len == 0) return;
     var folder = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return;
     defer folder.close(io);
-    folder.deleteFile(io, WORKER_ROOTS) catch |err| switch (err) {
+    folder.deleteFile(io, SUBAGENT_ROOTS) catch |err| switch (err) {
         error.FileNotFound => {},
-        else => std.log.warn("host: cannot remove worker roots: {t}", .{err}),
+        else => std.log.warn("host: cannot remove subagent roots: {t}", .{err}),
     };
     groups.sweep(io, dir);
 }

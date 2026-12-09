@@ -1,4 +1,4 @@
-# Real client Manager, worker and Lua callback. The session agent remains a fixture.
+# Real client Manager, subagent and Lua callback. The session agent remains a fixture.
 size 1400 900
 wait "Send a prompt to start"
 key cmd+k

@@ -1,4 +1,4 @@
-//! Debug timings of the worker side, written as `[metric]` lines to the metric file
+//! Debug timings of the subagent side, written as `[metric]` lines to the metric file
 //! (server/src/metric.zig). They prove a shape (what
 //! scales with what), not a speed: speed claims need a ReleaseFast run on a quiet machine.
 
@@ -68,7 +68,7 @@ fn owned(id: []const u8, parent: []const u8) !Run {
 }
 
 // no reference test: git grep -inE 'mail.*(metric|round_trip)' a0301b53d -- '*_test.odin'
-test "workers metrics: mail send and take round trip" {
+test "subagents metrics: mail send and take round trip" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var samples: Samples = .{};
@@ -91,7 +91,7 @@ test "workers metrics: mail send and take round trip" {
 }
 
 // no reference test: git grep -inE 'oracle.*(metric|round_trip)' a0301b53d -- '*_test.odin'
-test "workers metrics: an oracle's take of calls only, with plain mail beside them" {
+test "subagents metrics: an oracle's take of calls only, with plain mail beside them" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     const main = "sup:s1";
@@ -128,7 +128,7 @@ test "workers metrics: an oracle's take of calls only, with plain mail beside th
     );
 }
 
-test "workers metrics: review pair at 100 slots, actor and store parts" {
+test "subagents metrics: review pair at 100 slots, actor and store parts" {
     const SLOTS = 100;
     const config: actor_module.Config = .{ .slots_max = SLOTS + 8, .session_slots_max = SLOTS + 8 };
     var t = try db_module.TestDb.init();
@@ -150,13 +150,13 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
     var pure: Samples = .{};
     const PAIRS = 50;
     for (0..PAIRS) |i| {
-        var worker_buffer: [32]u8 = undefined;
+        var subagent_buffer: [32]u8 = undefined;
         var reviewer_buffer: [32]u8 = undefined;
-        const worker = try std.mem.print(&worker_buffer, "yw_w{d}", .{i});
+        const subagent = try std.mem.print(&subagent_buffer, "yw_w{d}", .{i});
         const reviewer = try std.mem.print(&reviewer_buffer, "yw_r{d}", .{i});
         // The scheduler: actor, run rows, end notices.
         var start = now();
-        const w = try s.start(try owned(worker, "sup:s1"));
+        const w = try s.start(try owned(subagent, "sup:s1"));
         const r = try s.start(try owned(reviewer, "sup:s1"));
         try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "built" } } });
         try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "approve" } } });
@@ -164,7 +164,7 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
         // The actor alone: the same messages with no store.
         start = now();
         effects = .{};
-        try actor.receive(.{ .admit = try owned(worker, "sup:s1") }, 1, &effects);
+        try actor.receive(.{ .admit = try owned(subagent, "sup:s1") }, 1, &effects);
         const aw: u32 = @intCast(actor.entries.items.len - 1);
         effects = .{};
         try actor.receive(.{ .admit = try owned(reviewer, "sup:s1") }, 1, &effects);
@@ -190,7 +190,7 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
 }
 
 // no reference test: git grep -ni "terminal.history" a0301b53d -- 'src/*_test.odin'
-test "workers metrics: terminal history does not slow a start" {
+test "subagents metrics: terminal history does not slow a start" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };

@@ -1,7 +1,7 @@
 //! The policy behind the agent seam: every tool call of the agent meets one check here. A deny
 //! and an ask each write one audit row; the deny's text goes back to the model, the ask opens
-//! the user's card (main session) or goes up the worker's chain (`approval.zig`); with no
-//! chain to ask, a worker's ask is a deny with the rule's reason.
+//! the user's card (main session) or goes up the subagent's chain (`approval.zig`); with no
+//! chain to ask, a subagent's ask is a deny with the rule's reason.
 
 const PolicyGate = @This();
 
@@ -40,7 +40,7 @@ policy: Policy,
 /// The roots and the mode override that `swap_settings` builds a new policy with.
 roots: Roots = .{},
 mode_override: ?layers.Mode = null,
-/// The worker chain's policy text that `swap_settings` keeps; null: none.
+/// The subagent chain's policy text that `swap_settings` keeps; null: none.
 chain: ?[]const u8 = null,
 /// Trusted checks.json files for reviewer declared-check allowlisting; owned by `grant_arena`.
 checks_files: []const []const u8 = &.{},
@@ -48,7 +48,7 @@ session: check_module.Session,
 clock: Clock,
 /// The session database for the audit rows; null: no audit.
 db: ?sqlite.Db = null,
-/// The worker id of the audit rows; empty for the main session.
+/// The subagent id of the audit rows; empty for the main session.
 run: []const u8 = "",
 resolver: check_module.Resolver = .{},
 /// The caller's model and run rows for the coordination actions; the default has none.
@@ -67,7 +67,7 @@ results_clock: u64 = 0,
 guide: section.Guide = .{},
 /// The guide line is on (`YMIR_POLICY_SECTION` is not 0).
 guide_on: bool = true,
-/// A worker's asks go up its chain; null: they are denies.
+/// A subagent's asks go up its chain; null: they are denies.
 asker: ?Asker = null,
 /// The secrets of the home and the grants of the settings in force; null: the resolver's.
 secret_set: ?*secrets_module.Set = null,
@@ -95,7 +95,7 @@ const Results = struct {
 pub const OUT_OF_MEMORY_TEXT =
     "Blocked: the policy check ran out of memory, so the call is refused.";
 
-/// Where a worker's ask goes: its own connection to the project database, for the agent's
+/// Where a subagent's ask goes: its own connection to the project database, for the agent's
 /// thread.
 pub const Asker = struct {
     db: sqlite.Db,
@@ -378,9 +378,9 @@ pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
     next.deinit();
 }
 
-/// The worker chain of a worker that this session starts, by the policy in force
-/// (`layers.worker_chain`).
-pub fn worker_chain(
+/// The subagent chain of a subagent that this session starts, by the policy in force
+/// (`layers.subagent_chain`).
+pub fn subagent_chain(
     gate: *PolicyGate,
     arena: std.mem.Allocator,
     own: []const u8,
@@ -388,10 +388,10 @@ pub fn worker_chain(
 ) layers.ChainError![]const u8 {
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
-    return layers.worker_chain(arena, &gate.policy, own, diagnostics);
+    return layers.subagent_chain(arena, &gate.policy, own, diagnostics);
 }
 
-/// The seam the coordinator gets a start's worker chain from.
+/// The seam the coordinator gets a start's subagent chain from.
 pub fn chain_source(gate: *PolicyGate) layers.ChainSource {
     return .{ .context = gate, .chain_fn = chain_of };
 }
@@ -403,7 +403,7 @@ fn chain_of(
     diagnostics: *layers.ChainDiagnostics,
 ) layers.ChainError![]const u8 {
     const gate: *PolicyGate = @ptrCast(@alignCast(context));
-    return gate.worker_chain(arena, own, diagnostics);
+    return gate.subagent_chain(arena, own, diagnostics);
 }
 
 /// True when a policy layer has rules or does not parse; the floor does not count.
@@ -438,7 +438,7 @@ pub fn prerun(
         list.grants(),
         gate.runs,
         call_id,
-        .{ .guide = &gate.guide, .worker = gate.session != .main, .on = gate.guide_on },
+        .{ .guide = &gate.guide, .subagent = gate.session != .main, .on = gate.guide_on },
     );
     if (gate.db) |db| _ = prerun_module.write_audit(
         db,
@@ -768,7 +768,7 @@ fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.Ga
 /// Who made the call: a refusal of the model's call may get the guide line.
 pub const Caller = enum { model, user };
 
-/// A worker's ask on its way up: the request, its audit row, the question and the wait.
+/// A subagent's ask on its way up: the request, its audit row, the question and the wait.
 const Up = struct {
     body: approval.Body,
     audit_id: i64,
@@ -792,7 +792,7 @@ const Decided = union(enum) {
     up: Up,
 };
 
-/// A worker's ask that went up: its row, or the answer that came at once.
+/// A subagent's ask that went up: its row, or the answer that came at once.
 const Asked = struct {
     up: Up,
     nonce: [approval.NONCE_HEX_BYTES]u8,
@@ -804,7 +804,7 @@ const Asked = struct {
 
 const MISSING_HANDLE_DENY = "Blocked by a hard lock: cannot bind write target to its parent folder";
 
-/// The decision on one call; the texts are valid until the next call. A worker's ask
+/// The decision on one call; the texts are valid until the next call. A subagent's ask
 /// waits for its chain's answer without the gate's lock.
 pub fn decide(
     gate: *PolicyGate,
@@ -952,7 +952,7 @@ pub fn library_read_refusal(
     unreachable;
 }
 
-/// The decision on one call of a batch: a worker's ask is posted, and `ask_settle` waits
+/// The decision on one call of a batch: a subagent's ask is posted, and `ask_settle` waits
 /// for its answer. The pending ask lives in `arena`; the other texts are valid until the
 /// next call.
 pub fn post(
@@ -1117,7 +1117,7 @@ fn decide_locked(
         _ = try gate.write_audit(arena, call, &outcome);
         return .{ .result = .{ .result = .{ .deny = outcome.text } } };
     }
-    if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and
+    if (gate.session == .subagent and gate.asker != null and outcome.decision == .deny and
         outcome.verdict.decision == .ask)
     {
         if (keep_handle and outcome.write_target == null) {
@@ -1308,7 +1308,7 @@ pub fn net_touch(
     return false;
 }
 
-/// Posts the ask for the worker's parent and does not wait; nobody to ask is an answer at
+/// Posts the ask for the subagent's parent and does not wait; nobody to ask is an answer at
 /// once.
 fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!*Asked {
     const asker = gate.asker.?;
@@ -1439,7 +1439,7 @@ fn table_failed(up: Up, err: approval.Error) approval.Reply {
     return .{ .answer = .deny, .by = approval.BY_POLICY, .note = "the approval table failed" };
 }
 
-/// The seam a holder's runner serves its worker approvals through: this gate's policy
+/// The seam a holder's runner serves its subagent approvals through: this gate's policy
 /// and grants answer them.
 pub fn approval_server(gate: *PolicyGate) approval.Server {
     return .{ .context = gate, .serve_fn = serve_held, .card_fn = card_of };
@@ -1541,7 +1541,7 @@ fn write_audit(
     return audit.write(db, row) catch 0;
 }
 
-/// The request of a worker's ask: the call, what it does and its asked actions.
+/// The request of a subagent's ask: the call, what it does and its asked actions.
 fn up_of(
     scratch: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
@@ -1582,7 +1582,7 @@ fn up_of(
     };
 }
 
-/// The model's text of a worker's ask that the chain did not allow: who said no, and the rule.
+/// The model's text of a subagent's ask that the chain did not allow: who said no, and the rule.
 fn up_text(
     arena: std.mem.Allocator,
     up: Up,
@@ -1631,7 +1631,7 @@ pub fn what_of(arena: std.mem.Allocator, args: []const u8) std.mem.Allocator.Err
     return args;
 }
 
-/// The policy of a settings stack: each layer's `policy` text, the worker chain's `chain`
+/// The policy of a settings stack: each layer's `policy` text, the subagent chain's `chain`
 /// (null: none), the mode (`mode_override` first, then the `mode` setting; default auto) and
 /// the role.
 pub fn load_settings(
@@ -1643,7 +1643,7 @@ pub fn load_settings(
     chain: ?[]const u8,
 ) std.mem.Allocator.Error!Policy {
     var texts: [action.TEXT_LAYERS.len]?[]const u8 = @splat(null);
-    comptime std.debug.assert(action.TEXT_LAYERS[4] == .worker_chain);
+    comptime std.debug.assert(action.TEXT_LAYERS[4] == .subagent_chain);
     texts[4] = chain;
     const merged = settings_layers.policy_merge(stack);
     for (merged.slice()) |item| {

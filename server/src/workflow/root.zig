@@ -1,4 +1,4 @@
-//! Durable workflows on the workers actor: journal, replay runtime, and bindings.
+//! Durable workflows on the subagents actor: journal, replay runtime, and bindings.
 
 pub const journal = @import("journal.zig");
 pub const runtime = @import("runtime.zig");

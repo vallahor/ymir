@@ -36,7 +36,7 @@ store: ?*Store = null,
 mutex: Io.Mutex = .init,
 compiled: [QUERIES_MAX]Compiled = undefined,
 compiled_count: u32 = 0,
-idle: [WORKERS_MAX]Worker = undefined,
+idle: [SLOTS_MAX]ParseSlot = undefined,
 idle_count: u32 = 0,
 /// Outline query compiles so far: at most one per grammar.
 compiles: u32 = 0,
@@ -59,7 +59,7 @@ const CAPTURES_MAX: u32 = 64;
 /// finder.
 const QUERIES_MAX: u32 = 64;
 /// Idle parsers the finder keeps for reuse; a parser past them is deleted after its parse.
-const WORKERS_MAX: u32 = 16;
+const SLOTS_MAX: u32 = 16;
 /// Capture roles kept per outline query; a later capture has no role.
 const ROLES_MAX: u32 = 64;
 /// Names one reference walk looks for at most; more names take more walks.
@@ -77,14 +77,14 @@ const Compiled = struct {
 };
 
 /// A parser and a query cursor; one thread uses them at a time.
-const Worker = struct {
+const ParseSlot = struct {
     language: *const ts.Language,
     parser: *ts.Parser,
     cursor: *ts.QueryCursor,
 
-    fn close(worker: Worker) void {
-        ts.ts_query_cursor_delete(worker.cursor);
-        ts.ts_parser_delete(worker.parser);
+    fn close(slot: ParseSlot) void {
+        ts.ts_query_cursor_delete(slot.cursor);
+        ts.ts_parser_delete(slot.parser);
     }
 };
 
@@ -105,7 +105,7 @@ pub fn deinit(tree_finder: *TreeFinder) void {
     for (tree_finder.compiled[0..tree_finder.compiled_count]) |compiled| {
         if (compiled.query) |query| ts.ts_query_delete(query);
     }
-    for (tree_finder.idle[0..tree_finder.idle_count]) |worker| worker.close();
+    for (tree_finder.idle[0..tree_finder.idle_count]) |slot| slot.close();
     tree_finder.* = undefined;
 }
 
@@ -159,31 +159,31 @@ fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
 
 /// An idle parser and cursor, one of the same language first; else new ones. Null: tree-
 /// sitter could not make them or the language does not load.
-fn take(tree_finder: *TreeFinder, language: *const ts.Language) ?Worker {
-    const reused: ?Worker = blk: {
+fn take(tree_finder: *TreeFinder, language: *const ts.Language) ?ParseSlot {
+    const reused: ?ParseSlot = blk: {
         tree_finder.mutex.lockUncancelable(tree_finder.io);
         defer tree_finder.mutex.unlock(tree_finder.io);
         if (tree_finder.idle_count == 0) break :blk null;
         var at: u32 = tree_finder.idle_count - 1;
-        for (tree_finder.idle[0..tree_finder.idle_count], 0..) |worker, index| {
-            if (worker.language == language) {
+        for (tree_finder.idle[0..tree_finder.idle_count], 0..) |slot, index| {
+            if (slot.language == language) {
                 at = @intCast(index);
                 break;
             }
         }
-        const worker = tree_finder.idle[at];
+        const slot = tree_finder.idle[at];
         tree_finder.idle_count -= 1;
         tree_finder.idle[at] = tree_finder.idle[tree_finder.idle_count];
-        break :blk worker;
+        break :blk slot;
     };
-    if (reused) |worker| {
-        if (worker.language == language) return worker;
-        if (ts.ts_parser_set_language(worker.parser, language)) return .{
+    if (reused) |slot| {
+        if (slot.language == language) return slot;
+        if (ts.ts_parser_set_language(slot.parser, language)) return .{
             .language = language,
-            .parser = worker.parser,
-            .cursor = worker.cursor,
+            .parser = slot.parser,
+            .cursor = slot.cursor,
         };
-        worker.close();
+        slot.close();
         return null;
     }
     const parser = ts.ts_parser_new() orelse return null;
@@ -191,19 +191,19 @@ fn take(tree_finder: *TreeFinder, language: *const ts.Language) ?Worker {
         ts.ts_parser_delete(parser);
         return null;
     };
-    const worker: Worker = .{ .language = language, .parser = parser, .cursor = cursor };
+    const slot: ParseSlot = .{ .language = language, .parser = parser, .cursor = cursor };
     if (!ts.ts_parser_set_language(parser, language)) {
-        worker.close();
+        slot.close();
         return null;
     }
-    return worker;
+    return slot;
 }
 
-fn give(tree_finder: *TreeFinder, worker: Worker) void {
+fn give(tree_finder: *TreeFinder, slot: ParseSlot) void {
     tree_finder.mutex.lockUncancelable(tree_finder.io);
     defer tree_finder.mutex.unlock(tree_finder.io);
-    if (tree_finder.idle_count == WORKERS_MAX) return worker.close();
-    tree_finder.idle[tree_finder.idle_count] = worker;
+    if (tree_finder.idle_count == SLOTS_MAX) return slot.close();
+    tree_finder.idle[tree_finder.idle_count] = slot;
     tree_finder.idle_count += 1;
 }
 
@@ -211,14 +211,14 @@ fn give(tree_finder: *TreeFinder, worker: Worker) void {
 fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*Watch) ?Parsed {
     if (data.len > SOURCE_BYTES_MAX) return null;
     const compiled = tree_finder.outline_query(grammar) orelse return null;
-    const worker = tree_finder.take(grammar.language) orelse return null;
-    const tree = parse(worker.parser, data, watch) orelse {
-        ts.ts_parser_reset(worker.parser);
-        tree_finder.give(worker);
+    const slot = tree_finder.take(grammar.language) orelse return null;
+    const tree = parse(slot.parser, data, watch) orelse {
+        ts.ts_parser_reset(slot.parser);
+        tree_finder.give(slot);
         return null;
     };
     return .{
-        .worker = worker,
+        .slot = slot,
         .tree = tree,
         .query = compiled.query.?,
         .roles = compiled.roles[0..compiled.role_count],
@@ -269,7 +269,7 @@ fn value_kinds(name: []const u8) bool {
 
 fn close(tree_finder: *TreeFinder, parsed: Parsed) void {
     ts.ts_tree_delete(parsed.tree);
-    tree_finder.give(parsed.worker);
+    tree_finder.give(parsed.slot);
 }
 
 /// The definitions of `data` with `grammar`, in source order; null: the parse or the query
@@ -560,7 +560,7 @@ fn captured_calls(
     word: ?[]const u8,
 ) Allocator.Error!?[]const finder_module.CallRef {
     if (std.mem.findScalar(Role, parsed.roles, .call) == null) return null;
-    const cursor = parsed.worker.cursor;
+    const cursor = parsed.slot.cursor;
     ts.ts_query_cursor_exec(cursor, parsed.query, ts.ts_tree_root_node(parsed.tree));
     var calls: std.ArrayList(finder_module.CallRef) = .empty;
     var match: ts.QueryMatch = undefined;
@@ -761,9 +761,9 @@ fn read_input(
     return source.ptr + start;
 }
 
-/// One parse: the worker that made it, its tree and the grammar's shared outline query.
+/// One parse: the slot that made it, its tree and the grammar's shared outline query.
 const Parsed = struct {
-    worker: Worker,
+    slot: ParseSlot,
     tree: *ts.Tree,
     query: *const ts.Query,
     /// The role of each capture id; an id past the end has none.
@@ -814,7 +814,7 @@ fn outline(
     metadata: bool,
 ) Allocator.Error!?[]const Item {
     const query = parsed.query;
-    const cursor = parsed.worker.cursor;
+    const cursor = parsed.slot.cursor;
     // The cursor keeps a pointer to the options until the next exec: they live to the end.
     const options: ts.QueryCursorOptions = .{
         .payload = watch,

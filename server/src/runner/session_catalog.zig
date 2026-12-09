@@ -417,12 +417,18 @@ pub const SessionCatalog = struct {
         return .{ .profile = profile, .offer = gate.secret_offer };
     }
 
-    /// No call may be open: the agent is gone.
-    pub fn deinit(session: *SessionCatalog) void {
+    /// Cancels and joins the background tooling census if it is still running.
+    /// Call before freeing any table passed to `set_table`.
+    pub fn stop_tooling_census(session: *SessionCatalog) void {
         if (session.tooling_census) |*future| {
             future.cancel(session.io);
             session.tooling_census = null;
         }
+    }
+
+    /// No call may be open: the agent is gone.
+    pub fn deinit(session: *SessionCatalog) void {
+        session.stop_tooling_census();
         session.gpa.free(session.tooling_root);
         session.harness.context.finder = null;
         session.harness.context.policy_gate = null;

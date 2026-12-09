@@ -60,7 +60,7 @@ pub fn draw(
     sizes: Sizes,
     crumbs: Crumbs,
     panels: *const Panels,
-    workers: *const Tabs,
+    subagents: *const Tabs,
     menu: *crumb_menu.Menu,
     drag: *Drag,
 ) Error!Action {
@@ -69,8 +69,11 @@ pub fn draw(
     const title = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("title").w(.grow)
         .h(.{ .fixed = sizes.title }).items_center()
         .bg(if (ctx.metrics.unit == .pixel) .title_bar else .none));
-    const active = workers.active;
-    const worker_label = if (active) |tab| workers.session_id(workers.index_at(tab)) else "Main";
+    const active = subagents.active;
+    const subagent_label = if (active) |tab|
+        subagents.session_id(subagents.index_at(tab))
+    else
+        "Main";
     const key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .session = crumbs.session,
@@ -78,9 +81,9 @@ pub fn draw(
         .can_pick = crumbs.can_pick,
         .left = panels.shown(.left),
         .right = panels.shown(.right),
-        .workers = workers.count != 0,
-        .worker = worker_label,
-        .worker_active = active != null,
+        .subagents = subagents.count != 0,
+        .subagent = subagent_label,
+        .subagent_active = active != null,
         .menu_kind = @backingInt(menu.kind),
         .session_menu_open = crumbs.session_menu_open,
         .inset = ctx.title_inset,
@@ -115,7 +118,7 @@ pub fn draw(
             try separator(ctx, @src(), sizes);
         }
         const root_color: ColorToken = if (active != null) .muted else .strong;
-        const sess_open = menu.kind == .workers and menu.anchor != .none and
+        const sess_open = menu.kind == .subagents and menu.anchor != .none and
             menu.anchor == menu.session;
         const session = try crumb_part(
             ctx,
@@ -127,30 +130,30 @@ pub fn draw(
             crumbs.can_pick,
             sess_open,
         );
-        if (session.fired() and crumbs.can_pick) menu.toggle(ctx, session.id, workers);
-        var worker_id: ymui.Id = .none;
-        if (workers.count != 0) {
+        if (session.fired() and crumbs.can_pick) menu.toggle(ctx, session.id, subagents);
+        var subagent_id: ymui.Id = .none;
+        if (subagents.count != 0) {
             try separator(ctx, @src(), sizes);
             const color: ColorToken = if (active != null) .strong else .muted;
             const pick = crumbs.can_pick;
-            const work_open = menu.kind == .workers and menu.anchor != .none and
-                menu.anchor == menu.worker;
-            const worker = try crumb_part(
+            const work_open = menu.kind == .subagents and menu.anchor != .none and
+                menu.anchor == menu.subagent;
+            const subagent = try crumb_part(
                 ctx,
                 @src(),
                 sizes,
-                worker_label,
-                .worker,
+                subagent_label,
+                .subagent,
                 color,
                 pick,
                 work_open,
             );
-            worker_id = worker.id;
-            if (worker.fired() and pick) menu.toggle(ctx, worker_id, workers);
+            subagent_id = subagent.id;
+            if (subagent.fired() and pick) menu.toggle(ctx, subagent_id, subagents);
         }
         menu.project = if (crumbs.can_pick_project) project_id else .none;
         menu.session = if (crumbs.can_pick) session.id else .none;
-        menu.worker = worker_id;
+        menu.subagent = subagent_id;
         if (crumbs.session_open) {
             try kit.Gap.put_w(ctx, @src(), sizes.gap);
             const menu_btn = try icon_box_id(
@@ -190,14 +193,14 @@ pub fn draw(
         ctx.window_drag(drag.middle);
     }
     if (menu.anchor != .none) {
-        const valid = menu.anchor == menu.session or menu.anchor == menu.worker or
+        const valid = menu.anchor == menu.session or menu.anchor == menu.subagent or
             menu.anchor == menu.project;
         if (!valid) {
             menu.* = .{};
         } else if (try menu.draw(
             ctx,
             sizes,
-            workers,
+            subagents,
             crumbs.session,
             crumbs.main_note,
             crumbs.parent,
@@ -222,7 +225,7 @@ fn crumb_part(
     src: SourceLocation,
     sizes: Sizes,
     text: []const u8,
-    part: enum { project, session, worker },
+    part: enum { project, session, subagent },
     color: ColorToken,
     selectable: bool,
     open: bool,
@@ -238,7 +241,7 @@ fn crumb_part(
     const tag = switch (part) {
         .project => "crumb_project",
         .session => "crumb_session",
-        .worker => "crumb_worker",
+        .subagent => "crumb_subagent",
     };
     const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag(tag)
         .semantic(.button).w(.{ .fixed = width }).h(.{ .fixed = sizes.chip }).px(.sm)
@@ -253,7 +256,7 @@ fn crumb_part(
         &fit_buf,
     );
     _ = try ymui.label(ctx, src, shown, .{
-        .tag = if (part == .worker) "crumb_owner" else "",
+        .tag = if (part == .subagent) "crumb_owner" else "",
         .color = text_color,
         .wrap = .none,
     });

@@ -1,0 +1,27 @@
+# Actual immediate spawn ids, not inferred names. Explicit reviewer targets the child.
+size 1400 900
+expect-not "Private execution instructions"
+wait "Send a prompt to start"
+click "alpha one"
+wait "Leaf job" 8000
+dump
+# Zig differs from the reference (app_subagents.odin:662, wtabs_adopt opens a tab for each running
+# subagent): a subagent tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
+expect-indent "Build the doorbell" 1 "Child job" 1 1
+expect-indent "Child job" 1 "Leaf job" 1 1
+expect-indent "Child job" 1 "Check job" 1 1
+# Each row's hit target must retain its subagent index after forest reordering.
+click "Leaf job"
+wait "Leaf job"
+click "Child job"
+wait "Child job"
+# Zig differs from the reference (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md):
+# clicking "Child job" already replaced the unpinned "Leaf job" preview tab.
+# The session's subagents fold as one unit, including all nested descendants.
+click "7"
+wait-gone "Leaf job"
+click "7"
+wait "Leaf job"
+quit
