@@ -463,7 +463,8 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
         \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
         \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change a.zig"}},
         \\ {"id":"i_2","kind":"tool_call","status":"running","data":{"tool":"codemode","args":{"code":"edit(a)"},"x-ymir/call_id":"c_1"}},
-        \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","old":"one","new":"two"},
+        \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\  "args":{"path":"a.zig","old":"one","new":"two"},
         \\  "output":"Edited a.zig","parent":"i_2","x-ymir/call_id":"c_1/1"}},
         \\ {"id":"i_4","kind":"agent_message","status":"running","data":{"text":"one two three"}}]}
     ;
