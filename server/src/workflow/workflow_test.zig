@@ -4112,3 +4112,327 @@ test "workflow pluggable verb: preserves refused cause while marking post-effect
     try testing.expectEqual(journal.State.failed, steps[1].state);
     try testing.expectEqual(journal.Cause.failed_after_side_effect, steps[1].cause);
 }
+
+test "workflow decide: two identical questions send distinct calls and answers" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_decide_two_same_1";
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "decide-two-same",
+        \\local a = decide{question="Continue?"}
+        \\local b = decide{question="Continue?"}
+        \\return a .. ":" .. b
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+
+    var call1 = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call1.deinit(gpa);
+    try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
+
+    _ = try subagents_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "session:s1",
+        .recipient = owner,
+        .text = "first",
+        .reply_to = call1.id,
+    }, 10_200);
+    try s.check_mail();
+
+    // Step 2 must send a fresh call mail and suspend for its own reply.
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+    try testing.expectEqual(@as(i64, 2), try count_calls_from(rig.t.db, owner));
+
+    var call2 = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call2.deinit(gpa);
+    try testing.expect(call2.id != call1.id);
+
+    _ = try subagents_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "session:s1",
+        .recipient = owner,
+        .text = "second",
+        .reply_to = call2.id,
+    }, 10_400);
+    try s.check_mail();
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("first:second", s.actor.get(wf_idx).result);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    const id1 = try std.fmt.allocPrint(arena.allocator(), "{d}", .{call1.id});
+    const id2 = try std.fmt.allocPrint(arena.allocator(), "{d}", .{call2.id});
+    try testing.expectEqualStrings(id1, steps[0].child);
+    try testing.expectEqualStrings(id2, steps[1].child);
+}
+
+test "workflow decide: crash before journal_child recovers call via find_call" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const State = struct {
+        send_calls: u32 = 0,
+        find_calls: u32 = 0,
+        lookup_calls: u32 = 0,
+        recovered_id: ?i64 = null,
+        reply_text: ?[]const u8 = null,
+
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn send_decide(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.send_calls += 1;
+            // Simulate a crash after the call mail is sent but before journal_child runs.
+            return error.Failed;
+        }
+        fn find_call(
+            raw: *anyopaque,
+            text: []const u8,
+        ) runtime.CallbackError!?i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.find_calls += 1;
+            if (!std.mem.eql(u8, text, "Continue?")) return null;
+            return self.recovered_id;
+        }
+        fn lookup_reply(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call_id: i64,
+        ) runtime.CallbackError!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.lookup_calls += 1;
+            if (self.recovered_id == null or call_id != self.recovered_id.?) return null;
+            if (self.reply_text) |txt| return try arena.dupe(u8, txt);
+            return null;
+        }
+    };
+
+    const code =
+        \\local ans = decide{ question = "Continue?" }
+        \\return tostring(ans)
+    ;
+
+    // Subcase 1: reply already arrived before replay.
+    {
+        const owner = "yw_decide_recover_replied";
+        var st: State = .{ .recovered_id = 77, .reply_text = "approved" };
+        const cbs: runtime.Callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+            .send_decide = State.send_decide,
+            .find_call = State.find_call,
+            .lookup_reply = State.lookup_reply,
+        };
+        var r1 = try runtime.replay(gpa, .{
+            .db = rig.t.db,
+            .owner = owner,
+            .code = code,
+            .now_ms = 6_000,
+            .callbacks = cbs,
+        });
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), st.send_calls);
+        try testing.expectEqual(@as(u32, 0), st.find_calls);
+        switch (r1) {
+            .failed => {},
+            else => return error.TestUnexpectedResult,
+        }
+
+        var r2 = try runtime.replay(gpa, .{
+            .db = rig.t.db,
+            .owner = owner,
+            .code = code,
+            .now_ms = 6_100,
+            .callbacks = cbs,
+        });
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), st.send_calls);
+        try testing.expectEqual(@as(u32, 1), st.find_calls);
+        try testing.expectEqual(@as(u32, 1), st.lookup_calls);
+        switch (r2) {
+            .done => |out| try testing.expectEqualStrings("approved", out),
+            else => return error.TestUnexpectedResult,
+        }
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+        try testing.expectEqual(@as(usize, 1), steps.len);
+        try testing.expectEqual(journal.State.done, steps[0].state);
+        try testing.expectEqualStrings("77", steps[0].child);
+    }
+
+    // Subcase 2: reply has not yet arrived; replay binds child and suspends cleanly.
+    {
+        const owner = "yw_decide_recover_pending";
+        var st: State = .{ .recovered_id = 88, .reply_text = null };
+        const cbs: runtime.Callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+            .send_decide = State.send_decide,
+            .find_call = State.find_call,
+            .lookup_reply = State.lookup_reply,
+        };
+        var r1 = try runtime.replay(gpa, .{
+            .db = rig.t.db,
+            .owner = owner,
+            .code = code,
+            .now_ms = 7_000,
+            .callbacks = cbs,
+        });
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), st.send_calls);
+        try testing.expectEqual(@as(u32, 0), st.find_calls);
+        switch (r1) {
+            .failed => {},
+            else => return error.TestUnexpectedResult,
+        }
+
+        var r2 = try runtime.replay(gpa, .{
+            .db = rig.t.db,
+            .owner = owner,
+            .code = code,
+            .now_ms = 7_100,
+            .callbacks = cbs,
+        });
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), st.send_calls);
+        try testing.expectEqual(@as(u32, 1), st.find_calls);
+        try testing.expectEqual(@as(u32, 1), st.lookup_calls);
+        switch (r2) {
+            .wait => |w| {
+                try testing.expectEqual(run_module.WaitKind.reply, w.kind);
+                try testing.expectEqualStrings("88", w.arg);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+        try testing.expectEqual(@as(usize, 1), steps.len);
+        try testing.expectEqual(journal.State.running, steps[0].state);
+        try testing.expectEqualStrings("88", steps[0].child);
+    }
+}
+
+test "workflow decide: find_call excludes mail bound to an earlier step" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_decide_excl_1";
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "decide-excl",
+        \\local a = decide{question="Continue?"}
+        \\local b = decide{question="Continue?"}
+        \\if type(b) == "table" and b.cause then return a .. ":" .. b.cause end
+        \\return a .. ":" .. tostring(b)
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    var call1 = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call1.deinit(gpa);
+
+    _ = try subagents_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "session:s1",
+        .recipient = owner,
+        .text = "yes",
+        .reply_to = call1.id,
+    }, 10_200);
+    try s.check_mail();
+
+    // Step 2 sent call2; remove call2 and clear step 2's child so only step 1's mail remains
+    // while step 2 still has side_effect = mail_sent and child = "".
+    var call2 = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call2.deinit(gpa);
+    try testing.expect(call2.id != call1.id);
+
+    {
+        var del = try rig.t.db.prepare("DELETE FROM mail WHERE id = ?1");
+        defer del.finalize();
+        try del.bind_int(1, call2.id);
+        _ = try del.step();
+    }
+    {
+        var upd = try rig.t.db.prepare(
+            "UPDATE workflow_step SET child = '' WHERE run = ?1 AND n = 2",
+        );
+        defer upd.finalize();
+        try upd.bind_text(1, owner);
+        _ = try upd.step();
+    }
+
+    // Trigger replay via the scheduler; Ctx.find_call must exclude call1 and step 2 must fail
+    // with failed_after_side_effect rather than binding step 1's mail ID.
+    s.actor.get(wf_idx).state = .failed;
+    try s.send(.{ .@"resume" = .{ .run = wf_idx, .text = "replay" } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("yes:failed_after_side_effect", s.actor.get(wf_idx).result);
+    try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    const id1 = try std.fmt.allocPrint(arena.allocator(), "{d}", .{call1.id});
+    try testing.expectEqualStrings(id1, steps[0].child);
+    try testing.expectEqualStrings("", steps[1].child);
+    try testing.expectEqual(journal.State.failed, steps[1].state);
+    try testing.expectEqual(journal.Cause.failed_after_side_effect, steps[1].cause);
+}

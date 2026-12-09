@@ -976,6 +976,22 @@ fn binding_sleep(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Val
     return lua_lib.ret1(ev, try decode_json_value(ev, result_json));
 }
 
+fn format_decide_call_text(
+    arena: std.mem.Allocator,
+    question: []const u8,
+    options: []const []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (options.len == 0) return question;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, question);
+    try out.appendSlice(arena, "\nOptions: ");
+    for (options, 0..) |opt, i| {
+        if (i > 0) try out.appendSlice(arena, " / ");
+        try out.appendSlice(arena, opt);
+    }
+    return out.items;
+}
+
 fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Value {
     const rt = get_rt(ev);
     const tbl = try lua_lib.check_table(ev, args, 0, "decide");
@@ -999,6 +1015,7 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
         }
     }
 
+    const call_text = try format_decide_call_text(ev.arena, question, options.items);
     const step_safe = field_bool(ev, tbl, "safe_to_repeat");
     const input_json = try encode_input(ev, args);
     const step_choice = try rt.next_step_with_policy(ev, .decide, input_json, step_safe);
@@ -1013,40 +1030,85 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
             .pending, .running => blk: {
                 if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
                 const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
-                if (step.child.len == 0 and step.has_side_effect() and !step.safe_to_repeat) {
-                    const retry_res = journal.journal_retry_guarded(
-                        rt.opts.db,
-                        r,
-                        MAX_ATTEMPTS,
-                        rt.opts.now_ms,
-                    ) catch |err| {
-                        const msg = try ev.arena.print(
-                            "workflow journal_retry_guarded error: {t}",
-                            .{err},
-                        );
+                if (step.child.len > 0) break :blk .{ r, step.child };
+
+                if (rt.opts.callbacks.find_call) |find_call| {
+                    const existing_id = find_call(rt.opts.callbacks.ctx, call_text) catch |err| {
+                        const msg = try ev.arena.print("decide find_call failed: {t}", .{err});
                         return lua_eval.throw(ev, msg);
                     };
-                    switch (retry_res) {
-                        .failed_after_side_effect => |se_kind| {
-                            const fail_json = try format_side_effect_fail_json(ev.arena, se_kind);
-                            journal.journal_end(rt.opts.db, r, .{
-                                .failed = .{
-                                    .cause = .failed_after_side_effect,
-                                    .result = fail_json,
-                                },
-                            }, rt.opts.now_ms) catch |err| {
-                                const msg = try ev.arena.print(
-                                    "workflow journal_end error: {t}",
-                                    .{err},
-                                );
-                                return lua_eval.throw(ev, msg);
-                            };
-                            return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
-                        },
-                        .exhausted, .retried => {},
+                    if (existing_id) |call_id| {
+                        const id_str = try std.fmt.allocPrint(ev.arena, "{d}", .{call_id});
+                        journal.journal_record_side_effect(
+                            rt.opts.db,
+                            r,
+                            .mail_sent,
+                            id_str,
+                            rt.opts.now_ms,
+                        ) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow side_effect error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        journal.journal_child(rt.opts.db, r, id_str) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_child error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        break :blk .{ r, id_str };
                     }
                 }
-                break :blk .{ r, step.child };
+
+                const retry_res = journal.journal_retry_guarded(
+                    rt.opts.db,
+                    r,
+                    MAX_ATTEMPTS,
+                    rt.opts.now_ms,
+                ) catch |err| {
+                    const msg = try ev.arena.print(
+                        "workflow journal_retry_guarded error: {t}",
+                        .{err},
+                    );
+                    return lua_eval.throw(ev, msg);
+                };
+                switch (retry_res) {
+                    .failed_after_side_effect => |se_kind| {
+                        const fail_json = try format_side_effect_fail_json(ev.arena, se_kind);
+                        journal.journal_end(rt.opts.db, r, .{
+                            .failed = .{
+                                .cause = .failed_after_side_effect,
+                                .result = fail_json,
+                            },
+                        }, rt.opts.now_ms) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_end error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                    },
+                    .exhausted => {
+                        const fail_json =
+                            "{\"ok\":false,\"error\":" ++
+                            "\"step exceeded max attempts after host restart\"}";
+                        journal.journal_end(rt.opts.db, r, .{
+                            .failed = .{ .cause = .host_restart, .result = fail_json },
+                        }, rt.opts.now_ms) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_end error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                    },
+                    .retried => break :blk .{ r, "" },
+                }
             },
         },
         .created => |r| .{ r, "" },
@@ -1079,41 +1141,6 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
         return rt.trigger_suspend(ev, .reply, existing_call, 0);
     }
 
-    const call_text = blk: {
-        if (options.items.len == 0) break :blk question;
-        var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(ev.arena, question);
-        try out.appendSlice(ev.arena, "\nOptions: ");
-        for (options.items, 0..) |opt, i| {
-            if (i > 0) try out.appendSlice(ev.arena, " / ");
-            try out.appendSlice(ev.arena, opt);
-        }
-        break :blk out.items;
-    };
-    if (rt.opts.callbacks.find_call) |find_call| {
-        const existing_id = find_call(rt.opts.callbacks.ctx, call_text) catch |err| {
-            return lua_eval.throw(ev, try ev.arena.print("decide find_call failed: {t}", .{err}));
-        };
-        if (existing_id) |call_id| {
-            var id_buf: [32]u8 = undefined;
-            const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{call_id}) catch unreachable;
-            journal.journal_record_side_effect(
-                rt.opts.db,
-                ref,
-                .mail_sent,
-                id_str,
-                rt.opts.now_ms,
-            ) catch |err| {
-                const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
-                return lua_eval.throw(ev, msg);
-            };
-            journal.journal_child(rt.opts.db, ref, id_str) catch |err| {
-                const msg = try ev.arena.print("workflow journal_child error: {t}", .{err});
-                return lua_eval.throw(ev, msg);
-            };
-            return rt.trigger_suspend(ev, .reply, id_str, 0);
-        }
-    }
     const send_decide = rt.opts.callbacks.send_decide orelse {
         return lua_eval.throw(ev, "decide: mail callback unavailable");
     };

@@ -3437,6 +3437,8 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             var stmt = self.scheduler.db.prepare(
                 "SELECT id FROM mail WHERE sender = ?1 AND call = 1 AND text = ?2 " ++
+                    "AND NOT EXISTS (SELECT 1 FROM workflow_step " ++
+                    "WHERE run = ?1 AND child = CAST(mail.id AS TEXT)) " ++
                     "ORDER BY id DESC LIMIT 1",
             ) catch |e| return map_err(e);
             defer stmt.finalize();
