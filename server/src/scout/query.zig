@@ -952,6 +952,59 @@ fn is_explicit_target(queries: []const Query, path: []const u8) bool {
     return false;
 }
 
+/// Minimum needed files in a tier before parallel disk reads start.
+const LOAD_PARALLEL_MIN: usize = 8;
+/// Maximum concurrent workers reading files in a tier.
+const LOAD_WORKERS_MAX: usize = 8;
+/// Maximum files prefetched in one bounded parallel batch.
+const LOAD_BATCH_MAX: usize = 64;
+/// Retained scratch capacity per load worker between batches.
+const LOAD_SCRATCH_RETAIN_MAX: usize = 256 * 1024;
+
+/// Minimum unparsed candidate files before parallel parse-ahead starts.
+const PARSE_PARALLEL_MIN: usize = 4;
+/// Maximum concurrent workers parsing files in one batch.
+const PARSE_WORKERS_MAX: usize = 8;
+/// Maximum files parsed in one bounded parallel batch.
+const PARSE_BATCH_MAX: usize = 32;
+/// Retained scratch capacity per parse worker between batches.
+const PARSE_SCRATCH_RETAIN_MAX: usize = 256 * 1024;
+
+fn commit_read(
+    scan: *Scan,
+    source: *Source,
+    explicit_file: bool,
+    read: tree_module.Read,
+    copy_into_arena: bool,
+) Allocator.Error!Loaded {
+    const per_file_cap = scan.bounds.file_limit(source.alone or explicit_file);
+    const bytes_max = @min(per_file_cap, scan.source_left);
+    if (read.too_big) {
+        source.source_limit = true;
+        scan.partial = true;
+        return .retain;
+    }
+    if (read.missing) return .retain;
+    if (read.data.len > bytes_max) {
+        source.source_limit = true;
+        scan.partial = true;
+        return .retain;
+    }
+    scan.source_left -= @intCast(read.data.len);
+    const probe = read.data[0..@min(read.data.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return .retain;
+    // The banner is measured source, not a filename heuristic. Charge its read before omitting it.
+    if (try scan.generated.detect(scan.arena, source.path, read.data)) return .generated;
+    source.data = if (read.data.len == 0)
+        ""
+    else if (copy_into_arena)
+        try scan.arena.dupe(u8, read.data)
+    else
+        read.data;
+    source.measured = true;
+    return .retain;
+}
+
 fn load(scan: *Scan, source: *Source, explicit_file: bool) Allocator.Error!Loaded {
     if (scan.stopped()) {
         scan.mark_partial();
@@ -960,20 +1013,162 @@ fn load(scan: *Scan, source: *Source, explicit_file: bool) Allocator.Error!Loade
     const per_file_cap = scan.bounds.file_limit(source.alone or explicit_file);
     const bytes_max = @min(per_file_cap, scan.source_left);
     const read = try scan.tree.read(scan.arena, source.path, bytes_max);
-    if (read.too_big) {
-        source.source_limit = true;
-        scan.partial = true;
-        return .retain;
+    return commit_read(scan, source, explicit_file, read, false);
+}
+
+const TierItem = struct {
+    source: Source,
+    needs_load: bool,
+    explicit: bool,
+    omitted: bool = false,
+};
+
+const LoadTask = struct {
+    path: []const u8,
+    bytes_max: u32,
+};
+
+const LoadSlot = struct {
+    ready: bool = false,
+    read: tree_module.Read = .{},
+};
+
+const LoadShared = struct {
+    scan: *const Scan,
+    disk: tree_module.DiskTree,
+    tasks: []const LoadTask,
+    slots: []LoadSlot,
+    next_index: std.atomic.Value(usize) = .init(0),
+    stopped: std.atomic.Value(bool) = .init(false),
+    oom: std.atomic.Value(bool) = .init(false),
+};
+
+const LoadWorker = struct {
+    shared: *LoadShared = undefined,
+    arena: std.heap.ArenaAllocator,
+    is_main: bool = false,
+
+    fn run(worker: *LoadWorker) void {
+        const shared = worker.shared;
+        var disk = shared.disk;
+        const tree = disk.tree();
+        while (!shared.oom.load(.acquire) and !shared.stopped.load(.acquire)) {
+            if (worker.is_main and shared.scan.stopped()) {
+                shared.stopped.store(true, .release);
+                return;
+            }
+            const index = shared.next_index.fetchAdd(1, .monotonic);
+            if (index >= shared.tasks.len) break;
+            const task = shared.tasks[index];
+            const read = tree.read(worker.arena.allocator(), task.path, task.bytes_max) catch {
+                shared.oom.store(true, .release);
+                return;
+            };
+            shared.slots[index] = .{ .ready = true, .read = read };
+        }
     }
-    if (read.missing) return .retain;
-    scan.source_left -= @intCast(read.data.len);
-    const probe = read.data[0..@min(read.data.len, BINARY_PROBE_BYTES)];
-    if (std.mem.findScalar(u8, probe, 0) != null) return .retain;
-    // The banner is measured source, not a filename heuristic. Charge its read before omitting it.
-    if (try scan.generated.detect(scan.arena, source.path, read.data)) return .generated;
-    source.data = read.data;
-    source.measured = true;
-    return .retain;
+};
+
+fn load_tier_parallel(
+    scan: *Scan,
+    disk: tree_module.DiskTree,
+    items: []TierItem,
+    pending: []const usize,
+) Allocator.Error!void {
+    const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+    const max_workers: usize = @min(@min(cpu_count, LOAD_WORKERS_MAX), pending.len / 2);
+    if (max_workers <= 1) {
+        for (pending) |item_index| {
+            const item = &items[item_index];
+            if (try load(scan, &item.source, item.explicit) == .generated) item.omitted = true;
+        }
+        return;
+    }
+
+    var workers: [LOAD_WORKERS_MAX]LoadWorker = undefined;
+    for (0..max_workers) |w| {
+        workers[w] = .{ .arena = .init(std.heap.smp_allocator) };
+    }
+    defer for (0..max_workers) |w| workers[w].arena.deinit();
+
+    var offset: usize = 0;
+    while (offset < pending.len) {
+        if (scan.stopped()) {
+            for (pending[offset..]) |item_index| {
+                const item = &items[item_index];
+                if (try load(scan, &item.source, item.explicit) == .generated) item.omitted = true;
+            }
+            return;
+        }
+        const end = @min(offset + LOAD_BATCH_MAX, pending.len);
+        const batch = pending[offset..end];
+        offset = end;
+
+        const worker_count = @min(max_workers, batch.len / 2);
+        if (batch.len < LOAD_PARALLEL_MIN or worker_count <= 1) {
+            for (batch) |item_index| {
+                const item = &items[item_index];
+                if (try load(scan, &item.source, item.explicit) == .generated) item.omitted = true;
+            }
+            continue;
+        }
+
+        var tasks: [LOAD_BATCH_MAX]LoadTask = undefined;
+        for (batch, 0..) |item_index, slot_index| {
+            const item = &items[item_index];
+            const per_file_cap = scan.bounds.file_limit(item.source.alone or item.explicit);
+            tasks[slot_index] = .{
+                .path = item.source.path,
+                .bytes_max = @min(per_file_cap, scan.source_left),
+            };
+        }
+        var slots: [LOAD_BATCH_MAX]LoadSlot = @splat(.{});
+        var shared: LoadShared = .{
+            .scan = scan,
+            .disk = disk,
+            .tasks = tasks[0..batch.len],
+            .slots = slots[0..batch.len],
+        };
+        for (0..worker_count) |w| {
+            workers[w].shared = &shared;
+            workers[w].is_main = (w == 0);
+        }
+
+        var threads: [LOAD_WORKERS_MAX]?std.Thread = @splat(null);
+        for (1..worker_count) |w| {
+            threads[w] = std.Thread.spawn(.{}, LoadWorker.run, .{&workers[w]}) catch null;
+        }
+        defer for (1..worker_count) |w| {
+            if (threads[w]) |thread| thread.join();
+        };
+
+        LoadWorker.run(&workers[0]);
+        for (1..worker_count) |w| {
+            if (threads[w]) |thread| {
+                thread.join();
+                threads[w] = null;
+            }
+        }
+
+        if (shared.oom.load(.acquire)) return error.OutOfMemory;
+
+        for (batch, slots[0..batch.len]) |item_index, slot| {
+            const item = &items[item_index];
+            if (scan.stopped()) {
+                scan.mark_partial();
+                continue;
+            }
+            const loaded: Loaded = if (slot.ready)
+                try commit_read(scan, &item.source, item.explicit, slot.read, true)
+            else
+                try load(scan, &item.source, item.explicit);
+            if (loaded == .generated) item.omitted = true;
+        }
+
+        for (0..worker_count) |w| {
+            _ = workers[w].arena.reset(.{ .retain_with_limit = LOAD_SCRATCH_RETAIN_MAX });
+        }
+    }
 }
 
 /// Every file and folder under the roots, once, in tier order; the files a query reads are
@@ -985,6 +1180,8 @@ fn collect(
 ) Allocator.Error![]Source {
     var sources: std.ArrayList(Source) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var tier_scratch: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer tier_scratch.deinit();
     for (roots) |root| {
         if (!try scan.admit(root)) continue;
         const kind = scan.tree.kind(root) orelse {
@@ -1011,26 +1208,75 @@ fn collect(
             continue;
         }
         const nodes = try walk(scan, root);
+        const disk = scan.tree.disk_copy();
         for (0..TIERS) |t| {
+            defer _ = tier_scratch.reset(.{ .retain_with_limit = LOAD_SCRATCH_RETAIN_MAX });
+            const scratch = tier_scratch.allocator();
+            var items: std.ArrayList(TierItem) = .empty;
+            var pending: std.ArrayList(usize) = .empty;
             for (nodes) |node| {
                 if (tier(node) != t or seen.contains(node.path)) continue;
                 try seen.put(scan.arena, node.path, {});
-                var source: Source = .{
-                    .path = node.path,
-                    .kind = node.kind,
-                    .language = line_finder.language_of(node.path),
-                    .root = root,
-                    .alone = false,
-                };
-                if (node.kind == .file and needed(queries, node.path)) {
-                    const explicit = is_explicit_target(queries, node.path);
-                    if (try load(scan, &source, explicit) == .generated) continue;
+                const needs_load = node.kind == .file and needed(queries, node.path);
+                const explicit = needs_load and is_explicit_target(queries, node.path);
+                const item_index = items.items.len;
+                try items.append(scratch, .{
+                    .source = .{
+                        .path = node.path,
+                        .kind = node.kind,
+                        .language = line_finder.language_of(node.path),
+                        .root = root,
+                        .alone = false,
+                    },
+                    .needs_load = needs_load,
+                    .explicit = explicit,
+                });
+                if (needs_load) try pending.append(scratch, item_index);
+            }
+            if (disk != null and pending.items.len >= LOAD_PARALLEL_MIN and !scan.stopped()) {
+                try load_tier_parallel(scan, disk.?, items.items, pending.items);
+            } else {
+                for (pending.items) |item_index| {
+                    const item = &items.items[item_index];
+                    if (try load(scan, &item.source, item.explicit) == .generated) {
+                        item.omitted = true;
+                    }
                 }
-                try sources.append(scan.arena, source);
+            }
+            for (items.items) |item| {
+                if (!item.omitted) try sources.append(scan.arena, item.source);
             }
         }
     }
     return sources.items;
+}
+
+/// Clones definitions from a worker scratch arena into `arena` using one contiguous string buffer.
+fn clone_defs(arena: Allocator, defs: []const Def) Allocator.Error![]const Def {
+    if (defs.len == 0) return &.{};
+    comptime assert(@typeInfo(Def).@"struct".field_names.len == 9);
+    const out = try arena.alloc(Def, defs.len);
+    var bytes: usize = 0;
+    for (defs) |d| {
+        bytes += d.name.len + d.parent.len + d.signature.len + d.label.len;
+    }
+    const strings: []u8 = if (bytes > 0) try arena.alloc(u8, bytes) else &.{};
+    var at: usize = 0;
+    for (defs, out) |d, *dst| {
+        dst.* = d;
+        inline for (.{ "name", "parent", "signature", "label" }) |field| {
+            const src = @field(d, field);
+            if (src.len > 0) {
+                @memcpy(strings[at .. at + src.len], src);
+                @field(dst, field) = strings[at .. at + src.len];
+                at += src.len;
+            } else {
+                @field(dst, field) = "";
+            }
+        }
+    }
+    assert(at == bytes);
+    return out;
 }
 
 /// Parses a loaded source once under the shared parse bound.
@@ -1043,6 +1289,158 @@ fn parse_source(scan: *Scan, source: *Source) Allocator.Error!void {
     source.parsed = true;
     scan.parses += 1;
     source.defs = try scan.finder.defs(scan.arena, source.path, source.data);
+}
+
+const ParseSlot = struct {
+    ready: bool = false,
+    defs: ?[]const Def = null,
+};
+
+const ParseShared = struct {
+    scan: *const Scan,
+    sources: []const Source,
+    batch: []const usize,
+    slots: []ParseSlot,
+    next_index: std.atomic.Value(usize) = .init(0),
+    stopped: std.atomic.Value(bool) = .init(false),
+    oom: std.atomic.Value(bool) = .init(false),
+};
+
+const ParseWorker = struct {
+    shared: *ParseShared = undefined,
+    arena: std.heap.ArenaAllocator,
+    is_main: bool = false,
+
+    fn run(worker: *ParseWorker) void {
+        const shared = worker.shared;
+        const finder = shared.scan.finder;
+        while (!shared.oom.load(.acquire) and !shared.stopped.load(.acquire)) {
+            if (worker.is_main and shared.scan.stopped()) {
+                shared.stopped.store(true, .release);
+                return;
+            }
+            const slot_index = shared.next_index.fetchAdd(1, .monotonic);
+            if (slot_index >= shared.batch.len) break;
+            const source = &shared.sources[shared.batch[slot_index]];
+            const defs = finder.defs(worker.arena.allocator(), source.path, source.data) catch {
+                shared.oom.store(true, .release);
+                return;
+            };
+            shared.slots[slot_index] = .{ .ready = true, .defs = defs };
+        }
+    }
+};
+
+/// Parses up to `parses_max - scan.parses` unique unparsed measured candidates in deterministic
+/// order, using bounded parallel workers when enough files remain to parse.
+fn parse_sources_batch(
+    scan: *Scan,
+    sources: []Source,
+    candidates: []const usize,
+    scratch: Allocator,
+) Allocator.Error!void {
+    if (candidates.len == 0 or scan.stopped()) return;
+    const remaining = scan.bounds.parses_max -| scan.parses;
+    if (remaining == 0) return;
+
+    const queued = try scratch.alloc(bool, sources.len);
+    defer scratch.free(queued);
+    @memset(queued, false);
+
+    var work: std.ArrayList(usize) = .empty;
+    defer work.deinit(scratch);
+    try work.ensureTotalCapacity(scratch, @min(candidates.len, remaining));
+    for (candidates) |index| {
+        if (work.items.len >= remaining) break;
+        if (queued[index]) continue;
+        const source = &sources[index];
+        if (source.parsed or !source.measured) continue;
+        queued[index] = true;
+        work.appendAssumeCapacity(index);
+    }
+    if (work.items.len == 0) return;
+
+    const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+    const max_workers: usize = @min(@min(cpu_count, PARSE_WORKERS_MAX), work.items.len / 2);
+    if (work.items.len < PARSE_PARALLEL_MIN or max_workers <= 1) {
+        for (work.items) |index| {
+            try parse_source(scan, &sources[index]);
+        }
+        return;
+    }
+
+    var workers: [PARSE_WORKERS_MAX]ParseWorker = undefined;
+    for (0..max_workers) |w| {
+        workers[w] = .{ .arena = .init(std.heap.smp_allocator) };
+    }
+    defer for (0..max_workers) |w| workers[w].arena.deinit();
+
+    var offset: usize = 0;
+    while (offset < work.items.len) {
+        if (scan.stopped()) return;
+        const end = @min(offset + PARSE_BATCH_MAX, work.items.len);
+        const batch = work.items[offset..end];
+        offset = end;
+
+        const worker_count = @min(max_workers, batch.len / 2);
+        if (batch.len < PARSE_PARALLEL_MIN or worker_count <= 1) {
+            for (batch) |index| {
+                try parse_source(scan, &sources[index]);
+            }
+            continue;
+        }
+
+        var slots: [PARSE_BATCH_MAX]ParseSlot = @splat(.{});
+        var shared: ParseShared = .{
+            .scan = scan,
+            .sources = sources,
+            .batch = batch,
+            .slots = slots[0..batch.len],
+        };
+        for (0..worker_count) |w| {
+            workers[w].shared = &shared;
+            workers[w].is_main = (w == 0);
+        }
+
+        var threads: [PARSE_WORKERS_MAX]?std.Thread = @splat(null);
+        for (1..worker_count) |w| {
+            threads[w] = std.Thread.spawn(.{}, ParseWorker.run, .{&workers[w]}) catch null;
+        }
+        defer for (1..worker_count) |w| {
+            if (threads[w]) |thread| thread.join();
+        };
+
+        ParseWorker.run(&workers[0]);
+        for (1..worker_count) |w| {
+            if (threads[w]) |thread| {
+                thread.join();
+                threads[w] = null;
+            }
+        }
+
+        if (shared.oom.load(.acquire)) return error.OutOfMemory;
+
+        for (batch, slots[0..batch.len]) |source_index, slot| {
+            if (scan.stopped()) return;
+            const source = &sources[source_index];
+            if (source.parsed or !source.measured) continue;
+            if (scan.parses >= scan.bounds.parses_max) {
+                source.parse_skipped = true;
+                continue;
+            }
+            if (!slot.ready) {
+                try parse_source(scan, source);
+                continue;
+            }
+            source.parsed = true;
+            scan.parses += 1;
+            source.defs = if (slot.defs) |defs| try clone_defs(scan.arena, defs) else null;
+        }
+
+        for (0..worker_count) |w| {
+            _ = workers[w].arena.reset(.{ .retain_with_limit = PARSE_SCRATCH_RETAIN_MAX });
+        }
+    }
 }
 const ParsePriority = enum { named_declaration, declaration, named_file, header, mention };
 const SourceIndex = enum(u32) { _ };
@@ -1177,9 +1575,12 @@ fn parse_definition_first(
     }
     if (!ranked) return;
     std.mem.sort(ParsePick, picks.items, {}, parse_priority_less);
-    for (picks.items[0..remaining]) |pick| {
-        try parse_source(scan, &sources[@backingInt(pick.index)]);
+    const batch = try scratch.alloc(usize, remaining);
+    defer scratch.free(batch);
+    for (picks.items[0..remaining], batch) |pick, *slot| {
+        slot.* = @backingInt(pick.index);
     }
+    try parse_sources_batch(scan, sources, batch, scratch);
 }
 
 /// The part of folder `base` that holds `path`: base/<first part>, or base for a file in it.
@@ -1395,15 +1796,32 @@ fn run_query(
         if (old.op == .occurrences) {
             // The hits' enclosing definitions are the targets.
             from_hits = true;
+            const req_names: []const []const u8 = if (q.symbol.len > 0)
+                &.{q.symbol}
+            else
+                &.{};
+            {
+                var parse_batch: std.ArrayList(usize) = .empty;
+                defer parse_batch.deinit(scratch);
+                for (old.groups.items) |g| for (g.ranges.items) |span| {
+                    const index = find_source(sources, span.path) orelse continue;
+                    if (q.target.path.len > 0 and
+                        !std.mem.eql(u8, q.target.path, span.path)) continue;
+                    if (!sources[index].measured or sources[index].parsed) continue;
+                    if ((req_names.len > 0 or q.target.name.len > 0) and
+                        !literal_symbol_present(sources[index].data, req_names, q.target.name))
+                    {
+                        continue;
+                    }
+                    try parse_batch.append(scratch, index);
+                };
+                try parse_sources_batch(scan, sources, parse_batch.items, scratch);
+            }
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (old.groups.items) |g| for (g.ranges.items) |span| {
                 const index = find_source(sources, span.path) orelse continue;
                 if (q.target.path.len > 0 and
                     !std.mem.eql(u8, q.target.path, span.path)) continue;
-                const req_names: []const []const u8 = if (q.symbol.len > 0)
-                    &.{q.symbol}
-                else
-                    &.{};
                 if (sources[index].measured and (req_names.len > 0 or q.target.name.len > 0) and
                     !literal_symbol_present(sources[index].data, req_names, q.target.name))
                 {
@@ -1480,6 +1898,30 @@ fn run_query(
         sources,
     );
     try parse_definition_first(scan, q, sources, scratch);
+    switch (q.op) {
+        .symbols, .body, .references, .definition => if (!late and !scan.stopped()) {
+            var parse_batch: std.ArrayList(usize) = .empty;
+            defer parse_batch.deinit(scratch);
+            for (sources, 0..) |*source, index| {
+                if (q.path.len > 0 and !under(source.path, q.path)) continue;
+                if (source.kind != .file or !source.measured or source.parsed) continue;
+                if (q.from.len > 0) {
+                    var selected = false;
+                    for (candidates.items) |c| {
+                        selected = selected or std.mem.eql(u8, c.path, source.path);
+                    }
+                    if (!selected) continue;
+                }
+                if (q.target.path.len > 0 and
+                    !std.mem.eql(u8, q.target.path, source.path)) continue;
+                if ((names.items.len > 0 or q.target.name.len > 0) and
+                    !literal_symbol_present(source.data, names.items, q.target.name)) continue;
+                try parse_batch.append(scratch, index);
+            }
+            try parse_sources_batch(scan, sources, parse_batch.items, scratch);
+        },
+        .orient, .files, .occurrences => {},
+    }
     for (sources) |*source| {
         // The deadline prevents new work but does not discard loaded text or definitions.
         late = late or scan.expired();
@@ -2084,7 +2526,25 @@ fn occurrence_enclosing(defs: []const Def, line: u32) ?Def {
 
 /// The enclosing definition of each shown hit line, after every query ran, within the shared
 /// parse bound: a row past the bound has no name.
-fn name_hits(scan: *Scan, packet: *Packet, sources: []Source) Allocator.Error!void {
+fn name_hits(
+    scan: *Scan,
+    packet: *Packet,
+    sources: []Source,
+    scratch: Allocator,
+) Allocator.Error!void {
+    {
+        var parse_batch: std.ArrayList(usize) = .empty;
+        defer parse_batch.deinit(scratch);
+        for (packet.queries.items) |*result| {
+            if (result.op != .occurrences and result.op != .references) continue;
+            for (result.groups.items) |*g| {
+                const index = find_source(sources, g.path) orelse continue;
+                if (!sources[index].measured or sources[index].parsed) continue;
+                try parse_batch.append(scratch, index);
+            }
+        }
+        try parse_sources_batch(scan, sources, parse_batch.items, scratch);
+    }
     for (packet.queries.items) |*result| {
         if (result.op != .occurrences and result.op != .references) continue;
         for (result.groups.items) |*g| {
@@ -2350,7 +2810,7 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
         }
         _ = temporary.reset(.retain_capacity);
     }
-    try name_hits(scan, &packet, sources);
+    try name_hits(scan, &packet, sources, scratch);
     packet.partial = packet.partial or scan.non_source_partial;
     packet.usage = .{
         .harness_io_bytes = (scan.bounds.source_bytes_max - scan.source_left) +|
