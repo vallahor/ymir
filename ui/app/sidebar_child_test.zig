@@ -3,6 +3,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const client = @import("ymir_client");
 const link = @import("link.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const App = @import("app.zig").App;
 const T = std.testing;
 const gpa = T.allocator;
@@ -1982,4 +1983,54 @@ test "sidebar session switch: leaving a session preserves live subagents and liv
     try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(0));
     _ = try s.text_box("child_0_0", "Build fix");
     _ = try s.text_box("child_0_1", "Lint pass");
+}
+
+test "subagent_tabs: background remove adjusts earlier owner ranges after out-of-order upsert" {
+    // Case 1: need_you_ranges bumped on earlier owner s_0 by upsert on later owner s_1.
+    var bg_ny: subagent_tabs.Background = .{};
+    try bg_ny.append("s_0", &.{.{ .session = "w_0", .state = "running" }}, &.{});
+    try bg_ny.append("s_1", &.{.{ .session = "w_1", .state = "running" }}, &.{});
+    try bg_ny.upsert("s_1", .{ .session = "ny_1", .state = "done", .needs_you = true }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_ny.need_you_kept);
+
+    bg_ny.remove("s_1");
+    try T.expectEqual(@as(u32, 0), bg_ny.need_you_kept);
+    try T.expectEqual(@as(u32, 0), bg_ny.need_you_of("s_0").len);
+
+    try bg_ny.upsert("s_0", .{ .session = "ny_0", .state = "failed", .needs_you = true }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_ny.need_you_of("s_0").len);
+    try T.expectEqualStrings("ny_0", bg_ny.need_you_of("s_0")[0].id.get());
+    try bg_ny.upsert("s_0", .{ .session = "w_0b", .state = "queued" }, &.{});
+    try T.expectEqual(@as(u32, 2), bg_ny.range("s_0").count);
+    bg_ny.remove("s_0");
+    try T.expectEqual(@as(u32, 0), bg_ny.owner_count);
+    try T.expectEqual(@as(u32, 0), bg_ny.count);
+    try T.expectEqual(@as(u32, 0), bg_ny.need_you_kept);
+
+    // Case 2: regular ranges bumped on earlier owner s_0 by upsert on later owner s_1.
+    var bg_reg: subagent_tabs.Background = .{};
+    try bg_reg.append("s_0", &.{.{
+        .session = "ny_a",
+        .state = "done",
+        .needs_you = true,
+    }}, &.{});
+    try bg_reg.append("s_1", &.{.{
+        .session = "ny_b",
+        .state = "done",
+        .needs_you = true,
+    }}, &.{});
+    try bg_reg.upsert("s_1", .{ .session = "run_1", .state = "running" }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_reg.count);
+
+    bg_reg.remove("s_1");
+    try T.expectEqual(@as(u32, 0), bg_reg.count);
+    try T.expectEqual(@as(u32, 0), bg_reg.range("s_0").count);
+
+    try bg_reg.upsert("s_0", .{ .session = "run_0", .state = "running" }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_reg.range("s_0").count);
+    try T.expectEqual(subagent_tabs.State.running, bg_reg.find_state("s_0", "run_0").?);
+    bg_reg.remove("s_0");
+    try T.expectEqual(@as(u32, 0), bg_reg.owner_count);
+    try T.expectEqual(@as(u32, 0), bg_reg.count);
+    try T.expectEqual(@as(u32, 0), bg_reg.need_you_kept);
 }
