@@ -94,10 +94,17 @@ bash_preferred_next: std.atomic.Value(enum(u8) { initial, off, on }) = .init(.in
 pub const NAME = "codemode";
 
 pub const DESCRIPTION =
-    \\Runs one Lua 5.4 script that composes the native tools. Native permissions and validation still apply; completed effects are not rolled back.
-    \\Calls: tools.NAME{field=value} returns text. tools.NAME(args,{structured=true}) returns a table of the tool's fields plus text. expect="ok" (default) raises on a failure; expect="fail" or "any" returns it. A failure the script does not read (r.ok, r.exit and the other outcome fields) stops the run before the next call with an effect; reads still run.
-    \\Output: text(v) and print(v) emit; return v ends with v. Syntax errors and unknown tools run no code.
-;
+    "Runs one Lua 5.4 script composing Ymir's bare globals (read{}, edit{}, write{}, grep{}, " ++
+    "query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "mcp.<server>.<tool>{}). Native permissions and validation still apply; completed effects " ++
+    "are not rolled back.\n" ++
+    "Calls: call built-ins directly without prefixes (pass {structured=true} as a second arg " ++
+    "where a text-default call returns a table). expect=\"ok\" (default) raises on a failure; " ++
+    "expect=\"fail\" or \"any\" returns it. A failure the script does not read (r.ok, r.exit " ++
+    "and the other outcome fields) stops the run before the next call with an effect; reads " ++
+    "still run.\n" ++
+    "Output: text(v) and print(v) emit; return v ends with v. Syntax errors and unknown calls " ++
+    "run no code.";
 
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"," ++

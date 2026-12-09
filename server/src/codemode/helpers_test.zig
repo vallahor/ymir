@@ -2166,17 +2166,34 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return signature('replace_all')",
-            .text =
-            \\replace_all{find:string, with:string, glob?:string | paths?:string[], regex?:boolean (with: %1 or $1 captures; $$ is a $), expect?:integer, dry?:boolean, kinds?:string[] ("code", "comment", "string": only matches in that syntax, by the tree-sitter node or a line heuristic; the text says how many were skipped)} -> {total, files={{path, count, line, preview}}, written, text}. Claims the changed files (a file held by another run fails before any write), then writes each with tools.write; expect fails before any write when the total differs; dry only previews. A refactor that also adds an import or a declaration: edit_files.
-            ,
+            .text = "replace_all{find:string, with:string, glob?:string | paths?:string[], " ++
+                "regex?:boolean (with: %1 or $1 captures; $$ is a $), expect?:integer, " ++
+                "dry?:boolean, kinds?:string[] (\"code\", \"comment\", \"string\": only " ++
+                "matches in that syntax, by the tree-sitter node or a line heuristic; the text " ++
+                "says how many were skipped)} -> {total, files={{path, count, line, preview}}, " ++
+                "written, text}. Claims the changed files (a file held by another run fails " ++
+                "before any write), then writes each with write{}; expect fails before any " ++
+                "write when the total differs; dry only previews. A refactor that also adds an " ++
+                "import or a declaration: edit_files.",
         },
         .{
             .source = "return signature('edit_files')",
-            .text =
-            \\edit_files{paths?:string[] | glob?:string, steps:({find, with, regex?, kinds?} (as replace_all) | {insert, after?|before? (a regex), last?, unless? (a regex: no insert when it matches)} | {delete (a regex: each line that matches)})[], expect?:integer, dry?:boolean} -> {total, files={{path, replaced, inserted, deleted, line, preview}}, missing, steps, written, text}. For one change repeated in several files (a call replaced, plus the line it needs, such as an import): one call reads each file once, applies the steps in order and writes it once. An insert runs only where a find step replaced, and not when the file has that line already. expect counts the replacements; nothing is written when it differs or another run holds a file. Limit: an insert is a whole line after (or before) the statement of the first match (last=true: the last; no regex: the top of the file); a file without a match is not changed and is listed in missing.
-            \\local r = tools.grep({pattern="old_call(", path="src", literal=true}, {structured=true})
-            \\text(edit_files{paths=r.paths, steps={{find="old_call(", with="new_call("}, {insert="import new_lib", after="^import ", last=true}}})
-            ,
+            .text = "edit_files{paths?:string[] | glob?:string, steps:({find, with, regex?, " ++
+                "kinds?} (as replace_all) | {insert, after?|before? (a regex), last?, unless? " ++
+                "(a regex: no insert when it matches)} | {delete (a regex: each line that " ++
+                "matches)})[], expect?:integer, dry?:boolean} -> {total, files={{path, " ++
+                "replaced, inserted, deleted, line, preview}}, missing, steps, written, text}. " ++
+                "For one change repeated in several files (a call replaced, plus the line it " ++
+                "needs, such as an import): one call reads each file once, applies the steps " ++
+                "in order and writes it once. An insert runs only where a find step replaced, " ++
+                "and not when the file has that line already. expect counts the replacements; " ++
+                "nothing is written when it differs or another run holds a file. Limit: an " ++
+                "insert is a whole line after (or before) the statement of the first match " ++
+                "(last=true: the last; no regex: the top of the file); a file without a match " ++
+                "is not changed and is listed in missing.\n" ++
+                "local r = grep{pattern=\"old_call(\", path=\"src\"}\n" ++
+                "text(edit{paths=r.qid, steps={{find=\"old_call(\", with=\"new_call(\"}, " ++
+                "{insert=\"import new_lib\", after=\"^import \", last=true}}})",
         },
         .{
             .source = "return signature('check')",

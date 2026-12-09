@@ -49,10 +49,11 @@ pub fn hint_for(
 ) Allocator.Error![]const u8 {
     if (has(msg, NATIVE_ASYNC_ERROR)) return NATIVE_ASYNC_HINT;
     if (has(msg, "git: unknown field ") or has(msg, "git_data: unknown field ")) {
-        return "git{} includes a diff stat; git{hunks=true, paths={\"src/a.c\"}} adds scoped " ++
-            "patches. Use rev=\"HEAD\" for one commit or range=\"A..B\" for a range. " ++
-            "stat/diff/patch/staged are not fields; index-only changes require " ++
-            "tools.bash{command=\"git diff --cached\"}.";
+        return "git{} includes a diff stat; git{staged=true, hunks=true} shows index-only " ++
+            "changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use " ++
+            "rev=\"HEAD\" for one commit or range=\"A..B\" for a range. stat/diff/patch are " ++
+            "not fields; " ++
+            "help(\"git\") or signature(\"git\") lists all fields and typed verbs.";
     }
     // range="HEAD" (one ref) or show= with log=: what the call meant takes another field
     if (has(
@@ -78,7 +79,7 @@ pub fn hint_for(
         ".lines)",
     ) or has(code, ".lines;") or has(code, ".lines\n"))) {
         return "a text result's .lines is the string method (for l in r:lines() do); line data " ++
-            "takes a plain structured read: tools.read({path=..., offset=N, limit=M}, " ++
+            "takes a plain structured read: read({path=..., offset=N, limit=M}, " ++
             "{structured=true}).lines (with symbol= its items give first and last).";
     }
     // the syntax of other languages: !x and a != b, if c do, const/let/var, // comments,
@@ -113,7 +114,7 @@ pub fn hint_for(
             {
                 return "Error: Lua syntax error (import is not Lua; no require/io/os).\n" ++
                     "Next step: call built-in helpers " ++
-                    "(query{}, tools.read{}, stat{}, disk_free{}) directly.";
+                    "(query{}, read{}, stat{}, disk_free{}) directly.";
             }
             if (has(trimmed, "=>")) {
                 return "Error: Lua syntax error (arrow function =>).\n" ++
@@ -138,7 +139,7 @@ pub fn hint_for(
             const close: u8 = if (open.bracket == '{') '}' else ')';
             return arena.print(
                 "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++
-                    "it with {c} (as in tools.edit{{path=p, oldText=[=[a]=], newText=[=[b]=]}}).",
+                    "it with {c} (as in edit{{path=p, old=[=[a]=], new=[=[b]=]}}).",
                 .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close },
             );
         }
@@ -283,8 +284,8 @@ pub fn hint_for(
     }
     // a loop of reads or edits over many files: one call does many (the call limit's message)
     if (has(msg, "tool call limit (")) {
-        return "a script has a tool call limit: do many files in one call (tools.grep over a " ++
-            "folder, replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or " ++
+        return "a script has a tool call limit: do many files in one call (grep{} over a " ++
+            "folder, edit{find=..., with=..., glob=...}, one run{} with a loop), or " ++
             "split the list over scripts with store(key, value) and load(key).";
     }
     // return x .. y, then more statements: return is the last statement of a block
@@ -298,8 +299,8 @@ pub fn hint_for(
         "syntax error near",
     ) or has(msg, "unfinished string")) {
         if (has(code, "\\\"") or has(code, "\\n")) return "text that holds quotes, backslashes " ++
-            "or several lines (code for oldText, newText or content) goes in long brackets, not " ++
-            "in quotes: newText=[=[...]=] keeps it as it is, with real line breaks and no escapes.";
+            "or several lines (code for old, new or content) goes in long brackets, not " ++
+            "in quotes: new=[=[...]=] keeps it as it is, with real line breaks and no escapes.";
     }
     // git log --format=%h|%s unquoted: the shell runs %s as a command
     if (has(msg, ": %") and has(msg, "command not found")) {
@@ -314,16 +315,15 @@ pub fn hint_for(
     ) |t| {
         if (has(msg, try arena.print("{s}: command not found", .{t}))) {
             return arena.print(
-                "{s} is a script call, not a shell command: write it in Lua (tools.{s}{{...}} " ++
-                    "or the helper).",
+                "{s} is a script call, not a shell command: write it in Lua ({s}{{...}}).",
                 .{ t, t },
             );
         }
     }
-    // read_all(l) for each line of tools.bash text reaches its last line, the facts line
+    // read_all(l) for each line of run/bash text reaches its last line, the facts line
     if (has(msg, "([exit ") and has(msg, "cannot read")) {
-        return "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list " ++
-            "files with tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines " ++
+        return "that path is the \"[exit 0 · N ms]\" line that ends run{}/bash{} text: list " ++
+            "files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines " ++
             "that start with \"[exit\".";
     }
     if (std.mem.startsWith(u8, msg, "[exit ") or has(msg, "\n[exit ")) {
@@ -336,23 +336,24 @@ pub fn hint_for(
                 .{logs},
             );
         }
-        if (has(code, "tools.bash") or has(code, "async.bash")) return "a non-zero exit is an " ++
-            "error: end the command with || true, or use local ok, out = pcall(tools.bash, " ++
-            "{command=...}).";
+        if (has(code, "run{") or has(code, "run(") or
+            has(code, "tools.bash") or has(code, "async.bash")) return "a non-zero exit is an " ++
+            "error: end the command with || true, or use local ok, out = pcall(run, " ++
+            "{cmd=...}).";
     }
     for ([_][]const u8{ "io", "os", "require" }) |g| {
         if (has(msg, try arena.print("(global '{s}')", .{g}))) return "io, os and require do " ++
-            "not exist: use tools.read, tools.write or tools.bash.";
+            "not exist: use read{}, write{} or run{}.";
     }
-    // tools.read{...}.lines: a text string's "lines" is string.lines, a function
+    // read{...}.lines: a text string's "lines" is string.lines, a function
     if (has(msg, "attempt to index a function value (field 'lines')") or has(
         msg,
         "attempt to index a nil value (field 'items')",
     )) {
-        return "tools.read and tools.grep return text by default; pass {structured=true} as the " ++
+        return "read{} returns text by default; pass {structured=true} as the " ++
             "second argument. Plain read has lines of strings, not {line,text} objects; " ++
             "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
-            "kinds+body add item.text. Grep has items and truncated.";
+            "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.";
     }
     // tools.raed{...}: the missing field names a tool the script wrote as tools.NAME or async.NAME
     if (quoted_after(msg, "a nil value (field '")) |name| {
@@ -458,7 +459,7 @@ fn unknown_tool_hint(
 ) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, name, "lsp_references") and contains(known, "lsp")) {
         return "there is no tool \"lsp_references\"; use " ++
-            "tools.lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. " ++
+            "lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. " ++
             "Discover the source file first; path must not be a folder.";
     }
     const written = has(code, try arena.print("tools.{s}", .{name})) or has(
@@ -495,7 +496,7 @@ fn unknown_tool_hint(
         .{name},
     );
     if (contains(&HELPERS, best)) return try arena.print(
-        "there is no tool \"{s}\"; the closest is the helper {s}: call {s}{{...}} without tools.",
+        "there is no tool \"{s}\"; the closest is {s}: call {s}{{...}} directly.",
         .{ name, best, best },
     );
     if (best.len > 0) return try arena.print(
@@ -513,8 +514,9 @@ fn unknown_global_hint(
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
     if (contains(known, name)) return arena.print(
-        "{s} is a tool, not a helper: call tools.{s}{{...}}.",
-        .{ name, name },
+        "{s} is not bound in this script; call help(\"{s}\") or signature(\"{s}\") to inspect " ++
+            "available calls.",
+        .{ name, name, name },
     );
     if (std.meta.stringToEnum(OtherGlobal, name)) |other| return switch (other) {
         .append, .push => "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
@@ -542,18 +544,18 @@ fn unknown_global_hint(
         for (known) |k| {
             if (count < NEAR_MAX and edit_distance(name, k) == d) {
                 if (count > 0) try near.appendSlice(arena, ", ");
-                try near.print(arena, "tools.{s}", .{k});
+                try near.appendSlice(arena, k);
                 count += 1;
             }
         }
     }
     if (count > 0) return arena.print(
-        "there is no {s}; the closest: {s}. signature(name) shows a call's fields.",
-        .{ name, near.items },
+        "there is no {s}; the closest: {s}. help(\"{s}\") or signature(name) shows a call's " ++
+            "fields.",
+        .{ name, near.items, name },
     );
     return arena.print(
-        "there is no {s}: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists " ++
-            "them).",
+        "there is no {s}: built-in helpers include {s}; call help(\"...\") to search all calls.",
         .{ name, try std.mem.join(arena, ", ", &HELPERS) },
     );
 }
@@ -1399,7 +1401,7 @@ fn nudge_cat(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
     return .{
         .kind = .cat,
         .text = try arena.print(
-            "hint: avoid cat in bash. Next step: text(tools.read{{path={f}, offset=1, limit=80}})",
+            "hint: avoid cat in bash. Next step: text(read{{path={f}, offset=1, limit=80}})",
             .{std.json.fmt(path, .{})},
         ),
     };
@@ -1427,7 +1429,7 @@ fn nudge_head(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
         .kind = .head,
         .text = try arena.print(
             "hint: avoid head in bash. Next step: " ++
-                "text(tools.read{{path={f}, offset=1, limit={d}}})",
+                "text(read{{path={f}, offset=1, limit={d}}})",
             .{ std.json.fmt(path, .{}), n },
         ),
     };
@@ -1491,8 +1493,9 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
         return .{
             .kind = .sed,
             .text = try arena.print(
-                "hint: avoid sed -i in bash. Next step: tools.edit{{path={f}, " ++
-                    "oldText=[=[...]=], newText=[=[...]=]}} or replace_all{{...}}",
+                "hint: avoid sed -i in bash. Next step: edit{{path={f}, " ++
+                    "old=[=[...]=], new=[=[...]=]}} or " ++
+                    "edit{{glob=..., find=..., with=...}}",
                 .{std.json.fmt(target, .{})},
             ),
         };
@@ -1506,7 +1509,7 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
                 return .{
                     .kind = .sed,
                     .text = try arena.print(
-                        "hint: avoid sed in bash. Next step: text(tools.read{{path={f}, " ++
+                        "hint: avoid sed in bash. Next step: text(read{{path={f}, " ++
                             "offset={d}, limit={d}}})",
                         .{ std.json.fmt(path, .{}), a, b - a + 1 },
                     ),
@@ -1518,7 +1521,7 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
     return .{
         .kind = .sed,
         .text = try arena.print(
-            "hint: avoid sed in bash. Next step: text(tools.read{{path={f}, offset=1, limit=80}})",
+            "hint: avoid sed in bash. Next step: text(read{{path={f}, offset=1, limit=80}})",
             .{std.json.fmt(path, .{})},
         ),
     };
@@ -1530,7 +1533,7 @@ fn nudge_ls(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
     return .{
         .kind = .ls,
         .text = try arena.print(
-            "hint: avoid ls in bash. Next step: text(tools.ls{{path={f}}}) or " ++
+            "hint: avoid ls in bash. Next step: text(grep{{path={f}}}) or " ++
                 "text(query{{from=\"files\", path={f}}})",
             .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
         ),
@@ -1560,7 +1563,7 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
         return .{
             .kind = .wc,
             .text = "hint: avoid wc in bash. Next step: " ++
-                "text(tools.read({path=\"src/file.zig\", limit=1}, {structured=true}).total)",
+                "text(read({path=\"src/file.zig\", limit=1}, {structured=true}).total)",
         };
     }
     if (bytes_only) {
@@ -1576,7 +1579,7 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
         .kind = .wc,
         .text = try arena.print(
             "hint: avoid wc in bash. Next step: " ++
-                "text(tools.read({{path={f}, limit=1}}, {{structured=true}}).total)",
+                "text(read({{path={f}, limit=1}}, {{structured=true}}).total)",
             .{std.json.fmt(path, .{})},
         ),
     };
@@ -1654,7 +1657,7 @@ fn nudge_grep(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
         .kind = .grep,
         .text = try arena.print(
             "hint: avoid grep/rg in bash. Next step: " ++
-                "text(tools.grep{{pattern={f}, path={f}}})",
+                "text(grep{{pattern={f}, path={f}}})",
             .{ std.json.fmt(pat, .{}), std.json.fmt(dir, .{}) },
         ),
     };
@@ -1920,17 +1923,17 @@ test "codemode hint: a bracket left open names its line and its close" {
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
         "the " ++
-            "{ that opens at line 1 (tools.edit{) is not closed before the error: close it with " ++
-            "} (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
+            "{ that opens at line 1 (edit{) is not closed before the error: close it with " ++
+            "} (as in edit{path=p, old=[=[a]=], new=[=[b]=]}).",
         try hint(
             arena,
-            "tools.edit{path='a',\nlocal x = 1",
+            "edit{path='a',\nlocal x = 1",
             "[string \"codemode\"]:2: unexpected symbol near 'local'",
         ),
     );
     try testing.expectEqualStrings(
         "the ( that opens at line 1 (text() is not closed before the error: close it with ) (as " ++
-            "in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
+            "in edit{path=p, old=[=[a]=], new=[=[b]=]}).",
         try hint(arena, "text(\"a\"", "[string \"codemode\"]:1: ')' expected near <eof>"),
     );
     try testing.expect(
@@ -1956,12 +1959,13 @@ test "codemode hint: a field after a call's result and a compound assignment" {
     );
 }
 
-test "codemode hint: an unknown global names the closest helpers; a tool says tools." {
+test "codemode hint: an unknown global names the closest bare globals" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "there is no lenn; the closest: text, load, refs. signature(name) shows a call's fields.",
+        "there is no lenn; the closest: text, load, refs. help(\"lenn\") or signature(name) " ++
+            "shows a call's fields.",
         try hint(
             arena,
             "text(lenn(\"x\"))",
@@ -1969,7 +1973,8 @@ test "codemode hint: an unknown global names the closest helpers; a tool says to
         ),
     );
     try testing.expectEqualStrings(
-        "read is a tool, not a helper: call tools.read{...}.",
+        "read is not bound in this script; call help(\"read\") or signature(\"read\") to " ++
+            "inspect available calls.",
         try hint(
             arena,
             "read{}",
@@ -1999,13 +2004,14 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "there is no zzqqxxyyww: the helpers are text, print, store, load, around, outline, " ++
+        "there is no zzqqxxyyww: built-in helpers include text, print, store, load, around, " ++
+            "outline, " ++
             "region, refs, where, claim, check, tests, headless, steps, gate, git, git_data, " ++
             "stacks, tail, wait_for, procs, search, decision, me, " ++
             "parent, siblings, db, query, " ++
             "transcript, read_all, read_json, " ++
             "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
-            "tools.NAME{...} calls a tool (ALL_TOOLS lists them).",
+            "call help(\"...\") to search all calls.",
         try hint(
             arena,
             "zzqqxxyyww()",
@@ -2019,7 +2025,8 @@ test "codemode hint: a misspelt built-in names it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "there is no txt; the closest: text, git, fmt. signature(name) shows a call's fields.",
+        "there is no txt; the closest: text, git, fmt. help(\"txt\") or signature(name) " ++
+            "shows a call's fields.",
         try hint(
             arena,
             "txt('a')",
@@ -2034,8 +2041,8 @@ test "codemode hint: a failed bash names the exit and the log; a long string clo
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
         "a non-zero exit is an error: end the command with || true, or use local ok, out = " ++
-            "pcall(tools.bash, {command=...}).",
-        try hint(arena, "tools.bash{command='false'}", "out\n[exit 1 · 2 ms]"),
+            "pcall(run, {cmd=...}).",
+        try hint(arena, "run{cmd='false'}", "out\n[exit 1 · 2 ms]"),
     );
     try testing.expectEqualStrings(
         "the command sent its output to a file, so the error shows none: read why it failed " ++
@@ -2098,8 +2105,14 @@ fn expect_hint(
 }
 
 test "codemode hint: an unknown git field" {
-    try expect_hint("text(git{stat=true})", "git: unknown field stat", &.{},
-        \\git{} includes a diff stat; git{hunks=true, paths={"src/a.c"}} adds scoped patches. Use rev="HEAD" for one commit or range="A..B" for a range. stat/diff/patch/staged are not fields; index-only changes require tools.bash{command="git diff --cached"}.
+    try expect_hint(
+        "text(git{stat=true})",
+        "git: unknown field stat",
+        &.{},
+        "git{} includes a diff stat; git{staged=true, hunks=true} shows index-only " ++
+            "changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use " ++
+            "rev=\"HEAD\" for one commit or range=\"A..B\" for a range. stat/diff/patch are " ++
+            "not fields; help(\"git\") or signature(\"git\") lists all fields and typed verbs.",
     );
 }
 
@@ -2132,7 +2145,7 @@ test "codemode hint: .lines of a text result" {
         "bad argument #1 to 'lines' (string.lines: a string is required)",
         &.{},
         "a text result's .lines is the string method (for l in r:lines() do); line data takes a " ++
-            "plain structured read: tools.read({path=..., offset=N, limit=M}, " ++
+            "plain structured read: read({path=..., offset=N, limit=M}, " ++
             "{structured=true}).lines (with symbol= its items give first and last).",
     );
 }
@@ -2307,8 +2320,8 @@ test "codemode hint: the tool call limit" {
         "for _,f in ipairs(files) do read_all(f) end",
         "tool call limit (65536)",
         &.{},
-        "a script has a tool call limit: do many files in one call (tools.grep over a folder, " ++
-            "replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or split " ++
+        "a script has a tool call limit: do many files in one call (grep{} over a folder, " ++
+            "edit{find=..., with=..., glob=...}, one run{} with a loop), or split " ++
             "the list over scripts with store(key, value) and load(key).",
     );
 }
@@ -2328,8 +2341,8 @@ test "codemode hint: code pasted into a quoted string" {
         "x = \"a\\nb",
         "[string \"codemode\"]:1: unfinished string near '\"a\\nb'",
         &.{},
-        "text that holds quotes, backslashes or several lines (code for oldText, newText or " ++
-            "content) goes in long brackets, not in quotes: newText=[=[...]=] keeps it as it " ++
+        "text that holds quotes, backslashes or several lines (code for old, new or " ++
+            "content) goes in long brackets, not in quotes: new=[=[...]=] keeps it as it " ++
             "is, with real line breaks and no escapes.",
     );
 }
@@ -2346,28 +2359,27 @@ test "codemode hint: an unquoted format string in the shell" {
 
 test "codemode hint: a script call written as a shell command" {
     try expect_hint(
-        "tools.bash{command='msg'}",
+        "run{cmd='msg'}",
         "[exit 127 · 2 ms]\nsh: msg: command not found",
         &.{},
-        "msg is a script call, not a shell command: write it in Lua (tools.msg{...} or " ++
-            "the helper).",
+        "msg is a script call, not a shell command: write it in Lua (msg{...}).",
     );
 }
 
 test "codemode hint: the facts line of bash text read as a path" {
     try expect_hint(
-        "for l in string.lines(tools.bash{command=\"ls\"}) do read_all(l) end",
+        "for l in string.lines(run{cmd=\"ls\"}) do read_all(l) end",
         "[string \"codemode\"]:40: read_all([exit 0 · 15 ms]): cannot read /tmp/w/[exit 0 · " ++
             "15 ms]: Not_Exist",
         &.{},
-        "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list files with " ++
-            "tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines that start " ++
+        "that path is the \"[exit 0 · N ms]\" line that ends run{}/bash{} text: list " ++
+            "files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines that start " ++
             "with \"[exit\".",
     );
 }
 
 test "codemode hint: io, os and require" {
-    const want = "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
+    const want = "io, os and require do not exist: use read{}, write{} or run{}.";
     inline for (.{ "io", "os", "require" }) |name| {
         try expect_hint("", "attempt to index a nil value (global '" ++ name ++ "')", &.{}, want);
     }
@@ -2376,13 +2388,13 @@ test "codemode hint: io, os and require" {
 
 test "codemode hint: lines or items of a text result" {
     try expect_hint(
-        "text(tools.read{path='a'}.lines[1])",
+        "text(read{path='a'}.lines[1])",
         "[string \"codemode\"]:1: attempt to index a function value (field 'lines')",
         &.{},
-        "tools.read and tools.grep return text by default; pass {structured=true} as the second " ++
+        "read{} returns text by default; pass {structured=true} as the second " ++
             "argument. Plain read has lines of strings, not {line,text} objects; " ++
             "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
-            "kinds+body add item.text. Grep has items and truncated.",
+            "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.",
     );
 }
 
@@ -2397,12 +2409,16 @@ test "codemode hint: a misspelt tool names the closest tool or helper" {
         "tools.replace_al{}",
         "[string \"codemode\"]:1: attempt to call a nil value (field 'replace_al')",
         &KNOWN,
-        "there is no tool \"replace_al\"; the closest is the helper replace_all: call " ++
-            "replace_all{...} without tools.",
+        "there is no tool \"replace_al\"; the closest is replace_all: call " ++
+            "replace_all{...} directly.",
     );
-    try expect_hint("tools.lsp_references{}", "[string \"codemode\"]:1: attempt to call a nil " ++
-        "value (field 'lsp_references')", &KNOWN,
-        \\there is no tool "lsp_references"; use tools.lsp{action="references", path="src/file.odin", symbol="name"}. Discover the source file first; path must not be a folder.
+    try expect_hint(
+        "tools.lsp_references{}",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'lsp_references')",
+        &KNOWN,
+        "there is no tool \"lsp_references\"; use " ++
+            "lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. " ++
+            "Discover the source file first; path must not be a folder.",
     );
     try expect_hint(
         "tools.zzzzzzzz{}",
@@ -2519,16 +2535,16 @@ test "codemode hint: an unknown global names at most 3 near names, helpers befor
         "tail2{}",
         global_msg("tail2"),
         &known,
-        "there is no tail2; the closest: tail, tools.tail3, tools.tail4. signature(name) shows " ++
-            "a call's fields.",
+        "there is no tail2; the closest: tail, tail3, tail4. help(\"tail2\") or " ++
+            "signature(name) shows a call's fields.",
     );
     // A tool at distance 1 comes before a helper at distance 2.
     try expect_hint(
         "tail22{}",
         global_msg("tail22"),
         &known,
-        "there is no tail22; the closest: tools.tail22x, tail, tools.tail3. signature(name) " ++
-            "shows a call's fields.",
+        "there is no tail22; the closest: tail22x, tail, tail3. help(\"tail22\") or " ++
+            "signature(name) shows a call's fields.",
     );
 }
 
@@ -3507,7 +3523,7 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
         kind: BashWrapper,
         expect_sub: []const u8,
     }{
-        .{ .cmd = "cat README.md", .kind = .cat, .expect_sub = "tools.read{path=\"README.md\"" },
+        .{ .cmd = "cat README.md", .kind = .cat, .expect_sub = "read{path=\"README.md\"" },
         .{ .cmd = "head -n 25 notes.txt", .kind = .head, .expect_sub = "limit=25" },
         .{
             .cmd = "tail -n 40 run.log",
@@ -3522,14 +3538,14 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
         .{
             .cmd = "sed -i 's/a/b/' src/a.zig",
             .kind = .sed,
-            .expect_sub = "tools.edit{path=\"src/a.zig\"",
+            .expect_sub = "edit{path=\"src/a.zig\"",
         },
-        .{ .cmd = "ls -la server/src", .kind = .ls, .expect_sub = "tools.ls{path=\"server/src\"}" },
+        .{ .cmd = "ls -la server/src", .kind = .ls, .expect_sub = "grep{path=\"server/src\"}" },
         .{ .cmd = "du -sh build", .kind = .du, .expect_sub = "stat{path=\"build\"}.text" },
         .{
             .cmd = "wc -l src/main.zig",
             .kind = .wc,
-            .expect_sub = "tools.read({path=\"src/main.zig\", limit=1}, {structured=true}).total",
+            .expect_sub = "read({path=\"src/main.zig\", limit=1}, {structured=true}).total",
         },
         .{
             .cmd = "wc -c src/main.zig",
@@ -3552,7 +3568,7 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
         .{
             .cmd = "rg TODO server/src",
             .kind = .grep,
-            .expect_sub = "tools.grep{pattern=\"TODO\", path=\"server/src\"}",
+            .expect_sub = "grep{pattern=\"TODO\", path=\"server/src\"}",
         },
         .{
             .cmd = "jq '.port' config.json",
@@ -3590,7 +3606,7 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
             .kind = .git_blame,
             .expect_sub = "query{from=\"blame\", path=\"src/a.zig\"}",
         },
-        .{ .cmd = "FOO=1 env ls -la src", .kind = .ls, .expect_sub = "tools.ls{path=\"src\"}" },
+        .{ .cmd = "FOO=1 env ls -la src", .kind = .ls, .expect_sub = "grep{path=\"src\"}" },
         .{ .cmd = "echo ok && du -sh docs", .kind = .du, .expect_sub = "stat{path=\"docs\"}.text" },
         .{
             .cmd = "git diff --cached",

@@ -9711,7 +9711,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
     const changed = "[ymir guide] Changed since the last verification: src/a.go. Next, one " ++
         "call that verifies and reads a failure in the same script:\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
-        "if not r.ok then text(r); text(tools.read{path=\"src/a.go\", " ++
+        "if not r.ok then text(r); text(read{path=\"src/a.go\", " ++
         "offset=<first failing line - 5>, limit=11}) end\n" ++
         "Why one call: each extra round trip re-reads the whole context. Safe: the edits are " ++
         "already applied; reads run first; effects run in script order and do not run after a " ++

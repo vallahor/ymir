@@ -365,7 +365,7 @@ pub const State = struct {
                     why_expect,
                 });
                 try w.print(". Next, one call that verifies and reads a failure in the same " ++
-                    "script:\nlocal r = {s}\nif not r.ok then text(r); text(tools.read{{path=", .{
+                    "script:\nlocal r = {s}\nif not r.ok then text(r); text(read{{path=", .{
                     verify,
                 });
                 try quote(w, read);
@@ -1358,7 +1358,7 @@ test "guide phase: each phase's line names the files, the verification and the f
     try testing.expectEqualStrings("Changed since the last verification: src/b.zig. Next, one " ++
         "call that verifies and reads a failure in the same script:\nlocal r = " ++
         "steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); " ++
-        "text(tools.read{path=\"src/b.zig\", offset=<first failing line - 5>, limit=11}) end\n" ++
+        "text(read{path=\"src/b.zig\", offset=<first failing line - 5>, limit=11}) end\n" ++
         WHY ++ WHY_EXPECT ++ ".", try state.line(arena, ""));
     state.declared = true;
     try state.step(arena, .{ .kind = .verify, .failed = true, .key = "k", .loc = "src/b.zig:4" });

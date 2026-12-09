@@ -138,10 +138,10 @@ test "guide hint reference body" {
         "one call reads them by name. A grep with " ++
         "body=true returns the definitions with its matches, in the same call; reads change " ++
         "nothing.";
-    const two = "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\", \"z\"}})";
+    const two = "\ntext(read{path=\"src/a.odin\", symbols={\"x\", \"z\"}})";
     const multi = try hint_batch(&a, &arena, HINT_CONTEXT, &.{BODY_GREP});
     try testing.expectEqualStrings(
-        prefix ++ two ++ "\ntext(tools.read{path=\"src/b.odin\", symbols={\"y\"}})",
+        prefix ++ two ++ "\ntext(read{path=\"src/b.odin\", symbols={\"y\"}})",
         multi,
     );
     const single = try hint_batch(&a, &arena, HINT_CONTEXT, &.{.{
@@ -150,7 +150,7 @@ test "guide hint reference body" {
         .text = "3:x := n  [in x 3-3]\n",
     }});
     try testing.expectEqualStrings(
-        prefix ++ "\ntext(tools.read{path=\"src/a.odin\", symbols={\"x\"}})",
+        prefix ++ "\ntext(read{path=\"src/a.odin\", symbols={\"x\"}})",
         single,
     );
     const table: Call = .{
@@ -220,9 +220,8 @@ test "guide hint reference search" {
         "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
         "and the result says so.";
     try testing.expectEqualStrings("Hits in 3 files" ++ intro ++
-        "\ntext(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\"," ++
-        "pattern=\"retry\"}," ++
-        "{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", try hint_batch(
+        "\nlocal g = grep{pattern=\"retry\", path=\"src\"}\n" ++
+        "text(read{paths=g.qid})", try hint_batch(
         &a,
         &arena,
         HINT_CONTEXT,
@@ -231,10 +230,9 @@ test "guide hint reference search" {
     try expect_no_hint_prefix(prefix, try hint_batch(&a, &arena, HINT_CONTEXT, &.{grep}));
     try testing.expectEqualStrings(
         "Hits in 4 files" ++ intro ++
-            "\ntext(tools.scout{path=\"src\",queries={{id=\"h1\",op=\"occurrences\"," ++
-            "path=\"src\",pattern=\"retry\"},{id=\"b1\",op=\"body\",from=\"h1\"}," ++
-            "{id=\"h2\",op=\"occurrences\",path=\"src/net\",pattern=\"send_all\"}," ++
-            "{id=\"b2\",op=\"body\",from=\"h2\"}},view=\"full\"})",
+            "\nlocal g1 = grep{pattern=\"retry\", path=\"src\"}\n" ++
+            "local g2 = grep{pattern=\"send_all\", path=\"src/net\"}\n" ++
+            "text(read{paths=g1.qid}); text(read{paths=g2.qid})",
         try hint_batch(&two, &arena, HINT_CONTEXT, &.{ grep, .{
             .name = "grep",
             .args = "{\"pattern\":\"send_all\",\"path\":\"src/net\"}",
@@ -293,7 +291,7 @@ test "guide hint reference edits" {
     defer a.deinit();
     const hint_text = "If these edits are one change repeated in several files " ++
         "(a call replaced, plus " ++
-        "the line it needs, such as an import): one edit_files call reads each file once, " ++
+        "the line it needs, such as an import): one edit{} call reads each file once, " ++
         "applies the steps in order and writes it once. Nothing is written when expect " ++
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
@@ -313,12 +311,11 @@ test "guide hint reference edits" {
     const line = try hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two, other });
     try expect_hint_fragment(hint_text, line);
     try expect_hint_fragment(
-        "local r = tools.grep({pattern=\"old(\", path=\"<folder>\", literal=true}, " ++
-            "{structured=true})",
+        "local r = grep{pattern=\"old(\", path=\"<folder>\", literal=true}",
         line,
     );
     try expect_hint_fragment(
-        "text(edit_files{paths=r.paths, steps={{find=\"old(\", with=\"new(\"}, " ++
+        "text(edit{paths=r.qid, steps={{find=\"old(\", with=\"new(\"}, " ++
             "{insert=\"#include <b.h>\", after=\"<a regex of the line it follows>\", last=true}}})",
         line,
     );
@@ -338,8 +335,8 @@ test "guide hint reference edits" {
     });
     try expect_hint_fragment(hint_text, copied);
     try expect_hint_fragment(
-        "local r = tools.grep({pattern=\"old(\", path=\"src\", literal=true, " ++
-            "glob=\"*.c\", ignoreCase=true}, {structured=true})",
+        "local r = grep{pattern=\"old(\", path=\"src\", literal=true, " ++
+            "glob=\"*.c\", ignoreCase=true}",
         copied,
     );
     var c: Guide = .init(testing.allocator);
@@ -424,13 +421,13 @@ test "guide hint reference tests" {
     try testing.expectEqualStrings(
         "If you will change a.odin: its tests are in src/a_test.odin. " ++
             "One call reads them with your next reads; read alone later, they cost a round. " ++
-            "Reads change nothing.\ntext(tools.read{path=\"src/a_test.odin\"})\n<your next reads>",
+            "Reads change nothing.\ntext(read{path=\"src/a_test.odin\"})\n<your next reads>",
         first,
     );
     try expect_no_hint_prefix(prefix, try hint_batch(&a, &arena, context, &.{read_b}));
     var py: Guide = .init(testing.allocator);
     defer py.deinit();
-    const outline = "\ntext(tools.read{path=\"src/test_big.py\", outline=true})\n<your next reads>";
+    const outline = "\ntext(read{path=\"src/test_big.py\", outline=true})\n<your next reads>";
     const py_result = try hint_batch(&py, &arena, context, &.{
         try guide_hint_read(args, "src/big.py"),
     });
@@ -530,10 +527,10 @@ test "guide: Wait names wait_for with a job for a background command, a file oth
 const ROOT_FORMS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "grep -rn retry_after /deps/pkg",
-        "text(tools.grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
+        "text(grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
     },
-    .{ "ls /deps", "text(tools.ls{path=\"deps:\"})" },
-    .{ "cat /deps/pkg/a.x", "text(tools.read{path=\"deps:pkg/a.x\"})" },
+    .{ "ls /deps", "text(ls{path=\"deps:\"})" },
+    .{ "cat /deps/pkg/a.x", "text(read{path=\"deps:pkg/a.x\"})" },
 });
 
 fn test_root_hint(_: *anyopaque, _: Allocator, command: []const u8) error{OutOfMemory}![]const u8 {
@@ -572,12 +569,12 @@ test "guide: Root gives the path tool's call by root name, at most GUIDE_HINT_MA
         .{ .name = "bash", .args = "{\"command\":\"grep -rn retry_after /deps/pkg\"}" },
     };
     try testing.expectEqualStrings(
-        root ++ "\ntext(tools.grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
+        root ++ "\ntext(grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
         try turn_batch(&guide, &arena, context, &.{script_of(&grep)}),
     );
     const top = [_]Call{.{ .name = "bash", .args = "{\"command\":\"ls /deps\"}" }};
     try testing.expectEqualStrings(
-        root ++ "\ntext(tools.ls{path=\"deps:\"})",
+        root ++ "\ntext(ls{path=\"deps:\"})",
         try turn_batch(&guide, &arena, context, &top),
     );
     const cat = [_]Call{.{ .name = "bash", .args = "{\"command\":\"cat /deps/pkg/a.x\"}" }};
@@ -613,9 +610,8 @@ test "guide: Search fires once for a literal grep with hits to read and no read"
     const text = try run_batch(&guide, &arena, context, &grep);
     try testing.expectEqualStrings(PREFIX ++ "Hits in 3 files, shown as lines. " ++
         comptime TEXT.get(.search) ++
-            "\ntext(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\"," ++
-            "pattern=\"retry\"" ++
-            "},{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", text);
+            "\nlocal g = grep{pattern=\"retry\", path=\"src\"}\n" ++
+            "text(read{paths=g.qid})", text);
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &grep));
     try testing.expectEqual(@as(u8, 1), guide.fired.get(.search));
 }
@@ -658,7 +654,7 @@ test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
     try testing.expectEqualStrings(
         PREFIX ++ comptime TEXT.get(
             .body,
-        ) ++ "\ntext(tools.read{path=\"src/a.zig\", symbols={\"run\", \"stop\"}})",
+        ) ++ "\ntext(read{path=\"src/a.zig\", symbols={\"run\", \"stop\"}})",
         try run_batch(&guide, &arena, context, &two),
     );
     const four = [_]Call{.{
@@ -1187,9 +1183,9 @@ test "guide: failed check that stopped a kept run keeps the line's head; the res
         std.mem.find(u8, texts[0], "the failed check at s2 stopped it before s3") != null,
     );
     try testing.expect(std.mem.endsWith(u8, texts[0], "\nresume{run=\"r1\", code=[[do\nlocal m " ++
-        "= mark{}\ntools.edit{path=\"src/a.zig\", oldText=[=[const b = x;]=], newText=[=[<the " ++
+        "= mark{}\nedit{path=\"src/a.zig\", old=[=[const b = x;]=], new=[=[<the " ++
         "fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(tools.read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return " ++
+        "text(read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return " ++
         "end\nend]]}"));
 }
 
@@ -1521,7 +1517,7 @@ test "guide: the line after a change holds the filled one-call template; guide o
     try testing.expect(has(
         line,
         "\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}" ++
-            "\nif not r.ok then text(r); text(tools.read{path=\"a.txt\", " ++
+            "\nif not r.ok then text(r); text(read{path=\"a.txt\", " ++
             "offset=<first failing line - 5>, limit=11}) end\n",
     ));
     try testing.expect(has(line, phase_module.WHY ++ ".") and !has(line, phase_module.WHY_EXPECT));
@@ -1553,9 +1549,9 @@ test "guide: C1 at a failed compile check, once per check; the same place again 
     var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 3) });
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
-        "tools.edit{path=p, oldText=[=[x := old_name(1)]=], newText=[=[<the fix>]=]}\n" ++
+        "edit{path=p, old=[=[x := old_name(1)]=], new=[=[<the fix>]=]}\n" ++
         "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(tools.read{path=p, offset=1, limit=11}); revert(m) return end\n" ++
+        "text(read{path=p, offset=1, limit=11}); revert(m) return end\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r) end" ++ GC_WHY, line);
     // C1 shown for this check; a check gets no C4.
@@ -1602,11 +1598,11 @@ test "guide: C1 fills one edits entry with near= per failing line of the file th
     const line = try gc_batch(&guide, arena, gc_context(cwd, pieces), &.{ GC_EDIT, failed });
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
-        "tools.edit{path=p, edits={\n" ++
-        "  {oldText=[=[x := old_name(1)]=], newText=[=[<the fix>]=], near=3},\n" ++
-        "  {oldText=[=[z := 3]=], newText=[=[<the fix>]=], near=9}}}\n" ++
+        "edit{path=p, edits={\n" ++
+        "  {old=[=[x := old_name(1)]=], new=[=[<the fix>]=], near=3},\n" ++
+        "  {old=[=[z := 3]=], new=[=[<the fix>]=], near=9}}}\n" ++
         "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(tools.read{path=p, offset=1, limit=14}); revert(m) return end\n" ++
+        "text(read{path=p, offset=1, limit=14}); revert(m) return end\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r) end" ++ GC_WHY, line);
     try testing.expectEqualStrings("src/a.odin:3\nsrc/a.odin:9", guide.phase.fail_locs);
@@ -1680,8 +1676,8 @@ test "guide: C9 when every changed file is a test file and no tests ran; once; w
     var line = try gc_batch(&guide, arena, context, &.{GC_EDIT_TEST});
     try testing.expectEqualStrings("Changed since the last verification: src/a_test.odin. " ++
         GC_C9 ++ "\ntests{packages={\"src\"}, names={\"<the new test>\"}, expect=\"fail\"}\n" ++
-        "tools.edit{path=\"<the file with the bug>\", oldText=[=[<the buggy lines>]=], " ++
-        "newText=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}, names={\"<the new test>\"}})" ++
+        "edit{path=\"<the file with the bug>\", old=[=[<the buggy lines>]=], " ++
+        "new=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}, names={\"<the new test>\"}})" ++
         GC_WHY, line);
     line = try gc_batch(&guide, arena, context, &.{GC_EDIT_TEST});
     try testing.expect(has(line, "Next, one call that verifies") and !has(line, GC_C9));
@@ -1754,9 +1750,9 @@ test "guide: C1 in a kept run's resume line; the guide line is its head alone; r
         try testing.expect(has(texts[0], "resume: run r2 kept (the failed check at s2 stopped " ++
             "it before s3). If the fix changes only the lines the check names:"));
         try testing.expect(has(texts[0], "\nresume{run=\"r2\", code=[[do\nlocal m = mark{}\n" ++
-            "tools.edit{path=\"src/a.odin\", oldText=[=[x := old_name(1)]=], " ++
-            "newText=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
-            "if not ok then text(rep); text(tools.read{path=\"src/a.odin\", offset=1, " ++
+            "edit{path=\"src/a.odin\", old=[=[x := old_name(1)]=], " ++
+            "new=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
+            "if not ok then text(rep); text(read{path=\"src/a.odin\", offset=1, " ++
             "limit=11}); revert(m); return end\nend]]}\nnot_run[2]"));
         try testing.expect(!has(texts[0], "Repeat s2"));
     }
@@ -1807,9 +1803,9 @@ test "guide: C2 at a failed test; C4 when the same test fails again after a fix 
     var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ (comptime composite_module.TEXT.get(.c2)) ++
-        "\ntext(tools.read{path=\"src/a_test.odin\", offset=7, limit=11})\n" ++
-        "text(tools.read{path=\"src/a.odin\", symbol=\"old_" ++
-        "name\"})\ntext(tools.grep{pattern=[=[<the asserted name>]=], path=\"src\", context=3})" ++
+        "\ntext(read{path=\"src/a_test.odin\", offset=7, limit=11})\n" ++
+        "text(read{path=\"src/a.odin\", symbol=\"old_" ++
+        "name\"})\ntext(grep{pattern=[=[<the asserted name>]=], path=\"src\", context=3})" ++
         GC_WHY, line);
     try testing.expectEqualStrings(
         "tests{packages={\"src\"}, names={\"test_x\"}}",
@@ -1822,7 +1818,7 @@ test "guide: C2 at a failed test; C4 when the same test fails again after a fix 
         "src/a.odin. " ++ GC_C4 ++ "\nlocal p, old = \"src/a.odin\", " ++
         "[=[<the lines to replace>]=]\nfor i, new in ipairs{[=[<fix A>]=], [=[<fix B>]=]} do\n" ++
         "  local m = mark{}\n  " ++
-        "tools.edit{path=p, oldText=old, newText=new}\n  local r = tests{packages={\"src\"}, " ++
+        "edit{path=p, old=old, new=new}\n  local r = tests{packages={\"src\"}, " ++
         "names={\"test_x\"}}\n  if r.ok then text(\"kept fix \" .. i) break end\n  text(r); " ++
         "revert(m)\nend" ++ GC_WHY, line);
     // C4 shown for this file, C2 for this test: the loose line.

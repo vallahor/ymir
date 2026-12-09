@@ -32,44 +32,45 @@ pub const BASH_PREFERENCE = "One command or project script; chains of grep, sed,
 
 /// The head up to the call-order clause.
 const HEAD_CALLS =
-    "Bounded Lua 5.4 over Ymir tools. Native permissions and validation still apply; " ++
+    "Bounded Lua 5.4 over Ymir bare globals. Native permissions and validation still apply; " ++
     "this is not a transaction and completed effects are not rolled back.\n" ++
-    "Calls: tools.NAME{field=value} returns text by default. " ++
-    "tools.NAME(args,{structured=true}) returns tool-specific data, not a universal wrapper. " ++
-    "Read: {path,first,last,total,lines}; symbol/outline/region read: " ++
-    "{path,items={{name,first,last,path?}}} (no top-level lines/text). Call tools and helpers " ++
-    "directly; a wrong field is named with the valid fields. signature(name), contract(name): " ++
-    "the full form.\n" ++
-    "  Helpers have no tools. prefix and keep their own contracts: " ++
-    "tests{packages?, names?, seconds?} -> r; text(r.text) prints the counts, each failure " ++
+    "Calls: call built-ins directly as bare globals (read{}, edit{}, write{}, grep{}, " ++
+    "query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "mcp.<server>.<tool>{}). Pass {structured=true} as a second arg where a text-default " ++
+    "call returns tool-specific data, not a universal wrapper. Read: {path,first,last,total," ++
+    "lines}; symbol/outline/region read: {path,items={{name,first,last,path?}}} (no " ++
+    "top-level lines/text). A wrong field is named with the valid fields. help(\"topic\"), " ++
+    "signature(name), contract(name): live search over built-ins, connected " ++
+    "mcp.<server>.<tool>{}, recipes, glossary, and rules.\n" ++
+    "  tests{packages?, names?, seconds?} -> r; text(r.text) prints the counts, each failure " ++
     "with its code, leaks and cache notes. Fields (r.ok, r.passed, r.ran, r.cached, r.failed, " ++
-    "r.failures, r.leaks, r.log) are for decisions in the script. read_all(path) is a helper, " ++
-    "not tools.read_all.\n" ++
-    "  Call tools and helpers directly";
+    "r.failures, r.leaks, r.log) are for decisions in the script.\n" ++
+    "  Call globals directly";
 /// The call-order clause of the head without the `order` piece.
 pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
     "only when the code uses it.";
 /// The `order` piece: the explicit call order, in place of `ORDER_FROM`.
-pub const ORDER = ". Script order: reads (query, read, grep, find, ls, lsp, scout, git, db) " ++
-    "may start early; edits, commands, checks, tests and MCP wait and stop after an error.";
+pub const ORDER = ". Script order: reads (query, read, grep, lsp, git, pr, issue, db) " ++
+    "may start early; edits, run, checks, tests, http and MCP wait and stop after an error.";
 
 /// The head from the failures paragraph to the exploration lines.
 const HEAD_FAILURES =
     "\n" ++
     "Failures: syntax errors run no code; pcall catches the error, not its effects; catch " ++
-    "independent read-only misses with pcall; never replay earlier writes. Plain bash nonzero " ++
-    "exits raise; structured bash nonzero exits return ok=false/exit without raising, but " ++
+    "independent read-only misses with pcall; never replay earlier writes. Plain run{} nonzero " ++
+    "exits raise; structured run{} nonzero exits return ok=false/exit without raising, but " ++
     "admission/refusal still raises. check/tests/headless can return diagnostics/test failures " ++
     "without raising: inspect results before dependent actions.\n" ++
     "Output: intermediate results are not printed automatically; emit with text(v) or return " ++
     "v. check returns ok, report, items: emit report, not only ok. Keep failures, " ++
     "completeness flags and log paths. Process structured data in Lua; a truncated preview " ++
     "is not complete JSON; never repeat effects to recover output.\n\n" ++
-    "Workflow: query{} -> tools.read{} -> tools.edit{} -> check{}.\n" ++
-    "  Files: tools.read{path, offset?, limit?, symbol?, outline?}; tools.edit{path, oldText, " ++
-    "newText}; tools.write{path, content}. oldText must match once; include enough exact " ++
-    "surrounding context. edits={{oldText,newText},...} validates ordered edits before " ++
-    "writing that file.\n" ++
+    "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
+    "  Files: read{path, offset?, limit?, whole?, lines?, json?, jsonl?, tail?, region?, " ++
+    "symbol?, outline?, paths?, qid?}; edit{path, old, new} or edit{path, edits} and " ++
+    "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
+    "write{path, content}. old must match once; include enough exact surrounding context. " ++
+    "edits={{old,new},...} validates ordered edits before writing that file.\n" ++
     "  Query: query{from=..., path?, where?, select?, agg?, group?, order?, limit?, format?} " ++
     "-> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, strings, " ++
     "comments, imports, refs, headings, code_blocks, links, pairs, ast), Files (json, " ++
@@ -77,63 +78,74 @@ const HEAD_FAILURES =
     "hunks, blame, status, branches, git_coupled, git_churn, symbol_history), Obs (logs, " ++
     "procs, diagnostics), Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
     "entries, lessons, settings), SQLite (db=). Pipe/page: continue=r.qid, from=r.qid, " ++
-    "to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\").\n" ++
-    "  Scout (unknown place): one tools.scout call returns the hits and the code they are in.\n" ++
-    "  Scout: text(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\"," ++
-    "pattern=\"retry\"},{id=\"b\",op=\"body\",from=\"h\"},{id=\"d\",op=\"definition\"," ++
-    "symbol=\"send\"}},view=\"full\"}) -- recall=\"s3-ab\"";
-/// Appended to the Scout line only when the agent can delegate (`subagent.code`).
+    "to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
+/// Appended to the Query line only when the agent can delegate (`subagent.code`).
 pub const SCOUT_CLONE_HANDOFF =
     "; handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}";
 /// Only when an LSP server covers a project file type.
 pub const LSP_LINE =
-    \\  tools.lsp{action="definition"|"references"|"hover"|"symbols"|"diagnostics", path?, symbol?, line?, column?, query?}. LSP definition/references need a file path, not a folder.
-    \\
-;
+    "  lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", path?, " ++
+    "symbol?, line?, column?, query?}. LSP definition/references need a file path, not a " ++
+    "folder.\n";
 /// Only when a tree-sitter grammar covers a project file type.
 pub const TS_LINE =
-    "  Structure: tools.read{path=\"src/a.c\",outline=true}, symbols={\"A\",\"B\"}; " ++
+    "  Structure: read{path=\"src/a.c\",outline=true}, symbols={\"A\",\"B\"}; " ++
     "refs{name=\"old_name\",path=\"src\"}; region{path=\"src/a.c\",line=12}; " ++
     "where{text=\"no such file\",path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const HEAD_SEARCH =
-    "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; structured items have " ++
-    "path,line,col,text,symbol,kind; tools.ls{path=\"src\"}; " ++
-    "tools.find{path=\"src\",pattern=\"*.c\"}.\n" ++
-    "  Repo: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
+    "  Search: grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text} " ++
+    "(pipes directly into read{paths=r.qid} / edit{paths=r.qid}; omit pattern to list/find " ++
+    "files).\n" ++
+    "  Repo & Forge: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
     "blame={path,from?,to?}} (e.g. git{staged=true,hunks=true}); typed verbs " ++
-    "git.add|commit|switch|branch|tag|stash|merge|rebase|cherry_pick|restore|reset|" ++
-    "fetch|pull|push|rev_parse|rm|mv (signature(\"git\")). " ++
-    "lessons{about?, file?, symbol?, topic?, " ++
-    "limit?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; " ++
-    "tools.skill{load|select|drop|deselect=\"name\"}.\n\n" ++
+    "git.status|diff|log|show|blame|add|commit|switch|branch|tag|stash|merge|rebase|" ++
+    "cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv (signature(\"git\")). " ++
+    "pr{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks," ++
+    "comments,comment,review_comments,reply,edit_comment,review); issue{} / issue.<verb>{} " ++
+    "(get,list,search,create,edit,close,reopen,comments,comment,edit_comment). " ++
+    "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
+    "lesson{topic, title?, symptom, cause, fix, cites?}; " ++
+    "skill{load|select|drop|deselect=\"name\"}.\n" ++
+    "  Run, HTTP, MCP & Discovery: run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
+    "(native fast-path for unambiguous reads; shell fallback for builds/tests/scripts). " ++
+    "http{method?, url, headers?, body?, vault_secret?} (vault-backed HTTPS with response " ++
+    "redaction). mcp.<server>.<tool>{...} calls connected MCP endpoints. help(\"...\") searches " ++
+    "built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
+    "continue{run=\"rN\"} resumes paused wait scripts with locals intact.\n\n" ++
     "Combos:\n" ++
     "Pipeline (symbols->callers->git_churn): local s=query{from=\"symbols\",path=\"src\"," ++
     "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
     "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
+    "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+    "text(read{paths=g.qid})\n" ++
     "Structured files (json/zon/toml/sections): text(query{from=\"json\",path=\"config\"," ++
     "where={key=\"port\"}})\n" ++
     "Explore+edit+check: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; " ++
-    "local p=q.rows[1].path; text(tools.read{path=p,symbol=\"foo\"}); claim{paths={p}}; " ++
-    "tools.edit{path=p,oldText=...,newText=...}; local ok,r=check{paths={p}}; text(r)\n" ++
-    \\Edit and check: local p="src/a.c"; claim{paths={p}}; tools.edit{path=p,edits={{oldText="a = 1",newText="a = 2"},{oldText="a = 2",newText="a = 3"}}}; local ok,report=check{paths={p}}; text(report); if not ok then return end; text(tools.bash{command="<test>"})
-    \\Small projection: local r=refs{name="main",path="src"}; text(pick(r,{"path","line"}))
-    ++ "\nRefactor: text(edit_files{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
+    "local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); claim{paths={p}}; " ++
+    "edit{path=p,old=...,new=...}; local ok,r=check{paths={p}}; text(r)\n" ++
+    "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; " ++
+    "edit{path=p,edits={{old=\"a = 1\",new=\"a = 2\"}," ++
+    "{old=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{paths={p}}; text(report); " ++
+    "if not ok then return end; text(run{cmd=\"<test>\"})\n" ++
+    "Small projection: local r=refs{name=\"main\",path=\"src\"}; " ++
+    "text(pick(r,{\"path\",\"line\"}))\n" ++
+    "Refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
     "with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\"," ++
     "after=\"^[#]include \",last=true}}})\n" ++
-    \\Repo state: text(git{})
-    \\
-    ++ "\nShell to codemode (bash stays for builds and project scripts; " ++
+    "Repo state: text(git{})\n\n" ++
+    "Shell to codemode (run{} stays for builds and project scripts; " ++
     "inline interpreter one-liners are blocked in bash, use Lua):\n" ++
-    \\  cat/sed/head -> tools.read{path="src/a.c",offset=10,limit=31}; wc -l -> tools.read({path="src/a.c",limit=1},{structured=true}).total
-    ++ "\n  rg/grep/find/jq/git -> query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|" ++
-    "\"diff\"|\"blame\",...}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
+    "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+    "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
+    "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
+    "\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
     "transcript{id=\"ID\"}.\n" ++
     "  Logs/procs: tail{path=\"run.log\",n=30,match=\"ERROR\"}; " ++
     "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\"}.\n" ++
-    "  Bg: local j=tools.bash({command=\"sleep 9; make\",background=true}," ++
-    "{structured=true}).job; ...; local r=tools.bash({job=j,wait=120}," ++
-    "{structured=true}). Foreground bash: 120s (timeout=N).\n" ++
+    "  Bg: local j=run({cmd=\"sleep 9; make\",background=true}," ++
+    "{structured=true}).job; ...; local r=bash({job=j,wait=120}," ++
+    "{structured=true}). Foreground run: 120s (timeout=N).\n" ++
     "  Checks/tests: steps{filters={\"name\"}, base?=\"main\"} (pass checks=\"from_run\" " ++
     "to done{}); tests{packages={\"pkg\"}}.\n" ++
     "  Bulk: preview paths/counts; use expect=N justified by scope, not copied from total, " ++
@@ -145,9 +157,10 @@ const HEAD_SEARCH =
     "  Syntax: not x, a ~= b, ipairs/pairs, for l in string.lines(s) do (1 val), x=x+1 " ++
     "(no +=), #t, .. (tostring for bool/nil), nil, local a,b=f(); field inside call: " ++
     "text(f(x).text).\n" ++
-    "Helpers (\"-> a, b\": multi-return): query, pick, read_lines, around, outline, " ++
-    "region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, " ++
-    "wait_for, procs, me(), parent(), siblings(), db, transcript{id}.";
+    "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
+    "issue, http, help, recipe, continue, lsp, pick, around, outline, region, refs, where, " ++
+    "check, claim, git_data, search, stacks, tail, wait_for, procs, me(), parent(), " ++
+    "siblings(), db, transcript{id}.";
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
@@ -157,10 +170,12 @@ pub const DESC_HEAD =
 /// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
 pub const DELEGATE =
     "\nIsolate edits in subagent.code{} (managed worktree; no manual git worktree add).\n" ++
+    "GitHub auto-hydration: subagent.fix{issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or " ++
+    "subagent.code{fix=\"#N\"} hydrate issue/PR details, checks, and comments automatically.\n" ++
     "Handoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
     "text(subagent.code{task=[=[<goal, scope, check, report>]=]," ++
     "name=\"<2-5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\n" ++
-    "No qid: scout={{path=\"<path>\"}} or name files; scout_skip=\"<why>\" only without " ++
+    "No qid: name the target files in the task; scout_skip=\"<why>\" only without " ++
     "checkout source. Use pushed mail; wait only when blocked or asked; no polling.";
 pub const TAIL =
     "\n" ++
@@ -198,7 +213,7 @@ pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default
     "raising call's error as its value. A call with always=true runs even after a stop (a " ++
     "restore).";
 
-const REVERT = "Undo: local e=tools.edit({...},{structured=true}) ... e:revert(); or local " ++
+const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); or local " ++
     "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
     "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
     "no git needed. A restore after a failure: revert{m, always=true}.";
@@ -273,8 +288,8 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_FAILURES,
-            "oldText must match once; include enough exact surrounding context.",
-            "Build oldText from the exact file bytes (including tabs and spaces), " ++
+            "old must match once; include enough exact surrounding context.",
+            "Build old from the exact file bytes (including tabs and spaces), " ++
                 "with enough unchanged context to match once.",
         );
     } else try out.appendSlice(arena, HEAD_FAILURES);
@@ -294,22 +309,21 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_SEARCH,
-            "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
-                "structured items have path,line,col,text,symbol,kind;",
-            "  Search (a count, a file list, or a pattern in a known file; a place not " ++
-                "known yet goes to scout): tools.grep{pattern=\"main\",path=\"src\"," ++
-                "glob=\"*.c\"}; structured items have path,line,col,text,symbol,kind;",
+            "  Search: grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text}",
+            "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
+                "goes to query{}): grep{pattern?, path?, glob?, regex?, limit?} -> " ++
+                "{rows,paths,qid,text}",
         ),
         .shell_pairs => try append_variant(
             &out,
             arena,
             HEAD_SEARCH,
-            "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
-                "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
-            "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
-                "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
-                "grep/rg -> tools.grep or refs{name=\"X\",path=\"src\"}; " ++
-                "find/ls -> tools.find, tools.ls; git log/diff/show -> git{}",
+            "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+                "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
+            "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+                "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+                "grep/rg -> grep{} or refs{name=\"X\",path=\"src\"}; " ++
+                "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
         ),
         .reference,
         .batch_reads,
@@ -323,13 +337,8 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         // Only rewrite built-in examples, not project-supplied text.
         var rendered = out.items;
         for ([_]struct { []const u8, []const u8 }{
-            .{ "tools.bash", "tools.powershell" },
-            .{ "Plain bash", "Plain powershell" },
-            .{ "structured bash", "structured powershell" },
-            .{ "bash stays", "powershell stays" },
             .{ "in bash", "in powershell" },
             .{ "sleep 9; make", "Start-Sleep -Seconds 9; make" },
-            .{ "Foreground bash", "Foreground powershell" },
         }) |pair| rendered = try std.mem.replaceOwned(u8, arena, rendered, pair[0], pair[1]);
         out = .fromOwnedSlice(rendered);
     }
@@ -425,14 +434,12 @@ test "reference: codemode payload failure contract" {
     for ([_][]const u8{
         "Native permissions and validation still apply",
         "this is not a transaction and completed effects are not rolled back",
-        "tools.NAME{field=value} returns text by default",
+        "call built-ins directly as bare globals",
         "returns tool-specific data, not a universal wrapper",
         "symbol/outline/region read: {path,items=",
         "no top-level lines/text",
         "LSP definition/references need a file path, not a folder",
-        "Helpers have no tools. prefix and keep their own contracts",
-        "Call tools and helpers directly; a wrong field is named with the " ++
-            "valid fields",
+        "A wrong field is named with the valid fields",
         "syntax errors run no code",
         "pcall catches the error, not its effects",
         "independent calls already run in parallel",
@@ -440,34 +447,42 @@ test "reference: codemode payload failure contract" {
         "Keep failures, completeness flags and log paths",
         "a truncated preview is not complete JSON",
         "never repeat effects to recover output",
-        "structured bash nonzero exits return ok=false/exit without raising, " ++
+        "structured run{} nonzero exits return ok=false/exit without raising, " ++
             "but admission/refusal still raises",
         "check/tests/headless can return diagnostics/test failures without " ++
             "raising: inspect results before dependent actions",
         "check returns ok, report, items: emit report, not only ok",
-        "one tools.scout call returns the hits and the code they are in",
-        "oldText must match once; include enough exact surrounding context.",
+        "old must match once; include enough exact surrounding context.",
         "catch independent read-only misses with pcall; never replay earlier " ++
             "writes",
-        "tools.read{path, offset?, limit?, symbol?, outline?}; " ++
-            "tools.edit{path, oldText, newText}; tools.write{path, content}",
-        "read_all(path) is a helper, not tools.read_all",
+        "read{path, offset?, limit?, whole?, lines?, json?, jsonl?, tail?, region?, " ++
+            "symbol?, outline?, paths?, qid?}",
+        "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
+        "write{path, content}",
+        "grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text}",
+        "run{cmd=..., argv?, timeout?, background?, job?, wait?}",
+        "http{method?, url, headers?, body?, vault_secret?}",
+        "mcp.<server>.<tool>{...}",
+        "help(\"...\") searches built-ins, MCP tools, recipes, glossary, and rules",
+        "recipe.list|save|load|run",
+        "continue{run=\"rN\"} resumes paused wait scripts with locals intact",
         "tests{packages?, names?, seconds?} -> r; text(r.text) prints the " ++
             "counts, each failure with its code, leaks and cache notes. Fields " ++
             "(r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, " ++
             "r.log) are for decisions in the script.",
-        "tools.lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnost" ++
+        "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnost" ++
             "ics\", path?, symbol?, line?, column?, query?}",
         "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
             "lesson{topic, title?, symptom, cause, fix, cites?}",
         "long brackets, as in [=[a\\.b]=]",
         "git{staged=true,hunks=true}",
-        "git.add|commit|switch|branch|tag|stash|merge|rebase|cherry_pick|" ++
-            "restore|reset|fetch|pull|push|rev_parse|rm|mv",
+        "git.status|diff|log|show|blame|add|commit|switch|branch|tag|stash|merge|rebase|" ++
+            "cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv",
+        "pr{} / pr.<verb>{}",
+        "issue{} / issue.<verb>{}",
         "text containing ]=] needs [==[...]==]",
-        "signature(name), contract(name): the full form",
         "text(pick(r,{\"path\",\"line\"}))",
-        "edits={{oldText,newText},...} validates ordered edits before writing " ++
+        "edits={{old,new},...} validates ordered edits before writing " ++
             "that file",
         "dry=true",
         "expect=N justified by scope, not copied from total",
@@ -481,10 +496,22 @@ test "reference: codemode payload failure contract" {
         "subagent.list|status|msg|cancel|wait|handoff|cleanup",
         "wait{mail=true}",
     }) |form| try reference_contains_text(TAIL, form);
-    try testing.expect(std.mem.find(u8, TAIL, "tools.ymir_") == null);
+    try testing.expect(std.mem.find(u8, DELEGATE, "subagent.fix{issue=\"#N\"}") != null);
+    try testing.expect(std.mem.find(u8, DELEGATE, "subagent.code{fix=\"#N\"}") != null);
+    for ([_][]const u8{
+        "tools.",
+        "oldText",
+        "newText",
+        "old_text",
+        "new_text",
+    }) |forbidden| {
+        try testing.expect(std.mem.find(u8, head, forbidden) == null);
+        try testing.expect(std.mem.find(u8, TAIL, forbidden) == null);
+        try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, forbidden) == null);
+        try testing.expect(std.mem.find(u8, DELEGATE, forbidden) == null);
+    }
     try testing.expect(std.mem.find(u8, head, "a failure raises (a bash exit other than 0 too)") ==
         null);
-    try testing.expect(std.mem.find(u8, head, "tools.bash{command=\"ls src\"}") == null);
     try testing.expect(std.mem.find(u8, head, "git diff --cached") == null);
     try testing.expect(std.mem.find(u8, head, "git commit/merge") == null);
 }
@@ -492,7 +519,7 @@ test "reference: codemode payload failure contract" {
 /// The fixed project of the form tests: two project lines, a tree-sitter grammar, no LSP server.
 const PROJECT_LINES = [_][]const u8{
     "zig build check -> check{}",
-    \\rg PATTERN src -> tools.grep{pattern="PATTERN",path="src"}
+    \\rg PATTERN src -> grep{pattern="PATTERN",path="src"}
 };
 
 test "codemode description: role forms gate delegation and report helper" {

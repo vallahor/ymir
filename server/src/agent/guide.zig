@@ -168,7 +168,7 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .tests = "If you will change %s: its tests are in %s. One call reads them with your next " ++
         "reads; read alone later, they cost a round. Reads change nothing.",
     .edits = "If these edits are one change repeated in several files (a call replaced, plus " ++
-        "the line it needs, such as an import): one edit_files call reads each file once, " ++
+        "the line it needs, such as an import): one edit{} call reads each file once, " ++
         "applies the steps in order and writes it once. Nothing is written when expect " ++
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
@@ -510,7 +510,7 @@ pub fn hint(
             const wait = @max(seconds, WAIT_MIN);
             if (starts_job(command)) return format_text(
                 arena,
-                "{s}\nlocal j = tools.bash({{command=[=[<the command that starts the job>]=], " ++
+                "{s}\nlocal j = run({{cmd=[=[<the command that starts the job>]=], " ++
                     "background=true}}, {{structured=true}}).job\nlocal r = wait_for{{job=j, " ++
                     "match=\"<the line that means done>\", seconds={d}}}\ntext(r.tail)",
                 .{ TEXT.get(.wait), wait },
@@ -704,25 +704,24 @@ const SearchQuery = struct { path: []const u8, pattern: []const u8 };
 fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Error!void {
     try w.print("Hits in {d} files, shown as lines. {s}\n", .{ files, TEXT.get(.search) });
     if (queries.len == 1) {
-        try w.writeAll("text(tools.scout{path=");
-        try quote(w, queries[0].path);
-        try w.writeAll(",queries={{id=\"h\",op=\"occurrences\",pattern=");
+        try w.writeAll("local g = grep{pattern=");
         try quote(w, queries[0].pattern);
-        try w.writeAll("},{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})");
+        try w.writeAll(", path=");
+        try quote(w, queries[0].path);
+        try w.writeAll("}\ntext(read{paths=g.qid})");
         return;
     }
-    try w.writeAll("text(tools.scout{path=");
-    try quote(w, common_folder(queries[0].path, queries[1].path));
-    try w.writeAll(",queries={");
     for (queries, 1..) |query, number| {
-        if (number > 1) try w.writeByte(',');
-        try w.print("{{id=\"h{d}\",op=\"occurrences\",path=", .{number});
-        try quote(w, query.path);
-        try w.writeAll(",pattern=");
+        try w.print("local g{d} = grep{{pattern=", .{number});
         try quote(w, query.pattern);
-        try w.print("}},{{id=\"b{d}\",op=\"body\",from=\"h{d}\"}}", .{ number, number });
+        try w.writeAll(", path=");
+        try quote(w, query.path);
+        try w.writeAll("}\n");
     }
-    try w.writeAll("},view=\"full\"})");
+    for (queries, 1..) |_, number| {
+        if (number > 1) try w.writeAll("; ");
+        try w.print("text(read{{paths=g{d}.qid}})", .{number});
+    }
 }
 
 /// Tests: before the first edit, a batch read 1 or 2 source files whose sibling test file
@@ -758,7 +757,7 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
     fill(w, TEXT.get(.tests), &.{ base, test_path }) catch return error.OutOfMemory;
-    w.writeAll("\ntext(tools.read{path=") catch return error.OutOfMemory;
+    w.writeAll("\ntext(read{path=") catch return error.OutOfMemory;
     quote(w, test_path) catch return error.OutOfMemory;
     w.print("{s}}})\n<your next reads>", .{outline}) catch return error.OutOfMemory;
     return out.written();
@@ -810,16 +809,22 @@ pub fn hint_edits(
             if (path.len == 0) continue;
             const list = array_of(args, "edits");
             if (list.len > 0) {
-                for (list) |item| try edits.append(arena, .{
-                    .path = path,
-                    .old = text_of(item, "oldText"),
-                    .new = text_of(item, "newText"),
-                });
+                for (list) |item| {
+                    const old = text_of(item, "old");
+                    const new = text_of(item, "new");
+                    try edits.append(arena, .{
+                        .path = path,
+                        .old = if (old.len > 0) old else text_of(item, "oldText"),
+                        .new = if (new.len > 0) new else text_of(item, "newText"),
+                    });
+                }
             } else {
+                const old = text_of(args, "old");
+                const new = text_of(args, "new");
                 try edits.append(arena, .{
                     .path = path,
-                    .old = text_of(args, "oldText"),
-                    .new = text_of(args, "newText"),
+                    .old = if (old.len > 0) old else text_of(args, "oldText"),
+                    .new = if (new.len > 0) new else text_of(args, "newText"),
                 });
             }
         }
@@ -926,7 +931,7 @@ fn write_edits(
     const pattern = if (grep) |g| text_of(g, "pattern") else "";
     if (pattern.len > 0) {
         const path = relative(text_of(grep.?, "path"), context.cwd);
-        try w.writeAll("local r = tools.grep({pattern=");
+        try w.writeAll("local r = grep{pattern=");
         try quote(w, pattern);
         try w.writeAll(", path=");
         try quote(w, if (path.len > 0) path else ".");
@@ -937,13 +942,13 @@ fn write_edits(
             try quote(w, glob);
         }
         if (bool_of(grep.?, "ignoreCase")) try w.writeAll(", ignoreCase=true");
-        try w.writeAll("}, {structured=true})\n");
+        try w.writeAll("}\n");
     } else {
-        try w.writeAll("local r = tools.grep({pattern=");
+        try w.writeAll("local r = grep{pattern=");
         try quote(w, old);
-        try w.writeAll(", path=\"<folder>\", literal=true}, {structured=true})\n");
+        try w.writeAll(", path=\"<folder>\", literal=true}\n");
     }
-    try w.writeAll("text(edit_files{paths=r.paths, steps={{find=");
+    try w.writeAll("text(edit{paths=r.qid, steps={{find=");
     try quote(w, old);
     try w.writeAll(", with=");
     try quote(w, new);
@@ -1440,7 +1445,7 @@ fn definitions(
     const w = &out.writer;
     for (targets.files[0..targets.file_count], 0..) |path, index| {
         if (index > 0) w.writeByte('\n') catch return error.OutOfMemory;
-        w.writeAll("text(tools.read{path=") catch return error.OutOfMemory;
+        w.writeAll("text(read{path=") catch return error.OutOfMemory;
         quote(w, path) catch return error.OutOfMemory;
         w.writeAll(", symbols={") catch return error.OutOfMemory;
         for (targets.names[index][0..targets.name_counts[index]], 0..) |name, k| {
@@ -1505,19 +1510,6 @@ fn leading_number(text: []const u8) ?i64 {
     var end: usize = 0;
     while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
     return std.fmt.parseInt(i64, text[0..end], 10) catch null;
-}
-
-/// The common folder of two relative paths ("." when none); a slice of `a`.
-fn common_folder(a: []const u8, b: []const u8) []const u8 {
-    var end: usize = 0;
-    var index: usize = 0;
-    while (index <= a.len and index <= b.len) : (index += 1) {
-        const a_end = index == a.len or a[index] == '/';
-        const b_end = index == b.len or b[index] == '/';
-        if (a_end and b_end) end = index;
-        if (index == a.len or index == b.len or a[index] != b[index]) break;
-    }
-    return if (end == 0) "." else a[0..end];
 }
 
 /// The first `name{...}` block of a script (its braces), or null.
@@ -1608,7 +1600,7 @@ test "guide parity replay: a scratch write does not hide the sibling test" {
         .{ .name = "write", .args = "{\"path\":\"/tmp/callcount/count.py\"}" },
         .{ .name = "bash", .args = "{}", .failed = true },
     })}, false);
-    const old_temp = "/Users/vallahor/projects/ymir/.ymir/local/tmp/" ++
+    const old_temp = "/tmp/project/.ymir/local/tmp/" ++
         "yw_f73ea51e514566d5/rand-ref-c/tmp.VUxsvj/callcount/";
     _ = try guide.turn(arena, context, &.{script_of(&.{.{
         .name = "edit",
@@ -1633,7 +1625,7 @@ test "guide parity replay: a scratch write does not hide the sibling test" {
         "[ymir guide] If you will change adapter.odin: its tests are in " ++
             "src/agent/adapter_test.odin. One call reads them with your next reads; " ++
             "read alone later, they cost a round. Reads change nothing.\n" ++
-            "text(tools.read{path=\"src/agent/adapter_test.odin\"})\n<your next reads>",
+            "text(read{path=\"src/agent/adapter_test.odin\"})\n<your next reads>",
         line,
     );
 }
@@ -1655,7 +1647,11 @@ test "guide: Search uses summary thresholds and skips a batch that reads code" {
     other.text = "summary: 3 occurrences of send_all in 1 file\n";
     const two = try guide.hint_search(a, ctx, &.{ grep, other }, false);
     try testing.expect(std.mem.startsWith(u8, two, "Hits in 4 files"));
-    try testing.expect(std.mem.endsWith(u8, two, "from=\"h2\"}},view=\"full\"})"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        two,
+        "text(read{paths=g1.qid}); text(read{paths=g2.qid})",
+    ));
     for ([_][]const u8{ "read", "scout", "lsp" }) |name| {
         const reads = [_]Call{ grep, .{ .name = name } };
         try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &reads, false));

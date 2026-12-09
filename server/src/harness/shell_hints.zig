@@ -126,14 +126,14 @@ pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
 
 pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
     .none = "",
-    .log_file = "hint: no log file needed: local r=tools.bash({command=...},{structured=true}) " ++
+    .log_file = "hint: no log file needed: local r=run({cmd=...},{structured=true}) " ++
         "gives r.exit, r.tail and r.spill (the whole output when cut: for l in lines(r.spill) " ++
         "do ... end); a chain that stops at the first failure: steps{{name, command}, ...}",
     .pipe_tail = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above " ++
-        "it: tools.bash({command=...},{structured=true}) gives r.exit, r.tail (the last 30 " ++
+        "it: run({cmd=...},{structured=true}) gives r.exit, r.tail (the last 30 " ++
         "lines) and r.spill (the whole output when cut)",
     .echo_exit = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with " ++
-        "tools.bash(args,{structured=true})), and steps{{name, command}, ...} names the step " ++
+        "run(args,{structured=true})), and steps{{name, command}, ...} names the step " ++
         "that failed",
 });
 
@@ -561,7 +561,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
                 if (a >= 1 and b >= a) {
                     return arena.print(
                         "use Lua instead of sed: " ++
-                            "text(tools.read{{path={f}, offset={d}, limit={d}}})",
+                            "text(read{{path={f}, offset={d}, limit={d}}})",
                         .{ std.json.fmt(w[3], .{}), a, b - a + 1 },
                     );
                 }
@@ -576,7 +576,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
                 );
             }
             return arena.print(
-                "use Lua instead of sed: text(tools.read{{path={f}, offset=1, limit=50}})",
+                "use Lua instead of sed: text(read{{path={f}, offset=1, limit=50}})",
                 .{std.json.fmt(target, .{})},
             );
         },
@@ -863,15 +863,15 @@ test "codemode reference: shell hints" {
         .files = &.{try fixture.dir.realPathFileAlloc(io, path, arena)},
     };
     var shell: Shell = .{};
-    const log = "hint: no log file needed: local r=tools.bash({command=...},{structured=true}) " ++
+    const log = "hint: no log file needed: local r=run({cmd=...},{structured=true}) " ++
         "gives r.exit, r.tail and r.spill (the whole output when cut: for l in " ++
         "lines(r.spill) do ... end); a chain that stops at the first failure: " ++
         "steps{{name, command}, ...}";
     const pipe = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above " ++
-        "it: tools.bash({command=...},{structured=true}) gives r.exit, r.tail (the last " ++
+        "it: run({cmd=...},{structured=true}) gives r.exit, r.tail (the last " ++
         "30 lines) and r.spill (the whole output when cut)";
     const echo = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with " ++
-        "tools.bash(args,{structured=true})), and steps{{name, command}, ...} " ++
+        "run(args,{structured=true})), and steps{{name, command}, ...} " ++
         "names the step that failed";
     const runner_hint = "hint: this is the project's tests runner: tests{packages={\"pk\"}} " ++
         "runs it and returns the failures as data (name, path, line, message) with its exit";
@@ -1428,7 +1428,7 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
 
     const sed_r = try inline_lua_snippet(arena, "sed -n '10,20p' src/main.zig");
     try testing.expect(
-        std.mem.find(u8, sed_r, "tools.read{path=\"src/main.zig\", offset=10, limit=11}") != null,
+        std.mem.find(u8, sed_r, "read{path=\"src/main.zig\", offset=10, limit=11}") != null,
     );
 
     const sed_s = try inline_lua_snippet(arena, "sed 's/foo/bar/g' src/a.zig");

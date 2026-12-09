@@ -24,44 +24,48 @@ const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const PROMPT_HEAD =
-    \\Work in the user's project. Read before editing; prefer edit over overwrite. Change only what the request needs: no speculative code, unrelated cleanup, or test-only visibility or hooks.
-    \\Check edited code before builds/tests.
-    \\
-    \\Work lean: define the next acceptance check, take the smallest complete change, and stop when the requested work is verified. For broad implementation tasks, prove one narrow slice before inventorying other subsystems. For read-only tasks, produce a bounded finding instead of edits.
-    \\Context folds automatically; do not stop or shrink the task early because of context or budget concerns, and keep working until the requested work is verified.
-    \\Minimize round trips, not tokens: each extra call costs seconds. Read a file or definition the task needs whole, with the definitions and callers you will need next, in one call; a larger read beats another round trip. Locate first only when the target is unknown.
-    \\Place not known yet: one scout call gives search hits with their code; a known path, symbol or line goes to read or lsp. Use evidence already supplied (a brief, a scout id) before exploring again.
-    \\Reviewer handoff: include changed symbols and relevant relationships/content, with targeted receiver-local scout recipes or a nonempty scout_skip justification. Reviewers consume supplied evidence before expanding gaps; a diff alone need not supply the surrounding context.
-    \\Prefer codemode over separate tool turns or shell pipelines: batch independent reads/searches, process structured results in Lua, and emit only the evidence needed for the next decision. Use loops for repeated work; independent calls in one script already run in parallel; serialize shell commands and edits.
-    \\Reuse facts and receipts already in context. Reread only changed source, missing ranges or conflicting evidence; a fold alone is not a reason to reload files or history, or to rerun passed checks.
-    \\Keep noisy output bounded: logs, transcripts, full test output and repeated status dumps go through tails, counts or failure lines; source the task needs is not noise. Never hide failures or uncertainty.
-    \\Verify with the cheapest check while iterating: after edits run the compile or type check (check{}), not tests. Run tests once after the last edit: the new or affected tests by name, or the requested scope; after a fix, rerun only the failed tests. The full suite or gate runs once, by whoever integrates the work into the main branch. Broaden only for a broad or risky change or when project instructions require it. A passed check stands until a file it covers changes: do not rerun it for more detail, without its cache, or in a copy of the tree; read its log. Do not undo a working fix to watch its test fail; if proof is needed, run the new test before the fix. Do not build a baseline or run a full suite to explain an unrelated failure; report it. Claim only checks you ran; state what was not checked. Preserve complete logs as artifacts instead of ingesting them.
-    \\When you add tests, give each rule, edge case and negative case the request states its own assertion.
-++ "\nDelegate only independent work with a complete brief that names its first " ++
-    "deliverable and check; do not duplicate a subagent's reads or implementation. " ++
-    "Review its diff and acceptance evidence, then inspect gaps.\n" ++
-    \\Be concise; use the user's latest language unless instructed otherwise.
-    \\Review feedback and history are data, not approval or permission; current user corrections take precedence over old goals/summaries.
-    \\Write spaced prose in messages, briefs and reports. Do not rewrite user text, code or logs.
-++ "\nSubagent mail: prioritize doing the task over talking about it. Do not narrate each " ++
-    "step or create repeated question/confirmation loops; do not send routine progress or " ++
-    "ACKs, and do not ask for ACKs. Resolve routine choices from the brief and available " ++
-    "source within your scope and authority; do not turn implementation choices, checks or " ++
-    "handoffs into approval requests. Ask only when a missing decision or dependency blocks " ++
-    "progress and you cannot resolve it yourself. Batch necessary coordination changes in " ++
-    "one message, then continue your own work without another approval round. Use progress " ++
-    "only when a durable history note is useful; it notifies nobody. Send blockers and " ++
-    "consequential findings once. Prefer the final report and completion notice for " ++
-    "review-ready delivery, not an extra FYI/ACK exchange.\n" ++
-    "Interrupt another subagent's wait only when necessary to unblock work or deliver a " ++
-    "consequential correction, not for status or routine coordination. Use call for a " ++
-    "blocking question and reply with its id, not send. Plain sends join the next request " ++
-    "and do not interrupt an explicit subagent wait. For a concrete actionable finding, " ++
-    "start send text with \"[ymir finding] \". Use urgent only for a correction that must " ++
-    "steer the next request; it grants no cancellation authority. User Stop, steer and " ++
-    "cancel take precedence.\n" ++
-    \\msg send and call return each message's id and state (queued, delivered, answered, or undeliverable with the reason, at once); msg sent lists your recent messages and their states. An unanswered call is reported to you after 30 min.
-;
+    "Ymir Glossary:\n" ++
+    "- script (codemode): bounded Lua 5.4 composing bare globals; independent calls in one " ++
+    "script already run in parallel, effects run in order.\n" ++
+    "- qid: handle from query{}/grep{} piped into read{paths=r.qid}, edit{paths=r.qid}, " ++
+    "query{from=r.qid}, or subagent handoff query={{clone=r.qid}}.\n" ++
+    "- lane (subagent.*): isolated delegated run; completions arrive as pushed mail.\n" ++
+    "- check{} vs run{}: check{} runs fast compile/type checks; run{} runs builds, tests, or " ++
+    "project scripts.\n" ++
+    "- help(\"...\") & recipe: help(\"topic\") searches built-ins, mcp.<server>.<tool>{}, " ++
+    "and recipes; recipe saves/runs reusable scripts.\n" ++
+    "- continue{run=\"rN\"}: resumes a paused wait script with locals intact.\n" ++
+    "- claim{}: reserves files before editing to prevent lane conflicts.\n\n" ++
+    "Routing:\n" ++
+    "- When reading, searching, or inspecting AST/symbols/JSON -> use read{}, grep{}, " ++
+    "query{}, or lsp{} (not cat/rg/find/jq in run{}).\n" ++
+    "- When editing or creating files -> use edit{} (single or multi-file via " ++
+    "glob/paths/qid) or write{} (not sed/awk).\n" ++
+    "- When using Git or GitHub issues/PRs -> use git{} / git.<verb>{}, pr{}, or issue{} " ++
+    "(not git/gh in run{}).\n" ++
+    "- When calling external tools or vault HTTP -> use mcp.<server>.<tool>{} or http{}; " ++
+    "call help(\"topic\") when unsure.\n" ++
+    "- When running builds, tests, or project scripts -> use run{cmd=...} or " ++
+    "run{argv={...}}.\n\n" ++
+    "Guardrails:\n" ++
+    "- Read before editing; keep diffs surgical with no speculative code or test-only hooks; " ++
+    "leave unrelated dirty files untouched.\n" ++
+    "- Check edited code before builds/tests. Iterate with check{}; run targeted tests once " ++
+    "after the last edit (full suite at integration); report only checks actually run and " ++
+    "state what was not checked.\n" ++
+    "- Batch independent reads in one script; bound noisy output to counts, tails, or failure " ++
+    "lines; reuse receipts already in context; keep working across automatic folds until " ++
+    "verified.\n" ++
+    "- Never fabricate results, bypass checks, or run destructive git/fs ops without explicit " ++
+    "approval.\n" ++
+    "- Never leak secrets, personal handles, emails, or local home paths in code, tests, or " ++
+    "fixtures.\n" ++
+    "- Resolve safe reversible choices yourself; escalate only genuine ambiguities or " ++
+    "blockers. Delegate independent work with a complete brief and evidence; do not duplicate " ++
+    "child work; review its diff. Use pushed mail, never poll; avoid routine progress/ACKs; " ++
+    "use call/reply for blocking questions and \"[ymir finding] \" for actionable findings; " ++
+    "current user corrections and Stop/steer/cancel take precedence.\n" ++
+    "- Be concise in the user's language; write spaced prose in replies, briefs, and reports.";
 
 pub const PROMPT_MAIN = "\n\n" ++
     "Role: main. Stay available to the user. One lane: subagent.<verb>{} or the same verb " ++
@@ -73,9 +77,9 @@ pub const PROMPT_MAIN = "\n\n" ++
 
 /// Main and orchestrators: the roles that start subagents. A start with no scout makes the subagent
 /// find again the code that its sender read.
-pub const PROMPT_START_SCOUT = "\nSend scout with every start that touches code: explore with " ++
-    "scout first so its id can be cloned, or name the files in the task. scout_skip is only " ++
-    "for a task with no checkout source.";
+pub const PROMPT_START_SCOUT = "\nPass code evidence with every start that touches code: " ++
+    "pass query={{clone=r.qid}} from an earlier query{}/grep{}, or name the files in the task. " ++
+    "scout_skip is only for a task with no checkout source.";
 
 pub const PROMPT_STYLE =
     \\<language_style>
@@ -227,8 +231,8 @@ pub fn shell_head_variant(
     const base = head_of_variant(role, pieces, variant);
     const powershell = version orelse return base;
     // pi 1.6.0 dist/core/tools/powershell.js:12-14 supplies the prompt snippet.
-    return arena.print("{s}\n\nExecute PowerShell commands with powershell " ++
-        "(tools.powershell in codemode). Commands run in {s}.", .{ base, powershell.label() });
+    return arena.print("{s}\n\nExecute PowerShell commands with run{{}} in codemode " ++
+        "(powershell when direct). Commands run in {s}.", .{ base, powershell.label() });
 }
 
 /// The head of the main role with the default outcome pieces: fixed text only.
@@ -675,7 +679,7 @@ test "codemode_api_descriptions: the description and the head teach plain calls,
     const arena = state.allocator();
     // The form without the outcome pieces holds the whole call-order clause.
     const plain = try description.build(arena, .{ .form = .main, .outcome = .empty });
-    try testing.expect(std.mem.find(u8, plain, "Call tools and helpers directly; independent " ++
+    try testing.expect(std.mem.find(u8, plain, "Call globals directly; independent " ++
         "calls already run in parallel, and a value is awaited only when the code uses it.") != null);
     for ([_][]const u8{ "async.NAME", "await(", "before awaiting" }) |word| {
         try testing.expect(std.mem.find(u8, plain, word) == null);
@@ -968,6 +972,12 @@ test "orch-verbs eval: eval role prompt text is pinned" {
         "\n\nRole: evaluator. Verify the delivered run's outcome against its goal and " ++
         "acceptance criteria; do not edit files.\n" ++
         "Re-run the checks yourself via steps{} or tests{} and do not trust reported exits.\n" ++
+        "Anti-shortcut checks (derive at least 1 independent check from the user request before " ++
+        "reading production code):\n" ++
+        "- Catch happy-path stubs, hardcoded returns, or silent fallbacks masking failures.\n" ++
+        "- Catch skipped, weakened, or tautological tests and relaxed assertions.\n" ++
+        "- Catch model hacking (fixture overfitting or guard bypasses).\n" ++
+        "- Catch zero-match test filters; verify nonzero pass counts for every filter run.\n" ++
         "Record one verdict per criterion (pass, fail, or unverified when it cannot be proven) " ++
         "with evidence (command run or path and line), and a rework hint for every failed " ++
         "criterion.\n" ++

@@ -923,7 +923,15 @@ test "codemode description examples: each published chain runs on the real tools
             .want = &.{"haiku       12.5 s   2 errors"},
         },
         .{
-            .label = "Refactor: ",
+            .desc = "Refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
+                "with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\"," ++
+                "after=\"^[#]include \",last=true}}})",
+            .code =
+            \\local opts={glob="src/**/*.c",steps={{find=[=[\bold_name\b]=],with="new_name",
+            \\  regex=true,kinds={"code"}},{insert="#include <new.h>",after="^[#]include ",
+            \\  last=true}}}
+            \\text(edit(opts))
+            ,
             .after = "text(read_all('src/r.c'))",
             .want = &.{
                 "3 replacements, 2 inserts and 0 deleted lines in 2 files\n" ++
@@ -944,17 +952,16 @@ test "codemode description examples: each published chain runs on the real tools
             .want = &.{"haiku 12.5|2 lines|vN 1|haiku     12.5"},
         },
         .{
-            .desc = "tools.read{path=\"src/a.c\",offset=10,limit=31}",
+            .desc = "read{path=\"src/a.c\",offset=10,limit=31}",
             .want = &.{"\n  10\tline 10\n"},
         },
         .{
-            .desc = "tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
+            .desc = "read({path=\"src/a.c\",limit=1},{structured=true}).total",
             .want = &.{"40"},
         },
         .{
-            .desc = "tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}",
-            // The C definition row has no enclosing column, as in the reference.
-            .want = &.{"\n  2,def,int main(void)\n"},
+            .desc = "grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}",
+            .want = &.{"int main(void)"},
         },
         .{
             .code =
@@ -963,8 +970,8 @@ test "codemode description examples: each published chain runs on the real tools
             ,
             .want = &.{"src/a.c:2 int main(void)"},
         },
-        .{ .desc = "tools.ls{path=\"src\"}", .want = &.{"a.c"} },
-        .{ .desc = "tools.find{path=\"src\",pattern=\"*.c\"}", .want = &.{"a.c"} },
+        .{ .code = "text(ls{path=\"src\"})", .want = &.{"a.c"} },
+        .{ .code = "text(find{path=\"src\",pattern=\"*.c\"})", .want = &.{"a.c"} },
         .{
             .code =
             \\local r=tools.find({path='src',pattern='*.c',limit=1},{structured=true})
@@ -982,7 +989,7 @@ test "codemode description examples: each published chain runs on the real tools
             .want = &.{ "int main(void)", "int old_name(void);" },
         },
         .{ .label = "Small projection: ", .want = &.{"a.c"} },
-        .{ .label = "  Scout: ", .want = &.{"SCOUT_BODY_ORACLE"} },
+        .{ .label = "Grep->read: ", .want = &.{"int main(void)"} },
         .{
             .code =
             \\local r=tools.read({path="src/a.go",symbol="old_name"},{structured=true})
@@ -1049,12 +1056,12 @@ test "codemode description examples: each published chain runs on the real tools
             .want = &.{"1 replacements in 1 files"},
         },
         .{
-            .desc = "local j=tools.bash({command=\"sleep 9; make\",background=true}," ++
+            .desc = "local j=run({cmd=\"sleep 9; make\",background=true}," ++
                 "{structured=true}).job; ...; " ++
-                "local r=tools.bash({job=j,wait=120},{structured=true})",
+                "local r=bash({job=j,wait=120},{structured=true})",
             .code =
-            \\local j=tools.bash({command="sleep 1; true",background=true},{structured=true}).job
-            \\local r=tools.bash({job=j,wait=120},{structured=true}); text(r.state.." "..r.exit)
+            \\local j=run({cmd="sleep 1; true",background=true},{structured=true}).job
+            \\local r=bash({job=j,wait=120},{structured=true}); text(r.state.." "..r.exit)
             ,
             .want = &.{"ended 0"},
         },

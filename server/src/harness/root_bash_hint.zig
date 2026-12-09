@@ -501,7 +501,7 @@ fn render(arena: Allocator, scope: Scope, path: []const u8, form: Form) Allocato
 }
 
 fn write_form(writer: *Writer, root: []const u8, form: Form) Writer.Error!void {
-    try writer.writeAll(ROOT_TEXT ++ "\ntext(tools.");
+    try writer.writeAll(ROOT_TEXT ++ "\ntext(");
     switch (form) {
         .grep => |search| try writer.print("grep{{pattern=[=[{s}]=], ", .{search.pattern}),
         .find => try writer.writeAll("find{"),
@@ -577,57 +577,57 @@ test "root bash hint: exact reference call forms" {
     const cases = [_]struct { command: []const u8, call: []const u8 }{
         .{
             .command = "grep -rn \"split_lines ::\" $(tool home)/lib/core/strings",
-            .call = "text(tools.grep{pattern=[=[split_lines ::]=], path=\"tc:core/strings\"})",
+            .call = "text(grep{pattern=[=[split_lines ::]=], path=\"tc:core/strings\"})",
         },
         .{
             .command = "cd x && rg -g '*.x' Println \"$MOD_CACHE/fmt\" | head -5",
-            .call = "text(tools.grep{pattern=[=[Println]=], path=\"mods:fmt\", glob=\"*.x\"})",
+            .call = "text(grep{pattern=[=[Println]=], path=\"mods:fmt\", glob=\"*.x\"})",
         },
         .{
             .command = "grep -r -e Print ${MOD_CACHE}",
-            .call = "text(tools.grep{pattern=[=[Print]=], path=\"mods:\"})",
+            .call = "text(grep{pattern=[=[Print]=], path=\"mods:\"})",
         },
         .{
             .command = "grep -n 'clone_value\\|^Null' $(tool home)/lib/core/strings/*.x | head",
-            .call = "text(tools.grep{pattern=[=[clone_value|^Null]=], " ++
+            .call = "text(grep{pattern=[=[clone_value|^Null]=], " ++
                 "path=\"tc:core/strings\", glob=\"*.x\"})",
         },
         .{
             .command = "grep -rn 'a+b(c)\\.d[[:alnum:]]' `tool home`/lib/core",
-            .call = "text(tools.grep{pattern=[=[a\\+b\\(c\\)\\.d[[:alnum:]]]=], path=\"tc:core\"})",
+            .call = "text(grep{pattern=[=[a\\+b\\(c\\)\\.d[[:alnum:]]]=], path=\"tc:core\"})",
         },
         .{
             .command = "grep -rniF 'a.b' \"$(tool home)/lib/core\"",
-            .call = "text(tools.grep{pattern=[=[a.b]=], path=\"tc:core\", " ++
+            .call = "text(grep{pattern=[=[a.b]=], path=\"tc:core\", " ++
                 "ignoreCase=true, literal=true})",
         },
         .{
             .command = "egrep --after-context=2 --regexp='a+|b$' /sdk/pkg",
-            .call = "text(tools.grep{pattern=[=[a+|b$]=], path=\"sdk:pkg\"})",
+            .call = "text(grep{pattern=[=[a+|b$]=], path=\"sdk:pkg\"})",
         },
         .{
             .command = "fgrep -A3 -- -x /sdk/pkg",
-            .call = "text(tools.grep{pattern=[=[-x]=], path=\"sdk:pkg\", literal=true})",
+            .call = "text(grep{pattern=[=[-x]=], path=\"sdk:pkg\", literal=true})",
         },
         .{
             .command = "find /sdk/pkg -name '*.x' -type f -print",
-            .call = "text(tools.find{path=\"sdk:pkg\", pattern=\"*.x\"})",
+            .call = "text(find{path=\"sdk:pkg\", pattern=\"*.x\"})",
         },
         .{
             .command = "find /sdk/pkg",
-            .call = "text(tools.find{path=\"sdk:pkg\", pattern=\"*\"})",
+            .call = "text(find{path=\"sdk:pkg\", pattern=\"*\"})",
         },
         .{
             .command = "ls -la ~/sdk/pkg",
-            .call = "text(tools.ls{path=\"sdk:pkg\"})",
+            .call = "text(ls{path=\"sdk:pkg\"})",
         },
         .{
             .command = "ls -R /sdk/pkg; /bin/cat '/sdk/pkg/a h'\nfind /sdk/pkg",
-            .call = "text(tools.read{path=\"sdk:pkg/a h\"})",
+            .call = "text(read{path=\"sdk:pkg/a h\"})",
         },
         .{
             .command = "# ls /sdk/pkg; find /sdk/pkg\ncat /sdk/pkg/a\\\"b",
-            .call = "text(tools.read{path=\"sdk:pkg/a\\\"b\"})",
+            .call = "text(read{path=\"sdk:pkg/a\\\"b\"})",
         },
     };
     for (cases) |case| {

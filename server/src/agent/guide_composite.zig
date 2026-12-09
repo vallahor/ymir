@@ -210,17 +210,17 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
     const w = &edit.writer;
     switch (count) {
         0 => w.writeAll(
-            "oldText=[=[<the lines to fix>]=], newText=[=[<the fix>]=]",
+            "old=[=[<the lines to fix>]=], new=[=[<the fix>]=]",
         ) catch return error.OutOfMemory,
         1 => w.print(
-            "oldText=[=[{s}]=], newText=[=[<the fix>]=]",
+            "old=[=[{s}]=], new=[=[<the fix>]=]",
             .{olds[0]},
         ) catch return error.OutOfMemory,
         else => {
             w.writeAll("edits={") catch return error.OutOfMemory;
             for (olds[0..count], 0..) |old, index| {
                 w.print(
-                    "\n  {{oldText=[=[{s}]=], newText=[=[<the fix>]=]",
+                    "\n  {{old=[=[{s}]=], new=[=[<the fix>]=]",
                     .{old},
                 ) catch return error.OutOfMemory;
                 if (options.near) w.print(", near={d}", .{ats[index]}) catch
@@ -255,8 +255,8 @@ fn c1(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
 fn write_c1(w: *Writer, state: *const State, fill: Fill) Writer.Error!void {
     try w.print("{s}\nlocal p = ", .{TEXT.get(.c1)});
     try quote(w, fill.path);
-    try w.print("\nlocal m = mark{{}}\ntools.edit{{path=p, {s}}}\nlocal ok, rep = {s}\nif not " ++
-        "ok then text(rep); text(tools.read{{path=p, offset={s}, limit={d}}}); revert(m) " ++
+    try w.print("\nlocal m = mark{{}}\nedit{{path=p, {s}}}\nlocal ok, rep = {s}\nif not " ++
+        "ok then text(rep); text(read{{path=p, offset={s}, limit={d}}}); revert(m) " ++
         "return end\nlocal r = {s}\nif not r.ok then text(r) end", .{
         fill.edit,
         state.verify_call,
@@ -306,13 +306,13 @@ fn write_c2(
     code: []const u8,
     symbol: []const u8,
 ) Writer.Error!void {
-    try w.print("{s}\ntext(tools.read{{path=", .{TEXT.get(.c2)});
+    try w.print("{s}\ntext(read{{path=", .{TEXT.get(.c2)});
     try quote(w, path);
-    try w.print(", offset={d}, limit=11}})\ntext(tools.read{{path=", .{offset});
+    try w.print(", offset={d}, limit=11}})\ntext(read{{path=", .{offset});
     try quote(w, code);
     try w.writeAll(", symbol=");
     try quote(w, symbol);
-    try w.writeAll("})\ntext(tools.grep{pattern=[=[<the asserted name>]=], path=");
+    try w.writeAll("})\ntext(grep{pattern=[=[<the asserted name>]=], path=");
     try quote(w, folder_of(path));
     try w.writeAll(", context=3})");
 }
@@ -334,7 +334,7 @@ fn write_c4(w: *Writer, path: []const u8, verify_call: []const u8) Writer.Error!
     try w.print("{s}\nlocal p, old = ", .{TEXT.get(.c4)});
     try quote(w, path);
     try w.print(", [=[<the lines to replace>]=]\nfor i, new in ipairs{{[=[<fix A>]=], [=[<fix " ++
-        "B>]=]}} do\n  local m = mark{{}}\n  tools.edit{{path=p, oldText=old, newText=new}}\n " ++
+        "B>]=]}} do\n  local m = mark{{}}\n  edit{{path=p, old=old, new=new}}\n " ++
         " local r = {s}\n  if r.ok then text(\"kept fix \" .. i) break end\n  text(r); " ++
         "revert(m)\nend", .{verify_call});
 }
@@ -383,8 +383,8 @@ fn c9(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
     } else return "";
     const key = try std.mem.join(arena, " ", state.changed.items);
     if (!try once(state, try arena.print("C9 {s}", .{key}))) return "";
-    return arena.print("{s}\n{s}\ntools.edit{{path=\"<the file with the bug>\", oldText=[=[<the " ++
-        "buggy lines>]=], newText=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
+    return arena.print("{s}\n{s}\nedit{{path=\"<the file with the bug>\", old=[=[<the " ++
+        "buggy lines>]=], new=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
 }
 
 /// tests{packages={<the changed files' folders>}<rest>}.
@@ -444,10 +444,10 @@ pub fn c1_resume(
 }
 
 fn write_resume_code(w: *Writer, state: *const State, fill: Fill) Writer.Error!void {
-    try w.writeAll("local m = mark{}\ntools.edit{path=");
+    try w.writeAll("local m = mark{}\nedit{path=");
     try quote(w, fill.path);
     try w.print(
-        ", {s}}}\nlocal ok, rep = {s}\nif not ok then text(rep); text(tools.read{{path=",
+        ", {s}}}\nlocal ok, rep = {s}\nif not ok then text(rep); text(read{{path=",
         .{ fill.edit, state.verify_call },
     );
     try quote(w, fill.path);
@@ -458,7 +458,7 @@ fn write_resume_code(w: *Writer, state: *const State, fill: Fill) Writer.Error!v
 pub const RESUME_CHECK = "resume: run r{d} kept (the failed check at s{d} stopped it before " ++
     "s{d}). If the fix changes only the lines the check names: one call resume{{run=\"r{d}\", " ++
     "code=[[...]]}} runs the fix and the same check, then {s} with the kept locals; {s}. Each " ++
-    "oldText below is one of those lines as it is in the file now, and the same check names " ++
+    "old below is one of those lines as it is in the file now, and the same check names " ++
     "any line still left, so no read or search comes first. If the check fails again, the " ++
     "code prints the report and those lines, undoes the fix and ends: {s} do not run. If the " ++
     "fix needs another change, send a whole script{s}.";
@@ -647,13 +647,13 @@ test "guide composite: C1 near gives each edits entry near=LINE and keeps a repe
     defer state.deinit();
     try state.set(&state.fail_locs, "src/a.zig:2\nsrc/a.zig:3");
     const near = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd, .near = true });
-    try testing.expectEqualStrings("edits={\n  {oldText=[=[const b = x;]=], newText=[=[<the " ++
-        "fix>]=], near=2},\n  {oldText=[=[const b = x;]=], newText=[=[<the fix>]=], " ++
+    try testing.expectEqualStrings("edits={\n  {old=[=[const b = x;]=], new=[=[<the " ++
+        "fix>]=], near=2},\n  {old=[=[const b = x;]=], new=[=[<the fix>]=], " ++
         "near=3}}", near.edit);
-    // Without near the repeated line is left out: one oldText.
+    // Without near the repeated line is left out: one old.
     const plain = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd });
     try testing.expectEqualStrings(
-        "oldText=[=[const b = x;]=], newText=[=[<the fix>]=]",
+        "old=[=[const b = x;]=], new=[=[<the fix>]=]",
         plain.edit,
     );
 }
@@ -699,10 +699,10 @@ test "guide composite: C1 fills the failing lines of a failed check, once, and n
     const options: Options = .{ .io = testing.io, .cwd = cwd, .revert = true };
     const text = try composite(&state, arena, options);
     try testing.expectEqualStrings(comptime TEXT.get(.c1) ++ "\nlocal p = \"src/a.zig\"\nlocal " ++
-        "m = mark{}\ntools.edit{path=p, edits={\n  {oldText=[=[const b = x;]=], " ++
-        "newText=[=[<the fix>]=]},\n  {oldText=[=[const c = y;]=], newText=[=[<the " ++
+        "m = mark{}\nedit{path=p, edits={\n  {old=[=[const b = x;]=], " ++
+        "new=[=[<the fix>]=]},\n  {old=[=[const c = y;]=], new=[=[<the " ++
         "fix>]=]}}}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(tools.read{path=p, offset=1, limit=11}); revert(m) return end\nlocal r = " ++
+        "text(read{path=p, offset=1, limit=11}); revert(m) return end\nlocal r = " ++
         "steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r) end", text);
     try testing.expectEqualStrings(
         "The verification failed at src/a.zig:2 after the edits of src/a.zig. " ++
@@ -762,8 +762,8 @@ test "guide composite: C9 sees a new test fail, fixes and sees it pass" {
     defer tests_only.deinit();
     try tests_only.set(&tests_only.done_call, "tests{packages={\"src\"}}");
     try testing.expectEqualStrings(comptime TEXT.get(.c9) ++ "\ntests{packages={\"src\"}, " ++
-        "expect=\"fail\"}\ntools.edit{path=\"<the file with the bug>\", oldText=[=[<the buggy " ++
-        "lines>]=], newText=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}})", try composite(
+        "expect=\"fail\"}\nedit{path=\"<the file with the bug>\", old=[=[<the buggy " ++
+        "lines>]=], new=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}})", try composite(
         &tests_only,
         arena,
         .{ .io = testing.io },
@@ -774,8 +774,8 @@ test "guide composite: C9 sees a new test fail, fixes and sees it pass" {
     try testing.expectEqualStrings("", try composite(&bare, arena, .{ .io = testing.io }));
     bare.declared = true;
     try testing.expectEqualStrings(comptime TEXT.get(.c9) ++ "\ntests{packages={\"tests\"}, " ++
-        "names={\"<the new test>\"}, expect=\"fail\"}\ntools.edit{path=\"<the file with the " ++
-        "bug>\", oldText=[=[<the buggy lines>]=], newText=[=[<the fix>]=]}\ntext(tests{package" ++
+        "names={\"<the new test>\"}, expect=\"fail\"}\nedit{path=\"<the file with the " ++
+        "bug>\", old=[=[<the buggy lines>]=], new=[=[<the fix>]=]}\ntext(tests{package" ++
         "s={\"tests\"}, names={\"<the new test>\"}})", try composite(
         &bare,
         arena,
@@ -790,7 +790,7 @@ const STOP = "head\nresume: run r1 kept (s2's outcome stopped it before s3). If 
 const RESUME_LINE = "resume: run r1 kept (the failed check at s2 stopped it before s3). If the " ++
     "fix changes only the lines the check names: one call resume{run=\"r1\", code=[[...]]} " ++
     "runs the fix and the same check, then s3 with the kept locals; s1-s2 do not run again " ++
-    "and their effects stay. Each oldText below is one of those lines as it is in the file " ++
+    "and their effects stay. Each old below is one of those lines as it is in the file " ++
     "now, and the same check names any line still left, so no read or search comes first. If " ++
     "the check fails again, the code prints the report and those lines, undoes the fix and " ++
     "ends: s3 do not run. If the fix needs another change, send a whole script that does not " ++
@@ -844,9 +844,9 @@ test "guide composite: a failed check that stopped a kept run gets C1 in its res
     try testing.expect(try c1_resume(&state, arena, options, &texts));
     try testing.expectEqualStrings("other", texts[0]);
     try testing.expectEqualStrings("head\n" ++ RESUME_LINE ++ "\nresume{run=\"r1\", " ++
-        "code=[[do\nlocal m = mark{}\ntools.edit{path=\"src/a.zig\", oldText=[=[const b = x;" ++
-        "]=], newText=[=[<the fix>]=]}\nlocal ok, rep = check{}\nif not ok then text(rep); " ++
-        "text(tools.read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return " ++
+        "code=[[do\nlocal m = mark{}\nedit{path=\"src/a.zig\", old=[=[const b = x;" ++
+        "]=], new=[=[<the fix>]=]}\nlocal ok, rep = check{}\nif not ok then text(rep); " ++
+        "text(read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return " ++
         "end\nend]]}\ntail", texts[1]);
     // C1 is shown for this check now.
     try testing.expectEqualStrings("", try composite(&state, arena, options));

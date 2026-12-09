@@ -1201,7 +1201,7 @@ test "explore reference: the result and guide give only one filled template" {
             .failed = result.is_error,
             .nested = nested,
         }}, explored);
-        const occurrences = std.mem.find(u8, line, "op=\"occurrences\",pattern=\"add_two\"");
+        const occurrences = std.mem.find(u8, line, "grep{pattern=\"add_two\", path=\"src\"}");
         try testing.expectEqual(!on, occurrences != null);
         if (on) {
             const expected = "[ymir guide] No change yet. Next: the remaining reads in one " ++
@@ -4832,11 +4832,11 @@ test "prompt variant: ready_edit changes only the edit example" {
 }
 
 // no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-test "prompt variant: exact_anchor changes only the oldText sentence" {
+test "prompt variant: exact_anchor changes only the old sentence" {
     try expect_prompt_variant(
         "\"exact_anchor\"",
-        "oldText must match once; include enough exact surrounding context.",
-        "Build oldText from the exact file bytes (including tabs and spaces), " ++
+        "old must match once; include enough exact surrounding context.",
+        "Build old from the exact file bytes (including tabs and spaces), " ++
             "with enough unchanged context to match once.",
     );
 }
@@ -4844,23 +4844,22 @@ test "prompt variant: exact_anchor changes only the oldText sentence" {
 test "prompt variant: scout_at_search changes only the search line" {
     try expect_prompt_variant(
         "\"scout_at_search\"",
-        "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
-            "structured items have path,line,col,text,symbol,kind;",
-        "  Search (a count, a file list, or a pattern in a known file; a place not " ++
-            "known yet goes to scout): tools.grep{pattern=\"main\",path=\"src\"," ++
-            "glob=\"*.c\"}; structured items have path,line,col,text,symbol,kind;",
+        "  Search: grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text}",
+        "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
+            "goes to query{}): grep{pattern?, path?, glob?, regex?, limit?} -> " ++
+            "{rows,paths,qid,text}",
     );
 }
 
 test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
     try expect_prompt_variant(
         "\"shell_pairs\"",
-        "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
-            "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
-        "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
-            "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
-            "grep/rg -> tools.grep or refs{name=\"X\",path=\"src\"}; " ++
-            "find/ls -> tools.find, tools.ls; git log/diff/show -> git{}",
+        "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
+        "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+            "grep/rg -> grep{} or refs{name=\"X\",path=\"src\"}; " ++
+            "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
     );
 }
 

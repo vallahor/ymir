@@ -277,7 +277,7 @@ test "library roots: site packages, dependencies, settings and bash supply roots
     // The guide gives the Root hint; the bash result carries none.
     try testing.expectEqualStrings("", bash.nav);
     try testing.expectEqualStrings(
-        "text(tools.grep{pattern=[=[ell]=], path=\"deep:\"})",
+        "text(grep{pattern=[=[ell]=], path=\"deep:\"})",
         try fixture.harness.root_hint(fixture.arena(), try fixture.arena().print(
             "grep -rn ell {s}",
             .{try fixture.path("learnt/deep")},
