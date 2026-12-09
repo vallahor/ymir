@@ -5,9 +5,11 @@
 //! never hold it (`cleanup_artifacts.zig`): git takes ignored files with the tree. A dirty tree or
 //! a branch that is not merged waits: the parent is asked first, at most `CLEANUP_ASKS`
 //! times; then only a person decides (`cleanup_why` starts with `needs you: `). An approval
-//! of the parent or the person removes it. Git never forces: `git worktree remove` and `git branch
-//! -d`, never `--force`,
-//! `-D` or a repository-wide prune; only a person's discard forces (`--force`, `-D`). Removal is
+//! of the parent or the person removes it. Git never forces worktree removal (`git worktree
+//! remove`, never `--force` or a repository-wide prune) except on a person's discard (`--force`,
+//! `-D`). Direct-ancestor branches delete with `git branch -d`; only a clean, non-live, non-held
+//! run's own `ymir/<run_id>` branch proven patch-equivalent via `git cherry` (0 `+` commits)
+//! deletes with `git branch -D`. Removal is
 //! verified (the path and the git registry entry
 //! are gone) before the run is saved `done`. The git work runs on a pool thread, like the
 //! start's preparation.
@@ -60,10 +62,19 @@ pub const DISK_SAMPLE_MS: i64 = CHECK_MS;
 /// Trees whose last status the cleaner keeps; past it the oldest entry goes.
 const STATUS_CACHE_MAX = 32;
 
+/// How a run's branch is merged into its base branch.
+pub const MergeKind = enum {
+    none,
+    ancestor,
+    patch_equivalent,
+};
+
 /// What git says about a run's tree.
 pub const Facts = struct {
-    /// The branch is an ancestor of the base.
+    /// The branch is merged into the base (direct ancestor or patch-equivalent).
     merged: bool,
+    /// How the branch was classified as merged into the base.
+    merge_kind: MergeKind = .none,
     /// The tree has changes, untracked files or ignored files that are not build outputs.
     dirty: bool,
     /// The paths that hold the tree (`cleanup_artifacts.tree_work`); "" when it is clean.
@@ -311,10 +322,10 @@ pub fn facts_of(
     held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
     ended: bool,
 ) !Facts {
-    const merged = try merged_of(io, memory, root, branch, base);
+    const merge_kind = try merge_kind_of(io, memory, root, branch, base);
     var worktrees_buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
     const worktrees = worktrees_of(&worktrees_buffer, root) orelse return error.PathTooLong;
-    return facts_read(io, memory, worktrees, path, "", merged, held_buffer, ended);
+    return facts_read(io, memory, worktrees, path, "", merge_kind, held_buffer, ended);
 }
 
 /// The folder of the run trees of the repository at `root`. Null: the path does not fit.
@@ -324,7 +335,63 @@ pub fn worktrees_of(buffer: *[prep_module.PATH_MAX + 32]u8, root: []const u8) ?[
         null;
 }
 
-/// The branch is an ancestor of the base (no branch: merged).
+/// Parses bounded `git cherry` stdout. Returns `.patch_equivalent` only when stdout is
+/// non-empty, not truncated, ends with `'\n'`, has at least one commit line, and every line is
+/// `"- <full-hex-oid>"` (zero `"+ "` unmerged commits and no malformed lines).
+pub fn parse_git_cherry(stdout: []const u8) MergeKind {
+    if (stdout.len == 0 or stdout.len >= OUTPUT_MAX) return .none;
+    if (stdout[stdout.len - 1] != '\n') return .none;
+    const body = stdout[0 .. stdout.len - 1];
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    var matched_commits: usize = 0;
+    while (lines.next()) |raw_line| {
+        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+            raw_line[0 .. raw_line.len - 1]
+        else
+            raw_line;
+        const oid = std.mem.cutPrefix(u8, line, "- ") orelse return .none;
+        if (oid.len != 40 and oid.len != 64) return .none;
+        for (oid) |ch| {
+            if (!std.ascii.isHex(ch)) return .none;
+        }
+        matched_commits += 1;
+    }
+    return if (matched_commits > 0) .patch_equivalent else .none;
+}
+
+/// Classifies how `branch` is merged into `base` (no branch: `.ancestor`).
+/// Falls back to `git cherry -- <base> <branch>` only when `merge-base --is-ancestor` fails.
+pub fn merge_kind_of(
+    io: Io,
+    memory: []u8,
+    root: []const u8,
+    branch: []const u8,
+    base: []const u8,
+) !MergeKind {
+    if (branch.len == 0) return .ancestor;
+    const base_ref = if (base.len == 0) "HEAD" else base;
+    if (branch[0] == '-' or base_ref[0] == '-') return .none;
+    if ((try git(io, memory, root, &.{ "merge-base", "--is-ancestor", branch, base_ref })) ==
+        .succeeded)
+    {
+        return .ancestor;
+    }
+    const cherry = git(
+        io,
+        memory,
+        root,
+        &.{ "cherry", "--", base_ref, branch },
+    ) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .none,
+    };
+    return switch (cherry) {
+        .succeeded => |stdout| parse_git_cherry(stdout),
+        .failed => .none,
+    };
+}
+
+/// True when `branch` is merged into `base` (direct ancestor or patch-equivalent; no branch: true).
 pub fn merged_of(
     io: Io,
     memory: []u8,
@@ -332,10 +399,14 @@ pub fn merged_of(
     branch: []const u8,
     base: []const u8,
 ) !bool {
-    if (branch.len == 0) return true;
-    const base_ref = if (base.len == 0) "HEAD" else base;
-    return (try git(io, memory, root, &.{ "merge-base", "--is-ancestor", branch, base_ref })) ==
-        .succeeded;
+    return (try merge_kind_of(io, memory, root, branch, base)) != .none;
+}
+
+/// True only when `branch` is the exact managed branch `ymir/<run_id>` for a non-empty `run_id`.
+fn is_run_branch(branch: []const u8, run_id: []const u8) bool {
+    if (run_id.len == 0) return false;
+    const suffix = std.mem.cutPrefix(u8, branch, "ymir/") orelse return false;
+    return std.mem.eql(u8, suffix, run_id);
 }
 
 /// The facts of a tree whose merge state is known: git status, after the deletion of the
@@ -346,14 +417,20 @@ fn facts_read(
     worktrees: []const u8,
     path: []const u8,
     run_id: []const u8,
-    merged: bool,
+    merge_kind: MergeKind,
     held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
     ended: bool,
 ) !Facts {
+    const merged = merge_kind != .none;
     if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, worktrees, path);
     const held = (try artifacts.tree_work_for_run(io, memory, path, run_id, held_buffer)) orelse
         return error.GitFailed;
-    return .{ .merged = merged, .dirty = held.len != 0, .held = held };
+    return .{
+        .merged = merged,
+        .merge_kind = merge_kind,
+        .dirty = held.len != 0,
+        .held = held,
+    };
 }
 
 /// Removes an approved tree and its branch, then verifies the removal (on a pool thread).
@@ -389,8 +466,11 @@ pub fn remove_for_run(
         else => return .{ .refused = .{ .evidence_move = @errorName(err) } },
     };
     if (evidence_out) |dst| dst.* = moved;
+    const patch_equivalent_own_branch = !force and
+        is_run_branch(branch, run_id) and
+        (try merge_kind_of(io, memory, root, branch, options.base)) == .patch_equivalent;
     var prepared: ?branch_ledger.PreparedBundle = null;
-    if (branch.len != 0) {
+    if (branch.len != 0 and !patch_equivalent_own_branch) {
         prepared = branch_ledger.prepare_bundle(
             io,
             memory,
@@ -423,19 +503,38 @@ pub fn remove_for_run(
     }
     var branch_deleted = false;
     if (branch.len != 0) {
-        branch_deleted = true;
-        branch_ledger.delete_branch_prepared(
-            io,
-            memory,
-            root,
-            branch,
-            prepared.?,
-            force,
-        ) catch |err| switch (err) {
-            error.BranchDeleteFailed => branch_deleted = false,
-            error.Canceled => return error.Canceled,
-            else => return .{ .refused = .no_bundle },
-        };
+        if (patch_equivalent_own_branch) {
+            const kind = try merge_kind_of(io, memory, root, branch, options.base);
+            branch_deleted = switch (kind) {
+                .patch_equivalent => (try git(
+                    io,
+                    memory,
+                    root,
+                    &.{ "branch", "-D", "--", branch },
+                )) == .succeeded,
+                .ancestor => (try git(
+                    io,
+                    memory,
+                    root,
+                    &.{ "branch", "-d", "--", branch },
+                )) == .succeeded,
+                .none => false,
+            };
+        } else {
+            branch_deleted = true;
+            branch_ledger.delete_branch_prepared(
+                io,
+                memory,
+                root,
+                branch,
+                prepared.?,
+                force,
+            ) catch |err| switch (err) {
+                error.BranchDeleteFailed => branch_deleted = false,
+                error.Canceled => return error.Canceled,
+                else => return .{ .refused = .no_bundle },
+            };
+        }
     }
     // Verified, not assumed: no file at the path and no registry entry.
     if (Io.Dir.cwd().statFile(io, path, .{})) |_| {
@@ -478,6 +577,7 @@ const Job = struct {
     recorded_branch_removed: bool = false,
     evidence_moved: EvidenceMoved = .{},
     merged: bool = false,
+    merge_kind: MergeKind = .none,
     bundle_path_buffer: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined,
     bundle_path: []const u8 = "",
     /// The run as the check began.
@@ -1175,6 +1275,7 @@ fn run_job(context: *anyopaque) void {
         .cleanup_asks = job.asks,
     };
     job.merged = facts.merged;
+    job.merge_kind = facts.merge_kind;
     const step = next(&run, facts, &job.why_buffer);
     job.cleanup = step.cleanup;
     job.why = step.why;
@@ -1196,9 +1297,14 @@ fn run_job(context: *anyopaque) void {
 /// the user deleted free the tree and the held paths stay current.
 fn check_facts(job: *Job) !Facts {
     var stamp = (try artifacts.stamp_of(job.io, job.path)) orelse return error.NotWorktree;
-    stamp.merged = try merged_of(job.io, job.memory, job.root, job.branch, job.base);
+    const merge_kind = try merge_kind_of(job.io, job.memory, job.root, job.branch, job.base);
+    stamp.merged = merge_kind != .none;
     if (job.cached) |cached| {
-        if (std.meta.eql(cached, stamp)) return .{ .merged = stamp.merged, .dirty = false };
+        if (std.meta.eql(cached, stamp)) return .{
+            .merged = stamp.merged,
+            .merge_kind = merge_kind,
+            .dirty = false,
+        };
     }
     trim_tree(job);
     if (job.canceled) return error.Canceled;
@@ -1210,7 +1316,7 @@ fn check_facts(job: *Job) !Facts {
         worktrees,
         job.path,
         job.before.id,
-        stamp.merged,
+        merge_kind,
         &job.held_buffer,
         job.state.terminal(),
     );
@@ -1299,14 +1405,23 @@ fn remove_retained(job: *Job) void {
         job.root,
         job.before.id,
     ) orelse "";
-    job.branch_removed = retained.remove_merged_branch(
-        job.io,
-        job.memory,
-        &saved,
-        job.before.id,
-        job.base,
-        bpath,
-    ) catch false;
+    job.branch_removed = if (job.merge_kind == .patch_equivalent)
+        remove_patch_equivalent_branch(
+            job.io,
+            job.memory,
+            &saved,
+            job.before.id,
+            job.base,
+        ) catch false
+    else
+        retained.remove_merged_branch(
+            job.io,
+            job.memory,
+            &saved,
+            job.before.id,
+            job.base,
+            bpath,
+        ) catch false;
     if (job.branch_removed and bpath.len != 0) {
         if (Io.Dir.cwd().statFile(job.io, bpath, .{})) |_| {
             job.bundle_path = bpath;
@@ -1317,6 +1432,48 @@ fn remove_retained(job: *Job) void {
         std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
     else
         std.mem.print(&job.why_buffer, "removed: {s}; the branch {s} stays", .{ job.path, job.branch }) catch "removed";
+}
+
+/// Deletes a patch-equivalent managed run branch (`ymir/<id>`) using `git branch -D` only
+/// after re-verifying the branch name, saved tip, patch equivalence (0 `+` commits via
+/// `git cherry`), and that no worktree still has it checked out.
+fn remove_patch_equivalent_branch(
+    io: Io,
+    memory: []u8,
+    saved: *const Run,
+    id: []const u8,
+    base: []const u8,
+) !bool {
+    if (base.len == 0 or std.mem.eql(u8, base, "HEAD")) return false;
+    if (!is_run_branch(saved.wt_branch, id)) return false;
+    if (saved.wt_tip.len == 0) return false;
+    var ref_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const ref = std.mem.print(&ref_buf, "refs/heads/ymir/{s}", .{id}) catch return false;
+    const current_tip = switch (try git(io, memory, saved.wt_repo, &.{
+        "rev-parse", "--verify", "--quiet", ref,
+    })) {
+        .succeeded => |stdout| std.mem.trim(u8, stdout, " \r\n"),
+        .failed => return false,
+    };
+    if (!std.mem.eql(u8, current_tip, saved.wt_tip)) return false;
+    const kind = try merge_kind_of(io, memory, saved.wt_repo, saved.wt_branch, base);
+    if (kind == .none) return false;
+    const registry = switch (try git(io, memory, saved.wt_repo, &.{
+        "worktree", "list", "--porcelain", "-z",
+    })) {
+        .succeeded => |stdout| stdout,
+        .failed => return false,
+    };
+    if (!std.mem.startsWith(u8, registry, "worktree ") or
+        !std.mem.endsWith(u8, registry, "\x00\x00")) return false;
+    var entries = std.mem.splitScalar(u8, registry, 0);
+    while (entries.next()) |entry| {
+        const checked_out = std.mem.cutPrefix(u8, entry, "branch ") orelse continue;
+        if (std.mem.eql(u8, checked_out, ref)) return false;
+    }
+    const flag: []const u8 = if (kind == .patch_equivalent) "-D" else "-d";
+    return (try git(io, memory, saved.wt_repo, &.{ "branch", flag, "--", saved.wt_branch })) ==
+        .succeeded;
 }
 
 const EVIDENCE_DEPTH_MAX: u32 = 32;
@@ -3295,4 +3452,550 @@ test "subagents cleanup: C25 has_verified_bundle_for_run verifies path, bundle, 
         root,
         "yw_ok",
     ));
+}
+
+fn test_git_ok(io: Io, memory: []u8, dir: []const u8, args: []const []const u8) !void {
+    try testing.expect((try git(io, memory, dir, args)) == .succeeded);
+}
+
+fn test_init_main_repo(io: Io, memory: []u8, root: []const u8) !void {
+    try test_git_ok(io, memory, root, &.{ "init", "-q", "-b", "main" });
+    try test_git_ok(io, memory, root, &.{ "config", "user.email", "t@t" });
+    try test_git_ok(io, memory, root, &.{ "config", "user.name", "t" });
+    try test_commit_file(io, memory, root, "base.txt", "base\n", "init");
+}
+
+fn test_commit_file(
+    io: Io,
+    memory: []u8,
+    dir: []const u8,
+    name: []const u8,
+    body: []const u8,
+    message: []const u8,
+) !void {
+    var path_buf: [1024]u8 = undefined;
+    const file_path = try std.mem.print(&path_buf, "{s}/{s}", .{ dir, name });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = body });
+    try test_git_ok(io, memory, dir, &.{ "add", "--", name });
+    try test_git_ok(io, memory, dir, &.{ "commit", "-q", "-m", message });
+}
+
+fn test_rev_parse(io: Io, memory: []u8, dir: []const u8, rev: []const u8, out: []u8) ![]const u8 {
+    const res = try git(io, memory, dir, &.{ "rev-parse", "--verify", "--quiet", rev });
+    try testing.expect(res == .succeeded);
+    const trimmed = std.mem.trim(u8, res.succeeded, " \r\n");
+    return copy(out, trimmed);
+}
+
+fn test_branch_exists(io: Io, memory: []u8, root: []const u8, branch: []const u8) !bool {
+    var ref_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const ref = try std.mem.print(&ref_buf, "refs/heads/{s}", .{branch});
+    return (try git(io, memory, root, &.{ "rev-parse", "--verify", "--quiet", ref })) == .succeeded;
+}
+
+fn test_run_cleaner_to_idle(
+    cleaner: *Cleaner,
+    scheduler: *Scheduler,
+    exec: *InlineExecutor,
+    now_ms: i64,
+) !void {
+    cleaner.sweep(scheduler, now_ms);
+    var processed: usize = 0;
+    var guard: usize = 0;
+    while (processed < exec.count and guard < 16) : (guard += 1) {
+        const tok = exec.tokens[processed];
+        processed += 1;
+        try cleaner.finish(scheduler, tok);
+    }
+    try testing.expectEqual(exec.count, processed);
+}
+
+fn test_ended_run_on_base(
+    s: *Scheduler,
+    id: []const u8,
+    tree: []const u8,
+    branch: []const u8,
+    base: []const u8,
+) !u32 {
+    const gpa = s.gpa;
+    const run: Run = .{ .id = id, .parent = "sup:s1", .task = "t" };
+    const index = try s.start(try run.clone(gpa));
+    try s.actor.get(index).set(gpa, "wt_path", tree);
+    try s.actor.get(index).set(gpa, "wt_branch", branch);
+    try s.actor.get(index).set(gpa, "wt_base", base);
+    s.actor.get(index).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
+    return index;
+}
+
+test "subagents cleanup: direct ancestor merge classifies .ancestor and cleans up" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, JOB_MEMORY);
+    defer gpa.free(memory);
+
+    try test_init_main_repo(io, memory, root);
+    var wt_buf: [1024]u8 = undefined;
+    const wt = try std.mem.print(&wt_buf, "{s}/wt_anc", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_anc", wt, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt, "anc.txt", "ancestor work\n", "ancestor commit");
+    try test_git_ok(io, memory, root, &.{ "merge", "--ff-only", "-q", "ymir/yw_anc" });
+
+    var held_buf: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts = try facts_of(io, memory, root, wt, "ymir/yw_anc", "main", &held_buf, true);
+    try testing.expectEqual(MergeKind.ancestor, facts.merge_kind);
+    try testing.expect(facts.merged);
+    try testing.expect(!facts.dirty);
+    try testing.expectEqual(@as(?CleanupRefusal, null), check_route_delete(.{
+        .run_id = "yw_anc",
+        .base = "main",
+        .live = false,
+        .facts = facts,
+        .has_verified_bundle = false,
+    }));
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 100 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const idx = try test_ended_run_on_base(&s, "yw_anc", wt, "ymir/yw_anc", "main");
+
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    try test_run_cleaner_to_idle(&cleaner, &s, &exec, 100);
+
+    try testing.expectEqual(Cleanup.done, s.actor.get(idx).cleanup);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt, .{}));
+    try testing.expect(!try test_branch_exists(io, memory, root, "ymir/yw_anc"));
+}
+
+test "subagents cleanup: cherry-pick commits classify .patch_equivalent and delete branch" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, JOB_MEMORY);
+    defer gpa.free(memory);
+
+    try test_init_main_repo(io, memory, root);
+
+    // 1. Single-commit cherry-pick onto an advanced main, cleaned via Cleaner.
+    var wt1_buf: [1024]u8 = undefined;
+    const wt1 = try std.mem.print(&wt1_buf, "{s}/wt_cp1", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_cp1", wt1, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt1, "cp1.txt", "single cherry\n", "cp1");
+    var c1_buf: [64]u8 = undefined;
+    const c1 = try test_rev_parse(io, memory, wt1, "HEAD", &c1_buf);
+    try test_commit_file(io, memory, root, "main1.txt", "main moved\n", "main advance");
+    try testing.expect((try git(io, memory, root, &.{ "cherry-pick", c1 })) == .succeeded);
+
+    var held_buf: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts1 = try facts_of(io, memory, root, wt1, "ymir/yw_cp1", "main", &held_buf, true);
+    try testing.expectEqual(MergeKind.patch_equivalent, facts1.merge_kind);
+    try testing.expect(facts1.merged);
+    try testing.expect(!facts1.dirty);
+    try testing.expectEqual(@as(?CleanupRefusal, null), check_route_delete(.{
+        .run_id = "yw_cp1",
+        .base = "main",
+        .live = false,
+        .facts = facts1,
+        .has_verified_bundle = false,
+    }));
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 200 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const idx1 = try test_ended_run_on_base(&s, "yw_cp1", wt1, "ymir/yw_cp1", "main");
+
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    try test_run_cleaner_to_idle(&cleaner, &s, &exec, 200);
+
+    try testing.expectEqual(Cleanup.done, s.actor.get(idx1).cleanup);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt1, .{}));
+    try testing.expect(!try test_branch_exists(io, memory, root, "ymir/yw_cp1"));
+
+    // 2. Multi-commit cherry-pick onto main, cleaned via remove_for_run for ymir/<run_id>.
+    var wt2_buf: [1024]u8 = undefined;
+    const wt2 = try std.mem.print(&wt2_buf, "{s}/wt_cp2", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_cp2", wt2, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt2, "cp2_a.txt", "first\n", "cp2 a");
+    var c2a_buf: [64]u8 = undefined;
+    const c2a = try test_rev_parse(io, memory, wt2, "HEAD", &c2a_buf);
+    try test_commit_file(io, memory, wt2, "cp2_b.txt", "second\n", "cp2 b");
+    var c2b_buf: [64]u8 = undefined;
+    const c2b = try test_rev_parse(io, memory, wt2, "HEAD", &c2b_buf);
+    try test_commit_file(io, memory, root, "main2.txt", "main moved again\n", "main advance 2");
+    try testing.expect((try git(io, memory, root, &.{ "cherry-pick", c2a, c2b })) == .succeeded);
+
+    const facts2 = try facts_of(io, memory, root, wt2, "ymir/yw_cp2", "main", &held_buf, true);
+    try testing.expectEqual(MergeKind.patch_equivalent, facts2.merge_kind);
+    try testing.expect(facts2.merged);
+    try testing.expect(!facts2.dirty);
+
+    var b2_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const b2_path = branch_ledger.bundle_path_for(&b2_buf, root, "yw_cp2").?;
+    try testing.expectEqual(
+        Outcome{ .removed = true },
+        try remove_for_run(
+            io,
+            memory,
+            root,
+            wt2,
+            "ymir/yw_cp2",
+            b2_path,
+            .{ .base = "main" },
+            "yw_cp2",
+            false,
+            null,
+        ),
+    );
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt2, .{}));
+    try testing.expect(!try test_branch_exists(io, memory, root, "ymir/yw_cp2"));
+
+    // 3. Non-run branch (not ymir/<run_id>) must NOT be force-deleted with -D
+    // even when patch-equivalent.
+    var wt3_buf: [1024]u8 = undefined;
+    const wt3 = try std.mem.print(&wt3_buf, "{s}/wt_other", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "feature/other", wt3, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt3, "other.txt", "other\n", "other commit");
+    var c3_buf: [64]u8 = undefined;
+    const c3 = try test_rev_parse(io, memory, wt3, "HEAD", &c3_buf);
+    try test_commit_file(io, memory, root, "main3.txt", "main moved 3\n", "main advance 3");
+    try testing.expect((try git(io, memory, root, &.{ "cherry-pick", c3 })) == .succeeded);
+
+    var b3_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const b3_path = branch_ledger.bundle_path_for(&b3_buf, root, "yw_cp3").?;
+    try testing.expectEqual(
+        Outcome{ .removed = false },
+        try remove_for_run(
+            io,
+            memory,
+            root,
+            wt3,
+            "feature/other",
+            b3_path,
+            .{ .base = "main" },
+            "yw_cp3",
+            false,
+            null,
+        ),
+    );
+    try testing.expect(try test_branch_exists(io, memory, root, "feature/other"));
+}
+
+test "subagents cleanup: rebased commits onto main classify .patch_equivalent and clean up" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, JOB_MEMORY);
+    defer gpa.free(memory);
+
+    try test_init_main_repo(io, memory, root);
+    var wt_buf: [1024]u8 = undefined;
+    const wt = try std.mem.print(&wt_buf, "{s}/wt_reb", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_reb", wt, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt, "reb1.txt", "rebase one\n", "reb 1");
+    try test_commit_file(io, memory, wt, "reb2.txt", "rebase two\n", "reb 2");
+
+    // Advance main, then rebase a copy of ymir/yw_reb onto main and fast-forward main.
+    // ymir/yw_reb still points to the pre-rebase SHAs (not an ancestor of main).
+    try test_commit_file(io, memory, root, "main_ahead.txt", "ahead\n", "main ahead");
+    try test_git_ok(io, memory, root, &.{ "checkout", "-q", "-b", "rebased_tmp", "ymir/yw_reb" });
+    try test_git_ok(io, memory, root, &.{ "rebase", "-q", "main" });
+    try test_git_ok(io, memory, root, &.{ "checkout", "-q", "main" });
+    try test_git_ok(io, memory, root, &.{ "merge", "--ff-only", "-q", "rebased_tmp" });
+    try test_git_ok(io, memory, root, &.{ "branch", "-d", "rebased_tmp" });
+
+    var held_buf: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts = try facts_of(io, memory, root, wt, "ymir/yw_reb", "main", &held_buf, true);
+    try testing.expectEqual(MergeKind.patch_equivalent, facts.merge_kind);
+    try testing.expect(facts.merged);
+    try testing.expect(!facts.dirty);
+    try testing.expectEqual(@as(?CleanupRefusal, null), check_route_delete(.{
+        .run_id = "yw_reb",
+        .base = "main",
+        .live = false,
+        .facts = facts,
+        .has_verified_bundle = false,
+    }));
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 300 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const idx = try test_ended_run_on_base(&s, "yw_reb", wt, "ymir/yw_reb", "main");
+
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    try test_run_cleaner_to_idle(&cleaner, &s, &exec, 300);
+
+    try testing.expectEqual(Cleanup.done, s.actor.get(idx).cleanup);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt, .{}));
+    try testing.expect(!try test_branch_exists(io, memory, root, "ymir/yw_reb"));
+}
+
+test "subagents cleanup: partial cherry-pick stays .none and refuses cleanup" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, JOB_MEMORY);
+    defer gpa.free(memory);
+
+    try test_init_main_repo(io, memory, root);
+    var wt_buf: [1024]u8 = undefined;
+    const wt = try std.mem.print(&wt_buf, "{s}/wt_part", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_part", wt, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt, "picked.txt", "picked\n", "picked commit");
+    var picked_buf: [64]u8 = undefined;
+    const picked_sha = try test_rev_parse(io, memory, wt, "HEAD", &picked_buf);
+    try test_commit_file(io, memory, wt, "unpicked.txt", "still unmerged\n", "unpicked commit");
+
+    // Pick only the first commit onto main; the second commit remains unmerged.
+    try test_commit_file(io, memory, root, "main_step.txt", "step\n", "main step");
+    try testing.expect((try git(io, memory, root, &.{ "cherry-pick", picked_sha })) == .succeeded);
+
+    var held_buf: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts = try facts_of(io, memory, root, wt, "ymir/yw_part", "main", &held_buf, true);
+    try testing.expectEqual(MergeKind.none, facts.merge_kind);
+    try testing.expect(!facts.merged);
+    try testing.expect(!facts.dirty);
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .not_merged_not_saved),
+        check_route_delete(.{
+            .run_id = "yw_part",
+            .base = "main",
+            .live = false,
+            .facts = facts,
+            .has_verified_bundle = false,
+        }),
+    );
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 400 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const idx = try test_ended_run_on_base(&s, "yw_part", wt, "ymir/yw_part", "main");
+
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    try test_run_cleaner_to_idle(&cleaner, &s, &exec, 400);
+
+    try testing.expectEqual(Cleanup.waiting, s.actor.get(idx).cleanup);
+    try testing.expectEqualStrings(
+        "cleanup waits for approval: the branch is not merged",
+        s.actor.get(idx).cleanup_why,
+    );
+    _ = try Io.Dir.cwd().statFile(io, wt, .{});
+    try testing.expect(try test_branch_exists(io, memory, root, "ymir/yw_part"));
+}
+
+test "subagents cleanup: dirty worktree after cherry-pick is still refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, JOB_MEMORY);
+    defer gpa.free(memory);
+
+    try test_init_main_repo(io, memory, root);
+    var wt_buf: [1024]u8 = undefined;
+    const wt = try std.mem.print(&wt_buf, "{s}/wt_dirty", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_dirty", wt, "main" },
+    )) == .succeeded);
+    try test_commit_file(io, memory, wt, "cp.txt", "cherry work\n", "cherry work");
+    var sha_buf: [64]u8 = undefined;
+    const sha = try test_rev_parse(io, memory, wt, "HEAD", &sha_buf);
+    try test_commit_file(io, memory, root, "main_d.txt", "main\n", "main move");
+    try testing.expect((try git(io, memory, root, &.{ "cherry-pick", sha })) == .succeeded);
+
+    // Leave uncommitted work in the worktree after cherry-pick.
+    var dirty_file_buf: [1024]u8 = undefined;
+    const dirty_file = try std.mem.print(&dirty_file_buf, "{s}/uncommitted.txt", .{wt});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = dirty_file, .data = "wip\n" });
+
+    var held_buf: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts = try facts_of(io, memory, root, wt, "ymir/yw_dirty", "main", &held_buf, true);
+    try testing.expectEqual(MergeKind.patch_equivalent, facts.merge_kind);
+    try testing.expect(facts.merged);
+    try testing.expect(facts.dirty);
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .dirty_tree),
+        check_route_delete(.{
+            .run_id = "yw_dirty",
+            .base = "main",
+            .live = false,
+            .facts = facts,
+            .has_verified_bundle = false,
+        }),
+    );
+
+    // remove_for_run without force refuses dirty worktree and preserves both worktree and branch.
+    var b_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const b_path = branch_ledger.bundle_path_for(&b_buf, root, "yw_dirty").?;
+    const outcome = try remove_for_run(
+        io,
+        memory,
+        root,
+        wt,
+        "ymir/yw_dirty",
+        b_path,
+        .{ .base = "main" },
+        "yw_dirty",
+        false,
+        null,
+    );
+    try testing.expect(outcome == .refused);
+    _ = try Io.Dir.cwd().statFile(io, wt, .{});
+    try testing.expect(try test_branch_exists(io, memory, root, "ymir/yw_dirty"));
+
+    // Cleaner also holds the dirty worktree and never removes it or its branch.
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 500 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const idx = try test_ended_run_on_base(&s, "yw_dirty", wt, "ymir/yw_dirty", "main");
+
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    try test_run_cleaner_to_idle(&cleaner, &s, &exec, 500);
+
+    try testing.expectEqual(Cleanup.waiting, s.actor.get(idx).cleanup);
+    try testing.expect(std.mem.find(u8, s.actor.get(idx).cleanup_why, "uncommitted.txt") != null);
+    _ = try Io.Dir.cwd().statFile(io, wt, .{});
+    try testing.expect(try test_branch_exists(io, memory, root, "ymir/yw_dirty"));
+}
+
+test "subagents cleanup: parse_git_cherry edge cases" {
+    const sha1_a = "0123456789abcdef0123456789abcdef01234567";
+    const sha1_b = "fedcba9876543210fedcba9876543210fedcba98";
+    const sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Empty or blank-only output -> .none (must have at least one commit).
+    try testing.expectEqual(MergeKind.none, parse_git_cherry(""));
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("\n"));
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("\r\n"));
+
+    // Only "- " lines with valid full SHA-1 / SHA-256 -> .patch_equivalent.
+    try testing.expectEqual(MergeKind.patch_equivalent, parse_git_cherry("- " ++ sha1_a ++ "\n"));
+    try testing.expectEqual(
+        MergeKind.patch_equivalent,
+        parse_git_cherry("- " ++ sha1_a ++ "\n- " ++ sha1_b ++ "\n"),
+    );
+    try testing.expectEqual(MergeKind.patch_equivalent, parse_git_cherry("- " ++ sha1_a ++ "\r\n"));
+    try testing.expectEqual(MergeKind.patch_equivalent, parse_git_cherry("- " ++ sha256 ++ "\n"));
+
+    // Any "+ " unmerged commit -> .none.
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("+ " ++ sha1_a ++ "\n"));
+    try testing.expectEqual(
+        MergeKind.none,
+        parse_git_cherry("- " ++ sha1_a ++ "\n+ " ++ sha1_b ++ "\n"),
+    );
+    try testing.expectEqual(
+        MergeKind.none,
+        parse_git_cherry("+ " ++ sha1_a ++ "\n- " ++ sha1_b ++ "\n"),
+    );
+
+    // Malformed lines -> .none.
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("fatal: bad revision\n"));
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("-" ++ sha1_a ++ "\n"));
+    try testing.expectEqual(
+        MergeKind.none,
+        parse_git_cherry("- 0123456789abcdef0123456789abcdef0123456z\n"),
+    );
+    try testing.expectEqual(
+        MergeKind.none,
+        parse_git_cherry("- " ++ sha1_a ++ " subject\n"),
+    );
+    try testing.expectEqual(
+        MergeKind.none,
+        parse_git_cherry("- " ++ sha1_a ++ "\n\n- " ++ sha1_b ++ "\n"),
+    );
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("- 0123456789abcdef\n"));
+
+    // Truncated output (missing trailing newline or hitting OUTPUT_MAX ceiling) -> .none.
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("- " ++ sha1_a));
+    try testing.expectEqual(MergeKind.none, parse_git_cherry("- " ++ sha1_a ++ "\n- 012345"));
+
+    const oversized = try testing.allocator.alloc(u8, OUTPUT_MAX);
+    defer testing.allocator.free(oversized);
+    const line = "- " ++ sha1_a ++ "\n";
+    var pos: usize = 0;
+    while (pos + line.len <= oversized.len) : (pos += line.len) {
+        @memcpy(oversized[pos..][0..line.len], line);
+    }
+    @memset(oversized[pos..], 'a');
+    if (oversized.len > 0) oversized[oversized.len - 1] = '\n';
+    try testing.expectEqual(MergeKind.none, parse_git_cherry(oversized));
+
+    // Safe arg rejection: option-like refs return .none without failing.
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    try testing.expectEqual(
+        MergeKind.none,
+        try merge_kind_of(testing.io, memory, ".", "--version", "HEAD"),
+    );
+    try testing.expectEqual(
+        MergeKind.none,
+        try merge_kind_of(testing.io, memory, ".", "HEAD", "--version"),
+    );
 }
