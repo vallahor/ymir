@@ -1484,6 +1484,42 @@ test "derived display title: sidebar row, hover card and tab for short, long and
     try T.expect(std.mem.endsWith(u8, long_tab, "…"));
 }
 
+test "sidebar tree: workflow role renders layers_2 icon, Workflow label, and child connector" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{
+            .session = "yw_wf",
+            .state = "running",
+            .role = "workflow",
+            .agent = "workflow",
+            .name = "deploy",
+            .parent_id = "sup:root",
+            .started_ms = 1000,
+        },
+        .{
+            .session = "yw_sub",
+            .state = "running",
+            .role = "worker",
+            .agent = "worker",
+            .name = "step one",
+            .parent_id = "yw_wf",
+            .depth = 1,
+            .started_ms = 2000,
+        },
+    });
+    try T.expectEqual(.layers_2, (try s.row_icon("child_0_0")).icon);
+    try T.expectEqual(.square, (try s.row_icon("child_0_1")).icon);
+    // Hover card shows "Workflow" metadata label.
+    const row_box = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try T.expect(has_card_text(&s, row_box.x + row_box.width, "Workflow"));
+}
+
 // no reference test: the reference roster had no slot rule for dismissed workers (user shots
 //   2026-12-05: "+6 more" and no row while 6 workers ran).
 test "sidebar: a dismissed ended worker takes no slot from a running one" {

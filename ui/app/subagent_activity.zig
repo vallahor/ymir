@@ -26,6 +26,7 @@ pub const SubagentRole = enum(u8) {
     worker,
     supervisor,
     orchestrator,
+    workflow,
     reviewer,
     specialist,
     oracle,
@@ -37,6 +38,7 @@ pub const SubagentRole = enum(u8) {
             .{ "worker", .worker },
             .{ "supervisor", .orchestrator },
             .{ "orchestrator", .orchestrator },
+            .{ "workflow", .workflow },
             .{ "reviewer", .reviewer },
             .{ "specialist", .specialist },
             .{ "oracle", .oracle },
@@ -49,6 +51,7 @@ pub const SubagentRole = enum(u8) {
             .unknown => "",
             .worker => "subagent",
             .supervisor, .orchestrator => "orchestrator",
+            .workflow => "workflow",
             .reviewer => "reviewer",
             .specialist => "specialist",
             .oracle => "oracle",
@@ -847,6 +850,7 @@ pub fn derived_display_title(
     return switch (input.role) {
         .oracle => "Oracle",
         .supervisor, .orchestrator => "Orchestrator",
+        .workflow => "Workflow",
         .reviewer => "Reviewer",
         .specialist => "Specialist",
         .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed subagent",
@@ -1052,13 +1056,13 @@ fn clip_utf8_ellipsis(text: []const u8, limit: usize, out: []u8) []const u8 {
     return out[0 .. trimmed.len + ell.len];
 }
 
-/// The icon of a worker's role, in its sidebar row, its card and its tab (user decisions
-/// 2026-12-04, lesson 206): supervisor `diamond`, worker `square` (the reference's
-/// worker_role_icon, src/gui/app_worker_metadata.odin:10-19), reviewer `circle`, oracle
+/// The icon of a worker's role, in its sidebar row, its card and its tab (lesson 326):
+/// orchestrator `diamond`, workflow `layers_2`, subagent `square`, reviewer `circle`, oracle
 /// `triangle`. The shape names the role; the status changes only its color.
 pub fn worker_role_icon(role: SubagentRole, specialty: SubagentSpecialty) Icon {
     return switch (role) {
         .supervisor, .orchestrator => .diamond,
+        .workflow => .layers_2,
         .reviewer => .circle,
         .oracle => .triangle,
         .worker, .specialist, .unknown => if (specialty == .review) .circle else .square,
@@ -1076,6 +1080,7 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
 
     const role_label: []const u8 = switch (effective_role) {
         .supervisor, .orchestrator => "Orchestrator",
+        .workflow => "Workflow",
         .reviewer => "Reviewer",
         .specialist => "Specialist",
         .oracle => "Oracle",
@@ -1477,6 +1482,8 @@ test "worker_activity_text: lifecycle overrides outrank observed activity phase"
 // no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04.
 test "worker role icon: each role has its own shape" {
     try testing.expectEqual(Icon.diamond, worker_role_icon(.supervisor, .unknown));
+    try testing.expectEqual(Icon.diamond, worker_role_icon(.orchestrator, .unknown));
+    try testing.expectEqual(Icon.layers_2, worker_role_icon(.workflow, .unknown));
     try testing.expectEqual(Icon.square, worker_role_icon(.worker, .unknown));
     try testing.expectEqual(Icon.square, worker_role_icon(.unknown, .unknown));
     try testing.expectEqual(Icon.square, worker_role_icon(.worker, .scout));
@@ -1501,6 +1508,16 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .worker,
         .specialty = .review,
         .agent = "reviewer",
+    }, &buf));
+    try testing.expectEqual(SubagentRole.workflow, SubagentRole.parse("workflow"));
+    try testing.expectEqualStrings("workflow", SubagentRole.workflow.tag());
+    try testing.expectEqualStrings("Workflow", worker_metadata_label(.{
+        .role = .workflow,
+        .agent = "workflow",
+    }, &buf));
+    try testing.expectEqualStrings("Workflow", worker_metadata_label(.{
+        .role = .unknown,
+        .agent = "workflow",
     }, &buf));
     try testing.expectEqualStrings("Oracle", worker_metadata_label(.{
         .role = .oracle,
