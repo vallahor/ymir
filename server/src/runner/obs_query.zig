@@ -7,6 +7,7 @@ const Io = std.Io;
 const JsonValue = std.json.Value;
 const confine = @import("../search/confine.zig");
 const file_query = @import("../scout/file_query.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const HarnessProcs = @import("../harness/procs.zig");
@@ -18,19 +19,26 @@ pub const Bounds = file_query.Bounds;
 pub const QueryResult = file_query.QueryResult;
 
 /// Default bounds for observability queries (stricter file cap for `logs`).
+/// Row limit, inline bytes, and body bytes resolve dynamically from `ContextBudget.active()`.
 pub const DEFAULT_BOUNDS: Bounds = .{
     .files_max = 64,
     .file_bytes_max = 2 * 1024 * 1024,
     .total_bytes_max = 16 * 1024 * 1024,
     .rows_max = 10_000,
     .walk_dirs_max = 1_024,
-    .default_limit = 64,
+    .default_limit = 0,
     .max_limit = 500,
+    .inline_bytes_max = 0,
+    .body_bytes_max = 0,
 };
 
-const RAW_LINE_BYTES_MAX: usize = 400;
-const MSG_BYTES_MAX: usize = 400;
-const CMD_BYTES_MAX: usize = 200;
+pub fn bounds_for_budget(budget: context_budget.ContextBudget) Bounds {
+    var b = DEFAULT_BOUNDS;
+    b.default_limit = budget.query_default_rows;
+    b.inline_bytes_max = budget.query_inline_bytes;
+    b.body_bytes_max = budget.query_body_bytes_max;
+    return b;
+}
 const DEFAULT_TAIL_LINES: u32 = 200;
 const MAX_WALK_DEPTH: usize = 32;
 
@@ -173,18 +181,37 @@ pub fn execute_json(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     if (request != .object) {
-        return file_query.fail_result("obs_query: request must be a JSON object");
+        return file_query.fail_result(
+            "Error: obs_query: request must be a JSON object.\n" ++
+                "Next step: query{from=\"logs\", path=\".\"}",
+        );
     }
     const obj = request.object;
     const from_val = obj.get("from") orelse
-        return file_query.fail_result("obs_query: missing \"from\" table");
+        return file_query.fail_result(
+            "Error: obs_query: missing \"from\" table.\n" ++
+                "Next step: query{from=\"logs\", path=\".\"}",
+        );
     if (from_val != .string) {
-        return file_query.fail_result("obs_query: \"from\" must be a string");
+        return file_query.fail_result(
+            "Error: obs_query: \"from\" must be a string.\n" ++
+                "Next step: query{from=\"logs\", path=\".\"}",
+        );
     }
     const table = std.meta.stringToEnum(ObsTable, from_val.string) orelse {
+        const sug = file_query.suggest_closest_name(from_val.string, ObsTable.ALL_NAMES);
+        if (sug.len > 0) {
+            return file_query.fail_result(try std.fmt.allocPrint(
+                arena,
+                "Error: obs_query: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
+                    "Next step: query{{from=\"{s}\"}}",
+                .{ from_val.string, sug, sug },
+            ));
+        }
         return file_query.fail_result(try std.fmt.allocPrint(
             arena,
-            "obs_query: unknown table \"{s}\"; valid tables: logs, procs, diagnostics",
+            "Error: obs_query: unknown table \"{s}\"; valid tables: logs, procs, diagnostics.\n" ++
+                "Next step: query{{from=\"logs\", path=\".\"}}",
             .{from_val.string},
         ));
     };
@@ -327,11 +354,13 @@ fn execute_logs(
             req.tail,
             ctx.known_secrets,
             bounds.rows_max,
+            bounds.effective_body_bytes(),
             &raw_rows,
             &scan_truncated,
         );
     }
 
+    const grouped_logs = req.grouped_output orelse (req.group.len == 0);
     return file_query.run_pipeline(
         arena,
         raw_rows.items,
@@ -347,8 +376,8 @@ fn execute_logs(
             .order = req.order,
             .limit = req.limit,
             .offset = req.offset,
-            .grouped_output = req.grouped_output orelse false,
-            .raw_tail_col = null,
+            .grouped_output = grouped_logs,
+            .raw_tail_col = "raw",
         },
         bounds,
     );
@@ -360,6 +389,7 @@ fn collect_log_rows(
     tail_lines: ?u32,
     known_secrets: ?*secret_mask.Known,
     rows_max: usize,
+    body_bytes_max: usize,
     raw_rows: *std.ArrayList(Row),
     scan_truncated: *bool,
 ) Allocator.Error!void {
@@ -406,7 +436,12 @@ fn collect_log_rows(
             scan_truncated.* = true;
             break;
         }
-        const parsed = try parse_log_line(arena, entry.text, known_secrets);
+        const parsed = try parse_log_line(
+            arena,
+            entry.text,
+            known_secrets,
+            body_bytes_max,
+        );
         const norm = try normalize_message(arena, parsed.msg);
 
         var row: Row = .empty;
@@ -440,20 +475,22 @@ fn parse_log_line(
     arena: Allocator,
     line: []const u8,
     known_secrets: ?*secret_mask.Known,
+    body_bytes_max: usize,
 ) Allocator.Error!ParsedLogLine {
     const trimmed = std.mem.trim(u8, line, " \t");
     if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
-        if (try parse_json_log_line(arena, trimmed, known_secrets)) |parsed| {
+        if (try parse_json_log_line(arena, trimmed, known_secrets, body_bytes_max)) |parsed| {
             return parsed;
         }
     }
-    return parse_plain_log_line(arena, trimmed, known_secrets);
+    return parse_plain_log_line(arena, trimmed, known_secrets, body_bytes_max);
 }
 
 fn parse_json_log_line(
     arena: Allocator,
     trimmed: []const u8,
     known_secrets: ?*secret_mask.Known,
+    body_bytes_max: usize,
 ) Allocator.Error!?ParsedLogLine {
     const masked_json = (try secret_mask.mask_json(arena, trimmed, known_secrets)).text;
     const parsed_json = std.json.parseFromSlice(JsonValue, arena, masked_json, .{}) catch |err| {
@@ -482,8 +519,8 @@ fn parse_json_log_line(
     return .{
         .level = level,
         .ts = ts,
-        .msg = cap_text(safe_msg, MSG_BYTES_MAX),
-        .raw = cap_text(safe_raw, RAW_LINE_BYTES_MAX),
+        .msg = file_query.cap_text(safe_msg, body_bytes_max),
+        .raw = file_query.cap_text(safe_raw, body_bytes_max),
         .logger = logger,
         .code = code,
     };
@@ -537,6 +574,7 @@ fn parse_plain_log_line(
     arena: Allocator,
     trimmed: []const u8,
     known_secrets: ?*secret_mask.Known,
+    body_bytes_max: usize,
 ) Allocator.Error!ParsedLogLine {
     const masked = (try secret_mask.replace(arena, trimmed, known_secrets)).text;
     var rest = masked;
@@ -553,8 +591,8 @@ fn parse_plain_log_line(
     return .{
         .level = level,
         .ts = ts,
-        .msg = cap_text(msg, MSG_BYTES_MAX),
-        .raw = cap_text(masked, RAW_LINE_BYTES_MAX),
+        .msg = file_query.cap_text(msg, body_bytes_max),
+        .raw = file_query.cap_text(masked, body_bytes_max),
     };
 }
 
@@ -902,11 +940,6 @@ fn is_digits(s: []const u8) bool {
         if (!std.ascii.isDigit(c)) return false;
     }
     return s.len > 0;
-}
-
-fn cap_text(s: []const u8, max_bytes: usize) []const u8 {
-    if (s.len <= max_bytes) return s;
-    return s[0..max_bytes];
 }
 
 // ============================================================================
@@ -1267,7 +1300,7 @@ fn execute_procs(
             break;
         }
         const masked_cmd = (try secret_mask.replace(arena, entry.cmd, ctx.known_secrets)).text;
-        const capped_cmd = cap_text(masked_cmd, CMD_BYTES_MAX);
+        const capped_cmd = file_query.cap_text(masked_cmd, bounds.effective_body_bytes());
         const proc_name = if (entry.name.len > 0)
             entry.name
         else
@@ -1301,7 +1334,7 @@ fn execute_procs(
             .limit = req.limit,
             .offset = req.offset,
             .grouped_output = req.grouped_output orelse false,
-            .raw_tail_col = null,
+            .raw_tail_col = "cmd",
         },
         bounds,
     );
@@ -1431,10 +1464,13 @@ fn execute_diagnostics(
         try row.put(arena, "col", .{ .int = item.col });
         try row.put(arena, "severity", .{ .string = item.severity.name() });
         try row.put(arena, "code", .{ .string = item.code });
-        try row.put(arena, "message", .{ .string = cap_text(item.message, MSG_BYTES_MAX) });
+        try row.put(arena, "message", .{
+            .string = file_query.cap_text(item.message, bounds.effective_body_bytes()),
+        });
         try raw_rows.append(arena, row);
     }
 
+    const grouped_diags = req.grouped_output orelse (req.group.len == 0);
     return file_query.run_pipeline(
         arena,
         raw_rows.items,
@@ -1450,8 +1486,8 @@ fn execute_diagnostics(
             .order = req.order,
             .limit = req.limit,
             .offset = req.offset,
-            .grouped_output = req.grouped_output orelse false,
-            .raw_tail_col = null,
+            .grouped_output = grouped_diags,
+            .raw_tail_col = "message",
         },
         bounds,
     );
@@ -1476,4 +1512,81 @@ pub fn parse_diag_severity(raw: []const u8) DiagSeverity {
     var buf: [16]u8 = undefined;
     for (trimmed, 0..) |c, i| buf[i] = std.ascii.toLower(c);
     return DIAG_SEV_MAP.get(buf[0..trimmed.len]) orelse .@"error";
+}
+
+test "obs_query: TOON/fx2 omits noisy col while preserving rows and scales with ContextBudget" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Unknown table fuzzy recovery emits Error: + did you mean + Next step:.
+    const bad_req = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        "{\"from\":\"diagnostcs\"}",
+        .{},
+    );
+    const bad_res = try execute_json(testing.io, arena, .{}, bad_req, DEFAULT_BOUNDS);
+    try testing.expect(bad_res.failed);
+    try testing.expect(std.mem.startsWith(u8, bad_res.error_text, "Error: "));
+    try testing.expect(
+        std.mem.find(u8, bad_res.error_text, "did you mean \"diagnostics\"") != null,
+    );
+    try testing.expect(std.mem.find(u8, bad_res.error_text, "Next step:") != null);
+
+    // 2. Diagnostics omits noisy `col` in TOON text, groups by path with samehdr + message:raw,
+    //    preserves `col` in structured `.rows`, and scales default rows with ContextBudget.
+    var diags: std.ArrayList(DiagItem) = .empty;
+    var i: usize = 0;
+    while (i < 45) : (i += 1) {
+        try diags.append(arena, .{
+            .source = .lsp,
+            .path = if (i < 25) "src/a.zig" else "src/b.zig",
+            .line = @intCast(i + 1),
+            .col = 7,
+            .severity = .@"error",
+            .code = "E001",
+            .message = try std.fmt.allocPrint(arena, "diag message {d}", .{i}),
+        });
+    }
+    const ctx: ObsContext = .{ .diagnostics = diags.items };
+
+    {
+        const guard = context_budget.WindowGuard.enter(32_768);
+        defer guard.exit();
+        const compact = try execute(
+            testing.io,
+            arena,
+            ctx,
+            .{ .table = .diagnostics },
+            DEFAULT_BOUNDS,
+        );
+        try testing.expect(!compact.failed);
+        try testing.expectEqual(@as(usize, 20), compact.rows.len);
+        // Structured row preserves `col`.
+        try testing.expectEqual(@as(i64, 7), compact.rows[0].get("col").?.int);
+        // Compact TOON text omits `col` and groups with rawtail `message:raw`.
+        try testing.expect(std.mem.find(u8, compact.text, ",col,") == null);
+        const hdr = "\"src/a.zig\"[20]{source,line,severity,code,message:raw}:";
+        try testing.expect(std.mem.find(u8, compact.text, hdr) != null);
+    }
+
+    {
+        const guard = context_budget.WindowGuard.enter(1_048_576);
+        defer guard.exit();
+        const huge = try execute(
+            testing.io,
+            arena,
+            ctx,
+            .{ .table = .diagnostics },
+            DEFAULT_BOUNDS,
+        );
+        try testing.expect(!huge.failed);
+        try testing.expectEqual(@as(usize, 45), huge.rows.len);
+        // Second group uses samehdr (no repeated `{...}` header).
+        const hdr = "\"src/a.zig\"[25]{source,line,severity,code,message:raw}:";
+        try testing.expect(std.mem.find(u8, huge.text, hdr) != null);
+        try testing.expect(std.mem.find(u8, huge.text, "\"src/b.zig\"[20]:\n") != null);
+    }
 }

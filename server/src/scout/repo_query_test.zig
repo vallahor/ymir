@@ -3,6 +3,10 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const repo_query = @import("repo_query.zig");
 const run_repo_query = repo_query.run_repo_query;
+const run_repo_query_with_options = repo_query.run_repo_query_with_options;
+const Searcher = @import("../search/backends.zig");
+const context_budget = @import("../codemode/context_budget.zig");
+const test_options = @import("test_options");
 const clone_handle = repo_query.clone_handle;
 const glob_match = repo_query.glob_match;
 const CellValue = repo_query.CellValue;
@@ -1096,5 +1100,829 @@ test "repo_query: forgiving ops, order, partial select, fallback, and TOON fx2" 
         );
         try std.testing.expect(!r_not.failed);
         try std.testing.expect(std.mem.find(u8, r_not.text, "fallback:") == null);
+    }
+}
+
+test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limit override" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    // Generate 60 functions plus one with a very long line to exercise row, inline, and body caps.
+    var src_buf: std.Io.Writer.Allocating = .init(arena);
+    const sw = &src_buf.writer;
+    for (0..60) |i| {
+        try sw.print(
+            "pub fn generated_fn_{d:0>3}(a: u64, b: u64) u64 {{ return a + b + {d}; }}\n",
+            .{ i, i },
+        );
+    }
+    try sw.writeAll("pub const LONG_BANNER = \"");
+    for (0..3000) |_| try sw.writeByte('x');
+    try sw.writeAll("\";\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/many.zig", src_buf.written());
+
+    // Compact tier (<= 64K): default rows = 20, inline cap = 8KB, body cap = 2KB.
+    {
+        const guard = context_budget.WindowGuard.enter(32_768);
+        defer guard.exit();
+
+        const r_default = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src/many.zig\"}",
+            true,
+        );
+        try std.testing.expect(!r_default.failed);
+        const parsed = try std.json.parseFromSliceLeaky(
+            JsonValue,
+            arena,
+            r_default.details_json,
+            .{},
+        );
+        try std.testing.expectEqual(@as(i64, 20), parsed.object.get("count").?.integer);
+        try std.testing.expect(parsed.object.get("total").?.integer >= 60);
+        try std.testing.expect(r_default.text.len <= 8 * 1024);
+        try std.testing.expect(std.mem.find(u8, r_default.text, "limit=20") != null);
+
+        // Explicit limit is respected even under compact tier.
+        const r_explicit = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src/many.zig\",\"limit\":5}",
+            true,
+        );
+        try std.testing.expect(!r_explicit.failed);
+        const parsed_exp = try std.json.parseFromSliceLeaky(
+            JsonValue,
+            arena,
+            r_explicit.details_json,
+            .{},
+        );
+        try std.testing.expectEqual(@as(i64, 5), parsed_exp.object.get("count").?.integer);
+
+        // full=true body cap under compact tier is 2KB.
+        const r_long = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"strings\",\"path\":\"src/many.zig\",\"full\":true,\"select\":[\"value\"]}",
+            true,
+        );
+        try std.testing.expect(!r_long.failed);
+        const p_long = try std.json.parseFromSliceLeaky(JsonValue, arena, r_long.details_json, .{});
+        const val_len = p_long.object.get("rows").?.array.items[0].object.get("value").?.string.len;
+        try std.testing.expectEqual(@as(usize, 2 * 1024), val_len);
+    }
+
+    // Huge tier (> 500K): default rows = 200, inline cap = 48KB, body cap = 16KB.
+    {
+        const guard = context_budget.WindowGuard.enter(1_048_576);
+        defer guard.exit();
+
+        const r_huge = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src/many.zig\"}",
+            true,
+        );
+        try std.testing.expect(!r_huge.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r_huge.details_json, .{});
+        try std.testing.expect(parsed.object.get("count").?.integer >= 60);
+        try std.testing.expect(std.mem.find(u8, r_huge.text, "shown: all") != null);
+
+        // full=true preserves the full 3000-byte string under huge tier (16KB body cap).
+        const r_long = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"strings\",\"path\":\"src/many.zig\",\"full\":true,\"select\":[\"value\"]}",
+            true,
+        );
+        try std.testing.expect(!r_long.failed);
+        const p_long = try std.json.parseFromSliceLeaky(JsonValue, arena, r_long.details_json, .{});
+        const val_len = p_long.object.get("rows").?.array.items[0].object.get("value").?.string.len;
+        try std.testing.expectEqual(@as(usize, 3000), val_len);
+    }
+}
+
+test "repo_query: Error-as-prompt recovery with fuzzy suggestions on every error path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const cases = [_]struct { req: []const u8, expect_sub: []const u8 }{
+        .{ .req = "{invalid json", .expect_sub = "valid JSON object" },
+        .{ .req = "{}", .expect_sub = "requires \"from\"" },
+        .{ .req = "{\"from\":\"\"}", .expect_sub = "nonempty string" },
+        .{ .req = "{\"from\":\"symbls\"}", .expect_sub = "symbols" },
+        .{
+            .req = "{\"from\":\"symbols\",\"where\":{\"name\":{\"containz\":\"start\"}}}",
+            .expect_sub = "contains",
+        },
+        .{ .req = "{\"from\":\"symbols\",\"format\":\"tabl\"}", .expect_sub = "table" },
+        .{
+            .req = "{\"from\":\"symbols\",\"group\":\"kind\",\"agg\":{\"n\":{\"cont\":\"*\"}}}",
+            .expect_sub = "count",
+        },
+        .{ .req = "{\"from\":\"ast\",\"path\":\"src\"}", .expect_sub = "match" },
+        .{ .req = "{\"queries\":[]}", .expect_sub = "empty" },
+    };
+
+    for (cases) |c| {
+        const r = try run_repo_query(&fx.scout, arena, c.req, true);
+        try std.testing.expect(r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step: query{") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, c.expect_sub) != null);
+    }
+}
+
+test "repo_query: graceful fallback with fake_fff when libfff_c fails to open" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    var searcher: Searcher = .init(std.testing.allocator, std.testing.io, fx.root_path);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .fff,
+        .rg = "",
+        .fff = .{ .override = test_options.fake_fff },
+    });
+
+    const opts: repo_query.RunOptions = .{ .searcher = &searcher };
+    const rf = try run_repo_query_with_options(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"glob\":\"*.zig\"}",
+        true,
+        opts,
+    );
+    try std.testing.expect(!rf.failed);
+    try std.testing.expect(std.mem.find(u8, rf.details_json, "src/main.zig") != null);
+
+    const rs = try run_repo_query_with_options(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"start_server\"}}",
+        true,
+        opts,
+    );
+    try std.testing.expect(!rs.failed);
+    try std.testing.expect(std.mem.find(u8, rs.details_json, "start_server") != null);
+
+    const rfb = try run_repo_query_with_options(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"START_SERVER\"}}",
+        true,
+        opts,
+    );
+    try std.testing.expect(!rfb.failed);
+    try std.testing.expect(std.mem.find(u8, rfb.text, "fallback:") != null);
+}
+
+test "repo_query: fff 0.11.0 files, prefilter, and 0-hit fuzzy fallback (YMIR_FFF_LIB)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const lib_path = std.testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    var searcher: Searcher = .init(std.testing.allocator, std.testing.io, fx.root_path);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .fff,
+        .rg = "",
+        .fff = .{ .override = lib_path },
+    });
+    const opts: repo_query.RunOptions = .{ .searcher = &searcher };
+
+    // 1. from="files" served via fff_search with frecency column and tabular TOON output.
+    {
+        const r = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"glob\":\"*.zig\",\"select\":[\"path\",\"bytes\",\"frecency\"]}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "{path,bytes,frecency}:") != null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "src/main.zig") != null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "src/config.zig") != null);
+    }
+
+    // 2. from="symbols" with literal where uses fff live_grep_ex + classify pre-filter.
+    {
+        const r = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"start_server\"}}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "start_server") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "\"src/main.zig\"[1]{") != null);
+    }
+
+    // 3. 0 exact hits on typo -> fast fff fuzzy/frecency fallback with clear TOON `fallback:` line.
+    {
+        const r = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"start_servr\"}}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.startsWith(u8, r.text, "summary: symbols (0 rows"));
+        try std.testing.expect(std.mem.find(u8, r.text, "shown: none") != null);
+        const fb_prefix = "fallback: 0 exact hits; showing ";
+        try std.testing.expect(std.mem.find(u8, r.text, fb_prefix) != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "fuzzy/frecency ") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "via fff") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "start_server") != null);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("count").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("total").?.integer);
+        try std.testing.expect(parsed.object.get("fallback_rows").?.array.items.len > 0);
+    }
+
+    // 3b. Verify fallback row extracts matched identifier (not misspelled query term) and
+    // prioritizes `name` over metadata column `kind`.
+    {
+        const r = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\"," ++
+                "\"where\":{\"kind\":\"function\",\"name\":\"start_servr\"}}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const fb_rows = parsed.object.get("fallback_rows").?.array.items;
+        try std.testing.expect(fb_rows.len > 0);
+        for (fb_rows) |row| {
+            const name_val = row.object.get("name").?.string;
+            try std.testing.expect(!std.mem.eql(u8, name_val, "start_servr"));
+        }
+    }
+
+    // 4. 0 exact hits on from="files" typo -> fff fuzzy file fallback.
+    {
+        const r = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":\"main_zg\"}}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r.failed);
+        const fb_prefix = "fallback: 0 exact hits; showing ";
+        try std.testing.expect(std.mem.find(u8, r.text, fb_prefix) != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "via fff") != null);
+    }
+
+    // 5. from="files" with default columns (select omitted) or explicit "lines" never returns null.
+    {
+        const r_def = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"glob\":\"*.zig\"}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r_def.failed);
+        const p_def = try std.json.parseFromSliceLeaky(JsonValue, arena, r_def.details_json, .{});
+        const rows_def = p_def.object.get("rows").?.array.items;
+        try std.testing.expect(rows_def.len >= 2);
+        for (rows_def) |row| {
+            const lv = row.object.get("lines").?;
+            try std.testing.expect(lv == .integer and lv.integer > 0);
+        }
+    }
+
+    // 6. Dotted, hyphenated, and braced literals under scope.len > 0 with ai_mode=true.
+    {
+        try TestFixture.write_file(
+            fx.tmp.dir,
+            "src/literals.zig",
+            "const a = std.mem.eql;\n" ++
+                "pub const DOT = \"literal.dot\";\n" ++
+                "pub const FLAG = \"--flag\";\n" ++
+                "pub const BRACE = \"{a,b}\";\n",
+        );
+        searcher.note_change();
+
+        for ([_][]const u8{ "literal.dot", "--flag", "{a,b}" }) |lit| {
+            const req = try std.fmt.allocPrint(
+                arena,
+                "{{\"from\":\"strings\",\"path\":\"src\",\"where\":{{\"value\":{f}}}}}",
+                .{std.json.fmt(lit, .{})},
+            );
+            const r = try run_repo_query_with_options(&fx.scout, arena, req, true, opts);
+            try std.testing.expect(!r.failed);
+            const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+            try std.testing.expectEqual(@as(i64, 1), parsed.object.get("count").?.integer);
+            try std.testing.expect(std.mem.find(u8, r.details_json, lit) != null);
+        }
+        const r_mem = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"contains\":\"std.mem\"}",
+            true,
+            opts,
+        );
+        try std.testing.expect(!r_mem.failed);
+        try std.testing.expect(std.mem.find(u8, r_mem.details_json, "literals.zig") != null);
+    }
+
+    // 7. Scout.searcher explicit field resolution (no global registry).
+    {
+        fx.scout.searcher = &searcher;
+        defer fx.scout.searcher = null;
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"select\":[\"path\",\"bytes\",\"frecency\"]}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "src/main.zig") != null);
+    }
+}
+
+test "repo_query: dotted, hyphenated, and braced literals under scope and files lines non-null" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/literals.zig",
+        "const a = std.mem.eql;\n" ++
+            "pub const DOT = \"literal.dot\";\n" ++
+            "pub const FLAG = \"--flag\";\n" ++
+            "pub const BRACE = \"{a,b}\";\n",
+    );
+    try TestFixture.write_file(fx.tmp.dir, "src/-flag-file.txt", "line1\nline2\n");
+
+    for ([_][]const u8{ "literal.dot", "--flag", "{a,b}" }) |lit| {
+        const req = try std.fmt.allocPrint(
+            arena,
+            "{{\"from\":\"strings\",\"path\":\"src\",\"where\":{{\"value\":{f}}}}}",
+            .{std.json.fmt(lit, .{})},
+        );
+        const r = try run_repo_query(&fx.scout, arena, req, true);
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        try std.testing.expectEqual(@as(i64, 1), parsed.object.get("count").?.integer);
+    }
+
+    // `from="files"` with omitted select or explicit lines must always produce integer `lines`.
+    const r_files = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\"src\"}",
+        true,
+    );
+    try std.testing.expect(!r_files.failed);
+    const p_files = try std.json.parseFromSliceLeaky(JsonValue, arena, r_files.details_json, .{});
+    for (p_files.object.get("rows").?.array.items) |row| {
+        const lv = row.object.get("lines").?;
+        try std.testing.expect(lv == .integer and lv.integer > 0);
+    }
+
+    // Path hint containing fff grammar byte `-` falls back cleanly and matches `-flag-file.txt`.
+    const r_dash = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"path\":{\"contains\":\"-flag\"}}}",
+        true,
+    );
+    try std.testing.expect(!r_dash.failed);
+    try std.testing.expect(std.mem.find(u8, r_dash.details_json, "-flag-file.txt") != null);
+}
+
+test "repo_query: UTF-8 safe truncation in maybe_slice and trim_to_inline_cap" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    // Build a string packed with 2-, 3-, and 4-byte UTF-8 sequences crossing 120B, 160B, and 2KB.
+    var src: std.Io.Writer.Allocating = .init(arena);
+    const w = &src.writer;
+    try w.writeAll("pub const UTF8_VAL = \"");
+    for (0..800) |_| {
+        try w.writeAll("é中🚀");
+    }
+    try w.writeAll("\";\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/utf8.zig", src.written());
+
+    // Compact tier exercises 120B slice cap, 2KB body cap, and 8KB inline cap.
+    const guard = context_budget.WindowGuard.enter(32_768);
+    defer guard.exit();
+
+    const r_sliced = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"strings\",\"path\":\"src/utf8.zig\",\"select\":[\"value\"]}",
+        true,
+    );
+    try std.testing.expect(!r_sliced.failed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r_sliced.text));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r_sliced.details_json));
+    const p_sliced = try std.json.parseFromSliceLeaky(JsonValue, arena, r_sliced.details_json, .{});
+    const s_val = p_sliced.object.get("rows").?.array.items[0].object.get("value").?.string;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(s_val));
+    try std.testing.expect(s_val.len <= 120);
+
+    const r_full = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"strings\",\"path\":\"src/utf8.zig\",\"full\":true,\"select\":[\"value\"]}",
+        true,
+    );
+    try std.testing.expect(!r_full.failed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r_full.text));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r_full.details_json));
+    const p_full = try std.json.parseFromSliceLeaky(JsonValue, arena, r_full.details_json, .{});
+    const f_val = p_full.object.get("rows").?.array.items[0].object.get("value").?.string;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(f_val));
+    try std.testing.expect(f_val.len <= 2 * 1024);
+
+    // Trigger trim_to_inline_cap directly on a single >8KB multi-byte UTF-8 row (`format="rows"`).
+    const r_trim = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"ast\",\"path\":\"src/utf8.zig\",\"full\":true,\"format\":\"rows\"," ++
+            "\"match\":\"(variable_declaration (string (string_content) @sc) @s) @decl\"," ++
+            "\"limit\":1}",
+        true,
+    );
+    try std.testing.expect(!r_trim.failed);
+    const p_trim = try std.json.parseFromSliceLeaky(JsonValue, arena, r_trim.details_json, .{});
+    try std.testing.expectEqual(@as(i64, 1), p_trim.object.get("count").?.integer);
+    try std.testing.expect(r_trim.text.len <= 8 * 1024);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r_trim.text));
+    try std.testing.expect(std.mem.find(u8, r_trim.text, "inline budget cap reached") != null);
+}
+
+test "repo_query: inline-cap shrink keeps continue=qid cursor in sync and preserves notes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    // Generate 30 long strings (~600B each) so a 20-row page (~12KB) triggers 8KB inline shrink.
+    var src: std.Io.Writer.Allocating = .init(arena);
+    const w = &src.writer;
+    for (0..30) |i| {
+        try w.print("pub const ITEM_{d:0>2} = \"row_{d:0>2}_", .{ i, i });
+        for (0..550) |_| try w.writeByte('a');
+        try w.writeAll("\";\n");
+    }
+    try TestFixture.write_file(fx.tmp.dir, "src/big_strings.zig", src.written());
+
+    const guard = context_budget.WindowGuard.enter(32_768);
+    defer guard.exit();
+
+    // Include an unknown top-level field to verify `note: ignored ...` survives inline shrinking.
+    const r1 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"strings\",\"path\":\"src/big_strings.zig\"," ++
+            "\"full\":true,\"select\":[\"line\",\"value\"],\"bogus_opt\":1}",
+        true,
+    );
+    try std.testing.expect(!r1.failed);
+    try std.testing.expect(r1.text.len <= 8 * 1024);
+    try std.testing.expect(std.mem.find(u8, r1.text, "inline_cap=8192B") != null);
+    const note_sub = "note: ignored unknown query field \"bogus_opt\"";
+    try std.testing.expect(std.mem.find(u8, r1.text, note_sub) != null);
+
+    const p1 = try std.json.parseFromSliceLeaky(JsonValue, arena, r1.details_json, .{});
+    const qid = p1.object.get("qid").?.string;
+    const page1_count: usize = @intCast(p1.object.get("count").?.integer);
+    const next_offset: usize = @intCast(p1.object.get("next").?.integer);
+    try std.testing.expect(page1_count >= 1 and page1_count < 20);
+    try std.testing.expectEqual(page1_count, next_offset);
+
+    const expected_next_prefix = try std.fmt.allocPrint(arena, "row_{d:0>2}_", .{page1_count});
+    const cont_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"continue\":{f}}}",
+        .{std.json.fmt(qid, .{})},
+    );
+    const r2 = try run_repo_query(&fx.scout, arena, cont_req, true);
+    try std.testing.expect(!r2.failed);
+    const p2 = try std.json.parseFromSliceLeaky(JsonValue, arena, r2.details_json, .{});
+    const rows2 = p2.object.get("rows").?.array.items;
+    try std.testing.expect(rows2.len >= 1);
+    const first_row2_val = rows2[0].object.get("value").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, first_row2_val, expected_next_prefix));
+}
+
+test "repo_query: error prompts for AST compile, recall/continue, entity name, and explicit col" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    // 1. AST compile error uses format_issue_error (Error + Next step for from="ast").
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\",\"match\":\"(nonexistent_node_xyz) @n\"}",
+            true,
+        );
+        try std.testing.expect(r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step: query{from=\"ast\"") != null);
+    }
+
+    // 2. Recall and continue errors use Error: ... / Next step: ...
+    {
+        const r_rec = try run_repo_query(&fx.scout, arena, "{\"recall\":\"rq999-zz\"}", true);
+        try std.testing.expect(r_rec.failed);
+        try std.testing.expect(std.mem.find(u8, r_rec.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r_rec.text, "Next step: query{") != null);
+
+        const r_cont = try run_repo_query(&fx.scout, arena, "{\"continue\":\"rq999-zz\"}", true);
+        try std.testing.expect(r_cont.failed);
+        try std.testing.expect(std.mem.find(u8, r_cont.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r_cont.text, "Next step: query{") != null);
+    }
+
+    // 3. Target entity name is preserved in format_issue_error (not hardcoded to "symbols").
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"containz\":\"main\"}}}",
+            true,
+        );
+        try std.testing.expect(r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step: query{from=\"files\"") != null);
+    }
+
+    // 4. `col` is suppressed for default columns but kept when explicitly listed in `select`.
+    {
+        const r_default = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\"," ++
+                "\"agg\":{\"col\":{\"count\":\"*\"}}}",
+            true,
+        );
+        try std.testing.expect(!r_default.failed);
+        try std.testing.expect(std.mem.find(u8, r_default.text, "{kind}:") != null);
+
+        const r_explicit = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\"," ++
+                "\"agg\":{\"col\":{\"count\":\"*\"}},\"select\":[\"kind\",\"col\"]}",
+            true,
+        );
+        try std.testing.expect(!r_explicit.failed);
+        try std.testing.expect(std.mem.find(u8, r_explicit.text, "{kind,col}:") != null);
+    }
+
+    // 5. Cancellation and timeout propagate cleanly as fatal abort errors.
+    {
+        var canceled: std.atomic.Value(bool) = .init(true);
+        const r_cancel = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"start_server\"}}",
+            true,
+            .{ .stop = &canceled },
+        );
+        try std.testing.expect(r_cancel.failed);
+        try std.testing.expectEqualStrings("query: interrupted", r_cancel.text);
+
+        const r_timeout = try run_repo_query_with_options(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"start_server\"}}",
+            true,
+            .{ .deadline_ms = 0 },
+        );
+        try std.testing.expect(r_timeout.failed);
+        try std.testing.expectEqualStrings("query: deadline exceeded", r_timeout.text);
+    }
+}
+
+test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.kind, agg shorthand" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const count_of = struct {
+        fn run(a: std.mem.Allocator, details_json: []const u8) !i64 {
+            const p = try std.json.parseFromSlice(std.json.Value, a, details_json, .{});
+            return p.value.object.get("count").?.integer;
+        }
+    }.run;
+
+    // 1. where={ext=".zig"} and where={ext=[".zig"]} normalize leading dot identically to "zig".
+    {
+        const r_plain = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":\"zig\"}}",
+            true,
+        );
+        const r_dot = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":\".zig\"}}",
+            true,
+        );
+        const r_arr = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":[\".zig\"]}}",
+            true,
+        );
+        try std.testing.expect(!r_plain.failed);
+        try std.testing.expect(!r_dot.failed);
+        try std.testing.expect(!r_arr.failed);
+        const n_plain = try count_of(arena, r_plain.details_json);
+        try std.testing.expect(n_plain > 0);
+        try std.testing.expectEqual(n_plain, try count_of(arena, r_dot.details_json));
+        try std.testing.expectEqual(n_plain, try count_of(arena, r_arr.details_json));
+    }
+
+    // 2. from="ast" accepts pattern= alias and where={kind="function_declaration"} shorthand.
+    {
+        const r_pat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\",\"lang\":\"zig\"," ++
+                "\"pattern\":\"(function_declaration) @fn\"}",
+            true,
+        );
+        try std.testing.expect(!r_pat.failed);
+        const n_pat = try count_of(arena, r_pat.details_json);
+        try std.testing.expect(n_pat > 0);
+        try std.testing.expect(std.mem.find(u8, r_pat.text, "unknown query field") == null);
+
+        const r_kind = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\"," ++
+                "\"where\":{\"kind\":\"function_declaration\"}}",
+            true,
+        );
+        try std.testing.expect(!r_kind.failed);
+        try std.testing.expectEqual(n_pat, try count_of(arena, r_kind.details_json));
+        try std.testing.expect(std.mem.find(u8, r_kind.text, "unknown_column") == null);
+
+        // Negative case: invalid node identifier in where.kind still fails with Error/Next step.
+        const r_bad = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\",\"where\":{\"kind\":\"bad()\"}}",
+            true,
+        );
+        try std.testing.expect(r_bad.failed);
+        try std.testing.expect(std.mem.find(u8, r_bad.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r_bad.text, "Next step:") != null);
+    }
+
+    // 3. agg accepts string ("count", "count(*)") and array (["count(*)"]) shorthands.
+    {
+        const r_str = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":\"count\"}",
+            true,
+        );
+        const r_arr = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":[\"kind\"],\"agg\":[\"count(*)\"]}",
+            true,
+        );
+        try std.testing.expect(!r_str.failed);
+        try std.testing.expect(!r_arr.failed);
+        const n_str = try count_of(arena, r_str.details_json);
+        try std.testing.expect(n_str > 0);
+        try std.testing.expectEqual(n_str, try count_of(arena, r_arr.details_json));
+
+        const r_flat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\"," ++
+                "\"group\":[\"kind\"],\"agg\":{\"count\":\"*\"}}",
+            true,
+        );
+        try std.testing.expect(!r_flat.failed);
+        try std.testing.expectEqual(n_str, try count_of(arena, r_flat.details_json));
+
+        const r_bool = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":{\"count\":true}}",
+            true,
+        );
+        try std.testing.expect(!r_bool.failed);
+        try std.testing.expectEqual(n_str, try count_of(arena, r_bool.details_json));
+
+        const r_bad = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":{\"n\":\"bogus\"}}",
+            true,
+        );
+        try std.testing.expect(r_bad.failed);
+
+        // Reject bare non-count ops, non-count "*"/empty targets, non-string array items,
+        // empty agg containers, and non-table agg values.
+        const bad_aggs = [_][]const u8{
+            "\"sum\"",
+            "[\"avg(*)\"]",
+            "\"sum()\"",
+            "{\"total\":\"sum\"}",
+            "{\"x\":{}}",
+            "{\"x\":{\"sum\":\"*\"}}",
+            "{\"x\":{\"sum\":\"\"}}",
+            "{\"x\":{\"sum\":123}}",
+            "{\"x\":{\"count\":123}}",
+            "{\"x\":{\"sum\":true}}",
+            "{\"x\":{\"count\":false}}",
+            "{\"x\":{\"count\":\"*\",\"sum\":\"line\"}}",
+            "[123]",
+            "[]",
+            "{}",
+            "42",
+        };
+        for (bad_aggs) |bad_agg| {
+            const req = try std.fmt.allocPrint(
+                arena,
+                "{{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":{s}}}",
+                .{bad_agg},
+            );
+            const r_inv = try run_repo_query(&fx.scout, arena, req, true);
+            try std.testing.expect(r_inv.failed);
+        }
+
+        // Non-AST entities reject unknown `pattern` field via issues without self-suggesting it;
+        // AST names `pattern` on error.
+        const r_sym_pat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"pattern\":\"foo\"}",
+            true,
+        );
+        try std.testing.expect(
+            std.mem.find(u8, r_sym_pat.text, "unknown query field \"pattern\"") != null,
+        );
+        try std.testing.expect(
+            std.mem.find(u8, r_sym_pat.text, "did you mean: pattern") == null,
+        );
+        const r_ast_pat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src\",\"pattern\":123}",
+            true,
+        );
+        try std.testing.expect(r_ast_pat.failed);
+        try std.testing.expect(std.mem.find(u8, r_ast_pat.text, "\"pattern\"") != null);
     }
 }

@@ -14,6 +14,9 @@ const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const Finder = @import("finder.zig");
 const Stop = @import("../search/stop.zig");
+const Searcher = @import("../search/backends.zig");
+const fff = @import("../search/fff.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const model_text = @import("../harness/model_text.zig");
 
 pub const RepoEntity = universal.RepoEntity;
@@ -101,6 +104,7 @@ const RequestField = enum {
     queries,
     id,
     match,
+    pattern,
     inside,
     not_inside,
     contains,
@@ -175,6 +179,36 @@ const MAX_LIMIT: u32 = 1024;
 const SCAN_ROWS_MAX: usize = 32_768;
 const STORE_PAYLOAD_BYTES_MAX: usize = 256 * 1024;
 const PARSE_DEADLINE_MS: u64 = 5_000;
+const FFF_FILES_FETCH_MAX: u32 = 4096;
+const FFF_PREFILTER_HITS_MAX: u32 = 2048;
+
+const QueryLimits = struct {
+    default_rows: u32,
+    inline_bytes: ?usize,
+    slice_bytes: usize,
+    body_bytes_max: ?usize,
+};
+
+fn active_limits() QueryLimits {
+    const budget = context_budget.active() orelse return .{
+        .default_rows = DEFAULT_LIMIT,
+        .inline_bytes = null,
+        .slice_bytes = SLICE_BYTES_MAX,
+        .body_bytes_max = null,
+    };
+    const slice_cap: usize = switch (budget.tier) {
+        .compact => 120,
+        .standard => SLICE_BYTES_MAX,
+        .large => 320,
+        .huge => 512,
+    };
+    return .{
+        .default_rows = budget.query_default_rows,
+        .inline_bytes = budget.query_inline_bytes,
+        .slice_bytes = @min(slice_cap, budget.query_body_bytes_max),
+        .body_bytes_max = budget.query_body_bytes_max,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Public entrypoints for Lane C wiring
@@ -183,7 +217,12 @@ const PARSE_DEADLINE_MS: u64 = 5_000;
 pub const RunOptions = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     deadline_ms: ?i64 = null,
+    searcher: ?*Searcher = null,
 };
+
+fn resolve_searcher(scout: *Scout, opts: RunOptions) ?*Searcher {
+    return opts.searcher orelse scout.searcher;
+}
 
 fn check_run_options(io: std.Io, opts: RunOptions) ?Result {
     if (opts.stop) |flag| {
@@ -197,12 +236,31 @@ fn check_run_options(io: std.Io, opts: RunOptions) ?Result {
     return null;
 }
 
+fn format_error_prompt(
+    arena: Allocator,
+    message: []const u8,
+    next_step: []const u8,
+) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "Error: {s}\nNext step: {s}", .{ message, next_step });
+}
+
 /// Runs a unified repository/AST query from raw JSON arguments.
 pub fn run_repo_query(
     scout: *Scout,
     arena: Allocator,
     args_json: []const u8,
     structured: bool,
+) Allocator.Error!Result {
+    return run_repo_query_with_options(scout, arena, args_json, structured, .{});
+}
+
+/// Runs a unified repository/AST query from raw JSON arguments with explicit `RunOptions`.
+pub fn run_repo_query_with_options(
+    scout: *Scout,
+    arena: Allocator,
+    args_json: []const u8,
+    structured: bool,
+    opts: RunOptions,
 ) Allocator.Error!Result {
     const parsed = std.json.parseFromSliceLeaky(
         JsonValue,
@@ -212,11 +270,15 @@ pub fn run_repo_query(
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{
-            .text = "query arguments must be a valid JSON object",
+            .text = try format_error_prompt(
+                arena,
+                "query arguments must be a valid JSON object",
+                "query{from=\"symbols\", path=\".\", limit=20}",
+            ),
             .failed = true,
         },
     };
-    return run_repo_query_value(scout, arena, parsed, structured, .{});
+    return run_repo_query_value(scout, arena, parsed, structured, opts);
 }
 
 /// Runs a unified repository/AST query from a parsed `std.json.Value`.
@@ -229,7 +291,14 @@ pub fn run_repo_query_value(
 ) Allocator.Error!Result {
     if (check_run_options(scout.io, opts)) |aborted| return aborted;
     if (request != .object) {
-        return .{ .text = "query arguments must be a JSON object", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "query arguments must be a JSON object",
+                "query{from=\"symbols\", path=\".\", limit=20}",
+            ),
+            .failed = true,
+        };
     }
     const obj = request.object;
 
@@ -252,7 +321,14 @@ pub fn run_repo_query_value(
         if (qval == .array) {
             return run_batch(scout, arena, request, qval.array.items, structured, opts);
         }
-        return .{ .text = "queries must be a JSON array", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "queries must be a JSON array",
+                "query{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
+            ),
+            .failed = true,
+        };
     }
 
     // 4. Single query
@@ -404,6 +480,8 @@ fn same_roots(a: []const []const u8, b: []const []const u8) bool {
 // Recall & Continue
 // ---------------------------------------------------------------------------
 
+const DEFAULT_NEXT_STEP = "query{from=\"symbols\", path=\".\", limit=20}";
+
 fn run_recall(
     scout: *Scout,
     arena: Allocator,
@@ -411,22 +489,37 @@ fn run_recall(
     structured: bool,
 ) Allocator.Error!Result {
     const store = scout.store orelse return .{
-        .text = "query recall unavailable: no session store",
+        .text = try format_error_prompt(
+            arena,
+            "query recall unavailable: no session store",
+            DEFAULT_NEXT_STEP,
+        ),
         .failed = true,
     };
     const got = try store.get(arena, scout.session, handle_id, scout.now_ms());
     if (got.why != .found) {
-        return .{ .text = got.why.text(), .failed = true };
+        return .{
+            .text = try format_error_prompt(arena, got.why.text(), DEFAULT_NEXT_STEP),
+            .failed = true,
+        };
     }
     if (try check_record_access(scout, arena, got.record, null)) |why| {
         return .{
-            .text = try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+            .text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+                DEFAULT_NEXT_STEP,
+            ),
             .failed = true,
         };
     }
     if (try check_payload_row_paths(scout, arena, got.record.request_json)) |why| {
         return .{
-            .text = try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+            .text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+                DEFAULT_NEXT_STEP,
+            ),
             .failed = true,
         };
     }
@@ -443,7 +536,14 @@ fn run_recall(
     w.writeAll(got.record.text) catch return error.OutOfMemory;
     const text = out.written();
     if (text.len > scout.effective_bounds().packet_bytes_max) {
-        return .{ .text = "recalled query exceeds output bound", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "recalled query exceeds output bound",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     }
     return .{
         .text = text,
@@ -460,16 +560,27 @@ fn run_continue(
     opts: RunOptions,
 ) Allocator.Error!Result {
     const store = scout.store orelse return .{
-        .text = "query continue unavailable: no session store",
+        .text = try format_error_prompt(
+            arena,
+            "query continue unavailable: no session store",
+            DEFAULT_NEXT_STEP,
+        ),
         .failed = true,
     };
     const got = try store.get(arena, scout.session, handle_id, scout.now_ms());
     if (got.why != .found) {
-        return .{ .text = got.why.text(), .failed = true };
+        return .{
+            .text = try format_error_prompt(arena, got.why.text(), DEFAULT_NEXT_STEP),
+            .failed = true,
+        };
     }
     if (try check_record_access(scout, arena, got.record, null)) |why| {
         return .{
-            .text = try std.fmt.allocPrint(arena, "continue blocked: {s}", .{why}),
+            .text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "continue blocked: {s}", .{why}),
+                DEFAULT_NEXT_STEP,
+            ),
             .failed = true,
         };
     }
@@ -479,14 +590,44 @@ fn run_continue(
         got.record.request_json,
         .{},
     ) catch {
-        return .{ .text = "stored query handle cannot be resumed", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle cannot be resumed",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     };
-    if (saved != .object) return .{ .text = "stored query handle is invalid", .failed = true };
+    if (saved != .object) {
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle is invalid",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
+    }
     const orig_req = saved.object.get("request") orelse {
-        return .{ .text = "stored query handle has no request", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle has no request",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     };
     if (orig_req != .object) {
-        return .{ .text = "stored query handle request is invalid", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle request is invalid",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     }
 
     var saved_start_file: usize = 0;
@@ -550,10 +691,24 @@ fn run_batch(
     opts: RunOptions,
 ) Allocator.Error!Result {
     if (items.len == 0) {
-        return .{ .text = "queries array must not be empty", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "queries array must not be empty",
+                "query{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
+            ),
+            .failed = true,
+        };
     }
     if (items.len > scout_query.QUERIES_MAX) {
-        return .{ .text = "too many queries in one batch (max 8)", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "too many queries in one batch (max 8)",
+                "query{queries={{id=\"q1\", from=\"symbols\", path=\".\", limit=20}}}",
+            ),
+            .failed = true,
+        };
     }
 
     var cache: ScanCache = .{};
@@ -564,7 +719,14 @@ fn run_batch(
     for (items, 0..) |item, idx| {
         if (check_run_options(scout.io, opts)) |aborted| return aborted;
         if (item != .object) {
-            return .{ .text = "each entry in queries must be an object", .failed = true };
+            return .{
+                .text = try format_error_prompt(
+                    arena,
+                    "each entry in queries must be an object",
+                    "query{queries={{id=\"q1\", from=\"symbols\", path=\".\"}}}",
+                ),
+                .failed = true,
+            };
         }
         // Inherit top-level path/paths/glob/lang if not overridden on sub-query.
         var merged = try item.object.clone(arena);
@@ -634,6 +796,7 @@ const QueryOutcome = struct {
     all_rows: []Row = &.{},
     page_rows: []Row = &.{},
     columns: []const []const u8 = &.{},
+    explicit_select: bool = false,
     format: Format = .table,
     map_by: []const u8 = "",
     map_value: []const u8 = "",
@@ -690,7 +853,11 @@ fn execute_single(
         return .{
             .request = request,
             .failed = true,
-            .error_text = "query requires \"from\" (entity name or query handle)",
+            .error_text = try format_error_prompt(
+                arena,
+                "query requires \"from\" (entity name or query handle)",
+                "query{from=\"symbols\", path=\".\", limit=20}",
+            ),
             .issues = issues.items,
         };
     };
@@ -698,7 +865,11 @@ fn execute_single(
         return .{
             .request = request,
             .failed = true,
-            .error_text = "\"from\" must be a nonempty string",
+            .error_text = try format_error_prompt(
+                arena,
+                "\"from\" must be a nonempty string",
+                "query{from=\"symbols\", path=\".\", limit=20}",
+            ),
             .issues = issues.items,
         };
     }
@@ -723,7 +894,11 @@ fn execute_single(
                     .request = request,
                     .issues = issues.items,
                     .failed = true,
-                    .error_text = try format_issue_error(arena, issues.items[issues.items.len - 1]),
+                    .error_text = try format_issue_error(
+                        arena,
+                        issues.items[issues.items.len - 1],
+                        from_name,
+                    ),
                 };
             }
         }
@@ -737,9 +912,12 @@ fn execute_single(
         (v == .bool and !v.bool)
     else
         false;
-    const limit = scout_query.option(obj.get("limit"), DEFAULT_LIMIT, 1) orelse DEFAULT_LIMIT;
+    const limits = active_limits();
+    const limit = scout_query.option(obj.get("limit"), limits.default_rows, 1) orelse
+        limits.default_rows;
     const capped_limit = @min(limit, MAX_LIMIT);
     const offset = scout_query.option(obj.get("offset"), 0, 0) orelse 0;
+    const searcher = resolve_searcher(scout, opts);
 
     // Determine source of rows: batch reference, stored handle refinement, or entity scan!
     var raw_rows: []Row = &.{};
@@ -758,9 +936,16 @@ fn execute_single(
         raw_rows = prev_rows;
     } else if (std.meta.stringToEnum(RepoEntity, from_name)) |entity| {
         known_columns = entity_columns(entity);
-        // Validate `where` / `select` column names for non-AST entities.
+        // Validate `where` / `select` column names and AST-only fields for non-AST entities.
         if (entity != .ast) {
             try validate_entity_fields(arena, obj, known_columns, &issues);
+            if (obj.get("pattern") != null) {
+                try issues.append(arena, .{
+                    .kind = .unknown_field,
+                    .message = "unknown query field \"pattern\" (only valid for from=\"ast\")",
+                    .did_you_mean = &.{},
+                });
+            }
         }
 
         // Resolve roots via scout's clean_roots
@@ -776,9 +961,18 @@ fn execute_single(
         roots = switch (parsed_roots) {
             .request => |r| r.roots,
             .failure => |reason| return .{
+                .entity_name = from_name,
                 .request = request,
                 .failed = true,
-                .error_text = reason,
+                .error_text = try format_error_prompt(
+                    arena,
+                    reason,
+                    try std.fmt.allocPrint(
+                        arena,
+                        "query{{from=\"{s}\", path=\".\", limit=20}}",
+                        .{from_name},
+                    ),
+                ),
                 .issues = issues.items,
             },
         };
@@ -789,9 +983,18 @@ fn execute_single(
             const denied = try tree.denied(arena, r);
             if (denied.len > 0) {
                 return .{
+                    .entity_name = from_name,
                     .request = request,
                     .failed = true,
-                    .error_text = try std.fmt.allocPrint(arena, "query blocked: {s}", .{denied}),
+                    .error_text = try format_error_prompt(
+                        arena,
+                        try std.fmt.allocPrint(arena, "query blocked: {s}", .{denied}),
+                        try std.fmt.allocPrint(
+                            arena,
+                            "query{{from=\"{s}\", path=\".\", limit=20}}",
+                            .{from_name},
+                        ),
+                    ),
                     .issues = issues.items,
                 };
             }
@@ -810,23 +1013,91 @@ fn execute_single(
         }
         if (obj.get("where")) |wv| try extract_where_literals(arena, wv, &literals);
 
-        // Always load content so `from="files"` populates accurate `bytes` and `lines`.
-        const collected = try cache.ensure(scout, arena, roots, true);
-        if (collected.partial) partial = true;
+        const scan_res = blk: {
+            // Fast fff in-memory frecency path for `from="files"` when line counts are not needed.
+            if (entity == .files and start_file_index == 0 and literals.items.len == 0 and
+                !query_needs_lines(obj))
+            {
+                if (searcher) |s| {
+                    if (try try_fff_files_scan(
+                        scout,
+                        arena,
+                        s,
+                        roots,
+                        obj,
+                        glob_pat,
+                        lang_filter,
+                        opts,
+                    )) |fff_res| {
+                        break :blk fff_res;
+                    }
+                }
+            }
 
-        const scan_res = try scan_entity(
-            scout,
-            arena,
-            entity,
-            collected.sources,
-            obj,
-            glob_pat,
-            lang_filter,
-            literals.items,
-            start_file_index,
-            &issues,
-            opts,
-        );
+            // Fast fff `multi_grep` / `live_grep_ex` prefilter when literals are present.
+            if (entity != .files and start_file_index == 0 and literals.items.len > 0) {
+                if (searcher) |s| {
+                    switch (try try_fff_prefilter_sources(
+                        scout,
+                        arena,
+                        s,
+                        entity,
+                        roots,
+                        glob_pat,
+                        lang_filter,
+                        literals.items,
+                        opts,
+                    )) {
+                        .aborted => |fatal| break :blk ScanResult{ .fatal_error = fatal },
+                        .fallback => {},
+                        .sources => |prefiltered| {
+                            var prefilter_issues: std.ArrayList(Issue) = .empty;
+                            const pf_res = try scan_entity(
+                                scout,
+                                arena,
+                                entity,
+                                prefiltered,
+                                obj,
+                                glob_pat,
+                                lang_filter,
+                                literals.items,
+                                0,
+                                &prefilter_issues,
+                                opts,
+                            );
+                            if (pf_res.fatal_error.len > 0) {
+                                try issues.appendSlice(arena, prefilter_issues.items);
+                                break :blk pf_res;
+                            }
+                            // Only accept prefiltered results when the scan finished completely;
+                            // otherwise fall back to paginated native walk so `continue=qid`
+                            // never skips or duplicates files.
+                            if (!pf_res.partial and pf_res.next_file_index == null) {
+                                try issues.appendSlice(arena, prefilter_issues.items);
+                                break :blk pf_res;
+                            }
+                        },
+                    }
+                }
+            }
+
+            // Native walk fallback: load content for accurate `bytes`/`lines` on `files`.
+            const collected = try cache.ensure(scout, arena, roots, true);
+            if (collected.partial) partial = true;
+            break :blk try scan_entity(
+                scout,
+                arena,
+                entity,
+                collected.sources,
+                obj,
+                glob_pat,
+                lang_filter,
+                literals.items,
+                start_file_index,
+                &issues,
+                opts,
+            );
+        };
         raw_rows = scan_res.rows;
         if (scan_res.partial) partial = true;
         next_file_index = scan_res.next_file_index;
@@ -853,7 +1124,11 @@ fn execute_single(
             .request = request,
             .issues = issues.items,
             .failed = true,
-            .error_text = try std.fmt.allocPrint(arena, "query blocked: {s}", .{reason}),
+            .error_text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "query blocked: {s}", .{reason}),
+                DEFAULT_NEXT_STEP,
+            ),
         },
         .not_found => {
             const sugg = try ast_query.did_you_mean(arena, from_name, RepoEntity.ALL_NAMES, 5);
@@ -872,7 +1147,11 @@ fn execute_single(
                 .request = request,
                 .issues = issues.items,
                 .failed = true,
-                .error_text = try format_issue_error(arena, issues.items[issues.items.len - 1]),
+                .error_text = try format_issue_error(
+                    arena,
+                    issues.items[issues.items.len - 1],
+                    from_name,
+                ),
             };
         },
     }
@@ -910,51 +1189,91 @@ fn execute_single(
             const has_filter = obj.get("where") != null or obj.get("contains") != null or
                 obj.get("literal") != null or obj.get("match") != null;
             if (entity != .ast and has_filter) {
-                var pool = raw_rows;
-                if (pool.len == 0 and roots.len > 0) {
-                    const glob_pat = if (obj.get("glob")) |v|
-                        (if (v == .string) v.string else "")
-                    else
-                        "";
-                    const lang_filter = if (obj.get("lang")) |v|
-                        (if (v == .string) v.string else "")
-                    else
-                        "";
-                    const collected = try cache.ensure(scout, arena, roots, true);
-                    var dummy_issues: std.ArrayList(Issue) = .empty;
-                    const rescan = try scan_entity(
-                        scout,
-                        arena,
-                        entity,
-                        collected.sources,
-                        obj,
-                        glob_pat,
-                        lang_filter,
-                        &.{},
-                        start_file_index,
-                        &dummy_issues,
-                        opts,
-                    );
-                    if (rescan.fatal_error.len > 0) {
-                        return .{
-                            .entity_name = from_name,
-                            .request = request,
-                            .roots = roots,
-                            .issues = issues.items,
-                            .failed = true,
-                            .error_text = rescan.fatal_error,
-                        };
+                const glob_pat = if (obj.get("glob")) |v|
+                    (if (v == .string) v.string else "")
+                else
+                    "";
+                const lang_filter = if (obj.get("lang")) |v|
+                    (if (v == .string) v.string else "")
+                else
+                    "";
+                var used_fff_fallback = false;
+                if (searcher) |s| {
+                    var terms: std.ArrayList([]const u8) = .empty;
+                    try collect_fff_fallback_terms(arena, obj, entity, &terms);
+                    if (terms.items.len > 0 and roots.len == 1) {
+                        switch (try try_fff_zero_hit_fallback(
+                            scout,
+                            arena,
+                            s,
+                            entity,
+                            roots[0],
+                            glob_pat,
+                            lang_filter,
+                            terms.items,
+                            opts,
+                        )) {
+                            .aborted => |fatal| return .{
+                                .entity_name = from_name,
+                                .request = request,
+                                .roots = roots,
+                                .issues = issues.items,
+                                .failed = true,
+                                .error_text = fatal,
+                            },
+                            .none => {},
+                            .found => |fff_fb| {
+                                if (fff_fb.rows.len > 0) {
+                                    raw_fallback_rows = fff_fb.rows;
+                                    var notes: std.ArrayList([]const u8) = .empty;
+                                    try notes.appendSlice(arena, fallback_notes);
+                                    try notes.append(arena, fff_fb.note);
+                                    fallback_notes = notes.items;
+                                    used_fff_fallback = true;
+                                }
+                            },
+                        }
                     }
-                    pool = rescan.rows;
                 }
-                if (pool.len > 0) {
-                    const fb = try build_zero_hit_fallback(arena, pool, obj);
-                    if (fb.rows.len > 0) {
-                        raw_fallback_rows = fb.rows;
-                        var notes: std.ArrayList([]const u8) = .empty;
-                        try notes.appendSlice(arena, fallback_notes);
-                        try notes.append(arena, fb.note);
-                        fallback_notes = notes.items;
+                if (!used_fff_fallback) {
+                    var pool = raw_rows;
+                    if (pool.len == 0 and roots.len > 0) {
+                        const collected = try cache.ensure(scout, arena, roots, true);
+                        var dummy_issues: std.ArrayList(Issue) = .empty;
+                        const rescan = try scan_entity(
+                            scout,
+                            arena,
+                            entity,
+                            collected.sources,
+                            obj,
+                            glob_pat,
+                            lang_filter,
+                            &.{},
+                            start_file_index,
+                            &dummy_issues,
+                            opts,
+                        );
+                        if (rescan.fatal_error.len > 0) {
+                            return .{
+                                .entity_name = from_name,
+                                .request = request,
+                                .roots = roots,
+                                .issues = issues.items,
+                                .failed = true,
+                                .error_text = rescan.fatal_error,
+                            };
+                        }
+                        pool = rescan.rows;
+                    }
+                    if (pool.len > 0) {
+                        const fb = try build_zero_hit_fallback(arena, pool, obj);
+                        if (fb.rows.len > 0) {
+                            raw_fallback_rows = fb.rows;
+                            var notes: std.ArrayList([]const u8) = .empty;
+                            try notes.appendSlice(arena, fallback_notes);
+                            try notes.append(arena, fb.note);
+                            fallback_notes = notes.items;
+                        }
                     }
                 }
             }
@@ -993,7 +1312,7 @@ fn execute_single(
                 .roots = roots,
                 .issues = issues.items,
                 .failed = true,
-                .error_text = try format_issue_error(arena, iss),
+                .error_text = try format_issue_error(arena, iss, from_name),
             };
         }
     }
@@ -1057,11 +1376,14 @@ fn execute_single(
     }
     var projected: std.ArrayList(Row) = .empty;
     for (working_rows) |row| {
-        try projected.append(arena, try project_row(arena, row, select_cols, full_text));
+        try projected.append(arena, try project_row(arena, row, select_cols, full_text, limits));
     }
     var projected_fallback: std.ArrayList(Row) = .empty;
     for (raw_fallback_rows) |row| {
-        try projected_fallback.append(arena, try project_row(arena, row, select_cols, full_text));
+        try projected_fallback.append(
+            arena,
+            try project_row(arena, row, select_cols, full_text, limits),
+        );
     }
 
     // 6. Pagination (`offset` + `limit`)
@@ -1089,6 +1411,7 @@ fn execute_single(
         .all_rows = projected.items,
         .page_rows = page,
         .columns = columns,
+        .explicit_select = select_cols.len > 0,
         .format = format,
         .map_by = map_by,
         .map_value = map_value,
@@ -1159,13 +1482,33 @@ fn scan_entity(
     try all_literals.appendSlice(arena, literals);
 
     if (entity == .ast) {
-        const mv = obj.get("match") orelse return .{
-            .fatal_error = "from=\"ast\" requires \"match\" S-expression query",
-        };
-        if (mv != .string or mv.string.len == 0) {
-            return .{ .fatal_error = "\"match\" must be a nonempty string" };
+        const ast_next =
+            "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}";
+        const has_match = obj.get("match") != null;
+        const match_key: []const u8 = if (has_match) "match" else "pattern";
+        if (obj.get("match") orelse obj.get("pattern")) |mv| {
+            if (mv != .string or mv.string.len == 0) {
+                const msg = try std.fmt.allocPrint(
+                    arena,
+                    "\"{s}\" must be a nonempty string",
+                    .{match_key},
+                );
+                return .{
+                    .fatal_error = try format_error_prompt(arena, msg, ast_next),
+                };
+            }
+            ast_match_src = mv.string;
+        } else if (try synthesize_ast_match_from_where(arena, obj.get("where"))) |synth| {
+            ast_match_src = synth;
+        } else {
+            return .{
+                .fatal_error = try format_error_prompt(
+                    arena,
+                    "from=\"ast\" requires \"match\" S-expression (or where={kind=\"<node>\"})",
+                    ast_next,
+                ),
+            };
         }
-        ast_match_src = mv.string;
         ast_inside = try parse_string_list(arena, obj.get("inside"));
         ast_not_inside = try parse_string_list(arena, obj.get("not_inside"));
         const match_lits = try ast_query.extract_literals(arena, ast_match_src);
@@ -1274,6 +1617,7 @@ fn scan_entity(
             try r.put(arena, "bytes", .{ .int = @intCast(src.data.len) });
             try r.put(arena, "lines", .{ .int = @intCast(count_lines(src.data)) });
             try r.put(arena, "ext", .{ .string = grammars.extension_of(src.path) });
+            try r.put(arena, "frecency", .{ .int = 0 });
             try rows.append(arena, r);
             continue;
         }
@@ -1618,10 +1962,10 @@ fn scan_entity(
     if (entity == .ast and rows.items.len == 0 and
         compile_failed_langs.count() > 0 and compiled_ast.count() == 0)
     {
-        const msg = if (issues.items.len > 0)
-            issues.items[issues.items.len - 1].message
+        const iss: Issue = if (issues.items.len > 0)
+            issues.items[issues.items.len - 1]
         else
-            "AST query compile failed";
+            .{ .kind = .ast_query_error, .message = "AST query compile failed" };
         return .{
             .rows = &.{},
             .files_scanned = files_scanned,
@@ -1630,7 +1974,7 @@ fn scan_entity(
             .fallback_files = fallback_files,
             .coverage = compute_coverage(syntax_files, fallback_files),
             .fallback_notes = fallback_notes.items,
-            .fatal_error = msg,
+            .fatal_error = try format_issue_error(arena, iss, "ast"),
         };
     }
 
@@ -1763,10 +2107,72 @@ fn eval_where(
             },
         };
 
-        const cell = row.get(key) orelse CellValue.null;
-        if (!try eval_field_pred(arena, cell, val, issues)) return false;
+        const cell = row.get(key) orelse
+            (if (std.mem.eql(u8, key, "kind")) row.get("node_kind") else null) orelse
+            CellValue.null;
+        const pred_val = if (std.mem.eql(u8, key, "ext"))
+            try normalize_ext_pred(arena, val)
+        else
+            val;
+        if (!try eval_field_pred(arena, cell, pred_val, issues)) return false;
     }
     return true;
+}
+
+fn is_ast_node_ident(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    }
+    return true;
+}
+
+fn synthesize_ast_match_from_where(
+    arena: Allocator,
+    where_val: ?JsonValue,
+) Allocator.Error!?[]const u8 {
+    const wv = where_val orelse return null;
+    if (wv != .object) return null;
+    const kv = wv.object.get("kind") orelse wv.object.get("node_kind") orelse return null;
+    if (kv != .string or !is_ast_node_ident(kv.string)) return null;
+    return try std.fmt.allocPrint(arena, "({s}) @node", .{kv.string});
+}
+
+fn strip_leading_dot(s: []const u8) []const u8 {
+    return if (s.len > 1 and s[0] == '.') s[1..] else s;
+}
+
+fn normalize_ext_pred(arena: Allocator, pred: JsonValue) Allocator.Error!JsonValue {
+    return switch (pred) {
+        .string => |s| .{ .string = strip_leading_dot(s) },
+        .array => |arr| blk: {
+            var out: std.json.Array = .init(arena);
+            try out.ensureTotalCapacity(arr.items.len);
+            for (arr.items) |item| {
+                out.appendAssumeCapacity(switch (item) {
+                    .string => |s| .{ .string = strip_leading_dot(s) },
+                    else => item,
+                });
+            }
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            var out: std.json.ObjectMap = .empty;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const v = entry.value_ptr.*;
+                const norm: JsonValue = switch (v) {
+                    .string => |s| .{ .string = strip_leading_dot(s) },
+                    .array => try normalize_ext_pred(arena, v),
+                    else => v,
+                };
+                try out.put(arena, entry.key_ptr.*, norm);
+            }
+            break :blk .{ .object = out };
+        },
+        else => pred,
+    };
 }
 
 fn eval_field_pred(
@@ -2028,6 +2434,40 @@ const AggSpec = struct {
     field: []const u8,
 };
 
+fn parse_agg_expr_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (std.meta.stringToEnum(AggOp, s)) |op| {
+        if (op != .count) return null;
+        return .{ .op = .count, .field = "*" };
+    }
+    const open = std.mem.findScalar(u8, s, '(') orelse return null;
+    if (s[s.len - 1] != ')') return null;
+    const fname = std.mem.trim(u8, s[0..open], " \t");
+    const op = std.meta.stringToEnum(AggOp, fname) orelse return null;
+    const field = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+    const is_star = field.len == 0 or std.mem.eql(u8, field, "*");
+    if (op != .count and is_star) return null;
+    return .{ .op = op, .field = if (field.len == 0) "*" else field };
+}
+
+fn append_shorthand_agg_spec(
+    arena: Allocator,
+    raw: []const u8,
+    specs: *std.ArrayList(AggSpec),
+    issues: *std.ArrayList(Issue),
+) Allocator.Error!void {
+    if (parse_agg_expr_str(raw)) |parsed| {
+        const alias = if (parsed.op == .count and std.mem.eql(u8, parsed.field, "*"))
+            "count"
+        else
+            try std.fmt.allocPrint(arena, "{s}_{s}", .{ @tagName(parsed.op), parsed.field });
+        try specs.append(arena, .{ .alias = alias, .op = parsed.op, .field = parsed.field });
+    } else {
+        const sugg = try ast_query.did_you_mean(arena, raw, AggOp.ALL_NAMES, 3);
+        try append_unique_issue(arena, issues, .unknown_agg, raw, sugg);
+    }
+}
+
 fn apply_group_agg(
     arena: Allocator,
     rows: []const Row,
@@ -2037,51 +2477,162 @@ fn apply_group_agg(
 ) Allocator.Error![]Row {
     var specs: std.ArrayList(AggSpec) = .empty;
     if (agg_val) |av| {
-        if (av == .object) {
-            var it = av.object.iterator();
-            while (it.next()) |entry| {
-                const alias = entry.key_ptr.*;
-                const def = entry.value_ptr.*;
-                switch (def) {
-                    .string => |s| {
-                        if (std.meta.stringToEnum(AggOp, s)) |op| {
-                            try specs.append(arena, .{ .alias = alias, .op = op, .field = "*" });
-                        } else {
-                            const sugg = try ast_query.did_you_mean(arena, s, AggOp.ALL_NAMES, 3);
-                            try append_unique_issue(arena, issues, .unknown_agg, s, sugg);
-                        }
-                    },
-                    .object => |ao| {
-                        var ait = ao.iterator();
-                        if (ait.next()) |ae| {
-                            const op_str = ae.key_ptr.*;
-                            const fld = if (ae.value_ptr.* == .string)
-                                ae.value_ptr.*.string
-                            else
-                                "*";
-                            if (std.meta.stringToEnum(AggOp, op_str)) |op| {
+        switch (av) {
+            .string => |s| try append_shorthand_agg_spec(arena, s, &specs, issues),
+            .array => |arr| {
+                if (arr.items.len == 0) {
+                    try append_unique_issue(arena, issues, .unknown_agg, "[]", &.{});
+                }
+                for (arr.items) |item| {
+                    if (item == .string) {
+                        try append_shorthand_agg_spec(arena, item.string, &specs, issues);
+                    } else {
+                        try append_unique_issue(arena, issues, .unknown_agg, "non-string", &.{});
+                    }
+                }
+            },
+            .object => {
+                if (av.object.count() == 0) {
+                    try append_unique_issue(arena, issues, .unknown_agg, "{}", &.{});
+                }
+                var it = av.object.iterator();
+                while (it.next()) |entry| {
+                    const alias = entry.key_ptr.*;
+                    const def = entry.value_ptr.*;
+                    switch (def) {
+                        .string => |s| {
+                            if (parse_agg_expr_str(s)) |parsed| {
                                 try specs.append(arena, .{
                                     .alias = alias,
-                                    .op = op,
-                                    .field = fld,
+                                    .op = parsed.op,
+                                    .field = parsed.field,
                                 });
+                            } else if (std.meta.stringToEnum(AggOp, alias)) |op| {
+                                const trimmed = std.mem.trim(u8, s, " \t");
+                                const is_star = trimmed.len == 0 or
+                                    std.mem.eql(u8, trimmed, "*");
+                                if (op != .count and is_star) {
+                                    try append_unique_issue(arena, issues, .unknown_agg, s, &.{});
+                                } else {
+                                    try specs.append(arena, .{
+                                        .alias = alias,
+                                        .op = op,
+                                        .field = if (trimmed.len == 0) "*" else trimmed,
+                                    });
+                                }
                             } else {
                                 const sugg = try ast_query.did_you_mean(
                                     arena,
-                                    op_str,
+                                    s,
                                     AggOp.ALL_NAMES,
                                     3,
                                 );
-                                try append_unique_issue(arena, issues, .unknown_agg, op_str, sugg);
+                                try append_unique_issue(arena, issues, .unknown_agg, s, sugg);
                             }
-                        }
-                    },
-                    else => {},
+                        },
+                        .bool => |flag| {
+                            if (std.meta.stringToEnum(AggOp, alias) == .count and flag) {
+                                try specs.append(arena, .{
+                                    .alias = alias,
+                                    .op = .count,
+                                    .field = "*",
+                                });
+                            } else {
+                                try append_unique_issue(
+                                    arena,
+                                    issues,
+                                    .unknown_agg,
+                                    alias,
+                                    &.{},
+                                );
+                            }
+                        },
+                        .object => |ao| {
+                            if (ao.count() != 1) {
+                                try append_unique_issue(
+                                    arena,
+                                    issues,
+                                    .unknown_agg,
+                                    alias,
+                                    &.{},
+                                );
+                            } else {
+                                var ait = ao.iterator();
+                                const ae = ait.next().?;
+                                const op_str = ae.key_ptr.*;
+                                if (std.meta.stringToEnum(AggOp, op_str)) |op| {
+                                    switch (ae.value_ptr.*) {
+                                        .string => |s| {
+                                            const trimmed = std.mem.trim(u8, s, " \t");
+                                            const is_star = trimmed.len == 0 or
+                                                std.mem.eql(u8, trimmed, "*");
+                                            if (op != .count and is_star) {
+                                                try append_unique_issue(
+                                                    arena,
+                                                    issues,
+                                                    .unknown_agg,
+                                                    s,
+                                                    &.{},
+                                                );
+                                            } else {
+                                                const fld = if (trimmed.len == 0) "*" else trimmed;
+                                                try specs.append(arena, .{
+                                                    .alias = alias,
+                                                    .op = op,
+                                                    .field = fld,
+                                                });
+                                            }
+                                        },
+                                        .bool => |flag| {
+                                            if (op == .count and flag) {
+                                                try specs.append(arena, .{
+                                                    .alias = alias,
+                                                    .op = .count,
+                                                    .field = "*",
+                                                });
+                                            } else {
+                                                try append_unique_issue(
+                                                    arena,
+                                                    issues,
+                                                    .unknown_agg,
+                                                    op_str,
+                                                    &.{},
+                                                );
+                                            }
+                                        },
+                                        else => try append_unique_issue(
+                                            arena,
+                                            issues,
+                                            .unknown_agg,
+                                            op_str,
+                                            &.{},
+                                        ),
+                                    }
+                                } else {
+                                    const sugg = try ast_query.did_you_mean(
+                                        arena,
+                                        op_str,
+                                        AggOp.ALL_NAMES,
+                                        3,
+                                    );
+                                    try append_unique_issue(
+                                        arena,
+                                        issues,
+                                        .unknown_agg,
+                                        op_str,
+                                        sugg,
+                                    );
+                                }
+                            }
+                        },
+                        else => try append_unique_issue(arena, issues, .unknown_agg, alias, &.{}),
+                    }
                 }
-            }
+            },
+            else => try append_unique_issue(arena, issues, .unknown_agg, "invalid", &.{}),
         }
     }
-    if (specs.items.len == 0) {
+    if (agg_val == null and specs.items.len == 0) {
         try specs.append(arena, .{ .alias = "count", .op = .count, .field = "*" });
     }
 
@@ -2287,28 +2838,42 @@ fn project_row(
     row: Row,
     select_cols: []const []const u8,
     full_text: bool,
+    limits: QueryLimits,
 ) Allocator.Error!Row {
     var out: Row = .empty;
     if (select_cols.len > 0) {
         for (select_cols) |col| {
             const val = row.get(col) orelse CellValue.null;
-            try out.put(arena, col, maybe_slice(val, full_text));
+            try out.put(arena, col, maybe_slice(val, full_text, limits));
         }
     } else {
         var it = row.iterator();
         while (it.next()) |entry| {
             // Skip duplicate `captures.<name>` aliases from default display unless selected
             if (std.mem.startsWith(u8, entry.key_ptr.*, "captures.")) continue;
-            try out.put(arena, entry.key_ptr.*, maybe_slice(entry.value_ptr.*, full_text));
+            try out.put(arena, entry.key_ptr.*, maybe_slice(entry.value_ptr.*, full_text, limits));
         }
     }
     return out;
 }
 
-fn maybe_slice(val: CellValue, full_text: bool) CellValue {
-    if (full_text) return val;
+/// Largest byte index `<= @min(limit, s.len)` that sits on a UTF-8 codepoint boundary.
+fn utf8_floor(s: []const u8, limit: usize) usize {
+    if (limit >= s.len) return s.len;
+    var end = limit;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) {
+        end -= 1;
+    }
+    return end;
+}
+
+fn maybe_slice(val: CellValue, full_text: bool, limits: QueryLimits) CellValue {
+    const cap: usize = if (full_text)
+        limits.body_bytes_max orelse return val
+    else
+        limits.slice_bytes;
     return switch (val) {
-        .string => |s| if (s.len > SLICE_BYTES_MAX) .{ .string = s[0..SLICE_BYTES_MAX] } else val,
+        .string => |s| if (s.len > cap) .{ .string = s[0..utf8_floor(s, cap)] } else val,
         else => val,
     };
 }
@@ -2316,6 +2881,30 @@ fn maybe_slice(val: CellValue, full_text: bool) CellValue {
 // ---------------------------------------------------------------------------
 // Rendering & Store persistence (qid / recall / continue / clone)
 // ---------------------------------------------------------------------------
+
+fn render_outcome_issues(bw: *std.Io.Writer, issues: []const Issue) Allocator.Error!void {
+    for (issues) |iss| {
+        bw.print("note: ignored {s}", .{iss.message}) catch return error.OutOfMemory;
+        if (iss.did_you_mean.len > 0) {
+            bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
+            for (iss.did_you_mean, 0..) |s, idx| {
+                if (idx > 0) bw.writeAll(", ") catch return error.OutOfMemory;
+                bw.writeAll(s) catch return error.OutOfMemory;
+            }
+            bw.writeAll("?)") catch return error.OutOfMemory;
+        }
+        bw.writeAll("\n") catch return error.OutOfMemory;
+    }
+}
+
+fn render_outcome_body(arena: Allocator, outcome: QueryOutcome) Allocator.Error![]const u8 {
+    var body_buf: std.Io.Writer.Allocating = .init(arena);
+    const bw = &body_buf.writer;
+    try render_format(bw, arena, outcome);
+    try render_outcome_issues(bw, outcome.issues);
+    try render_outcome_footer(bw, arena, outcome);
+    return body_buf.written();
+}
 
 fn render_outcome(
     scout: *Scout,
@@ -2332,26 +2921,111 @@ fn render_outcome(
         };
     }
 
-    var body_buf: std.Io.Writer.Allocating = .init(arena);
-    const bw = &body_buf.writer;
-    try render_format(bw, arena, outcome);
+    const full_body_text = try render_outcome_body(arena, outcome);
+    const limits = active_limits();
 
-    if (outcome.issues.len > 0) {
-        for (outcome.issues) |iss| {
-            bw.print("note: ignored {s}", .{iss.message}) catch return error.OutOfMemory;
-            if (iss.did_you_mean.len > 0) {
-                bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
-                for (iss.did_you_mean, 0..) |s, idx| {
-                    if (idx > 0) bw.writeAll(", ") catch return error.OutOfMemory;
-                    bw.writeAll(s) catch return error.OutOfMemory;
+    // Compute any inline-cap row shrink BEFORE persisting in Scout.store so stored `next_offset`
+    // matches the `next=` cursor printed in `.text` and `continue=qid` never skips or restarts.
+    var effective = outcome;
+    var body_text = full_body_text;
+    var shrunk_cap: ?usize = null;
+    if (limits.inline_bytes) |inline_cap| {
+        const probe_qid = if (scout.store != null) "s0000-00" else "";
+        const probe_text = try format_rendered_text(
+            arena,
+            effective,
+            probe_qid,
+            body_text,
+            null,
+        );
+        if (probe_text.len > inline_cap and outcome.page_rows.len > 1) {
+            var lo: usize = 1;
+            var hi: usize = outcome.page_rows.len - 1;
+            var best_outcome = outcome;
+            best_outcome.page_rows = outcome.page_rows[0..1];
+            best_outcome.more = true;
+            best_outcome.next_offset = outcome.offset + 1;
+            var best_body = try render_outcome_body(arena, best_outcome);
+            while (lo <= hi) {
+                const mid = lo + (hi - lo) / 2;
+                var candidate = outcome;
+                candidate.page_rows = outcome.page_rows[0..mid];
+                candidate.more = true;
+                candidate.next_offset = outcome.offset + mid;
+                const cand_body = try render_outcome_body(arena, candidate);
+                const cand_text = try format_rendered_text(
+                    arena,
+                    candidate,
+                    probe_qid,
+                    cand_body,
+                    inline_cap,
+                );
+                if (cand_text.len <= inline_cap) {
+                    best_outcome = candidate;
+                    best_body = cand_body;
+                    lo = mid + 1;
+                } else {
+                    if (mid == 1) {
+                        best_outcome = candidate;
+                        best_body = cand_body;
+                        break;
+                    }
+                    hi = mid - 1;
                 }
-                bw.writeAll("?)") catch return error.OutOfMemory;
             }
-            bw.writeAll("\n") catch return error.OutOfMemory;
+            effective = best_outcome;
+            body_text = best_body;
+            shrunk_cap = inline_cap;
         }
     }
 
-    if (outcome.fallback_notes.len > 0) {
+    // Persist in Scout.store so caller gets a `qid` handle for recall/refinement/continue/clone.
+    var qid: []const u8 = "";
+    const payload_json = try encode_store_payload(arena, effective);
+    if (scout.store) |store| {
+        const scope = if (effective.roots.len > 0)
+            try std.mem.join(arena, ", ", effective.roots)
+        else
+            effective.entity_name;
+        const files = try collect_record_files(arena, effective.all_rows);
+        if (try store.put(arena, .{
+            .session = scout.session,
+            .scope = scope,
+            .text = full_body_text,
+            .request_json = payload_json,
+            .roots = effective.roots,
+            .files = files,
+        }, scout.now_ms())) |short| {
+            qid = short;
+        }
+    }
+
+    var rendered_text = try format_rendered_text(arena, effective, qid, body_text, shrunk_cap);
+    if (limits.inline_bytes) |inline_cap| {
+        if (rendered_text.len > inline_cap) {
+            rendered_text = try trim_to_inline_cap(arena, rendered_text, inline_cap);
+        }
+    }
+
+    const details_json = if (structured)
+        try encode_outcome_json(arena, effective, qid)
+    else
+        "";
+
+    return .{
+        .text = rendered_text,
+        .details_json = details_json,
+    };
+}
+
+fn render_outcome_footer(
+    bw: *std.Io.Writer,
+    arena: Allocator,
+    outcome: QueryOutcome,
+) Allocator.Error!void {
+    if (outcome.fallback_notes.len == 1) {
+        bw.print("fallback: {s}\n", .{outcome.fallback_notes[0]}) catch return error.OutOfMemory;
+    } else if (outcome.fallback_notes.len > 1) {
         bw.writeAll("fallback:\n") catch return error.OutOfMemory;
         for (outcome.fallback_notes) |note| {
             bw.print("  - {s}\n", .{note}) catch return error.OutOfMemory;
@@ -2365,30 +3039,15 @@ fn render_outcome(
         }
         try render_toon_table(bw, arena, fb_outcome);
     }
+}
 
-    const body_text = body_buf.written();
-
-    // Persist in Scout.store so caller gets a `qid` handle for recall/refinement/continue/clone.
-    var qid: []const u8 = "";
-    const payload_json = try encode_store_payload(arena, outcome);
-    if (scout.store) |store| {
-        const scope = if (outcome.roots.len > 0)
-            try std.mem.join(arena, ", ", outcome.roots)
-        else
-            outcome.entity_name;
-        const files = try collect_record_files(arena, outcome.all_rows);
-        if (try store.put(arena, .{
-            .session = scout.session,
-            .scope = scope,
-            .text = body_text,
-            .request_json = payload_json,
-            .roots = outcome.roots,
-            .files = files,
-        }, scout.now_ms())) |short| {
-            qid = short;
-        }
-    }
-
+fn format_rendered_text(
+    arena: Allocator,
+    outcome: QueryOutcome,
+    qid: []const u8,
+    body_text: []const u8,
+    inline_cap: ?usize,
+) Allocator.Error![]const u8 {
     var final_text: std.Io.Writer.Allocating = .init(arena);
     const fw = &final_text.writer;
     // fx2 `sum` + `shown` header lines.
@@ -2411,12 +3070,22 @@ fn render_outcome(
     } else if (!outcome.more and outcome.offset == 0 and outcome.page_rows.len == outcome.total) {
         fw.writeAll("shown: all\n") catch return error.OutOfMemory;
     } else if (outcome.next_offset) |no| {
-        fw.print("shown: {d} of {d} (limit={d}, next={d})\n", .{
-            outcome.page_rows.len,
-            outcome.total,
-            outcome.total,
-            no,
-        }) catch return error.OutOfMemory;
+        if (inline_cap) |cap| {
+            fw.print("shown: {d} of {d} (limit={d}, next={d}, inline_cap={d}B)\n", .{
+                outcome.page_rows.len,
+                outcome.total,
+                outcome.limit,
+                no,
+                cap,
+            }) catch return error.OutOfMemory;
+        } else {
+            fw.print("shown: {d} of {d} (limit={d}, next={d})\n", .{
+                outcome.page_rows.len,
+                outcome.total,
+                outcome.limit,
+                no,
+            }) catch return error.OutOfMemory;
+        }
     } else if (outcome.next_file_index) |nf| {
         fw.print("shown: {d} of {d}+ (next_file={d})\n", .{
             outcome.page_rows.len,
@@ -2427,20 +3096,24 @@ fn render_outcome(
         fw.print("shown: {d} of {d} (limit={d})\n", .{
             outcome.page_rows.len,
             outcome.total,
-            outcome.total,
+            outcome.limit,
         }) catch return error.OutOfMemory;
     }
     fw.writeAll(body_text) catch return error.OutOfMemory;
+    return final_text.written();
+}
 
-    const details_json = if (structured)
-        try encode_outcome_json(arena, outcome, qid)
-    else
-        "";
-
-    return .{
-        .text = final_text.written(),
-        .details_json = details_json,
-    };
+fn trim_to_inline_cap(
+    arena: Allocator,
+    text: []const u8,
+    inline_cap: usize,
+) Allocator.Error![]const u8 {
+    if (text.len <= inline_cap) return text;
+    const suffix = "\n... (inline budget cap reached; narrow select or paginate)\n";
+    if (inline_cap <= suffix.len) return text[0..utf8_floor(text, inline_cap)];
+    const keep = utf8_floor(text, inline_cap - suffix.len);
+    const cut = std.mem.findScalarLast(u8, text[0..keep], '\n') orelse keep;
+    return std.mem.concat(arena, u8, &.{ text[0..cut], suffix });
 }
 
 fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator.Error!void {
@@ -2739,7 +3412,7 @@ fn write_single_line(w: *std.Io.Writer, text: []const u8) Allocator.Error!void {
 
 fn entity_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
-        .files => &.{ "path", "lang", "bytes", "lines", "ext" },
+        .files => &.{ "path", "lang", "bytes", "lines", "ext", "frecency" },
         .symbols => &.{
             "path", "line",      "end_line",  "name",
             "kind", "enclosing", "signature", "text",
@@ -2769,7 +3442,9 @@ fn validate_entity_fields(
             while (it.next()) |entry| {
                 const k = entry.key_ptr.*;
                 if (std.meta.stringToEnum(WhereLogic, k) != null) continue;
-                if (!contains_str(known, k)) {
+                const is_ast_kind_alias = std.mem.eql(u8, k, "kind") and
+                    contains_str(known, "node_kind");
+                if (!contains_str(known, k) and !is_ast_kind_alias) {
                     const sugg = try ast_query.did_you_mean(arena, k, known, 3);
                     try append_unique_issue(arena, issues, .unknown_column, k, sugg);
                 }
@@ -2808,7 +3483,11 @@ fn append_unique_issue(
     try issues.append(arena, .{ .kind = kind, .message = msg, .did_you_mean = sugg });
 }
 
-fn format_issue_error(arena: Allocator, iss: Issue) Allocator.Error![]const u8 {
+fn format_issue_error(
+    arena: Allocator,
+    iss: Issue,
+    entity_name: []const u8,
+) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.writeAll("Error: ") catch return error.OutOfMemory;
@@ -2823,22 +3502,34 @@ fn format_issue_error(arena: Allocator, iss: Issue) Allocator.Error![]const u8 {
     }
     w.writeAll("\nNext step: ") catch return error.OutOfMemory;
     const sug = if (iss.did_you_mean.len > 0) iss.did_you_mean[0] else "";
+    const target = if (entity_name.len > 0) entity_name else "symbols";
     switch (iss.kind) {
         .unknown_entity => w.print("query{{from=\"{s}\", path=\".\", limit=20}}", .{
             if (sug.len > 0) sug else "symbols",
         }) catch return error.OutOfMemory,
-        .unknown_operator => w.print("query{{from=\"symbols\", where={{name={{{s}=\"...\"}}}}}}", .{
-            if (sug.len > 0) sug else "contains",
-        }) catch return error.OutOfMemory,
-        .unknown_format => w.print("query{{from=\"symbols\", format=\"{s}\"}}", .{
+        .unknown_operator => w.print(
+            "query{{from=\"{s}\", where={{name={{{s}=\"...\"}}}}}}",
+            .{ target, if (sug.len > 0) sug else "contains" },
+        ) catch return error.OutOfMemory,
+        .unknown_format => w.print("query{{from=\"{s}\", format=\"{s}\"}}", .{
+            target,
             if (sug.len > 0) sug else "table",
         }) catch return error.OutOfMemory,
         .unknown_agg => w.print(
-            "query{{from=\"symbols\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
-            .{if (sug.len > 0) sug else "count"},
+            "query{{from=\"{s}\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
+            .{ target, if (sug.len > 0) sug else "count" },
         ) catch return error.OutOfMemory,
-        else => w.writeAll("query{from=\"symbols\", path=\".\", limit=20}") catch
-            return error.OutOfMemory,
+        .unknown_field => w.print(
+            "query{{from=\"{s}\", {s}=\"...\", limit=20}}",
+            .{ target, if (sug.len > 0) sug else "path" },
+        ) catch return error.OutOfMemory,
+        .unknown_column => w.print(
+            "query{{from=\"{s}\", select={{\"{s}\"}}, limit=20}}",
+            .{ target, if (sug.len > 0) sug else "name" },
+        ) catch return error.OutOfMemory,
+        .ast_query_error => w.writeAll(
+            "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}",
+        ) catch return error.OutOfMemory,
     }
     return out.written();
 }
@@ -2893,7 +3584,7 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     if (group_by_path) {
         var display_cols: std.ArrayList([]const u8) = .empty;
         for (o.columns) |c| {
-            if (is_path_col(c) or is_noisy_text_column(c)) continue;
+            if (is_path_col(c) or (!o.explicit_select and is_noisy_text_column(c))) continue;
             try display_cols.append(arena, c);
         }
         if (display_cols.items.len > 0) {
@@ -2941,7 +3632,7 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     // Flat tabular TOON: `[N]{col1,col2}:`
     var cols: std.ArrayList([]const u8) = .empty;
     for (o.columns) |c| {
-        if (!is_noisy_text_column(c)) try cols.append(arena, c);
+        if (o.explicit_select or !is_noisy_text_column(c)) try cols.append(arena, c);
     }
     if (cols.items.len == 0) try cols.appendSlice(arena, o.columns);
     const last_is_raw = is_raw_tail_column(cols.items[cols.items.len - 1]);
@@ -3211,4 +3902,748 @@ fn glob_match_raw(pat: []const u8, str: []const u8) bool {
         @memcpy(cur[0..n], nxt[0..n]);
     }
     return cur[pat.len];
+}
+
+// ---------------------------------------------------------------------------
+// libfff_c 0.11.0 AI acceleration helpers (files frecency, prefilter, fuzzy fallback)
+// ---------------------------------------------------------------------------
+
+const LinesCol = enum { lines };
+
+fn is_lines_col(name: []const u8) bool {
+    return std.meta.stringToEnum(LinesCol, name) != null;
+}
+
+fn json_mentions_lines(val: JsonValue) bool {
+    return switch (val) {
+        .string => |s| is_lines_col(parse_order_spec(s).field),
+        .array => |arr| blk: {
+            for (arr.items) |it| {
+                if (json_mentions_lines(it)) break :blk true;
+            }
+            break :blk false;
+        },
+        .object => |map| blk: {
+            var it = map.iterator();
+            while (it.next()) |entry| {
+                if (is_lines_col(entry.key_ptr.*)) break :blk true;
+                if (json_mentions_lines(entry.value_ptr.*)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn select_has_columns(val: JsonValue) bool {
+    return switch (val) {
+        .string => |s| s.len > 0,
+        .array => |arr| blk: {
+            for (arr.items) |it| {
+                if (it == .string and it.string.len > 0) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// True unless `select` is explicitly present and excludes `"lines"`, AND every clause that can
+/// inspect or project `"lines"` (`where`, `order`, `group`, `having`, `agg`, `by`, `value`) also
+/// excludes `"lines"`. Ensures `from="files"` never returns `"lines": null` when requested/default.
+fn query_needs_lines(obj: std.json.ObjectMap) bool {
+    const sel = obj.get("select") orelse return true;
+    if (!select_has_columns(sel)) return true;
+    if (json_mentions_lines(sel)) return true;
+    const keys = [_][]const u8{ "where", "order", "group", "having", "agg", "by", "value" };
+    for (keys) |k| {
+        if (obj.get(k)) |v| {
+            if (json_mentions_lines(v)) return true;
+        }
+    }
+    return false;
+}
+
+fn is_fff_path_hint(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+        switch (c) {
+            '-', '!', ':', '*', '?', '{', '}' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn make_fff_stop(scout: *Scout, opts: RunOptions) Stop {
+    const limit_ms = opts.deadline_ms orelse return Stop.after_ms(
+        scout.io,
+        opts.stop,
+        PARSE_DEADLINE_MS,
+    );
+    const now_ms = std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
+    const remaining = limit_ms -| now_ms;
+    if (remaining <= 0) {
+        return .{
+            .io = scout.io,
+            .flag = opts.stop,
+            .deadline = .fromNow(scout.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+        };
+    }
+    return Stop.after_ms(
+        scout.io,
+        opts.stop,
+        @min(PARSE_DEADLINE_MS, @as(u64, @intCast(remaining))),
+    );
+}
+
+fn resolve_fff_start_abs(
+    scout: *Scout,
+    arena: Allocator,
+    root: []const u8,
+) Allocator.Error!?[]const u8 {
+    const tree = scout.access_tree();
+    const checkout = tree.checkout;
+    if (checkout.len == 0) return null;
+    if (root.len == 1 and root[0] == '.') return checkout;
+    if (std.fs.path.isAbsolute(root)) return null;
+    if (tree.kind(root) != .directory) return null;
+    return try std.fs.path.join(arena, &.{ checkout, root });
+}
+
+fn join_root_rel(
+    arena: Allocator,
+    root: []const u8,
+    sub: []const u8,
+) Allocator.Error![]const u8 {
+    if (root.len == 0 or (root.len == 1 and root[0] == '.')) return sub;
+    if (sub.len == 0) return root;
+    return try std.mem.concat(arena, u8, &.{ root, "/", sub });
+}
+
+fn extract_path_query_hint(obj: std.json.ObjectMap) []const u8 {
+    const wv = obj.get("where") orelse return "";
+    if (wv != .object) return "";
+    const pv = wv.object.get("path") orelse return "";
+    const raw = switch (pv) {
+        .string => |s| s,
+        .object => |ops| blk: {
+            const keys = [_][]const u8{
+                "eq", "contains", "icontains", "prefix", "starts_with", "suffix", "ends_with",
+            };
+            for (keys) |k| {
+                if (ops.get(k)) |v| {
+                    if (v == .string and v.string.len > 0) break :blk v.string;
+                }
+            }
+            break :blk "";
+        },
+        else => "",
+    };
+    return if (is_fff_path_hint(raw)) raw else "";
+}
+
+fn try_fff_files_scan(
+    scout: *Scout,
+    arena: Allocator,
+    searcher: *Searcher,
+    roots: []const []const u8,
+    obj: std.json.ObjectMap,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+    opts: RunOptions,
+) Allocator.Error!?ScanResult {
+    if (roots.len != 1) return null;
+    const start_abs = try resolve_fff_start_abs(scout, arena, roots[0]) orelse return null;
+    const stop = make_fff_stop(scout, opts);
+    const fff_query = extract_path_query_hint(obj);
+    const found = searcher.search_files(
+        arena,
+        start_abs,
+        fff_query,
+        FFF_FILES_FETCH_MAX,
+        stop,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return .{ .fatal_error = "query: interrupted" },
+        error.Timeout => return .{ .fatal_error = "query: deadline exceeded" },
+    } orelse return null;
+
+    if (found.total_matched > found.files.len) return null;
+    if (found.files.len >= FFF_FILES_FETCH_MAX) return null;
+    if (found.files.len == 0) return null;
+
+    const tree = scout.access_tree();
+    var rows: std.ArrayList(Row) = .empty;
+    var scanned: usize = 0;
+    for (found.files) |hit| {
+        const rel = try join_root_rel(arena, roots[0], hit.relative_path);
+        if (glob_pat.len > 0 and !glob_match(glob_pat, rel)) continue;
+        const lang_info = universal.language_for_path(rel);
+        if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
+        if ((try tree.denied(arena, rel)).len > 0) continue;
+        if (tree.kind(rel) != .file) continue;
+        scanned += 1;
+        var r: Row = .empty;
+        try r.put(arena, "path", .{ .string = rel });
+        try r.put(arena, "lang", .{ .string = lang_info.id });
+        try r.put(arena, "bytes", .{ .int = @intCast(@min(hit.size, std.math.maxInt(i64))) });
+        try r.put(arena, "lines", .null);
+        try r.put(arena, "ext", .{ .string = grammars.extension_of(rel) });
+        try r.put(arena, "frecency", .{ .int = hit.total_frecency });
+        try rows.append(arena, r);
+    }
+    return .{
+        .rows = rows.items,
+        .files_scanned = scanned,
+        .coverage = .syntax,
+    };
+}
+
+const FffCandidateMeta = struct {
+    rel_path: []const u8,
+    has_definition: bool,
+    frecency: i64,
+};
+
+const FffPrefilterResult = union(enum) {
+    fallback,
+    sources: []const scout_query.Source,
+    aborted: []const u8,
+};
+
+const FffFallbackResult = union(enum) {
+    none,
+    found: ZeroHitFallback,
+    aborted: []const u8,
+};
+
+fn try_fff_prefilter_sources(
+    scout: *Scout,
+    arena: Allocator,
+    searcher: *Searcher,
+    entity: RepoEntity,
+    roots: []const []const u8,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+    literals: []const []const u8,
+    opts: RunOptions,
+) Allocator.Error!FffPrefilterResult {
+    if (roots.len != 1 or literals.len == 0) return .fallback;
+    const start_abs = try resolve_fff_start_abs(scout, arena, roots[0]) orelse return .fallback;
+
+    var clean_lits: std.ArrayList([]const u8) = .empty;
+    for (literals) |lit| {
+        if (lit.len >= 2 and Searcher.fff_multi_literal(lit)) try clean_lits.append(arena, lit);
+    }
+    if (clean_lits.items.len == 0) return .fallback;
+
+    const stop = make_fff_stop(scout, opts);
+    const classify: fff.ClassifyMode = switch (entity) {
+        .symbols, .refs => .classify,
+        else => .none,
+    };
+    const grep_opts: fff.GrepOptions = .{
+        .mode = .plain,
+        .limit = FFF_PREFILTER_HITS_MAX,
+        .per_file = 4,
+        .smart_case = false,
+        .classify = classify,
+    };
+
+    const grep_res: fff.Grep = blk: {
+        // Always try `multi_grep` first (even for a single literal) so dotted, hyphenated, and
+        // braced literals bypass `AiGrepConfig` query parsing.
+        if (searcher.multi_grep(
+            arena,
+            start_abs,
+            clean_lits.items,
+            null,
+            grep_opts,
+            stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return .{ .aborted = "query: interrupted" },
+            error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+        }) |mres| {
+            break :blk mres;
+        }
+        // Fallback when `fff_multi_grep_ex` is unavailable: only safe raw `fff_word` literals.
+        const safe_word: []const u8 = for (clean_lits.items) |lit| {
+            if (Searcher.fff_word(lit, true)) break lit;
+        } else return .fallback;
+        break :blk searcher.grep_ex(
+            arena,
+            start_abs,
+            safe_word,
+            grep_opts,
+            stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return .{ .aborted = "query: interrupted" },
+            error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+        } orelse return .fallback;
+    };
+
+    if (!grep_res.complete or grep_res.regex_error != null) return .fallback;
+
+    var by_path: std.StringArrayHashMapUnmanaged(FffCandidateMeta) = .empty;
+    for (grep_res.hits) |hit| {
+        const rel = try join_root_rel(arena, roots[0], hit.path);
+        const gop = try by_path.getOrPut(arena, rel);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .rel_path = rel,
+                .has_definition = hit.is_definition,
+                .frecency = hit.total_frecency,
+            };
+        } else {
+            if (hit.is_definition) gop.value_ptr.has_definition = true;
+            if (hit.total_frecency > gop.value_ptr.frecency) {
+                gop.value_ptr.frecency = hit.total_frecency;
+            }
+        }
+    }
+
+    var candidates: std.ArrayList(FffCandidateMeta) = try .initCapacity(arena, by_path.count());
+    for (by_path.values()) |meta| candidates.appendAssumeCapacity(meta);
+    const prefer_defs = entity == .symbols;
+    const SortCtx = struct {
+        prefer_defs: bool,
+        fn less(ctx: @This(), a: FffCandidateMeta, b: FffCandidateMeta) bool {
+            if (ctx.prefer_defs and a.has_definition != b.has_definition) {
+                return a.has_definition;
+            }
+            if (a.frecency != b.frecency) return a.frecency > b.frecency;
+            return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
+        }
+    };
+    std.mem.sort(
+        FffCandidateMeta,
+        candidates.items,
+        SortCtx{ .prefer_defs = prefer_defs },
+        SortCtx.less,
+    );
+
+    const tree = scout.access_tree();
+    const bounds = scout.effective_bounds();
+    var sources: std.ArrayList(scout_query.Source) = .empty;
+    var total_bytes: usize = 0;
+    for (candidates.items) |cand| {
+        if (glob_pat.len > 0 and !glob_match(glob_pat, cand.rel_path)) continue;
+        if (lang_filter.len > 0 and
+            !lang_matches(universal.language_for_path(cand.rel_path), lang_filter)) continue;
+        if ((try tree.denied(arena, cand.rel_path)).len > 0) continue;
+        if (tree.kind(cand.rel_path) != .file) continue;
+        if (sources.items.len >= bounds.entries_max) return .fallback;
+        const read = try tree.read(arena, cand.rel_path, bounds.file_bytes_max);
+        if (read.missing or read.refused or read.too_big) continue;
+        // Never silently truncate prefiltered sources with `partial = false`; fall back to the
+        // paginated native walk when `source_bytes_max` would be exceeded.
+        if (total_bytes + read.data.len > bounds.source_bytes_max) return .fallback;
+        total_bytes += read.data.len;
+        try sources.append(arena, .{
+            .path = cand.rel_path,
+            .kind = .file,
+            .language = null,
+            .root = roots[0],
+            .alone = false,
+            .data = read.data,
+        });
+    }
+    return .{ .sources = sources.items };
+}
+
+const FallbackColRole = enum {
+    path,
+    name,
+    callee,
+    target,
+    key,
+    value,
+    text,
+    signature,
+    enclosing,
+    kind,
+    lang,
+    ext,
+};
+
+fn append_where_value_terms(
+    arena: Allocator,
+    v: JsonValue,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    switch (v) {
+        .string => |s| if (s.len > 0) try out.append(arena, s),
+        .array => |arr| for (arr.items) |it_val| {
+            if (it_val == .string and it_val.string.len > 0) try out.append(arena, it_val.string);
+        },
+        .object => |ops| {
+            var oit = ops.iterator();
+            while (oit.next()) |oentry| {
+                if (std.meta.stringToEnum(WhereOp, oentry.key_ptr.*)) |op_tag| {
+                    switch (op_tag) {
+                        .ne, .not_in, .not => continue,
+                        else => {},
+                    }
+                }
+                switch (oentry.value_ptr.*) {
+                    .string => |s| if (s.len > 0) try out.append(arena, s),
+                    .array => |arr| for (arr.items) |it_val| {
+                        if (it_val == .string and it_val.string.len > 0) {
+                            try out.append(arena, it_val.string);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+/// Collects zero-hit fallback terms prioritized by semantic importance:
+/// - for `.files`: `path` first, then top-level search text, then non-metadata columns.
+/// - for code entities: `name`/`callee`/`target`/`key`/`value`/`text` and top-level search text
+///   before other columns, with metadata columns (`kind`/`lang`/`ext`) last.
+fn collect_fff_fallback_terms(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    entity: RepoEntity,
+    terms: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var primary: std.ArrayList([]const u8) = .empty;
+    var secondary: std.ArrayList([]const u8) = .empty;
+    var metadata: std.ArrayList([]const u8) = .empty;
+
+    if (obj.get("where")) |wv| {
+        if (wv == .object) {
+            var it = wv.object.iterator();
+            while (it.next()) |entry| {
+                const col = entry.key_ptr.*;
+                if (std.meta.stringToEnum(WhereOp, col) == .not) continue;
+                const role = std.meta.stringToEnum(FallbackColRole, col);
+                const bucket: *std.ArrayList([]const u8) = if (entity == .files) blk: {
+                    if (role) |r| switch (r) {
+                        .path => break :blk &primary,
+                        .kind, .lang, .ext => break :blk &metadata,
+                        else => break :blk &secondary,
+                    };
+                    break :blk &secondary;
+                } else blk: {
+                    if (role) |r| switch (r) {
+                        .name, .callee, .target, .key, .value, .text => break :blk &primary,
+                        .kind, .lang, .ext => break :blk &metadata,
+                        .path, .signature, .enclosing => break :blk &secondary,
+                    };
+                    break :blk &secondary;
+                };
+                try append_where_value_terms(arena, entry.value_ptr.*, bucket);
+            }
+        }
+    }
+
+    const top_keys = [_][]const u8{ "contains", "literal", "match" };
+    for (top_keys) |k| {
+        if (obj.get(k)) |v| {
+            if (v == .string and v.string.len > 0) try primary.append(arena, v.string);
+        }
+    }
+
+    try terms.appendSlice(arena, primary.items);
+    try terms.appendSlice(arena, secondary.items);
+    if (entity != .files) {
+        try terms.appendSlice(arena, metadata.items);
+    }
+}
+
+fn try_fff_zero_hit_fallback(
+    scout: *Scout,
+    arena: Allocator,
+    searcher: *Searcher,
+    entity: RepoEntity,
+    root: []const u8,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+    terms: []const []const u8,
+    opts: RunOptions,
+) Allocator.Error!FffFallbackResult {
+    if (terms.len == 0) return .none;
+    const start_abs = try resolve_fff_start_abs(scout, arena, root) orelse return .none;
+    const stop = make_fff_stop(scout, opts);
+    const tree = scout.access_tree();
+
+    if (entity == .files) {
+        const path_term: []const u8 = for (terms) |t| {
+            if (is_fff_path_hint(t)) break t;
+        } else return .none;
+        const found = searcher.search_files(
+            arena,
+            start_abs,
+            path_term,
+            FALLBACK_HITS_MAX * 2,
+            stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return .{ .aborted = "query: interrupted" },
+            error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+        } orelse return .none;
+
+        var rows: std.ArrayList(Row) = .empty;
+        for (found.files) |hit| {
+            if (rows.items.len >= FALLBACK_HITS_MAX) break;
+            const rel = try join_root_rel(arena, root, hit.relative_path);
+            if ((try tree.denied(arena, rel)).len > 0) continue;
+            if (tree.kind(rel) != .file) continue;
+            if (glob_pat.len > 0 and !glob_match(glob_pat, rel)) continue;
+            const lang_info = universal.language_for_path(rel);
+            if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
+            var r: Row = .empty;
+            try r.put(arena, "path", .{ .string = rel });
+            try r.put(arena, "lang", .{ .string = lang_info.id });
+            try r.put(arena, "bytes", .{ .int = @intCast(@min(hit.size, std.math.maxInt(i64))) });
+            try r.put(arena, "lines", .null);
+            try r.put(arena, "ext", .{ .string = grammars.extension_of(rel) });
+            try r.put(arena, "frecency", .{ .int = hit.total_frecency });
+            try rows.append(arena, r);
+        }
+        if (rows.items.len == 0) return .none;
+        const note = try std.fmt.allocPrint(
+            arena,
+            "0 exact hits; showing {d} fuzzy/frecency {s} via fff",
+            .{ rows.items.len, if (rows.items.len == 1) "match" else "matches" },
+        );
+        return .{ .found = .{ .rows = rows.items, .note = note } };
+    }
+
+    switch (entity) {
+        .symbols, .refs, .calls, .strings, .comments, .imports => {},
+        else => return .none,
+    }
+
+    const term: []const u8 = for (terms) |t| {
+        if (t.len >= 2 and Searcher.fff_word(t, true)) break t;
+    } else return .none;
+    const classify: fff.ClassifyMode = switch (entity) {
+        .symbols, .refs => .classify,
+        else => .none,
+    };
+    const fuzzy = searcher.fuzzy_grep(
+        arena,
+        start_abs,
+        term,
+        FALLBACK_HITS_MAX * 3,
+        classify,
+        stop,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return .{ .aborted = "query: interrupted" },
+        error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+    } orelse return .none;
+
+    if (fuzzy.hits.len == 0) return .none;
+
+    const sorted = try arena.dupe(fff.Hit, fuzzy.hits);
+    const HitSort = struct {
+        prefer_defs: bool,
+        fn less(ctx: @This(), a: fff.Hit, b: fff.Hit) bool {
+            if (ctx.prefer_defs and a.is_definition != b.is_definition) {
+                return a.is_definition;
+            }
+            if (a.fuzzy_score != b.fuzzy_score) return a.fuzzy_score > b.fuzzy_score;
+            if (a.total_frecency != b.total_frecency) return a.total_frecency > b.total_frecency;
+            const po = std.mem.order(u8, a.path, b.path);
+            if (po != .eq) return po == .lt;
+            return a.line < b.line;
+        }
+    };
+    std.mem.sort(fff.Hit, sorted, HitSort{ .prefer_defs = entity == .symbols }, HitSort.less);
+
+    var rows: std.ArrayList(Row) = .empty;
+    for (sorted) |hit| {
+        if (rows.items.len >= FALLBACK_HITS_MAX) break;
+        const rel = try join_root_rel(arena, root, hit.path);
+        if ((try tree.denied(arena, rel)).len > 0) continue;
+        if (tree.kind(rel) != .file) continue;
+        if (glob_pat.len > 0 and !glob_match(glob_pat, rel)) continue;
+        const lang_info = universal.language_for_path(rel);
+        if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
+        try rows.append(arena, try fff_hit_to_row(arena, entity, rel, term, hit));
+    }
+    if (rows.items.len == 0) return .none;
+    const note = try std.fmt.allocPrint(
+        arena,
+        "0 exact hits; showing {d} fuzzy/frecency {s} via fff",
+        .{ rows.items.len, if (rows.items.len == 1) "match" else "matches" },
+    );
+    return .{ .found = .{ .rows = rows.items, .note = note } };
+}
+
+fn is_ident_start(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_';
+}
+
+fn is_ident_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+const FallbackKeyword = enum {
+    @"pub",
+    @"fn",
+    @"const",
+    @"var",
+    @"struct",
+    @"enum",
+    @"union",
+    @"return",
+    def,
+    func,
+    function,
+    class,
+    let,
+    import,
+    from,
+    @"export",
+    async,
+    static,
+    type,
+    interface,
+};
+
+fn is_fallback_keyword(tok: []const u8) bool {
+    return std.meta.stringToEnum(FallbackKeyword, tok) != null;
+}
+
+fn ident_match_score(tok: []const u8, term: []const u8) usize {
+    if (tok.len == 0 or term.len == 0) return 0;
+    if (std.ascii.eqlIgnoreCase(tok, term)) return term.len * 4 + 100;
+    var ti: usize = 0;
+    var score: usize = 0;
+    var prefix: usize = 0;
+    var in_prefix = true;
+    for (tok, 0..) |b, i| {
+        if (ti < term.len and std.ascii.toLower(b) == std.ascii.toLower(term[ti])) {
+            ti += 1;
+            score += 3;
+            if (in_prefix and i == prefix) prefix += 1;
+        } else {
+            in_prefix = false;
+        }
+    }
+    if (ti == 0) return 0;
+    const diff = if (tok.len > term.len) tok.len - term.len else term.len - tok.len;
+    const bonus = prefix * 2 + if (ti == term.len) @as(usize, 20) else 0;
+    return (score + bonus) -| diff;
+}
+
+/// Extracts the identifier actually present in `line` closest to `term` (or at `col`), returning
+/// `""` when none is found so a misspelled query term is never echoed into row fields.
+fn extract_matched_ident(line: []const u8, col: u32, term: []const u8) []const u8 {
+    var best: []const u8 = "";
+    var best_score: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (!is_ident_start(line[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        i += 1;
+        while (i < line.len and is_ident_byte(line[i])) : (i += 1) {}
+        const tok = line[start..i];
+        if (is_fallback_keyword(tok)) continue;
+        const score = ident_match_score(tok, term);
+        if (score > best_score) {
+            best = tok;
+            best_score = score;
+        }
+    }
+    if (best_score > 0) return best;
+    if (col < line.len) {
+        var pos: usize = col;
+        if (!is_ident_byte(line[pos]) and pos > 0 and is_ident_byte(line[pos - 1])) pos -= 1;
+        if (is_ident_byte(line[pos])) {
+            var s = pos;
+            while (s > 0 and is_ident_byte(line[s - 1])) : (s -= 1) {}
+            var e = pos + 1;
+            while (e < line.len and is_ident_byte(line[e])) : (e += 1) {}
+            if (is_ident_start(line[s])) {
+                const tok = line[s..e];
+                if (!is_fallback_keyword(tok)) return tok;
+            }
+        }
+    }
+    return "";
+}
+
+fn extract_import_target(line: []const u8, col: u32, term: []const u8) []const u8 {
+    for ([_]u8{ '"', '\'' }) |quote| {
+        if (std.mem.findScalar(u8, line, quote)) |first| {
+            if (std.mem.findScalarPos(u8, line, first + 1, quote)) |second| {
+                if (second > first + 1) return line[first + 1 .. second];
+            }
+        }
+    }
+    return extract_matched_ident(line, col, term);
+}
+
+fn fff_hit_to_row(
+    arena: Allocator,
+    entity: RepoEntity,
+    rel_path: []const u8,
+    term: []const u8,
+    hit: fff.Hit,
+) Allocator.Error!Row {
+    const trimmed = std.mem.trim(u8, hit.text, " \t\r\n");
+    const matched_ident = extract_matched_ident(hit.text, hit.column, term);
+    var r: Row = .empty;
+    try r.put(arena, "path", .{ .string = rel_path });
+    try r.put(arena, "line", .{ .int = hit.line });
+    switch (entity) {
+        .symbols => {
+            try r.put(arena, "end_line", .{ .int = hit.line });
+            try r.put(arena, "name", .{ .string = matched_ident });
+            try r.put(arena, "kind", .{
+                .string = if (hit.is_definition) "definition" else "fuzzy_match",
+            });
+            try r.put(arena, "enclosing", .{ .string = "" });
+            try r.put(arena, "signature", .{ .string = "" });
+            try r.put(arena, "text", .{ .string = trimmed });
+        },
+        .refs => {
+            try r.put(arena, "name", .{ .string = matched_ident });
+            try r.put(arena, "enclosing", .{ .string = "" });
+            try r.put(arena, "kind", .{
+                .string = if (hit.is_definition) "definition" else "ref",
+            });
+            try r.put(arena, "text", .{ .string = trimmed });
+        },
+        .calls => {
+            try r.put(arena, "callee", .{ .string = matched_ident });
+            try r.put(arena, "enclosing", .{ .string = "" });
+            try r.put(arena, "text", .{ .string = trimmed });
+        },
+        .strings => {
+            try r.put(arena, "value", .{ .string = trimmed });
+            try r.put(arena, "enclosing", .{ .string = "" });
+            try r.put(arena, "text", .{ .string = trimmed });
+        },
+        .comments => {
+            try r.put(arena, "text", .{ .string = trimmed });
+            try r.put(arena, "enclosing", .{ .string = "" });
+            try r.put(arena, "kind", .{ .string = "line" });
+        },
+        .imports => {
+            const target = extract_import_target(hit.text, hit.column, term);
+            try r.put(arena, "target", .{ .string = target });
+            try r.put(arena, "alias", .{ .string = "" });
+            try r.put(arena, "text", .{ .string = trimmed });
+        },
+        else => {
+            try r.put(arena, "text", .{ .string = trimmed });
+        },
+    }
+    return r;
 }

@@ -90,6 +90,7 @@ pub const Scout = struct {
     read_scope: ?tree_module.ReadScope = null,
     watch_scope: ?tree_module.ReadScope = null,
     library_roots: ?*LibraryRoots = null,
+    searcher: ?*@import("../search/backends.zig") = null,
 
     pub fn access_tree(scout: *const Scout) tree_module.Tree {
         var tree = scout.tree;

@@ -356,7 +356,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"],not_in,null,contains," ++
         "icontains,prefix,suffix,between,any,not}}, select?:field|field[], " ++
         "group?:field|field[], agg?:{alias={count|sum|avg|min|max}}, having?:{...}, " ++
-        "order?:field|field[] (\"-field\": desc), limit?:integer, offset?:integer, " ++
+        "order?:field|field[] (\"field\", \"-field\", \"+field\", \"field asc|desc\"), " ++
+        "limit?:integer, offset?:integer, " ++
         "format?:\"table\"|\"rows\"|\"map\"|\"values\"|\"grouped\"|\"summary\", by?:field, " ++
         "value?:field, slice?:bool, full?:bool, with?:{...}, continue?:qid, recall?:qid, " ++
         "queries?:{...}|[{...}], match?:string, inside?:string, not_inside?:string, " ++
@@ -364,21 +365,13 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "of?:session|run, project?:string, partial?:bool, rev?:string, range?:string, " ++
         "base?:string, window?:integer, symbol?:string, from_line?:integer, " ++
         "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table} -> " ++
-        "{rows, count, more, qid, text}: unified declarative query across Ymir data, " ++
-        "SQLite DBs, repository/AST, structured files, dep/call graph, Git, and observability.\n" ++
-        "Backends:\n" ++
-        "- Ymir entities (default, no db=): runs, events, mail, messages, settings, " ++
-        "session_settings, kv, lessons, plans, steps, criteria, entries, decisions, " ++
-        "plan_runs, plan_sessions, reports, checks. Dot-paths traverse relations (runs: " ++
-        "plan.title). Defaults scope to your session tree (of= reads another session/run).\n" ++
-        "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|<run_id>|\"path/to.db\"): " ++
-        "from=\"<table>\" (or \"tables\"/\"schema\" to inspect); auto-FK dot-path LEFT JOINs; " ++
-        "with={cte={...}} CTEs; queries={a={...},b={...}} named batch.\n" ++
-        "- Repository & AST (path/paths/glob/lang/match or repo entity): Level 1 universal " ++
-        "entities: files, symbols, calls, strings, comments, imports, refs, headings, " ++
-        "code_blocks, links, pairs. Level 2 AST: from=\"ast\", lang=\"zig\"|..., " ++
-        "match=\"(tree-sitter S-expr)\", inside?, not_inside?, captures?. Repo batch: " ++
-        "queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}.\n" ++
+        "{rows, count, more, qid, text}: unified declarative query across Repo/AST, " ++
+        "structured files, dep/call graph, Git, observability, Ymir data, and SQLite DBs.\n" ++
+        "Backends & Entities:\n" ++
+        "- Repo & AST (path/paths/glob/lang/match or repo entity): files, symbols, calls, " ++
+        "strings, comments, imports, refs, headings, code_blocks, links, pairs; AST: " ++
+        "from=\"ast\", lang=\"zig\"|..., match=\"(S-expr)\", inside?, not_inside?, captures?. " ++
+        "Repo batch: queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}.\n" ++
         "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
         "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++
         "- Dep & Call Graph (Tree-sitter, zero LSP): imports, callers (callee=). Passing " ++
@@ -386,17 +379,39 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "- Git & Arch: commits, diff, hunks, blame (from_line/to_line), status, branches, " ++
         "git_coupled, git_churn, symbol_history (symbol=, window=, rev=, range=, base=).\n" ++
         "- Observability: logs (path=/paths=, tail=), procs, diagnostics.\n" ++
-        "Handles & Pipelines (qid): every query returns r.qid. Page with continue=r.qid, " ++
-        "refine with from=r.qid, reprint cached output with recall=r.qid, or pipe unique " ++
-        "paths across backends via query{from=r.qid, to=\"<table\">} (or pipe=) or " ++
-        "query{from=\"<table\">, paths=r.qid}. Hand off with query={{clone=r.qid}}.\n" ++
+        "- Ymir entities (default, no db=): runs, events, mail, messages, settings, " ++
+        "session_settings, kv, lessons, plans, steps, criteria, entries, decisions, " ++
+        "plan_runs, plan_sessions, reports, checks, projects, sessions, branches, reviews, " ++
+        "created, backlog, requests, commitments, commitment_parts, strategies. Dot-paths " ++
+        "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
+        "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|<run_id>|\"path/to.db\"): " ++
+        "from=\"<table>\" (or \"tables\"/\"schema\"); auto-FK dot-path LEFT JOINs; " ++
+        "with={cte={...}}; queries={a={...},b={...}} named batch.\n" ++
+        "Operators & Safe Aliases:\n" ++
+        "- Canonical keys (do not use table/filter/fields/sort): from (not table), " ++
+        "where (not filter), select (not fields), order (not sort; supports \"-field\" or " ++
+        "\"field desc\").\n" ++
+        "- Where operator aliases: one_of/any_of -> in, starts_with -> prefix, ends_with -> " ++
+        "suffix. Ymir column aliases: mail (from->sender, to->recipient, created_at->at), " ++
+        "runs (head->branch, summary->answer, created_at->created), plans/lessons/steps/" ++
+        "decisions/entries/messages/events (created_at/updated_at).\n" ++
+        "Handles, Pipelines & Handoffs (qid):\n" ++
+        "- Every query returns r.qid. Page: continue=r.qid; refine: from=r.qid; reprint: " ++
+        "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table>\"} (or pipe=) or " ++
+        "query{from=\"<table>\", paths=r.qid}.\n" ++
+        "- Deterministic subagent handoff: subagent.code{task=..., accept={\"<check>\"}, " ++
+        "query={{clone=r.qid}}}.\n" ++
         "Combos:\n" ++
-        "1. Changed files -> callers: local d=query{from=\"diff\",base=\"main\"}; " ++
-        "query{from=d.qid,to=\"callers\",callee=\"send\"}\n" ++
-        "2. Churn hotspots -> imports: local c=query{from=\"git_churn\",window=50,limit=10}; " ++
-        "query{from=\"imports\",paths=c.qid}\n" ++
-        "3. Config keys -> refs: query{from=\"json\",path=\"config\",where={key=\"port\"}}\n" ++
-        "4. Masked env audit: query{from=\"env\",path=\".env\"}\n" ++
+        "1. Symbols -> callers -> git_churn: local s=query{from=\"symbols\",path=\"src\"," ++
+        "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
+        "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
+        "2. Structured files (json/zon/toml/sections): query{from=\"json\",path=\"config\"," ++
+        "where={key=\"port\"}}\n" ++
+        "3. Explore -> read -> edit -> check: local q=query{from=\"symbols\",path=\"src\"," ++
+        "where={name=\"foo\"}}; local p=q.rows[1].path; " ++
+        "text(tools.read{path=p,symbol=\"foo\"}); " ++
+        "claim{paths={p}}; tools.edit{path=p,oldText=...,newText=...}; check{paths={p}}\n" ++
+        "4. Handoff qid: subagent.code{task=...,accept={\"<check>\"},query={{clone=r.qid}}}\n" ++
         "5. Tail log errors: query{from=\"logs\",path=\"run.log\",tail=200," ++
         "where={level=\"error\"}}\n" ++
         "Ymir entity fields:\n" ++
@@ -636,16 +651,16 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "query", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "from",     "db",        "path",     "paths",  "files",
-                "glob",     "lang",      "where",    "select", "group",
-                "agg",      "having",    "order",    "limit",  "offset",
-                "count",    "format",    "by",       "value",  "slice",
-                "full",     "with",      "continue", "cursor", "recall",
-                "queries",  "id",        "match",    "inside", "not_inside",
-                "contains", "literal",   "captures", "of",     "project",
-                "partial",  "rev",       "range",    "base",   "window",
-                "symbol",   "from_line", "to_line",  "callee", "tail",
-                "to",       "pipe",
+                "from",       "db",       "path",      "paths",    "files",
+                "glob",       "lang",     "where",     "select",   "group",
+                "agg",        "having",   "order",     "limit",    "offset",
+                "count",      "format",   "by",        "value",    "slice",
+                "full",       "with",     "continue",  "cursor",   "recall",
+                "queries",    "id",       "match",     "pattern",  "inside",
+                "not_inside", "contains", "literal",   "captures", "of",
+                "project",    "partial",  "rev",       "range",    "base",
+                "window",     "symbol",   "from_line", "to_line",  "callee",
+                "tail",       "to",       "pipe",
             },
             .required = &.{"from"},
         },
@@ -735,9 +750,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.code", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "accept", "scout",    "scout_skip", "name", "model",
-                "effort", "inline", "worktree", "lessons",    "step", "plan",
-                "brief",  "group",  "policy",   "metadata",
+                "task",  "accept", "query",  "scout",    "scout_skip", "name",
+                "model", "effort", "inline", "worktree", "lessons",    "step",
+                "plan",  "brief",  "group",  "policy",   "metadata",
             },
             .required = &.{ "task", "accept" },
         },
@@ -745,9 +760,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.fix", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "accept", "scout",    "scout_skip", "name", "model",
-                "effort", "inline", "worktree", "lessons",    "step", "plan",
-                "brief",  "group",  "policy",   "metadata",
+                "task",  "accept", "query",  "scout",    "scout_skip", "name",
+                "model", "effort", "inline", "worktree", "lessons",    "step",
+                "plan",  "brief",  "group",  "policy",   "metadata",
             },
             .required = &.{ "task", "accept" },
         },
@@ -755,9 +770,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.investigate", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "scout",    "scout_skip", "name", "model", "effort",
-                "inline", "worktree", "lessons",    "step", "plan",  "brief",
-                "group",  "policy",   "metadata",
+                "task",   "query",  "scout",    "scout_skip", "name", "model",
+                "effort", "inline", "worktree", "lessons",    "step", "plan",
+                "brief",  "group",  "policy",   "metadata",
             },
             .required = &.{"task"},
         },
@@ -765,9 +780,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.design", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "scout",    "scout_skip", "name", "model", "effort",
-                "inline", "worktree", "lessons",    "step", "plan",  "brief",
-                "group",  "policy",   "metadata",
+                "task",   "query",  "scout",    "scout_skip", "name", "model",
+                "effort", "inline", "worktree", "lessons",    "step", "plan",
+                "brief",  "group",  "policy",   "metadata",
             },
             .required = &.{"task"},
         },
@@ -775,9 +790,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.docs", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "accept", "scout",    "scout_skip", "name", "model",
-                "effort", "inline", "worktree", "lessons",    "step", "plan",
-                "brief",  "group",  "policy",   "metadata",
+                "task",  "accept", "query",  "scout",    "scout_skip", "name",
+                "model", "effort", "inline", "worktree", "lessons",    "step",
+                "plan",  "brief",  "group",  "policy",   "metadata",
             },
             .required = &.{ "task", "accept" },
         },
@@ -785,9 +800,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.review", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "of",     "scout",    "scout_skip", "name", "model",
-                "effort", "inline", "worktree", "lessons",    "step", "plan",
-                "brief",  "group",  "policy",   "metadata",
+                "task",  "of",     "query",  "scout",    "scout_skip", "name",
+                "model", "effort", "inline", "worktree", "lessons",    "step",
+                "plan",  "brief",  "group",  "policy",   "metadata",
             },
             .required = &.{ "task", "of" },
         },
@@ -795,10 +810,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.eval", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",         "task", "goal",  "accept", "checks", "scout",
-                "scout_skip", "name", "model", "effort", "inline", "worktree",
-                "lessons",    "step", "plan",  "brief",  "group",  "policy",
-                "metadata",
+                "of",       "task",       "goal", "accept", "checks", "query",
+                "scout",    "scout_skip", "name", "model",  "effort", "inline",
+                "worktree", "lessons",    "step", "plan",   "brief",  "group",
+                "policy",   "metadata",
             },
             .required = &.{"of"},
         },
@@ -832,9 +847,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.specialist", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "name",   "task",   "specialist", "scout",    "scout_skip", "model",
-                "effort", "inline", "worktree",   "lessons",  "step",       "plan",
-                "brief",  "group",  "policy",     "metadata",
+                "name",  "task",   "specialist", "query",    "scout",    "scout_skip",
+                "model", "effort", "inline",     "worktree", "lessons",  "step",
+                "plan",  "brief",  "group",      "policy",   "metadata",
             },
             .required = &.{ "name", "task" },
         },
@@ -1003,6 +1018,13 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\]
     },
     .{
+        "query",
+        "[{\"mode\":\"data\",\"optional\":[\"qid\",\"issues\",\"partial\",\"truncated\"," ++
+            "\"groups\",\"values\",\"map\",\"summary\",\"results\"]," ++
+            "\"required\":[\"rows\",\"count\",\"more\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
         "read",
         \\[
         \\    {"mode":"text","shape":"string","when":"default"},
@@ -1084,6 +1106,11 @@ pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contr
 /// session signature(NAME) shows it on its `Example:` line, contract(NAME) as its `example`
 /// field and line; a run without a session keeps the recorded texts.
 pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
+    .{
+        "query",
+        "local s = query{from=\"symbols\", path=\"src\", where={name=\"send\"}}; " ++
+            "text(query{from=s.qid, to=\"callers\", callee=\"send\"})",
+    },
     .{ "read", "text(tools.read{path=\"src/main.zig\", offset=1, limit=80})" },
     .{
         "grep",

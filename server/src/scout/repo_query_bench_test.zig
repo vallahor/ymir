@@ -3,6 +3,9 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const repo_query = @import("repo_query.zig");
 const run_repo_query = repo_query.run_repo_query;
+const run_repo_query_with_options = repo_query.run_repo_query_with_options;
+const Searcher = @import("../search/backends.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const tree_module = @import("tree.zig");
@@ -955,5 +958,171 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
             .spill_avoided = legacy.total_bytes() > SPILL_THRESHOLD_BYTES and
                 r.text.len <= SPILL_THRESHOLD_BYTES,
         });
+    }
+}
+
+test "repo_query bench: TOON savings, ContextBudget, error recovery, fff vs walk" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try SyntheticFixture.init(arena);
+    defer fx.deinit();
+
+    // 1. TOON 4.4 / fx2 vs JSON byte savings across symbols and files.
+    const toon_sym = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"ui\",\"limit\":64}",
+        true,
+    );
+    try std.testing.expect(!toon_sym.failed);
+    try std.testing.expect(toon_sym.text.len < toon_sym.details_json.len);
+    const sym_save_pct: f64 = 100.0 * (1.0 -
+        @as(f64, @floatFromInt(toon_sym.text.len)) /
+            @as(f64, @floatFromInt(toon_sym.details_json.len)));
+    std.debug.print(
+        "[repo_query bench] TOON vs JSON (symbols) | text={d}B vs json={d}B (-{d:.1}%)\n",
+        .{ toon_sym.text.len, toon_sym.details_json.len, sym_save_pct },
+    );
+
+    const toon_files = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"select\":[\"path\",\"lang\",\"bytes\",\"frecency\"],\"limit\":64}",
+        true,
+    );
+    try std.testing.expect(!toon_files.failed);
+    try std.testing.expect(toon_files.text.len < toon_files.details_json.len);
+    const file_save_pct: f64 = 100.0 * (1.0 -
+        @as(f64, @floatFromInt(toon_files.text.len)) /
+            @as(f64, @floatFromInt(toon_files.details_json.len)));
+    std.debug.print(
+        "[repo_query bench] TOON vs JSON (files)   | text={d}B vs json={d}B (-{d:.1}%)\n",
+        .{ toon_files.text.len, toon_files.details_json.len, file_save_pct },
+    );
+
+    // 2. ContextBudget scaling (compact 64K vs huge 1M).
+    const compact_len: usize = blk: {
+        const g = context_budget.WindowGuard.enter(32_768);
+        defer g.exit();
+        const q = "{\"from\":\"symbols\",\"path\":\"ui\"}";
+        const r = try run_repo_query(&fx.scout, arena, q, true);
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(r.text.len <= 8 * 1024);
+        break :blk r.text.len;
+    };
+    const huge_len: usize = blk: {
+        const g = context_budget.WindowGuard.enter(1_048_576);
+        defer g.exit();
+        const q = "{\"from\":\"symbols\",\"path\":\"ui\"}";
+        const r = try run_repo_query(&fx.scout, arena, q, true);
+        try std.testing.expect(!r.failed);
+        break :blk r.text.len;
+    };
+    try std.testing.expect(huge_len >= compact_len);
+    std.debug.print(
+        "[repo_query bench] ContextBudget scaling  | compact={d}B vs huge={d}B\n",
+        .{ compact_len, huge_len },
+    );
+
+    // 3. Error-as-prompt recovery coverage.
+    const err_reqs = [_][]const u8{
+        "{bad",
+        "{}",
+        "{\"from\":\"symbls\"}",
+        "{\"from\":\"symbols\",\"format\":\"tabl\"}",
+        "{\"from\":\"symbols\",\"where\":{\"name\":{\"containz\":\"Icon\"}}}",
+        "{\"from\":\"symbols\",\"group\":\"kind\",\"agg\":{\"n\":{\"cont\":\"*\"}}}",
+        "{\"from\":\"ast\",\"path\":\"ui\"}",
+    };
+    var recovered: usize = 0;
+    for (err_reqs) |req| {
+        const r = try run_repo_query(&fx.scout, arena, req, true);
+        if (r.failed and std.mem.find(u8, r.text, "Error:") != null and
+            std.mem.find(u8, r.text, "Next step: query{") != null)
+        {
+            recovered += 1;
+        }
+    }
+    try std.testing.expectEqual(err_reqs.len, recovered);
+    std.debug.print(
+        "[repo_query bench] Error-as-prompt        | {d}/{d} (100.0%)\n",
+        .{ recovered, err_reqs.len },
+    );
+
+    // 4. fff vs walk speedup on real repo when YMIR_FFF_LIB is present.
+    const lib_path = std.testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch null;
+    if (lib_path) |lp| {
+        if (try RepoFixture.open(arena)) |repo| {
+            defer repo.deinit();
+            const req_files =
+                "{\"from\":\"files\",\"path\":\"server/src\",\"glob\":\"*.zig\"," ++
+                "\"select\":[\"path\",\"bytes\",\"frecency\"],\"limit\":50}";
+            const req_sym =
+                "{\"from\":\"symbols\",\"path\":\"server/src\"," ++
+                "\"where\":{\"name\":\"run_repo_query\"}}";
+
+            // Baseline: native walk BEFORE opening/registering fff Searcher.
+            const t_walk = std.Io.Timestamp.now(std.testing.io, .awake);
+            const r_walk = try run_repo_query(&repo.scout, arena, req_files, true);
+            const walk_ms = elapsed_ms(t_walk);
+            try std.testing.expect(!r_walk.failed);
+
+            const t_sw = std.Io.Timestamp.now(std.testing.io, .awake);
+            const r_sw = try run_repo_query(&repo.scout, arena, req_sym, true);
+            const sw_ms = elapsed_ms(t_sw);
+            try std.testing.expect(!r_sw.failed);
+
+            // Now open and warm libfff_c 0.11.0 Searcher (production keeps it warm across turns).
+            var searcher: Searcher = .init(std.testing.allocator, std.testing.io, repo.root_path);
+            defer searcher.deinit();
+            try searcher.configure(.{
+                .order = .fff,
+                .rg = "",
+                .fff = .{ .override = lp },
+            });
+            const fff_opts: repo_query.RunOptions = .{ .searcher = &searcher };
+            const warm_req =
+                "{\"from\":\"files\",\"path\":\"server/src\"," ++
+                "\"select\":[\"path\",\"bytes\",\"frecency\"],\"limit\":20}";
+            _ = try run_repo_query_with_options(&repo.scout, arena, warm_req, true, fff_opts);
+
+            const t_fff = std.Io.Timestamp.now(std.testing.io, .awake);
+            const r_fff = try run_repo_query_with_options(
+                &repo.scout,
+                arena,
+                req_files,
+                true,
+                fff_opts,
+            );
+            const fff_ms = elapsed_ms(t_fff);
+            try std.testing.expect(!r_fff.failed);
+
+            const t_sf = std.Io.Timestamp.now(std.testing.io, .awake);
+            const r_sf = try run_repo_query_with_options(
+                &repo.scout,
+                arena,
+                req_sym,
+                true,
+                fff_opts,
+            );
+            const sf_ms = elapsed_ms(t_sf);
+            try std.testing.expect(!r_sf.failed);
+            try std.testing.expect(std.mem.find(u8, r_sf.details_json, "run_repo_query") != null);
+
+            const files_speedup = if (fff_ms > 0.001) walk_ms / fff_ms else 0.0;
+            const sym_speedup = if (sf_ms > 0.001) sw_ms / sf_ms else 0.0;
+            std.debug.print(
+                "[repo_query bench] fff vs walk (files)    | " ++
+                    "fff={d:.2}ms vs walk={d:.2}ms ({d:.1}x)\n",
+                .{ fff_ms, walk_ms, files_speedup },
+            );
+            std.debug.print(
+                "[repo_query bench] fff vs walk (symbols)  | " ++
+                    "fff={d:.2}ms vs walk={d:.2}ms ({d:.1}x)\n",
+                .{ sf_ms, sw_ms, sym_speedup },
+            );
+        }
     }
 }

@@ -20,6 +20,7 @@ const look = @import("look.zig");
 const risk_review = @import("risk_review.zig");
 const query_module = @import("query.zig");
 const actor_module = @import("actor.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const Caller = @import("tools.zig").Caller;
 
 /// Maximum bytes kept for a single clipped line.
@@ -1231,6 +1232,87 @@ fn write_messages(
     try write_more(w, win.cut +| more);
 }
 
+/// Returns the active dynamic subagent handoff packet byte budget from `ContextBudget`.
+pub fn active_handoff_bytes_max() usize {
+    const budget = context_budget.active() orelse
+        context_budget.ContextBudget.for_tier(.standard);
+    return budget.query_handoff_bytes_max;
+}
+
+/// Formats a cloned `qid`/query packet as compact TOON 4.4 / `fx2` text (never bloated JSON),
+/// bounded cleanly at line and UTF-8 boundaries to `max_bytes`.
+pub fn format_query_packet_toon(
+    arena: Allocator,
+    qid: []const u8,
+    scope: []const u8,
+    raw_text: []const u8,
+    max_bytes: usize,
+) Allocator.Error![]const u8 {
+    const cap = if (max_bytes > 0) max_bytes else active_handoff_bytes_max();
+    const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
+
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    const has_toon_head = std.mem.startsWith(u8, trimmed, "summary:") or
+        std.mem.startsWith(u8, trimmed, "Data of ");
+    if (!has_toon_head) {
+        const label = if (scope.len > 0) scope else "query";
+        if (qid.len > 0) {
+            w.print("summary: {s} (qid={s})\n", .{ label, qid }) catch return error.OutOfMemory;
+        } else {
+            w.print("summary: {s}\n", .{label}) catch return error.OutOfMemory;
+        }
+        w.writeAll(if (trimmed.len == 0) "shown: none\n" else "shown: all\n") catch
+            return error.OutOfMemory;
+    }
+    if (trimmed.len > 0) {
+        w.writeAll(trimmed) catch return error.OutOfMemory;
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
+    return trim_packet_toon(arena, aw.written(), cap, qid);
+}
+
+fn trim_packet_toon(
+    arena: Allocator,
+    text: []const u8,
+    max_bytes: usize,
+    qid: []const u8,
+) Allocator.Error![]const u8 {
+    if (max_bytes == 0 or text.len <= max_bytes) return text;
+    const note = if (qid.len > 0)
+        try std.fmt.allocPrint(
+            arena,
+            "shown: trimmed to {d}B handoff budget (continue=\"{s}\")\n",
+            .{ max_bytes, qid },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena,
+            "shown: trimmed to {d}B handoff budget\n",
+            .{max_bytes},
+        );
+    if (note.len >= max_bytes) return utf8_prefix(note, max_bytes);
+    const keep_max = max_bytes - note.len;
+    var end = utf8_prefix(text, keep_max).len;
+    if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
+        end = nl + 1;
+    } else {
+        // Reserve 1 byte for '\n' so the note always starts on its own line.
+        end = utf8_prefix(text, keep_max -| 1).len;
+        if (end > 0) {
+            return std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
+        }
+    }
+    return std.mem.concat(arena, u8, &.{ text[0..end], note });
+}
+
+fn utf8_prefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
+
 const testing = std.testing;
 
 test "subagents handoff: renders full packet matching golden" {
@@ -1674,4 +1756,16 @@ test "subagents handoff: collector leaves git sections empty when directory has 
         .project = proj_db,
         .io = io,
     }, arena, "yw_missing"));
+}
+
+test "subagents handoff: trim_packet_toon separates note onto fresh line for single-line text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long_line: [160]u8 = @splat('a');
+    const trimmed = try trim_packet_toon(arena, &long_line, 90, "q1-hh");
+    try testing.expect(trimmed.len <= 90);
+    const want_note = "\nshown: trimmed to 90B handoff budget (continue=\"q1-hh\")\n";
+    try testing.expect(std.mem.find(u8, trimmed, want_note) != null);
 }
