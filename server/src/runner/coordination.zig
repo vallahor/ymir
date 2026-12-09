@@ -21444,7 +21444,7 @@ test "runner coordination: workflow.start loads named project workflows and refu
     try testing.expect(std.mem.find(u8, r_untrusted.text, "untrusted") != null);
 }
 
-test "runner coordination: workflow.start passes idempotency_key, source_revision, and caps inline" {
+test "runner coordination: workflow.start idempotency, revision pin, and cap" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
