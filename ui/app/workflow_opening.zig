@@ -27,7 +27,7 @@ const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
 pub const SCRIPT_FOLD_LINES: usize = 6;
 pub const SCRIPT_FOLD_BYTES: usize = 320;
 const SCRIPT_EXPANDED_LINES_MAX: usize = 64;
-const DETAIL_BYTES_MAX: usize = 120;
+pub const DETAIL_BYTES_MAX: usize = 120;
 
 /// Per-workflow UI state held on `App`.
 pub const State = struct {
@@ -234,20 +234,23 @@ fn member_icon_color(state: SubagentState) ColorToken {
 }
 
 /// Extract the workflow script from the opening user message in `timeline` (preferring an
-/// enclosed fenced code block), falling back to `fallback_task`.
+/// enclosed fenced code block), falling back to `fallback_task`. When `timeline` is paginated
+/// (`history_cursor() != null`), prefer a non-empty `fallback_task` over a later-page message.
 pub fn extract_script(timeline: ?*const Timeline, fallback_task: []const u8) []const u8 {
+    const trimmed_task = std.mem.trim(u8, fallback_task, " \t\r\n");
     if (timeline) |tl| {
-        const count = tl.row_count();
-        for (0..count) |i| {
-            const row = tl.row(@intCast(i));
-            if (row.kind != .user_message) continue;
-            const trimmed = std.mem.trim(u8, row.body, " \t\r\n");
-            if (trimmed.len == 0) continue;
-            if (extract_fenced_code(trimmed)) |code| return code;
-            return trimmed;
+        if (tl.history_cursor() == null or trimmed_task.len == 0) {
+            const count = tl.row_count();
+            for (0..count) |i| {
+                const row = tl.row(@intCast(i));
+                if (row.kind != .user_message) continue;
+                const trimmed = std.mem.trim(u8, row.body, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                if (extract_fenced_code(trimmed)) |code| return code;
+                return trimmed;
+            }
         }
     }
-    const trimmed_task = std.mem.trim(u8, fallback_task, " \t\r\n");
     if (trimmed_task.len == 0) return "";
     if (extract_fenced_code(trimmed_task)) |code| return code;
     return trimmed_task;
@@ -337,27 +340,30 @@ pub fn member_detail_line(
     return sanitize_single_line(raw, buffer);
 }
 
-fn sanitize_single_line(raw: []const u8, buffer: *[DETAIL_BYTES_MAX]u8) []const u8 {
+pub fn sanitize_single_line(raw: []const u8, buffer: *[DETAIL_BYTES_MAX]u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return "";
+    var scratch: [DETAIL_BYTES_MAX + 4]u8 = undefined;
     var out_len: usize = 0;
     var prev_space = false;
     for (trimmed) |ch| {
-        if (out_len >= buffer.len) break;
+        if (out_len >= scratch.len) break;
         if (ch == '\r' or ch == '\n' or ch == '\t' or ch == ' ') {
             if (!prev_space and out_len > 0) {
-                buffer[out_len] = ' ';
+                scratch[out_len] = ' ';
                 out_len += 1;
                 prev_space = true;
             }
             continue;
         }
-        buffer[out_len] = ch;
+        scratch[out_len] = ch;
         out_len += 1;
         prev_space = false;
     }
-    const clipped = ymui.markdown.clip_utf8(buffer[0..out_len], buffer.len);
-    return std.mem.trimEnd(u8, clipped, " ");
+    const clipped = ymui.markdown.clip_utf8(scratch[0..out_len], buffer.len);
+    const final = std.mem.trimEnd(u8, clipped, " ");
+    @memcpy(buffer[0..final.len], final);
+    return buffer[0..final.len];
 }
 
 pub const DrawOptions = struct {
@@ -374,6 +380,11 @@ pub const DrawOptions = struct {
 /// Render the pinned `WorkflowOpeningBlock` above the workflow timeline.
 pub fn draw(ctx: *Context, opts: DrawOptions) DrawError!Action {
     if (opts.workflow_index >= opts.tabs.count) return .none;
+    if (opts.max_height <= 0) {
+        opts.state.height = null;
+        opts.state.content_height = null;
+        return .none;
+    }
     const meta = &opts.tabs.meta[opts.workflow_index];
     const wf_state = opts.tabs.states[opts.workflow_index];
     const run_id = opts.tabs.session_id(opts.workflow_index);
@@ -423,11 +434,12 @@ pub fn draw(ctx: *Context, opts: DrawOptions) DrawError!Action {
         }
     }
 
-    const pad_y = 2 * ctx.metrics.gap(.sm) + 2;
+    const border_y = 2 * @as(f32, @floatFromInt(ctx.metrics.border(.thin)));
+    const pad_y = 2 * ctx.metrics.gap(.sm) + border_y;
     const natural_h = (opts.state.content_height orelse 0) + pad_y;
     const needs_scroll = opts.max_height > 0 and natural_h > opts.max_height;
     const card_base = div().with_id(scroll_id).tag("workflow_opening_card").flex_col()
-        .w(.grow).bg(.raised).border_1().rounded(.card).p(.sm);
+        .w(.grow).min_w(0).bg(.raised).border_1().rounded(.card).p(.sm);
     var card_frame = try outer.begin(
         ctx,
         if (needs_scroll)
@@ -439,7 +451,7 @@ pub fn draw(ctx: *Context, opts: DrawOptions) DrawError!Action {
 
     var card = try card_frame.begin(
         ctx,
-        div().with_id(content_id).flex_col().w(.grow).gap(.sm),
+        div().with_id(content_id).flex_col().w(.grow).min_w(0).gap(.sm),
     );
     defer card.end(ctx);
 
@@ -703,6 +715,7 @@ fn draw_script_preview(
     var box = try parent.begin(
         ctx,
         div().at(@src()).tag("workflow_script_preview").flex_col().w(.grow)
+            .min_w(0).overflow_x_hidden()
             .bg(.surface).border_1().rounded(.card).p(.sm).gap(.xs),
     );
     defer box.end(ctx);
@@ -738,10 +751,11 @@ fn draw_script_preview(
         const clean = std.mem.trimEnd(u8, line, "\r");
         try box.lower(
             ctx,
-            kit.Label.mono(if (clean.len > 0) clean else " ")
-                .key(line_no + 10)
-                .text_color(.muted)
-                .whitespace_nowrap(),
+            div().key(line_no + 10).w(.grow).min_w(0).overflow_x_hidden().child(
+                kit.Label.mono(if (clean.len > 0) clean else " ")
+                    .text_color(.muted)
+                    .whitespace_nowrap(),
+            ),
         );
         line_no += 1;
     }

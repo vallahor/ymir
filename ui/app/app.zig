@@ -4239,13 +4239,18 @@ pub const App = struct {
             app.workflow_opening.content_height = null;
         } else {
             const bar_height = app.subagent_bar_height orelse 0;
-            const max_opening_h: f32 = if (pixels)
-                @min(
-                    center.body_height * 0.55,
-                    @max(140, center.body_height - bar_height - band.height() - 120),
-                )
+            const avail_h = @max(@as(f32, 0), center.body_height - bar_height - band.height());
+            const reserve: f32 = @min(@as(f32, 120), avail_h * 0.45);
+            const cell_cap: u16 = if (center.timeline_lines == 0)
+                0
+            else if (center.timeline_lines <= 3)
+                @max(@as(u16, 1), center.timeline_lines - 1)
             else
-                @floatFromInt(@max(@as(i32, 4), @divFloor(center.timeline_lines, 2)));
+                @min(center.timeline_lines - 2, @max(@as(u16, 4), center.timeline_lines / 2));
+            const max_opening_h: f32 = if (pixels)
+                @min(center.body_height * 0.55, @max(@as(f32, 0), avail_h - reserve))
+            else
+                @floatFromInt(cell_cap);
             var wf_title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
             const wf_title = app.subagent_tab_display_title(tab, &wf_title_buf);
             const shown = app.subagent_shown(tab);
@@ -4279,7 +4284,7 @@ pub const App = struct {
             );
             timeline_lines = ctx.metrics.lines_in(timeline_height);
         } else if (show_opening and opening_height > 0) {
-            timeline_lines = @max(0, timeline_lines - ctx.metrics.lines_in(opening_height));
+            timeline_lines = timeline_lines -| ctx.metrics.lines_in(opening_height);
         }
         if (timeline_lines > 0) {
             var buffer: [subagent_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
