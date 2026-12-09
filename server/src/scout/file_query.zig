@@ -1,0 +1,2443 @@
+//! Native Zig Structured-File Virtual Tables (`json`, `jsonl`, `sections`, `zon`, `toml`,
+//! `csv`, `env`). Zero external processes, strict path containment via `search/confine.zig`,
+//! bounded file/byte/row limits, standard query pipeline (`where`, `select`, `group`, `agg`,
+//! `order`, `limit`), anti-secret masking for `env` via `runner/db_read.zig`, and TOON 4.4 /
+//! `fx2` text formatting via `harness/model_text.zig`.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const JsonValue = std.json.Value;
+const confine = @import("../search/confine.zig");
+const Ignore = @import("../search/ignore.zig");
+const model_text = @import("../harness/model_text.zig");
+const db_read = @import("../runner/db_read.zig");
+const repo_query = @import("repo_query.zig");
+
+pub const CellValue = repo_query.CellValue;
+pub const Row = repo_query.Row;
+
+/// Closed set of structured-file virtual tables.
+pub const FileTable = enum {
+    json,
+    jsonl,
+    sections,
+    zon,
+    toml,
+    csv,
+    env,
+
+    pub const ALL_NAMES: []const []const u8 = enum_names(FileTable);
+};
+
+pub fn is_file_table(name: []const u8) bool {
+    return std.meta.stringToEnum(FileTable, name) != null;
+}
+
+/// Closed set of `where` comparison operators.
+pub const WhereOp = enum {
+    eq,
+    ne,
+    in,
+    one_of,
+    any_of,
+    not_in,
+    contains,
+    starts_with,
+    ends_with,
+    gt,
+    gte,
+    lt,
+    lte,
+
+    pub const ALL_NAMES: []const []const u8 = enum_names(WhereOp);
+};
+
+/// Closed set of aggregation operators.
+pub const AggOp = enum {
+    count,
+    sum,
+    min,
+    max,
+
+    pub const ALL_NAMES: []const []const u8 = enum_names(AggOp);
+};
+
+fn enum_names(comptime E: type) []const []const u8 {
+    const raw = @typeInfo(E).@"enum".field_names;
+    comptime var names: [raw.len][]const u8 = undefined;
+    inline for (raw, 0..) |n, i| names[i] = n;
+    const final = names;
+    return &final;
+}
+
+pub const Bounds = struct {
+    files_max: usize = 256,
+    file_bytes_max: usize = 2 * 1024 * 1024,
+    total_bytes_max: usize = 16 * 1024 * 1024,
+    rows_max: usize = 10_000,
+    walk_dirs_max: usize = 4_096,
+    default_limit: u32 = 64,
+    max_limit: u32 = 500,
+};
+
+const JSON_DEPTH_MAX: u32 = 32;
+const CSV_COLS_MAX: usize = 256;
+const SNIPPET_BYTES_MAX: usize = 200;
+const RAW_LINE_BYTES_MAX: usize = 400;
+pub const REDACTED_VALUE: []const u8 = "[REDACTED]";
+
+pub const QueryRequest = struct {
+    table: FileTable,
+    path: []const u8 = ".",
+    files: []const []const u8 = &.{},
+    where: ?JsonValue = null,
+    select: []const []const u8 = &.{},
+    group: []const []const u8 = &.{},
+    agg: ?JsonValue = null,
+    order: []const []const u8 = &.{},
+    limit: ?u32 = null,
+    offset: u32 = 0,
+    grouped_output: ?bool = null,
+};
+
+pub const PipelineSpec = struct {
+    where: ?JsonValue = null,
+    select: []const []const u8 = &.{},
+    group: []const []const u8 = &.{},
+    agg: ?JsonValue = null,
+    order: []const []const u8 = &.{},
+    limit: ?u32 = null,
+    offset: u32 = 0,
+    grouped_output: bool = false,
+    raw_tail_col: ?[]const u8 = null,
+};
+
+pub const QueryResult = struct {
+    text: []const u8 = "",
+    rows: []const Row = &.{},
+    columns: []const []const u8 = &.{},
+    total: usize = 0,
+    shown: usize = 0,
+    files_scanned: usize = 0,
+    truncated: bool = false,
+    failed: bool = false,
+    error_text: []const u8 = "",
+};
+
+pub const DiscoveredFile = struct {
+    path: []const u8,
+    content: []const u8,
+};
+
+pub const DiscoveryResult = struct {
+    files: []const DiscoveredFile = &.{},
+    truncated: bool = false,
+    error_text: []const u8 = "",
+};
+
+/// Executes a structured-file virtual table query from a JSON request object.
+pub fn execute_json(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    request: JsonValue,
+    bounds: Bounds,
+) Allocator.Error!QueryResult {
+    if (request != .object) {
+        return fail_result("file_query: request must be a JSON object");
+    }
+    const obj = request.object;
+    const from_val = obj.get("from") orelse
+        return fail_result("file_query: missing \"from\" table");
+    if (from_val != .string) return fail_result("file_query: \"from\" must be a string");
+    const table = std.meta.stringToEnum(FileTable, from_val.string) orelse {
+        return fail_result(try std.fmt.allocPrint(
+            arena,
+            "file_query: unknown table \"{s}\"",
+            .{from_val.string},
+        ));
+    };
+
+    const path_spec = if (obj.get("path")) |v|
+        (if (v == .string and v.string.len > 0) v.string else ".")
+    else
+        ".";
+    const files = try parse_string_array(arena, obj.get("files"));
+    const select = try parse_string_array(arena, obj.get("select"));
+    const group = try parse_string_array(arena, obj.get("group"));
+    const order = try parse_string_array(arena, obj.get("order"));
+    const limit: ?u32 = if (obj.get("limit")) |v| switch (v) {
+        .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
+        else => null,
+    } else null;
+    const offset: u32 = if (obj.get("offset")) |v| switch (v) {
+        .integer => |i| if (i >= 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
+        else => 0,
+    } else 0;
+    const grouped_output: ?bool = if (obj.get("grouped")) |v|
+        (if (v == .bool) v.bool else null)
+    else
+        null;
+
+    return execute(io, arena, root_dir, .{
+        .table = table,
+        .path = path_spec,
+        .files = files,
+        .where = obj.get("where"),
+        .select = select,
+        .group = group,
+        .agg = obj.get("agg"),
+        .order = order,
+        .limit = limit,
+        .offset = offset,
+        .grouped_output = grouped_output,
+    }, bounds);
+}
+
+/// Executes a typed structured-file virtual table query.
+pub fn execute(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    req: QueryRequest,
+    bounds: Bounds,
+) Allocator.Error!QueryResult {
+    const discovered = try discover_files(
+        io,
+        arena,
+        root_dir,
+        req.path,
+        req.files,
+        req.table == .env,
+        bounds,
+    );
+    if (discovered.error_text.len > 0) {
+        return fail_result(discovered.error_text);
+    }
+
+    var raw_rows: std.ArrayList(Row) = .empty;
+    var scan_truncated = discovered.truncated;
+    var dynamic_cols: std.ArrayList([]const u8) = .empty;
+
+    for (discovered.files) |file| {
+        if (raw_rows.items.len >= bounds.rows_max) {
+            scan_truncated = true;
+            break;
+        }
+        const before = raw_rows.items.len;
+        switch (req.table) {
+            .json => try parse_json_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                bounds.rows_max,
+            ),
+            .jsonl => try parse_jsonl_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                bounds.rows_max,
+            ),
+            .sections => try parse_sections_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                bounds.rows_max,
+            ),
+            .zon => try parse_zon_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                bounds.rows_max,
+            ),
+            .toml => try parse_toml_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                bounds.rows_max,
+            ),
+            .csv => try parse_csv_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                &dynamic_cols,
+                bounds.rows_max,
+            ),
+            .env => try parse_env_file(
+                arena,
+                file.path,
+                file.content,
+                &raw_rows,
+                bounds.rows_max,
+            ),
+        }
+        if (raw_rows.items.len >= bounds.rows_max and raw_rows.items.len > before) {
+            scan_truncated = true;
+        }
+    }
+
+    const default_cols = if (req.table == .csv and dynamic_cols.items.len > 0)
+        dynamic_cols.items
+    else
+        default_columns_for(req.table);
+
+    const raw_tail: ?[]const u8 = switch (req.table) {
+        .sections => "snippet",
+        .jsonl, .csv => "raw",
+        else => null,
+    };
+
+    const grouped_out = req.grouped_output orelse (req.group.len == 0 and
+        discovered.files.len > 1 and
+        (req.table == .sections or req.table == .env));
+
+    return run_pipeline(
+        arena,
+        raw_rows.items,
+        default_cols,
+        @tagName(req.table),
+        discovered.files.len,
+        scan_truncated,
+        .{
+            .where = req.where,
+            .select = req.select,
+            .group = req.group,
+            .agg = req.agg,
+            .order = req.order,
+            .limit = req.limit,
+            .offset = req.offset,
+            .grouped_output = grouped_out,
+            .raw_tail_col = raw_tail,
+        },
+        bounds,
+    );
+}
+
+fn default_columns_for(table: FileTable) []const []const u8 {
+    return switch (table) {
+        .json => &.{ "path", "key", "type", "value", "depth" },
+        .jsonl => &.{ "path", "line", "key", "fields", "raw" },
+        .sections => &.{
+            "path",    "line",            "end_line", "level",
+            "heading", "frontmatter_key", "snippet",
+        },
+        .zon => &.{ "path", "line", "key", "value", "type" },
+        .toml => &.{ "path", "line", "section", "key", "value", "type" },
+        .csv => &.{ "path", "line", "raw" },
+        .env => &.{ "path", "line", "key", "masked_value", "is_set" },
+    };
+}
+
+pub fn fail_result(msg: []const u8) QueryResult {
+    return .{
+        .text = msg,
+        .failed = true,
+        .error_text = msg,
+    };
+}
+
+// ============================================================================
+// Bounded File Discovery with Strict Path Containment
+// ============================================================================
+
+pub fn discover_files(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    path_spec: []const u8,
+    explicit_files: []const []const u8,
+    allow_hidden_env: bool,
+    bounds: Bounds,
+) Allocator.Error!DiscoveryResult {
+    var out: std.ArrayList(DiscoveredFile) = .empty;
+    var total_bytes: usize = 0;
+    var truncated = false;
+
+    // Mode 1: Explicit file list (e.g. from qid pipelining)
+    if (explicit_files.len > 0) {
+        for (explicit_files) |raw_path| {
+            if (out.items.len >= bounds.files_max or total_bytes >= bounds.total_bytes_max) {
+                truncated = true;
+                break;
+            }
+            const clean = std.mem.trim(u8, raw_path, " \t\r\n");
+            if (clean.len == 0) continue;
+            confine.check_text(clean) catch {
+                return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "path escapes repository root: \"{s}\"",
+                    .{clean},
+                ) };
+            };
+            if (!allow_hidden_env and is_env_basename(clean)) {
+                return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "env files require the \"env\" table: \"{s}\"",
+                    .{clean},
+                ) };
+            }
+            const data = read_confined_file(
+                io,
+                arena,
+                root_dir,
+                clean,
+                bounds.file_bytes_max,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooBig => {
+                    truncated = true;
+                    continue;
+                },
+                error.Skipped => continue,
+                error.Missing => continue,
+            };
+            if (total_bytes + data.len > bounds.total_bytes_max) {
+                truncated = true;
+                break;
+            }
+            total_bytes += data.len;
+            try out.append(arena, .{
+                .path = try normalize_rel_path(arena, clean),
+                .content = data,
+            });
+        }
+        return .{ .files = out.items, .truncated = truncated };
+    }
+
+    // Mode 2: path_spec (single file, directory, or glob)
+    const spec = if (path_spec.len == 0) "." else path_spec;
+    const is_glob = has_glob_meta(spec);
+
+    // Validate path text before any filesystem access. For globs, check the static prefix AND
+    // check every path component for `..`, leading `/`, NUL bytes, or Windows drive letters.
+    if (validate_spec_text(spec)) |err_msg| {
+        return .{ .error_text = err_msg };
+    }
+
+    if (!is_glob) {
+        const clean = trim_leading_dot_slash(spec);
+        if (clean.len > 0 and !std.mem.eql(u8, clean, ".")) {
+            if (!allow_hidden_env and is_env_basename(clean)) {
+                return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "env files require the \"env\" table: \"{s}\"",
+                    .{clean},
+                ) };
+            }
+            const kind = confine.kind_of(io, root_dir, clean) catch |err| switch (err) {
+                error.Missing => return .{ .files = &.{} },
+                error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "path is a symlink or non-regular entry: \"{s}\"",
+                    .{clean},
+                ) },
+                else => return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "path refused: \"{s}\"",
+                    .{clean},
+                ) },
+            };
+            if (kind == .file) {
+                if (bounds.files_max == 0) return .{ .files = &.{}, .truncated = true };
+                const read_cap = @min(bounds.file_bytes_max, bounds.total_bytes_max);
+                const data = read_confined_file(
+                    io,
+                    arena,
+                    root_dir,
+                    clean,
+                    read_cap,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TooBig => return .{ .files = &.{}, .truncated = true },
+                    error.Skipped, error.Missing => return .{ .files = &.{} },
+                };
+                try out.append(arena, .{
+                    .path = try normalize_rel_path(arena, clean),
+                    .content = data,
+                });
+                return .{ .files = out.items };
+            }
+        }
+    }
+
+    // Directory / glob walk under root_dir using confine.open_dir + Ignore
+    const walk_root_rel = if (is_glob) glob_static_prefix(spec) else trim_leading_dot_slash(spec);
+    const walk_rel = if (std.mem.eql(u8, walk_root_rel, ".")) "" else walk_root_rel;
+    const glob_pattern: []const u8 = if (is_glob) trim_leading_dot_slash(spec) else "";
+
+    var ignore: Ignore = .{};
+    var dirs_visited: usize = 0;
+
+    // Verify walk_rel opens safely without following symlinks
+    const start_dir = confine.open_dir(io, root_dir, walk_rel) catch |err| switch (err) {
+        error.Missing => return .{ .files = &.{} },
+        error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
+            arena,
+            "path is a symlink or not a directory: \"{s}\"",
+            .{spec},
+        ) },
+        else => return .{ .error_text = try std.fmt.allocPrint(
+            arena,
+            "path refused: \"{s}\"",
+            .{spec},
+        ) },
+    };
+    defer start_dir.close(io);
+
+    // Load root .gitignore if walking from a subdirectory
+    var root_levels: Ignore.Levels = .initFill(.none);
+    if (!allow_hidden_env) {
+        root_levels = try load_dir_ignore(io, arena, &ignore, root_dir, "", root_levels);
+    }
+
+    try walk_directory(
+        io,
+        arena,
+        root_dir,
+        start_dir,
+        walk_rel,
+        glob_pattern,
+        allow_hidden_env,
+        &ignore,
+        root_levels,
+        bounds,
+        0,
+        &dirs_visited,
+        &total_bytes,
+        &truncated,
+        &out,
+    );
+
+    // Deterministic path ordering
+    std.mem.sort(DiscoveredFile, out.items, {}, struct {
+        fn less_than(_: void, a: DiscoveredFile, b: DiscoveredFile) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.less_than);
+
+    return .{ .files = out.items, .truncated = truncated };
+}
+
+fn validate_spec_text(spec: []const u8) ?[]const u8 {
+    if (spec.len > confine.PATH_BYTES_MAX) return "path too long";
+    if (std.mem.findScalar(u8, spec, 0) != null) return "path contains NUL byte";
+    if (spec.len > 0 and (spec[0] == '/' or spec[0] == '\\')) {
+        return "absolute paths are not allowed";
+    }
+    var parts = std.mem.splitAny(u8, spec, "/\\");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return "parent traversal (..) is not allowed";
+        if (confine.NATIVE == .windows and std.mem.findScalar(u8, part, ':') != null) {
+            return "drive paths are not allowed";
+        }
+    }
+    return null;
+}
+
+fn has_glob_meta(s: []const u8) bool {
+    return std.mem.findAny(u8, s, "*?[") != null;
+}
+
+fn trim_leading_dot_slash(s: []const u8) []const u8 {
+    var out = s;
+    while (std.mem.startsWith(u8, out, "./")) out = out[2..];
+    return out;
+}
+
+fn glob_static_prefix(spec: []const u8) []const u8 {
+    const clean = trim_leading_dot_slash(spec);
+    const meta = std.mem.findAny(u8, clean, "*?[") orelse return clean;
+    const slash = std.mem.lastIndexOfScalar(u8, clean[0..meta], '/') orelse return "";
+    return clean[0..slash];
+}
+
+fn is_env_basename(path: []const u8) bool {
+    const sep = std.mem.lastIndexOfAny(u8, path, "/\\");
+    const base = if (sep) |i| path[i + 1 ..] else path;
+    return base.len >= 4 and std.ascii.eqlIgnoreCase(base[0..4], ".env");
+}
+
+fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const clean = trim_leading_dot_slash(path);
+    return arena.dupe(u8, clean);
+}
+
+fn load_dir_ignore(
+    io: Io,
+    arena: Allocator,
+    ignore: *Ignore,
+    dir: Io.Dir,
+    rel_base: []const u8,
+    parent: Ignore.Levels,
+) Allocator.Error!Ignore.Levels {
+    var levels = parent;
+    for ([_]Ignore.Kind{ .rg, .dot, .git }) |kind| {
+        const name = Ignore.FILE_NAMES.get(kind);
+        if (ignore.reserve()) {
+            const file = confine.open_file(io, dir, name) catch {
+                ignore.release();
+                continue;
+            };
+            defer file.close(io);
+            var reader = file.reader(io, &.{});
+            const text = reader.interface.allocRemaining(arena, .limited(64 * 1024)) catch |err| {
+                ignore.release();
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                }
+            };
+            const lvl = ignore.enter_text(arena, text, rel_base, levels.get(kind), null) catch |err| {
+                ignore.release();
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                }
+            };
+            if (lvl) |l| levels.set(kind, l);
+        }
+    }
+    return levels;
+}
+
+fn walk_directory(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    dir: Io.Dir,
+    rel_dir: []const u8,
+    glob_pattern: []const u8,
+    allow_hidden_env: bool,
+    ignore: *Ignore,
+    parent_levels: Ignore.Levels,
+    bounds: Bounds,
+    depth: usize,
+    dirs_visited: *usize,
+    total_bytes: *usize,
+    truncated: *bool,
+    out: *std.ArrayList(DiscoveredFile),
+) Allocator.Error!void {
+    if (depth >= confine.PARTS_MAX or dirs_visited.* >= bounds.walk_dirs_max) {
+        truncated.* = true;
+        return;
+    }
+    if (out.items.len >= bounds.files_max or total_bytes.* >= bounds.total_bytes_max) {
+        truncated.* = true;
+        return;
+    }
+    dirs_visited.* += 1;
+
+    const levels = if (!allow_hidden_env and rel_dir.len > 0)
+        try load_dir_ignore(io, arena, ignore, dir, rel_dir, parent_levels)
+    else
+        parent_levels;
+
+    var it = dir.iterate();
+    while (true) {
+        if (out.items.len >= bounds.files_max or total_bytes.* >= bounds.total_bytes_max) {
+            truncated.* = true;
+            return;
+        }
+        const entry = it.next(io) catch break orelse break;
+        const name = entry.name;
+        if (name.len == 0) continue;
+
+        // Always skip .git and symlinks
+        if (std.mem.eql(u8, name, ".git")) continue;
+        if (entry.kind == .sym_link) continue;
+
+        // Hidden entry policy: skip hidden directories and files unless env table allows .env*
+        if (name[0] == '.') {
+            const is_env_file = allow_hidden_env and entry.kind == .file and
+                std.mem.startsWith(u8, name, ".env");
+            if (!is_env_file) continue;
+        }
+
+        const rel_path = if (rel_dir.len == 0)
+            try arena.dupe(u8, name)
+        else
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel_dir, name });
+
+        const is_dir = entry.kind == .directory;
+        if (!allow_hidden_env and ignore.ignored_by(levels, rel_path, is_dir)) continue;
+
+        if (is_dir) {
+            // Skip common build/vendor folders
+            if (std.mem.eql(u8, name, "node_modules") or
+                std.mem.eql(u8, name, "zig-out") or
+                std.mem.eql(u8, name, ".zig-cache"))
+            {
+                continue;
+            }
+            const sub = confine.open_folder(io, dir, name) catch continue;
+            defer sub.close(io);
+            try walk_directory(
+                io,
+                arena,
+                root_dir,
+                sub,
+                rel_path,
+                glob_pattern,
+                allow_hidden_env,
+                ignore,
+                levels,
+                bounds,
+                depth + 1,
+                dirs_visited,
+                total_bytes,
+                truncated,
+                out,
+            );
+        } else if (entry.kind == .file) {
+            if (glob_pattern.len > 0 and !repo_query.glob_match(glob_pattern, rel_path)) {
+                continue;
+            }
+            const data = read_confined_file(
+                io,
+                arena,
+                root_dir,
+                rel_path,
+                bounds.file_bytes_max,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooBig => {
+                    truncated.* = true;
+                    continue;
+                },
+                error.Skipped, error.Missing => continue,
+            };
+            if (total_bytes.* + data.len > bounds.total_bytes_max) {
+                truncated.* = true;
+                return;
+            }
+            total_bytes.* += data.len;
+            try out.append(arena, .{
+                .path = rel_path,
+                .content = data,
+            });
+        }
+    }
+}
+
+const ReadError = error{ OutOfMemory, TooBig, Skipped, Missing };
+
+fn read_confined_file(
+    io: Io,
+    arena: Allocator,
+    root_dir: Io.Dir,
+    rel_path: []const u8,
+    bytes_max: usize,
+) ReadError![]const u8 {
+    const file = confine.open_file(io, root_dir, rel_path) catch |err| return switch (err) {
+        error.Missing => error.Missing,
+        else => error.Skipped,
+    };
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const data = reader.interface.allocRemaining(
+        arena,
+        .limited(bytes_max + 1),
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.TooBig,
+        else => error.Skipped,
+    };
+    if (data.len > bytes_max) return error.TooBig;
+    // Skip binary files (NUL byte in probe window)
+    const probe = data[0..@min(data.len, 4096)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return error.Skipped;
+    return data;
+}
+
+// ============================================================================
+// Table 1: JSON (flattened key-path rows: path, key, type, value, depth)
+// ============================================================================
+
+fn parse_json_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    try flatten_json_value(arena, path, "", parsed, 0, rows, rows_max);
+}
+
+fn flatten_json_value(
+    arena: Allocator,
+    path: []const u8,
+    key_prefix: []const u8,
+    val: JsonValue,
+    depth: u32,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    if (rows.items.len >= rows_max or depth > JSON_DEPTH_MAX) return;
+    switch (val) {
+        .object => |obj| {
+            if (obj.count() == 0 and key_prefix.len > 0) {
+                try append_json_row(arena, path, key_prefix, "object", "{}", depth, rows);
+                return;
+            }
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                if (rows.items.len >= rows_max) return;
+                const child_key = if (key_prefix.len == 0)
+                    entry.key_ptr.*
+                else
+                    try std.fmt.allocPrint(arena, "{s}.{s}", .{ key_prefix, entry.key_ptr.* });
+                try flatten_json_value(
+                    arena,
+                    path,
+                    child_key,
+                    entry.value_ptr.*,
+                    depth + 1,
+                    rows,
+                    rows_max,
+                );
+            }
+        },
+        .array => |arr| {
+            if (arr.items.len == 0 and key_prefix.len > 0) {
+                try append_json_row(arena, path, key_prefix, "array", "[]", depth, rows);
+                return;
+            }
+            for (arr.items, 0..) |item, i| {
+                if (rows.items.len >= rows_max) return;
+                const child_key = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ key_prefix, i });
+                try flatten_json_value(arena, path, child_key, item, depth + 1, rows, rows_max);
+            }
+        },
+        .string => |s| try append_json_row(arena, path, key_prefix, "string", s, depth, rows),
+        .integer => |n| {
+            var row: Row = .empty;
+            try row.put(arena, "path", .{ .string = path });
+            try row.put(arena, "key", .{ .string = key_prefix });
+            try row.put(arena, "type", .{ .string = "number" });
+            try row.put(arena, "value", .{ .int = n });
+            try row.put(arena, "depth", .{ .int = @intCast(depth) });
+            try rows.append(arena, row);
+        },
+        .float => |f| {
+            var row: Row = .empty;
+            try row.put(arena, "path", .{ .string = path });
+            try row.put(arena, "key", .{ .string = key_prefix });
+            try row.put(arena, "type", .{ .string = "number" });
+            try row.put(arena, "value", .{ .float = f });
+            try row.put(arena, "depth", .{ .int = @intCast(depth) });
+            try rows.append(arena, row);
+        },
+        .number_string => |s| try append_json_row(
+            arena,
+            path,
+            key_prefix,
+            "number",
+            s,
+            depth,
+            rows,
+        ),
+        .bool => |b| {
+            var row: Row = .empty;
+            try row.put(arena, "path", .{ .string = path });
+            try row.put(arena, "key", .{ .string = key_prefix });
+            try row.put(arena, "type", .{ .string = "boolean" });
+            try row.put(arena, "value", .{ .boolean = b });
+            try row.put(arena, "depth", .{ .int = @intCast(depth) });
+            try rows.append(arena, row);
+        },
+        .null => {
+            var row: Row = .empty;
+            try row.put(arena, "path", .{ .string = path });
+            try row.put(arena, "key", .{ .string = key_prefix });
+            try row.put(arena, "type", .{ .string = "null" });
+            try row.put(arena, "value", .null);
+            try row.put(arena, "depth", .{ .int = @intCast(depth) });
+            try rows.append(arena, row);
+        },
+    }
+}
+
+fn append_json_row(
+    arena: Allocator,
+    path: []const u8,
+    key: []const u8,
+    kind: []const u8,
+    value: []const u8,
+    depth: u32,
+    rows: *std.ArrayList(Row),
+) Allocator.Error!void {
+    var row: Row = .empty;
+    try row.put(arena, "path", .{ .string = path });
+    try row.put(arena, "key", .{ .string = key });
+    try row.put(arena, "type", .{ .string = kind });
+    try row.put(arena, "value", .{ .string = value });
+    try row.put(arena, "depth", .{ .int = @intCast(depth) });
+    try rows.append(arena, row);
+}
+
+// ============================================================================
+// Table 2: JSONL (per-line record rows: path, line, key/fields, raw)
+// ============================================================================
+
+fn parse_jsonl_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    var line_num: i64 = 0;
+    var pos: usize = 0;
+    while (pos < content.len and rows.items.len < rows_max) {
+        const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
+        const raw_line = std.mem.trim(u8, content[pos..nl], " \t\r");
+        line_num += 1;
+        pos = if (nl < content.len) nl + 1 else content.len;
+        if (raw_line.len == 0) continue;
+
+        const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, raw_line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        var row: Row = .empty;
+        try row.put(arena, "path", .{ .string = path });
+        try row.put(arena, "line", .{ .int = line_num });
+
+        var fields_buf: std.Io.Writer.Allocating = .init(arena);
+        defer fields_buf.deinit();
+        var primary_key: []const u8 = "";
+
+        if (parsed == .object) {
+            var it = parsed.object.iterator();
+            var idx: usize = 0;
+            while (it.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (idx > 0) fields_buf.writer.writeByte(',') catch return error.OutOfMemory;
+                fields_buf.writer.writeAll(k) catch return error.OutOfMemory;
+                idx += 1;
+                const cell = try json_to_cell(arena, entry.value_ptr.*);
+                // Avoid overwriting reserved structural keys unless we capture primary_key
+                if (!std.mem.eql(u8, k, "path") and
+                    !std.mem.eql(u8, k, "line") and
+                    !std.mem.eql(u8, k, "raw"))
+                {
+                    try row.put(arena, k, cell);
+                }
+                if (primary_key.len == 0 and
+                    (std.mem.eql(u8, k, "key") or
+                        std.mem.eql(u8, k, "id") or
+                        std.mem.eql(u8, k, "name")))
+                {
+                    primary_key = try cell.format_text(arena);
+                }
+            }
+        }
+        const fields_str = try fields_buf.toOwnedSlice();
+        if (row.get("key") == null) {
+            try row.put(arena, "key", .{ .string = primary_key });
+        }
+        if (row.get("fields") == null) {
+            try row.put(arena, "fields", .{ .string = fields_str });
+        }
+        try row.put(arena, "raw", .{ .string = cap_text(raw_line, RAW_LINE_BYTES_MAX) });
+        try rows.append(arena, row);
+    }
+}
+
+fn json_to_cell(arena: Allocator, val: JsonValue) Allocator.Error!CellValue {
+    return switch (val) {
+        .null => .null,
+        .bool => |b| .{ .boolean = b },
+        .integer => |n| .{ .int = n },
+        .float => |f| .{ .float = f },
+        .number_string => |s| .{ .string = s },
+        .string => |s| .{ .string = s },
+        .array, .object => blk: {
+            var aw: std.Io.Writer.Allocating = .init(arena);
+            defer aw.deinit();
+            std.json.Stringify.value(val, .{}, &aw.writer) catch return error.OutOfMemory;
+            break :blk .{ .string = try aw.toOwnedSlice() };
+        },
+    };
+}
+
+// ============================================================================
+// Table 3: Sections (Markdown headings + frontmatter)
+// ============================================================================
+
+fn parse_sections_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    // Split into lines once so we can compute end_line and snippets cleanly.
+    var lines: std.ArrayList([]const u8) = .empty;
+    var pos: usize = 0;
+    while (pos < content.len) {
+        const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
+        const line = std.mem.trimEnd(u8, content[pos..nl], "\r");
+        try lines.append(arena, line);
+        if (nl >= content.len) break;
+        pos = nl + 1;
+    }
+    if (lines.items.len == 0) return;
+
+    var start_idx: usize = 0;
+
+    // Detect YAML (---) or TOML (+++) frontmatter starting at line 1
+    const first = std.mem.trim(u8, lines.items[0], " \t");
+    if (std.mem.eql(u8, first, "---") or std.mem.eql(u8, first, "+++")) {
+        const delim = first;
+        const sep: u8 = if (delim[0] == '-') ':' else '=';
+        var close_idx: ?usize = null;
+        for (lines.items[1..], 1..) |l, i| {
+            if (std.mem.eql(u8, std.mem.trim(u8, l, " \t"), delim)) {
+                close_idx = i;
+                break;
+            }
+        }
+        if (close_idx) |end_i| {
+            for (lines.items[1..end_i], 1..) |l, i| {
+                if (rows.items.len >= rows_max) return;
+                const trimmed = std.mem.trim(u8, l, " \t");
+                if (trimmed.len == 0 or trimmed[0] == '#') continue;
+                const sep_pos = std.mem.findScalar(u8, trimmed, sep) orelse continue;
+                const fm_key = std.mem.trim(u8, trimmed[0..sep_pos], " \t\"'");
+                const fm_val = std.mem.trim(u8, trimmed[sep_pos + 1 ..], " \t\"'");
+                if (fm_key.len == 0) continue;
+                var row: Row = .empty;
+                try row.put(arena, "path", .{ .string = path });
+                try row.put(arena, "line", .{ .int = @intCast(i + 1) });
+                try row.put(arena, "end_line", .{ .int = @intCast(end_i + 1) });
+                try row.put(arena, "level", .{ .int = 0 });
+                try row.put(arena, "heading", .{ .string = "" });
+                try row.put(arena, "frontmatter_key", .{ .string = fm_key });
+                try row.put(arena, "snippet", .{ .string = cap_text(fm_val, SNIPPET_BYTES_MAX) });
+                try rows.append(arena, row);
+            }
+            start_idx = end_i + 1;
+        }
+    }
+
+    // Collect ATX headings while skipping fenced code blocks
+    const HeadingPos = struct {
+        idx: usize,
+        level: u8,
+        title: []const u8,
+    };
+    var headings: std.ArrayList(HeadingPos) = .empty;
+    var in_fence = false;
+    var fence_char: u8 = 0;
+
+    for (lines.items[start_idx..], start_idx..) |line, i| {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (in_fence) {
+            if (trimmed.len >= 3 and trimmed[0] == fence_char and
+                trimmed[1] == fence_char and trimmed[2] == fence_char)
+            {
+                in_fence = false;
+            }
+            continue;
+        }
+        if (trimmed.len >= 3 and (trimmed[0] == '`' or trimmed[0] == '~') and
+            trimmed[1] == trimmed[0] and trimmed[2] == trimmed[0])
+        {
+            in_fence = true;
+            fence_char = trimmed[0];
+            continue;
+        }
+        if (parse_atx_heading(trimmed)) |h| {
+            try headings.append(arena, .{ .idx = i, .level = h.level, .title = h.title });
+        }
+    }
+
+    for (headings.items, 0..) |h, hi| {
+        if (rows.items.len >= rows_max) break;
+        const end_idx: usize = if (hi + 1 < headings.items.len)
+            headings.items[hi + 1].idx
+        else
+            lines.items.len;
+
+        // Build bounded snippet from non-empty body lines in this section
+        var snip: std.Io.Writer.Allocating = .init(arena);
+        defer snip.deinit();
+        var body_i = h.idx + 1;
+        while (body_i < end_idx and snip.written().len < SNIPPET_BYTES_MAX) : (body_i += 1) {
+            const b = std.mem.trim(u8, lines.items[body_i], " \t");
+            if (b.len == 0) continue;
+            if (snip.written().len > 0) snip.writer.writeAll(" ") catch return error.OutOfMemory;
+            const rem = SNIPPET_BYTES_MAX - snip.written().len;
+            snip.writer.writeAll(b[0..@min(b.len, rem)]) catch return error.OutOfMemory;
+        }
+
+        var row: Row = .empty;
+        try row.put(arena, "path", .{ .string = path });
+        try row.put(arena, "line", .{ .int = @intCast(h.idx + 1) });
+        try row.put(arena, "end_line", .{ .int = @intCast(end_idx) });
+        try row.put(arena, "level", .{ .int = h.level });
+        try row.put(arena, "heading", .{ .string = h.title });
+        try row.put(arena, "frontmatter_key", .{ .string = "" });
+        try row.put(arena, "snippet", .{ .string = try snip.toOwnedSlice() });
+        try rows.append(arena, row);
+    }
+}
+
+fn parse_atx_heading(trimmed: []const u8) ?struct { level: u8, title: []const u8 } {
+    var level: u8 = 0;
+    while (level < trimmed.len and level < 6 and trimmed[level] == '#') level += 1;
+    if (level == 0) return null;
+    if (level < trimmed.len and trimmed[level] != ' ' and trimmed[level] != '\t') return null;
+    var title = std.mem.trim(u8, trimmed[level..], " \t");
+    title = std.mem.trimEnd(u8, title, "# \t");
+    if (title.len == 0) return null;
+    return .{ .level = level, .title = title };
+}
+
+// ============================================================================
+// Table 4: ZON (Zig .zon key-path rows: path, line, key, value, type)
+// ============================================================================
+
+fn parse_zon_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    var parser: ZonParser = .{
+        .arena = arena,
+        .path = path,
+        .src = content,
+        .rows = rows,
+        .rows_max = rows_max,
+    };
+    try parser.parse_value("", 0);
+}
+
+const ZonParser = struct {
+    arena: Allocator,
+    path: []const u8,
+    src: []const u8,
+    pos: usize = 0,
+    line: u32 = 1,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+
+    fn skip_ws_and_comments(self: *ZonParser) void {
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c == ' ' or c == '\t' or c == '\r') {
+                self.pos += 1;
+            } else if (c == '\n') {
+                self.pos += 1;
+                self.line += 1;
+            } else if (c == '/' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '/') {
+                self.pos += 2;
+                while (self.pos < self.src.len and self.src[self.pos] != '\n') self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(self: *ZonParser, key_prefix: []const u8, depth: u32) Allocator.Error!void {
+        if (depth > JSON_DEPTH_MAX or self.rows.items.len >= self.rows_max) return;
+        self.skip_ws_and_comments();
+        if (self.pos >= self.src.len) return;
+        const start_line = self.line;
+
+        // Struct or tuple literal: .{ ... }
+        if (self.pos + 1 < self.src.len and
+            self.src[self.pos] == '.' and
+            self.src[self.pos + 1] == '{')
+        {
+            self.pos += 2;
+            var elem_idx: usize = 0;
+            var had_entries = false;
+            while (self.pos < self.src.len and self.rows.items.len < self.rows_max) {
+                self.skip_ws_and_comments();
+                if (self.pos >= self.src.len) break;
+                if (self.src[self.pos] == '}') {
+                    self.pos += 1;
+                    break;
+                }
+                if (self.src[self.pos] == ',') {
+                    self.pos += 1;
+                    continue;
+                }
+                had_entries = true;
+                // Check for named field: .ident = value or .@"quoted" = value
+                const saved_pos = self.pos;
+                const saved_line = self.line;
+                if (self.try_parse_field_name()) |field_name| {
+                    self.skip_ws_and_comments();
+                    if (self.pos < self.src.len and self.src[self.pos] == '=') {
+                        self.pos += 1;
+                        const child_key = if (key_prefix.len == 0)
+                            field_name
+                        else
+                            try std.fmt.allocPrint(
+                                self.arena,
+                                "{s}.{s}",
+                                .{ key_prefix, field_name },
+                            );
+                        try self.parse_value(child_key, depth + 1);
+                        continue;
+                    }
+                    // Not a named field (e.g. an enum literal element `.foo`); rewind!
+                    self.pos = saved_pos;
+                    self.line = saved_line;
+                }
+                // Positional tuple/array element
+                const child_key = try std.fmt.allocPrint(
+                    self.arena,
+                    "{s}[{d}]",
+                    .{ key_prefix, elem_idx },
+                );
+                elem_idx += 1;
+                const before_pos = self.pos;
+                try self.parse_value(child_key, depth + 1);
+                if (self.pos == before_pos) break; // prevent infinite loop on malformed input
+            }
+            if (!had_entries and key_prefix.len > 0) {
+                try self.emit(start_line, key_prefix, ".{}", "struct");
+            }
+            return;
+        }
+
+        // String literal "..."
+        if (self.src[self.pos] == '"') {
+            const str_val = self.scan_quoted_string();
+            try self.emit(start_line, key_prefix, str_val, "string");
+            return;
+        }
+
+        // Multiline string literal \\...
+        if (self.pos + 1 < self.src.len and
+            self.src[self.pos] == '\\' and
+            self.src[self.pos + 1] == '\\')
+        {
+            var buf: std.Io.Writer.Allocating = .init(self.arena);
+            defer buf.deinit();
+            while (self.pos + 1 < self.src.len and
+                self.src[self.pos] == '\\' and
+                self.src[self.pos + 1] == '\\')
+            {
+                self.pos += 2;
+                const nl = std.mem.findScalarPos(u8, self.src, self.pos, '\n') orelse self.src.len;
+                if (buf.written().len > 0) {
+                    buf.writer.writeByte('\n') catch return error.OutOfMemory;
+                }
+                const piece = std.mem.trimEnd(u8, self.src[self.pos..nl], "\r");
+                buf.writer.writeAll(piece) catch return error.OutOfMemory;
+                self.pos = if (nl < self.src.len) nl + 1 else self.src.len;
+                if (nl < self.src.len) self.line += 1;
+                self.skip_ws_and_comments();
+            }
+            try self.emit(start_line, key_prefix, try buf.toOwnedSlice(), "string");
+            return;
+        }
+
+        // Scalar token: enum (.foo), boolean, null, number
+        const tok_start = self.pos;
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c == ',' or c == '}' or c == '\n' or c == '\r' or c == ' ' or c == '\t') break;
+            if (c == '/' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '/') break;
+            self.pos += 1;
+        }
+        const tok = std.mem.trim(u8, self.src[tok_start..self.pos], " \t");
+        if (tok.len == 0) return;
+
+        if (std.mem.eql(u8, tok, "true") or std.mem.eql(u8, tok, "false")) {
+            var row: Row = .empty;
+            try row.put(self.arena, "path", .{ .string = self.path });
+            try row.put(self.arena, "line", .{ .int = @intCast(start_line) });
+            try row.put(self.arena, "key", .{ .string = key_prefix });
+            try row.put(self.arena, "value", .{ .boolean = tok[0] == 't' });
+            try row.put(self.arena, "type", .{ .string = "boolean" });
+            try self.rows.append(self.arena, row);
+        } else if (std.mem.eql(u8, tok, "null")) {
+            var row: Row = .empty;
+            try row.put(self.arena, "path", .{ .string = self.path });
+            try row.put(self.arena, "line", .{ .int = @intCast(start_line) });
+            try row.put(self.arena, "key", .{ .string = key_prefix });
+            try row.put(self.arena, "value", .null);
+            try row.put(self.arena, "type", .{ .string = "null" });
+            try self.rows.append(self.arena, row);
+        } else if (tok[0] == '.') {
+            try self.emit(start_line, key_prefix, tok[1..], "enum");
+        } else if (std.fmt.parseInt(i64, tok, 0)) |int_v| {
+            var row: Row = .empty;
+            try row.put(self.arena, "path", .{ .string = self.path });
+            try row.put(self.arena, "line", .{ .int = @intCast(start_line) });
+            try row.put(self.arena, "key", .{ .string = key_prefix });
+            try row.put(self.arena, "value", .{ .int = int_v });
+            try row.put(self.arena, "type", .{ .string = "number" });
+            try self.rows.append(self.arena, row);
+        } else |_| if (std.fmt.parseFloat(f64, tok)) |flt_v| {
+            if (std.math.isFinite(flt_v)) {
+                var row: Row = .empty;
+                try row.put(self.arena, "path", .{ .string = self.path });
+                try row.put(self.arena, "line", .{ .int = @intCast(start_line) });
+                try row.put(self.arena, "key", .{ .string = key_prefix });
+                try row.put(self.arena, "value", .{ .float = flt_v });
+                try row.put(self.arena, "type", .{ .string = "number" });
+                try self.rows.append(self.arena, row);
+            } else {
+                try self.emit(start_line, key_prefix, tok, "string");
+            }
+        } else |_| {
+            try self.emit(start_line, key_prefix, tok, "string");
+        }
+    }
+
+    fn try_parse_field_name(self: *ZonParser) ?[]const u8 {
+        if (self.pos >= self.src.len or self.src[self.pos] != '.') return null;
+        const saved_pos = self.pos;
+        const saved_line = self.line;
+        self.pos += 1;
+        if (self.pos < self.src.len and self.src[self.pos] == '@') {
+            self.pos += 1;
+            if (self.pos < self.src.len and self.src[self.pos] == '"') {
+                return self.scan_quoted_string();
+            }
+            self.pos = saved_pos;
+            self.line = saved_line;
+            return null;
+        }
+        const start = self.pos;
+        while (self.pos < self.src.len and
+            (std.ascii.isAlphanumeric(self.src[self.pos]) or self.src[self.pos] == '_'))
+        {
+            self.pos += 1;
+        }
+        if (self.pos == start) {
+            self.pos = saved_pos;
+            self.line = saved_line;
+            return null;
+        }
+        return self.src[start..self.pos];
+    }
+
+    fn scan_quoted_string(self: *ZonParser) []const u8 {
+        if (self.pos >= self.src.len or self.src[self.pos] != '"') return "";
+        self.pos += 1;
+        const start = self.pos;
+        while (self.pos < self.src.len) : (self.pos += 1) {
+            const c = self.src[self.pos];
+            if (c == '\\' and self.pos + 1 < self.src.len) {
+                self.pos += 1;
+                continue;
+            }
+            if (c == '\n') self.line += 1;
+            if (c == '"') {
+                const val = self.src[start..self.pos];
+                self.pos += 1;
+                return val;
+            }
+        }
+        return self.src[start..self.pos];
+    }
+
+    fn emit(
+        self: *ZonParser,
+        line_num: u32,
+        key: []const u8,
+        val: []const u8,
+        kind: []const u8,
+    ) Allocator.Error!void {
+        var row: Row = .empty;
+        try row.put(self.arena, "path", .{ .string = self.path });
+        try row.put(self.arena, "line", .{ .int = @intCast(line_num) });
+        try row.put(self.arena, "key", .{ .string = key });
+        try row.put(self.arena, "value", .{ .string = val });
+        try row.put(self.arena, "type", .{ .string = kind });
+        try self.rows.append(self.arena, row);
+    }
+};
+
+// ============================================================================
+// Table 5: TOML (section, key, value, type)
+// ============================================================================
+
+fn parse_toml_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    var section: []const u8 = "";
+    var array_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    var line_num: i64 = 0;
+    var pos: usize = 0;
+
+    while (pos < content.len and rows.items.len < rows_max) {
+        const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
+        const raw_line = content[pos..nl];
+        line_num += 1;
+        pos = if (nl < content.len) nl + 1 else content.len;
+
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+
+        // Array of tables: [[name]]
+        if (std.mem.startsWith(u8, trimmed, "[[")) {
+            const close = std.mem.find(u8, trimmed[2..], "]]") orelse continue;
+            const name = std.mem.trim(u8, trimmed[2 .. 2 + close], " \t");
+            const entry = try array_counts.getOrPut(arena, name);
+            const idx: usize = if (entry.found_existing) blk: {
+                entry.value_ptr.* += 1;
+                break :blk entry.value_ptr.*;
+            } else blk: {
+                entry.value_ptr.* = 0;
+                break :blk 0;
+            };
+            section = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ name, idx });
+            continue;
+        }
+
+        // Standard table: [name]
+        if (trimmed[0] == '[') {
+            const close = std.mem.findScalarPos(u8, trimmed, 1, ']') orelse continue;
+            section = std.mem.trim(u8, trimmed[1..close], " \t");
+            continue;
+        }
+
+        // Key = Value
+        const eq_idx = find_unquoted_char(trimmed, '=') orelse continue;
+        const key_raw = std.mem.trim(u8, trimmed[0..eq_idx], " \t");
+        if (key_raw.len == 0) continue;
+        const key = strip_toml_key_quotes(key_raw);
+
+        const val_raw = strip_toml_inline_comment(std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \t"));
+        const classified = classify_toml_value(val_raw);
+
+        var row: Row = .empty;
+        try row.put(arena, "path", .{ .string = path });
+        try row.put(arena, "line", .{ .int = line_num });
+        try row.put(arena, "section", .{ .string = section });
+        try row.put(arena, "key", .{ .string = key });
+        try row.put(arena, "value", classified.cell);
+        try row.put(arena, "type", .{ .string = classified.kind });
+        try rows.append(arena, row);
+    }
+}
+
+fn find_unquoted_char(s: []const u8, needle: u8) ?usize {
+    var in_double = false;
+    var in_single = false;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '\\' and in_double and i + 1 < s.len) {
+            i += 1;
+            continue;
+        }
+        if (c == '"' and !in_single) {
+            in_double = !in_double;
+        } else if (c == '\'' and !in_double) {
+            in_single = !in_single;
+        } else if (c == needle and !in_double and !in_single) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn strip_toml_key_quotes(k: []const u8) []const u8 {
+    if (k.len >= 2 and ((k[0] == '"' and k[k.len - 1] == '"') or
+        (k[0] == '\'' and k[k.len - 1] == '\'')))
+    {
+        return k[1 .. k.len - 1];
+    }
+    return k;
+}
+
+fn strip_toml_inline_comment(s: []const u8) []const u8 {
+    const hash = find_unquoted_char(s, '#') orelse return s;
+    return std.mem.trimEnd(u8, s[0..hash], " \t");
+}
+
+fn classify_toml_value(raw: []const u8) struct { cell: CellValue, kind: []const u8 } {
+    if (raw.len == 0) return .{ .cell = .{ .string = "" }, .kind = "string" };
+    if (raw.len >= 2 and ((raw[0] == '"' and raw[raw.len - 1] == '"') or
+        (raw[0] == '\'' and raw[raw.len - 1] == '\'')))
+    {
+        return .{ .cell = .{ .string = raw[1 .. raw.len - 1] }, .kind = "string" };
+    }
+    if (raw[0] == '[') return .{ .cell = .{ .string = raw }, .kind = "array" };
+    if (raw[0] == '{') return .{ .cell = .{ .string = raw }, .kind = "table" };
+    if (std.mem.eql(u8, raw, "true")) return .{ .cell = .{ .boolean = true }, .kind = "boolean" };
+    if (std.mem.eql(u8, raw, "false")) return .{ .cell = .{ .boolean = false }, .kind = "boolean" };
+    if (std.fmt.parseInt(i64, raw, 0)) |n| {
+        return .{ .cell = .{ .int = n }, .kind = "number" };
+    } else |_| {}
+    if (std.fmt.parseFloat(f64, raw)) |f| {
+        if (std.math.isFinite(f)) return .{ .cell = .{ .float = f }, .kind = "number" };
+    } else |_| {}
+    return .{ .cell = .{ .string = raw }, .kind = "string" };
+}
+
+// ============================================================================
+// Table 6: CSV (RFC-4180-aware header-mapped rows: path, line, <cols>..., raw)
+// ============================================================================
+
+fn parse_csv_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    dynamic_cols: *std.ArrayList([]const u8),
+    rows_max: usize,
+) Allocator.Error!void {
+    if (content.len == 0) return;
+
+    var pos: usize = 0;
+    var line_num: i64 = 1;
+    // Strip UTF-8 BOM if present
+    if (std.mem.startsWith(u8, content, "\xEF\xBB\xBF")) pos = 3;
+
+    const header_rec = try next_csv_record(arena, content, &pos, &line_num) orelse return;
+    if (header_rec.fields.len == 0) return;
+
+    var headers: std.ArrayList([]const u8) = .empty;
+    for (header_rec.fields, 0..) |h, i| {
+        const clean = std.mem.trim(u8, h, " \t\r\n");
+        const col_name = if (clean.len > 0)
+            clean
+        else
+            try std.fmt.allocPrint(arena, "col_{d}", .{i});
+        try headers.append(arena, col_name);
+    }
+
+    if (dynamic_cols.items.len == 0) {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try seen.put(arena, "path", {});
+        try seen.put(arena, "line", {});
+        try seen.put(arena, "raw", {});
+        try dynamic_cols.append(arena, "path");
+        try dynamic_cols.append(arena, "line");
+        for (headers.items) |h| {
+            const gop = try seen.getOrPut(arena, h);
+            if (!gop.found_existing) try dynamic_cols.append(arena, h);
+        }
+        try dynamic_cols.append(arena, "raw");
+    }
+
+    while (rows.items.len < rows_max) {
+        const rec = try next_csv_record(arena, content, &pos, &line_num) orelse break;
+        if (rec.fields.len == 1 and rec.fields[0].len == 0 and rec.raw.len == 0) continue;
+
+        var row: Row = .empty;
+        try row.put(arena, "path", .{ .string = path });
+        try row.put(arena, "line", .{ .int = rec.start_line });
+        for (headers.items, 0..) |h, i| {
+            const val = if (i < rec.fields.len) rec.fields[i] else "";
+            if (!std.mem.eql(u8, h, "path") and
+                !std.mem.eql(u8, h, "line") and
+                !std.mem.eql(u8, h, "raw"))
+            {
+                try row.put(arena, h, parse_csv_cell(val));
+            }
+        }
+        try row.put(arena, "raw", .{ .string = cap_text(rec.raw, RAW_LINE_BYTES_MAX) });
+        try rows.append(arena, row);
+    }
+}
+
+const CsvRecord = struct {
+    start_line: i64,
+    fields: []const []const u8,
+    raw: []const u8,
+};
+
+fn next_csv_record(
+    arena: Allocator,
+    src: []const u8,
+    pos: *usize,
+    line_num: *i64,
+) Allocator.Error!?CsvRecord {
+    while (pos.* < src.len and (src[pos.*] == '\r' or src[pos.*] == '\n')) {
+        if (src[pos.*] == '\n') line_num.* += 1;
+        pos.* += 1;
+    }
+    if (pos.* >= src.len) return null;
+
+    const rec_start = pos.*;
+    const start_line = line_num.*;
+    var fields: std.ArrayList([]const u8) = .empty;
+
+    while (true) {
+        const keep = fields.items.len < CSV_COLS_MAX;
+        if (pos.* < src.len and src[pos.*] == '"') {
+            // RFC-4180 quoted field
+            pos.* += 1;
+            var buf: std.Io.Writer.Allocating = .init(arena);
+            defer buf.deinit();
+            while (pos.* < src.len) {
+                const c = src[pos.*];
+                if (c == '"') {
+                    if (pos.* + 1 < src.len and src[pos.* + 1] == '"') {
+                        if (keep) buf.writer.writeByte('"') catch return error.OutOfMemory;
+                        pos.* += 2;
+                        continue;
+                    }
+                    pos.* += 1;
+                    break;
+                }
+                if (c == '\n') line_num.* += 1;
+                if (keep) buf.writer.writeByte(c) catch return error.OutOfMemory;
+                pos.* += 1;
+            }
+            if (keep) try fields.append(arena, try buf.toOwnedSlice());
+            // Skip trailing spaces before delimiter
+            while (pos.* < src.len and src[pos.*] == ' ') pos.* += 1;
+        } else {
+            const f_start = pos.*;
+            while (pos.* < src.len and
+                src[pos.*] != ',' and
+                src[pos.*] != '\r' and
+                src[pos.*] != '\n')
+            {
+                pos.* += 1;
+            }
+            if (keep) try fields.append(arena, src[f_start..pos.*]);
+        }
+
+        if (pos.* < src.len and src[pos.*] == ',') {
+            pos.* += 1;
+            continue;
+        }
+        const rec_end = pos.*;
+        if (pos.* < src.len and src[pos.*] == '\r') pos.* += 1;
+        if (pos.* < src.len and src[pos.*] == '\n') {
+            pos.* += 1;
+            line_num.* += 1;
+        }
+        return .{
+            .start_line = start_line,
+            .fields = fields.items,
+            .raw = src[rec_start..rec_end],
+        };
+    }
+}
+
+fn parse_csv_cell(s: []const u8) CellValue {
+    const t = std.mem.trim(u8, s, " \t");
+    if (t.len == 0) return .{ .string = "" };
+    if (std.fmt.parseInt(i64, t, 10)) |n| return .{ .int = n } else |_| {}
+    if (std.fmt.parseFloat(f64, t)) |f| {
+        if (std.math.isFinite(f)) return .{ .float = f };
+    } else |_| {}
+    return .{ .string = s };
+}
+
+// ============================================================================
+// Table 7: ENV (.env* keys-only rows with strict db_read anti-secret masking)
+// ============================================================================
+
+const EXTRA_SENSITIVE_KEY_PARTS: []const []const u8 = &.{
+    "auth",      "cert",    "pem",        "dsn",     "jwt",  "bearer",
+    "salt",      "signing", "webhook",    "private", "_key", "key_",
+    "_pass",     "pass_",   "passphrase", "_pwd",    "pwd_", "access_id",
+    "client_id",
+};
+
+const SENSITIVE_VALUE_PREFIXES: []const []const u8 = &.{
+    "sk-",  "sk_",  "pk_live_", "ghp_",  "gho_", "ghs_",       "github_pat_",
+    "AKIA", "ASIA", "xoxb-",    "xoxp-", "eyJ",  "-----BEGIN",
+};
+
+/// Returns true when an `.env` key or value must be redacted under `db_read.zig` anti-secret
+/// policy plus `.env`-specific credential patterns.
+pub fn is_sensitive_env(key: []const u8, value: []const u8) bool {
+    if (!db_read.readable_column(key)) return true;
+    if (std.ascii.eqlIgnoreCase(key, "key") or std.ascii.eqlIgnoreCase(key, "pass")) return true;
+    for (EXTRA_SENSITIVE_KEY_PARTS) |part| {
+        if (std.ascii.findIgnoreCase(key, part) != null) return true;
+    }
+    for (SENSITIVE_VALUE_PREFIXES) |prefix| {
+        if (std.ascii.findIgnoreCase(value, prefix) != null) return true;
+    }
+    // Connection URLs with embedded userinfo (scheme://user:pass@host or scheme://token@host)
+    var search_pos: usize = 0;
+    while (std.mem.findPos(u8, value, search_pos, "://")) |scheme_end| {
+        const after_scheme = value[scheme_end + 3 ..];
+        const authority_end = std.mem.findAny(u8, after_scheme, "/?# \t\r\n") orelse after_scheme.len;
+        const authority = after_scheme[0..authority_end];
+        if (std.mem.findScalar(u8, authority, '@')) |at_idx| {
+            if (at_idx > 0) return true;
+        }
+        search_pos = scheme_end + 3;
+    }
+    return false;
+}
+
+fn parse_env_file(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    rows: *std.ArrayList(Row),
+    rows_max: usize,
+) Allocator.Error!void {
+    var line_num: i64 = 1;
+    var pos: usize = 0;
+    while (pos < content.len and rows.items.len < rows_max) {
+        while (pos < content.len and (content[pos] == ' ' or content[pos] == '\t')) pos += 1;
+        if (pos >= content.len) break;
+        if (content[pos] == '\n') {
+            pos += 1;
+            line_num += 1;
+            continue;
+        }
+        if (content[pos] == '\r') {
+            pos += 1;
+            if (pos < content.len and content[pos] == '\n') pos += 1;
+            line_num += 1;
+            continue;
+        }
+        const entry_line = line_num;
+        const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
+        if (content[pos] == '#') {
+            pos = if (nl < content.len) nl + 1 else content.len;
+            if (nl < content.len) line_num += 1;
+            continue;
+        }
+
+        var key_start = pos;
+        const line_slice = std.mem.trimEnd(u8, content[pos..nl], "\r");
+        if (std.mem.startsWith(u8, line_slice, "export ") or
+            std.mem.startsWith(u8, line_slice, "export\t"))
+        {
+            key_start += 6;
+            while (key_start < nl and (content[key_start] == ' ' or content[key_start] == '\t')) {
+                key_start += 1;
+            }
+        }
+
+        const eq_rel = std.mem.findScalar(u8, content[key_start..nl], '=') orelse {
+            pos = if (nl < content.len) nl + 1 else content.len;
+            if (nl < content.len) line_num += 1;
+            continue;
+        };
+        const eq_abs = key_start + eq_rel;
+        const key = std.mem.trim(u8, content[key_start..eq_abs], " \t\r");
+
+        var val_pos = eq_abs + 1;
+        while (val_pos < nl and (content[val_pos] == ' ' or content[val_pos] == '\t')) val_pos += 1;
+
+        var raw_val: []const u8 = "";
+        if (val_pos < nl and (content[val_pos] == '"' or content[val_pos] == '\'')) {
+            const quote = content[val_pos];
+            val_pos += 1;
+            const val_start = val_pos;
+            var val_end = content.len;
+            while (val_pos < content.len) {
+                const c = content[val_pos];
+                if (quote == '"' and c == '\\' and val_pos + 1 < content.len) {
+                    if (content[val_pos + 1] == '\n') line_num += 1;
+                    val_pos += 2;
+                    continue;
+                }
+                if (c == '\n') {
+                    line_num += 1;
+                    val_pos += 1;
+                    continue;
+                }
+                if (c == quote) {
+                    val_end = val_pos;
+                    val_pos += 1;
+                    break;
+                }
+                val_pos += 1;
+            }
+            raw_val = content[val_start..val_end];
+            // Advance past any trailing inline comment or whitespace on the closing line
+            const close_nl = std.mem.findScalarPos(u8, content, val_pos, '\n') orelse content.len;
+            pos = if (close_nl < content.len) close_nl + 1 else content.len;
+            if (close_nl < content.len) line_num += 1;
+        } else {
+            raw_val = std.mem.trimEnd(u8, content[val_pos..nl], " \t\r");
+            if (raw_val.len > 0 and raw_val[0] == '#') {
+                raw_val = "";
+            } else if (std.mem.find(u8, raw_val, " #")) |c_idx| {
+                raw_val = std.mem.trimEnd(u8, raw_val[0..c_idx], " \t");
+            } else if (std.mem.find(u8, raw_val, "\t#")) |c_idx| {
+                raw_val = std.mem.trimEnd(u8, raw_val[0..c_idx], " \t");
+            }
+            pos = if (nl < content.len) nl + 1 else content.len;
+            if (nl < content.len) line_num += 1;
+        }
+
+        if (key.len == 0) continue;
+
+        const is_set = raw_val.len > 0;
+        const masked: []const u8 = if (!is_set)
+            ""
+        else if (is_sensitive_env(key, raw_val))
+            REDACTED_VALUE
+        else
+            raw_val;
+
+        var row: Row = .empty;
+        try row.put(arena, "path", .{ .string = path });
+        try row.put(arena, "line", .{ .int = entry_line });
+        try row.put(arena, "key", .{ .string = key });
+        try row.put(arena, "masked_value", .{ .string = masked });
+        try row.put(arena, "is_set", .{ .boolean = is_set });
+        try rows.append(arena, row);
+    }
+}
+
+// ============================================================================
+// Standard Query Pipeline: where, group, agg, order, select, limit, TOON/fx2
+// ============================================================================
+
+pub fn run_pipeline(
+    arena: Allocator,
+    raw_rows: []Row,
+    default_columns: []const []const u8,
+    table_label: []const u8,
+    files_scanned: usize,
+    scan_truncated: bool,
+    pipe: PipelineSpec,
+    bounds: Bounds,
+) Allocator.Error!QueryResult {
+    // 1. Filter (`where`)
+    var filtered: std.ArrayList(Row) = .empty;
+    if (pipe.where) |w| {
+        if (w != .object) return fail_result("query: \"where\" must be an object");
+        for (raw_rows) |row| {
+            const matched = eval_where(row, w.object) catch |err| switch (err) {
+                error.UnknownOperator => return fail_result("query: unknown operator in \"where\""),
+            };
+            if (matched) try filtered.append(arena, row);
+        }
+    } else {
+        try filtered.appendSlice(arena, raw_rows);
+    }
+
+    // 2. Group & Aggregate (`group`, `agg`)
+    var working: []Row = filtered.items;
+    var active_cols: []const []const u8 = default_columns;
+
+    if (pipe.group.len > 0 or pipe.agg != null) {
+        const grouped = apply_group_agg(
+            arena,
+            filtered.items,
+            pipe.group,
+            pipe.agg,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidAgg => return fail_result("query: invalid \"agg\" specification"),
+        };
+        working = grouped.rows;
+        active_cols = grouped.columns;
+    }
+
+    // 3. Order (`order`: "-field", "field desc", "field asc", "field")
+    if (pipe.order.len > 0 and working.len > 1) {
+        try apply_order(arena, working, pipe.order);
+    }
+
+    const total = working.len;
+    const req_limit = pipe.limit orelse bounds.default_limit;
+    const capped_limit = @min(req_limit, bounds.max_limit);
+    const start = @min(@as(usize, pipe.offset), total);
+    const end = @min(start + capped_limit, total);
+    const page = working[start..end];
+
+    // 4. Projection (`select`)
+    var projected: std.ArrayList(Row) = .empty;
+    if (pipe.select.len > 0) {
+        active_cols = pipe.select;
+        for (page) |row| {
+            var p: Row = .empty;
+            for (pipe.select) |col| {
+                try p.put(arena, col, row.get(col) orelse .null);
+            }
+            try projected.append(arena, p);
+        }
+    } else {
+        try projected.appendSlice(arena, page);
+    }
+
+    const grouped_out = pipe.grouped_output and
+        pipe.group.len == 0 and
+        contains_col(active_cols, "path");
+    const text = try render_toon(
+        arena,
+        table_label,
+        projected.items,
+        active_cols,
+        total,
+        capped_limit,
+        files_scanned,
+        scan_truncated or end < total,
+        grouped_out,
+        pipe.raw_tail_col,
+    );
+
+    return .{
+        .text = text,
+        .rows = projected.items,
+        .columns = active_cols,
+        .total = total,
+        .shown = projected.items.len,
+        .files_scanned = files_scanned,
+        .truncated = scan_truncated or end < total,
+    };
+}
+
+const WhereError = error{UnknownOperator};
+
+fn eval_where(row: Row, where_obj: std.json.ObjectMap) WhereError!bool {
+    var it = where_obj.iterator();
+    while (it.next()) |entry| {
+        const field = entry.key_ptr.*;
+        const pred = entry.value_ptr.*;
+        const cell = row.get(field) orelse .null;
+        if (!try eval_pred(cell, pred)) return false;
+    }
+    return true;
+}
+
+fn eval_pred(cell: CellValue, pred: JsonValue) WhereError!bool {
+    switch (pred) {
+        .array => |arr| return eval_in(cell, arr.items),
+        .object => |ops| {
+            var it = ops.iterator();
+            while (it.next()) |op_entry| {
+                const op = std.meta.stringToEnum(WhereOp, op_entry.key_ptr.*) orelse
+                    return error.UnknownOperator;
+                const val = op_entry.value_ptr.*;
+                if (!eval_op(cell, op, val)) return false;
+            }
+            return true;
+        },
+        else => return cell_equals_json(cell, pred),
+    }
+}
+
+fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
+    return switch (op) {
+        .eq => cell_equals_json(cell, val),
+        .ne => !cell_equals_json(cell, val),
+        .in, .one_of, .any_of => if (val == .array)
+            eval_in(cell, val.array.items)
+        else
+            cell_equals_json(cell, val),
+        .not_in => if (val == .array)
+            !eval_in(cell, val.array.items)
+        else
+            !cell_equals_json(cell, val),
+        .contains => blk: {
+            if (val != .string) break :blk false;
+            const s = cell_as_str(cell) orelse break :blk false;
+            break :blk std.mem.find(u8, s, val.string) != null;
+        },
+        .starts_with => blk: {
+            if (val != .string) break :blk false;
+            const s = cell_as_str(cell) orelse break :blk false;
+            break :blk std.mem.startsWith(u8, s, val.string);
+        },
+        .ends_with => blk: {
+            if (val != .string) break :blk false;
+            const s = cell_as_str(cell) orelse break :blk false;
+            break :blk std.mem.endsWith(u8, s, val.string);
+        },
+        .gt => (compare_cell_json(cell, val) orelse return false) == .gt,
+        .gte => blk: {
+            const ord = compare_cell_json(cell, val) orelse break :blk false;
+            break :blk ord == .gt or ord == .eq;
+        },
+        .lt => (compare_cell_json(cell, val) orelse return false) == .lt,
+        .lte => blk: {
+            const ord = compare_cell_json(cell, val) orelse break :blk false;
+            break :blk ord == .lt or ord == .eq;
+        },
+    };
+}
+
+fn eval_in(cell: CellValue, items: []const JsonValue) bool {
+    for (items) |item| {
+        if (cell_equals_json(cell, item)) return true;
+    }
+    return false;
+}
+
+fn cell_as_str(cell: CellValue) ?[]const u8 {
+    return switch (cell) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn cell_equals_json(cell: CellValue, val: JsonValue) bool {
+    return switch (val) {
+        .null => cell == .null,
+        .bool => |b| switch (cell) {
+            .boolean => |cb| cb == b,
+            .string => |s| (b and std.mem.eql(u8, s, "true")) or
+                (!b and std.mem.eql(u8, s, "false")),
+            else => false,
+        },
+        .integer => |n| switch (cell) {
+            .int => |cn| cn == n,
+            .float => |cf| cf == @as(f64, @floatFromInt(n)),
+            .string => |s| (std.fmt.parseInt(i64, s, 10) catch return false) == n,
+            else => false,
+        },
+        .float => |f| switch (cell) {
+            .float => |cf| cf == f,
+            .int => |cn| @as(f64, @floatFromInt(cn)) == f,
+            .string => |s| (std.fmt.parseFloat(f64, s) catch return false) == f,
+            else => false,
+        },
+        .string => |s| switch (cell) {
+            .string => |cs| std.mem.eql(u8, cs, s),
+            .boolean => |b| (b and std.mem.eql(u8, s, "true")) or
+                (!b and std.mem.eql(u8, s, "false")),
+            .int => |n| (std.fmt.parseInt(i64, s, 10) catch return false) == n,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn compare_cell_json(cell: CellValue, val: JsonValue) ?std.math.Order {
+    switch (val) {
+        .integer => |n| {
+            const cn = cell.as_number() orelse return null;
+            return std.math.order(cn, @as(f64, @floatFromInt(n)));
+        },
+        .float => |f| {
+            if (!std.math.isFinite(f)) return null;
+            const cn = cell.as_number() orelse return null;
+            if (!std.math.isFinite(cn)) return null;
+            return std.math.order(cn, f);
+        },
+        .string => |s| {
+            if (cell == .string) return std.mem.order(u8, cell.string, s);
+            const f = std.fmt.parseFloat(f64, s) catch return null;
+            if (!std.math.isFinite(f)) return null;
+            const cn = cell.as_number() orelse return null;
+            if (!std.math.isFinite(cn)) return null;
+            return std.math.order(cn, f);
+        },
+        else => return null,
+    }
+}
+
+const AggSpec = struct {
+    out_name: []const u8,
+    op: AggOp,
+    field: []const u8,
+};
+
+const GroupResult = struct {
+    rows: []Row,
+    columns: []const []const u8,
+};
+
+fn apply_group_agg(
+    arena: Allocator,
+    rows: []const Row,
+    group_cols: []const []const u8,
+    agg_val: ?JsonValue,
+) (Allocator.Error || error{InvalidAgg})!GroupResult {
+    var specs: std.ArrayList(AggSpec) = .empty;
+    if (agg_val) |av| {
+        if (av != .object) return error.InvalidAgg;
+        var it = av.object.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            const v = entry.value_ptr.*;
+            // Form 1: { "count": "*" } or { "sum": "depth" } (op is key, field is string)
+            if (std.meta.stringToEnum(AggOp, k)) |op| {
+                const field = if (v == .string) v.string else "*";
+                try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
+            } else if (v == .object) {
+                // Form 2: { "total_depth": { "sum": "depth" } }
+                var vit = v.object.iterator();
+                const first = vit.next() orelse return error.InvalidAgg;
+                const op = std.meta.stringToEnum(AggOp, first.key_ptr.*) orelse
+                    return error.InvalidAgg;
+                const field = if (first.value_ptr.* == .string) first.value_ptr.string else "*";
+                try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
+            } else {
+                return error.InvalidAgg;
+            }
+        }
+    } else {
+        // Default aggregate when group is given without agg: count
+        try specs.append(arena, .{ .out_name = "count", .op = .count, .field = "*" });
+    }
+
+    var cols: std.ArrayList([]const u8) = .empty;
+    for (group_cols) |gc| try cols.append(arena, gc);
+    for (specs.items) |sp| try cols.append(arena, sp.out_name);
+
+    // Bucket rows by composite group key
+    var buckets: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+    for (rows) |row| {
+        var key_w: std.Io.Writer.Allocating = .init(arena);
+        defer key_w.deinit();
+        for (group_cols, 0..) |gc, i| {
+            if (i > 0) key_w.writer.writeByte(0x1f) catch return error.OutOfMemory;
+            const cell = row.get(gc) orelse .null;
+            const txt = try cell.format_text(arena);
+            key_w.writer.writeAll(txt) catch return error.OutOfMemory;
+        }
+        const gkey = try key_w.toOwnedSlice();
+        const entry = try buckets.getOrPut(arena, gkey);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(arena, row);
+    }
+
+    // Handle empty input with global agg (group_cols.len == 0)
+    var out_rows: std.ArrayList(Row) = .empty;
+    if (buckets.count() == 0 and group_cols.len == 0) {
+        var r: Row = .empty;
+        for (specs.items) |sp| {
+            try r.put(arena, sp.out_name, compute_agg(sp, &.{}));
+        }
+        try out_rows.append(arena, r);
+        return .{ .rows = out_rows.items, .columns = cols.items };
+    }
+
+    var bit = buckets.iterator();
+    while (bit.next()) |entry| {
+        const members = entry.value_ptr.items;
+        var out_row: Row = .empty;
+        for (group_cols) |gc| {
+            try out_row.put(arena, gc, members[0].get(gc) orelse .null);
+        }
+        for (specs.items) |sp| {
+            try out_row.put(arena, sp.out_name, compute_agg(sp, members));
+        }
+        try out_rows.append(arena, out_row);
+    }
+
+    return .{ .rows = out_rows.items, .columns = cols.items };
+}
+
+fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
+    return switch (spec.op) {
+        .count => blk: {
+            if (spec.field.len == 0 or std.mem.eql(u8, spec.field, "*")) {
+                break :blk .{ .int = @intCast(members.len) };
+            }
+            var n: i64 = 0;
+            for (members) |m| {
+                const c = m.get(spec.field) orelse .null;
+                if (c != .null) n += 1;
+            }
+            break :blk .{ .int = n };
+        },
+        .sum => blk: {
+            var total: f64 = 0;
+            var all_int = true;
+            var int_total: i64 = 0;
+            for (members) |m| {
+                const c = m.get(spec.field) orelse continue;
+                switch (c) {
+                    .int => |v| {
+                        if (all_int) {
+                            const sum, const overflow = @addWithOverflow(int_total, v);
+                            if (overflow != 0) {
+                                all_int = false;
+                            } else {
+                                int_total = sum;
+                            }
+                        }
+                        total += @floatFromInt(v);
+                    },
+                    else => {
+                        if (c.as_number()) |num| {
+                            all_int = false;
+                            total += num;
+                        }
+                    },
+                }
+            }
+            break :blk if (all_int) .{ .int = int_total } else .{ .float = total };
+        },
+        .min => blk: {
+            var best: ?CellValue = null;
+            for (members) |m| {
+                const c = m.get(spec.field) orelse continue;
+                if (c == .null) continue;
+                if (best == null or repo_query.compare_cells(c, best.?) == .lt) best = c;
+            }
+            break :blk best orelse .null;
+        },
+        .max => blk: {
+            var best: ?CellValue = null;
+            for (members) |m| {
+                const c = m.get(spec.field) orelse continue;
+                if (c == .null) continue;
+                if (best == null or repo_query.compare_cells(c, best.?) == .gt) best = c;
+            }
+            break :blk best orelse .null;
+        },
+    };
+}
+
+const OrderSpec = struct {
+    field: []const u8,
+    desc: bool,
+};
+
+fn apply_order(
+    arena: Allocator,
+    rows: []Row,
+    order_specs: []const []const u8,
+) Allocator.Error!void {
+    var parsed: std.ArrayList(OrderSpec) = .empty;
+    for (order_specs) |raw| {
+        const s = std.mem.trim(u8, raw, " \t");
+        if (s.len == 0) continue;
+        if (s[0] == '-') {
+            try parsed.append(arena, .{ .field = s[1..], .desc = true });
+        } else if (std.mem.endsWith(u8, s, " desc") or std.mem.endsWith(u8, s, " DESC")) {
+            try parsed.append(arena, .{
+                .field = std.mem.trimEnd(u8, s[0 .. s.len - 5], " \t"),
+                .desc = true,
+            });
+        } else if (std.mem.endsWith(u8, s, " asc") or std.mem.endsWith(u8, s, " ASC")) {
+            try parsed.append(arena, .{
+                .field = std.mem.trimEnd(u8, s[0 .. s.len - 4], " \t"),
+                .desc = false,
+            });
+        } else {
+            try parsed.append(arena, .{ .field = s, .desc = false });
+        }
+    }
+    if (parsed.items.len == 0) return;
+
+    const Ctx = struct {
+        specs: []const OrderSpec,
+        fn less_than(ctx: @This(), a: Row, b: Row) bool {
+            for (ctx.specs) |sp| {
+                const ca = a.get(sp.field) orelse .null;
+                const cb = b.get(sp.field) orelse .null;
+                const ord = repo_query.compare_cells(ca, cb);
+                if (ord != .eq) return if (sp.desc) ord == .gt else ord == .lt;
+            }
+            return false;
+        }
+    };
+    std.mem.sort(Row, rows, Ctx{ .specs = parsed.items }, Ctx.less_than);
+}
+
+// ============================================================================
+// TOON 4.4 / fx2 Formatting (using harness/model_text.zig)
+// ============================================================================
+
+pub fn render_toon(
+    arena: Allocator,
+    table_label: []const u8,
+    rows: []const Row,
+    columns: []const []const u8,
+    total: usize,
+    limit: u32,
+    files_scanned: usize,
+    truncated: bool,
+    grouped_by_path: bool,
+    raw_tail_col: ?[]const u8,
+) Allocator.Error![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    // sum: summary line
+    w.print(
+        "summary: {d} {s} rows in {d} files",
+        .{ total, table_label, files_scanned },
+    ) catch return error.OutOfMemory;
+    if (truncated) w.writeAll(" (truncated)") catch return error.OutOfMemory;
+    w.writeByte('\n') catch return error.OutOfMemory;
+
+    // shown: shown line
+    if (rows.len == total) {
+        w.writeAll("shown: all\n") catch return error.OutOfMemory;
+    } else {
+        w.print("shown: {d} of {d} rows (limit={d} shows all)\n", .{
+            rows.len,
+            total,
+            @max(total, limit),
+        }) catch return error.OutOfMemory;
+    }
+
+    if (rows.len == 0) return aw.toOwnedSlice();
+
+    if (grouped_by_path and contains_col(columns, "path")) {
+        // Grouped by "path"[n]{cols}: using samehdr + rawtail
+        var sub_cols: std.ArrayList([]const u8) = .empty;
+        for (columns) |c| {
+            if (!std.mem.eql(u8, c, "path")) try sub_cols.append(arena, c);
+        }
+        // Move raw_tail_col to the end if present
+        const effective_raw = reorder_raw_tail(sub_cols.items, raw_tail_col);
+
+        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+        for (rows) |r| {
+            const p_cell = r.get("path") orelse .null;
+            const p_str = try p_cell.format_text(arena);
+            const g = try groups.getOrPut(arena, p_str);
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.append(arena, r);
+        }
+
+        var git = groups.iterator();
+        var first_group = true;
+        while (git.next()) |g| {
+            model_text.key(w, g.key_ptr.*) catch return error.OutOfMemory;
+            w.print("[{d}]", .{g.value_ptr.items.len}) catch return error.OutOfMemory;
+            if (first_group) {
+                try write_col_header(w, sub_cols.items, effective_raw);
+                first_group = false;
+            }
+            w.writeAll(":\n") catch return error.OutOfMemory;
+            for (g.value_ptr.items) |r| {
+                try write_toon_row(w, arena, r, sub_cols.items, effective_raw);
+            }
+        }
+    } else {
+        // Tabular rows[N]{cols}:
+        var cols_copy: std.ArrayList([]const u8) = .empty;
+        try cols_copy.appendSlice(arena, columns);
+        const effective_raw = reorder_raw_tail(cols_copy.items, raw_tail_col);
+
+        w.print("rows[{d}]", .{rows.len}) catch return error.OutOfMemory;
+        try write_col_header(w, cols_copy.items, effective_raw);
+        w.writeAll(":\n") catch return error.OutOfMemory;
+        for (rows) |r| {
+            try write_toon_row(w, arena, r, cols_copy.items, effective_raw);
+        }
+    }
+
+    return aw.toOwnedSlice();
+}
+
+fn reorder_raw_tail(cols: [][]const u8, raw_tail_col: ?[]const u8) ?[]const u8 {
+    const raw_name = raw_tail_col orelse return null;
+    var found_idx: ?usize = null;
+    for (cols, 0..) |c, i| {
+        if (std.mem.eql(u8, c, raw_name)) {
+            found_idx = i;
+            break;
+        }
+    }
+    const idx = found_idx orelse return null;
+    // Shift raw_tail_col to the last column so `:raw` is always the final field
+    if (idx + 1 < cols.len) {
+        const tmp = cols[idx];
+        var i = idx;
+        while (i + 1 < cols.len) : (i += 1) cols[i] = cols[i + 1];
+        cols[cols.len - 1] = tmp;
+    }
+    return raw_name;
+}
+
+fn write_col_header(
+    w: *Io.Writer,
+    cols: []const []const u8,
+    raw_tail_col: ?[]const u8,
+) Allocator.Error!void {
+    w.writeByte('{') catch return error.OutOfMemory;
+    for (cols, 0..) |col, i| {
+        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.writeAll(col) catch return error.OutOfMemory;
+        if (raw_tail_col) |rc| {
+            if (i + 1 == cols.len and std.mem.eql(u8, col, rc)) {
+                w.writeAll(":raw") catch return error.OutOfMemory;
+            }
+        }
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+}
+
+fn write_toon_row(
+    w: *Io.Writer,
+    arena: Allocator,
+    row: Row,
+    cols: []const []const u8,
+    raw_tail_col: ?[]const u8,
+) Allocator.Error!void {
+    w.writeAll("  ") catch return error.OutOfMemory;
+    for (cols, 0..) |col, i| {
+        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+        const cell = row.get(col) orelse .null;
+        const is_raw_tail = if (raw_tail_col) |rc|
+            (i + 1 == cols.len and std.mem.eql(u8, col, rc))
+        else
+            false;
+        if (is_raw_tail) {
+            const txt = try cell.format_text(arena);
+            model_text.raw(w, txt) catch return error.OutOfMemory;
+        } else {
+            switch (cell) {
+                .null => w.writeAll("null") catch return error.OutOfMemory,
+                .int => |n| w.print("{d}", .{n}) catch return error.OutOfMemory,
+                .float => |f| {
+                    if (std.math.isFinite(f)) {
+                        w.print("{d:.2}", .{f}) catch return error.OutOfMemory;
+                    } else {
+                        w.writeAll("null") catch return error.OutOfMemory;
+                    }
+                },
+                .boolean => |b| {
+                    const txt = if (b) "true" else "false";
+                    w.writeAll(txt) catch return error.OutOfMemory;
+                },
+                .string => |s| model_text.cell(w, s) catch return error.OutOfMemory,
+            }
+        }
+    }
+    w.writeByte('\n') catch return error.OutOfMemory;
+}
+
+fn contains_col(cols: []const []const u8, needle: []const u8) bool {
+    for (cols) |c| {
+        if (std.mem.eql(u8, c, needle)) return true;
+    }
+    return false;
+}
+
+fn cap_text(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    return s[0..max_bytes];
+}
+
+pub fn parse_string_array(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {
+    const v = val orelse return &.{};
+    if (v == .string) {
+        const out = try arena.alloc([]const u8, 1);
+        out[0] = v.string;
+        return out;
+    }
+    if (v != .array) return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    for (v.array.items) |item| {
+        if (item == .string) try list.append(arena, item.string);
+    }
+    return list.items;
+}
