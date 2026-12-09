@@ -828,7 +828,8 @@ test "query dispatch: handle path confinement drops traversal, NUL, and root-onl
             "src/app.zig",
         },
     );
-    const vh = fx.coord.query_state.virtual_handles.get(qid) orelse return error.TestUnexpectedResult;
+    const vh = fx.coord.query_state.virtual_handles.get(qid) orelse
+        return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 1), vh.paths.len);
     try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
 

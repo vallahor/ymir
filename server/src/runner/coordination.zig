@@ -2761,7 +2761,9 @@ fn extract_paths_from_rows(
             if (out.items.len >= query_session.HANDLE_PATHS_MAX) return out.items;
             if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
             if (entry.value_ptr.* != .string) continue;
-            const trimmed = query_session.confined_handle_path(entry.value_ptr.string) orelse continue;
+            const trimmed = query_session.confined_handle_path(
+                entry.value_ptr.string,
+            ) orelse continue;
             if (seen.contains(trimmed)) continue;
             try seen.put(arena, trimmed, {});
             try out.append(arena, trimmed);
@@ -2797,7 +2799,9 @@ fn record_repo_handle_paths(
                     if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
                     if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
                     if (entry.value_ptr.* != .string) continue;
-                    const trimmed = query_session.confined_handle_path(entry.value_ptr.string) orelse continue;
+                    const trimmed = query_session.confined_handle_path(
+                        entry.value_ptr.string,
+                    ) orelse continue;
                     if (seen.contains(trimmed)) continue;
                     try seen.put(arena, trimmed, {});
                     try paths_out.append(arena, trimmed);
