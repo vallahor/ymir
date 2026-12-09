@@ -1,5 +1,5 @@
-//! Worker cleanup modal: resolves workers whose cleanup waits for a person
-//! (src/gui/app_cleanup.odin). Supports single-worker view (Keep files · Retry cleanup ·
+//! Subagent cleanup modal: resolves subagents whose cleanup waits for a person
+//! (src/gui/app_cleanup.odin). Supports single-subagent view (Keep files · Retry cleanup ·
 //! Discard changes… with two-step discard preview showing worktrees, branches, and artefacts)
 //! and project-level view (Keep all · Retry all), plus per-item selection and reclaimable
 //! size display.
@@ -33,9 +33,9 @@ pub const Action = enum(u8) {
     plan,
 };
 
-/// How the cleanup modal was opened: one worker, the sidebar need-you row, or the project menu.
+/// How the cleanup modal was opened: one subagent, the sidebar need-you row, or the project menu.
 pub const Mode = enum(u8) {
-    worker,
+    subagent,
     need_you,
     project,
 };
@@ -46,7 +46,7 @@ pub const DiscardTree = struct {
     branch: []const u8 = "",
 };
 
-/// Snapshot of a worker considered for cleanup (src/gui/app_cleanup.odin:107).
+/// Snapshot of a subagent considered for cleanup (src/gui/app_cleanup.odin:107).
 pub const SubagentInput = struct {
     id: []const u8,
     label: []const u8,
@@ -144,7 +144,7 @@ run_count: u32 = 0,
 confirm: bool = false,
 confirm_index: u32 = 0,
 project: bool = false,
-mode: Mode = .worker,
+mode: Mode = .subagent,
 
 plan_state: PlanState = .idle,
 plan_generation: u32 = 0,
@@ -209,14 +209,14 @@ pub fn add_run(k: *CleanupDialog, w: SubagentInput) void {
     k.run_count += 1;
 }
 
-/// Collects distinct workers needing cleanup in `project_dir` (src/gui/app_cleanup.odin:140).
+/// Collects distinct subagents needing cleanup in `project_dir` (src/gui/app_cleanup.odin:140).
 pub fn waiting_in(
-    workers: []const SubagentInput,
+    subagents: []const SubagentInput,
     project_dir: []const u8,
     out: *[RUNS_MAX]SubagentInput,
 ) []const SubagentInput {
     var count: usize = 0;
-    for (workers) |w| {
+    for (subagents) |w| {
         if (!w.needs_you) continue;
         if (project_dir.len > 0 and !std.mem.eql(u8, w.project_dir, project_dir)) continue;
         var dup = false;
@@ -234,8 +234,8 @@ pub fn waiting_in(
     return out[0..count];
 }
 
-/// Opens the cleanup dialog for one worker (src/gui/app_cleanup.odin:130).
-pub fn open_worker(k: *CleanupDialog, w: SubagentInput) void {
+/// Opens the cleanup dialog for one subagent (src/gui/app_cleanup.odin:130).
+pub fn open_subagent(k: *CleanupDialog, w: SubagentInput) void {
     if (k.busy()) return;
     k.clear_runs();
     k.add_run(w);
@@ -243,20 +243,20 @@ pub fn open_worker(k: *CleanupDialog, w: SubagentInput) void {
     k.confirm = false;
     k.confirm_index = 0;
     k.project = false;
-    k.mode = .worker;
+    k.mode = .subagent;
     k.reset_plan();
 }
 
-/// Opens the cleanup dialog from the sidebar "N need you" row with per-worker and group actions.
+/// Opens the cleanup dialog from the sidebar "N need you" row with per-subagent and group actions.
 pub fn open_need_you(
     k: *CleanupDialog,
-    workers: []const SubagentInput,
+    subagents: []const SubagentInput,
     project_dir: []const u8,
 ) void {
     if (k.busy()) return;
     k.clear_runs();
     var waiting_buf: [RUNS_MAX]SubagentInput = undefined;
-    for (waiting_in(workers, project_dir, &waiting_buf)) |w| {
+    for (waiting_in(subagents, project_dir, &waiting_buf)) |w| {
         k.add_run(w);
     }
     k.open = k.run_count > 0;
@@ -267,16 +267,16 @@ pub fn open_need_you(
     k.reset_plan();
 }
 
-/// Opens the cleanup dialog for all waiting workers in a project (src/gui/app_cleanup.odin:155).
+/// Opens the cleanup dialog for all waiting subagents in a project (src/gui/app_cleanup.odin:155).
 pub fn open_project(
     k: *CleanupDialog,
-    workers: []const SubagentInput,
+    subagents: []const SubagentInput,
     project_dir: []const u8,
 ) void {
     if (k.busy()) return;
     k.clear_runs();
     var waiting_buf: [RUNS_MAX]SubagentInput = undefined;
-    for (waiting_in(workers, project_dir, &waiting_buf)) |w| {
+    for (waiting_in(subagents, project_dir, &waiting_buf)) |w| {
         k.add_run(w);
     }
     k.open = k.run_count > 0;
@@ -328,7 +328,7 @@ pub fn start(k: *CleanupDialog, action: Action) void {
     k.pending_request = req;
 }
 
-/// Starts a discard preview request for one worker row (src/gui/app_cleanup.odin:325).
+/// Starts a discard preview request for one subagent row (src/gui/app_cleanup.odin:325).
 pub fn start_plan(k: *CleanupDialog, index: u32) void {
     if (index >= k.run_count) return;
     var req: PendingRequest = .{
@@ -346,7 +346,7 @@ pub fn start_plan(k: *CleanupDialog, index: u32) void {
     k.pending_request = req;
 }
 
-/// Sends a cleanup action for one worker row only (src/gui/app_cleanup.odin:212).
+/// Sends a cleanup action for one subagent row only (src/gui/app_cleanup.odin:212).
 pub fn act_one(k: *CleanupDialog, action: Action, index: u32) void {
     if (k.busy() or index >= k.run_count) return;
     if (action == .plan) {
@@ -446,7 +446,7 @@ pub fn apply_result(
     k.job_state = .done;
 }
 
-/// Applies a completed resolve job: formats its toast, reports dismissed worker IDs, and closes
+/// Applies a completed resolve job: formats its toast, reports dismissed subagent IDs, and closes
 /// the dialog (src/gui/app_cleanup.odin:184).
 pub fn tick(k: *CleanupDialog) TickResult {
     if (k.job_state != .done) return .{};
@@ -528,7 +528,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     const card = result.card orelse return;
     defer modal.end(ctx);
 
-    const one = k.mode == .worker and k.run_count == 1;
+    const one = k.mode == .subagent and k.run_count == 1;
     const title: []const u8 = if (k.confirm)
         "Discard its changes?"
     else if (k.mode == .project)
@@ -793,7 +793,7 @@ fn draw_button(
     });
 }
 
-/// Draws one per-worker action button inside a need-you/project cleanup row.
+/// Draws one per-subagent action button inside a need-you/project cleanup row.
 fn draw_row_button(
     ctx: *Context,
     label: []const u8,

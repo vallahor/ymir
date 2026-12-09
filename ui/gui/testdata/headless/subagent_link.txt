@@ -1,6 +1,6 @@
-# A worker tool's row names a worker: that name is a link (accent, a tooltip "Open lexer"); a click on it opens the
-# worker's tab, a click elsewhere on the row expands it as any tool row. The result names the run's id (the name
-# may be reused later): the row keeps that run. Fixture worker_link.sh: a run named "lexer".
+# A subagent tool's row names a subagent: that name is a link (accent, a tooltip "Open lexer"); a click on it opens the
+# subagent's tab, a click elsewhere on the row expands it as any tool row. The result names the run's id (the name
+# may be reused later): the row keeps that run. Fixture subagent_link.sh: a run named "lexer".
 include lib/start_turn.txt
 size 1400 900
 wait "Write the lexer" 8000
@@ -18,7 +18,7 @@ wait "Open lexer"
 click "Your P12 step 4"
 wait "Sent to yw_0123456789abcdef."
 expect-not "Tokens done, keywords next"
-# the name: the worker's tab
+# the name: the subagent's tab
 click "=lexer"
 wait "Tokens done, keywords next" 5000
 # back: the row is still open (the click on the name did not toggle it too)

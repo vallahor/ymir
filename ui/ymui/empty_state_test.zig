@@ -64,10 +64,10 @@ test "ymui empty_state: compact variant left-aligns, omits default icon, and fir
         fired: u32 = 0,
 
         pub fn run(screen: *@This(), ctx: *context.Context) context.Error!void {
-            var state = EmptyState.new("No workers")
+            var state = EmptyState.new("No subagents")
                 .variant(.compact)
                 .tag("compact_state")
-                .description("Start a worker from chat.")
+                .description("Start a subagent from chat.")
                 .action("Refresh")
                 .action_tag("compact_action");
             if (screen.with_icon) state = state.icon(.search);
@@ -85,7 +85,7 @@ test "ymui empty_state: compact variant left-aligns, omits default icon, and fir
         const action = ctx.box_of(ctx.find_tag("compact_action").?).?;
         try std.testing.expectEqual(frame_metrics.size.width, state.width);
         try std.testing.expectApproxEqAbs(state.x + frame_metrics.gap(.sm), action.x, 0.5);
-        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"No workers\"") != null);
+        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"No subagents\"") != null);
         try std.testing.expect(std.mem.find(u8, view.recorded(), "icon=") == null);
         try view.click_tag(ctx, "compact_action");
         _ = try view.settle(ctx, &screen);

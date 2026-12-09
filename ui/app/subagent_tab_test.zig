@@ -1,4 +1,4 @@
-//! The worker tab rules: a tab opens only when the user selects its worker, leaving an
+//! The subagent tab rules: a tab opens only when the user selects its subagent, leaving an
 //! unpinned tab closes it, and each role shows its own icon.
 const std = @import("std");
 const ymui = @import("ymui");
@@ -8,7 +8,7 @@ const T = std.testing;
 const gpa = T.allocator;
 const Testing = ymui.testing.Testing;
 const Icon = ymui.command.Icon;
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const link = @import("link.zig");
 
 /// The icons drawn inside the box of `tag`, in draw order; at most `out.len`.
@@ -32,7 +32,7 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
     return out[0..count];
 }
 
-test "worker tab: the active command shows elapsed seconds and clears on completion" {
+test "subagent tab: the active command shows elapsed seconds and clears on completion" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -46,15 +46,15 @@ test "worker tab: the active command shows elapsed seconds and clears on complet
         \\{"session":"w_run","state":"running","activity":"tool",
         \\ "running_tool":{"call":"zig build","since_ms":10000}}
     , .{ .ignore_unknown_fields = true });
-    try app.update_worker(run);
-    app.open_worker(0);
+    try app.update_subagent(run);
+    app.open_subagent(0);
     app.wall_ms = 52_000;
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "42s · zig build") != null);
     app.wall_ms += 1000;
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "43s · zig build") != null);
-    try app.update_worker(.{ .session = "w_run", .state = "running" });
+    try app.update_subagent(.{ .session = "w_run", .state = "running" });
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "zig build") == null);
 }
@@ -101,11 +101,11 @@ fn update_from_json(app: *App, json: []const u8) !void {
         json,
         options,
     );
-    try app.update_worker(row);
+    try app.update_subagent(row);
 }
 
-// no reference test: the user asked that the worker row and tab say what happens now and the step.
-test "worker tab: the row and the bar say what happens now and the step" {
+// no reference test: subagent row and tab say what happens now and the step.
+test "subagent tab: the row and the bar say what happens now and the step" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -116,7 +116,7 @@ test "worker tab: the row and the bar say what happens now and the step" {
     try app.set_current("root");
     const plan =
         \\"step":2,"plan":4,"plan_summary":{"id":4,"title":"Workflow",
-        \\"step_title":"Build the worker bar","steps_total":3,"steps_done":1}
+        \\"step_title":"Build the subagent bar","steps_total":3,"steps_done":1}
     ;
     try update_from_json(
         &app,
@@ -124,18 +124,18 @@ test "worker tab: the row and the bar say what happens now and the step" {
             "\"running_tool\":{\"call\":\"zig build\",\"since_ms\":10000}," ++
             plan ++ "}",
     );
-    app.open_worker(0);
+    app.open_subagent(0);
     app.wall_ms = 52_000;
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "42s · zig build"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "42s · zig build"));
-    const detail = "Step 2: Build the worker bar";
-    try T.expect(try drawn_in(ctx, "worker_bar", detail));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "42s · zig build"));
+    const detail = "Step 2: Build the subagent bar";
+    try T.expect(try drawn_in(ctx, "subagent_bar", detail));
     try T.expect(std.mem.find(u8, t.recorded(), "Net ") == null);
     // The sidebar row also shows the step detail (ellipsized to the sidebar width).
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Step 2: Build"));
 
-    // A worker that waits names what holds it, or what it waits on.
+    // A subagent that waits names what holds it, or what it waits on.
     try update_from_json(
         &app,
         "{\"session\":\"w_step\",\"state\":\"sleeping\",\"held_by\":\"lock\"," ++
@@ -143,114 +143,114 @@ test "worker tab: the row and the bar say what happens now and the step" {
     );
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Waiting · a claim"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Waiting · a claim"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Step 2: Build the worker bar"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Waiting · a claim"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Step 2: Build the subagent bar"));
 
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"sleeping\"," ++
-        "\"reason\":\"waiting_worker\"}");
+        "\"reason\":\"waiting_subagent\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Waiting on a sub"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Waiting on a subagent"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Waiting on a subagent"));
 
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"queued\"," ++
         "\"held_by\":\"global\",\"held_reason\":\"the limit\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Queued · the limit"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Queued · the limit"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Queued · the limit"));
 
     // A blocked report names its reason when present, and falls back when empty.
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"done\"," ++
         "\"reason\":\"reported_blocked\",\"result\":\"no key\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Blocked · no key"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Blocked · no key"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Blocked · no key"));
 
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"done\"," ++
         "\"reason\":\"reported_blocked\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Done · Reported"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Done · Reported blocked"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Done · Reported blocked"));
 
     // A done report with issues names the issues state.
     try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"done\",\"reason\":\"issues\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Done · Issues"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Done · Issues"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Done · Issues"));
 }
 
 fn has(icons: []const Icon, icon: Icon) bool {
     return std.mem.findScalar(Icon, icons, icon) != null;
 }
 
-// no reference test: the user asked on 2026-12-02 that a worker tab opens only on selection;
-// the reference opens running workers by themselves (src/gui/app_workers.odin, wtab_adopt).
-test "view keep: a pending diff stays with its worker" {
+// no reference test: the user asked on 2026-12-02 that a subagent tab opens only on selection;
+// the reference opens running subagents by themselves (src/gui/app_subagents.odin, wtab_adopt).
+test "view keep: a pending diff stays with its subagent" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
     app.diff.pick = .changes;
     try app.diff.load(&.{.{ .path = "file" }}, "", "");
     app.diff.files[0].open = false;
     app.diff.body.first = 3;
-    app.open_worker(1);
+    app.open_subagent(1);
     try app.diff.load(&.{.{ .path = "other" }}, "", "");
     app.diff.files[0].open = true;
-    app.open_worker(0);
+    app.open_subagent(0);
     // Leave before A's asynchronous diff arrives. B's files still occupy the renderer.
-    app.open_worker(1);
-    app.open_worker(0);
+    app.open_subagent(1);
+    app.open_subagent(0);
     try app.diff.load(&.{.{ .path = "file" }}, "", "");
     app.put_diff_keep();
     try T.expect(!app.diff.files[0].open);
     try T.expectEqual(3, app.diff.body.first);
 }
 
-test "view keep: worker scroll" {
+test "view keep: subagent scroll" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
-    app.worker_view.last_first = 33;
-    app.worker_view.away = true;
-    app.open_worker(1);
-    app.worker_view.last_first = 5;
-    app.open_worker(0);
-    try T.expectEqual(33, app.worker_view.last_first);
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
+    app.subagent_view.last_first = 33;
+    app.subagent_view.away = true;
+    app.open_subagent(1);
+    app.subagent_view.last_first = 5;
+    app.open_subagent(0);
+    try T.expectEqual(33, app.subagent_view.last_first);
 }
 
-test "view keep: worker find" {
+test "view keep: subagent find" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
-    app.worker_view.find.len = 1;
-    app.worker_view.find.query[0] = 'a';
-    app.open_worker(1);
-    app.worker_view.find.query[0] = 'b';
-    app.open_worker(0);
-    try T.expectEqualStrings("a", app.worker_view.find.query[0..app.worker_view.find.len]);
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
+    app.subagent_view.find.len = 1;
+    app.subagent_view.find.query[0] = 'a';
+    app.open_subagent(1);
+    app.subagent_view.find.query[0] = 'b';
+    app.open_subagent(0);
+    try T.expectEqualStrings("a", app.subagent_view.find.query[0..app.subagent_view.find.len]);
 }
 
-test "view keep: worker diff query" {
+test "view keep: subagent diff query" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
     app.diff.find.query[0] = 'a';
     app.diff.find.len = 1;
-    app.open_worker(1);
+    app.open_subagent(1);
     app.diff.find.query[0] = 'b';
     app.diff.find.len = 1;
-    app.open_worker(0);
+    app.open_subagent(0);
     try T.expectEqualStrings("a", app.diff.find.query[0..app.diff.find.len]);
 }
 
@@ -258,30 +258,30 @@ test "view keep: restore the right dock stack by panel identity" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
     const right = app.dock.find(.views).leaf;
-    app.open_worker(0);
+    app.open_subagent(0);
     app.dock_open(.files, right);
-    app.open_worker(1);
+    app.open_subagent(1);
     app.dock_open(.plan, right);
-    app.open_worker(0);
+    app.open_subagent(0);
     const leaf = app.dock.leaf(right) orelse return error.NoRightLeaf;
     try T.expectEqual(.files, leaf.shown());
 }
 
-test "view keep: worker folds" {
+test "view keep: subagent folds" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
-    app.worker_view.set_open(3, true);
-    app.open_worker(1);
-    app.worker_view.set_open(3, false);
-    app.open_worker(0);
-    try T.expect(app.worker_view.open.isSet(3));
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
+    app.subagent_view.set_open(3, true);
+    app.open_subagent(1);
+    app.subagent_view.set_open(3, false);
+    app.open_subagent(0);
+    try T.expect(app.subagent_view.open.isSet(3));
 }
 
 test "view keep: working timer survives tab switches and resets on a new turn" {
@@ -302,45 +302,45 @@ test "view keep: working timer survives tab switches and resets on a new turn" {
         .session = .{ .id = "root", .status = .running, .last_seq = 1 },
         .turn = .{ .id = "t_1", .status = .running },
     });
-    try app.update_worker(.{ .session = "w_1", .state = "running", .name = "worker" });
+    try app.update_subagent(.{ .session = "w_1", .state = "running", .name = "subagent" });
 
     // Main draws first at t = 1s -> "Working for 0:00", anchored at 1000 ms.
     t.clock_ms = 1_000;
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
 
-    // Switch to worker tab at t = 12s, load a cached worker timeline running turn t_w1.
+    // Switch to subagent tab at t = 12s, load a cached subagent timeline running turn t_w1.
     t.clock_ms = 12_000;
-    app.open_worker(0);
-    try app.worker_timeline.load(arena.allocator(), .{
+    app.open_subagent(0);
+    try app.subagent_timeline.load(arena.allocator(), .{
         .snapshot_seq = 1,
         .session = .{ .id = "w_1", .status = .running, .last_seq = 1 },
         .turn = .{ .id = "t_w1", .status = .running },
     });
-    app.set_worker_load("w_1", .ready);
+    app.set_subagent_load("w_1", .ready);
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
 
     // Return to Main at t = 16s -> elapsed must still be 15s (not reset to 0:00).
     t.clock_ms = 16_000;
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:15") != null);
 
-    // Return to cached Worker at t = 20s -> elapsed must still be 8s (since 12s).
+    // Return to cached Subagent at t = 20s -> elapsed must still be 8s (since 12s).
     t.clock_ms = 20_000;
-    app.open_worker(0);
+    app.open_subagent(0);
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:08") != null);
 
-    // While away on the worker tab, Main starts a brand new turn t_2.
+    // While away on the subagent tab, Main starts a brand new turn t_2.
     try app.timeline.load(arena.allocator(), .{
         .snapshot_seq = 2,
         .session = .{ .id = "root", .status = .running, .last_seq = 2 },
         .turn = .{ .id = "t_2", .status = .running },
     });
     t.clock_ms = 25_000;
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
 
@@ -351,7 +351,7 @@ test "view keep: working timer survives tab switches and resets on a new turn" {
     try T.expectEqual(@as(?u64, null), app.view.working_since_ms);
 }
 
-test "view keep: main and worker scroll positions do not leak across tab switches" {
+test "view keep: main and subagent scroll positions do not leak across tab switches" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -377,14 +377,14 @@ test "view keep: main and worker scroll positions do not leak across tab switche
             ),
         };
     }
-    const worker_items = [_]client.wire.Item{.{
+    const subagent_items = [_]client.wire.Item{.{
         .id = "w_m0",
         .kind = .agent_message,
         .status = .completed,
         .data = try std.json.parseFromSliceLeaky(
             std.json.Value,
             alloc,
-            "{\"text\":\"Short worker output.\"}",
+            "{\"text\":\"Short subagent output.\"}",
             .{},
         ),
     }};
@@ -403,7 +403,7 @@ test "view keep: main and worker scroll positions do not leak across tab switche
         .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
         .items = &main_items,
     });
-    try app.update_worker(.{ .session = "w_1", .state = "done", .name = "sub" });
+    try app.update_subagent(.{ .session = "w_1", .state = "done", .name = "sub" });
 
     // 1. Main starts at the bottom with a vertical scrollbar.
     _ = try t.settle(ctx, &app);
@@ -417,18 +417,18 @@ test "view keep: main and worker scroll positions do not leak across tab switche
     _ = try t.settle(ctx, &app);
     try T.expectEqual(bottom_first, app.view.last_first);
 
-    // Switch to a short worker tab (scroll clamps to 0), then return to Main.
-    app.open_worker(0);
-    try app.worker_timeline.load(alloc, .{
+    // Switch to a short subagent tab (scroll clamps to 0), then return to Main.
+    app.open_subagent(0);
+    try app.subagent_timeline.load(alloc, .{
         .snapshot_seq = 1,
         .session = .{ .id = "w_1", .status = .idle, .last_seq = 1 },
-        .items = &worker_items,
+        .items = &subagent_items,
     });
-    app.set_worker_load("w_1", .ready);
+    app.set_subagent_load("w_1", .ready);
     _ = try t.settle(ctx, &app);
-    try T.expectEqual(@as(u32, 0), app.worker_view.last_first);
+    try T.expectEqual(@as(u32, 0), app.subagent_view.last_first);
 
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expectEqual(bottom_first, app.view.last_first);
 
@@ -443,96 +443,96 @@ test "view keep: main and worker scroll positions do not leak across tab switche
     const settled_mid = app.view.last_first;
     try T.expectEqual(mid_first, settled_mid);
 
-    app.open_worker(0);
+    app.open_subagent(0);
     _ = try t.settle(ctx, &app);
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expectEqual(settled_mid, app.view.last_first);
 }
 
-test "view keep: worker terminal" {
+test "view keep: subagent terminal" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
     try app.terminals.open();
     const first = app.terminals.selected;
-    app.open_worker(1);
+    app.open_subagent(1);
     try app.terminals.open();
-    app.open_worker(0);
+    app.open_subagent(0);
     try T.expectEqual(first, app.terminals.selected);
 }
 
-test "view keep: worker right surface" {
+test "view keep: subagent right surface" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "a", .state = "running" });
-    try app.update_worker(.{ .session = "b", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "a", .state = "running" });
+    try app.update_subagent(.{ .session = "b", .state = "running" });
+    app.open_subagent(0);
     app.diff.surface = .files;
-    app.open_worker(1);
+    app.open_subagent(1);
     app.diff.surface = .plan;
-    app.open_worker(0);
+    app.open_subagent(0);
     try T.expectEqual(.files, app.diff.surface);
     try app.set_current("other");
     try app.set_current("root");
     try T.expectEqual(.diff, app.diff.surface);
 }
 
-test "worker tab rules: a running worker opens no tab until the user selects it" {
+test "subagent tab rules: a running subagent opens no tab until the user selects it" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try T.expect(!app.load_workers(&.{.{ .session = "w_run", .state = "running" }}));
-    try T.expectEqual(0, app.worker_tab_count());
-    try app.update_worker(.{ .session = "w_run", .state = "running" });
-    try app.update_worker(.{ .session = "w_new", .state = "running" });
-    try T.expectEqual(0, app.worker_tab_count());
-    app.open_worker(1);
-    try T.expectEqual(1, app.worker_tab_count());
-    try T.expectEqualStrings("w_new", app.worker_tab_id(0));
+    try T.expect(!app.load_subagents(&.{.{ .session = "w_run", .state = "running" }}));
+    try T.expectEqual(0, app.subagent_tab_count());
+    try app.update_subagent(.{ .session = "w_run", .state = "running" });
+    try app.update_subagent(.{ .session = "w_new", .state = "running" });
+    try T.expectEqual(0, app.subagent_tab_count());
+    app.open_subagent(1);
+    try T.expectEqual(1, app.subagent_tab_count());
+    try T.expectEqualStrings("w_new", app.subagent_tab_id(0));
 }
 
-// no reference test: the user asked on 2026-12-02 that leaving an unpinned worker tab closes
+// no reference test: the user asked on 2026-12-02 that leaving an unpinned subagent tab closes
 // it; the reference keeps the preview tab (src/gui/app_tabs.odin, center_tab_go).
-test "worker tab rules: leaving an unpinned tab closes it, a pinned tab stays" {
+test "subagent tab rules: leaving an unpinned tab closes it, a pinned tab stays" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "w_a", .state = "running" });
-    try app.update_worker(.{ .session = "w_b", .state = "done" });
+    try app.update_subagent(.{ .session = "w_a", .state = "running" });
+    try app.update_subagent(.{ .session = "w_b", .state = "done" });
     // Back to Main closes the unpinned tab.
-    app.open_worker(0);
-    try T.expectEqual(1, app.worker_tab_count());
-    app.activate_worker_tab(null);
-    try T.expectEqual(0, app.worker_tab_count());
+    app.open_subagent(0);
+    try T.expectEqual(1, app.subagent_tab_count());
+    app.activate_subagent_tab(null);
+    try T.expectEqual(0, app.subagent_tab_count());
     // A pinned tab stays when the user goes back to Main.
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
-    app.activate_worker_tab(null);
-    try T.expectEqual(1, app.worker_tab_count());
-    try T.expect(app.worker_tab_pinned(0));
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.activate_subagent_tab(null);
+    try T.expectEqual(1, app.subagent_tab_count());
+    try T.expect(app.subagent_tab_pinned(0));
     // Going from an unpinned tab to another tab closes the unpinned one.
-    app.open_worker(1);
-    try T.expectEqual(2, app.worker_tab_count());
-    try T.expectEqual(1, app.active_worker_tab());
-    app.activate_worker_tab(0);
-    try T.expectEqual(1, app.worker_tab_count());
-    try T.expectEqualStrings("w_a", app.worker_tab_id(0));
-    try T.expectEqual(0, app.active_worker_tab());
-    // Going from a pinned tab to another worker keeps the pinned tab.
-    app.open_worker(1);
-    try T.expectEqual(2, app.worker_tab_count());
-    try T.expect(app.worker_tab_pinned(0));
-    try T.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
+    app.open_subagent(1);
+    try T.expectEqual(2, app.subagent_tab_count());
+    try T.expectEqual(1, app.active_subagent_tab());
+    app.activate_subagent_tab(0);
+    try T.expectEqual(1, app.subagent_tab_count());
+    try T.expectEqualStrings("w_a", app.subagent_tab_id(0));
+    try T.expectEqual(0, app.active_subagent_tab());
+    // Going from a pinned tab to another subagent keeps the pinned tab.
+    app.open_subagent(1);
+    try T.expectEqual(2, app.subagent_tab_count());
+    try T.expect(app.subagent_tab_pinned(0));
+    try T.expectEqualStrings("w_b", app.subagent_tab_id(app.active_subagent_tab().?));
 }
 
-// no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04: supervisor
-// diamond, worker square, reviewer circle, oracle triangle.
-test "worker tab rules: each role shows its own icon in its tab and its sidebar row" {
+// no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04: orchestrator
+// diamond, subagent square, reviewer circle, oracle triangle.
+test "subagent tab rules: each role shows its own icon in its tab and its sidebar row" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -546,27 +546,27 @@ test "worker tab rules: each role shows its own icon in its tab and its sidebar 
     const rows = try std.json.parseFromSliceLeaky(
         []client.wire.SubagentInfo,
         arena.allocator(),
-        \\[{"session":"w_plain","state":"running","role":"worker"},
-        \\ {"session":"w_sup","state":"running","agent":"worker","role":"supervisor"},
+        \\[{"session":"w_plain","state":"running","role":"subagent"},
+        \\ {"session":"w_sup","state":"running","agent":"subagent","role":"orchestrator"},
         \\ {"session":"w_oracle","state":"running","role":"oracle"},
         \\ {"session":"w_review","state":"running","role":"reviewer"}]
     ,
         .{},
     );
-    try T.expect(!app.load_workers(rows));
+    try T.expect(!app.load_subagents(rows));
     for (0..4) |i| {
-        app.open_worker(@intCast(i));
-        app.toggle_worker_tab_pin(@intCast(i));
+        app.open_subagent(@intCast(i));
+        app.toggle_subagent_tab_pin(@intCast(i));
     }
     _ = try t.settle(ctx, &app);
     var buffer: [64]Icon = undefined;
     // Tabs: each role its icon.
-    const plain_tab = try icons_in(ctx, "worker_tab_0", &buffer);
+    const plain_tab = try icons_in(ctx, "subagent_tab_0", &buffer);
     try T.expect(has(plain_tab, .square));
     try T.expect(!has(plain_tab, .diamond));
-    try T.expect(has(try icons_in(ctx, "worker_tab_1", &buffer), .diamond));
-    try T.expect(has(try icons_in(ctx, "worker_tab_2", &buffer), .triangle));
-    try T.expect(has(try icons_in(ctx, "worker_tab_3", &buffer), .circle));
+    try T.expect(has(try icons_in(ctx, "subagent_tab_1", &buffer), .diamond));
+    try T.expect(has(try icons_in(ctx, "subagent_tab_2", &buffer), .triangle));
+    try T.expect(has(try icons_in(ctx, "subagent_tab_3", &buffer), .circle));
     // Sidebar rows: the role icon is the row's only icon; no arrow is left.
     try T.expectEqualSlices(Icon, &.{.square}, try icons_in(ctx, "child_0_0", &buffer));
     try T.expectEqualSlices(Icon, &.{.diamond}, try icons_in(ctx, "child_0_1", &buffer));
@@ -575,7 +575,7 @@ test "worker tab rules: each role shows its own icon in its tab and its sidebar 
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
-test "worker tab rules: the row's activity line has no kind icon and no raw JSON" {
+test "subagent tab rules: the row's activity line has no kind icon and no raw JSON" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -590,21 +590,21 @@ test "worker tab rules: the row's activity line has no kind icon and no raw JSON
             "\"running_tool\":{\"call\":\"{\\\"command\\\":\\\"zig build -Dgui\\\"}\"," ++
             "\"since_ms\":10000}}",
     );
-    app.open_worker(0);
+    app.open_subagent(0);
     app.wall_ms = 83_000;
     _ = try t.settle(ctx, &app);
-    try T.expect(try drawn_in(ctx, "worker_bar", "73s · zig build -Dgui"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "73s · zig build -Dgui"));
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "73s · zig build"));
     try T.expect(!try drawn_prefix_in(ctx, "child_0_0", "73s · {"));
     // The role icon is the row's only icon: no activity icon before the line.
     var buffer: [64]Icon = undefined;
     try T.expectEqualSlices(Icon, &.{.square}, try icons_in(ctx, "child_0_0", &buffer));
-    try T.expect(!has(try icons_in(ctx, "worker_bar", &buffer), .hammer));
+    try T.expect(!has(try icons_in(ctx, "subagent_bar", &buffer), .hammer));
 }
 
 // no reference test: the reference has no dock (git grep -n -i dock_open a0301b53d -- src/gui);
-//   a dock Worker panel with no active tab shows the first open tab, timeline included.
-test "worker tab rules: the dock Worker panel with no active tab draws the timeline" {
+//   a dock Subagent panel with no active tab shows the first open tab, timeline included.
+test "subagent tab rules: the dock Subagent panel with no active tab draws the timeline" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -612,22 +612,22 @@ test "worker tab rules: the dock Worker panel with no active tab draws the timel
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
     defer t.deinit();
     try app.set_current("root");
-    try T.expect(!app.load_workers(&.{.{ .session = "w_run", .state = "running" }}));
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
-    app.activate_worker_tab(null);
-    try T.expectEqual(1, app.worker_tab_count());
-    app.dock_open(.worker, app.dock.find(.views).leaf);
+    try T.expect(!app.load_subagents(&.{.{ .session = "w_run", .state = "running" }}));
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.activate_subagent_tab(null);
+    try T.expectEqual(1, app.subagent_tab_count());
+    app.dock_open(.subagent, app.dock.find(.views).leaf);
     _ = try t.settle(ctx, &app);
-    var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
-    const empty = app.worker_empty_text(&buffer);
+    var buffer: [subagent_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    const empty = app.subagent_empty_text(&buffer);
     try T.expect(empty.len > 0);
     try T.expect(std.mem.find(u8, t.recorded(), empty) != null);
 }
 
 // no reference test: the reference has no dock (git grep -n -i dock_open a0301b53d -- src/gui);
-//   with no open worker tab, which is the normal state now, the panel says so.
-test "worker tab rules: the dock Worker panel with no open tab shows no worker" {
+//   with no open subagent tab, which is the normal state now, the panel says so.
+test "subagent tab rules: the dock Subagent panel with no open tab shows no subagent" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -635,14 +635,14 @@ test "worker tab rules: the dock Worker panel with no open tab shows no worker" 
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
     defer t.deinit();
     try app.set_current("root");
-    try T.expect(!app.load_workers(&.{.{ .session = "w_run", .state = "running" }}));
-    try T.expectEqual(0, app.worker_tab_count());
-    app.dock_open(.worker, app.dock.find(.views).leaf);
+    try T.expect(!app.load_subagents(&.{.{ .session = "w_run", .state = "running" }}));
+    try T.expectEqual(0, app.subagent_tab_count());
+    app.dock_open(.subagent, app.dock.find(.views).leaf);
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "No subagent open") != null);
 }
 
-/// Reads a worker's transcript as `link.load_worker` does: its timeline loads, its view resets.
+/// Reads a subagent's transcript as `link.load_subagent` does: its timeline loads, its view resets.
 fn load_transcript(app: *App, scratch: std.mem.Allocator, id: []const u8, items: []const u8) !void {
     const json = try std.mem.concat(scratch, u8, &.{
         "{\"snapshot_seq\":1,\"session\":{\"id\":\"",
@@ -654,12 +654,12 @@ fn load_transcript(app: *App, scratch: std.mem.Allocator, id: []const u8, items:
     const snapshot = try std.json.parseFromSliceLeaky(client.wire.Snapshot, scratch, json, .{
         .ignore_unknown_fields = true,
     });
-    try app.worker_timeline.load(scratch, snapshot);
-    app.worker_view.reset();
-    app.set_worker_load(id, .ready);
+    try app.subagent_timeline.load(scratch, snapshot);
+    app.subagent_view.reset();
+    app.set_subagent_load(id, .ready);
 }
 
-/// Streams `count` lines into the output of tool row `item` of worker `id`, from `offset`.
+/// Streams `count` lines into the output of tool row `item` of subagent `id`, from `offset`.
 fn stream_output(
     app: *App,
     scratch: std.mem.Allocator,
@@ -702,9 +702,13 @@ fn timeline_texts(ctx: *ymui.Context, out: [][]const u8, boxes: []ymui.metrics.R
     return count;
 }
 
-/// Each expected string is one drawn run, no run names the other worker, and no two runs
+/// Each expected string is one drawn run, no run names the other subagent, and no two runs
 /// overlap.
-fn expect_worker_frame(ctx: *ymui.Context, expected: []const []const u8, other: []const u8) !void {
+fn expect_subagent_frame(
+    ctx: *ymui.Context,
+    expected: []const []const u8,
+    other: []const u8,
+) !void {
     var texts: [256][]const u8 = undefined;
     var boxes: [256]ymui.metrics.Rect = undefined;
     const count = try timeline_texts(ctx, &texts, &boxes);
@@ -746,15 +750,15 @@ fn click_run(t: *Testing, ctx: *ymui.Context, label: []const u8) !void {
 }
 
 fn tab_of(app: *const App, id: []const u8) !u32 {
-    for (0..app.worker_tab_count()) |tab| {
-        if (std.mem.eql(u8, app.worker_tab_id(@intCast(tab)), id)) return @intCast(tab);
+    for (0..app.subagent_tab_count()) |tab| {
+        if (std.mem.eql(u8, app.subagent_tab_id(@intCast(tab)), id)) return @intCast(tab);
     }
     return error.TabNotFound;
 }
 
 // no reference test: the user's screenshot of 2026-12-04 (release-10e37820) shows the rows of
-// one worker drawn with the text of another after a tab switch.
-test "worker tab: switching tabs while output grows draws each worker's own rows" {
+// one subagent drawn with the text of another after a tab switch.
+test "subagent tab: switching tabs while output grows draws each subagent's own rows" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -765,7 +769,7 @@ test "worker tab: switching tabs while output grows draws each worker's own rows
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     try app.set_current("root");
-    try T.expect(!app.load_workers(&.{
+    try T.expect(!app.load_subagents(&.{
         .{ .session = "w_a", .state = "running" },
         .{ .session = "w_b", .state = "running" },
     }));
@@ -793,42 +797,42 @@ test "worker tab: switching tabs while output grows draws each worker's own rows
     var seq_b: i64 = 1;
     var out_a: usize = 0;
     var out_b: usize = 0;
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
     try load_transcript(&app, scratch, "w_a", items_a);
     _ = try t.settle(ctx, &app);
     try stream_output(&app, scratch, "w_a", &seq_a, &out_a, "alpha");
     _ = try t.settle(ctx, &app);
-    try expect_worker_frame(ctx, &alpha, "Beta");
+    try expect_subagent_frame(ctx, &alpha, "Beta");
     try click_run(&t, ctx, "Show Work");
     _ = try t.settle(ctx, &app);
-    try expect_worker_frame(ctx, &alpha, "Beta");
-    // The second worker: its tab opens, its own transcript loads and its output grows.
-    app.open_worker(1);
-    app.toggle_worker_tab_pin(try tab_of(&app, "w_b"));
+    try expect_subagent_frame(ctx, &alpha, "Beta");
+    // The second subagent: its tab opens, its own transcript loads and its output grows.
+    app.open_subagent(1);
+    app.toggle_subagent_tab_pin(try tab_of(&app, "w_b"));
     try load_transcript(&app, scratch, "w_b", items_b);
     _ = try t.settle(ctx, &app);
     try stream_output(&app, scratch, "w_b", &seq_b, &out_b, "beta");
     _ = try t.settle(ctx, &app);
-    try expect_worker_frame(ctx, &beta, "Alpha");
-    // Back to the first worker: its kept timeline returns and draws its own rows.
-    app.activate_worker_tab(try tab_of(&app, "w_a"));
+    try expect_subagent_frame(ctx, &beta, "Alpha");
+    // Back to the first subagent: its kept timeline returns and draws its own rows.
+    app.activate_subagent_tab(try tab_of(&app, "w_a"));
     try T.expect(app.subagent_load.state == .ready);
     _ = try t.settle(ctx, &app);
-    try expect_worker_frame(ctx, &alpha, "Beta");
+    try expect_subagent_frame(ctx, &alpha, "Beta");
     try stream_output(&app, scratch, "w_a", &seq_a, &out_a, "alpha");
     _ = try t.settle(ctx, &app);
-    try expect_worker_frame(ctx, &alpha, "Beta");
-    // Main, then the second worker again from its kept timeline.
-    app.activate_worker_tab(null);
+    try expect_subagent_frame(ctx, &alpha, "Beta");
+    // Main, then the second subagent again from its kept timeline.
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
-    app.activate_worker_tab(try tab_of(&app, "w_b"));
+    app.activate_subagent_tab(try tab_of(&app, "w_b"));
     try T.expect(app.subagent_load.state == .ready);
     _ = try t.settle(ctx, &app);
-    try expect_worker_frame(ctx, &beta, "Alpha");
+    try expect_subagent_frame(ctx, &beta, "Alpha");
 }
 
-test "worker tab: double-click selects a word and Cmd+C copies it" {
+test "subagent tab: double-click selects a word and Cmd+C copies it" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -839,8 +843,8 @@ test "worker tab: double-click selects a word and Cmd+C copies it" {
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     try app.set_current("root");
-    try T.expect(!app.load_workers(&.{.{ .session = "w_a", .state = "running" }}));
-    app.open_worker(0);
+    try T.expect(!app.load_subagents(&.{.{ .session = "w_a", .state = "running" }}));
+    app.open_subagent(0);
     try load_transcript(&app, scratch, "w_a",
         \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Count"}},
         \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Counting now"}}
@@ -877,7 +881,7 @@ test "worker tab: double-click selects a word and Cmd+C copies it" {
     try T.expectEqualStrings("Counting", t.clipboard_text());
 }
 
-test "worker tab rules: dock Worker panel shows loading spinner or EmptyState with action" {
+test "subagent tab rules: dock Subagent panel shows loading spinner or EmptyState with action" {
     const widths = [_]f32{ 1120, 1480 };
     for (widths) |w| {
         var app: App = .init(gpa);
@@ -887,37 +891,37 @@ test "worker tab rules: dock Worker panel shows loading spinner or EmptyState wi
         var t: Testing = .init(gpa, .pixels(.{ .width = w, .height = 720 }, 1));
         defer t.deinit();
         try app.set_current("root");
-        app.dock_open(.worker, app.dock.find(.views).leaf);
+        app.dock_open(.subagent, app.dock.find(.views).leaf);
 
         // Loading state: spinner shown, no empty text.
-        app.workers.loading = true;
+        app.subagents.loading = true;
         _ = try t.settle(ctx, &app);
-        try T.expect(ctx.find_tag("worker_panel_loading") != null);
-        try T.expect(ctx.find_tag("worker_panel_loading_spinner") != null);
-        try T.expect(ctx.find_tag("worker_panel_empty") == null);
+        try T.expect(ctx.find_tag("subagent_panel_loading") != null);
+        try T.expect(ctx.find_tag("subagent_panel_loading_spinner") != null);
+        try T.expect(ctx.find_tag("subagent_panel_empty") == null);
         try T.expect(std.mem.find(u8, t.recorded(), "Loading subagents…") != null);
         try T.expect(std.mem.find(u8, t.recorded(), "No subagent open") == null);
 
-        // Empty with no workers in roster: EmptyState without Open button.
-        try T.expect(!app.load_workers(&.{}));
+        // Empty with no subagents in roster: EmptyState without Open button.
+        try T.expect(!app.load_subagents(&.{}));
         _ = try t.settle(ctx, &app);
-        try T.expect(ctx.find_tag("worker_panel_empty") != null);
-        try T.expect(ctx.find_tag("worker_panel_open") == null);
+        try T.expect(ctx.find_tag("subagent_panel_empty") != null);
+        try T.expect(ctx.find_tag("subagent_panel_open") == null);
         try T.expect(std.mem.find(u8, t.recorded(), "No subagent open") != null);
 
-        // Empty with a worker in roster: Open worker action opens it.
-        try T.expect(!app.load_workers(&.{.{ .session = "w_done", .state = "done" }}));
+        // Empty with a subagent in roster: Open subagent action opens it.
+        try T.expect(!app.load_subagents(&.{.{ .session = "w_done", .state = "done" }}));
         _ = try t.settle(ctx, &app);
-        const empty_box = ctx.box_of(ctx.find_tag("worker_panel_empty").?).?;
-        const open_box = ctx.box_of(ctx.find_tag("worker_panel_open").?).?;
+        const empty_box = ctx.box_of(ctx.find_tag("subagent_panel_empty").?).?;
+        const open_box = ctx.box_of(ctx.find_tag("subagent_panel_open").?).?;
         try T.expect(open_box.y >= empty_box.y);
-        try t.click_tag(ctx, "worker_panel_open");
+        try t.click_tag(ctx, "subagent_panel_open");
         _ = try t.settle(ctx, &app);
-        try T.expectEqual(1, app.worker_tab_count());
+        try T.expectEqual(1, app.subagent_tab_count());
     }
 }
 
-test "worker tab: step activity shows in sidebar and tabs and launcher drops Nets" {
+test "subagent tab: step activity shows in sidebar and tabs and launcher drops Nets" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -926,7 +930,7 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
     defer t.deinit();
     app.panels.sidebar_w = 620;
     try app.set_sessions(&.{
-        .{ .id = "step_root", .title = "Check worker step activity", .status = .idle },
+        .{ .id = "step_root", .title = "Check subagent step activity", .status = .idle },
     });
     try app.set_current("step_root");
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -937,14 +941,14 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
         "{\"session\":{\"id\":\"step_root\",\"status\":\"idle\",\"last_seq\":1}," ++
             "\"snapshot_seq\":1," ++
             "\"items\":[{\"id\":\"m1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-            "\"data\":{\"text\":\"Check worker step activity\"}}]}",
+            "\"data\":{\"text\":\"Check subagent step activity\"}}]}",
         .{},
     );
     try app.load_current(arena.allocator(), "step_root", &main_snap, .existing);
     try update_from_json(
         &app,
-        "{\"session\":\"w_tool\",\"name\":\"worker: Build lane\",\"state\":\"running\"," ++
-            "\"role\":\"worker\",\"activity\":\"tool\",\"plan\":4,\"step\":2," ++
+        "{\"session\":\"w_tool\",\"name\":\"subagent: Build lane\",\"state\":\"running\"," ++
+            "\"role\":\"subagent\",\"activity\":\"tool\",\"plan\":4,\"step\":2," ++
             "\"plan_summary\":{\"id\":4,\"title\":\"Build\"," ++
             "\"step_title\":\"Build the server\"," ++
             "\"step_state\":\"active\",\"steps_total\":3,\"steps_done\":1}," ++
@@ -952,8 +956,8 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
     );
     try update_from_json(
         &app,
-        "{\"session\":\"w_blocked\",\"name\":\"worker: Blocked lane\",\"state\":\"done\"," ++
-            "\"role\":\"worker\",\"reason\":\"reported_blocked\"," ++
+        "{\"session\":\"w_blocked\",\"name\":\"subagent: Blocked lane\",\"state\":\"done\"," ++
+            "\"role\":\"subagent\",\"reason\":\"reported_blocked\"," ++
             "\"result\":\"disk below 13 GiB\",\"plan\":4,\"step\":3," ++
             "\"plan_summary\":{\"id\":4,\"title\":\"Build\",\"step_title\":\"Verify gate\"," ++
             "\"step_state\":\"blocked\",\"steps_total\":3,\"steps_done\":2}}",
@@ -965,10 +969,10 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
     try T.expect(try drawn_in(ctx, "child_0_1", "Blocked · disk below 13 GiB"));
     try T.expect(try drawn_in(ctx, "child_0_1", "Step 3: Verify gate"));
 
-    // Restore narrow sidebar width before opening worker tabs (as the script's drag back).
+    // Restore narrow sidebar width before opening subagent tabs (as the script's drag back).
     app.panels.sidebar_w = 256;
     _ = try t.settle(ctx, &app);
-    // Open running worker tab and verify transcript, bar, and full detail line.
+    // Open running subagent tab and verify transcript, bar, and full detail line.
     try t.click_tag(ctx, "child_0_0");
     _ = try t.settle(ctx, &app);
     try load_transcript(
@@ -980,11 +984,11 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
     );
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Running zig build now.") != null);
-    try T.expect(try drawn_in(ctx, "worker_bar", "0s · zig build"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Step 2: Build the server"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "0s · zig build"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Step 2: Build the server"));
     try T.expect(std.mem.find(u8, t.recorded(), "Net ") == null);
 
-    // Open blocked worker tab and verify transcript, bar, and full detail line.
+    // Open blocked subagent tab and verify transcript, bar, and full detail line.
     try t.click_tag(ctx, "child_0_1");
     _ = try t.settle(ctx, &app);
     try load_transcript(
@@ -996,8 +1000,8 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
     );
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Blocked on disk space.") != null);
-    try T.expect(try drawn_in(ctx, "worker_bar", "Blocked · disk below 13 GiB"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Step 3: Verify gate"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Blocked · disk below 13 GiB"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Step 3: Verify gate"));
 
     // Return to main via Back to main and verify + launcher has Files and not Nets.
     var back_box: ?ymui.metrics.Rect = null;
@@ -1010,14 +1014,14 @@ test "worker tab: step activity shows in sidebar and tabs and launcher drops Net
     }
     try t.click((back_box orelse return error.MissingBackButton).center());
     _ = try t.settle(ctx, &app);
-    try T.expect(std.mem.find(u8, t.recorded(), "Check worker step activity") != null);
+    try T.expect(std.mem.find(u8, t.recorded(), "Check subagent step activity") != null);
     try t.click_tag(ctx, "center_plus");
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "\"Files\"") != null);
     try T.expect(std.mem.find(u8, t.recorded(), "\"Nets\"") == null);
 }
 
-test "worker tab menu: Escape and a click outside close it" {
+test "subagent tab menu: Escape and a click outside close it" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
@@ -1026,16 +1030,16 @@ test "worker tab menu: Escape and a click outside close it" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{ .session = "w_a", .state = "running" });
-    app.open_worker(0);
+    try app.update_subagent(.{ .session = "w_a", .state = "running" });
+    app.open_subagent(0);
     _ = try t.settle(ctx, &app);
 
     for ([_]bool{ false, true }) |outside| {
-        const tab = try Testing.center_of(ctx, "worker_tab_0");
+        const tab = try Testing.center_of(ctx, "subagent_tab_0");
         try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = tab } });
         _ = try t.settle(ctx, &app);
         try T.expect(ctx.find_tag("view_menu") != null);
-        try T.expect(ctx.find_tag("worker_pin") != null);
+        try T.expect(ctx.find_tag("subagent_pin") != null);
 
         if (outside) {
             const card = ctx.box_of(ctx.find_tag("view_menu").?).?;
@@ -1049,7 +1053,7 @@ test "worker tab menu: Escape and a click outside close it" {
     }
 }
 
-test "worker tab: wire effort shows next to model in status bar and sidebar card" {
+test "subagent tab: wire effort shows next to model in status bar and sidebar card" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
@@ -1058,20 +1062,20 @@ test "worker tab: wire effort shows next to model in status bar and sidebar card
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
-    try app.update_worker(.{
+    try app.update_subagent(.{
         .session = "w_a",
         .state = "running",
         .name = "parser",
         .model = "anthropic/claude-opus-5-5",
         .effort = .medium,
     });
-    app.open_worker(0);
+    app.open_subagent(0);
     _ = try t.settle(ctx, &app);
 
-    try T.expectEqualStrings("medium", app.workers.meta[0].thinking.get());
+    try T.expectEqualStrings("medium", app.subagents.meta[0].thinking.get());
     try T.expect(std.mem.find(u8, t.recorded(), "claude-opus-5-5 · medium") != null);
 
-    // Background worker also keeps model and effort for its sidebar hover card.
+    // Background subagent also keeps model and effort for its sidebar hover card.
     const bg_rows = [_]client.wire.SubagentInfo{.{
         .session = "w_bg",
         .state = "running",
@@ -1085,7 +1089,7 @@ test "worker tab: wire effort shows next to model in status bar and sidebar card
     try T.expectEqualStrings("high", bg_meta.thinking.get());
 }
 
-test "worker tab: workflow line shows in sidebar and worker bar and drops empty parts" {
+test "subagent tab: workflow line shows in sidebar and subagent bar and drops empty parts" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -1102,10 +1106,10 @@ test "worker tab: workflow line shows in sidebar and worker bar and drops empty 
             "\"workflow\":{\"name\":\"deploy\",\"step\":4,\"verb\":\"check\"," ++
             "\"state\":\"failed\",\"reason\":\"the check failed\"}}",
     );
-    app.open_worker(0);
+    app.open_subagent(0);
     _ = try t.settle(ctx, &app);
     const full_line = "Workflow deploy step 4 check · failed: the check failed";
-    try T.expect(try drawn_in(ctx, "worker_bar", full_line));
+    try T.expect(try drawn_in(ctx, "subagent_bar", full_line));
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Workflow deploy"));
 
     // Empty reason drops ": REASON".
@@ -1117,7 +1121,7 @@ test "worker tab: workflow line shows in sidebar and worker bar and drops empty 
             "\"state\":\"running\"}}",
     );
     _ = try t.settle(ctx, &app);
-    try T.expect(try drawn_in(ctx, "worker_bar", "Workflow deploy step 2 code · running"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Workflow deploy step 2 code · running"));
 
     // Empty state and reason drops " · STATE: REASON".
     try update_from_json(
@@ -1127,7 +1131,7 @@ test "worker tab: workflow line shows in sidebar and worker bar and drops empty 
             "\"workflow\":{\"name\":\"deploy\",\"step\":1,\"verb\":\"code\"}}",
     );
     _ = try t.settle(ctx, &app);
-    try T.expect(try drawn_in(ctx, "worker_bar", "Workflow deploy step 1 code"));
+    try T.expect(try drawn_in(ctx, "subagent_bar", "Workflow deploy step 1 code"));
 }
 
 fn make_chat_items(
@@ -1216,19 +1220,19 @@ fn make_turn_script_items(
     return items;
 }
 
-test "session panel keep: main stays at tail after worker or session switch" {
+test "session panel keep: main stays at tail after subagent or session switch" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const worker_items = [_]client.wire.Item{.{
+    const subagent_items = [_]client.wire.Item{.{
         .id = "w_m0",
         .kind = .agent_message,
         .status = .completed,
         .data = try std.json.parseFromSliceLeaky(
             std.json.Value,
             alloc,
-            "{\"text\":\"Short worker output.\"}",
+            "{\"text\":\"Short subagent output.\"}",
             .{},
         ),
     }};
@@ -1261,7 +1265,7 @@ test "session panel keep: main stays at tail after worker or session switch" {
         .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
         .items = try make_chat_items(alloc, 0, 60),
     });
-    try app.update_worker(.{ .session = "w_1", .state = "done", .name = "sub" });
+    try app.update_subagent(.{ .session = "w_1", .state = "done", .name = "sub" });
 
     // Main starts at the tail; clicking a message at the bottom sets cursor_pointed while at tail.
     _ = try t.settle(ctx, &app);
@@ -1274,14 +1278,14 @@ test "session panel keep: main stays at tail after worker or session switch" {
     _ = try t.settle(ctx, &app);
     try T.expect(app.view.scroll_anchor.follow_tail);
 
-    // Switch to worker tab; while away, 15 new items arrive on main.
-    app.open_worker(0);
-    try app.worker_timeline.load(alloc, .{
+    // Switch to subagent tab; while away, 15 new items arrive on main.
+    app.open_subagent(0);
+    try app.subagent_timeline.load(alloc, .{
         .snapshot_seq = 1,
         .session = .{ .id = "w_1", .status = .idle, .last_seq = 1 },
-        .items = &worker_items,
+        .items = &subagent_items,
     });
-    app.set_worker_load("w_1", .ready);
+    app.set_subagent_load("w_1", .ready);
     _ = try t.settle(ctx, &app);
 
     try app.timeline.load(alloc, .{
@@ -1291,7 +1295,7 @@ test "session panel keep: main stays at tail after worker or session switch" {
     });
 
     // Return to main: must advance to the new tail, never jump up to old_bottom.
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expect(!app.view.away);
     try T.expect(app.view.scroll_anchor.follow_tail);
@@ -1383,14 +1387,14 @@ test "session panel keep: mid-history scroll anchor survives tail shift" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const worker_items = [_]client.wire.Item{.{
+    const subagent_items = [_]client.wire.Item{.{
         .id = "w_m0",
         .kind = .agent_message,
         .status = .completed,
         .data = try std.json.parseFromSliceLeaky(
             std.json.Value,
             alloc,
-            "{\"text\":\"Short worker output.\"}",
+            "{\"text\":\"Short subagent output.\"}",
             .{},
         ),
     }};
@@ -1423,7 +1427,7 @@ test "session panel keep: mid-history scroll anchor survives tail shift" {
         .session = .{ .id = "root", .status = .idle, .last_seq = 1 },
         .items = try make_chat_items(alloc, 0, 60),
     });
-    try app.update_worker(.{ .session = "w_1", .state = "done", .name = "sub" });
+    try app.update_subagent(.{ .session = "w_1", .state = "done", .name = "sub" });
 
     _ = try t.settle(ctx, &app);
     const bottom_first = app.view.last_first;
@@ -1440,14 +1444,14 @@ test "session panel keep: mid-history scroll anchor survives tail shift" {
     const anchored_item_id = try alloc.dupe(u8, app.timeline.row(initial_row).id);
     try T.expect(initial_row >= 15);
 
-    // Switch to worker; while away, `.auto` tail drops 10 oldest items and adds 10 new items.
-    app.open_worker(0);
-    try app.worker_timeline.load(alloc, .{
+    // Switch to subagent; while away, `.auto` tail drops 10 oldest items and adds 10 new items.
+    app.open_subagent(0);
+    try app.subagent_timeline.load(alloc, .{
         .snapshot_seq = 1,
         .session = .{ .id = "w_1", .status = .idle, .last_seq = 1 },
-        .items = &worker_items,
+        .items = &subagent_items,
     });
-    app.set_worker_load("w_1", .ready);
+    app.set_subagent_load("w_1", .ready);
     _ = try t.settle(ctx, &app);
 
     try app.timeline.load(alloc, .{
@@ -1455,15 +1459,15 @@ test "session panel keep: mid-history scroll anchor survives tail shift" {
         .session = .{ .id = "root", .status = .idle, .last_seq = 2 },
         .items = try make_chat_items(alloc, 10, 60),
     });
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expect(app.view.away);
     try T.expect(!app.view.scroll_anchor.follow_tail);
     try T.expectEqual(anchor_id, app.view.scroll_anchor.item_id);
     try T.expectEqual(anchor_offset, app.view.scroll_anchor.line_offset);
-    const after_worker_row = app.view.line_at(app.view.last_first).row;
-    try T.expectEqualStrings(anchored_item_id, app.timeline.row(after_worker_row).id);
-    try T.expectEqual(initial_row - 10, after_worker_row);
+    const after_subagent_row = app.view.line_at(app.view.last_first).row;
+    try T.expectEqualStrings(anchored_item_id, app.timeline.row(after_subagent_row).id);
+    try T.expectEqual(initial_row - 10, after_subagent_row);
 
     // Switch to another session and return after another `.auto` shift of 5 items.
     try app.switch_session("other", .existing);
@@ -1531,9 +1535,9 @@ test "session panel keep: script and fold survive >64 switches via LRU and root 
             .name = "sub",
         };
     }
-    _ = app.load_workers(&batch1);
+    _ = app.load_subagents(&batch1);
     for (0..batch1.len) |i| {
-        app.open_worker(@intCast(i));
+        app.open_subagent(@intCast(i));
     }
     // Refresh roster with a second batch (keeping active w_39 so root stays inactive).
     var batch2: [40]client.wire.SubagentInfo = undefined;
@@ -1545,9 +1549,9 @@ test "session panel keep: script and fold survive >64 switches via LRU and root 
             .name = "sub",
         };
     }
-    _ = app.load_workers(&batch2);
+    _ = app.load_subagents(&batch2);
     for (1..batch2.len) |i| {
-        app.open_worker(@intCast(i));
+        app.open_subagent(@intCast(i));
     }
     try T.expectEqual(@as(usize, App.SESSION_PANEL_KEEPS_MAX), app.session_panel_keeps.items.len);
 
@@ -1557,7 +1561,7 @@ test "session panel keep: script and fold survive >64 switches via LRU and root 
         .session = .{ .id = "root", .status = .idle, .last_seq = 2 },
         .items = try make_turn_script_items(alloc, 2, 4),
     });
-    app.activate_worker_tab(null);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try T.expect(app.view.turn_folds_open.isSet(1));
     try T.expect(!app.view.folds.items[1].hidden);

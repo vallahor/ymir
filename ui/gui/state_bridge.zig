@@ -122,8 +122,8 @@ pub fn restore_with_images(
     app.client_settings.images_folded = state.settings.images_folded;
     app.client_settings.wrap_lines = state.settings.wrap_lines;
     app.client_settings.tabs_wheel_reverse = state.settings.tabs_wheel_reverse;
-    app.client_settings.worker_bar_bottom = state.settings.worker_bar_bottom;
-    app.worker_bar_bottom = state.settings.worker_bar_bottom;
+    app.client_settings.subagent_bar_bottom = state.settings.subagent_bar_bottom;
+    app.subagent_bar_bottom = state.settings.subagent_bar_bottom;
     app.client_settings.send = switch (state.settings.send) {
         .enter => .enter,
         .cmd_enter => .cmd_enter,
@@ -196,12 +196,12 @@ pub fn restore_with_images(
     app.fonts.set_family(.code, state.settings.font_code);
     app.ui_font = state.settings.ui_font;
     app.code_font = state.settings.code_font;
-    app.workers_max = state.settings.workers_max;
-    app.workers_max_session = state.settings.workers_max_session;
-    app.workers_extra = state.settings.workers_extra;
-    app.worker_quota_confirm = state.settings.worker_quota_confirm;
-    app.workers_cleanup_s = state.settings.workers_cleanup_s;
-    app.quit_workers = switch (state.settings.quit_workers) {
+    app.subagents_max = state.settings.subagents_max;
+    app.subagents_max_session = state.settings.subagents_max_session;
+    app.subagents_extra = state.settings.subagents_extra;
+    app.subagent_quota_confirm = state.settings.subagent_quota_confirm;
+    app.subagents_cleanup_s = state.settings.subagents_cleanup_s;
+    app.quit_subagents = switch (state.settings.quit_subagents) {
         .ask => .ask,
         .stop => .stop,
         .keep => .keep,
@@ -262,9 +262,9 @@ pub fn restore_with_images(
         };
         const order = &app.views.items[index].order;
         for (entry.value) |tab| {
-            if (order.items.len == app.workers.opened.len) break;
+            if (order.items.len == app.subagents.opened.len) break;
             const id = switch (tab.id) {
-                .worker => |worker| worker.bytes,
+                .subagent => |subagent| subagent.bytes,
                 .panel => continue,
             };
             if (valid_id(id)) try order.append(app.gpa, .{ .id = .of(id), .pinned = tab.pinned });
@@ -343,7 +343,7 @@ pub fn capture(
     next.settings.images_folded = app.client_settings.images_folded;
     next.settings.wrap_lines = app.client_settings.wrap_lines;
     next.settings.tabs_wheel_reverse = app.client_settings.tabs_wheel_reverse;
-    next.settings.worker_bar_bottom = app.client_settings.worker_bar_bottom;
+    next.settings.subagent_bar_bottom = app.client_settings.subagent_bar_bottom;
     next.settings.send = switch (app.client_settings.send) {
         .enter => .enter,
         .cmd_enter => .cmd_enter,
@@ -431,12 +431,12 @@ pub fn capture(
     next.settings.font_code = try arena.dupe(u8, app.fonts.family(.code));
     next.settings.ui_font = app.ui_font;
     next.settings.code_font = app.code_font;
-    next.settings.workers_max = app.workers_max;
-    next.settings.workers_max_session = app.workers_max_session;
-    next.settings.workers_extra = app.workers_extra;
-    next.settings.worker_quota_confirm = app.worker_quota_confirm;
-    next.settings.workers_cleanup_s = app.workers_cleanup_s;
-    next.settings.quit_workers = switch (app.quit_workers) {
+    next.settings.subagents_max = app.subagents_max;
+    next.settings.subagents_max_session = app.subagents_max_session;
+    next.settings.subagents_extra = app.subagents_extra;
+    next.settings.subagent_quota_confirm = app.subagent_quota_confirm;
+    next.settings.subagents_cleanup_s = app.subagents_cleanup_s;
+    next.settings.quit_subagents = switch (app.quit_subagents) {
         .ask => .ask,
         .stop => .stop,
         .keep => .keep,
@@ -488,15 +488,18 @@ pub fn capture(
             try sessions.append(arena, .{ .bytes = session });
         }
         const live = i == 0 and app.current() != null and !app.order_pending;
-        const count = if (live) app.worker_tab_count() else view.order.items.len;
+        const count = if (live) app.subagent_tab_count() else view.order.items.len;
         if (count == 0) continue;
         const tabs = try arena.alloc(saved.Tab, count);
         for (tabs, 0..) |*tab, j| {
-            const id = if (live) app.worker_tab_id(@intCast(j)) else view.order.items[j].id.text();
+            const id = if (live)
+                app.subagent_tab_id(@intCast(j))
+            else
+                view.order.items[j].id.text();
             tab.* = .{
-                .id = .{ .worker = .{ .bytes = try arena.dupe(u8, id) } },
+                .id = .{ .subagent = .{ .bytes = try arena.dupe(u8, id) } },
                 .pinned = if (live)
-                    app.worker_tab_pinned(@intCast(j))
+                    app.subagent_tab_pinned(@intCast(j))
                 else
                     view.order.items[j].pinned,
             };
@@ -578,7 +581,7 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
                 if (tab.id == selected) entry.terminal = @backingInt(selected);
             };
         }
-        const view = if (app.active_worker_tab() == null) &app.view else &app.worker_view;
+        const view = if (app.active_subagent_tab() == null) &app.view else &app.subagent_view;
         entry.away = if (live) view.away else parked[i].choices.away;
         entry.top = if (live) view.last_first else parked[i].choices.last_first;
         entry.rows_seen = if (live) view.rows_seen else parked[i].choices.rows_seen;
@@ -850,7 +853,7 @@ test "GUI spacing: save and restore all Appearance sizes" {
         .tool_row = 3,
         .notice = 11,
         .queue = 20,
-        .worker_row = 18,
+        .subagent_row = 18,
     };
     app.spacing = spacing;
     app.code_font = 16;
@@ -907,7 +910,7 @@ test "GUI state: pinned sessions survive a reopen" {
     try std.testing.expectEqualStrings("/s/ção 😀.jsonl", pins[1]);
 }
 
-test "GUI state: MRU, pinned worker order and drafts survive switches and reopen" {
+test "GUI state: MRU, pinned subagent order and drafts survive switches and reopen" {
     const gpa = std.testing.allocator;
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
@@ -917,11 +920,11 @@ test "GUI state: MRU, pinned worker order and drafts survive switches and reopen
         var app: App = .init(gpa);
         defer app.deinit();
         try app.set_current("s_a");
-        try app.workers.update(.{ .session = "w_b", .state = "running" });
-        try app.workers.update(.{ .session = "w_a", .state = "done" });
-        app.open_worker(1);
-        app.toggle_worker_tab_pin(0);
-        app.open_worker(0);
+        try app.subagents.update(.{ .session = "w_b", .state = "running" });
+        try app.subagents.update(.{ .session = "w_a", .state = "done" });
+        app.open_subagent(1);
+        app.toggle_subagent_tab_pin(0);
+        app.open_subagent(0);
         app.composer.set_text("draft a");
         app.composer.caret = 3;
         try app.set_current("s_b");
@@ -938,23 +941,23 @@ test "GUI state: MRU, pinned worker order and drafts survive switches and reopen
     try app.set_current("s_a");
     try std.testing.expectEqualStrings("draft a", app.composer.text());
     try std.testing.expectEqual(3, app.composer.caret_to.?);
-    try app.workers.update(.{ .session = "w_b", .state = "running" });
-    try app.workers.update(.{ .session = "w_a", .state = "done" });
-    app.restore_worker_order();
-    try std.testing.expectEqual(2, app.worker_tab_count());
-    try std.testing.expectEqualStrings("w_a", app.worker_tab_id(0));
-    try std.testing.expect(app.worker_tab_pinned(0));
-    try std.testing.expectEqualStrings("w_b", app.worker_tab_id(1));
-    try std.testing.expect(!app.worker_tab_pinned(1));
-    app.close_worker_tab(0);
+    try app.subagents.update(.{ .session = "w_b", .state = "running" });
+    try app.subagents.update(.{ .session = "w_a", .state = "done" });
+    app.restore_subagent_order();
+    try std.testing.expectEqual(2, app.subagent_tab_count());
+    try std.testing.expectEqualStrings("w_a", app.subagent_tab_id(0));
+    try std.testing.expect(app.subagent_tab_pinned(0));
+    try std.testing.expectEqualStrings("w_b", app.subagent_tab_id(1));
+    try std.testing.expect(!app.subagent_tab_pinned(1));
+    app.close_subagent_tab(0);
     try app.set_current("s_b");
     try std.testing.expectEqualStrings("draft b", app.composer.text());
-    try std.testing.expectEqual(0, app.worker_tab_count());
+    try std.testing.expectEqual(0, app.subagent_tab_count());
     try app.set_current("s_a");
-    try app.workers.update(.{ .session = "w_b", .state = "done" });
-    app.restore_worker_order();
-    try std.testing.expectEqual(1, app.worker_tab_count());
-    try std.testing.expectEqualStrings("w_b", app.worker_tab_id(0));
+    try app.subagents.update(.{ .session = "w_b", .state = "done" });
+    app.restore_subagent_order();
+    try std.testing.expectEqual(1, app.subagent_tab_count());
+    try std.testing.expectEqualStrings("w_b", app.subagent_tab_id(0));
 }
 
 // reference: src/gui/app_settings.odin:41, :397, :436, :467, :529, :574, :602, :625, :651
@@ -978,7 +981,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.images_folded = true;
         app.client_settings.wrap_lines = true;
         app.client_settings.tabs_wheel_reverse = true;
-        app.client_settings.worker_bar_bottom = true;
+        app.client_settings.subagent_bar_bottom = true;
         app.client_settings.send = .cmd_enter;
         app.client_settings.word_edit_mode = .default;
         app.client_settings.triggers[0].symbol = '#';
@@ -1032,7 +1035,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expect(app.client_settings.images_folded);
     try std.testing.expect(app.client_settings.wrap_lines);
     try std.testing.expect(app.client_settings.tabs_wheel_reverse);
-    try std.testing.expect(app.client_settings.worker_bar_bottom);
+    try std.testing.expect(app.client_settings.subagent_bar_bottom);
     try std.testing.expectEqual(screens.state.SendKey.cmd_enter, app.client_settings.send);
     try std.testing.expectEqual(
         screens.state.WordEditMode.default,

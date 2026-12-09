@@ -85,7 +85,7 @@ fn infer_kind(tag_name: []const u8, body: []const u8, path: []const u8) mention.
     if (tag_name.len > 0) {
         if (std.meta.stringToEnum(mention.ChipKind, tag_name)) |k| switch (k) {
             .quote, .diff, .file, .paste, .text => return k,
-            .image, .worker, .symbol => {},
+            .image, .subagent, .symbol => {},
         };
     }
     if (std.mem.startsWith(u8, body, ">")) return .quote;

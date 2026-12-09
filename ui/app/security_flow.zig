@@ -1,5 +1,5 @@
 //! Security mode switching, side-session mode lowering, start model selection, slow-start
-//! warning timer, silent command settlement, pre-prompt start sync, and worker folder tracking.
+//! warning timer, silent command settlement, pre-prompt start sync, and subagent folder tracking.
 //! reference: src/gui/app_security.odin:19-306
 const std = @import("std");
 const state_file = @import("state.zig");
@@ -13,9 +13,9 @@ pub const ANTIGRAVITY_BACKEND = "antigravity";
 pub const SILENT_PREFIX = "ymir:";
 pub const MODE_ID = SILENT_PREFIX ++ "mode:";
 pub const SANDBOX_ID = SILENT_PREFIX ++ "sandbox:";
-pub const WORKERS_ID = SILENT_PREFIX ++ "workers";
+pub const SUBAGENTS_ID = SILENT_PREFIX ++ "subagents";
 pub const YMIR_START_MS: u64 = 20_000;
-pub const WORKERS_SEEN_MAX: u32 = 64;
+pub const SUBAGENTS_SEEN_MAX: u32 = 64;
 pub const PATH_BYTES_MAX: u32 = 512;
 
 // reference: src/i18n/i18n.odin
@@ -266,7 +266,7 @@ pub fn silent_response(
 ) SilentOutcome {
     if (!std.mem.startsWith(u8, resp.id, SILENT_PREFIX)) return .{};
     var out: SilentOutcome = .{ .handled = true };
-    if (std.mem.eql(u8, resp.id, WORKERS_ID) and !resp.ok) return out;
+    if (std.mem.eql(u8, resp.id, SUBAGENTS_ID) and !resp.ok) return out;
     if (std.mem.startsWith(u8, resp.id, MODE_ID)) {
         const suffix = resp.id[MODE_ID.len..];
         if (state_file.mode_parse(suffix)) |mode| {
@@ -294,12 +294,17 @@ pub const StartSync = struct {
     last_hash: u64 = 0,
     synced: bool = false,
 
-    pub fn needs_sync(sync: *StartSync, mode: SecurityMode, prewalk: bool, workers_max: i32) bool {
+    pub fn needs_sync(
+        sync: *StartSync,
+        mode: SecurityMode,
+        prewalk: bool,
+        subagents_max: i32,
+    ) bool {
         var h: std.hash.Wyhash = .init(0);
         const m: u8 = @backingInt(mode);
         const p: u8 = @intFromBool(prewalk);
         h.update(&.{ m, p });
-        h.update(std.mem.asBytes(&workers_max));
+        h.update(std.mem.asBytes(&subagents_max));
         const next = h.final();
         if (sync.synced and sync.last_hash == next) return false;
         sync.last_hash = next;
@@ -308,11 +313,11 @@ pub const StartSync = struct {
     }
 };
 
-/// Bounded deduplicated list of seen host project worker directories.
-/// reference: src/gui/app_security.odin:208 (link_workers)
+/// Bounded deduplicated list of seen host project subagent directories.
+/// reference: src/gui/app_security.odin:208 (link_subagents)
 pub const SubagentDirs = struct {
-    entries: [WORKERS_SEEN_MAX][PATH_BYTES_MAX]u8 = undefined,
-    lens: [WORKERS_SEEN_MAX]u16 = @splat(0),
+    entries: [SUBAGENTS_SEEN_MAX][PATH_BYTES_MAX]u8 = undefined,
+    lens: [SUBAGENTS_SEEN_MAX]u16 = @splat(0),
     count: u32 = 0,
 
     pub fn remember(dirs: *SubagentDirs, path: []const u8) bool {
@@ -320,7 +325,7 @@ pub const SubagentDirs = struct {
         for (0..dirs.count) |i| {
             if (std.mem.eql(u8, dirs.entries[i][0..dirs.lens[i]], path)) return false;
         }
-        if (dirs.count >= WORKERS_SEEN_MAX) return false;
+        if (dirs.count >= SUBAGENTS_SEEN_MAX) return false;
         @memcpy(dirs.entries[dirs.count][0..path.len], path);
         dirs.lens[dirs.count] = @intCast(path.len);
         dirs.count += 1;
@@ -415,18 +420,18 @@ test "security flow: mode_set, mode_keep, btw_mode_lower, and silent_response" {
 }
 
 // reference: src/gui/app_security.odin:199
-test "security flow: link_sync_start deduplicates and link_workers tracks unique dirs" {
+test "security flow: link_sync_start deduplicates and link_subagents tracks unique dirs" {
     var sync: StartSync = .{};
     try testing.expect(sync.needs_sync(.auto, false, 4));
     try testing.expect(!sync.needs_sync(.auto, false, 4));
     try testing.expect(sync.needs_sync(.ask, false, 4));
 
     var dirs: SubagentDirs = .{};
-    try testing.expect(dirs.remember("/p/.ymir/workers"));
-    try testing.expect(!dirs.remember("/p/.ymir/workers"));
-    try testing.expect(dirs.remember("/q/.ymir/workers"));
+    try testing.expect(dirs.remember("/p/.ymir/subagents"));
+    try testing.expect(!dirs.remember("/p/.ymir/subagents"));
+    try testing.expect(dirs.remember("/q/.ymir/subagents"));
     try testing.expectEqual(@as(u32, 2), dirs.count);
-    try testing.expectEqualStrings("/p/.ymir/workers", dirs.at(0));
+    try testing.expectEqualStrings("/p/.ymir/subagents", dirs.at(0));
 }
 
 test "security flow: start params always launch ymir and external backend check works" {

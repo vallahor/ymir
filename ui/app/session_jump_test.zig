@@ -115,14 +115,14 @@ fn reopen(case: Case) !void {
             try testing.expect(!app.palette.shown);
             // The cursor is not the open session. Step from the open session.
             app.selected = target;
-            // A read-only worker owns the center, but it does not supply the session order.
-            try app.workers.update(.{ .session = "worker", .state = "running" });
-            app.open_worker(0);
-            // The link takes the worker read before the next key; this test has no such worker.
-            try testing.expectEqual(.worker_read, app.take_intent());
+            // A read-only subagent owns the center, but it does not supply the session order.
+            try app.subagents.update(.{ .session = "subagent", .state = "running" });
+            app.open_subagent(0);
+            // The link takes the subagent read before the next key; this test has no such subagent.
+            try testing.expectEqual(.subagent_read, app.take_intent());
             app.focus = .timeline;
             _ = try t.settle(ctx, &app);
-            try testing.expect(ctx.find_tag("worker_bar_back") != null);
+            try testing.expect(ctx.find_tag("subagent_bar_back") != null);
         },
         .next => {},
         .numbered => {
@@ -151,7 +151,7 @@ fn reopen(case: Case) !void {
     const row = t.recorded()[0..row_end];
     const start = std.mem.findScalarLast(u8, row, '\n') orelse 0;
     try testing.expect(std.mem.find(u8, row[start..], " color=selection ") != null);
-    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(null, app.active_subagent_tab());
     try testing.expect(std.mem.find(u8, t.recorded(), REPLY) != null);
     try expect_regions(ctx);
 }
@@ -205,7 +205,7 @@ test "session jump: exact chords and row order with no open row" {
 }
 
 // reference: src/gui/app_input.odin:240 (Control+Tab, Control+Shift+Tab) and
-// src/gui/app_tabs.odin:442 (center_tab_step: Main, then the workers as shown, wrapping).
+// src/gui/app_tabs.odin:442 (center_tab_step: Main, then the subagents as shown, wrapping).
 test "keys: Control Tab steps the center tabs, Control Shift Tab steps back, both wrap" {
     const gpa = testing.allocator;
     const metrics_cases = [_]ymui.Metrics{
@@ -226,23 +226,23 @@ test "keys: Control Tab steps the center tabs, Control Shift Tab steps back, bot
         defer t.deinit();
         try app.set_current("s_1");
         for ([_][]const u8{ "alpha", "bravo" }, 0..) |label, i| {
-            try app.workers.update(.{ .session = label, .state = "running" });
-            app.open_worker(@intCast(i));
-            app.toggle_worker_tab_pin(@intCast(i));
+            try app.subagents.update(.{ .session = label, .state = "running" });
+            app.open_subagent(@intCast(i));
+            app.toggle_subagent_tab_pin(@intCast(i));
         }
-        app.activate_worker_tab(null);
+        app.activate_subagent_tab(null);
         _ = try t.settle(ctx, &app);
         try send(&t, ctx, &app, next_tab);
-        try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+        try testing.expectEqual(@as(?u32, 0), app.active_subagent_tab());
         try send(&t, ctx, &app, next_tab);
-        try testing.expectEqual(@as(?u32, 1), app.active_worker_tab());
+        try testing.expectEqual(@as(?u32, 1), app.active_subagent_tab());
         try send(&t, ctx, &app, next_tab);
-        try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+        try testing.expectEqual(@as(?u32, null), app.active_subagent_tab());
         try send(&t, ctx, &app, previous_tab);
-        try testing.expectEqual(@as(?u32, 1), app.active_worker_tab());
+        try testing.expectEqual(@as(?u32, 1), app.active_subagent_tab());
         try send(&t, ctx, &app, previous_tab);
-        try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+        try testing.expectEqual(@as(?u32, 0), app.active_subagent_tab());
         try send(&t, ctx, &app, previous_tab);
-        try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+        try testing.expectEqual(@as(?u32, null), app.active_subagent_tab());
     }
 }

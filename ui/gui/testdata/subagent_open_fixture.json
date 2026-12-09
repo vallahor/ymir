@@ -5,10 +5,10 @@
   "current": "root",
   "focus": "timeline",
   "snapshot": {"snapshot_seq": 1, "session": {"id": "root", "status": "running", "last_seq": 1},
-    "items": [{"id": "u_1", "kind": "user_message", "status": "completed", "data": {"text": "Split the parser in two workers."}}],
-    "workers": [{"session": "w_a", "state": "running", "plan": 3, "step": 1}]},
-  "worker_open": "w_a",
-  "worker_snapshot": {"snapshot_seq": 2, "session": {"id": "w_a", "status": "running", "last_seq": 2},
+    "items": [{"id": "u_1", "kind": "user_message", "status": "completed", "data": {"text": "Split the parser in two subagents."}}],
+    "subagents": [{"session": "w_a", "state": "running", "plan": 3, "step": 1}]},
+  "subagent_open": "w_a",
+  "subagent_snapshot": {"snapshot_seq": 2, "session": {"id": "w_a", "status": "running", "last_seq": 2},
     "items": [{"id": "wu_1", "kind": "user_message", "status": "completed", "data": {"text": "Move the tokenizer to its own file."}},
       {"id": "wa_1", "kind": "agent_message", "status": "completed", "data": {"text": "I moved `tokenize` to `src/tokenizer.zig` and kept the old name as an alias."}}]}
 }

@@ -476,8 +476,8 @@ pub fn tool_src(buf: []u8, row: RowView, paths: *const PathCache) ?[]const u8 {
     return std.mem.print(buf, "tool:{s}", .{row.id}) catch null;
 }
 
-pub fn scope_of(item: u32, is_worker: bool) u64 {
-    return (@as(u64, @intFromBool(is_worker)) << 32) | item;
+pub fn scope_of(item: u32, is_subagent: bool) u64 {
+    return (@as(u64, @intFromBool(is_subagent)) << 32) | item;
 }
 
 pub fn scope_item(scope: u64) u32 {

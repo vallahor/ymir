@@ -64,10 +64,10 @@ pub fn draw(
         });
         spacing.set(gap, value);
     }
-    try number_row(ctx, @src(), .none, "Sidebar subagent rows", "px", &spacing.worker_row, .{
-        .default = Spacing.DEFAULT.worker_row,
-        .min = Spacing.WORKER_ROW_MIN,
-        .max = Spacing.WORKER_ROW_MAX,
+    try number_row(ctx, @src(), .none, "Sidebar subagent rows", "px", &spacing.subagent_row, .{
+        .default = Spacing.DEFAULT.subagent_row,
+        .min = Spacing.SUBAGENT_ROW_MIN,
+        .max = Spacing.SUBAGENT_ROW_MAX,
     });
 }
 

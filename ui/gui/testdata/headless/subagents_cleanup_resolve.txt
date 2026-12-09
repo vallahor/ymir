@@ -1,7 +1,7 @@
-# A worker whose cleanup waits for a person (src/worker_host/cleanup_resolve.odin): its row is amber "awaiting cleanup";
+# A subagent whose cleanup waits for a person (src/subagent_host/cleanup_resolve.odin): its row is amber "awaiting cleanup";
 # the hover card fits one physical cleanup line; the cleanup panel retains the full multiline reason;
 # Keep files ends it (the row goes) and leaves every file. The project header's menu cleans up the rest. Fixture
-# workers_cleanup_resolve.sh.
+# subagents_cleanup_resolve.sh.
 # These interaction checks use logical coordinates and do not inspect Retina pixels.
 density 1
 size 1400 900
@@ -21,7 +21,7 @@ expect-not "and a second line of why"
 dump "Its cleanup waits for you:"
 click "3 need you"
 wait "Keep files"
-expect "worker: Tune the parser"
+expect "subagent: Tune the parser"
 move "3 need you"
 expect-not "Description:"
 expect-not "Click to keep, retry or discard its files"
@@ -39,7 +39,7 @@ wait-gone "Keep files"
 # Discard: a confirmation lists what goes (its worktree and branch); Cancel and Esc go back, the row stays
 click "3 need you"
 wait "Keep files"
-expect "worker: Drop the cache"
+expect "subagent: Drop the cache"
 click "Discard changes…" #1
 wait "Discard its changes?"
 wait-gone "Reading what it would remove…"
@@ -81,7 +81,7 @@ wait "2 need you" 8000
 click "2 need you"
 wait "Keep files"
 expect-not "Drop the cache"
-expect "worker: Tune the parser"
+expect "subagent: Tune the parser"
 click "Keep files" #2
 wait-gone "Keep files" 8000
 wait "1 need you" 8000

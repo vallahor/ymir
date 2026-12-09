@@ -1,11 +1,11 @@
-//! Live spend alerts for the workers of the open session: a running worker that costs far
+//! Live spend alerts for the subagents of the open session: a running subagent that costs far
 //! more than the others gets one toast.
 //! reference: src/gui/app_spend_watch.odin (spend_watch_scan) and src/spend/spend.odin:229-243
 const std = @import("std");
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const toasts_file = @import("toasts.zig");
 
-/// A worker costing over this many times the median of the current ones...
+/// A subagent costing over this many times the median of the current ones...
 pub const OUTLIER_X = 3;
 /// ...when there are at least this many.
 pub const OUTLIER_MIN = 3;
@@ -13,8 +13,8 @@ pub const OUTLIER_MIN = 3;
 pub const OUTLIER_TEXT = "{s} has cost {s}, over 3× the median of the current subagents ({s})";
 /// reference: src/gui/app_spend_watch.odin:13 (SPEND_TOAST_MS)
 pub const TOAST_MS = 30_000;
-const COSTS_MAX = worker_tabs.WORKERS_MAX;
-const FIRED_MAX = 2 * worker_tabs.WORKERS_MAX;
+const COSTS_MAX = subagent_tabs.SUBAGENTS_MAX;
+const FIRED_MAX = 2 * subagent_tabs.SUBAGENTS_MAX;
 const TEXT_BYTES_MAX = 256;
 
 pub const Outliers = struct {
@@ -49,27 +49,27 @@ pub fn outliers(costs: []const f64) Outliers {
     return found;
 }
 
-/// reference: src/agent/worker_stats.odin:257 (cost_text)
+/// reference: src/agent/subagent_stats.odin:257 (cost_text)
 fn cost_text(buffer: []u8, cost: f64) []const u8 {
     if (cost < 0.005) return "<$0.01";
     return std.mem.print(buffer, "${d:.2}", .{cost}) catch unreachable;
 }
 
-/// The worker's name, else its id (reference: src/gui/app_spend_watch.odin:75-77).
-fn worker_label(tabs: *const worker_tabs.Tabs, index: u32) []const u8 {
+/// The subagent's name, else its id (reference: src/gui/app_spend_watch.odin:75-77).
+fn subagent_label(tabs: *const subagent_tabs.Tabs, index: u32) []const u8 {
     const identity = &tabs.identities[index];
     if (identity.name_len) |len| if (len > 0) return identity.name[0..len];
     return tabs.session_id(index);
 }
 
 pub const SpendWatch = struct {
-    /// The workers that alerted: one alert per run.
-    fired: [FIRED_MAX]worker_tabs.RunId = undefined,
+    /// The subagents that alerted: one alert per run.
+    fired: [FIRED_MAX]subagent_tabs.RunId = undefined,
     fired_len: u16 = 0,
 
     pub fn scan(
         watch: *SpendWatch,
-        tabs: *const worker_tabs.Tabs,
+        tabs: *const subagent_tabs.Tabs,
         toasts: *toasts_file.Toasts,
         now_ms: u64,
     ) void {
@@ -94,7 +94,7 @@ pub const SpendWatch = struct {
             var median_buffer: [32]u8 = undefined;
             var text_buffer: [TEXT_BYTES_MAX]u8 = undefined;
             const text = std.mem.print(&text_buffer, OUTLIER_TEXT, .{
-                worker_label(tabs, index),
+                subagent_label(tabs, index),
                 cost_text(&cost_buffer, costs[k]),
                 cost_text(&median_buffer, found.median),
             }) catch continue;
@@ -111,7 +111,7 @@ pub const SpendWatch = struct {
             @memmove(watch.fired[0 .. FIRED_MAX - 1], watch.fired[1..]);
             watch.fired_len -= 1;
         }
-        watch.fired[watch.fired_len] = worker_tabs.RunId.from(id) catch return true;
+        watch.fired[watch.fired_len] = subagent_tabs.RunId.from(id) catch return true;
         watch.fired_len += 1;
         return false;
     }
@@ -129,10 +129,10 @@ test "spend watch: outliers" {
     try std.testing.expectEqual(0, outliers(&.{ 0, 0, 0, 5 }).count);
 }
 
-// reference: src/gui/app_spend_watch.odin:64-71 (a running worker over 3× the median: one
-// toast per run with its name, its cost and the median, src/agent/worker_stats.odin:257)
-test "spend watch: a costly running worker alerts once" {
-    var tabs: worker_tabs.Tabs = .{};
+// reference: src/gui/app_spend_watch.odin:64-71 (a running subagent over 3× the median: one
+// toast per run with its name, its cost and the median, src/agent/subagent_stats.odin:257)
+test "spend watch: a costly running subagent alerts once" {
+    var tabs: subagent_tabs.Tabs = .{};
     const costs = [_]f64{ 1, 2, 1.5, 9 };
     const ids = [_][]const u8{ "w_a", "w_b", "w_c", "w_d" };
     for (ids, costs) |id, cost| {

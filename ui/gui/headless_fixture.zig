@@ -24,33 +24,33 @@ pub const Error = error{ OutOfMemory, BadMessage, Reply, UnknownMessage, NoSessi
 /// One root session's `subagents/list` reply (`wire.SubagentsListResult` keyed by session).
 pub const SessionSubagents = struct {
     session: []const u8,
-    workers: []const wire.SubagentInfo = &.{},
+    subagents: []const wire.SubagentInfo = &.{},
 };
 
-/// One worker session's `session/read` and `subscribe` replay data.
+/// One subagent session's `session/read` and `subscribe` replay data.
 pub const SubagentSession = struct {
     session: []const u8,
     title: []const u8 = "",
     settings: []const wire.SettingValue = &.{},
-    /// Wire JSON-RPC event lines for the worker's timeline (`decode_line` format).
+    /// Wire JSON-RPC event lines for the subagent's timeline (`decode_line` format).
     lines: []const []const u8 = &.{},
     /// When true, `subscribe` fails with `not_found` so the tab shows its missing state.
     missing: bool = false,
 };
 
-/// One worker's `vcs/diff` reply (`wire.VcsDiffResult` keyed by worker session id).
+/// One subagent's `vcs/diff` reply (`wire.VcsDiffResult` keyed by subagent session id).
 pub const SubagentDiffReply = struct {
-    worker: []const u8,
+    subagent: []const u8,
     result: wire.VcsDiffResult,
 };
 
-/// Sibling `host.json` beside `--fixture FILE`: scripted replies for worker and planner host
+/// Sibling `host.json` beside `--fixture FILE`: scripted replies for subagent and planner host
 /// queries, using the wire structs from `server/src/wire/protocol.zig` / `ui/client/wire.zig`.
 pub const HostState = struct {
-    workers_list: []const SessionSubagents = &.{},
+    subagents_list: []const SessionSubagents = &.{},
     plan_read: wire.PlanReadResult = .{},
-    worker_sessions: []const SubagentSession = &.{},
-    worker_diffs: []const SubagentDiffReply = &.{},
+    subagent_sessions: []const SubagentSession = &.{},
+    subagent_diffs: []const SubagentDiffReply = &.{},
     cleanup_plan: []const wire.XSubagentCleanupPlanItem = &.{},
     /// When set, `subagents/set_model` refuses with this error text instead of applying.
     set_model_error: []const u8 = "",
@@ -137,17 +137,17 @@ test "headless fixture: a reply, an unknown message and a line of no session are
 
 // no reference test: host.json is the Zig scripted host's own input;
 //   git grep -i host.json a0301b53d -- src finds no fixture of it.
-test "headless fixture: host.json decodes workers, plans, sessions, diffs, cleanup" {
+test "headless fixture: host.json decodes subagents, plans, sessions, diffs, cleanup" {
     const raw =
         \\{
-        \\  "workers_list": [{
+        \\  "subagents_list": [{
         \\    "session": "main",
-        \\    "workers": [{
+        \\    "subagents": [{
         \\      "session": "yw_1",
         \\      "state": "running",
         \\      "name": "lexer",
-        \\      "agent": "worker",
-        \\      "role": "worker",
+        \\      "agent": "subagent",
+        \\      "role": "subagent",
         \\      "plan": 1,
         \\      "step": 2,
         \\      "diff_add": 4,
@@ -164,19 +164,19 @@ test "headless fixture: host.json decodes workers, plans, sessions, diffs, clean
         \\      "title": "Port the parser",
         \\      "state": "open",
         \\      "steps": [
-        \\        {"step": 1, "title": "Read", "state": "done", "worker": "main"},
-        \\        {"step": 2, "title": "Write", "state": "active", "worker": "yw_1"}
+        \\        {"step": 1, "title": "Read", "state": "done", "subagent": "main"},
+        \\        {"step": 2, "title": "Write", "state": "active", "subagent": "yw_1"}
         \\      ]
         \\    }]
         \\  },
-        \\  "worker_sessions": [{
+        \\  "subagent_sessions": [{
         \\    "session": "yw_1",
         \\    "title": "lexer",
         \\    "settings": [{"key": "x-ymir/state", "value": {"display_title": "Write the lexer"}}],
         \\    "lines": ["{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{}}"]
         \\  }],
-        \\  "worker_diffs": [{
-        \\    "worker": "yw_1",
+        \\  "subagent_diffs": [{
+        \\    "subagent": "yw_1",
         \\    "result": {"diff": "", "worktree": "/tmp/wt", "base": "main", "shared": false}
         \\  }],
         \\  "cleanup_plan": [{"run_id": "yw_1", "path": "/tmp/wt", "branch": "b1"}]
@@ -185,15 +185,15 @@ test "headless fixture: host.json decodes workers, plans, sessions, diffs, clean
     var parsed = try parse_host_state(std.testing.allocator, raw);
     defer parsed.deinit();
     const state = parsed.value;
-    try std.testing.expectEqual(@as(usize, 1), state.workers_list.len);
-    try std.testing.expectEqualStrings("main", state.workers_list[0].session);
-    try std.testing.expectEqualStrings("yw_1", state.workers_list[0].workers[0].session);
-    try std.testing.expectEqual(@as(i64, 4), state.workers_list[0].workers[0].diff_add);
+    try std.testing.expectEqual(@as(usize, 1), state.subagents_list.len);
+    try std.testing.expectEqualStrings("main", state.subagents_list[0].session);
+    try std.testing.expectEqualStrings("yw_1", state.subagents_list[0].subagents[0].session);
+    try std.testing.expectEqual(@as(i64, 4), state.subagents_list[0].subagents[0].diff_add);
     try std.testing.expectEqual(@as(usize, 1), state.plan_read.plans.len);
     try std.testing.expectEqual(@as(usize, 2), state.plan_read.plans[0].steps.len);
-    try std.testing.expectEqual(@as(usize, 1), state.worker_sessions.len);
-    try std.testing.expectEqual(@as(usize, 1), state.worker_diffs.len);
-    try std.testing.expectEqualStrings("main", state.worker_diffs[0].result.base.?);
+    try std.testing.expectEqual(@as(usize, 1), state.subagent_sessions.len);
+    try std.testing.expectEqual(@as(usize, 1), state.subagent_diffs.len);
+    try std.testing.expectEqualStrings("main", state.subagent_diffs[0].result.base.?);
     try std.testing.expectEqual(@as(usize, 1), state.cleanup_plan.len);
     try std.testing.expectEqualStrings("b1", state.cleanup_plan[0].branch);
 }

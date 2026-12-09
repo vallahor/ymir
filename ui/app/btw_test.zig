@@ -245,44 +245,44 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     try testing.expect(ctx.find_tag("btw_tab") != null);
     try testing.expect(app.is_current(0));
 
-    // Ctrl+Tab walks Main -> /btw -> worker -> Main, and Ctrl+Shift+Tab walks backward.
-    try app.update_worker(.{ .session = "w_tab", .state = "running" });
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
-    app.activate_worker_tab(null);
+    // Ctrl+Tab walks Main -> /btw -> subagent -> Main, and Ctrl+Shift+Tab walks backward.
+    try app.update_subagent(.{ .session = "w_tab", .state = "running" });
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try t.press_key(.tab, .{ .ctrl = true });
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     try testing.expectEqualStrings(unused_side, app.current().?);
-    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(null, app.active_subagent_tab());
     _ = try t.settle(ctx, &app);
     try t.press_key(.tab, .{ .ctrl = true });
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
-    try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+    try testing.expectEqual(@as(?u32, 0), app.active_subagent_tab());
     _ = try t.settle(ctx, &app);
     try t.press_key(.tab, .{ .ctrl = true });
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
-    try testing.expectEqual(null, app.active_worker_tab());
-    // Re-add the synthetic worker (not on the host) after open(parent) refreshed subagents/list.
-    try app.update_worker(.{ .session = "w_tab", .state = "running" });
-    app.open_worker(0);
-    app.toggle_worker_tab_pin(0);
-    app.activate_worker_tab(null);
+    try testing.expectEqual(null, app.active_subagent_tab());
+    // Re-add the synthetic subagent (not on the host) after open(parent) refreshed subagents/list.
+    try app.update_subagent(.{ .session = "w_tab", .state = "running" });
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.activate_subagent_tab(null);
     _ = try t.settle(ctx, &app);
     try t.press_key(.tab, .{ .ctrl = true, .shift = true });
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
-    try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+    try testing.expectEqual(@as(?u32, 0), app.active_subagent_tab());
     _ = try t.settle(ctx, &app);
     try t.press_key(.tab, .{ .ctrl = true, .shift = true });
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     try testing.expectEqualStrings(unused_side, app.current().?);
-    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(null, app.active_subagent_tab());
 
     // Closing an unused /btw tab returns to Main, hides the tab, and deletes the unused copy.
     _ = try t.settle(ctx, &app);

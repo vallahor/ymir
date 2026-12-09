@@ -1,6 +1,6 @@
-//! Settings > Subagents: profiles that map each role (the main agent and the workers it
+//! Settings > Subagents: profiles that map each role (the main agent and the subagents it
 //! delegates to) to a model, and a fallback used while the model's account is near its usage
-//! limit. Kept in its own file (workers.json next to state.json) and loaded whole into an arena:
+//! limit. Kept in its own file (subagents.json next to state.json) and loaded whole into an arena:
 //! edits copy into it, and a save writes it all again.
 
 const std = @import("std");
@@ -8,13 +8,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 
-pub const FILE = "workers.json";
+pub const FILE = "subagents.json";
 /// A larger file is not read: the defaults come instead.
 pub const MAX_BYTES = 1024 * 1024;
 /// Profiles past this count in a file are dropped.
 pub const PROFILES_MAX = 64;
 
-pub const Role = enum(u8) { main, worker, scout, researcher, reviewer, planner, oracle };
+pub const Role = enum(u8) { main, subagent, scout, researcher, reviewer, planner, oracle };
 
 pub const Route = struct {
     /// "provider/id"; "": the agent's own choice.
@@ -59,7 +59,7 @@ pub const Subagents = struct {
     session: Names = .empty,
     /// Never switch to the fallbacks without the user.
     manual: bool = false,
-    /// The workers' thinking value ("": inherit the project's or General's).
+    /// The subagents' thinking value ("": inherit the project's or General's).
     thinking: []const u8 = "",
     /// The file under the dir given to load; "": not saved.
     path: []const u8 = "",
@@ -68,9 +68,9 @@ pub const Subagents = struct {
         return .{ .arena = .init(gpa) };
     }
 
-    pub fn deinit(workers: *Subagents) void {
-        workers.arena.deinit();
-        workers.* = undefined;
+    pub fn deinit(subagents: *Subagents) void {
+        subagents.arena.deinit();
+        subagents.* = undefined;
     }
 };
 
@@ -89,8 +89,8 @@ const SubagentsFile = struct {
 };
 
 /// Reads path under dir; a missing, unreadable or bad file gives the default profiles.
-pub fn load(workers: *Subagents, io: std.Io, dir: Dir, path: []const u8) Allocator.Error!void {
-    var scratch: std.heap.ArenaAllocator = .init(workers.arena.child_allocator);
+pub fn load(subagents: *Subagents, io: std.Io, dir: Dir, path: []const u8) Allocator.Error!void {
+    var scratch: std.heap.ArenaAllocator = .init(subagents.arena.child_allocator);
     defer scratch.deinit();
     const data = dir.readFileAlloc(
         io,
@@ -101,16 +101,16 @@ pub fn load(workers: *Subagents, io: std.Io, dir: Dir, path: []const u8) Allocat
         error.OutOfMemory => return error.OutOfMemory,
         else => "",
     };
-    try parse(workers, data);
-    workers.path = try workers.arena.allocator().dupe(u8, path);
+    try parse(subagents, data);
+    subagents.path = try subagents.arena.allocator().dupe(u8, path);
 }
 
-/// The profiles of data, the text of workers.json (the default profiles when it is empty or not
-/// a workers file). The path becomes "".
-pub fn parse(workers: *Subagents, data: []const u8) Allocator.Error!void {
-    _ = workers.arena.reset(.retain_capacity);
-    workers.* = .{ .arena = workers.arena };
-    const arena = workers.arena.allocator();
+/// The profiles of data, the text of subagents.json (the default profiles when it is empty or not
+/// a subagents file). The path becomes "".
+pub fn parse(subagents: *Subagents, data: []const u8) Allocator.Error!void {
+    _ = subagents.arena.reset(.retain_capacity);
+    subagents.* = .{ .arena = subagents.arena };
+    const arena = subagents.arena.allocator();
     const options: std.json.ParseOptions = .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -122,41 +122,41 @@ pub fn parse(workers: *Subagents, data: []const u8) Allocator.Error!void {
         options,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return defaults(workers),
+        else => return defaults(subagents),
     };
-    if (file.profiles.len == 0) return defaults(workers);
+    if (file.profiles.len == 0) return defaults(subagents);
     for (file.profiles) |profile_file| {
-        if (workers.profiles.items.len >= PROFILES_MAX) break;
-        if (profile_file.name.len == 0 or index_of(workers, profile_file.name) != null) continue;
+        if (subagents.profiles.items.len >= PROFILES_MAX) break;
+        if (profile_file.name.len == 0 or index_of(subagents, profile_file.name) != null) continue;
         var routes: Routes = .initFill(.{});
         for (std.enums.values(Role)) |role| {
             if (profile_file.routes.map.get(@tagName(role))) |route| routes.set(role, route);
         }
-        try workers.profiles.append(arena, .{ .name = profile_file.name, .routes = routes });
+        try subagents.profiles.append(arena, .{ .name = profile_file.name, .routes = routes });
     }
-    if (workers.profiles.items.len == 0) try defaults(workers);
-    workers.global = file.global;
-    workers.manual = file.manual;
-    workers.thinking = file.thinking;
+    if (subagents.profiles.items.len == 0) try defaults(subagents);
+    subagents.global = file.global;
+    subagents.manual = file.manual;
+    subagents.thinking = file.thinking;
     for (file.project.map.keys(), file.project.map.values()) |key, value| {
-        try workers.project.put(arena, key, value);
+        try subagents.project.put(arena, key, value);
     }
     for (file.session.map.keys(), file.session.map.values()) |key, value| {
-        try workers.session.put(arena, key, value);
+        try subagents.session.put(arena, key, value);
     }
 }
 
 /// Writes the file: a temp file, then a rename. False: not written.
-pub fn save(workers: *const Subagents, io: std.Io, dir: Dir) bool {
-    if (workers.path.len == 0) return false;
-    const gpa = workers.arena.child_allocator;
-    const data = marshal(gpa, workers) catch return false;
+pub fn save(subagents: *const Subagents, io: std.Io, dir: Dir) bool {
+    if (subagents.path.len == 0) return false;
+    const gpa = subagents.arena.child_allocator;
+    const data = marshal(gpa, subagents) catch return false;
     defer gpa.free(data);
     const permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode"))
         .fromMode(0o600)
     else
         .default_file;
-    var file = dir.createFileAtomic(io, workers.path, .{
+    var file = dir.createFileAtomic(io, subagents.path, .{
         .replace = true,
         .permissions = permissions,
     }) catch return false;
@@ -166,22 +166,22 @@ pub fn save(workers: *const Subagents, io: std.Io, dir: Dir) bool {
     return true;
 }
 
-/// The text of workers.json; the caller frees it.
-pub fn marshal(gpa: Allocator, workers: *const Subagents) Allocator.Error![]u8 {
+/// The text of subagents.json; the caller frees it.
+pub fn marshal(gpa: Allocator, subagents: *const Subagents) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    write_file(&out.writer, workers) catch |err| switch (err) {
+    write_file(&out.writer, subagents) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
 }
 
-fn write_file(writer: *std.Io.Writer, workers: *const Subagents) std.Io.Writer.Error!void {
+fn write_file(writer: *std.Io.Writer, subagents: *const Subagents) std.Io.Writer.Error!void {
     var w: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_tab } };
     try w.beginObject();
     try w.objectField("profiles");
     try w.beginArray();
-    for (workers.profiles.items) |profile| {
+    for (subagents.profiles.items) |profile| {
         try w.beginObject();
         try w.objectField("name");
         try w.write(profile.name);
@@ -198,10 +198,10 @@ fn write_file(writer: *std.Io.Writer, workers: *const Subagents) std.Io.Writer.E
     }
     try w.endArray();
     try w.objectField("global");
-    try w.write(workers.global);
+    try w.write(subagents.global);
     inline for (.{ "project", "session" }) |name| {
         try w.objectField(name);
-        const map = &@field(workers, name);
+        const map = &@field(subagents, name);
         try w.beginObject();
         for (map.keys(), map.values()) |key, value| {
             try w.objectField(key);
@@ -210,9 +210,9 @@ fn write_file(writer: *std.Io.Writer, workers: *const Subagents) std.Io.Writer.E
         try w.endObject();
     }
     try w.objectField("manual");
-    try w.write(workers.manual);
+    try w.write(subagents.manual);
     try w.objectField("thinking");
-    try w.write(workers.thinking);
+    try w.write(subagents.thinking);
     try w.endObject();
 }
 
@@ -222,7 +222,7 @@ fn route_of(model: []const u8, fallback: []const u8) Route {
 
 /// The four starting profiles: Claude writes, ChatGPT explores and reviews, and each role falls
 /// back to the other account near a limit.
-pub fn defaults(workers: *Subagents) Allocator.Error!void {
+pub fn defaults(subagents: *Subagents) Allocator.Error!void {
     const OPUS = "anthropic/claude-opus-5-5";
     const SONNET = "anthropic/claude-sonnet-5-5";
     const HAIKU = "anthropic/claude-haiku-5-5";
@@ -236,7 +236,7 @@ pub fn defaults(workers: *Subagents) Allocator.Error!void {
             .name = "Balanced",
             .routes = .init(.{
                 .main = .{}, // the agent's own default model
-                .worker = route_of(SONNET, SOL),
+                .subagent = route_of(SONNET, SOL),
                 .scout = route_of(LUNA, HAIKU),
                 .researcher = route_of(LUNA, HAIKU),
                 .reviewer = route_of(SOL, SONNET),
@@ -246,7 +246,7 @@ pub fn defaults(workers: *Subagents) Allocator.Error!void {
         },
         .{ .name = "Save Claude", .routes = .init(.{
             .main = route_of(SONNET, ""),
-            .worker = route_of(SOL, SONNET),
+            .subagent = route_of(SOL, SONNET),
             .scout = route_of(LUNA, HAIKU),
             .researcher = route_of(LUNA, HAIKU),
             .reviewer = route_of(SOL, SONNET),
@@ -255,7 +255,7 @@ pub fn defaults(workers: *Subagents) Allocator.Error!void {
         }) },
         .{ .name = "Max quality", .routes = .init(.{
             .main = route_of(OPUS, ""),
-            .worker = route_of(OPUS, SOL),
+            .subagent = route_of(OPUS, SOL),
             .scout = route_of(LUNA, HAIKU),
             .researcher = route_of(SONNET, LUNA),
             .reviewer = route_of(ASTRA, OPUS),
@@ -264,7 +264,7 @@ pub fn defaults(workers: *Subagents) Allocator.Error!void {
         }) },
         .{ .name = "Fast", .routes = .init(.{
             .main = route_of(SONNET, ""),
-            .worker = route_of(TERRA, SONNET),
+            .subagent = route_of(TERRA, SONNET),
             .scout = route_of(LUNA, HAIKU),
             .researcher = route_of(LUNA, HAIKU),
             .reviewer = route_of(SONNET, TERRA),
@@ -272,12 +272,12 @@ pub fn defaults(workers: *Subagents) Allocator.Error!void {
             .oracle = .{},
         }) },
     };
-    workers.profiles.clearRetainingCapacity();
-    try workers.profiles.appendSlice(workers.arena.allocator(), &profiles);
+    subagents.profiles.clearRetainingCapacity();
+    try subagents.profiles.appendSlice(subagents.arena.allocator(), &profiles);
 }
 
-pub fn index_of(workers: *const Subagents, name: []const u8) ?u32 {
-    for (workers.profiles.items, 0..) |profile, index| {
+pub fn index_of(subagents: *const Subagents, name: []const u8) ?u32 {
+    for (subagents.profiles.items, 0..) |profile, index| {
         if (std.mem.eql(u8, profile.name, name)) return @intCast(index);
     }
     return null;
@@ -286,43 +286,43 @@ pub fn index_of(workers: *const Subagents, name: []const u8) ?u32 {
 /// The profile in force for a session of cwd (session may be ""; own_pick: the session's own
 /// choice, not saved yet): the narrowest scope that names a profile wins. Null without profiles.
 pub fn pick(
-    workers: *const Subagents,
+    subagents: *const Subagents,
     cwd: []const u8,
     session: []const u8,
     own_pick: []const u8,
 ) ?Pick {
-    if (workers.profiles.items.len == 0) return null;
+    if (subagents.profiles.items.len == 0) return null;
     if (own_pick.len > 0) {
-        if (index_of(workers, own_pick)) |index| return .{ .index = index, .scope = .session };
+        if (index_of(subagents, own_pick)) |index| return .{ .index = index, .scope = .session };
     }
     if (session.len > 0) {
-        if (workers.session.get(session)) |name| {
-            if (index_of(workers, name)) |index| return .{ .index = index, .scope = .session };
+        if (subagents.session.get(session)) |name| {
+            if (index_of(subagents, name)) |index| return .{ .index = index, .scope = .session };
         }
     }
-    if (workers.project.get(cwd)) |name| {
-        if (index_of(workers, name)) |index| return .{ .index = index, .scope = .project };
+    if (subagents.project.get(cwd)) |name| {
+        if (index_of(subagents, name)) |index| return .{ .index = index, .scope = .project };
     }
-    if (index_of(workers, workers.global)) |index| return .{ .index = index, .scope = .global };
+    if (index_of(subagents, subagents.global)) |index| return .{ .index = index, .scope = .global };
     return .{ .index = 0, .scope = .global };
 }
 
 /// Names the profile of a scope ("": the scope follows the wider one; global "": the first
 /// profile).
 pub fn set_scope(
-    workers: *Subagents,
+    subagents: *Subagents,
     scope: Scope,
     key: []const u8,
     name: []const u8,
 ) Allocator.Error!void {
-    const arena = workers.arena.allocator();
+    const arena = subagents.arena.allocator();
     const map = switch (scope) {
         .global => {
-            workers.global = try arena.dupe(u8, name);
+            subagents.global = try arena.dupe(u8, name);
             return;
         },
-        .project => &workers.project,
-        .session => &workers.session,
+        .project => &subagents.project,
+        .session => &subagents.session,
     };
     if (name.len == 0) {
         _ = map.orderedRemove(key);
@@ -335,34 +335,34 @@ pub fn set_scope(
 }
 
 /// A copy of profile from named "<name> 2", "<name> 3" and so on; returns its index.
-pub fn profile_copy(workers: *Subagents, from: u32) Allocator.Error!u32 {
-    const arena = workers.arena.allocator();
-    var copy = workers.profiles.items[from];
+pub fn profile_copy(subagents: *Subagents, from: u32) Allocator.Error!u32 {
+    const arena = subagents.arena.allocator();
+    var copy = subagents.profiles.items[from];
     // Each profile takes at most one number: one of the next count + 1 numbers is free.
-    const numbers_max = workers.profiles.items.len + 1;
+    const numbers_max = subagents.profiles.items.len + 1;
     for (0..numbers_max) |offset| {
         const name = try arena.print("{s} {d}", .{ copy.name, offset + 2 });
-        if (index_of(workers, name) != null) continue;
+        if (index_of(subagents, name) != null) continue;
         copy.name = name;
-        try workers.profiles.append(arena, copy);
-        return @intCast(workers.profiles.items.len - 1);
+        try subagents.profiles.append(arena, copy);
+        return @intCast(subagents.profiles.items.len - 1);
     }
     unreachable;
 }
 
 /// Renames profile index and every scope that names it. False: the name is empty or taken.
-pub fn profile_rename(workers: *Subagents, index: u32, to: []const u8) Allocator.Error!bool {
+pub fn profile_rename(subagents: *Subagents, index: u32, to: []const u8) Allocator.Error!bool {
     const name = std.mem.trim(u8, to, &std.ascii.whitespace);
     if (name.len == 0) return false;
-    if (index_of(workers, name)) |other| {
+    if (index_of(subagents, name)) |other| {
         if (other != index) return false;
     }
-    const profile = &workers.profiles.items[index];
+    const profile = &subagents.profiles.items[index];
     const old = profile.name;
-    const owned = try workers.arena.allocator().dupe(u8, name);
+    const owned = try subagents.arena.allocator().dupe(u8, name);
     profile.name = owned;
-    if (std.mem.eql(u8, workers.global, old)) workers.global = owned;
-    inline for (.{ &workers.project, &workers.session }) |map| {
+    if (std.mem.eql(u8, subagents.global, old)) subagents.global = owned;
+    inline for (.{ &subagents.project, &subagents.session }) |map| {
         for (map.values()) |*value| {
             if (std.mem.eql(u8, value.*, old)) value.* = owned;
         }
@@ -371,11 +371,11 @@ pub fn profile_rename(workers: *Subagents, index: u32, to: []const u8) Allocator
 }
 
 /// Deletes profile index (never the last one); the scopes that name it follow the wider scope.
-pub fn profile_delete(workers: *Subagents, index: u32) bool {
-    if (workers.profiles.items.len <= 1) return false;
-    const old = workers.profiles.orderedRemove(index).name;
-    if (std.mem.eql(u8, workers.global, old)) workers.global = "";
-    inline for (.{ &workers.project, &workers.session }) |map| {
+pub fn profile_delete(subagents: *Subagents, index: u32) bool {
+    if (subagents.profiles.items.len <= 1) return false;
+    const old = subagents.profiles.orderedRemove(index).name;
+    if (std.mem.eql(u8, subagents.global, old)) subagents.global = "";
+    inline for (.{ &subagents.project, &subagents.session }) |map| {
         var at = map.count();
         while (at > 0) {
             at -= 1;
@@ -409,9 +409,9 @@ pub fn resolve(profile: *const Profile, near: []const []const u8) Resolution {
     return out;
 }
 
-/// The JSON the agent gets (`/ymir-workers` or YMIR_WORKERS):
-/// {"worker":{"model":…,"thinking":…},…}
-/// for the workers with a model or a thinking value (main is not a worker; thinking is the same
+/// The JSON the agent gets (`/ymir-subagents` or YMIR_SUBAGENTS):
+/// {"subagent":{"model":…,"thinking":…},…}
+/// for the subagents with a model or a thinking value (main is not a subagent; thinking is the same
 /// for each role). The caller frees it.
 pub fn to_json(gpa: Allocator, resolution: Resolution, thinking: []const u8) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);

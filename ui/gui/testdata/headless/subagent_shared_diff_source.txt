@@ -1,6 +1,6 @@
 # A child uses its actual parent worktree explicitly, without child attribution.
 size 1700 900
-# Open the fixture's real Main identity before asking for its nested worker group.
+# Open the fixture's real Main identity before asking for its nested subagent group.
 wait "Shared fixture Main" 8000
 click "Shared fixture Main"
 wait "Shared fixture ready"
@@ -9,9 +9,9 @@ click "Child of the survey"
 wait "Found 22 features so far"
 click "=Shared worktree changes"
 click "=Shared worktree changes"
-wait "worker-only.txt"
-expect "worker edit"
-expect-not "Read-only worker Git"
+wait "subagent-only.txt"
+expect "subagent edit"
+expect-not "Read-only subagent Git"
 click "=Shared worktree changes"
 expect-not "=Worktree changes"
 expect-not "=Uncommitted"
@@ -19,8 +19,8 @@ expect-not "=Commits"
 click "=All recorded edits"
 expect "Transcript patches"
 expect "No recorded patches."
-expect-not "worker edit"
+expect-not "subagent edit"
 click "=Main"
 wait "=Changes"
-expect-not "worker edit"
+expect-not "subagent edit"
 quit

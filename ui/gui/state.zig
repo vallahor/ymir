@@ -30,7 +30,7 @@ pub const Tab = struct {
         try out.beginWriteRaw();
         try out.writer.writeAll(if (self.pinned) "\"*" else "\"");
         const bytes = switch (self.id) {
-            .worker => |id| blk: {
+            .subagent => |id| blk: {
                 try out.writer.writeAll("w:");
                 break :blk id.bytes;
             },
@@ -184,7 +184,7 @@ fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
         const pin = std.mem.startsWith(u8, v.string, "*");
         const bytes = v.string[@intFromBool(pin)..];
         const id: TabId = if (std.mem.startsWith(u8, bytes, "w:"))
-            .{ .worker = .{ .bytes = try arena.dupe(u8, bytes[2..]) } }
+            .{ .subagent = .{ .bytes = try arena.dupe(u8, bytes[2..]) } }
         else
             .{ .panel = .{ .bytes = try arena.dupe(u8, bytes) } };
         return .{ .id = id, .pinned = pin };
@@ -367,9 +367,9 @@ test "GUI state tab order keeps the pin flag and escaped ids" {
     try std.testing.expectEqual(.center_tabs, entries[0].key.strip);
     try std.testing.expectEqualStrings("s", entries[0].key.session.bytes);
     try std.testing.expectEqual(2, entries[0].value.len);
-    try std.testing.expectEqualStrings("b\"", entries[0].value[0].id.worker.bytes);
+    try std.testing.expectEqualStrings("b\"", entries[0].value[0].id.subagent.bytes);
     try std.testing.expect(entries[0].value[0].pinned);
-    try std.testing.expectEqualStrings("a", entries[0].value[1].id.worker.bytes);
+    try std.testing.expectEqualStrings("a", entries[0].value[1].id.subagent.bytes);
     try std.testing.expect(!entries[0].value[1].pinned);
     try std.testing.expectEqualStrings("z", entries[1].value[0].id.panel.bytes);
 }
@@ -396,7 +396,7 @@ test "GUI state enforces version, budget policy and file size" {
     const alloc = arena.allocator();
     try std.testing.expectError(error.InvalidState, decode(alloc, "{}"));
     try std.testing.expectError(error.UnsupportedVersion, decode(alloc, "{\"version\":2}"));
-    const invalid_budget = "{\"version\":1,\"settings\":{\"workers_budget\":{\"extra\":true}}}";
+    const invalid_budget = "{\"version\":1,\"settings\":{\"subagents_budget\":{\"extra\":true}}}";
     try std.testing.expectError(error.InvalidState, decode(alloc, invalid_budget));
     const huge = try alloc.alloc(u8, MAX_BYTES + 1);
     @memset(huge, ' ');

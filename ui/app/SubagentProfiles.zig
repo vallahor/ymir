@@ -1,4 +1,4 @@
-//! Settings > Workers: worker limits, quit/cleanup/thinking/prewalk behavior, scoped profiles,
+//! Settings > Subagents: subagent limits, quit/cleanup/thinking/prewalk behavior, scoped profiles,
 //! editable role route table with filterable picker, and roles-to-accounts route map.
 const SubagentProfiles = @This();
 const std = @import("std");
@@ -62,12 +62,12 @@ pub const MenuKind = enum(u8) {
 };
 
 pub const PageOptions = struct {
-    workers_max: i32 = 4,
-    workers_max_session: i32 = 4,
-    workers_extra: i32 = 4,
-    worker_quota_confirm: i32 = 80,
-    workers_cleanup_s: i32 = 10,
-    quit_workers: state_file.QuitSubagents = .ask,
+    subagents_max: i32 = 4,
+    subagents_max_session: i32 = 4,
+    subagents_extra: i32 = 4,
+    subagent_quota_confirm: i32 = 80,
+    subagents_cleanup_s: i32 = 10,
+    quit_subagents: state_file.QuitSubagents = .ask,
     prewalk: bool = false,
     project_root: []const u8 = "",
     session_id: []const u8 = "",
@@ -104,7 +104,7 @@ pub fn deinit(profiles: *SubagentProfiles) void {
 pub fn role_color(role: model.Role) ColorToken {
     return switch (role) {
         .main => .accent,
-        .worker => .success,
+        .subagent => .success,
         .scout => .warning,
         .researcher => .focus,
         .reviewer => .danger,
@@ -113,11 +113,11 @@ pub fn role_color(role: model.Role) ColorToken {
     };
 }
 
-/// Name a worker role.
+/// Name a subagent role.
 pub fn role_name(role: model.Role) []const u8 {
     return switch (role) {
         .main => "Main",
-        .worker => "Subagent",
+        .subagent => "Subagent",
         .scout => "Scout",
         .researcher => "Researcher",
         .reviewer => "Reviewer",
@@ -133,7 +133,7 @@ pub fn model_short(name: []const u8) []const u8 {
     return name[slash + 1 ..];
 }
 
-/// Shorten a worker profile pill label at a UTF-8 codepoint boundary (max 32 codepoints).
+/// Shorten a subagent profile pill label at a UTF-8 codepoint boundary (max 32 codepoints).
 pub fn pill_name(buf: *[PILL_BYTES_MAX]u8, name: []const u8) []const u8 {
     var count: usize = 0;
     var index: usize = 0;
@@ -162,7 +162,7 @@ pub fn quota_label(buf: *[16]u8, value: i32) []const u8 {
     return std.mem.print(buf, "{d} %", .{value}) catch "off";
 }
 
-/// Format a worker cleanup delay ("never", "right away", or "after N s").
+/// Format a subagent cleanup delay ("never", "right away", or "after N s").
 pub fn cleanup_label(buf: *[24]u8, value: i32) []const u8 {
     if (value < 0) return "never";
     if (value == 0) return "right away";
@@ -304,7 +304,7 @@ fn pills(profiles: *SubagentProfiles, ctx: *Context, narrow: bool) Error!void {
     for (items, 0..) |profile, at| {
         const index: Index = @fromBackingInt(@as(u8, @intCast(at)));
         var tag_buf: [32]u8 = undefined;
-        const tag = std.mem.print(&tag_buf, "worker_profile_{d}", .{at}) catch unreachable;
+        const tag = std.mem.print(&tag_buf, "subagent_profile_{d}", .{at}) catch unreachable;
         var label_buf: [PILL_BYTES_MAX]u8 = undefined;
         const label = pill_name(&label_buf, profile.name);
         if (try ymui.Button.draw(ctx, @src(), label, .{
@@ -343,7 +343,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
     const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs).pb(.sm).items_center());
     defer row.end(ctx);
     if (try ymui.Button.wide(ctx, @src(), "Duplicate", .{
-        .tag = "worker_profile_duplicate",
+        .tag = "subagent_profile_duplicate",
         .variant = .secondary,
         .disabled = config.profiles.items.len == model.PROFILES_MAX,
     })) {
@@ -355,7 +355,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     if (try ymui.Button.wide(ctx, @src(), "Rename", .{
-        .tag = "worker_profile_rename",
+        .tag = "subagent_profile_rename",
         .variant = .secondary,
     })) {
         profiles.renaming = !profiles.renaming;
@@ -381,7 +381,7 @@ fn profile_actions(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         else
             "Delete";
         if (try ymui.Button.wide(ctx, @src(), del_label, .{
-            .tag = "worker_profile_delete",
+            .tag = "subagent_profile_delete",
             .variant = .secondary,
         })) {
             if (profiles.deleting) {
@@ -422,7 +422,7 @@ fn rename_row(profiles: *SubagentProfiles, ctx: *Context) Error!void {
         .len = profiles.name_len,
     };
     const input = try ymui.TextField.new(.none).value(&buffer)
-        .tag("worker_profile_name")
+        .tag("subagent_profile_name")
         .label("Name")
         .enter(.submit)
         .width(.{ .fixed = controls.px(ctx, 240, 24) })
@@ -1042,8 +1042,8 @@ fn draw_limits_section(
         "Subagents at once",
         "Across every session and project; the others wait queued. " ++
             "An agent may ask you for more until its task ends.",
-        &options.workers_max,
-        def.workers_max,
+        &options.subagents_max,
+        def.subagents_max,
         1,
     );
     try limit_row(
@@ -1052,8 +1052,8 @@ fn draw_limits_section(
         "Subagents at once per session",
         "In one session's tree (its subagents and theirs). A run starts only when both " ++
             "limits have room. An agent may lower it for its task, or ask you for more.",
-        &options.workers_max_session,
-        def.workers_max_session,
+        &options.subagents_max_session,
+        def.subagents_max_session,
         1,
     );
     try limit_row(
@@ -1062,14 +1062,14 @@ fn draw_limits_section(
         "Extra slots for priority work",
         "Subagents started with priority 1 or more may run this many over both limits; " ++
             "they also start first.",
-        &options.workers_extra,
-        def.workers_extra,
+        &options.subagents_extra,
+        def.subagents_extra,
         0,
     );
-    try quota_row(ctx, &options.worker_quota_confirm, def.worker_quota_confirm);
-    try cleanup_row(ctx, &options.workers_cleanup_s, def.workers_cleanup_s);
-    try quit_row(ctx, &options.quit_workers, def.quit_workers);
-    try profiles.thinking_workers_row(ctx, options);
+    try quota_row(ctx, &options.subagent_quota_confirm, def.subagent_quota_confirm);
+    try cleanup_row(ctx, &options.subagents_cleanup_s, def.subagents_cleanup_s);
+    try quit_row(ctx, &options.quit_subagents, def.quit_subagents);
+    try profiles.thinking_subagents_row(ctx, options);
     try prewalk_row(ctx, &options.prewalk, def.prewalk);
 }
 
@@ -1270,7 +1270,7 @@ fn quit_row(
     }
 }
 
-fn thinking_workers_row(
+fn thinking_subagents_row(
     profiles: *SubagentProfiles,
     ctx: *Context,
     options: *const PageOptions,
@@ -1278,7 +1278,7 @@ fn thinking_workers_row(
     const config = &profiles.config;
     const empty_project: thinking_levels.ProjectThinkingView = .{};
     const project_view = options.project_thinking orelse &empty_project;
-    switch (try thinking_levels.draw_workers_row(
+    switch (try thinking_levels.draw_subagents_row(
         ctx,
         project_view,
         options.general_thinking,

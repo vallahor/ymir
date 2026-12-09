@@ -1,4 +1,4 @@
-//! Session and worker selection through the real title strip, tab strip and center card.
+//! Session and subagent selection through the real title strip, tab strip and center card.
 const std = @import("std");
 const ymui = @import("ymui");
 const client = @import("ymir_client");
@@ -16,13 +16,13 @@ const Screen = struct {
     ctx: *ymui.Context,
     t: Testing,
 
-    fn init(s: *Screen, workers: []const client.wire.SubagentInfo) !void {
+    fn init(s: *Screen, subagents: []const client.wire.SubagentInfo) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
         s.app.set_project("project");
         try s.app.set_sessions(&.{.{ .id = "root", .title = "Root title", .status = .idle }});
         try s.app.set_current("root");
-        try testing.expect(!s.app.workers.load(workers, &.{}));
+        try testing.expect(!s.app.subagents.load(subagents, &.{}));
         s.ctx = try ymui.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
@@ -55,9 +55,9 @@ const Screen = struct {
     }
 };
 
-// no reference test: the tab_active fill of the active worker and Main tabs is a user decision
+// no reference test: the tab_active fill of the active subagent and Main tabs is a user decision
 // (lesson 170, docs/lessons/decisions/), not reference behavior.
-test "worker breadcrumb: pick the second worker and return to Main without moving the cards" {
+test "subagent breadcrumb: pick the second subagent and return to Main without moving the cards" {
     var s: Screen = undefined;
     try s.init(&.{first});
     defer s.deinit();
@@ -77,25 +77,25 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     var boxes: [regions.len]ymui.metrics.Rect = undefined;
     for (&regions, &boxes) |tag, *rect| rect.* = try s.box(tag);
     try s.expect_text("\"Main\" tag=crumb_owner");
-    try s.click("crumb_worker");
+    try s.click("crumb_subagent");
     try s.expect_text("z=10 role=ui color=text \"Root title\"");
     try s.expect_text("z=10 role=ui color=muted \"idle\"");
     try s.expect_text("z=10 role=ui color=muted \"running\"");
     try s.expect_text("z=10 role=ui color=muted \"queued\"");
     for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));
     try s.click("crumb_pick_w_second");
-    const active = s.app.active_worker_tab() orelse return error.NoSubagentTab;
-    try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
+    const active = s.app.active_subagent_tab() orelse return error.NoSubagentTab;
+    try testing.expectEqualStrings(second.session, s.app.subagent_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
-    // The active worker tab is a notebook tab in tab_active (lesson 170).
-    try s.expect_text("color=tab_active radius=round tag=worker_tab_0");
-    try testing.expect(s.ctx.find_tag("worker_bar_back") != null);
+    // The active subagent tab is a notebook tab in tab_active (lesson 170).
+    try s.expect_text("color=tab_active radius=round tag=subagent_tab_0");
+    try testing.expect(s.ctx.find_tag("subagent_bar_back") != null);
     try testing.expect(s.ctx.find_tag("prompt") == null);
     try s.click("crumb_session");
     try s.click("crumb_main");
-    try testing.expectEqual(null, s.app.active_worker_tab());
-    // Main closes the unpinned worker tab (user decision 2026-12-02).
-    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expectEqual(null, s.app.active_subagent_tab());
+    // Main closes the unpinned subagent tab (user decision 2026-12-02).
+    try testing.expectEqual(0, s.app.subagent_tab_count());
     try s.expect_text("\"Main\" tag=crumb_owner");
     try s.expect_text("color=tab_active radius=round tag=main_tab");
     try testing.expect(s.ctx.find_tag("prompt") != null);
@@ -103,11 +103,11 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));
 }
 
-test "worker breadcrumb: a session with no workers explains the empty roster and cannot select" {
+test "subagent breadcrumb: session with no subagents explains empty roster and cannot select" {
     var s: Screen = undefined;
     try s.init(&.{});
     defer s.deinit();
-    try testing.expect(s.ctx.find_tag("crumb_worker") == null);
+    try testing.expect(s.ctx.find_tag("crumb_subagent") == null);
     try s.click("crumb_session");
     try testing.expect(s.ctx.find_tag("crumb_empty") != null);
     try s.expect_text("\"No subagents\"");
@@ -117,18 +117,18 @@ test "worker breadcrumb: a session with no workers explains the empty roster and
     try s.t.press_key(.enter, .{});
     try s.settle();
     try testing.expect(s.ctx.find_tag("crumb_choices") != null);
-    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expectEqual(0, s.app.subagent_tab_count());
     try testing.expectEqual(.none, s.app.take_intent());
 }
 
-test "worker breadcrumb: keyboard traversal opens the menu and selects the highlighted worker" {
+test "subagent breadcrumb: keyboard traversal opens the menu and selects the highlighted subagent" {
     var s: Screen = undefined;
     try s.init(&.{ first, second });
     defer s.deinit();
-    const worker = s.ctx.find_tag("crumb_worker").?;
+    const subagent = s.ctx.find_tag("crumb_subagent").?;
     // Shift+Tab is widget traversal; plain Tab outside the menu changes panes.
     for (0..64) |_| {
-        if (s.ctx.focus == worker) break;
+        if (s.ctx.focus == subagent) break;
         try s.t.press_key(.tab, .{ .shift = true });
         try s.settle();
     } else return error.CrumbNotReachable;
@@ -139,14 +139,14 @@ test "worker breadcrumb: keyboard traversal opens the menu and selects the highl
     try s.t.press_key(.down, .{});
     try s.t.press_key(.enter, .{});
     try s.settle();
-    const active = s.app.active_worker_tab() orelse return error.NoSubagentTab;
-    try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
+    const active = s.app.active_subagent_tab() orelse return error.NoSubagentTab;
+    try testing.expectEqualStrings(second.session, s.app.subagent_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
-    // Opening a worker asks for its read-only view and nothing else.
-    try testing.expectEqual(.worker_read, s.app.take_intent());
+    // Opening a subagent asks for its read-only view and nothing else.
+    try testing.expectEqual(.subagent_read, s.app.take_intent());
 }
 
-test "worker breadcrumb: Escape cancels and an outside click does not activate the panel toggle" {
+test "subagent breadcrumb: Escape cancels and an outside click does not activate the panel toggle" {
     var s: Screen = undefined;
     try s.init(&.{ first, second });
     defer s.deinit();
@@ -158,18 +158,18 @@ test "worker breadcrumb: Escape cancels and an outside click does not activate t
     try testing.expect(s.ctx.find_tag("crumb_choices") == null);
     try testing.expectEqualStrings("", s.app.composer.text());
     try testing.expectEqual(.none, s.app.take_intent());
-    try s.click("crumb_worker");
+    try s.click("crumb_subagent");
     try s.click("toggle_diff");
     try testing.expect(s.ctx.find_tag("crumb_choices") == null);
     try testing.expect(s.app.panels.shown(.right));
-    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expectEqual(0, s.app.subagent_tab_count());
 }
 
-test "worker breadcrumb: a new modal takes priority without taking the menu Enter" {
+test "subagent breadcrumb: a new modal takes priority without taking the menu Enter" {
     var s: Screen = undefined;
     try s.init(&.{first});
     defer s.deinit();
-    try s.click("crumb_worker");
+    try s.click("crumb_subagent");
     try s.t.press_key(.down, .{});
     try s.settle();
     try s.expect_text("color=selection radius=round tag=crumb_pick_w_first");
@@ -185,8 +185,8 @@ test "worker breadcrumb: a new modal takes priority without taking the menu Ente
     try testing.expectEqual(.applied, change);
     try s.t.press_key(.enter, .{});
     try s.settle();
-    try testing.expectEqual(null, s.app.active_worker_tab());
-    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expectEqual(null, s.app.active_subagent_tab());
+    try testing.expectEqual(0, s.app.subagent_tab_count());
     try testing.expect(s.ctx.find_tag("crumb_choices") == null);
     try testing.expect(s.ctx.find_tag("card_body") != null);
     try testing.expect(s.app.modal_shown);
@@ -205,22 +205,25 @@ test "worker breadcrumb: a new modal takes priority without taking the menu Ente
     try testing.expectEqual(.deny, intent.respond.decision);
 }
 
-test "worker breadcrumb: a reordered roster does not give a captured press to another worker" {
+test "subagent breadcrumb: a reordered roster does not give a captured press to another subagent" {
     var s: Screen = undefined;
     try s.init(&.{ first, second });
     defer s.deinit();
-    try s.click("crumb_worker");
+    try s.click("crumb_subagent");
     const point = try Testing.center_of(s.ctx, "crumb_pick_w_first");
     try s.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     try s.settle();
-    try testing.expect(!s.app.workers.load(&.{ second, first }, &.{}));
+    try testing.expect(!s.app.subagents.load(&.{ second, first }, &.{}));
     try s.settle();
     try testing.expect((try s.box("crumb_pick_w_second")).contains(point));
     try s.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
     try s.settle();
-    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expectEqual(0, s.app.subagent_tab_count());
     try s.click("crumb_pick_w_first");
-    try testing.expectEqualStrings(first.session, s.app.worker_tab_id(s.app.active_worker_tab().?));
+    try testing.expectEqualStrings(
+        first.session,
+        s.app.subagent_tab_id(s.app.active_subagent_tab().?),
+    );
     try s.expect_text("\"w_first\" tag=crumb_owner");
 }
 fn inside(rect: ymui.metrics.Rect, point: ymui.metrics.Point) bool {
@@ -264,7 +267,7 @@ test "title strip: the title inset moves the breadcrumb past the buttons; the em
 }
 
 // reference: src/gui/app_popups_test.odin:45
-test "worker breadcrumb: session title menu takes menu keys only and keeps composer typing" {
+test "subagent breadcrumb: session title menu takes menu keys only and keeps composer typing" {
     var s: Screen = undefined;
     try s.init(&.{ first, second });
     defer s.deinit();
@@ -290,14 +293,14 @@ test "worker breadcrumb: session title menu takes menu keys only and keeps compo
     try testing.expect(s.ctx.find_tag("crumb_choices") == null);
 }
 
-test "worker breadcrumb: loading state shows spinner and hides empty text at narrow and wide" {
+test "subagent breadcrumb: loading state shows spinner and hides empty text at narrow and wide" {
     const widths = [_]f32{ 640, 1400 };
     for (widths) |w| {
         var s: Screen = undefined;
         try s.init(&.{});
         defer s.deinit();
         s.t.frame_metrics = .pixels(.{ .width = w, .height = 900 }, 1);
-        s.app.workers.loading = true;
+        s.app.subagents.loading = true;
         try s.settle();
         try s.click("crumb_session");
         const loading_box = try s.box("crumb_loading");
@@ -307,7 +310,7 @@ test "worker breadcrumb: loading state shows spinner and hides empty text at nar
         try s.expect_text("Loading subagents…");
         try testing.expect(std.mem.find(u8, s.t.recorded(), "\"No subagents\"") == null);
 
-        try testing.expect(!s.app.workers.load(&.{}, &.{}));
+        try testing.expect(!s.app.subagents.load(&.{}, &.{}));
         try s.settle();
         const empty_box = try s.box("crumb_empty");
         try testing.expect(empty_box.width > 0);

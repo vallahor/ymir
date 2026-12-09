@@ -89,7 +89,7 @@ pub const Options = struct {
     active: bool = false,
     /// The small icon before the label (a panel's kind); none: no icon.
     icon: Icon = .none,
-    /// A role icon before everything (a supervisor's diamond) and its color; none: no icon.
+    /// A role icon before everything (a orchestrator's diamond) and its color; none: no icon.
     role_icon: Icon = .none,
     role_color: ColorToken = .muted,
     /// A pin icon after the role icon.

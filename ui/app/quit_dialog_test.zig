@@ -31,16 +31,16 @@ test "quit dialog: cache cost formats tokens, USD+, and shortest TTL" {
 }
 
 // reference: src/gui/app_quit_test.odin:31
-test "quit dialog: asks only with live workers, Remember persists, second quit stops" {
+test "quit dialog: asks only with live subagents, Remember persists, second quit stops" {
     var q: QuitDialog = .{};
     var setting: QuitSubagents = .ask;
 
-    // No live workers -> quit at once.
+    // No live subagents -> quit at once.
     const o0 = q.request(&setting, false, 0);
     try testing.expect(o0.should_quit);
     try testing.expect(!q.open);
 
-    // Paused workers do not count as live.
+    // Paused subagents do not count as live.
     const subs = [_]SubagentSnap{
         .{ .id = "w1", .running = true, .paused = false, .is_ymir = true },
         .{ .id = "w2", .running = true, .paused = true, .is_ymir = true },
@@ -50,7 +50,7 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
     try testing.expectEqual(@as(usize, 1), live.len);
     try testing.expect(QuitDialog.quit_session_live(&subs));
 
-    // Live workers -> opens modal.
+    // Live subagents -> opens modal.
     q = .{};
     const o1 = q.request(&setting, false, live.len);
     try testing.expect(!o1.should_quit);
@@ -59,7 +59,7 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
     // Second quit while modal is open takes default (.stop) without remembering.
     const o2 = q.request(&setting, false, live.len);
     try testing.expect(o2.should_quit);
-    try testing.expect(o2.pause_workers);
+    try testing.expect(o2.pause_subagents);
     try testing.expect(!q.open and q.go);
     try testing.expectEqual(QuitSubagents.ask, setting);
 
@@ -69,7 +69,7 @@ test "quit dialog: asks only with live workers, Remember persists, second quit s
     q.remember = true;
     const o3 = q.answer(.keep, &setting);
     try testing.expect(o3.should_quit);
-    try testing.expect(!o3.pause_workers);
+    try testing.expect(!o3.pause_subagents);
     try testing.expectEqual(QuitSubagents.keep, setting);
     try testing.expectEqual(@as(?QuitSubagents, .keep), o3.remember_setting);
 
@@ -109,20 +109,20 @@ test "quit dialog: remote host forces keep choice and pause phase settles by dea
 }
 
 // reference: src/gui/app_quit.odin:197
-test "quit dialog: modal draws worker list with overflow, Remember toggle, and keyboard shortcuts" {
+test "quit dialog: modal draws subagent list with overflow, Remember toggle, and shortcuts" {
     const gpa = testing.allocator;
     const Screen = struct {
         quit: QuitDialog = .{ .open = true },
         setting: QuitSubagents = .ask,
-        workers: [10]SubagentSnap = undefined,
+        subagents: [10]SubagentSnap = undefined,
 
         pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
-            try self.quit.draw(ctx, &self.workers, &self.setting);
+            try self.quit.draw(ctx, &self.subagents, &self.setting);
         }
     };
     var screen: Screen = .{};
     for (0..10) |i| {
-        screen.workers[i] = .{
+        screen.subagents[i] = .{
             .id = "w",
             .display_title = "Build lane",
             .model = "anthropic/claude-opus-4-7",
@@ -157,5 +157,5 @@ test "quit dialog: modal draws worker list with overflow, Remember toggle, and k
     try testing.expect(!screen.quit.open);
     try testing.expect(screen.quit.go);
     const out = screen.quit.take_outcome() orelse return error.TestUnexpectedResult;
-    try testing.expect(out.should_quit and out.pause_workers);
+    try testing.expect(out.should_quit and out.pause_subagents);
 }

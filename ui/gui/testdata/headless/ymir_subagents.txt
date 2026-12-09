@@ -1,6 +1,6 @@
-# ymir's own workers (src/worker_host) show in the app: a run shows under the session that started it in the sidebar, and
+# ymir's own subagents (src/subagent_host) show in the app: a run shows under the session that started it in the sidebar, and
 # so does a child it started (the top of its tree decides); its row opens its transcript. A run nobody's open session
-# started (a session gone) is not listed, even in its folder; nor is a run of another folder. Fixture ymir_workers.sh (workers.db).
+# started (a session gone) is not listed, even in its folder; nor is a run of another folder. Fixture ymir_subagents.sh (subagents.db).
 size 1400 900
 wait "Send a prompt to start"
 wait "Survey the harness" 8000
@@ -13,7 +13,7 @@ wait "Found 22 features so far" 5000
 click "Waiting in line"
 wait "Queued: at most 4 subagents run at once"
 # Own-run context is now in the centered objective's hover details.
-# Move off the tab tooltip, then onto the centered worker objective.
+# Move off the tab tooltip, then onto the centered subagent objective.
 move 400 400
 move 558 86
 wait "Runs on its own · Queued"

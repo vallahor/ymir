@@ -616,13 +616,13 @@ const Runner = struct {
     launch: ?u32 = null,
     /// `--backends`: the launch session's agent backends; null: none.
     backends: ?std.json.Parsed(Backends) = null,
-    /// Sibling `host.json` beside `--fixture FILE`: scripted replies for workers, plans, diffs
+    /// Sibling `host.json` beside `--fixture FILE`: scripted replies for subagents, plans, diffs
     /// and cleanup.
     host_state: ?std.json.Parsed(gui.headless_fixture.HostState) = null,
     resolved_cleanup: std.ArrayList([]const u8) = .empty,
-    resumed_workers: std.ArrayList([]const u8) = .empty,
-    paused_workers: std.ArrayList([]const u8) = .empty,
-    worker_models: std.ArrayList(SubagentModelOverride) = .empty,
+    resumed_subagents: std.ArrayList([]const u8) = .empty,
+    paused_subagents: std.ArrayList([]const u8) = .empty,
+    subagent_models: std.ArrayList(SubagentModelOverride) = .empty,
     project_patch: ?[]const u8 = null,
     files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
@@ -661,16 +661,16 @@ const Runner = struct {
         if (runner.host_state) |*parsed| parsed.deinit();
         for (runner.resolved_cleanup.items) |id| runner.gpa.free(id);
         runner.resolved_cleanup.deinit(runner.gpa);
-        for (runner.resumed_workers.items) |id| runner.gpa.free(id);
-        runner.resumed_workers.deinit(runner.gpa);
-        for (runner.paused_workers.items) |id| runner.gpa.free(id);
-        runner.paused_workers.deinit(runner.gpa);
-        for (runner.worker_models.items) |entry| {
+        for (runner.resumed_subagents.items) |id| runner.gpa.free(id);
+        runner.resumed_subagents.deinit(runner.gpa);
+        for (runner.paused_subagents.items) |id| runner.gpa.free(id);
+        runner.paused_subagents.deinit(runner.gpa);
+        for (runner.subagent_models.items) |entry| {
             runner.gpa.free(entry.session);
             if (entry.model) |m| runner.gpa.free(m);
             if (entry.thinking) |t| runner.gpa.free(t);
         }
-        runner.worker_models.deinit(runner.gpa);
+        runner.subagent_models.deinit(runner.gpa);
         if (runner.usage_host) |*host| host.deinit(runner.io);
         if (runner.project_patch) |bytes| runner.gpa.free(bytes);
         const slice = runner.scripted.slice();
@@ -896,7 +896,7 @@ const Runner = struct {
         };
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
-        runner.app.diff_pending = runner.project_patch != null or runner.has_worker_diffs();
+        runner.app.diff_pending = runner.project_patch != null or runner.has_subagent_diffs();
         // As the host's session/read: no model until the session's own lines set one.
         runner.app.take_setting(.{ .key = "model", .value = .null });
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
@@ -916,9 +916,9 @@ const Runner = struct {
             runner.app.host_status.confirm = false;
             return;
         }
-        try runner.load_session_workers(arena, id);
+        try runner.load_session_subagents(arena, id);
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
-        runner.app.restore_worker_order();
+        runner.app.restore_subagent_order();
         try runner.apply_scripted_plan(arena);
         if (runner.host_stale_active and runner.app.status.model_len == 0) {
             runner.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/fake-model" } });
@@ -1117,7 +1117,7 @@ const Runner = struct {
         }
     }
 
-    fn apply_worker_overrides(runner: *const Runner, info: wire.SubagentInfo) wire.SubagentInfo {
+    fn apply_subagent_overrides(runner: *const Runner, info: wire.SubagentInfo) wire.SubagentInfo {
         var out = info;
         if (string_listed(runner.resolved_cleanup.items, info.session)) {
             out.needs_you = false;
@@ -1127,49 +1127,49 @@ const Runner = struct {
                     out.held_by = "";
                     out.held_reason = "";
                 },
-                .none, .global, .session, .tree, .supervisor, .limit, .lock => {},
+                .none, .global, .session, .tree, .orchestrator, .limit, .lock => {},
             }
         }
-        if (string_listed(runner.paused_workers.items, info.session)) {
+        if (string_listed(runner.paused_subagents.items, info.session)) {
             out.state = @tagName(ymir_app.subagent_tabs.State.sleeping);
             out.paused = true;
-        } else if (string_listed(runner.resumed_workers.items, info.session)) {
+        } else if (string_listed(runner.resumed_subagents.items, info.session)) {
             out.state = @tagName(ymir_app.subagent_tabs.State.running);
             out.paused = false;
         }
-        for (runner.worker_models.items) |entry| {
+        for (runner.subagent_models.items) |entry| {
             if (!std.mem.eql(u8, entry.session, info.session)) continue;
             if (entry.model) |model| out.model = model;
         }
         return out;
     }
 
-    fn has_worker_diffs(runner: *const Runner) bool {
+    fn has_subagent_diffs(runner: *const Runner) bool {
         const state = if (runner.host_state) |*parsed| &parsed.value else return false;
-        return state.worker_diffs.len > 0;
+        return state.subagent_diffs.len > 0;
     }
 
-    fn find_worker_session(
+    fn find_subagent_session(
         runner: *const Runner,
         id: []const u8,
     ) ?gui.headless_fixture.SubagentSession {
         const state = if (runner.host_state) |*parsed| &parsed.value else return null;
-        for (state.worker_sessions) |ws| {
+        for (state.subagent_sessions) |ws| {
             if (std.mem.eql(u8, ws.session, id)) return ws;
         }
         return null;
     }
 
-    fn apply_worker_session_settings(
+    fn apply_subagent_session_settings(
         runner: *Runner,
-        worker: ymir_app.subagent_tabs.Subagent,
+        subagent: ymir_app.subagent_tabs.Subagent,
         ws: gui.headless_fixture.SubagentSession,
     ) void {
-        if (ws.title.len > 0) runner.app.workers.set_name(worker, ws.title);
-        runner.app.workers.set_display(worker, .null);
+        if (ws.title.len > 0) runner.app.subagents.set_name(subagent, ws.title);
+        runner.app.subagents.set_display(subagent, .null);
         for (ws.settings) |setting| {
             if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
-                runner.app.workers.set_display(worker, setting.value);
+                runner.app.subagents.set_display(subagent, setting.value);
                 break;
             }
         }
@@ -1181,20 +1181,20 @@ const Runner = struct {
         summaries: []const wire.SessionSummary,
     ) !void {
         const state = if (runner.host_state) |*parsed| &parsed.value else return;
-        if (state.workers_list.len == 0) return;
+        if (state.subagents_list.len == 0) return;
         var rosters: ymir_app.subagent_tabs.Background = .{};
         for (summaries) |summary| {
-            for (state.workers_list) |entry| {
+            for (state.subagents_list) |entry| {
                 if (!std.mem.eql(u8, entry.session, summary.id)) continue;
-                const copy = try arena.alloc(wire.SubagentInfo, entry.workers.len);
-                for (entry.workers, copy) |w, *dst| {
-                    dst.* = runner.apply_worker_overrides(w);
+                const copy = try arena.alloc(wire.SubagentInfo, entry.subagents.len);
+                for (entry.subagents, copy) |w, *dst| {
+                    dst.* = runner.apply_subagent_overrides(w);
                 }
                 rosters.append(summary.id, copy, &.{}) catch |err| switch (err) {
                     error.InvalidSubagent, error.TooManySubagents => break,
                 };
                 for (copy) |w| {
-                    const ws = runner.find_worker_session(w.session) orelse continue;
+                    const ws = runner.find_subagent_session(w.session) orelse continue;
                     if (ws.title.len > 0) rosters.set_need_you_name(w.session, ws.title);
                     for (ws.settings) |setting| {
                         if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
@@ -1209,36 +1209,36 @@ const Runner = struct {
         runner.app.side.background = rosters;
     }
 
-    fn load_session_workers(runner: *Runner, arena: Allocator, session_id: []const u8) !void {
+    fn load_session_subagents(runner: *Runner, arena: Allocator, session_id: []const u8) !void {
         const state = if (runner.host_state) |*parsed| &parsed.value else return;
         const owner = runner.app.btw.parent_of(session_id);
-        for (state.workers_list) |entry| {
+        for (state.subagents_list) |entry| {
             if (!std.mem.eql(u8, entry.session, owner)) continue;
-            const copy = try arena.alloc(wire.SubagentInfo, entry.workers.len);
-            for (entry.workers, copy) |w, *dst| {
-                dst.* = runner.apply_worker_overrides(w);
+            const copy = try arena.alloc(wire.SubagentInfo, entry.subagents.len);
+            for (entry.subagents, copy) |w, *dst| {
+                dst.* = runner.apply_subagent_overrides(w);
             }
-            if (runner.app.load_workers(copy)) {
+            if (runner.app.load_subagents(copy)) {
                 runner.app.composer.set_notice(.info, "Subagent list is partial", .{});
             }
             for (copy) |w| {
-                if (runner.app.workers.find(w.session)) |worker| {
-                    if (runner.find_worker_session(w.session)) |ws| {
-                        runner.apply_worker_session_settings(worker, ws);
+                if (runner.app.subagents.find(w.session)) |subagent| {
+                    if (runner.find_subagent_session(w.session)) |ws| {
+                        runner.apply_subagent_session_settings(subagent, ws);
                     }
-                    for (runner.worker_models.items) |ov| {
+                    for (runner.subagent_models.items) |ov| {
                         if (std.mem.eql(u8, ov.session, w.session)) {
-                            const meta = &runner.app.workers.meta[@backingInt(worker)];
+                            const meta = &runner.app.subagents.meta[@backingInt(subagent)];
                             if (ov.thinking) |t| meta.thinking.set(t);
                         }
                     }
-                } else if (runner.find_worker_session(w.session)) |ws| {
+                } else if (runner.find_subagent_session(w.session)) |ws| {
                     if (ws.title.len > 0) {
-                        runner.app.workers.set_need_you_name(w.session, ws.title);
+                        runner.app.subagents.set_need_you_name(w.session, ws.title);
                     }
                     for (ws.settings) |setting| {
                         if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
-                            runner.app.workers.set_need_you_display(w.session, setting.value);
+                            runner.app.subagents.set_need_you_display(w.session, setting.value);
                             break;
                         }
                     }
@@ -1267,31 +1267,31 @@ const Runner = struct {
         };
     }
 
-    fn load_scripted_worker(runner: *Runner, arena: Allocator) !void {
+    fn load_scripted_subagent(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
-        const tab = app.active_worker_tab() orelse return;
-        const worker = app.workers.opened[tab];
-        const id = try arena.dupe(u8, app.worker_tab_id(tab));
-        if (app.worker_loaded()) |shown| {
+        const tab = app.active_subagent_tab() orelse return;
+        const subagent = app.subagents.opened[tab];
+        const id = try arena.dupe(u8, app.subagent_tab_id(tab));
+        if (app.subagent_loaded()) |shown| {
             if (std.mem.eql(u8, shown, id) and app.subagent_load.state == .ready) return;
         }
         app.subagent_load = .{};
-        app.worker_timeline.clear();
-        app.worker_view.reset();
-        const ws = runner.find_worker_session(id) orelse {
-            app.set_worker_load(id, .missing);
+        app.subagent_timeline.clear();
+        app.subagent_view.reset();
+        const ws = runner.find_subagent_session(id) orelse {
+            app.set_subagent_load(id, .missing);
             return;
         };
-        runner.apply_worker_session_settings(worker, ws);
+        runner.apply_subagent_session_settings(subagent, ws);
         if (ws.missing) {
-            app.set_worker_load(id, .missing);
+            app.set_subagent_load(id, .missing);
             return;
         }
         const snapshot: wire.Snapshot = .{
             .snapshot_seq = 0,
             .session = .{ .id = id, .title = ws.title, .status = .idle, .last_seq = 0 },
         };
-        try app.worker_timeline.load(arena, snapshot);
+        try app.subagent_timeline.load(arena, snapshot);
         for (ws.lines) |line| {
             if (line.len == 0) continue;
             const message = try runner.decode_line(line) orelse continue;
@@ -1299,13 +1299,13 @@ const Runner = struct {
                 .event => |ev| ev,
                 .request, .host_closing, .unknown => continue,
             };
-            _ = try app.worker_timeline.apply(arena, event);
+            _ = try app.subagent_timeline.apply(arena, event);
         }
-        app.worker_view.reset();
-        app.set_worker_load(id, .ready);
+        app.subagent_view.reset();
+        app.set_subagent_load(id, .ready);
         if (app.diff.pick.recorded()) app.diff_pending = true;
-        const named = (app.workers.identities[@backingInt(worker)].name_len orelse 0) > 0;
-        if (!named and ws.title.len > 0) app.workers.set_name(worker, ws.title);
+        const named = (app.subagents.identities[@backingInt(subagent)].name_len orelse 0) > 0;
+        if (!named and ws.title.len > 0) app.subagents.set_name(subagent, ws.title);
     }
 
     fn load_scripted_recorded_diff(runner: *Runner, arena: Allocator) !void {
@@ -1340,18 +1340,18 @@ const Runner = struct {
     fn load_scripted_diff(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
         if (app.diff.pick.recorded()) return runner.load_scripted_recorded_diff(arena);
-        if (app.active_worker_tab()) |tab| {
-            const worker_id = app.worker_tab_id(tab);
+        if (app.active_subagent_tab()) |tab| {
+            const subagent_id = app.subagent_tab_id(tab);
             if (runner.host_state) |*parsed| {
-                for (parsed.value.worker_diffs) |entry| {
-                    if (!std.mem.eql(u8, entry.worker, worker_id)) continue;
+                for (parsed.value.subagent_diffs) |entry| {
+                    if (!std.mem.eql(u8, entry.subagent, subagent_id)) continue;
                     const files = try ymir_client.diff.files_from_result(
                         arena,
                         entry.result,
                         ymir_app.diff_view.FILES_MAX,
                     );
                     app.diff.truncated = entry.result.truncated or files.truncated;
-                    app.diff.worker.set(
+                    app.diff.subagent.set(
                         true,
                         entry.result.worktree orelse "",
                         entry.result.base orelse "",
@@ -1364,19 +1364,19 @@ const Runner = struct {
                     return;
                 }
             }
-            // Fall back to recorded transcript diff when the worker has no git worktree diff.
+            // Fall back to recorded transcript diff when the subagent has no git worktree diff.
             return runner.load_scripted_recorded_diff(arena);
         }
         if (runner.project_patch) |bytes| {
             const limit = ymir_app.diff_view.FILES_MAX;
             const files = try ymir_client.diff.files(arena, bytes, limit);
             app.diff.truncated = files.truncated;
-            app.diff.worker.clear();
+            app.diff.subagent.clear();
             app.take_diff(files.files);
             app.diff.probe_source = false;
             app.put_diff_keep();
-        } else if (runner.has_worker_diffs()) {
-            app.diff.worker.clear();
+        } else if (runner.has_subagent_diffs()) {
+            app.diff.subagent.clear();
             app.take_diff(&.{});
             app.diff.probe_source = false;
             app.put_diff_keep();
@@ -1424,19 +1424,19 @@ const Runner = struct {
                     const id = req.id_at(@intCast(i));
                     try append_unique_id(runner.gpa, &runner.resolved_cleanup, id);
                     try ended.append(arena, try arena.dupe(u8, id));
-                    if (app.workers.find(id)) |worker| {
-                        const idx = @backingInt(worker);
-                        app.workers.meta[idx].needs_you = false;
-                        app.workers.meta[idx].cleanup = .none;
+                    if (app.subagents.find(id)) |subagent| {
+                        const idx = @backingInt(subagent);
+                        app.subagents.meta[idx].needs_you = false;
+                        app.subagents.meta[idx].cleanup = .none;
                     }
                 }
                 app.cleanup.apply_result(req.generation, ended.items, "");
-                if (app.current()) |cur| try runner.load_session_workers(arena, cur);
+                if (app.current()) |cur| try runner.load_session_subagents(arena, cur);
             },
         }
     }
 
-    fn perform_scripted_worker_resume(runner: *Runner, arena: Allocator) !void {
+    fn perform_scripted_subagent_resume(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
         const pending = app.pending_resume orelse return;
         app.pending_resume = null;
@@ -1450,23 +1450,23 @@ const Runner = struct {
                 return;
             }
         }
-        remove_id(runner.gpa, &runner.paused_workers, run_id);
-        try append_unique_id(runner.gpa, &runner.resumed_workers, run_id);
-        if (app.workers.find(run_id)) |worker| {
-            const idx = @backingInt(worker);
-            app.workers.states[idx] = .running;
-            app.workers.meta[idx].paused = false;
+        remove_id(runner.gpa, &runner.paused_subagents, run_id);
+        try append_unique_id(runner.gpa, &runner.resumed_subagents, run_id);
+        if (app.subagents.find(run_id)) |subagent| {
+            const idx = @backingInt(subagent);
+            app.subagents.states[idx] = .running;
+            app.subagents.meta[idx].paused = false;
         }
         app.toasts.push(.info, try arena.print("Resume: {s}", .{run_id}), until);
     }
 
-    fn perform_scripted_set_worker_model(
+    fn perform_scripted_set_subagent_model(
         runner: *Runner,
         arena: Allocator,
-        pick: @FieldType(ymir_app.app.Intent, "set_worker_model"),
+        pick: @FieldType(ymir_app.app.Intent, "set_subagent_model"),
     ) !void {
         const app = runner.app;
-        const run_id = try arena.dupe(u8, pick.worker.get());
+        const run_id = try arena.dupe(u8, pick.subagent.get());
         var model: ?[]const u8 = null;
         var thinking: ?[]const u8 = null;
         const sent = switch (pick.chosen) {
@@ -1496,7 +1496,7 @@ const Runner = struct {
             }
         }
         var updated = false;
-        for (runner.worker_models.items) |*entry| {
+        for (runner.subagent_models.items) |*entry| {
             if (!std.mem.eql(u8, entry.session, run_id)) continue;
             if (model) |m| {
                 if (entry.model) |old| runner.gpa.free(old);
@@ -1515,42 +1515,42 @@ const Runner = struct {
             const model_copy = if (model) |m| try runner.gpa.dupe(u8, m) else null;
             errdefer if (model_copy) |m| runner.gpa.free(m);
             const thinking_copy = if (thinking) |t| try runner.gpa.dupe(u8, t) else null;
-            try runner.worker_models.append(runner.gpa, .{
+            try runner.subagent_models.append(runner.gpa, .{
                 .session = session_copy,
                 .model = model_copy,
                 .thinking = thinking_copy,
             });
         }
-        if (app.workers.find(run_id)) |worker| {
-            const idx = @backingInt(worker);
-            if (model) |m| app.workers.meta[idx].model.set(m);
-            if (thinking) |t| app.workers.meta[idx].thinking.set(t);
+        if (app.subagents.find(run_id)) |subagent| {
+            const idx = @backingInt(subagent);
+            if (model) |m| app.subagents.meta[idx].model.set(m);
+            if (thinking) |t| app.subagents.meta[idx].thinking.set(t);
         }
         const msg = std.mem.print(&text_buffer, "{s} → {s}", .{ run_id, sent }) catch sent;
         app.toasts.push(.info, msg, now +| toasts.ERROR_MS);
     }
 
-    /// The scripted host's `vcs/diff` reply of each picked worker, counted as `link.zig`
-    /// `poll_subagent_diffs` counts a live one; a worker with no reply reads as failed.
+    /// The scripted host's `vcs/diff` reply of each picked subagent, counted as `link.zig`
+    /// `poll_subagent_diffs` counts a live one; a subagent with no reply reads as failed.
     fn poll_scripted_subagent_diffs(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
         const SubagentDiff = @FieldType(App, "subagent_diff");
-        const roster = app.workers.count;
+        const roster = app.subagents.count;
         if (roster == 0) return;
         const wall_ms = app.wall_ms;
         var candidates: [SubagentDiff.ENTRIES_MAX]SubagentDiff.Candidate = undefined;
         for (candidates[0..roster], 0..) |*candidate, index| {
             const i: u32 = @intCast(index);
-            const id = app.workers.session_id(i);
-            candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], wall_ms);
+            const id = app.subagents.session_id(i);
+            candidate.* = .of(id, app.subagents.states[i], &app.subagents.meta[i], wall_ms);
         }
         var picks: [SubagentDiff.READS_MAX]u32 = undefined;
         for (app.subagent_diff.begin(candidates[0..roster], wall_ms, &picks)) |index| {
             const candidate = candidates[index];
             const read: SubagentDiff.Read = read: {
                 const parsed = runner.host_state orelse break :read .failed;
-                for (parsed.value.worker_diffs) |entry| {
-                    if (!std.mem.eql(u8, entry.worker, candidate.id)) continue;
+                for (parsed.value.subagent_diffs) |entry| {
+                    if (!std.mem.eql(u8, entry.subagent, candidate.id)) continue;
                     if (entry.result.removed) break :read .gone;
                     break :read .{ .counts = try SubagentDiff.count_result(arena, entry.result) };
                 }
@@ -1751,7 +1751,7 @@ const Runner = struct {
         if (runner.real) |real| {
             const arena = runner.arena_state.allocator();
             runner.app.toasts.live_ms = runner.screen.now_ms();
-            // A real host's workers end in wall time; the scripted host keeps 0.
+            // A real host's subagents end in wall time; the scripted host keeps 0.
             runner.app.wall_ms = std.Io.Timestamp.now(runner.io, .real).toMilliseconds();
             host_changed = real.pump(runner.app, arena, runner.now_ms());
         } else if (runner.usage_host) |*host| {
@@ -2109,8 +2109,8 @@ const Runner = struct {
             },
             .write_setting => |chosen| return runner.log_setting(chosen),
             .none,
-            .worker_read,
-            .worker_poll,
+            .subagent_read,
+            .subagent_poll,
             .more_sessions,
             .older_items,
             .create,
@@ -2134,12 +2134,12 @@ const Runner = struct {
             .end_session,
             .read_plan,
             .cancel_dialogs,
-            .quit_pause_workers,
-            .worker_resume,
+            .quit_pause_subagents,
+            .subagent_resume,
             .cleanup_request,
             .rename_session,
             .refresh_projects,
-            .set_worker_model,
+            .set_subagent_model,
             => return .{},
             .btw => |which| {
                 const current = app.current() orelse return .{};
@@ -2337,24 +2337,27 @@ const Runner = struct {
         // A chat path chip is a file chip when the Files host has the file.
         if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
         switch (intent) {
-            .none, .grammars_status, .grammars_install, .grammars_never, .worker_poll => {},
-            .worker_read => try runner.load_scripted_worker(arena),
-            .set_worker_model => |pick| try runner.perform_scripted_set_worker_model(arena, pick),
+            .none, .grammars_status, .grammars_install, .grammars_never, .subagent_poll => {},
+            .subagent_read => try runner.load_scripted_subagent(arena),
+            .set_subagent_model => |pick| try runner.perform_scripted_set_subagent_model(
+                arena,
+                pick,
+            ),
             // The scripted host does not serve `session/close`.
             .end_request, .end_session => app.end_taken = null,
             .cancel_dialogs => app.pending_dialog_cancels.clear(),
-            .quit_pause_workers => {
-                for (0..app.workers.count) |i| {
-                    if (app.workers.states[i] == .running or app.workers.states[i] == .queued) {
-                        const id = app.workers.session_id(@intCast(i));
-                        try append_unique_id(runner.gpa, &runner.paused_workers, id);
-                        app.workers.states[i] = .sleeping;
-                        app.workers.meta[i].paused = true;
+            .quit_pause_subagents => {
+                for (0..app.subagents.count) |i| {
+                    if (app.subagents.states[i] == .running or app.subagents.states[i] == .queued) {
+                        const id = app.subagents.session_id(@intCast(i));
+                        try append_unique_id(runner.gpa, &runner.paused_subagents, id);
+                        app.subagents.states[i] = .sleeping;
+                        app.subagents.meta[i].paused = true;
                     }
                 }
                 app.quit_dialog.pause_completed();
             },
-            .worker_resume => try runner.perform_scripted_worker_resume(arena),
+            .subagent_resume => try runner.perform_scripted_subagent_resume(arena),
             .cleanup_request => try runner.perform_scripted_cleanup(arena),
             .interrupt => {
                 if (!app.command_running() and app.turn_running()) {
@@ -2497,8 +2500,8 @@ const Runner = struct {
                 const session = runner.scripted_find(app.session_id(index)) orelse return;
                 try runner.open_session(session, .existing);
                 if (pending) |pending_run| {
-                    if (app.workers.find(pending_run.get())) |worker| app.open_worker(
-                        @backingInt(worker),
+                    if (app.subagents.find(pending_run.get())) |subagent| app.open_subagent(
+                        @backingInt(subagent),
                     );
                 }
             },
@@ -2697,7 +2700,7 @@ const Runner = struct {
         const parent = try arena.dupe(u8, app.btw.parent_of(current));
         if (app.btw.side_of(parent)) |known| {
             const side = try arena.dupe(u8, known);
-            if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+            if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
             if (!std.mem.eql(u8, side, current)) {
                 const idx = runner.scripted_find(side) orelse return false;
                 try runner.open_session(idx, .existing);
@@ -2717,7 +2720,7 @@ const Runner = struct {
                     try runner.setting_update(side_idx, .session, "mode", mode_name);
                     try runner.open_session(side_idx, .existing);
                     app.btw.set_mode(side, parent_mode);
-                    if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+                    if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
                     app.focus = .composer;
                     return true;
                 }
@@ -2746,7 +2749,7 @@ const Runner = struct {
         try runner.app.btw.set(parent, side_id);
         try runner.open_session(side_idx, .existing);
         runner.app.btw.set_mode(side_id, parent_mode);
-        if (runner.app.active_worker_tab() != null) runner.app.activate_worker_tab(null);
+        if (runner.app.active_subagent_tab() != null) runner.app.activate_subagent_tab(null);
         runner.app.focus = .composer;
         return true;
     }
@@ -2799,7 +2802,7 @@ const Runner = struct {
 
     fn scripted_btw_leave(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
-        if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+        if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
         const current = app.current() orelse return;
         if (!app.btw.is_side(current)) return;
         const parent = try arena.dupe(u8, app.btw.parent_of(current));
@@ -4042,7 +4045,7 @@ pub fn run(
     app.install_skills.available = home != null;
     try app.window_themes.start(gpa, io, home);
     try persistence.restore(&app, project_root);
-    try persistence.restore_workers(io, &app);
+    try persistence.restore_subagents(io, &app);
     // The window starts with the keys in the prompt.
     app.focus = .composer;
     app.palette.skill_rows = false;

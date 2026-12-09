@@ -180,7 +180,7 @@ test "plan view: markdown formats plan details and export_markdown writes file" 
             .n = 1,
             .title = "Parse wire",
             .state = .done,
-            .who = "worker_a",
+            .who = "subagent_a",
             .summary = "Decoded plan/read.",
         },
         .{
@@ -212,9 +212,9 @@ test "plan view: markdown formats plan details and export_markdown writes file" 
         \\
         \\Close remaining GUI plan rows.
         \\
-        \\- [x] **1. Parse wire** · worker_a
+        \\- [x] **1. Parse wire** · subagent_a
         \\  Decoded plan/read.
-        \\- [ ] **2. Render view** _(blocked)_ · needs 1 · uses 1 (ask worker_a)
+        \\- [ ] **2. Render view** _(blocked)_ · needs 1 · uses 1 (ask subagent_a)
         \\  - [x] 1. Compiles
         \\  - [!] 2. No leaks — check gpa
         \\  - [ ] 3. Reviewed
@@ -264,7 +264,7 @@ test "plan view: /plan intercepts composer submit locally and appends expanded r
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const wire_steps = [_]wire.PlanStep{
-        .{ .step = 1, .title = "Ship plan view", .state = .done, .worker = "w1" },
+        .{ .step = 1, .title = "Ship plan view", .state = .done, .subagent = "w1" },
     };
     const wire_plans = [_]wire.Plan{
         .{ .id = 3, .title = "Delivery", .state = .open, .steps = &wire_steps },
@@ -342,8 +342,8 @@ test "plan view: opens from add-view menu, renders empty and populated states, c
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const p1_steps = [_]wire.PlanStep{
-        .{ .step = 1, .title = "First step", .state = .done, .worker = "w1" },
-        .{ .step = 2, .title = "Second step", .state = .active, .worker = "w2" },
+        .{ .step = 1, .title = "First step", .state = .done, .subagent = "w1" },
+        .{ .step = 2, .title = "Second step", .state = .active, .subagent = "w2" },
     };
     const p2_steps = [_]wire.PlanStep{
         .{ .step = 1, .title = "Older step", .state = .done },

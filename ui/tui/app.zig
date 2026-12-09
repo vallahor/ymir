@@ -2,7 +2,7 @@
 const std = @import("std");
 const client_file = @import("ymir_client");
 const status_file = @import("ymir_app").status;
-const worker_activity = @import("ymir_app").subagent_activity;
+const subagent_activity = @import("ymir_app").subagent_activity;
 const ProviderUsage = @import("ymir_app").ProviderUsage;
 const event = @import("ymui").event;
 const wire = client_file.wire;
@@ -93,7 +93,7 @@ title_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
 title_len: u16 = 0,
 notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
 notice_len: u16 = 0,
-workflow_bytes: [worker_activity.NOW_BYTES_MAX]u8 = undefined,
+workflow_bytes: [subagent_activity.NOW_BYTES_MAX]u8 = undefined,
 workflow_len: u16 = 0,
 workflow_session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 workflow_session_len: u8 = 0,
@@ -139,13 +139,13 @@ pub fn workflow_text(app: *const App) []const u8 {
     return app.workflow_bytes[0..app.workflow_len];
 }
 
-pub fn update_worker(app: *App, info: wire.SubagentInfo) void {
+pub fn update_subagent(app: *App, info: wire.SubagentInfo) void {
     if (info.workflow) |wf| {
-        const line = worker_activity.workflow_line(.{
+        const line = subagent_activity.workflow_line(.{
             .name = wf.name,
             .step = wf.step,
             .verb = wf.verb,
-            .state = worker_activity.WorkflowState.parse(wf.state),
+            .state = subagent_activity.WorkflowState.parse(wf.state),
             .reason = wf.reason,
         }, &app.workflow_bytes);
         app.workflow_len = @intCast(line.len);
@@ -210,7 +210,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.status.usage.select(.quota);
         app.status.clear();
     }
-    for (snapshot.workers) |worker| app.update_worker(worker);
+    for (snapshot.subagents) |subagent| app.update_subagent(subagent);
     app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
     app.status.usage.source_changed();
     if (client.serves(.@"session/read")) {
@@ -322,7 +322,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 update.data,
                 options,
             ) catch return error.BadMessage;
-            app.update_worker(data);
+            app.update_subagent(data);
         },
         else => {},
     }
@@ -574,11 +574,11 @@ fn settings_input(
     }
 }
 
-test "tui: workflow line formats from worker info and drops empty parts" {
+test "tui: workflow line formats from subagent info and drops empty parts" {
     var app = App.init(std.testing.allocator, .{ .root = "/tmp" }, "/tmp");
     defer app.deinit();
 
-    app.update_worker(.{
+    app.update_subagent(.{
         .session = "yw_wf",
         .state = "running",
         .agent = "workflow",
@@ -596,7 +596,7 @@ test "tui: workflow line formats from worker info and drops empty parts" {
         app.workflow_text(),
     );
 
-    app.update_worker(.{
+    app.update_subagent(.{
         .session = "yw_wf",
         .state = "running",
         .agent = "workflow",
@@ -613,7 +613,7 @@ test "tui: workflow line formats from worker info and drops empty parts" {
         app.workflow_text(),
     );
 
-    app.update_worker(.{
+    app.update_subagent(.{
         .session = "yw_wf",
         .state = "done",
     });

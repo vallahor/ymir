@@ -1,7 +1,7 @@
-//! Quit guard modal when workers of this window's sessions are still running
+//! Quit guard modal when subagents of this window's sessions are still running
 //! (src/gui/app_quit.odin). Decides whether to quit immediately or ask (Stop and save ·
 //! Keep running · Cancel), estimates prompt-cache rebuild cost, supports Remember, and
-//! triggers worker tree pausing within a bounded deadline.
+//! triggers subagent tree pausing within a bounded deadline.
 
 const QuitDialog = @This();
 const std = @import("std");
@@ -25,7 +25,7 @@ pub const LIVE_MAX: u32 = 64;
 pub const COST_LINE_BYTES_MAX: u32 = 256;
 pub const TOKEN_BYTES_MAX: u32 = 32;
 
-/// Snapshot of one worker run inspected at quit time (src/gui/app_quit.odin:39).
+/// Snapshot of one subagent run inspected at quit time (src/gui/app_quit.odin:39).
 pub const SubagentSnap = struct {
     id: []const u8 = "",
     name: []const u8 = "",
@@ -43,11 +43,11 @@ pub const SubagentSnap = struct {
     }
 };
 
-/// Estimated prompt-cache rebuild cost of stopping live workers (src/gui/app_quit.odin:49).
+/// Estimated prompt-cache rebuild cost of stopping live subagents (src/gui/app_quit.odin:49).
 pub const QuitCost = struct {
     tokens: u64 = 0,
     usd: f64 = 0,
-    /// True when every worker with tokens has a known built-in cache-write price.
+    /// True when every subagent with tokens has a known built-in cache-write price.
     priced: bool = true,
     /// Shortest cache lifetime in minutes among providers (0 = unknown).
     ttl_min: u32 = 0,
@@ -57,13 +57,13 @@ pub const QuitCost = struct {
 pub const Outcome = struct {
     /// True when the application should proceed to exit now.
     should_quit: bool = false,
-    /// True when live workers should be paused (Stop and save).
-    pause_workers: bool = false,
-    /// Non-null when Remember was checked and the `quit_workers` setting changed.
+    /// True when live subagents should be paused (Stop and save).
+    pause_subagents: bool = false,
+    /// Non-null when Remember was checked and the `quit_subagents` setting changed.
     remember_setting: ?QuitSubagents = null,
 };
 
-/// Progress state when pausing worker trees before shutdown.
+/// Progress state when pausing subagent trees before shutdown.
 pub const PausePhase = enum(u8) {
     idle,
     pausing,
@@ -130,10 +130,13 @@ pub fn quit_choice(setting: QuitSubagents, remote: bool) QuitSubagents {
     return setting;
 }
 
-/// Collects live (running, not paused) ymir worker runs into `out` (src/gui/app_quit.odin:39).
-pub fn quit_live(workers: []const SubagentSnap, out: *[LIVE_MAX]SubagentSnap) []const SubagentSnap {
+/// Collects live (running, not paused) ymir subagent runs into `out` (src/gui/app_quit.odin:39).
+pub fn quit_live(
+    subagents: []const SubagentSnap,
+    out: *[LIVE_MAX]SubagentSnap,
+) []const SubagentSnap {
     var count: usize = 0;
-    for (workers) |w| {
+    for (subagents) |w| {
         if (!w.is_live()) continue;
         if (count >= LIVE_MAX) break;
         out[count] = w;
@@ -142,10 +145,10 @@ pub fn quit_live(workers: []const SubagentSnap, out: *[LIVE_MAX]SubagentSnap) []
     return out[0..count];
 }
 
-/// Checks whether a session owns at least one live (running, not paused) worker
+/// Checks whether a session owns at least one live (running, not paused) subagent
 /// (src/gui/app_quit.odin:153).
-pub fn quit_session_live(workers: []const SubagentSnap) bool {
-    for (workers) |w| {
+pub fn quit_session_live(subagents: []const SubagentSnap) bool {
+    for (subagents) |w| {
         if (w.is_live()) return true;
     }
     return false;
@@ -162,9 +165,9 @@ pub fn quit_ttl_min(model: []const u8) u32 {
 }
 
 /// Estimates total tokens, cache-write rebuild USD, and shortest TTL (src/gui/app_quit.odin:55).
-pub fn quit_cost(workers: []const SubagentSnap) QuitCost {
+pub fn quit_cost(subagents: []const SubagentSnap) QuitCost {
     var c: QuitCost = .{ .priced = true };
-    for (workers) |w| {
+    for (subagents) |w| {
         c.tokens +|= w.ctx_tokens;
         if (w.ctx_tokens > 0) {
             if (cache_write_price(w.model)) |rate| {
@@ -249,7 +252,7 @@ pub fn request(
     switch (quit_choice(setting.*, remote)) {
         .stop => {
             q.go = true;
-            return .{ .should_quit = true, .pause_workers = true };
+            return .{ .should_quit = true, .pause_subagents = true };
         },
         .keep => {
             q.go = true;
@@ -277,12 +280,12 @@ pub fn answer(q: *QuitDialog, how: QuitSubagents, setting: *QuitSubagents) Outco
     q.go = true;
     return .{
         .should_quit = true,
-        .pause_workers = how == .stop,
+        .pause_subagents = how == .stop,
         .remember_setting = remembered,
     };
 }
 
-/// Starts pausing live worker trees within `QUIT_STOP_MAX_MS` (src/gui/app_quit.odin:128).
+/// Starts pausing live subagent trees within `QUIT_STOP_MAX_MS` (src/gui/app_quit.odin:128).
 pub fn begin_stop(q: *QuitDialog, live_sessions: u32, now_ms: u64) void {
     q.phase = if (live_sessions > 0) .pausing else .done;
     q.pause_started_ms = now_ms;
@@ -313,12 +316,12 @@ pub fn take_outcome(q: *QuitDialog) ?Outcome {
     return out;
 }
 
-/// Draws the quit confirmation modal with live worker list, cache cost, Remember checkbox,
+/// Draws the quit confirmation modal with live subagent list, cache cost, Remember checkbox,
 /// and Cancel / Keep running / Stop and save buttons (src/gui/app_quit.odin:197).
 pub fn draw(
     q: *QuitDialog,
     ctx: *Context,
-    workers: []const SubagentSnap,
+    subagents: []const SubagentSnap,
     setting: *QuitSubagents,
 ) ymui.context.Error!void {
     const metrics = &ctx.metrics;
@@ -338,7 +341,7 @@ pub fn draw(
     defer modal.end(ctx);
 
     var live_buf: [LIVE_MAX]SubagentSnap = undefined;
-    const live = quit_live(workers, &live_buf);
+    const live = quit_live(subagents, &live_buf);
     var title_buf: [64]u8 = undefined;
     const title = if (live.len == 1)
         "1 subagent running"

@@ -1574,7 +1574,7 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         kit.content_tag = true;
         ctx.refresh(@src());
     }
-    _ = try EmptyState.new("No workers")
+    _ = try EmptyState.new("No subagents")
         .variant(.compact)
         .tag("content_empty_compact")
         .description("Compact variant for menus and inline lists.")

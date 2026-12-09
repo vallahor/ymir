@@ -45,7 +45,7 @@ pub fn open(app: *App, renderer: *Renderer) bool {
         changed = true;
     }
 
-    const timelines = [_]*const Timeline{ &app.timeline, &app.worker_timeline };
+    const timelines = [_]*const Timeline{ &app.timeline, &app.subagent_timeline };
     for (0..LOADS_PER_FRAME_MAX) |_| {
         const read = app.images.read_next(
             app.gpa,

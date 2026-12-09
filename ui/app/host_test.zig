@@ -1140,10 +1140,10 @@ fn git_in(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []c
     if (!result.term.success()) return error.GitFailed;
 }
 
-// The old app's lesson docs/lessons/worker-view/sidebar-git-counts.md: its check is that the
+// The old app's lesson docs/lessons/subagent-view/sidebar-git-counts.md: its check is that the
 // sidebar counts equal the Changes view counts for one repository.
 // no reference test: the reference test is an Odin git fixture (src/git/sidebar_counts_test.odin)
-test "worker diff: a real host: the sidebar count of a vcs/diff read equals the Diff view totals" {
+test "subagent diff: real host: sidebar count of a vcs/diff read equals Diff view totals" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

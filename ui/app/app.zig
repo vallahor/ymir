@@ -52,8 +52,8 @@ const ProviderUsage = @import("ProviderUsage.zig");
 const spend_watch = @import("spend_watch.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const Continuation = @import("Continuation.zig");
-const worker_tabs = @import("subagent_tabs.zig");
-const worker_activity = @import("subagent_activity.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
+const subagent_activity = @import("subagent_activity.zig");
 pub const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
@@ -103,7 +103,7 @@ pub const PopupStyle = enum(u8) { modal, flow };
 pub const Popup = enum(u8) { none, card, grammars, palette, menu, mention, skills };
 
 /// What the frame asks of the server.
-pub const OlderTarget = enum { session, worker };
+pub const OlderTarget = enum { session, subagent };
 
 pub const Intent = union(enum) {
     none,
@@ -113,12 +113,12 @@ pub const Intent = union(enum) {
     restart_session,
     /// Fetch the next server page of the open project.
     more_sessions,
-    /// Read the items before the first row of the open session or worker tab (`session/items`).
+    /// Read the items before the first row of the open session or subagent tab (`session/items`).
     older_items: OlderTarget,
-    /// Read the selected worker's identity without switching the root subscription.
-    worker_read,
-    /// Ask for the events of the worker on screen after its last one (`SubagentLoad.polled`).
-    worker_poll,
+    /// Read the selected subagent's identity without switching the root subscription.
+    subagent_read,
+    /// Ask for the events of the subagent on screen after its last one (`SubagentLoad.polled`).
+    subagent_poll,
     /// Make a session in the project, then open it.
     create,
     /// Start chat on the start view: make a session with the model and thinking level picked
@@ -156,8 +156,8 @@ pub const Intent = union(enum) {
     palette_load,
     /// The palette's choice: `settings/write` at the scope of its key.
     write_setting: palette_file.Chosen,
-    /// The models level's choice for a worker: `subagents/set_model`.
-    set_worker_model: palette_file.SubagentPick,
+    /// The models level's choice for a subagent: `subagents/set_model`.
+    set_subagent_model: palette_file.SubagentPick,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
@@ -185,16 +185,16 @@ pub const Intent = union(enum) {
     /// Cancel all pending open dialogs on a session or project change
     /// (src/gui/app_dialogs.odin:75).
     cancel_dialogs,
-    /// Pause live worker trees when quitting with Stop and save (src/gui/app_quit.odin:128).
-    quit_pause_workers,
-    /// A paused worker's menu → Resume: `subagents/resume` for `pending_resume`
-    /// (src/gui/app_worker_model.odin:177).
-    worker_resume,
-    /// Fetch discard plan or resolve waiting worker cleanups (src/gui/app_cleanup.odin:83).
+    /// Pause live subagent trees when quitting with Stop and save (src/gui/app_quit.odin:128).
+    quit_pause_subagents,
+    /// A paused subagent's menu → Resume: `subagents/resume` for `pending_resume`
+    /// (src/gui/app_subagent_model.odin:177).
+    subagent_resume,
+    /// Fetch discard plan or resolve waiting subagent cleanups (src/gui/app_cleanup.odin:83).
     cleanup_request,
     /// Save an edited session title to the host: `session/update`.
     rename_session,
-    /// Reload project session lists and worker rosters.
+    /// Reload project session lists and subagent rosters.
     refresh_projects,
     /// ⌘N, ⌘⇧T: show the side session of the open session, forked when it has none.
     btw: @import("Btw.zig").Open,
@@ -294,19 +294,19 @@ pub const SessionEntry = struct {
 };
 
 pub const SubagentLoad = struct {
-    id: ?worker_tabs.RunId = null,
-    state: worker_tabs.Load = .loading,
+    id: ?subagent_tabs.RunId = null,
+    state: subagent_tabs.Load = .loading,
     /// Read from its run folder: no runner on the host sends its events, so the tab asks for
-    /// the events after its last one (`follow_worker_run`).
+    /// the events after its last one (`follow_subagent_run`).
     polled: bool = false,
     /// When the next ask is due, in frame ms; 0: not set yet.
     poll_ms: u64 = 0,
-    /// The ask after the worker's end went out: its last events are in.
+    /// The ask after the subagent's end went out: its last events are in.
     end_read: bool = false,
 };
 
-/// How often a worker tab asks for the new events of a run read from its run folder.
-pub const WORKER_POLL_MS: u64 = 1000;
+/// How often a subagent tab asks for the new events of a run read from its run folder.
+pub const SUBAGENT_POLL_MS: u64 = 1000;
 
 pub const RowStatus = enum(u8) { idle, running, waiting, failed };
 pub const CloseOutcome = enum(u8) { closed, switched, kept_empty, blocked, not_open };
@@ -412,7 +412,7 @@ pub const App = struct {
     store: std.ArrayList(u8) = .empty,
     /// The sidebar's cursor.
     selected: u32 = 0,
-    // Most recently opened first. Unvisited entries hold restored worker orders.
+    // Most recently opened first. Unvisited entries hold restored subagent orders.
     views: std.ArrayList(@import("session_views.zig").View) = .empty,
     order_pending: bool = false,
     new_draft_key: []const u8 = "",
@@ -423,7 +423,7 @@ pub const App = struct {
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
     title_drag: title_strip.Drag = .{},
-    workers: worker_tabs.Tabs = .{},
+    subagents: subagent_tabs.Tabs = .{},
     subagent_profiles: @import("SubagentProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
@@ -434,33 +434,33 @@ pub const App = struct {
     tz_offset_s: ?i64 = null,
     local_time: bool = false,
     masked_hash: u64 = 0,
-    workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
-    /// At most this many workers run at once: the note of a queued worker names it.
-    workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
-    workers_max_session: i32 = @as(@import("state.zig").Settings, .{}).workers_max_session,
-    /// `workers_max` and `workers_max_session` as the link last sent them to the host
+    subagents_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).subagents_cleanup_s,
+    /// At most this many subagents run at once: the note of a queued subagent names it.
+    subagents_max: i32 = @as(@import("state.zig").Settings, .{}).subagents_max,
+    subagents_max_session: i32 = @as(@import("state.zig").Settings, .{}).subagents_max_session,
+    /// `subagents_max` and `subagents_max_session` as the link last sent them to the host
     /// (`x-ymir/subagents/limits`); `started`: sent once on this link.
     limits_sync: struct { global: i32 = 0, session: i32 = 0, started: bool = false } = .{},
-    workers_extra: i32 = @as(@import("state.zig").Settings, .{}).workers_extra,
-    worker_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).worker_quota_confirm,
-    quit_workers: @import("state.zig").QuitSubagents = .ask,
+    subagents_extra: i32 = @as(@import("state.zig").Settings, .{}).subagents_extra,
+    subagent_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).subagent_quota_confirm,
+    quit_subagents: @import("state.zig").QuitSubagents = .ask,
     prewalk: bool = false,
-    /// The worker whose own session fills `worker_timeline`, and how far its read came.
+    /// The subagent whose own session fills `subagent_timeline`, and how far its read came.
     subagent_load: SubagentLoad = .{},
-    /// The live recorded-edit counts of the workers for their sidebar rows.
+    /// The live recorded-edit counts of the subagents for their sidebar rows.
     subagent_diff: @import("SubagentDiff.zig") = .{},
-    /// The timeline of the worker on screen, read only.
-    worker_timeline: Timeline,
-    worker_view: timeline_view.View = .{},
-    subagent_cache: worker_tabs.SubagentViewCache = .{},
-    panel_keep: worker_tabs.PanelKeep = .{},
-    main_expanded: worker_tabs.ExpandedSet = .empty,
-    worker_expanded: worker_tabs.ExpandedSet = .empty,
-    subs_poll: worker_tabs.PollCadence = .{},
+    /// The timeline of the subagent on screen, read only.
+    subagent_timeline: Timeline,
+    subagent_view: timeline_view.View = .{},
+    subagent_cache: subagent_tabs.SubagentViewCache = .{},
+    panel_keep: subagent_tabs.PanelKeep = .{},
+    main_expanded: subagent_tabs.ExpandedSet = .empty,
+    subagent_expanded: subagent_tabs.ExpandedSet = .empty,
+    subs_poll: subagent_tabs.PollCadence = .{},
     ui_state: state_file.State = state_file.defaults(.{}),
-    pending_rename_id: ?worker_tabs.RunId = null,
-    /// The worker that the sidebar menu's Resume wakes.
-    pending_resume: ?worker_tabs.RunId = null,
+    pending_rename_id: ?subagent_tabs.RunId = null,
+    /// The subagent that the sidebar menu's Resume wakes.
+    pending_resume: ?subagent_tabs.RunId = null,
     pending_rename_title: [TITLE_BYTES_MAX]u8 = undefined,
     pending_rename_len: u16 = 0,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
@@ -562,7 +562,7 @@ pub const App = struct {
     agent_exited: bool = false,
     /// Monotonic view clock (ms) for strict MRU timestamps in `views`.
     view_clock_ms: u64 = 0,
-    /// The wall clock in Unix milliseconds, set before each frame; 0: unknown. A worker's
+    /// The wall clock in Unix milliseconds, set before each frame; 0: unknown. A subagent's
     /// `ended_ms` is wall time, so its cleanup can count the time the app was closed.
     wall_ms: i64 = 0,
     /// Most recently closed session id (for Undo/reopen).
@@ -637,14 +637,14 @@ pub const App = struct {
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
-    /// Quit guard modal when workers are running (src/gui/app_quit.odin).
+    /// Quit guard modal when subagents are running (src/gui/app_quit.odin).
     quit_dialog: QuitDialog = .{},
     layout_dialog: LayoutDialog = .{},
     pending_dock_command: palette_file.CommandHook = .none,
-    quit_workers_changed: bool = false,
+    quit_subagents_changed: bool = false,
     /// True when attached to a remote server: quit forces Keep (src/gui/app_quit.odin:34).
     remote_host: bool = false,
-    /// Worker cleanup modal (src/gui/app_cleanup.odin).
+    /// Subagent cleanup modal (src/gui/app_cleanup.odin).
     cleanup: CleanupDialog = .{},
     cleanup_pending: ?CleanupDialog.PendingRequest = null,
     /// Pending dialog cancellations queued on session/project switch (src/gui/app_dialogs.odin:75).
@@ -659,18 +659,18 @@ pub const App = struct {
     notify_was_busy: bool = false,
     /// Pending undo action that needs host/state persistence outside App.
     pending_undo: ?toasts_file.Action = null,
-    /// Worker bar planner popup toggle state (src/gui/app_dialogs.odin:253).
-    worker_plan_popup_open: bool = false,
+    /// Subagent bar planner popup toggle state (src/gui/app_dialogs.odin:253).
+    subagent_plan_popup_open: bool = false,
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
-    worker_bar_bottom: bool = false,
-    /// The worker bar's height in the last layout (pixels); null: not measured yet.
-    worker_bar_height: ?f32 = null,
+    subagent_bar_bottom: bool = false,
+    /// The subagent bar's height in the last layout (pixels); null: not measured yet.
+    subagent_bar_height: ?f32 = null,
     /// Standalone prompt text queued by `Intent.send_prompt` (e.g., Diff comment Prompt).
     direct_prompt: std.ArrayList(u8) = .empty,
 
     pub const SESSION_PANEL_KEEPS_MAX = 64;
-    /// The panel choices of a session's own view, or of a worker view by its id.
+    /// The panel choices of a session's own view, or of a subagent view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
         right_item: ?dock_file.Item = null,
@@ -699,7 +699,7 @@ pub const App = struct {
         return .{
             .gpa = gpa,
             .timeline = .init(gpa),
-            .worker_timeline = .init(gpa),
+            .subagent_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
             .subagent_profiles = .init(gpa),
@@ -717,12 +717,12 @@ pub const App = struct {
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
         app.timeline.deinit();
-        app.worker_timeline.deinit();
-        app.worker_view.deinit(app.gpa);
+        app.subagent_timeline.deinit();
+        app.subagent_view.deinit(app.gpa);
         app.subagent_cache.deinit(app.gpa);
         app.panel_keep.deinit(app.gpa);
         app.main_expanded.deinit(app.gpa);
-        app.worker_expanded.deinit(app.gpa);
+        app.subagent_expanded.deinit(app.gpa);
         app.ui_state.deinit(app.gpa);
         app.card.deinit();
         app.view.deinit(app.gpa);
@@ -760,19 +760,19 @@ pub const App = struct {
     }
 
     pub fn files_session(app: *const App) ?[]const u8 {
-        if (app.active_worker_tab()) |tab| return app.worker_tab_id(tab);
+        if (app.active_subagent_tab()) |tab| return app.subagent_tab_id(tab);
         return app.current();
     }
 
-    pub fn worker_count(app: *const App) u32 {
-        return app.workers.count;
+    pub fn subagent_count(app: *const App) u32 {
+        return app.subagents.count;
     }
 
-    pub fn worker_label(app: *const App, index: u32) []const u8 {
-        std.debug.assert(index < app.worker_count());
-        const identity = &app.workers.identities[index];
+    pub fn subagent_label(app: *const App, index: u32) []const u8 {
+        std.debug.assert(index < app.subagent_count());
+        const identity = &app.subagents.identities[index];
         if (identity.display_len > 0) return identity.display[0..identity.display_len];
-        const id = app.workers.session_id(index);
+        const id = app.subagents.session_id(index);
         const name = if (identity.name_len) |len| blk: {
             if (len > 0) break :blk identity.name[0..len];
             break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
@@ -781,14 +781,14 @@ pub const App = struct {
         else
             "";
         if (name.len > 0 and !std.mem.eql(u8, name, id)) return name;
-        const plan_len = app.workers.plan_lengths[index];
-        if (plan_len > 0) return app.workers.plan_labels[index][0..plan_len];
+        const plan_len = app.subagents.plan_lengths[index];
+        if (plan_len > 0) return app.subagents.plan_labels[index][0..plan_len];
         return "Unnamed subagent";
     }
 
-    fn worker_raw_name(app: *const App, index: u32) []const u8 {
-        const identity = &app.workers.identities[index];
-        const id = app.workers.session_id(index);
+    fn subagent_raw_name(app: *const App, index: u32) []const u8 {
+        const identity = &app.subagents.identities[index];
+        const id = app.subagents.session_id(index);
         const name = if (identity.name_len) |len| blk: {
             if (len > 0) break :blk identity.name[0..len];
             break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
@@ -799,8 +799,8 @@ pub const App = struct {
         return if (name.len > 0 and !std.mem.eql(u8, name, id)) name else "";
     }
 
-    fn worker_target_title(app: *const App, index: u32) []const u8 {
-        const meta = &app.workers.meta[index];
+    fn subagent_target_title(app: *const App, index: u32) []const u8 {
+        const meta = &app.subagents.meta[index];
         const target_id = if (meta.of.len > 0)
             meta.of.get()
         else if (meta.parent_id.len > 0 and !std.mem.startsWith(u8, meta.parent_id.get(), "sup:"))
@@ -808,50 +808,50 @@ pub const App = struct {
         else
             "";
         if (target_id.len == 0) return "";
-        if (app.workers.find(target_id)) |target| {
+        if (app.subagents.find(target_id)) |target| {
             const idx = @backingInt(target);
-            const ident = &app.workers.identities[idx];
+            const ident = &app.subagents.identities[idx];
             if (ident.display_len > 0) return ident.display[0..ident.display_len];
-            return app.worker_raw_name(idx);
+            return app.subagent_raw_name(idx);
         }
         if (app.find_session(target_id)) |session| return app.session_title(session);
         return "";
     }
 
-    /// Standardized GUI display title for current-session worker `index`.
-    pub fn worker_display_title(
+    /// Standardized GUI display title for current-session subagent `index`.
+    pub fn subagent_display_title(
         app: *const App,
         index: u32,
-        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+        buffer: *[subagent_activity.DISPLAY_TITLE_BUF_MAX]u8,
     ) []const u8 {
-        std.debug.assert(index < app.worker_count());
-        const identity = &app.workers.identities[index];
-        const meta = &app.workers.meta[index];
-        const plan_len = app.workers.plan_lengths[index];
-        return worker_activity.derived_display_title(.{
+        std.debug.assert(index < app.subagent_count());
+        const identity = &app.subagents.identities[index];
+        const meta = &app.subagents.meta[index];
+        const plan_len = app.subagents.plan_lengths[index];
+        return subagent_activity.derived_display_title(.{
             .role = meta.role,
             .specialty = meta.specialty,
             .display_title = identity.display[0..identity.display_len],
-            .name = app.worker_raw_name(index),
-            .plan_label = if (plan_len > 0) app.workers.plan_labels[index][0..plan_len] else "",
-            .target_title = app.worker_target_title(index),
+            .name = app.subagent_raw_name(index),
+            .plan_label = if (plan_len > 0) app.subagents.plan_labels[index][0..plan_len] else "",
+            .target_title = app.subagent_target_title(index),
         }, buffer);
     }
 
-    /// Standardized GUI display title for open worker tab `index`.
-    pub fn worker_tab_display_title(
+    /// Standardized GUI display title for open subagent tab `index`.
+    pub fn subagent_tab_display_title(
         app: *const App,
         index: u32,
-        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+        buffer: *[subagent_activity.DISPLAY_TITLE_BUF_MAX]u8,
     ) []const u8 {
-        return app.worker_display_title(app.workers.index_at(index), buffer);
+        return app.subagent_display_title(app.subagents.index_at(index), buffer);
     }
 
-    /// Standardized GUI display title for background-session worker `index`.
-    pub fn background_worker_display_title(
+    /// Standardized GUI display title for background-session subagent `index`.
+    pub fn background_subagent_display_title(
         app: *const App,
         index: u32,
-        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+        buffer: *[subagent_activity.DISPLAY_TITLE_BUF_MAX]u8,
     ) []const u8 {
         std.debug.assert(index < app.side.background.count);
         const bg = &app.side.background;
@@ -884,7 +884,7 @@ pub const App = struct {
                 }
             }
         }
-        return worker_activity.derived_display_title(.{
+        return subagent_activity.derived_display_title(.{
             .role = meta.role,
             .specialty = meta.specialty,
             .name = if (!std.mem.eql(u8, name, run_id)) name else "",
@@ -892,112 +892,113 @@ pub const App = struct {
         }, buffer);
     }
 
-    /// Expanded tool/thinking blocks for the active view (expanded, src/gui/app_workers.odin:449).
-    pub fn expanded(app: *App) *worker_tabs.ExpandedSet {
-        return worker_tabs.active_expanded(
-            app.active_worker_tab() != null,
+    /// Expanded tool/thinking blocks for the active view (src/gui/app_subagents.odin:449).
+    pub fn expanded(app: *App) *subagent_tabs.ExpandedSet {
+        return subagent_tabs.active_expanded(
+            app.active_subagent_tab() != null,
             &app.main_expanded,
-            &app.worker_expanded,
+            &app.subagent_expanded,
         );
     }
 
-    /// True when the active worker tab is currently running
-    /// (worker_running, src/gui/app_workers.odin:454).
-    pub fn worker_running(app: *const App) bool {
-        return app.workers.active_running();
+    /// True when the active subagent tab is currently running
+    /// (subagent_running, src/gui/app_subagents.odin:454).
+    pub fn subagent_running(app: *const App) bool {
+        return app.subagents.active_running();
     }
 
-    fn save_active_worker_cache(app: *App) void {
-        const tab = app.active_worker_tab() orelse return;
-        const idx = app.workers.index_at(tab);
-        const id = app.workers.session_id(idx);
+    fn save_active_subagent_cache(app: *App) void {
+        const tab = app.active_subagent_tab() orelse return;
+        const idx = app.subagents.index_at(tab);
+        const id = app.subagents.session_id(idx);
         app.panel_keep.save(app.gpa, id, .{ .right_open = app.panels.shown(.right) });
-        if (app.worker_shown(tab) and app.subagent_load.state == .ready) {
-            const weight = app.worker_timeline.row_count() * 128 + app.worker_expanded.count() * 64;
+        if (app.subagent_shown(tab) and app.subagent_load.state == .ready) {
+            const weight = app.subagent_timeline.row_count() * 128 +
+                app.subagent_expanded.count() * 64;
             app.subagent_cache.put(
                 app.gpa,
-                app.workers.meta[idx].kind,
+                app.subagents.meta[idx].kind,
                 id,
                 .{
-                    .row_count = app.worker_timeline.row_count(),
-                    .settled = app.workers.states[idx] != .running,
+                    .row_count = app.subagent_timeline.row_count(),
+                    .settled = app.subagents.states[idx] != .running,
                 },
                 weight,
-                &app.worker_timeline,
-                &app.worker_expanded,
+                &app.subagent_timeline,
+                &app.subagent_expanded,
             );
             app.subagent_load = .{};
             // The cache took the timeline: the view's lines name rows that are gone.
-            app.worker_view.reset_content();
+            app.subagent_view.reset_content();
         }
     }
 
-    /// Puts the cached timeline of worker `index` back in `worker_timeline`, if the cache
+    /// Puts the cached timeline of subagent `index` back in `subagent_timeline`, if the cache
     /// keeps it. The view's lines name the rows and the revisions of the timeline it held
     /// before: a revision of one timeline says nothing about the rows of another, so the
     /// view lays out every row again.
-    fn restore_worker(app: *App, index: u32) void {
-        const id = app.workers.session_id(index);
+    fn restore_subagent(app: *App, index: u32) void {
+        const id = app.subagents.session_id(index);
         const restored = app.subagent_cache.take(
             app.gpa,
-            app.workers.meta[index].kind,
+            app.subagents.meta[index].kind,
             id,
             null,
-            &app.worker_timeline,
-            &app.worker_expanded,
+            &app.subagent_timeline,
+            &app.subagent_expanded,
         );
         if (restored == null) return;
-        app.worker_view.reset_content();
-        app.set_worker_load(id, .ready);
+        app.subagent_view.reset_content();
+        app.set_subagent_load(id, .ready);
     }
 
-    pub fn open_worker(app: *App, index: u32) void {
-        if (index >= app.worker_count()) return;
-        // A worker whose cleanup waits for you opens the cleanup modal, not its tab
+    pub fn open_subagent(app: *App, index: u32) void {
+        if (index >= app.subagent_count()) return;
+        // A subagent whose cleanup waits for you opens the cleanup modal, not its tab
         // (src/gui/main.odin:841).
-        if (app.workers.meta[index].needs_you) {
-            app.cleanup.open_worker(.{
-                .id = app.workers.session_id(index),
-                .label = app.worker_label(index),
-                .result = app.workers.meta[index].result.get(),
+        if (app.subagents.meta[index].needs_you) {
+            app.cleanup.open_subagent(.{
+                .id = app.subagents.session_id(index),
+                .label = app.subagent_label(index),
+                .result = app.subagents.meta[index].result.get(),
                 .needs_you = true,
             });
             return;
         }
-        if (app.active_worker_tab()) |cur_tab| {
-            if (app.workers.index_at(cur_tab) != index) app.save_active_worker_cache();
+        if (app.active_subagent_tab()) |cur_tab| {
+            if (app.subagents.index_at(cur_tab) != index) app.save_active_subagent_cache();
         } else if (app.current()) |cur_id| {
             app.panel_keep.save(app.gpa, cur_id, .{ .right_open = app.panels.shown(.right) });
         }
-        const target_id = app.workers.session_id(index);
+        const target_id = app.subagents.session_id(index);
         if (app.current() != null) {
             app.views.items[0].dismissed.show(target_id);
         }
-        app.workers.cleanup_at[index] = null;
-        app.workers.cleanup_plan[index] = false;
+        app.subagents.cleanup_at[index] = null;
+        app.subagents.cleanup_plan[index] = false;
         const left = app.diff_view_id();
-        app.workers.open(index);
+        app.subagents.open(index);
         app.switch_diff_view(left);
         if (app.panel_keep.load(target_id)) |choice| {
             if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
         }
-        app.restore_worker(index);
-        app.intent = .worker_read;
+        app.restore_subagent(index);
+        app.intent = .subagent_read;
     }
 
-    /// Dismiss a single resolved worker run across all open sessions
-    /// (dismiss_worker_id, src/gui/app_workers.odin:748).
-    pub fn dismiss_worker_id(app: *App, id: []const u8) void {
-        if (app.workers.find(id)) |worker| {
-            const idx = @backingInt(worker);
-            if (app.workers.find_tab(worker)) |tab| {
-                if (app.workers.active == tab) app.activate_worker_tab(null);
-                app.workers.close(tab);
+    /// Dismiss a single resolved subagent run across all open sessions
+    /// (dismiss_subagent_id, src/gui/app_subagents.odin:748).
+    pub fn dismiss_subagent_id(app: *App, id: []const u8) void {
+        if (app.subagents.find(id)) |subagent| {
+            const idx = @backingInt(subagent);
+            if (app.subagents.find_tab(subagent)) |tab| {
+                if (app.subagents.active == tab) app.activate_subagent_tab(null);
+                app.subagents.close(tab);
             }
             if (app.current() != null) {
                 const list = &app.views.items[0].dismissed;
                 list.reserve(app.gpa, 1) catch return;
-                list.hide_at(id, app.workers.states[idx], app.workers.meta[idx].ended_ms);
+                list.hide_at(id, app.subagents.states[idx], app.subagents.meta[idx].ended_ms);
             }
             app.side.forest_cache.invalidate();
         }
@@ -1019,7 +1020,7 @@ pub const App = struct {
 
     /// Request a host session rename (`session/update`) while updating the local display title.
     pub fn request_rename(app: *App, id: []const u8, title: []const u8) void {
-        const rid = worker_tabs.RunId.from(id) catch return;
+        const rid = subagent_tabs.RunId.from(id) catch return;
         const clipped = markdown.clip_utf8(title, app.pending_rename_title.len);
         @memcpy(app.pending_rename_title[0..clipped.len], clipped);
         app.pending_rename_len = @intCast(clipped.len);
@@ -1027,10 +1028,10 @@ pub const App = struct {
         app.intent = .rename_session;
     }
 
-    /// A paused worker's menu → Resume (src/gui/app_ctxmenu.odin:292).
-    pub fn request_resume(app: *App, id: worker_tabs.RunId) void {
+    /// A paused subagent's menu → Resume (src/gui/app_ctxmenu.odin:292).
+    pub fn request_resume(app: *App, id: subagent_tabs.RunId) void {
         app.pending_resume = id;
-        app.ask(.worker_resume);
+        app.ask(.subagent_resume);
     }
 
     /// First user prompt line from the open session's timeline (for `sidebar.new_title`).
@@ -1042,55 +1043,55 @@ pub const App = struct {
         return "";
     }
 
-    /// Reload project sessions and invalidate worker poll state
-    /// (refresh_projects, src/gui/app_workers.odin:908).
+    /// Reload project sessions and invalidate subagent poll state
+    /// (refresh_projects, src/gui/app_subagents.odin:908).
     pub fn refresh_projects(app: *App) void {
         app.subs_poll.invalidate();
         app.reload_projects();
-        if (app.active_worker_tab()) |tab| {
-            if (tab >= app.worker_tab_count()) app.activate_worker_tab(null);
+        if (app.active_subagent_tab()) |tab| {
+            if (tab >= app.subagent_tab_count()) app.activate_subagent_tab(null);
         }
         app.intent = .refresh_projects;
     }
 
     /// Reset derived sidebar caches before installing a fresh project session list
-    /// (reload_projects, src/gui/app_workers.odin:927).
+    /// (reload_projects, src/gui/app_subagents.odin:927).
     pub fn reload_projects(app: *App) void {
         app.side.forest_cache.invalidate();
         app.side.item_count = 0;
     }
 
-    pub fn worker_rows(app: *const App, owner: u32) worker_tabs.Range {
-        if (app.is_current(owner)) return .{ .count = app.worker_count() };
+    pub fn subagent_rows(app: *const App, owner: u32) subagent_tabs.Range {
+        if (app.is_current(owner)) return .{ .count = app.subagent_count() };
         return app.side.background.range(app.session_id(owner));
     }
 
-    /// The workers of `owner` with no row each: past the slots, or waiting on a person.
-    pub fn worker_counts(app: *const App, owner: u32) worker_tabs.Counts {
-        if (app.is_current(owner)) return app.workers.counts;
+    /// The subagents of `owner` with no row each: past the slots, or waiting on a person.
+    pub fn subagent_counts(app: *const App, owner: u32) subagent_tabs.Counts {
+        if (app.is_current(owner)) return app.subagents.counts;
         return app.side.background.counts_of(app.session_id(owner));
     }
 
-    fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
-        if (current_owner) return app.workers.session_id(index);
+    fn subagent_id(app: *const App, current_owner: bool, index: u32) []const u8 {
+        if (current_owner) return app.subagents.session_id(index);
         return app.side.background.ids[index].get();
     }
 
-    pub fn worker_dependent_wait(
+    pub fn subagent_dependent_wait(
         app: *const App,
         owner: u32,
         index: u32,
-    ) worker_activity.DependentWait {
-        const dismissed: ?*const worker_tabs.Dismissals = if (app.view_index(
+    ) subagent_activity.DependentWait {
+        const dismissed: ?*const subagent_tabs.Dismissals = if (app.view_index(
             app.session_id(owner),
         )) |view|
             &app.views.items[view].dismissed
         else
             null;
-        var waits: [worker_tabs.WORKERS_MAX]worker_activity.DependentWait = undefined;
+        var waits: [subagent_tabs.SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
         if (app.is_current(owner)) {
-            if (index >= app.worker_count()) return .none;
-            app.workers.dependent_waits(dismissed, &waits);
+            if (index >= app.subagent_count()) return .none;
+            app.subagents.dependent_waits(dismissed, &waits);
             return waits[index];
         }
         const range = app.side.background.range(app.session_id(owner));
@@ -1099,48 +1100,48 @@ pub const App = struct {
         return waits[index - range.start];
     }
 
-    pub fn worker_listed(app: *const App, owner: u32, index: u32) bool {
+    pub fn subagent_listed(app: *const App, owner: u32, index: u32) bool {
         const view = app.view_index(app.session_id(owner)) orelse return true;
-        const id = app.worker_id(app.is_current(owner), index);
+        const id = app.subagent_id(app.is_current(owner), index);
         if (!app.views.items[view].dismissed.hidden(id)) return true;
-        return app.worker_dependent_wait(owner, index) != .none;
+        return app.subagent_dependent_wait(owner, index) != .none;
     }
 
-    pub fn listed_worker_count(app: *const App, owner: u32) u32 {
-        const range = app.worker_rows(owner);
+    pub fn listed_subagent_count(app: *const App, owner: u32) u32 {
+        const range = app.subagent_rows(owner);
         var count: u32 = 0;
         for (range.start..range.start + range.count) |i| {
-            if (app.worker_listed(owner, @intCast(i))) count += 1;
+            if (app.subagent_listed(owner, @intCast(i))) count += 1;
         }
         return count;
     }
 
-    pub fn dismiss_workers(app: *App, owner: u32) worker_tabs.Dismissals.ReserveError!void {
-        const count = app.listed_worker_count(owner);
+    pub fn dismiss_subagents(app: *App, owner: u32) subagent_tabs.Dismissals.ReserveError!void {
+        const count = app.listed_subagent_count(owner);
         if (count == 0) return;
         const index = try app.owner_view(app.session_id(owner));
-        const range = app.worker_rows(owner);
+        const range = app.subagent_rows(owner);
         const current_owner = app.is_current(owner);
         const view = &app.views.items[index];
         try view.dismissed.reserve(app.gpa, count);
         for (range.start..range.start + range.count) |i| {
-            const worker = app.worker_id(current_owner, @intCast(i));
-            if (view.dismissed.hidden(worker)) continue;
+            const subagent = app.subagent_id(current_owner, @intCast(i));
+            if (view.dismissed.hidden(subagent)) continue;
             const state = if (current_owner)
-                app.workers.states[i]
+                app.subagents.states[i]
             else
                 app.side.background.states[i];
-            view.dismissed.hide(worker, state);
+            view.dismissed.hide(subagent, state);
         }
         view.order.clearRetainingCapacity();
         if (current_owner) {
-            // Main comes back when the shown worker tab closes (src/gui/app_workers.odin:835-847).
+            // Main comes back when the shown subagent tab closes (app_subagents.odin:835-847).
             const left = app.diff_view_id();
-            app.workers.open_count = 0;
-            app.workers.active = null;
+            app.subagents.open_count = 0;
+            app.subagents.active = null;
             app.switch_diff_view(left);
             app.order_pending = false;
-            if (app.intent == .worker_read) app.intent = .none;
+            if (app.intent == .subagent_read) app.intent = .none;
         }
     }
 
@@ -1153,62 +1154,65 @@ pub const App = struct {
         return app.views.items.len - 1;
     }
 
-    pub fn load_workers(app: *App, rows: []const wire.SubagentInfo) bool {
+    pub fn load_subagents(app: *App, rows: []const wire.SubagentInfo) bool {
         const dismissed = &app.views.items[0].dismissed;
-        const partial = app.workers.load(rows, dismissed);
+        const partial = app.subagents.load(rows, dismissed);
         app.side.forest_cache.invalidate();
-        app.restore_worker_order();
-        dismissed.load(&app.workers, rows, !partial);
+        app.restore_subagent_order();
+        dismissed.load(&app.subagents, rows, !partial);
         return partial;
     }
 
-    pub fn update_worker(app: *App, row: wire.SubagentUpdatedData) worker_tabs.Error!void {
-        try app.workers.update(row);
+    pub fn update_subagent(app: *App, row: wire.SubagentUpdatedData) subagent_tabs.Error!void {
+        try app.subagents.update(row);
         app.side.forest_cache.invalidate();
-        // A worker past the slots only changes the counts.
-        const worker = app.workers.find(row.session) orelse return;
+        // A subagent past the slots only changes the counts.
+        const subagent = app.subagents.find(row.session) orelse return;
         const dismissed = &app.views.items[0].dismissed;
-        dismissed.update(&app.workers, worker);
+        dismissed.update(&app.subagents, subagent);
     }
 
-    fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
-        if (app.workers_cleanup_s >= 0) {
-            const delay_ms = @as(i64, app.workers_cleanup_s) * 1000;
+    fn sweep_subagents(app: *App, ctx: *Context) Allocator.Error!void {
+        if (app.subagents_cleanup_s >= 0) {
+            const delay_ms = @as(i64, app.subagents_cleanup_s) * 1000;
             try app.sweep_background(ctx, delay_ms);
         }
         if (app.current() == null) return;
         const list = &app.views.items[0].dismissed;
-        if (app.workers_cleanup_s < 0) {
-            for (0..app.worker_count()) |w| {
-                app.workers.cleanup_at[w] = null;
-                app.workers.cleanup_plan[w] = false;
+        if (app.subagents_cleanup_s < 0) {
+            for (0..app.subagent_count()) |w| {
+                app.subagents.cleanup_at[w] = null;
+                app.subagents.cleanup_plan[w] = false;
             }
             return;
         }
-        const delay = @as(u64, @intCast(app.workers_cleanup_s)) * 1000;
-        const active_worker: ?u32 = if (app.workers.active) |t| app.workers.index_at(t) else null;
-        var waits: [worker_tabs.WORKERS_MAX]worker_activity.DependentWait = undefined;
-        app.workers.dependent_waits(list, &waits);
-        for (0..app.worker_count()) |w_usize| {
-            const worker: u32 = @intCast(w_usize);
-            const state = app.workers.states[worker];
-            const cleaning = app.workers.meta[worker].cleanup != .none;
-            const failed_ended = state == .failed and app.workers.meta[worker].ended_ms != 0;
+        const delay = @as(u64, @intCast(app.subagents_cleanup_s)) * 1000;
+        const active_subagent: ?u32 = if (app.subagents.active) |t|
+            app.subagents.index_at(t)
+        else
+            null;
+        var waits: [subagent_tabs.SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
+        app.subagents.dependent_waits(list, &waits);
+        for (0..app.subagent_count()) |w_usize| {
+            const subagent: u32 = @intCast(w_usize);
+            const state = app.subagents.states[subagent];
+            const cleaning = app.subagents.meta[subagent].cleanup != .none;
+            const failed_ended = state == .failed and app.subagents.meta[subagent].ended_ms != 0;
             const ended = state.known_end() or failed_ended;
-            const id = app.workers.session_id(worker);
-            const on_screen = active_worker == worker;
-            const waiting_dependent = waits[worker] != .none;
+            const id = app.subagents.session_id(subagent);
+            const on_screen = active_subagent == subagent;
+            const waiting_dependent = waits[subagent] != .none;
             if (!ended or cleaning or list.hidden(id)) {
-                app.workers.cleanup_at[worker] = null;
-                app.workers.cleanup_plan[worker] = false;
+                app.subagents.cleanup_at[subagent] = null;
+                app.subagents.cleanup_plan[subagent] = false;
                 continue;
             }
             if (on_screen or waiting_dependent) {
-                app.workers.cleanup_at[worker] = null;
+                app.subagents.cleanup_at[subagent] = null;
                 continue;
             }
-            const tab = app.workers.find_tab(@fromBackingInt(@as(u16, @intCast(worker))));
-            const ended_ms = app.workers.meta[worker].ended_ms;
+            const tab = app.subagents.find_tab(@fromBackingInt(@as(u16, @intCast(subagent))));
+            const ended_ms = app.subagents.meta[subagent].ended_ms;
             if (tab == null and ended_ms == 0) continue;
             // With no tab the delay counts from the recorded end, also across a restart.
             var wait_ms: u64 = delay;
@@ -1217,8 +1221,8 @@ pub const App = struct {
                 const left_ms = due_ms - app.wall_ms;
                 wait_ms = @intCast(std.math.clamp(left_ms, 0, @as(i64, @intCast(delay))));
             }
-            app.workers.schedule_cleanup(worker, ctx.now_ms +| wait_ms, false);
-            const at = app.workers.cleanup_at[worker].?;
+            app.subagents.schedule_cleanup(subagent, ctx.now_ms +| wait_ms, false);
+            const at = app.subagents.cleanup_at[subagent].?;
             if (ctx.now_ms < at) {
                 ctx.wake_at(at, @src());
                 continue;
@@ -1227,15 +1231,15 @@ pub const App = struct {
                 error.TooManySubagents => continue,
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            list.hide_at(id, state, app.workers.meta[worker].ended_ms);
-            if (tab) |t| app.workers.close(t);
-            app.workers.cleanup_at[worker] = null;
-            app.workers.cleanup_plan[worker] = false;
+            list.hide_at(id, state, app.subagents.meta[subagent].ended_ms);
+            if (tab) |t| app.subagents.close(t);
+            app.subagents.cleanup_at[subagent] = null;
+            app.subagents.cleanup_plan[subagent] = false;
             app.side.forest_cache.invalidate();
         }
     }
 
-    /// The ended workers of the other session rows have no tab: each goes `delay_ms` after
+    /// The ended subagents of the other session rows have no tab: each goes `delay_ms` after
     /// its recorded end in wall time, also when it ended while the app was closed.
     fn sweep_background(app: *App, ctx: *Context, delay_ms: i64) Allocator.Error!void {
         if (app.wall_ms <= 0) return;
@@ -1244,11 +1248,11 @@ pub const App = struct {
             const owner = background.owners[o].get();
             if (app.current()) |open| if (std.mem.eql(u8, open, owner)) continue;
             const range = background.ranges[o];
-            const dismissed: ?*const worker_tabs.Dismissals = if (app.view_index(owner)) |v|
+            const dismissed: ?*const subagent_tabs.Dismissals = if (app.view_index(owner)) |v|
                 &app.views.items[v].dismissed
             else
                 null;
-            var waits: [worker_tabs.WORKERS_MAX]worker_activity.DependentWait = undefined;
+            var waits: [subagent_tabs.SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
             background.dependent_waits(range, dismissed, &waits);
             for (range.start..range.start + range.count) |i| {
                 const state = background.states[i];
@@ -1274,103 +1278,106 @@ pub const App = struct {
         }
     }
 
-    pub fn set_worker_load(app: *App, id: []const u8, state: worker_tabs.Load) void {
+    pub fn set_subagent_load(app: *App, id: []const u8, state: subagent_tabs.Load) void {
         // The id comes from the roster, which checked its length.
-        app.subagent_load = .{ .id = worker_tabs.RunId.from(id) catch unreachable, .state = state };
+        app.subagent_load = .{
+            .id = subagent_tabs.RunId.from(id) catch unreachable,
+            .state = state,
+        };
     }
 
-    /// The worker whose timeline `worker_timeline` holds; null: none.
-    pub fn worker_loaded(app: *const App) ?[]const u8 {
+    /// The subagent whose timeline `subagent_timeline` holds; null: none.
+    pub fn subagent_loaded(app: *const App) ?[]const u8 {
         if (app.subagent_load.id) |*id| return id.get();
         return null;
     }
 
-    /// The timeline of worker tab `tab` is the one in `worker_timeline`.
-    fn worker_shown(app: *const App, tab: u32) bool {
-        const loaded = app.worker_loaded() orelse return false;
-        return std.mem.eql(u8, loaded, app.worker_tab_id(tab));
+    /// The timeline of subagent tab `tab` is the one in `subagent_timeline`.
+    fn subagent_shown(app: *const App, tab: u32) bool {
+        const loaded = app.subagent_loaded() orelse return false;
+        return std.mem.eql(u8, loaded, app.subagent_tab_id(tab));
     }
 
-    /// The timeline whose recorded edits the diff lists: the worker tab's own, else the open
+    /// The timeline whose recorded edits the diff lists: the subagent tab's own, else the open
     /// session's (src/gui/app_panel.odin:182-217).
     pub fn diff_timeline(app: *const App) *const Timeline {
-        const tab = app.active_worker_tab() orelse return &app.timeline;
-        if (app.worker_shown(tab)) return &app.worker_timeline;
+        const tab = app.active_subagent_tab() orelse return &app.timeline;
+        if (app.subagent_shown(tab)) return &app.subagent_timeline;
         return &app.timeline;
     }
 
-    /// Why the worker on screen shows no rows.
-    pub fn worker_empty_text(
+    /// Why the subagent on screen shows no rows.
+    pub fn subagent_empty_text(
         app: *const App,
-        buffer: *[worker_tabs.EMPTY_TEXT_BYTES_MAX]u8,
+        buffer: *[subagent_tabs.EMPTY_TEXT_BYTES_MAX]u8,
     ) []const u8 {
-        const tab = app.active_worker_tab() orelse
-            return worker_tabs.empty_text(buffer, null, .loading, app.workers_max);
-        const load = if (app.worker_shown(tab)) app.subagent_load.state else .loading;
-        const state = app.workers.states[app.workers.index_at(tab)];
-        return worker_tabs.empty_text(buffer, state, load, app.workers_max);
+        const tab = app.active_subagent_tab() orelse
+            return subagent_tabs.empty_text(buffer, null, .loading, app.subagents_max);
+        const load = if (app.subagent_shown(tab)) app.subagent_load.state else .loading;
+        const state = app.subagents.states[app.subagents.index_at(tab)];
+        return subagent_tabs.empty_text(buffer, state, load, app.subagents_max);
     }
 
-    pub fn worker_tab_count(app: *const App) u32 {
-        return app.workers.open_count;
+    pub fn subagent_tab_count(app: *const App) u32 {
+        return app.subagents.open_count;
     }
 
     /// The wire carries the run id and state, but no separate display name.
-    pub fn worker_tab_id(app: *const App, index: u32) []const u8 {
-        return app.workers.session_id(app.workers.index_at(index));
+    pub fn subagent_tab_id(app: *const App, index: u32) []const u8 {
+        return app.subagents.session_id(app.subagents.index_at(index));
     }
 
-    pub fn worker_tab_label(app: *const App, index: u32) []const u8 {
-        return app.worker_label(app.workers.index_at(index));
+    pub fn subagent_tab_label(app: *const App, index: u32) []const u8 {
+        return app.subagent_label(app.subagents.index_at(index));
     }
 
-    pub fn worker_tab_pinned(app: *const App, index: u32) bool {
-        return app.workers.is_pinned(index);
+    pub fn subagent_tab_pinned(app: *const App, index: u32) bool {
+        return app.subagents.is_pinned(index);
     }
 
-    pub fn toggle_worker_tab_pin(app: *App, index: u32) void {
-        app.workers.toggle_pin(index);
+    pub fn toggle_subagent_tab_pin(app: *App, index: u32) void {
+        app.subagents.toggle_pin(index);
     }
 
-    pub fn active_worker_tab(app: *const App) ?u32 {
-        return app.workers.active;
+    pub fn active_subagent_tab(app: *const App) ?u32 {
+        return app.subagents.active;
     }
 
-    pub fn activate_worker_tab(app: *App, index: ?u32) void {
-        if (index) |tab| if (tab >= app.worker_tab_count()) return;
+    pub fn activate_subagent_tab(app: *App, index: ?u32) void {
+        if (index) |tab| if (tab >= app.subagent_tab_count()) return;
         const left = app.diff_view_id();
-        if (app.workers.active != index) {
-            app.save_active_worker_cache();
+        if (app.subagents.active != index) {
+            app.save_active_subagent_cache();
         }
-        app.workers.active = app.workers.leave(index);
+        app.subagents.active = app.subagents.leave(index);
         app.switch_diff_view(left);
-        if (app.workers.active) |tab| {
-            const widx = app.workers.index_at(tab);
-            const id = app.workers.session_id(widx);
+        if (app.subagents.active) |tab| {
+            const widx = app.subagents.index_at(tab);
+            const id = app.subagents.session_id(widx);
             if (app.panel_keep.load(id)) |choice| {
                 if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
             }
-            app.restore_worker(widx);
+            app.restore_subagent(widx);
         } else if (app.current()) |cur_id| {
             if (app.panel_keep.load(cur_id)) |choice| {
                 if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
             }
         }
-        app.intent = if (app.workers.active != null) .worker_read else .none;
+        app.intent = if (app.subagents.active != null) .subagent_read else .none;
     }
 
-    pub fn close_worker_tab(app: *App, index: u32) void {
-        if (index >= app.worker_tab_count()) return;
+    pub fn close_subagent_tab(app: *App, index: u32) void {
+        if (index >= app.subagent_tab_count()) return;
         if (app.current() != null) {
             const list = &app.views.items[0].dismissed;
             list.reserve(app.gpa, 1) catch {
                 app.composer.set_notice(.info, "Cannot close the subagent tab", .{});
                 return;
             };
-            list.close_tab(app.worker_tab_id(index));
+            list.close_tab(app.subagent_tab_id(index));
         }
         const left = app.diff_view_id();
-        app.workers.close(index);
+        app.subagents.close(index);
         app.switch_diff_view(left);
     }
 
@@ -2018,7 +2025,7 @@ pub const App = struct {
         app.toasts.push(.info, msg, now_ms +| toasts_file.ERROR_MS);
     }
 
-    /// Cmd+W: closes Usage or Settings first, else the active worker tab; never closes Main.
+    /// Cmd+W: closes Usage or Settings first, else the active subagent tab; never closes Main.
     pub fn close_key(app: *App, ctx: *Context) bool {
         if (app.usage_page.shown) {
             app.usage_page.close(ctx);
@@ -2031,8 +2038,8 @@ pub const App = struct {
             ctx.refresh(@src());
             return true;
         }
-        if (app.active_worker_tab()) |tab| {
-            app.close_worker_tab(tab);
+        if (app.active_subagent_tab()) |tab| {
+            app.close_subagent_tab(tab);
             ctx.refresh(@src());
             return true;
         }
@@ -2259,13 +2266,13 @@ pub const App = struct {
     }
 
     /// Apply an order once, after the host (or the script) supplies the roster.
-    pub fn restore_worker_order(app: *App) void {
+    pub fn restore_subagent_order(app: *App) void {
         if (!app.order_pending) return;
         app.order_pending = false;
         const view = &app.views.items[0];
         for (view.order.items) |*tab| {
             if (!view.dismissed.blocks_tab(tab.id.text())) {
-                app.workers.restore(tab.id.text(), tab.pinned);
+                app.subagents.restore(tab.id.text(), tab.pinned);
             }
         }
     }
@@ -2320,10 +2327,10 @@ pub const App = struct {
                 std.mem.eql(u8, app.btw.parent_of(old), app.btw.parent_of(id))
             else
                 false;
-            const kept_workers = if (same_root) app.workers else null;
+            const kept_subagents = if (same_root) app.subagents else null;
             if (app.current() != null) {
                 if (!same_root and !app.order_pending) {
-                    try app.views.items[0].keep(app.gpa, &app.workers);
+                    try app.views.items[0].keep(app.gpa, &app.subagents);
                 }
                 app.views.items[0].panel_seen = true;
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
@@ -2354,7 +2361,7 @@ pub const App = struct {
                 app.composer.restore(app.gpa, &slot.queue.recovered, &slot.queue.continuation);
             }
             app.clear_session_view();
-            if (kept_workers) |workers| app.workers = workers;
+            if (kept_subagents) |subagents| app.subagents = subagents;
             app.load_session_panel_keep(id);
         }
         @memcpy(app.current_bytes[0..id.len], id);
@@ -2453,18 +2460,18 @@ pub const App = struct {
         if (app.files.open(.{ .path = keep.bytes[0..keep.len] })) app.diff.file_shown = keep.shown;
     }
 
-    /// The view the diff panel belongs to: the active worker tab's, else the session's.
+    /// The view the diff panel belongs to: the active subagent tab's, else the session's.
     pub fn diff_view_id(app: *const App) ?session_views.Id {
-        if (app.active_worker_tab()) |tab| return .of(app.worker_tab_id(tab));
+        if (app.active_subagent_tab()) |tab| return .of(app.subagent_tab_id(tab));
         const id = app.current() orelse return null;
         return .of(id);
     }
 
-    /// The view on screen changed from `left` (a worker tab or the session). Its diff choices
+    /// The view on screen changed from `left` (a subagent tab or the session). Its diff choices
     /// are kept and the new view's come back, on every source: the recorded source is the
-    /// view's own changes, and a worker's Git source is its own worktree, so both load again
-    /// (src/gui/app_panel_keep.odin:123-160, src/gui/app_worker_git.odin:75-96,
-    /// src/gui/app_workers.odin:469-472, 835-847).
+    /// view's own changes, and a subagent's Git source is its own worktree, so both load again
+    /// (src/gui/app_panel_keep.odin:123-160, src/gui/app_subagent_git.odin:75-96,
+    /// src/gui/app_subagents.odin:469-472, 835-847).
     fn switch_diff_view(app: *App, left: ?session_views.Id) void {
         const shown = app.diff_view_id() orelse {
             if (left != null) app.composer.clear_failure_notice();
@@ -2482,8 +2489,8 @@ pub const App = struct {
             }
         }
         app.composer.clear_failure_notice();
-        // Never show the previous worker while the new request is pending or fails.
-        app.diff.worker.clear();
+        // Never show the previous subagent while the new request is pending or fails.
+        app.diff.subagent.clear();
         app.take_diff(&.{});
         app.diff.truncated = false;
         app.restore_choices(shown.text());
@@ -2514,7 +2521,7 @@ pub const App = struct {
         app.diff_pending = true;
     }
 
-    /// After a diff load: the kept choices of the view on screen go on its files. A worker
+    /// After a diff load: the kept choices of the view on screen go on its files. A subagent
     /// whose timeline is not read yet waits (the diff then lists the session's edits).
     pub fn put_diff_keep(app: *App) void {
         const kept = app.diff_put orelse return;
@@ -2523,8 +2530,8 @@ pub const App = struct {
             app.diff_put = null;
             return;
         }
-        if (app.active_worker_tab()) |tab| {
-            if (app.diff.pick.recorded() and !app.worker_shown(tab)) return;
+        if (app.active_subagent_tab()) |tab| {
+            if (app.diff.pick.recorded() and !app.subagent_shown(tab)) return;
         }
         app.diff.put_keep(&kept.keep);
         app.diff_put = null;
@@ -2532,7 +2539,7 @@ pub const App = struct {
 
     fn timeline_of(app: *App, id: []const u8) *timeline_view.View {
         if (app.current()) |root| if (std.mem.eql(u8, root, id)) return &app.view;
-        return &app.worker_view;
+        return &app.subagent_view;
     }
 
     fn restore_choices(app: *App, id: []const u8) void {
@@ -2607,12 +2614,12 @@ pub const App = struct {
     }
 
     /// Leaves the open session for the project's start view (lesson 134): the session keeps
-    /// its draft, its queue and its worker order as a switch keeps them, and goes on at the
+    /// its draft, its queue and its subagent order as a switch keeps them, and goes on at the
     /// host. No session is open after it.
     pub fn leave_session(app: *App) queue_file.Error!void {
         if (app.current() == null) return;
         try app.put_away();
-        if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+        if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.subagents);
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
             try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
         }
@@ -2652,7 +2659,7 @@ pub const App = struct {
         app.pending.reset();
     }
 
-    /// The views of the left session go: its diff, files, title and workers.
+    /// The views of the left session go: its diff, files, title and subagents.
     fn clear_session_view(app: *App) void {
         app.images.close_all(app.gpa);
         app.diff.clear();
@@ -2664,7 +2671,7 @@ pub const App = struct {
         app.files.result = .loading;
         app.files.open_len = 0;
         app.crumb_title_len = 0;
-        app.workers = .{};
+        app.subagents = .{};
         app.crumb_menu = .{};
         app.continuation.clear();
         app.agent_exited = false;
@@ -2767,10 +2774,10 @@ pub const App = struct {
         }
         app.palette.schema.take_layer(key, value, setting.scope);
         app.sandbox_view.take_setting(setting);
-        const Setting = enum { worker_bar_bottom, theme };
+        const Setting = enum { subagent_bar_bottom, theme };
         switch (std.meta.stringToEnum(Setting, key) orelse return) {
-            .worker_bar_bottom => {
-                if (value == .bool) app.worker_bar_bottom = value.bool;
+            .subagent_bar_bottom => {
+                if (value == .bool) app.subagent_bar_bottom = value.bool;
                 return;
             },
             .theme => {},
@@ -2863,27 +2870,27 @@ pub const App = struct {
             app.diff_pending = false;
             return .load_diff;
         }
-        if (app.active_worker_tab() != null) switch (intent) {
+        if (app.active_subagent_tab() != null) switch (intent) {
             .none,
             .open,
             .create,
-            .worker_read,
-            .worker_poll,
+            .subagent_read,
+            .subagent_poll,
             .palette_load,
             .write_setting,
-            .set_worker_model,
+            .set_subagent_model,
             .list_paths,
             .read_path,
             .read_plan,
             .cancel_dialogs,
-            .quit_pause_workers,
-            .worker_resume,
+            .quit_pause_subagents,
+            .subagent_resume,
             .cleanup_request,
             .rename_session,
             .refresh_projects,
             .send_prompt,
             => {},
-            .older_items => |target| if (target != .worker) return .none,
+            .older_items => |target| if (target != .subagent) return .none,
             else => return .none,
         };
         return intent;
@@ -2960,29 +2967,29 @@ pub const App = struct {
         return true;
     }
 
-    /// Snapshot facts of the active worker tab for the worker plan popup.
-    pub fn active_worker_facts(
+    /// Snapshot facts of the active subagent tab for the subagent plan popup.
+    pub fn active_subagent_facts(
         app: *const App,
         assigned_buf: *[plan_popup_file.PLAN_IDS_MAX]i64,
     ) ?plan_popup_file.SubagentFacts {
-        const tab = app.active_worker_tab() orelse return null;
-        const idx = app.workers.index_at(tab);
-        const id = app.workers.session_id(idx);
-        const ident = &app.workers.identities[idx];
+        const tab = app.active_subagent_tab() orelse return null;
+        const idx = app.subagents.index_at(tab);
+        const id = app.subagents.session_id(idx);
+        const ident = &app.subagents.identities[idx];
         const assigned = app.plan.assigned_plans_for(id, assigned_buf);
         return .{
             .id = id,
             .name = if (ident.name_len) |l| ident.name[0..l] else "",
             .display_title = ident.display[0..ident.display_len],
             .display_description = ident.description[0..ident.description_len],
-            .task = app.workers.meta[idx].task.get(),
-            .result = app.workers.meta[idx].result.get(),
-            .status = app.workers.status(idx),
-            .own_plan = app.workers.own_plans[idx],
-            .plan = app.workers.plans[idx],
-            .plan_step = app.workers.plan_steps[idx],
-            .plan_pick = app.workers.plan_picks[idx],
-            .plan_popup = app.workers.plan_popups[idx],
+            .task = app.subagents.meta[idx].task.get(),
+            .result = app.subagents.meta[idx].result.get(),
+            .status = app.subagents.status(idx),
+            .own_plan = app.subagents.own_plans[idx],
+            .plan = app.subagents.plans[idx],
+            .plan_step = app.subagents.plan_steps[idx],
+            .plan_pick = app.subagents.plan_picks[idx],
+            .plan_popup = app.subagents.plan_popups[idx],
             .plans_ready = app.plan.plans_ready,
             .assigned_plans = assigned,
         };
@@ -3034,20 +3041,20 @@ pub const App = struct {
         return added;
     }
 
-    /// Collects live worker snapshots of the open window for the quit guard
+    /// Collects live subagent snapshots of the open window for the quit guard
     /// (src/gui/app_quit.odin:39).
-    pub fn collect_quit_workers(
+    pub fn collect_quit_subagents(
         app: *const App,
         out: *[QuitDialog.LIVE_MAX]QuitDialog.SubagentSnap,
     ) []const QuitDialog.SubagentSnap {
         var count: usize = 0;
-        const n = app.worker_count();
+        const n = app.subagent_count();
         for (0..n) |i| {
             const idx: u32 = @intCast(i);
-            if (app.workers.states[idx] != .running) continue;
+            if (app.subagents.states[idx] != .running) continue;
             if (count >= QuitDialog.LIVE_MAX) break;
-            const id = app.workers.session_id(idx);
-            const title = app.worker_label(idx);
+            const id = app.subagents.session_id(idx);
+            const title = app.subagent_label(idx);
             out[count] = .{
                 .id = id,
                 .name = id,
@@ -3068,12 +3075,12 @@ pub const App = struct {
     /// Returns true if the app may quit immediately; false if the quit dialog opened.
     pub fn request_quit(app: *App, now_ms: u64) bool {
         var live_buf: [QuitDialog.LIVE_MAX]QuitDialog.SubagentSnap = undefined;
-        const live = app.collect_quit_workers(&live_buf);
-        const outcome = app.quit_dialog.request(&app.quit_workers, app.remote_host, live.len);
-        if (outcome.remember_setting != null) app.quit_workers_changed = true;
-        if (outcome.pause_workers) {
+        const live = app.collect_quit_subagents(&live_buf);
+        const outcome = app.quit_dialog.request(&app.quit_subagents, app.remote_host, live.len);
+        if (outcome.remember_setting != null) app.quit_subagents_changed = true;
+        if (outcome.pause_subagents) {
             app.quit_dialog.begin_stop(if (live.len > 0) 1 else 0, now_ms);
-            app.ask(.quit_pause_workers);
+            app.ask(.quit_pause_subagents);
         }
         return outcome.should_quit;
     }
@@ -3336,12 +3343,12 @@ pub const App = struct {
         }
         app.take_launcher_request(ctx);
         try app.files.draw_menu(ctx);
-        if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
-        app.follow_worker_run(ctx);
-        const worker_view = app.active_worker_tab() != null;
+        if (frame_metrics.unit == .pixel) try app.sweep_subagents(ctx);
+        app.follow_subagent_run(ctx);
+        const subagent_view = app.active_subagent_tab() != null;
         {
             var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-            const maybe_facts = app.active_worker_facts(&assigned_buf);
+            const maybe_facts = app.active_subagent_facts(&assigned_buf);
             const facts_ptr: ?*const plan_popup_file.SubagentFacts = if (maybe_facts) |*f|
                 f
             else
@@ -3359,14 +3366,14 @@ pub const App = struct {
                 font_gen,
                 plan_popup_file.LineHeights.from_context(ctx),
             );
-            if (!worker_view and app.plan_popup.layout.valid) {
+            if (!subagent_view and app.plan_popup.layout.valid) {
                 plan_popup_file.plan_popup_layout_destroy(app.gpa, &app.plan_popup.layout);
                 app.plan_popup.scrolled = .{};
                 app.plan_popup.scroll_offset = 0;
             }
         }
         const had_card = app.card.request().len > 0 and !app.card.answered;
-        const composer_typing_allowed = app.focus == .composer and !worker_view and
+        const composer_typing_allowed = app.focus == .composer and !subagent_view and
             !app.quit_dialog.open and !app.cleanup.open and !app.layout_dialog.open;
         if (composer_typing_allowed and !had_card) {
             app.card.note_typing(ctx, true);
@@ -3375,7 +3382,7 @@ pub const App = struct {
         const typing = (edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
             ymui.text_edit.Undo.GROUP_MS) or
             app.card.since_typed(ctx.now_ms) < dialogs_file.DIALOG_TYPING_GUARD_MS;
-        const card_row: ?u32 = if (!worker_view and app.current() != null)
+        const card_row: ?u32 = if (!subagent_view and app.current() != null)
             try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
@@ -3516,7 +3523,7 @@ pub const App = struct {
         var owner_choice: ?crumb_menu_file.Choice = null;
         if (app.crumb_menu.anchor != .none) {
             const modal_waits = app.popup_style == .modal and
-                ((!worker_view and (card_row != null or grammars_shown)) or
+                ((!subagent_view and (card_row != null or grammars_shown)) or
                     (app.palette.shown and !app.palette.from_footer));
             if (modal_waits) {
                 // This input was sent to the visible menu, not to the incoming modal.
@@ -3531,13 +3538,13 @@ pub const App = struct {
             } else {
                 owner_choice = app.crumb_menu.input(
                     ctx,
-                    app.worker_count(),
+                    app.subagent_count(),
                     parent_info,
                     project_entries,
                 );
             }
         }
-        const field_available = !worker_view and !app.panel_maxed and card_row == null and
+        const field_available = !subagent_view and !app.panel_maxed and card_row == null and
             !grammars_shown and !app.palette.shown and !app.skills.shown;
         const image_menu = app.composer.image_preview.take_input(ctx, field_available);
         if (app.composer.field_menu.take_input(ctx, field_available and !image_menu)) {
@@ -3551,7 +3558,7 @@ pub const App = struct {
         const keys_at = first_key(ctx);
         const card_opens = (card_row != null or grammars_shown) and
             app.popup_style == .modal and !app.modal_shown;
-        if (worker_view or card_row != null or grammars_shown or app.palette.shown) {
+        if (subagent_view or card_row != null or grammars_shown or app.palette.shown) {
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
             if (app.palette.shown) app.model_picker_dismiss(ctx);
@@ -3566,7 +3573,7 @@ pub const App = struct {
                 unreachable;
             app.toasts.push(.info, burn, ctx.now_ms +| ProviderUsage.SPEND_TOAST_MS);
         }
-        app.spend.scan(&app.workers, &app.toasts, ctx.now_ms);
+        app.spend.scan(&app.subagents, &app.toasts, ctx.now_ms);
         app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
@@ -3595,19 +3602,20 @@ pub const App = struct {
             splitter_buf[0..0];
         if (blocking_modal or settings.card != null) {
             // Modal dialogs own keyboard and paste events when open.
-        } else if (worker_view) {
+        } else if (subagent_view) {
             if (app.palette.shown and !app.palette.from_footer) {
                 try app.palette_keys(ctx);
             } else {
-                if (!app.worker_view.ctx_menu.open) try app.worker_view.selection.input_with_skips(
-                    ctx,
-                    app.worker_view.selection_sources(&app.worker_timeline),
-                    app.worker_view.last_list,
-                    &app.worker_view.cursor,
-                    &app.worker_view.cursor_pointed,
-                    !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
-                    splitter_skips,
-                );
+                if (!app.subagent_view.ctx_menu.open)
+                    try app.subagent_view.selection.input_with_skips(
+                        ctx,
+                        app.subagent_view.selection_sources(&app.subagent_timeline),
+                        app.subagent_view.last_list,
+                        &app.subagent_view.cursor,
+                        &app.subagent_view.cursor_pointed,
+                        !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
+                        splitter_skips,
+                    );
                 try app.take_keys(ctx);
                 if (app.palette.shown and !app.palette.from_footer) try app.palette_keys(ctx);
             }
@@ -3686,7 +3694,7 @@ pub const App = struct {
         const notice = app.grammars.notice();
         const popup: Popup = if (settings.card != null)
             .none
-        else if (worker_view)
+        else if (subagent_view)
             if (app.palette.shown and !app.palette.from_footer) .palette else .none
         else if (card_row != null)
             .card
@@ -3781,7 +3789,7 @@ pub const App = struct {
             sizes,
             app.crumbs(project_entries),
             &app.panels,
-            &app.workers,
+            &app.subagents,
             &app.crumb_menu,
             &app.title_drag,
         )) {
@@ -3878,13 +3886,13 @@ pub const App = struct {
             ctx.refresh(@src());
         }
         var quit_live_buf: [QuitDialog.LIVE_MAX]QuitDialog.SubagentSnap = undefined;
-        const quit_live_list = app.collect_quit_workers(&quit_live_buf);
-        try app.quit_dialog.draw(ctx, quit_live_list, &app.quit_workers);
+        const quit_live_list = app.collect_quit_subagents(&quit_live_buf);
+        try app.quit_dialog.draw(ctx, quit_live_list, &app.quit_subagents);
         if (app.quit_dialog.take_outcome()) |outcome| {
-            if (outcome.remember_setting != null) app.quit_workers_changed = true;
-            if (outcome.pause_workers) {
+            if (outcome.remember_setting != null) app.quit_subagents_changed = true;
+            if (outcome.pause_subagents) {
                 app.quit_dialog.begin_stop(if (quit_live_list.len > 0) 1 else 0, ctx.now_ms);
-                app.ask(.quit_pause_workers);
+                app.ask(.quit_pause_subagents);
             }
         }
         try app.cleanup.draw(ctx);
@@ -3903,7 +3911,7 @@ pub const App = struct {
             if (cleanup_done.ended_count > 0) {
                 for (0..cleanup_done.ended_count) |i| {
                     const ended_id = cleanup_done.ended_at(@intCast(i));
-                    app.workers.remove_need_you(ended_id);
+                    app.subagents.remove_need_you(ended_id);
                     app.side.background.remove_need_you(ended_id);
                 }
             }
@@ -3914,7 +3922,7 @@ pub const App = struct {
                         list.hide(cleanup_done.ended_at(@intCast(i)), .done);
                     }
                 } else |err| {
-                    std.log.warn("Could not reserve dismissed workers: {t}", .{err});
+                    std.log.warn("Could not reserve dismissed subagents: {t}", .{err});
                 }
             }
             ctx.refresh(@src());
@@ -3926,12 +3934,12 @@ pub const App = struct {
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
-        if (worker_view and app.worker_view.last_outer != .none) {
-            app.pane_ids.set(.timeline, app.worker_view.last_outer);
+        if (subagent_view and app.subagent_view.last_outer != .none) {
+            app.pane_ids.set(.timeline, app.subagent_view.last_outer);
         } else if (app.view.last_outer != .none) {
             app.pane_ids.set(.timeline, app.view.last_outer);
         }
-        if (chat.width <= 0 or status_lines == 0 or app.active_worker_tab() != null) {
+        if (chat.width <= 0 or status_lines == 0 or app.active_subagent_tab() != null) {
             app.status.usage_popover.dismiss(&app.status.usage);
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
@@ -3940,7 +3948,7 @@ pub const App = struct {
             app.launcher_button = switch (app.diff.launcher) {
                 .center => ctx.find_tag("center_plus") orelse .none,
                 .right => ctx.find_tag("surf_plus") orelse .none,
-                .worker => app.diff.worker_menu_owner,
+                .subagent => app.diff.subagent_menu_owner,
                 .session => app.launcher_button,
                 .closed => unreachable,
             };
@@ -3951,7 +3959,7 @@ pub const App = struct {
             app.select_owner(choice);
             return;
         }
-        if (worker_view or app.active_worker_tab() != null) return;
+        if (subagent_view or app.active_subagent_tab() != null) return;
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
@@ -4116,42 +4124,42 @@ pub const App = struct {
         popup: Popup,
         above: bool,
         card_row: ?u32,
-        /// The height under the tab strip: a worker's view fills it, with no composer.
+        /// The height under the tab strip: a subagent's view fills it, with no composer.
         body_height: f32,
     };
 
-    /// A worker's view: its bar and its own timeline, read only. A worker not read yet, or one
+    /// A subagent's view: its bar and its own timeline, read only. A subagent not read yet, or one
     /// with no rows, names why (src/gui/app_layout.odin:960-963).
-    fn draw_worker(app: *App, ctx: *Context, tab: u32, center: Center) Error!void {
+    fn draw_subagent(app: *App, ctx: *Context, tab: u32, center: Center) Error!void {
         // Back closes an unpinned tab: the rest of this frame must not read its index.
-        const active = app.workers.active;
-        if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
-        if (app.workers.active != active) return;
+        const active = app.subagents.active;
+        if (!app.subagent_bar_bottom) try app.draw_subagent_bar(ctx, tab, center.width);
+        if (app.subagents.active != active) return;
         // In the window the status row takes the composer's place: the timeline fills the rest
         // (src/gui/app_center.odin:124-126).
         const pixels = ctx.metrics.unit == .pixel;
         const row_width = app.status_width(ctx, center.width);
-        const band: worker_activity.StatusBand = if (pixels)
-            worker_activity.worker_status_band(ctx, row_width)
+        const band: subagent_activity.StatusBand = if (pixels)
+            subagent_activity.subagent_status_band(ctx, row_width)
         else
             .{};
         var timeline_lines = center.timeline_lines;
         var timeline_height = center.timeline_height;
         if (pixels) {
-            const bar_height = app.worker_bar_height orelse 0;
+            const bar_height = app.subagent_bar_height orelse 0;
             timeline_height = @max(0, center.body_height - bar_height - band.height());
             timeline_lines = ctx.metrics.lines_in(timeline_height);
         }
         if (timeline_lines > 0) {
-            var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
-            const shown = app.worker_shown(tab);
+            var buffer: [subagent_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+            const shown = app.subagent_shown(tab);
             const ready = shown and app.subagent_load.state == .ready;
             var none: Timeline = .init(app.gpa);
             defer none.deinit();
             try timeline_view.draw(
-                &app.worker_view,
+                &app.subagent_view,
                 app.gpa,
-                if (shown) &app.worker_timeline else &none,
+                if (shown) &app.subagent_timeline else &none,
                 ctx,
                 .{
                     .lines = timeline_lines,
@@ -4164,21 +4172,21 @@ pub const App = struct {
                     .root = app.project_root(),
                     .now_unix_ms = app.wall_ms,
                     .tz_offset_s = app.tz_offset_s,
-                    .empty = if (ready) "" else app.worker_empty_text(&buffer),
+                    .empty = if (ready) "" else app.subagent_empty_text(&buffer),
                     .images = &app.images,
                     .images_folded = app.client_settings.images_folded,
-                    .worker_view = true,
-                    .live = worker_live(app.workers.states[app.workers.index_at(tab)]),
+                    .subagent_view = true,
+                    .live = subagent_live(app.subagents.states[app.subagents.index_at(tab)]),
                 },
             );
-            if (ready and app.worker_view.older_wanted) {
+            if (ready and app.subagent_view.older_wanted) {
                 if (app.intent == .none) {
-                    app.worker_view.older_wanted = false;
-                    app.intent = .{ .older_items = .worker };
+                    app.subagent_view.older_wanted = false;
+                    app.intent = .{ .older_items = .subagent };
                 } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
         }
-        if (pixels or app.worker_bar_bottom) {
+        if (pixels or app.subagent_bar_bottom) {
             var tree = elements.open(ctx);
             defer tree.close();
             try tree.lower(ctx, div().at(@src()).h(.grow));
@@ -4187,50 +4195,50 @@ pub const App = struct {
         if (pixels) {
             const status_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                 .w(.grow).justify_center());
-            const snapshot = app.workers.snapshot(app.workers.index_at(tab));
-            try worker_activity.draw_worker_status_row(ctx, snapshot, row_width);
+            const snapshot = app.subagents.snapshot(app.subagents.index_at(tab));
+            try subagent_activity.draw_subagent_status_row(ctx, snapshot, row_width);
             status_row.end(ctx);
             var tree = elements.open(ctx);
             defer tree.close();
             try tree.lower(ctx, div().at(@src()).h(.{ .fixed = band.below }));
         }
-        if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
-        if (app.workers.active != active) return;
-        try app.draw_worker_plan_popup(ctx, tab);
+        if (app.subagent_bar_bottom) try app.draw_subagent_bar(ctx, tab, center.width);
+        if (app.subagents.active != active) return;
+        try app.draw_subagent_plan_popup(ctx, tab);
     }
 
-    /// A worker run read from its run folder has no runner on the host, so no event of it comes
+    /// A subagent run read from its run folder has no runner on the host, so no event of it comes
     /// on its own: while the tab shows it and it runs, the frame asks for the events after the
-    /// last one every `WORKER_POLL_MS`, and once more after its end for its last events.
-    fn follow_worker_run(app: *App, ctx: *Context) void {
-        const tab = app.active_worker_tab() orelse return;
-        if (!app.worker_shown(tab)) return;
+    /// last one every `SUBAGENT_POLL_MS`, and once more after its end for its last events.
+    fn follow_subagent_run(app: *App, ctx: *Context) void {
+        const tab = app.active_subagent_tab() orelse return;
+        if (!app.subagent_shown(tab)) return;
         const load = &app.subagent_load;
         if (load.state != .ready or !load.polled or load.end_read) return;
-        if (load.poll_ms == 0) load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
+        if (load.poll_ms == 0) load.poll_ms = ctx.now_ms +| SUBAGENT_POLL_MS;
         if (ctx.now_ms < load.poll_ms) return ctx.wake_at(load.poll_ms, @src());
         // Another request goes first; the ask comes on a later frame.
         if (app.intent != .none) return ctx.wake_at(ctx.now_ms +| 100, @src());
-        app.intent = .worker_poll;
-        load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
-        load.end_read = !worker_live(app.workers.states[app.workers.index_at(tab)]);
+        app.intent = .subagent_poll;
+        load.poll_ms = ctx.now_ms +| SUBAGENT_POLL_MS;
+        load.end_read = !subagent_live(app.subagents.states[app.subagents.index_at(tab)]);
         if (!load.end_read) ctx.wake_at(load.poll_ms, @src());
     }
 
-    /// The worker has not ended: its run goes on. A failed row ends it as far as the tab
+    /// The subagent has not ended: its run goes on. A failed row ends it as far as the tab
     /// knows (`State.known_end` cannot say whether the scheduler recorded its end).
-    fn worker_live(state: worker_tabs.State) bool {
+    fn subagent_live(state: subagent_tabs.State) bool {
         return switch (state) {
             .queued, .running, .sleeping => true,
             .done, .failed, .cancelled, .died => false,
         };
     }
 
-    fn draw_worker_plan_popup(app: *App, ctx: *Context, tab: u32) Error!void {
-        const idx = app.workers.index_at(tab);
+    fn draw_subagent_plan_popup(app: *App, ctx: *Context, tab: u32) Error!void {
+        const idx = app.subagents.index_at(tab);
         var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-        const facts = app.active_worker_facts(&assigned_buf) orelse return;
-        const keep: ymui.metrics.Rect = if (ctx.find_tag("worker_planner")) |id|
+        const facts = app.active_subagent_facts(&assigned_buf) orelse return;
+        const keep: ymui.metrics.Rect = if (ctx.find_tag("subagent_planner")) |id|
             ctx.box_of(id) orelse .{}
         else
             .{};
@@ -4250,7 +4258,7 @@ pub const App = struct {
             plan_scale(&ctx.metrics),
             font_gen,
         )) ctx.redo_frame(@src());
-        const outcome = try plan_popup_file.worker_plan_popup(
+        const outcome = try plan_popup_file.subagent_plan_popup(
             app.gpa,
             &app.plan_popup,
             ctx,
@@ -4259,11 +4267,11 @@ pub const App = struct {
             true,
         );
         if (outcome.closed) {
-            app.workers.plan_popups[idx] = false;
+            app.subagents.plan_popups[idx] = false;
             ctx.refresh(@src());
         }
         if (outcome.new_pick) |pick| {
-            app.workers.plan_picks[idx] = pick;
+            app.subagents.plan_picks[idx] = pick;
             ctx.refresh(@src());
         }
         if (outcome.invalidate_plans) {
@@ -4273,7 +4281,7 @@ pub const App = struct {
         if (outcome.redo_frame) ctx.redo_frame(@src());
     }
 
-    fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
+    fn draw_subagent_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
         const bar_id = try ctx.make_id(@src(), .none);
         const outer_pad = ctx.metrics.gap(.toolbar_pad);
         const frame_pad = 2 * ctx.metrics.gap(.xs);
@@ -4287,23 +4295,23 @@ pub const App = struct {
             width;
         var tree = elements.open(ctx);
         defer tree.close();
-        var column = try tree.begin(ctx, div().with_id(bar_id).tag("worker_bar").flex_col()
+        var column = try tree.begin(ctx, div().with_id(bar_id).tag("subagent_bar").flex_col()
             .w(.grow).max_w(bar_w).p(.toolbar_pad));
         defer column.end(ctx);
         // The timeline above or below takes the bar's height of the last layout.
         // A bar new in this frame has a zero box: the null height lays the frame out again.
         if (ctx.box_of(bar_id)) |bar| {
-            const last = app.worker_bar_height orelse std.math.inf(f32);
+            const last = app.subagent_bar_height orelse std.math.inf(f32);
             if (@abs(bar.height - last) > 0.01) {
-                app.worker_bar_height = bar.height;
+                app.subagent_bar_height = bar.height;
                 ctx.redo_frame(@src());
             }
         }
-        const worker_idx = app.workers.index_at(tab);
-        const snap = app.workers.snapshot(worker_idx);
-        const meta = &app.workers.meta[worker_idx];
-        var now_buffers: worker_activity.NowBuffers = .{};
-        const now = worker_activity.worker_now(meta.now_facts(snap, app.wall_ms), &now_buffers);
+        const subagent_idx = app.subagents.index_at(tab);
+        const snap = app.subagents.snapshot(subagent_idx);
+        const meta = &app.subagents.meta[subagent_idx];
+        var now_buffers: subagent_activity.NowBuffers = .{};
+        const now = subagent_activity.subagent_now(meta.now_facts(snap, app.wall_ms), &now_buffers);
         {
             var bar = try column.begin(ctx, div().at(@src()).w(.grow).items_center().bg(.raised)
                 .p(.sm).rounded(.card));
@@ -4313,8 +4321,8 @@ pub const App = struct {
             const answer_label = "Answer in session";
             const has_dialog = card_file.open_request(&app.timeline) != null;
             if (has_dialog) app.card.blur(ctx);
-            var derived_title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
-            const title = app.worker_tab_display_title(tab, &derived_title_buf);
+            var derived_title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const title = app.subagent_tab_display_title(tab, &derived_title_buf);
             const pixel = ctx.metrics.unit == .pixel;
             const inset = ctx.metrics.gap(.sm);
             const wide_pad = if (pixel) ctx.metrics.gap(.lg) else ctx.metrics.gap(.xs);
@@ -4327,7 +4335,7 @@ pub const App = struct {
                 ctx.text_size(.ui, answer_label).width + 2 * ans_pad + inset
             else
                 0;
-            // reference: src/gui/app_dialogs.odin:251-253 (the worker bar's button reads "planner")
+            // reference: src/gui/app_dialogs.odin:251-253 (subagent bar button reads "planner")
             const planner_label = "planner";
             const planner_w = ctx.text_size(.ui, planner_label).width + 2 * wide_pad;
             const actions_w = back_w + ans_w;
@@ -4343,15 +4351,15 @@ pub const App = struct {
                     .justify_start().items_center());
                 defer planner_row.end(ctx);
                 var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-                const maybe_facts = app.active_worker_facts(&assigned_buf);
+                const maybe_facts = app.active_subagent_facts(&assigned_buf);
                 const has_plan = if (maybe_facts) |*f|
                     plan_popup_file.has_any_plan(f)
                 else
-                    app.workers.plan_lengths[worker_idx] > 0;
+                    app.subagents.plan_lengths[subagent_idx] > 0;
                 const can_open = if (maybe_facts) |*f| plan_popup_file.can_open(f) else false;
-                if (!can_open and app.workers.plan_popups[worker_idx]) {
-                    app.workers.plan_popups[worker_idx] = false;
-                    app.worker_plan_popup_open = false;
+                if (!can_open and app.subagents.plan_popups[subagent_idx]) {
+                    app.subagents.plan_popups[subagent_idx] = false;
+                    app.subagent_plan_popup_open = false;
                 }
                 const planner_tip: []const u8 = if (has_plan)
                     "planner"
@@ -4360,30 +4368,31 @@ pub const App = struct {
                 else
                     "No plan or task";
                 if (try ymui.Button.wide(ctx, @src(), planner_label, .{
-                    .tag = "worker_planner",
-                    .on = app.workers.plan_popups[worker_idx],
+                    .tag = "subagent_planner",
+                    .on = app.subagents.plan_popups[subagent_idx],
                     .disabled = !can_open,
                 })) {
                     if (can_open) {
-                        app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
-                        app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
-                        if (app.workers.plan_popups[worker_idx]) {
+                        app.subagents.plan_popups[subagent_idx] =
+                            !app.subagents.plan_popups[subagent_idx];
+                        app.subagent_plan_popup_open = app.subagents.plan_popups[subagent_idx];
+                        if (app.subagents.plan_popups[subagent_idx]) {
                             try app.plan.request_read(app.gpa, app.project_root(), true);
                             app.ask(.read_plan);
                         }
                         ctx.refresh(@src());
                     }
                 }
-                if (ctx.find_tag("worker_planner")) |pid| {
+                if (ctx.find_tag("subagent_planner")) |pid| {
                     try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
                 }
             }
             const owner = try ctx.make_id(
                 @src(),
-                .{ .number = app.workers.view_keys[worker_idx] },
+                .{ .number = app.subagents.view_keys[subagent_idx] },
             );
             var title_buf: [TITLE_BYTES_MAX]u8 = undefined;
-            const fitted_title = worker_activity.worker_chrome_fit(
+            const fitted_title = subagent_activity.subagent_chrome_fit(
                 ctx,
                 title,
                 .ui,
@@ -4392,11 +4401,11 @@ pub const App = struct {
             );
             const title_row = try bar.begin(
                 ctx,
-                div().with_id(owner).tag("worker_bar_title").w(.grow).px(.sm)
+                div().with_id(owner).tag("subagent_bar_title").w(.grow).px(.sm)
                     .overflow_x_hidden().gap(.sm).justify_center().items_center()
                     .child(kit.Label.new(fitted_title).whitespace_nowrap()),
             );
-            var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+            var act_buf: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined;
             if (now.live and snap.state == .running and meta.tool_since_ms > 0 and
                 meta.tool_call.len > 0)
             {
@@ -4409,12 +4418,12 @@ pub const App = struct {
             const live_act = if (show_now)
                 now.line
             else
-                worker_activity.worker_footer_activity(snap, &act_buf);
+                subagent_activity.subagent_footer_activity(snap, &act_buf);
             if (live_act.len > 0) {
                 const fitted_w = ctx.text_size(.ui, fitted_title).width;
                 const act_room = @max(0, title_room - fitted_w - inset);
                 const act_width = @min(ctx.text_size(.small, live_act).width, act_room);
-                try worker_activity.worker_center_label(
+                try subagent_activity.subagent_center_label(
                     ctx,
                     .{ .width = act_width },
                     live_act,
@@ -4423,10 +4432,10 @@ pub const App = struct {
                 );
             }
             title_row.end(ctx);
-            var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
-            const status_str = worker_activity.worker_status_text(snap, &status_buf);
-            const tip_cap = TITLE_BYTES_MAX + worker_activity.STATUS_BYTES_MAX +
-                worker_activity.NOW_BYTES_MAX + 40;
+            var status_buf: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined;
+            const status_str = subagent_activity.subagent_status_text(snap, &status_buf);
+            const tip_cap = TITLE_BYTES_MAX + subagent_activity.STATUS_BYTES_MAX +
+                subagent_activity.NOW_BYTES_MAX + 40;
             var buf: [tip_cap]u8 = undefined;
             var tip_w: std.Io.Writer = .fixed(&buf);
             // The buffer holds every part whole: the writes cannot fail.
@@ -4444,20 +4453,20 @@ pub const App = struct {
                     .tag = "wbar_answer",
                     .variant = .primary,
                 })) {
-                    app.activate_worker_tab(null);
+                    app.activate_subagent_tab(null);
                     ctx.refresh(@src());
                 }
             }
-            if (try ymui.Button.wide(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
-                app.activate_worker_tab(null);
+            if (try ymui.Button.wide(ctx, @src(), back, .{ .tag = "subagent_bar_back" })) {
+                app.activate_subagent_tab(null);
                 ctx.refresh(@src());
             }
         }
-        // The plan step and the net that drive the worker, under the bar.
+        // The plan step and the net that drive the subagent, under the bar.
         if (now.detail.len > 0) {
-            var detail_buf: [worker_activity.NOW_BYTES_MAX]u8 = undefined;
+            var detail_buf: [subagent_activity.NOW_BYTES_MAX]u8 = undefined;
             const detail_room = @max(0, bar_w - 2 * outer_pad);
-            const fitted_detail = worker_activity.worker_chrome_fit(
+            const fitted_detail = subagent_activity.subagent_chrome_fit(
                 ctx,
                 now.detail,
                 .small,
@@ -4468,7 +4477,7 @@ pub const App = struct {
                 if (now.workflow_failed) .danger else .muted;
             try column.lower(
                 ctx,
-                div().at(@src()).tag("worker_bar_detail").w(.grow).pt(.xs)
+                div().at(@src()).tag("subagent_bar_detail").w(.grow).pt(.xs)
                     .justify_center().overflow_x_hidden().child(elements.text(fitted_detail)
                     .text_role(.small).text_color(detail_color).whitespace_nowrap()),
             );
@@ -4489,10 +4498,10 @@ pub const App = struct {
             .diff => if (app.diff.file_shown and app.files.open_path() != null)
                 try app.draw_files(ctx, width)
             else diff: {
-                const worker_active = app.active_worker_tab() != null;
-                if (app.diff.worker.active != worker_active) {
-                    app.diff.worker.active = worker_active;
-                    if (!worker_active) app.diff.worker.clear();
+                const subagent_active = app.active_subagent_tab() != null;
+                if (app.diff.subagent.active != subagent_active) {
+                    app.diff.subagent.active = subagent_active;
+                    if (!subagent_active) app.diff.subagent.clear();
                     if (app.current() != null and app.diff.source != .pending) {
                         app.diff_pending = true;
                     }
@@ -4702,7 +4711,7 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
-            .files, .file, .plan, .worker, .settings => try app.draw_dock_panel(
+            .files, .file, .plan, .subagent, .settings => try app.draw_dock_panel(
                 ctx,
                 item,
                 rect,
@@ -4735,7 +4744,7 @@ pub const App = struct {
         app.dock_redraw = true;
     }
 
-    /// Draws an optional dockable panel (`files`, `file`, `plan`, `worker`, `settings`) with its
+    /// Draws an optional dockable panel (`files`, `file`, `plan`, `subagent`, `settings`) with its
     /// own draggable tab bar when alone in its leaf.
     fn draw_dock_panel(
         app: *App,
@@ -4771,22 +4780,22 @@ pub const App = struct {
                 try app.finish_files_frame(ctx);
             },
             .plan => try app.draw_plan_body(ctx, rect.width),
-            .worker => {
-                if (app.active_worker_tab() orelse
-                    (if (app.workers.open_count > 0) @as(?u32, 0) else null)) |tab|
+            .subagent => {
+                if (app.active_subagent_tab() orelse
+                    (if (app.subagents.open_count > 0) @as(?u32, 0) else null)) |tab|
                 {
                     var pane = center;
                     pane.width = rect.width;
-                    try app.draw_worker(ctx, tab, pane);
-                } else if (app.workers.loading) {
+                    try app.draw_subagent(ctx, tab, pane);
+                } else if (app.subagents.loading) {
                     const loading = try elements.open(ctx).begin_and_close(
                         ctx,
-                        div().at(@src()).tag("worker_panel_loading").size_full()
+                        div().at(@src()).tag("subagent_panel_loading").size_full()
                             .items_center().justify_center().p(.lg).gap(.sm),
                     );
                     defer loading.end(ctx);
                     try kit.Spinner.draw(ctx, @src(), .{
-                        .tag = "worker_panel_loading_spinner",
+                        .tag = "subagent_panel_loading_spinner",
                         .size = .default,
                     });
                     _ = try ymui.label(ctx, @src(), "Loading subagents…", .{ .color = .muted });
@@ -4798,20 +4807,20 @@ pub const App = struct {
                     );
                     defer empty_wrap.end(ctx);
                     var state = kit.EmptyState.new("No subagent open")
-                        .tag("worker_panel_empty")
+                        .tag("subagent_panel_empty")
                         .icon(.bot)
-                        .description(if (app.workers.count > 0)
+                        .description(if (app.subagents.count > 0)
                         "Select a subagent from the sidebar or open the latest one."
                     else
                         "Start a subagent from chat to follow its transcript here.");
-                    if (app.workers.count > 0) {
-                        state = state.action("Open subagent").action_tag("worker_panel_open");
+                    if (app.subagents.count > 0) {
+                        state = state.action("Open subagent").action_tag("subagent_panel_open");
                     }
                     if (try state.show(ctx, @src())) {
-                        app.open_worker(0);
-                        if (app.active_worker_tab()) |tab| {
-                            app.toggle_worker_tab_pin(tab);
-                            app.activate_worker_tab(null);
+                        app.open_subagent(0);
+                        if (app.active_subagent_tab()) |tab| {
+                            app.toggle_subagent_tab_pin(tab);
+                            app.activate_subagent_tab(null);
                         }
                         ctx.refresh(@src());
                     }
@@ -4906,7 +4915,7 @@ pub const App = struct {
             .files => .folder,
             .file => .file,
             .plan => .list_todo,
-            .worker => .bot,
+            .subagent => .bot,
             .settings => .settings,
         };
     }
@@ -5332,7 +5341,7 @@ pub const App = struct {
             .files => "ymir: Files",
             .file => "ymir: File",
             .plan => "ymir: Plan",
-            .worker => "ymir: Subagent",
+            .subagent => "ymir: Subagent",
             .settings => "ymir: Settings",
         });
         const sizes = app.panels.sizes_for(&ctx.metrics);
@@ -5427,7 +5436,7 @@ pub const App = struct {
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
-        const before = app.active_worker_tab();
+        const before = app.active_subagent_tab();
         var flow: ?elements.Tree = null;
         if (pixels) {
             const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
@@ -5440,16 +5449,16 @@ pub const App = struct {
             flow = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
                 .size_full());
         } else if (center.cell_tab) {
-            if (app.worker_tab_count() > 0 or app.btw_tab()) {
+            if (app.subagent_tab_count() > 0 or app.btw_tab()) {
                 if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
                     if (!app.panels.shown(.right)) app.toggle_side(.right);
                 }
             } else try tabs.draw(ctx, sizes);
         }
-        // Main owns the writable connection and draft. A worker shows its real run state,
+        // Main owns the writable connection and draft. A subagent shows its real run state,
         // never Main's composer or request card. On return, input resumes next frame.
-        if (app.active_worker_tab() != null or before != null) {
-            if (app.active_worker_tab()) |tab| try app.draw_worker(ctx, tab, center);
+        if (app.active_subagent_tab() != null or before != null) {
+            if (app.active_subagent_tab()) |tab| try app.draw_subagent(ctx, tab, center);
             if (popup != .none) try app.draw_popup(ctx, popup, card_row);
             if (flow) |box| {
                 box.end(ctx);
@@ -5524,14 +5533,15 @@ pub const App = struct {
         if (finding and (popup == .card or popup == .palette or popup == .skills or
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
         if (timeline_lines > 0) {
-            var worker_refs_buf: [worker_tabs.WORKERS_MAX]timeline_view.SubagentRef = undefined;
-            const worker_n = @min(app.worker_count(), worker_tabs.WORKERS_MAX);
-            for (0..worker_n) |wi| {
+            var subagent_refs_buf: [subagent_tabs.SUBAGENTS_MAX]timeline_view.SubagentRef =
+                undefined;
+            const subagent_n = @min(app.subagent_count(), subagent_tabs.SUBAGENTS_MAX);
+            for (0..subagent_n) |wi| {
                 const idx: u32 = @intCast(wi);
-                worker_refs_buf[wi] = .{
+                subagent_refs_buf[wi] = .{
                     .index = idx,
-                    .run_id = app.workers.session_id(idx),
-                    .task = app.worker_label(idx),
+                    .run_id = app.subagents.session_id(idx),
+                    .task = app.subagent_label(idx),
                 };
             }
             const MaskedRow = struct {
@@ -5620,7 +5630,7 @@ pub const App = struct {
                 .session = app.current(),
                 .now_unix_ms = app.wall_ms,
                 .has_dialog = center.card_row != null,
-                .workers = worker_refs_buf[0..worker_n],
+                .subagents = subagent_refs_buf[0..subagent_n],
                 .rail_hidden = app.client_settings.rail_hidden,
                 .tz_offset_s = app.tz_offset_s,
                 .images = &app.images,
@@ -5641,7 +5651,7 @@ pub const App = struct {
             if (app.view.take_open_diff()) |request| {
                 app.open_turn_diff(ctx, request.turn, request.path);
             }
-            if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
+            if (app.view.take_open_subagent()) |subagent_index| app.open_subagent(subagent_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
             if (app.view.take_retry_row()) |prompt_row| {
                 if (app.current() != null and !app.turn_running() and !app.switching and
@@ -5672,7 +5682,7 @@ pub const App = struct {
                 }
             }
             if (pixels and app.current() != null and app.timeline.rows.len == 0 and
-                app.active_worker_tab() == null and !app.ymir_starting() and
+                app.active_subagent_tab() == null and !app.ymir_starting() and
                 app.status.model().len == 0 and
                 app.palette.providers.providers_none())
             {
@@ -5839,7 +5849,7 @@ pub const App = struct {
                 }
             }
         }
-        app.sync_mention_workers();
+        app.sync_mention_subagents();
         app.composer.triggers = app.client_settings.triggers;
         app.composer.mention_popup_start = if (app.mention.visible() or
             (app.mention.active and !app.mention.dismissed))
@@ -6077,12 +6087,12 @@ pub const App = struct {
         return app.menu.visible(&app.palette, &app.status);
     }
 
-    /// A right-click menu of the sidebar, the timeline, the files pane or a worker tab is open:
+    /// A right-click menu of the sidebar, the timeline, the files pane or a subagent tab is open:
     /// it holds the key focus, so the composer does not take it back each frame.
     fn context_menu_open(app: *const App) bool {
         return app.side.ctx_menu.open or app.side.target_menu.open or app.view.ctx_menu.open or
-            app.worker_view.ctx_menu.open or app.files.menu != null or
-            app.diff.launcher == .worker;
+            app.subagent_view.ctx_menu.open or app.files.menu != null or
+            app.diff.launcher == .subagent;
     }
 
     /// The `/` menu's keys, before the composer's.
@@ -6382,27 +6392,27 @@ pub const App = struct {
         return @intCast(ctx.frame_events().len);
     }
 
-    /// Syncs current-session worker display titles and role icons into the composer and `@`
-    /// popup (reference: src/gui/app_worker_refs.odin:61-100).
-    fn sync_mention_workers(app: *App) void {
+    /// Syncs current-session subagent display titles and role icons into the composer and `@`
+    /// popup (reference: src/gui/app_subagent_refs.odin:61-100).
+    fn sync_mention_subagents(app: *App) void {
         var roster: mention_file.SubagentRoster = .{};
-        const count = @min(app.worker_count(), mention_file.WORKERS_MAX);
+        const count = @min(app.subagent_count(), mention_file.SUBAGENTS_MAX);
         for (0..count) |i| {
             const idx: u32 = @intCast(i);
-            var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
-            const title = app.worker_display_title(idx, &title_buf);
-            const meta = &app.workers.meta[idx];
-            const role_icon = worker_activity.worker_role_icon(meta.role, meta.specialty);
+            var title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const title = app.subagent_display_title(idx, &title_buf);
+            const meta = &app.subagents.meta[idx];
+            const role_icon = subagent_activity.subagent_role_icon(meta.role, meta.specialty);
             const role_tag: []const u8 = if (meta.specialty == .review)
                 "reviewer"
             else if (meta.role != .unknown)
                 meta.role.tag()
             else
                 "subagent";
-            roster.add(app.workers.session_id(idx), title, role_tag, role_icon);
+            roster.add(app.subagents.session_id(idx), title, role_tag, role_icon);
         }
-        app.composer.workers = roster;
-        app.mention.workers = roster;
+        app.composer.subagents = roster;
+        app.mention.subagents = roster;
     }
 
     /// Records 1-based line numbers from a `x-ymir/symbols/find` answer.
@@ -6445,8 +6455,8 @@ pub const App = struct {
         }
     }
 
-    /// Re-resolves and activates a composer file, symbol, or worker chip
-    /// (reference: src/gui/app_mention_chips.odin:142-150, app_worker_refs.odin:254-278).
+    /// Re-resolves and activates a composer file, symbol, or subagent chip
+    /// (reference: src/gui/app_mention_chips.odin:142-150, app_subagent_refs.odin:254-278).
     fn activate_composer_chip(
         app: *App,
         ctx: *Context,
@@ -6484,17 +6494,18 @@ pub const App = struct {
                 }
                 app.open_chip_file(ctx, ref.path, null);
             },
-            .worker => {
-                const wid = mention_file.worker_chip_id(tok, &app.composer.triggers) orelse return;
+            .subagent => {
+                const wid = mention_file.subagent_chip_id(tok, &app.composer.triggers) orelse
+                    return;
                 var match_idx: ?u32 = null;
-                for (0..app.worker_count()) |i| {
+                for (0..app.subagent_count()) |i| {
                     const idx: u32 = @intCast(i);
-                    if (!std.mem.eql(u8, app.workers.session_id(idx), wid)) continue;
+                    if (!std.mem.eql(u8, app.subagents.session_id(idx), wid)) continue;
                     if (match_idx != null) return;
                     match_idx = idx;
                 }
                 const target = match_idx orelse return;
-                app.open_worker(target);
+                app.open_subagent(target);
                 ctx.refresh(@src());
             },
             else => {},
@@ -6503,7 +6514,7 @@ pub const App = struct {
 
     /// The `@` popup's keys, before the composer's.
     fn mention_keys(app: *App, ctx: *Context) Error!void {
-        app.sync_mention_workers();
+        app.sync_mention_subagents();
         app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const choice = app.mention.take_keys(ctx, text_now, app.composer.caret) orelse return;
@@ -6514,7 +6525,7 @@ pub const App = struct {
     /// new path asks the server for the files, a new selector for the declarations.
     fn follow_mention(app: *App, ctx: *Context) Error!void {
         const was_visible = app.mention.visible();
-        app.sync_mention_workers();
+        app.sync_mention_subagents();
         app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const caret = app.composer.caret;
@@ -6557,18 +6568,18 @@ pub const App = struct {
             .enabled = ctx.reduce_motion,
             .system_default = app.system_reduce_motion orelse false,
         };
-        var worker_opts: @import("SubagentProfiles.zig").PageOptions = .{
-            .workers_max = app.workers_max,
-            .workers_max_session = app.workers_max_session,
-            .workers_extra = app.workers_extra,
-            .worker_quota_confirm = app.worker_quota_confirm,
-            .workers_cleanup_s = app.workers_cleanup_s,
-            .quit_workers = app.quit_workers,
+        var subagent_opts: @import("SubagentProfiles.zig").PageOptions = .{
+            .subagents_max = app.subagents_max,
+            .subagents_max_session = app.subagents_max_session,
+            .subagents_extra = app.subagents_extra,
+            .subagent_quota_confirm = app.subagent_quota_confirm,
+            .subagents_cleanup_s = app.subagents_cleanup_s,
+            .quit_subagents = app.quit_subagents,
             .prewalk = app.prewalk,
             .project_root = app.project_root(),
             .session_id = app.current() orelse "",
         };
-        app.client_settings.worker_bar_bottom = app.worker_bar_bottom;
+        app.client_settings.subagent_bar_bottom = app.subagent_bar_bottom;
         const action = try app.settings_window.draw(
             app.gpa,
             ctx,
@@ -6584,7 +6595,7 @@ pub const App = struct {
             &app.code_font,
             &app.window_themes,
             &app.subagent_profiles,
-            &worker_opts,
+            &subagent_opts,
             &app.sandbox_view,
             &app.code_checks,
             &app.storage_page,
@@ -6599,14 +6610,14 @@ pub const App = struct {
             &app.toasts,
             app.current() != null,
         );
-        app.worker_bar_bottom = app.client_settings.worker_bar_bottom;
-        app.workers_max = worker_opts.workers_max;
-        app.workers_max_session = worker_opts.workers_max_session;
-        app.workers_extra = worker_opts.workers_extra;
-        app.worker_quota_confirm = worker_opts.worker_quota_confirm;
-        app.workers_cleanup_s = worker_opts.workers_cleanup_s;
-        app.quit_workers = worker_opts.quit_workers;
-        app.prewalk = worker_opts.prewalk;
+        app.subagent_bar_bottom = app.client_settings.subagent_bar_bottom;
+        app.subagents_max = subagent_opts.subagents_max;
+        app.subagents_max_session = subagent_opts.subagents_max_session;
+        app.subagents_extra = subagent_opts.subagents_extra;
+        app.subagent_quota_confirm = subagent_opts.subagent_quota_confirm;
+        app.subagents_cleanup_s = subagent_opts.subagents_cleanup_s;
+        app.quit_subagents = subagent_opts.quit_subagents;
+        app.prewalk = subagent_opts.prewalk;
         if (motion.enabled != ctx.reduce_motion) {
             app.reduce_motion = motion.enabled;
             app.reduce_motion_changed = true;
@@ -6694,8 +6705,8 @@ pub const App = struct {
     fn palette_action(app: *App, ctx: *Context, action: palette_file.Action) Error!void {
         switch (action) {
             .session => |index| app.ask(.{ .open = index }),
-            .chosen => |chosen| if (app.palette.worker_pick(chosen)) |pick|
-                app.ask(.{ .set_worker_model = pick })
+            .chosen => |chosen| if (app.palette.subagent_pick(chosen)) |pick|
+                app.ask(.{ .set_subagent_model = pick })
             else
                 app.ask(.{ .write_setting = chosen }),
             .page => |page| app.show_settings_window(ctx, page),
@@ -6792,7 +6803,7 @@ pub const App = struct {
                     mods.shift = false;
                     if (!mods.is_none()) continue;
                     switch (app.diff.launcher) {
-                        .worker, .session => if (key.code != .escape) continue,
+                        .subagent, .session => if (key.code != .escape) continue,
                         else => {},
                     }
                     ctx.handle(event, @src());
@@ -7416,8 +7427,8 @@ pub const App = struct {
 
     fn select_owner(app: *App, choice: crumb_menu_file.Choice) void {
         switch (choice) {
-            .main => app.activate_worker_tab(null),
-            .worker => |index| app.open_worker(index),
+            .main => app.activate_subagent_tab(null),
+            .subagent => |index| app.open_subagent(index),
             .session => |index| {
                 if (index < app.session_count() and (!app.is_current(index) or app.btw_active())) {
                     app.ask(.{ .open = index });
@@ -7522,7 +7533,7 @@ pub const App = struct {
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());
                 if (app.diff.surface == .files and
-                    app.panels.shown(.right) and app.active_worker_tab() == null)
+                    app.panels.shown(.right) and app.active_subagent_tab() == null)
                 {
                     app.files.open_finder(ctx);
                 } else app.open_command_palette(ctx);
@@ -7590,7 +7601,7 @@ pub const App = struct {
             }
             // A keyboard-focused breadcrumb takes Enter before the sidebar or timeline.
             if (key.code == .enter and ctx.tabs.visible and ctx.focus != .none) {
-                if (ctx.focus == app.crumb_menu.session or ctx.focus == app.crumb_menu.worker) {
+                if (ctx.focus == app.crumb_menu.session or ctx.focus == app.crumb_menu.subagent) {
                     continue;
                 }
             }
@@ -7608,8 +7619,8 @@ pub const App = struct {
                 app.focus = .composer;
                 continue;
             }
-            // A worker accepts session jumps, not keys for Main's draft or timeline.
-            if (app.active_worker_tab() != null and pane != .sidebar) continue;
+            // A subagent accepts session jumps, not keys for Main's draft or timeline.
+            if (app.active_subagent_tab() != null and pane != .sidebar) continue;
             const key_command = command_of(key, pane) orelse continue;
             if (blocked) switch (key_command) {
                 .toggle_sidebar, .toggle_right => continue,
@@ -7668,13 +7679,13 @@ pub const App = struct {
     const TabStep = enum { previous, next };
 
     /// Control+Tab, Control+Shift+Tab: the next or previous center tab, wrapping. Main, then
-    /// the worker tabs in the order shown (src/gui/app_tabs.odin:442, center_tab_step).
+    /// the subagent tabs in the order shown (src/gui/app_tabs.odin:442, center_tab_step).
     fn center_tab_step(app: *App, step: TabStep) void {
         const btw = app.btw_tab();
         const off: u32 = if (btw) 2 else 1;
-        const count = app.worker_tab_count() + off;
+        const count = app.subagent_tab_count() + off;
         if (count <= 1) return;
-        const current_tab: u32 = if (app.active_worker_tab()) |tab|
+        const current_tab: u32 = if (app.active_subagent_tab()) |tab|
             tab + off
         else if (btw and app.btw_active())
             1
@@ -7685,13 +7696,13 @@ pub const App = struct {
             .previous => (current_tab + count - 1) % count,
         };
         if (next == 0) {
-            if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+            if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
             if (app.btw_active()) app.ask(.btw_leave);
         } else if (btw and next == 1) {
-            if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+            if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
             if (!app.btw_active()) app.ask(.{ .btw = .side });
         } else {
-            app.activate_worker_tab(next - off);
+            app.activate_subagent_tab(next - off);
         }
     }
 

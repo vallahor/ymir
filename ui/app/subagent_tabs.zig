@@ -1,12 +1,12 @@
-//! Workers belong to the open root session. Only opened workers occupy the strip.
+//! Subagents belong to the open root session. Only opened subagents occupy the strip.
 const std = @import("std");
 const client = @import("ymir_client");
 const wire = client.wire;
-const worker_activity = @import("subagent_activity.zig");
+const subagent_activity = @import("subagent_activity.zig");
 const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
 
-/// The open session's workers, in roster order.
-pub const WORKERS_MAX: u32 = 64;
+/// The open session's subagents, in roster order.
+pub const SUBAGENTS_MAX: u32 = 64;
 pub const Subagent = enum(u16) { _ };
 
 pub const State = enum(u8) {
@@ -56,7 +56,7 @@ pub const State = enum(u8) {
 };
 pub const Error = error{ TooManySubagents, InvalidSubagent };
 
-/// How far the read of a worker's own timeline came.
+/// How far the read of a subagent's own timeline came.
 pub const Load = enum { loading, ready, failed, missing };
 
 const QUEUED_NOTE = "Queued: at most {d} subagents run at once; it starts when one of them ends";
@@ -68,16 +68,16 @@ const QUEUED_SESSION_EXTRA_NOTE = "Queued: this session already has {d} subagent
     "(+{d} extra) running; it starts when one ends";
 pub const EMPTY_TEXT_BYTES_MAX = QUEUED_SESSION_EXTRA_NOTE.len + 32;
 
-/// Why the timeline of the worker on screen has no rows; `state` null: no worker is on screen.
+/// Why the timeline of the subagent on screen has no rows; `state` null: no subagent is on screen.
 /// The texts are src/i18n/i18n.odin:800-909 (EN).
-// reference: src/gui/app_workers.odin:339 (worker_empty_text)
+// reference: src/gui/app_subagents.odin:339 (subagent_empty_text)
 pub fn empty_text(
     buffer: *[EMPTY_TEXT_BYTES_MAX]u8,
     state: ?State,
     load: Load,
-    workers_max: i32,
+    subagents_max: i32,
 ) []const u8 {
-    return empty_text_held(buffer, state, load, workers_max, false, 0);
+    return empty_text_held(buffer, state, load, subagents_max, false, 0);
 }
 
 /// Queue-aware variant of `empty_text` when held-slot metadata is known.
@@ -89,8 +89,8 @@ pub fn empty_text_held(
     held_session: bool,
     held_extra: i32,
 ) []const u8 {
-    const worker = state orelse return "Transcript unavailable";
-    if (worker == .queued) {
+    const subagent = state orelse return "Transcript unavailable";
+    if (subagent == .queued) {
         if (held_session and held_extra > 0) {
             return std.mem.print(buffer, QUEUED_SESSION_EXTRA_NOTE, .{ held_max, held_extra }) catch unreachable;
         }
@@ -104,7 +104,7 @@ pub fn empty_text_held(
     }
     return switch (load) {
         .loading => "Loading…",
-        .missing => switch (worker) {
+        .missing => switch (subagent) {
             .running, .sleeping => "Starting… its transcript shows once it writes",
             .queued, .done, .failed, .cancelled, .died => "Transcript file not found",
         },
@@ -117,7 +117,7 @@ const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
 const DISPLAY_BYTES_MAX = 96;
 /// The host's limit of `display_description` (server/src/subagent/tools.zig: "≤320 bytes").
 const DESCRIPTION_BYTES_MAX = 320;
-/// Bounded start brief kept per worker for hover cards and task-only plan popups.
+/// Bounded start brief kept per subagent for hover cards and task-only plan popups.
 const TASK_BYTES_MAX = 512;
 const PLAN_LABEL_BYTES_MAX = "P step ".len + 2 * 19; // Two positive i64 values.
 const AGENT_BYTES_MAX = 32;
@@ -152,14 +152,14 @@ fn InlineText(comptime max_bytes: usize) type {
     };
 }
 
-/// S8 wire metadata kept per worker in the open session's roster.
+/// S8 wire metadata kept per subagent in the open session's roster.
 pub const Meta = struct {
-    kind: worker_activity.SubagentKind = .ymir,
-    role: worker_activity.SubagentRole = .unknown,
-    specialty: worker_activity.SubagentSpecialty = .unknown,
-    activity: worker_activity.Activity = .unknown,
-    reason: worker_activity.Reason = .none,
-    cleanup: worker_activity.CleanupPhase = .none,
+    kind: subagent_activity.SubagentKind = .ymir,
+    role: subagent_activity.SubagentRole = .unknown,
+    specialty: subagent_activity.SubagentSpecialty = .unknown,
+    activity: subagent_activity.Activity = .unknown,
+    reason: subagent_activity.Reason = .none,
+    cleanup: subagent_activity.CleanupPhase = .none,
     needs_you: bool = false,
     paused: bool = false,
     diff_add: i32 = 0,
@@ -176,7 +176,7 @@ pub const Meta = struct {
     ctx_tokens: i64 = 0,
     ctx_window: i64 = 0,
     cost: f64 = 0,
-    cost_kind: worker_activity.CostKind = .unknown,
+    cost_kind: subagent_activity.CostKind = .unknown,
     agent: InlineText(AGENT_BYTES_MAX) = .{},
     model: InlineText(MODEL_BYTES_MAX) = .{},
     thinking: InlineText(THINKING_BYTES_MAX) = .{},
@@ -193,21 +193,21 @@ pub const Meta = struct {
     plan_blocked: u32 = 0,
     step: u32 = 0,
     step_title: InlineText(STEP_TITLE_BYTES_MAX) = .{},
-    /// What holds a queued or waiting worker (`held_reason`); empty: nothing named.
+    /// What holds a queued or waiting subagent (`held_reason`); empty: nothing named.
     held: InlineText(HELD_BYTES_MAX) = .{},
     /// The workflow progress of a workflow run; false: none.
     has_workflow: bool = false,
     workflow_step: u32 = 0,
-    workflow_state: ?worker_activity.WorkflowState = null,
+    workflow_state: ?subagent_activity.WorkflowState = null,
     workflow_name: InlineText(WORKFLOW_NAME_BYTES_MAX) = .{},
     workflow_verb: InlineText(WORKFLOW_VERB_BYTES_MAX) = .{},
     workflow_reason: InlineText(WORKFLOW_REASON_BYTES_MAX) = .{},
 
     pub fn from_wire(data: wire.SubagentInfo) Meta {
         var meta: Meta = .{
-            .role = worker_activity.SubagentRole.parse(data.role),
-            .activity = worker_activity.Activity.parse(data.activity),
-            .reason = worker_activity.Reason.parse(data.reason),
+            .role = subagent_activity.SubagentRole.parse(data.role),
+            .activity = subagent_activity.Activity.parse(data.activity),
+            .reason = subagent_activity.Reason.parse(data.reason),
             .cleanup = parse_cleanup_phase(data.phase),
             .needs_you = data.needs_you,
             .paused = data.paused,
@@ -219,11 +219,11 @@ pub const Meta = struct {
             .started_ms = data.started_ms,
             .ended_ms = data.ended_ms,
         };
-        const role_review = worker_activity.SubagentSpecialty.parse(data.role) == .review;
-        const agent_review = worker_activity.SubagentSpecialty.parse(data.agent) == .review;
+        const role_review = subagent_activity.SubagentSpecialty.parse(data.role) == .review;
+        const agent_review = subagent_activity.SubagentSpecialty.parse(data.agent) == .review;
         const implicit_review = data.of.len > 0 and meta.role == .unknown and data.agent.len == 0;
         if (role_review or agent_review or implicit_review) {
-            if (meta.role == .unknown) meta.role = .worker;
+            if (meta.role == .unknown) meta.role = .subagent;
             meta.specialty = .review;
         }
         if (data.running_tool) |tool| {
@@ -238,13 +238,13 @@ pub const Meta = struct {
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
         if (data.task.len > 0) meta.task.set(data.task);
-        const held_by = worker_activity.HeldBy.parse(data.held_by);
+        const held_by = subagent_activity.HeldBy.parse(data.held_by);
         if (held_by != .none and held_by != .user) meta.held.set(data.held_reason);
         if (data.step) |step| meta.step = @intCast(std.math.clamp(step, 0, std.math.maxInt(u32)));
         if (data.workflow) |wf| {
             meta.has_workflow = true;
             meta.workflow_step = wf.step;
-            meta.workflow_state = worker_activity.WorkflowState.parse(wf.state);
+            meta.workflow_state = subagent_activity.WorkflowState.parse(wf.state);
             meta.workflow_name.set(wf.name);
             meta.workflow_verb.set(wf.verb);
             meta.workflow_reason.set(wf.reason);
@@ -287,12 +287,12 @@ pub const Meta = struct {
         return self.step > 0 or self.step_title.len > 0 or self.has_workflow;
     }
 
-    /// What the worker does now, at the wall clock `wall_ms`, for its row and its tab.
+    /// What the subagent does now, at the wall clock `wall_ms`, for its row and its tab.
     pub fn now_facts(
         self: *const Meta,
-        snap: worker_activity.Snapshot,
+        snap: subagent_activity.Snapshot,
         wall_ms: i64,
-    ) worker_activity.NowFacts {
+    ) subagent_activity.NowFacts {
         const tool = snap.state == .running and self.tool_since_ms > 0 and
             self.tool_call.len > 0;
         const elapsed_ms: u64 = @intCast(@max(0, wall_ms -| self.tool_since_ms));
@@ -314,7 +314,7 @@ pub const Meta = struct {
         };
     }
 
-    pub fn snapshot(self: *const Meta, state: State) worker_activity.Snapshot {
+    pub fn snapshot(self: *const Meta, state: State) subagent_activity.Snapshot {
         return .{
             .kind = self.kind,
             .state = state,
@@ -338,7 +338,7 @@ pub const Meta = struct {
     }
 };
 
-fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
+fn parse_cleanup_phase(phase: []const u8) subagent_activity.CleanupPhase {
     if (phase.len == 0) return .none;
     const WirePhase = enum {
         cleaning,
@@ -354,10 +354,10 @@ fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
     };
 }
 
-/// Compact sidebar metadata for background sessions' workers.
+/// Compact sidebar metadata for background sessions' subagents.
 pub const BackgroundMeta = struct {
-    role: worker_activity.SubagentRole = .unknown,
-    specialty: worker_activity.SubagentSpecialty = .unknown,
+    role: subagent_activity.SubagentRole = .unknown,
+    specialty: subagent_activity.SubagentSpecialty = .unknown,
     agent: InlineText(AGENT_BYTES_MAX) = .{},
     model: InlineText(MODEL_BYTES_MAX) = .{},
     thinking: InlineText(THINKING_BYTES_MAX) = .{},
@@ -385,7 +385,7 @@ const Identity = struct {
     description_len: u16 = 0,
 };
 
-/// The worker's `display_description` of its state value, cut to its limit at a codepoint;
+/// The subagent's `display_description` of its state value, cut to its limit at a codepoint;
 /// "" for none. Its line breaks stay: the card puts them on one line.
 fn description_text(value: wire.Value) []const u8 {
     if (value != .object) return "";
@@ -433,7 +433,7 @@ pub const RunId = struct {
 pub const Dismissals = struct {
     const Phase = enum { held, ended, reopen, closed };
     const Entry = struct { id: RunId, phase: Phase };
-    const entries_max = 2 * WORKERS_MAX;
+    const entries_max = 2 * SUBAGENTS_MAX;
     entries: std.MultiArrayList(Entry) = .empty,
 
     pub const ReserveError = std.mem.Allocator.Error || error{TooManySubagents};
@@ -497,7 +497,7 @@ pub const Dismissals = struct {
 
     /// A held dismissal survives both an ambiguous failure (ended_ms == 0) and a missing row.
     /// An end counts once recorded (`ended_ms != 0` or `state.known_end()`)
-    /// (dismissals_follow_runs, src/gui/app_workers.odin:696-715).
+    /// (dismissals_follow_runs, src/gui/app_subagents.odin:696-715).
     fn observe(phase: *Phase, state: State, ended_ms: i64, cleaning: bool) void {
         if (phase.* == .closed) {
             if (state != .running and (state.known_end() or ended_ms != 0)) {
@@ -512,8 +512,8 @@ pub const Dismissals = struct {
         }
     }
 
-    pub fn update(list: *Dismissals, tabs: *Tabs, worker: Subagent) void {
-        const index = @backingInt(worker);
+    pub fn update(list: *Dismissals, tabs: *Tabs, subagent: Subagent) void {
+        const index = @backingInt(subagent);
         const id = tabs.session_id(index);
         const i = list.find(id) orelse return;
         const phase = &list.entries.items(.phase)[i];
@@ -528,7 +528,7 @@ pub const Dismissals = struct {
     }
 
     /// `rows` is the subagents/list reply that `tabs` loaded: an entry listed there stays, also
-    /// when its worker got no slot.
+    /// when its subagent got no slot.
     pub fn load(
         list: *Dismissals,
         tabs: *Tabs,
@@ -539,8 +539,8 @@ pub const Dismissals = struct {
         while (i > 0) {
             i -= 1;
             const id = list.entries.items(.id)[i].get();
-            if (tabs.find(id)) |worker| {
-                list.update(tabs, worker);
+            if (tabs.find(id)) |subagent| {
+                list.update(tabs, subagent);
             } else if (complete and list.entries.items(.phase)[i] != .held and
                 row_of(rows, id) == null)
             {
@@ -549,7 +549,7 @@ pub const Dismissals = struct {
         }
     }
 
-    /// `rows` is a background owner's subagents/list reply, with the workers that got no slot.
+    /// `rows` is a background owner's subagents/list reply, with the subagents that got no slot.
     pub fn load_background(list: *Dismissals, rows: []const wire.SubagentInfo) void {
         var i = list.entries.len;
         while (i > 0) {
@@ -569,8 +569,8 @@ pub const Dismissals = struct {
 
 pub const Range = struct { start: u32 = 0, count: u32 = 0 };
 
-/// A listed worker whose cleanup waits for a person. It takes no roster slot: the sidebar
-/// counts these workers in one row, and the cleanup dialog lists the kept ones.
+/// A listed subagent whose cleanup waits for a person. It takes no roster slot: the sidebar
+/// counts these subagents in one row, and the cleanup dialog lists the kept ones.
 pub const NeedYou = struct {
     id: RunId,
     display: InlineText(DISPLAY_BYTES_MAX) = .{},
@@ -580,7 +580,7 @@ pub const NeedYou = struct {
     fn from_wire(entry: wire.SubagentInfo) Error!NeedYou {
         var need_you: NeedYou = .{ .id = try RunId.from(entry.session) };
         need_you.name.set(entry.name);
-        const held_by = worker_activity.HeldBy.parse(entry.held_by);
+        const held_by = subagent_activity.HeldBy.parse(entry.held_by);
         const body = if (entry.@"error".len > 0)
             entry.@"error"
         else if (entry.result.len > 0)
@@ -602,12 +602,12 @@ pub const NeedYou = struct {
     }
 };
 
-/// The workers of an owner that have no row each: the ones past the slots ("+N more") and the
-/// ones whose cleanup waits for a person ("N need you"). A dismissed ended worker whose cleanup
+/// The subagents of an owner that have no row each: the ones past the slots ("+N more") and the
+/// ones whose cleanup waits for a person ("N need you"). A dismissed ended subagent whose cleanup
 /// needs no person is in neither.
 pub const Counts = struct { more: u32 = 0, need_you: u32 = 0 };
 
-/// True when a listed worker goes to the need-you row, not to a slot: its cleanup waits for
+/// True when a listed subagent goes to the need-you row, not to a slot: its cleanup waits for
 /// a person and it does not run.
 pub fn counts_as_need_you(entry: wire.SubagentInfo) bool {
     if (!entry.needs_you) return false;
@@ -625,8 +625,8 @@ pub const DependentNode = struct {
     parent_id: []const u8 = "",
     live: bool = false,
     listed: bool = true,
-    role: worker_activity.SubagentRole = .unknown,
-    specialty: worker_activity.SubagentSpecialty = .unknown,
+    role: subagent_activity.SubagentRole = .unknown,
+    specialty: subagent_activity.SubagentSpecialty = .unknown,
 };
 
 fn find_dependent_node(nodes: []const DependentNode, id: []const u8) ?u32 {
@@ -641,11 +641,11 @@ fn find_dependent_node(nodes: []const DependentNode, id: []const u8) ?u32 {
 /// dependents (`of` preferred over `parent_id`, matching `nest_reviews`), bounded and cycle-safe.
 pub fn dependent_waits(
     nodes: []const DependentNode,
-    out: *[WORKERS_MAX]worker_activity.DependentWait,
+    out: *[SUBAGENTS_MAX]subagent_activity.DependentWait,
 ) void {
-    const n = @min(nodes.len, WORKERS_MAX);
+    const n = @min(nodes.len, SUBAGENTS_MAX);
     @memset(out[0..n], .none);
-    var parent: [WORKERS_MAX]?u32 = @splat(null);
+    var parent: [SUBAGENTS_MAX]?u32 = @splat(null);
     for (0..n) |i| {
         const idx: u32 = @intCast(i);
         var chosen: ?u32 = null;
@@ -662,7 +662,7 @@ pub fn dependent_waits(
 
     for (0..n) |i| {
         if (!nodes[i].live or !nodes[i].listed) continue;
-        var visited: [WORKERS_MAX]bool = @splat(false);
+        var visited: [SUBAGENTS_MAX]bool = @splat(false);
         visited[i] = true;
         var child: u32 = @intCast(i);
         for (0..n) |_| {
@@ -673,7 +673,8 @@ pub fn dependent_waits(
                 const is_review = (nodes[child].role == .reviewer or
                     nodes[child].specialty == .review) and
                     (nodes[child].of.len == 0 or std.mem.eql(u8, nodes[child].of, nodes[p].id));
-                const wait: worker_activity.DependentWait = if (is_review) .review else .dependent;
+                const wait: subagent_activity.DependentWait =
+                    if (is_review) .review else .dependent;
                 out[p] = out[p].merge(wait);
             }
             child = p;
@@ -697,7 +698,7 @@ fn wire_parent_index(list: []const wire.SubagentInfo, cur: usize) ?usize {
 }
 
 /// True when `list[target_idx]` is a finished ancestor (`of` or `parent_id`) of any live,
-/// non-dismissed entry in `list`, bounded by `WORKERS_MAX` hops and cycle-safe.
+/// non-dismissed entry in `list`, bounded by `SUBAGENTS_MAX` hops and cycle-safe.
 fn wire_held_by_live(
     list: []const wire.SubagentInfo,
     target_idx: usize,
@@ -709,11 +710,11 @@ fn wire_held_by_live(
         const state = std.meta.stringToEnum(State, entry.state) orelse .running;
         if (!state.is_live()) continue;
         if (dismissed.hidden(entry.session)) continue;
-        var visited: [WORKERS_MAX]usize = undefined;
+        var visited: [SUBAGENTS_MAX]usize = undefined;
         visited[0] = i;
         var vis_len: usize = 1;
         var cur = i;
-        for (0..WORKERS_MAX) |_| {
+        for (0..SUBAGENTS_MAX) |_| {
             const p = wire_parent_index(list, cur) orelse break;
             if (p == target_idx) return true;
             var seen = false;
@@ -732,7 +733,7 @@ fn wire_held_by_live(
     return false;
 }
 
-/// Where a listed worker goes: the need-you row, a slot, or nowhere.
+/// Where a listed subagent goes: the need-you row, a slot, or nowhere.
 const Place = enum { need_you, live, held, ended, dismissed };
 
 fn place_of(
@@ -742,7 +743,7 @@ fn place_of(
 ) Place {
     const entry = list[index];
     if (counts_as_need_you(entry)) return .need_you;
-    // An unknown state takes a live slot, where its update fails as an invalid worker.
+    // An unknown state takes a live slot, where its update fails as an invalid subagent.
     const state = std.meta.stringToEnum(State, entry.state) orelse return .live;
     return switch (state) {
         .queued, .running, .sleeping => .live,
@@ -755,7 +756,7 @@ fn place_of(
     };
 }
 
-/// The workers of a list that find no slot. subagents/list is in start order, oldest first
+/// The subagents of a list that find no slot. subagents/list is in start order, oldest first
 /// (server/src/subagent/info.zig LIVE_SQL: ORDER BY created, id), so each kind cuts its oldest.
 const Cut = struct {
     live: u32 = 0,
@@ -767,8 +768,8 @@ const Cut = struct {
     }
 };
 
-/// Live workers take the `free` slots first, then finished workers held by live dependents,
-/// then ended ones newest first. A dismissed ended worker takes no slot and no count.
+/// Live subagents take the `free` slots first, then finished subagents held by live dependents,
+/// then ended ones newest first. A dismissed ended subagent takes no slot and no count.
 fn cut_of(list: []const wire.SubagentInfo, free: u32, dismissed: *const Dismissals) Cut {
     var live: u32 = 0;
     var held: u32 = 0;
@@ -804,11 +805,11 @@ pub const Background = struct {
     owners: [OWNERS_MAX]RunId = undefined,
     ranges: [OWNERS_MAX]Range = undefined,
     owner_count: u32 = 0,
-    ids: [WORKERS_MAX]RunId = undefined,
-    states: [WORKERS_MAX]State = undefined,
-    meta: [WORKERS_MAX]BackgroundMeta = undefined,
+    ids: [SUBAGENTS_MAX]RunId = undefined,
+    states: [SUBAGENTS_MAX]State = undefined,
+    meta: [SUBAGENTS_MAX]BackgroundMeta = undefined,
     count: u32 = 0,
-    need_you: [WORKERS_MAX]NeedYou = undefined,
+    need_you: [SUBAGENTS_MAX]NeedYou = undefined,
     need_you_kept: u32 = 0,
     need_you_ranges: [OWNERS_MAX]Range = undefined,
     counts: [OWNERS_MAX]Counts = undefined,
@@ -829,10 +830,10 @@ pub const Background = struct {
         self: *const Background,
         rows: Range,
         dismissed: ?*const Dismissals,
-        out: *[WORKERS_MAX]worker_activity.DependentWait,
+        out: *[SUBAGENTS_MAX]subagent_activity.DependentWait,
     ) void {
-        const n = @min(rows.count, WORKERS_MAX);
-        var nodes: [WORKERS_MAX]DependentNode = undefined;
+        const n = @min(rows.count, SUBAGENTS_MAX);
+        var nodes: [SUBAGENTS_MAX]DependentNode = undefined;
         for (0..n) |offset| {
             const idx = rows.start + @as(u32, @intCast(offset));
             const id = self.ids[idx].get();
@@ -932,8 +933,8 @@ pub const Background = struct {
         self.owner_count -= 1;
     }
 
-    /// The live workers, then the newest ended ones, take the slots left; the others count in
-    /// `counts`. `dismissed` is the owner's dismissals: a dismissed ended worker gets no slot.
+    /// The live subagents, then the newest ended ones, take the slots left; the others count in
+    /// `counts`. `dismissed` is the owner's dismissals: a dismissed ended subagent gets no slot.
     pub fn append(
         self: *Background,
         owner: []const u8,
@@ -949,7 +950,7 @@ pub const Background = struct {
             self.count = start;
             self.need_you_kept = need_you_start;
         }
-        const cut = cut_of(list, WORKERS_MAX - self.count, dismissed);
+        const cut = cut_of(list, SUBAGENTS_MAX - self.count, dismissed);
         var live_skipped: u32 = 0;
         var held_skipped: u32 = 0;
         var ended_skipped: u32 = 0;
@@ -958,7 +959,7 @@ pub const Background = struct {
             switch (place_of(list, entry_idx, dismissed)) {
                 .need_you => {
                     need_you_count += 1;
-                    if (self.need_you_kept < WORKERS_MAX) {
+                    if (self.need_you_kept < SUBAGENTS_MAX) {
                         self.need_you[self.need_you_kept] = try .from_wire(entry);
                         self.need_you_kept += 1;
                     }
@@ -983,7 +984,7 @@ pub const Background = struct {
             self.ids[self.count] = try RunId.from(entry.session);
             self.states[self.count] = state;
             var bg_meta: BackgroundMeta = .{
-                .role = worker_activity.SubagentRole.parse(entry.role),
+                .role = subagent_activity.SubagentRole.parse(entry.role),
                 .needs_you = entry.needs_you,
                 .paused = entry.paused,
                 .diff_add = @intCast(std.math.clamp(entry.diff_add, std.math.minInt(i32), std.math.maxInt(i32))),
@@ -995,12 +996,12 @@ pub const Background = struct {
                 .depth = @intCast(@min(@max(entry.depth, 0), 255)),
             };
             // A reviewer role, agent, or legacy untyped `of` link maps to review specialty.
-            const role_review = worker_activity.SubagentSpecialty.parse(entry.role) == .review;
-            const agent_review = worker_activity.SubagentSpecialty.parse(entry.agent) == .review;
+            const role_review = subagent_activity.SubagentSpecialty.parse(entry.role) == .review;
+            const agent_review = subagent_activity.SubagentSpecialty.parse(entry.agent) == .review;
             const implicit_review = entry.of.len > 0 and bg_meta.role == .unknown and
                 entry.agent.len == 0;
             if (role_review or agent_review or implicit_review) {
-                if (bg_meta.role == .unknown) bg_meta.role = .worker;
+                if (bg_meta.role == .unknown) bg_meta.role = .subagent;
                 bg_meta.specialty = .review;
             }
             if (entry.agent.len > 0) bg_meta.agent.set(entry.agent);
@@ -1024,7 +1025,7 @@ pub const Background = struct {
     }
 };
 
-/// Scheduled auto-cleanup entry for a finished worker (Wclean, src/gui/app_workers.odin:769).
+/// Scheduled auto-cleanup entry for a finished subagent (Wclean, src/gui/app_subagents.odin:769).
 pub const Wclean = struct {
     id: RunId,
     at: u64,
@@ -1034,36 +1035,36 @@ pub const Wclean = struct {
 pub const Tabs = struct {
     const Kind = enum { pinned, automatic, preview };
 
-    ids: [WORKERS_MAX][ID_MAX]u8 = undefined,
-    lengths: [WORKERS_MAX]u8 = undefined,
-    view_keys: [WORKERS_MAX]u64 = undefined,
-    states: [WORKERS_MAX]State = undefined,
-    cleanup_at: [WORKERS_MAX]?u64 = undefined,
-    cleanup_plan: [WORKERS_MAX]bool = @splat(false),
-    identities: [WORKERS_MAX]Identity = undefined,
-    meta: [WORKERS_MAX]Meta = undefined,
-    plan_labels: [WORKERS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
-    plan_lengths: [WORKERS_MAX]u8 = undefined,
-    plans: [WORKERS_MAX]i64 = @splat(0),
-    plan_steps: [WORKERS_MAX]i64 = @splat(0),
-    own_plans: [WORKERS_MAX]i64 = @splat(0),
-    plan_picks: [WORKERS_MAX]i64 = @splat(0),
-    plan_popups: [WORKERS_MAX]bool = @splat(false),
+    ids: [SUBAGENTS_MAX][ID_MAX]u8 = undefined,
+    lengths: [SUBAGENTS_MAX]u8 = undefined,
+    view_keys: [SUBAGENTS_MAX]u64 = undefined,
+    states: [SUBAGENTS_MAX]State = undefined,
+    cleanup_at: [SUBAGENTS_MAX]?u64 = undefined,
+    cleanup_plan: [SUBAGENTS_MAX]bool = @splat(false),
+    identities: [SUBAGENTS_MAX]Identity = undefined,
+    meta: [SUBAGENTS_MAX]Meta = undefined,
+    plan_labels: [SUBAGENTS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
+    plan_lengths: [SUBAGENTS_MAX]u8 = undefined,
+    plans: [SUBAGENTS_MAX]i64 = @splat(0),
+    plan_steps: [SUBAGENTS_MAX]i64 = @splat(0),
+    own_plans: [SUBAGENTS_MAX]i64 = @splat(0),
+    plan_picks: [SUBAGENTS_MAX]i64 = @splat(0),
+    plan_popups: [SUBAGENTS_MAX]bool = @splat(false),
     loading: bool = false,
     count: u16 = 0,
-    opened: [WORKERS_MAX]Subagent = undefined,
-    kinds: [WORKERS_MAX]Kind = undefined,
+    opened: [SUBAGENTS_MAX]Subagent = undefined,
+    kinds: [SUBAGENTS_MAX]Kind = undefined,
     open_count: u16 = 0,
     active: ?u32 = null,
-    /// The listed workers whose cleanup waits for a person, with no slot each: the first
+    /// The listed subagents whose cleanup waits for a person, with no slot each: the first
     /// `need_you_kept` of the last list.
-    need_you: [WORKERS_MAX]NeedYou = undefined,
+    need_you: [SUBAGENTS_MAX]NeedYou = undefined,
     need_you_kept: u16 = 0,
     /// The rows of the last list with no slot each, also the need-you ones past `need_you`.
     counts: Counts = .{},
-    /// The live workers counted in `counts.more`, the first `past_kept` of them: a repeated
-    /// event counts once, and an end takes its worker out of the count.
-    past_ids: [WORKERS_MAX]RunId = undefined,
+    /// The live subagents counted in `counts.more`, the first `past_kept` of them: a repeated
+    /// event counts once, and an end takes its subagent out of the count.
+    past_ids: [SUBAGENTS_MAX]RunId = undefined,
     past_kept: u16 = 0,
 
     pub fn session_id(self: *const Tabs, index: u32) []const u8 {
@@ -1076,7 +1077,7 @@ pub const Tabs = struct {
         return @backingInt(self.opened[tab]);
     }
 
-    pub fn snapshot(self: *const Tabs, index: u32) worker_activity.Snapshot {
+    pub fn snapshot(self: *const Tabs, index: u32) subagent_activity.Snapshot {
         std.debug.assert(index < self.count);
         return self.meta[index].snapshot(self.states[index]);
     }
@@ -1084,10 +1085,10 @@ pub const Tabs = struct {
     pub fn dependent_waits(
         self: *const Tabs,
         dismissed: ?*const Dismissals,
-        out: *[WORKERS_MAX]worker_activity.DependentWait,
+        out: *[SUBAGENTS_MAX]subagent_activity.DependentWait,
     ) void {
-        const n = @min(@as(usize, self.count), WORKERS_MAX);
-        var nodes: [WORKERS_MAX]DependentNode = undefined;
+        const n = @min(@as(usize, self.count), SUBAGENTS_MAX);
+        var nodes: [SUBAGENTS_MAX]DependentNode = undefined;
         for (0..n) |i| {
             const idx: u32 = @intCast(i);
             const id = self.session_id(idx);
@@ -1116,8 +1117,8 @@ pub const Tabs = struct {
         };
     }
 
-    /// True when the active worker tab is currently running
-    /// (worker_running, src/gui/app_workers.odin:454).
+    /// True when the active subagent tab is currently running
+    /// (subagent_running, src/gui/app_subagents.odin:454).
     pub fn active_running(self: *const Tabs) bool {
         const tab = self.active orelse return false;
         return self.states[self.index_at(tab)] == .running;
@@ -1125,7 +1126,7 @@ pub const Tabs = struct {
 
     pub fn role_icon(self: *const Tabs, tab: u32) @import("ymui").command.Icon {
         const meta = &self.meta[self.index_at(tab)];
-        return worker_activity.worker_role_icon(meta.role, meta.specialty);
+        return subagent_activity.subagent_role_icon(meta.role, meta.specialty);
     }
 
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
@@ -1134,15 +1135,15 @@ pub const Tabs = struct {
         return self.states[idx].color();
     }
 
-    pub fn set_name(self: *Tabs, worker: Subagent, title: []const u8) void {
-        const identity = &self.identities[@backingInt(worker)];
+    pub fn set_name(self: *Tabs, subagent: Subagent, title: []const u8) void {
+        const identity = &self.identities[@backingInt(subagent)];
         const kept = @import("ymui").markdown.clip_utf8(title, identity.name.len);
         @memcpy(identity.name[0..kept.len], kept);
         identity.name_len = @intCast(kept.len);
     }
 
-    pub fn set_display(self: *Tabs, worker: Subagent, value: wire.Value) void {
-        const identity = &self.identities[@backingInt(worker)];
+    pub fn set_display(self: *Tabs, subagent: Subagent, value: wire.Value) void {
+        const identity = &self.identities[@backingInt(subagent)];
         const title = display_text(value);
         @memcpy(identity.display[0..title.len], title);
         identity.display_len = @intCast(title.len);
@@ -1186,7 +1187,7 @@ pub const Tabs = struct {
         }
     }
 
-    /// The worker's display description; "" for none.
+    /// The subagent's display description; "" for none.
     pub fn description(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
         const identity = &self.identities[index];
@@ -1202,7 +1203,7 @@ pub const Tabs = struct {
         return null;
     }
 
-    /// Schedule a finished worker for automatic cleanup (wclean_add, src/gui/app_workers.odin:776).
+    /// Schedule a finished subagent for automatic cleanup (wclean_add, app_subagents.odin:776).
     pub fn schedule_cleanup(self: *Tabs, index: u32, at: u64, from_plan: bool) void {
         std.debug.assert(index < self.count);
         if (self.cleanup_at[index] != null) {
@@ -1213,8 +1214,8 @@ pub const Tabs = struct {
         self.cleanup_plan[index] = from_plan;
     }
 
-    /// A worker with every slot taken: a live one counts once in `counts.more`. Its end keeps
-    /// it there, as an ended worker with no row, or moves it to `counts.need_you` when its
+    /// A subagent with every slot taken: a live one counts once in `counts.more`. Its end keeps
+    /// it there, as an ended subagent with no row, or moves it to `counts.need_you` when its
     /// cleanup waits for a person.
     fn count_past_slots(self: *Tabs, data: wire.SubagentInfo, state: State) Error!void {
         const kept = self.past_ids[0..self.past_kept];
@@ -1224,20 +1225,20 @@ pub const Tabs = struct {
         switch (state) {
             .queued, .running, .sleeping => {
                 if (found != null) return;
-                if (self.past_kept == WORKERS_MAX) return error.TooManySubagents;
+                if (self.past_kept == SUBAGENTS_MAX) return error.TooManySubagents;
                 self.past_ids[self.past_kept] = try RunId.from(data.session);
                 self.past_kept += 1;
                 self.counts.more += 1;
             },
             .done, .failed, .cancelled, .died => {
-                // An ended worker that was never counted is not listed.
+                // An ended subagent that was never counted is not listed.
                 const index = found orelse return;
                 self.past_kept -= 1;
                 self.past_ids[index] = self.past_ids[self.past_kept];
                 if (!counts_as_need_you(data)) return;
                 self.counts.more -|= 1;
                 self.counts.need_you += 1;
-                if (self.need_you_kept < WORKERS_MAX) {
+                if (self.need_you_kept < SUBAGENTS_MAX) {
                     self.need_you[self.need_you_kept] = try .from_wire(data);
                     self.need_you_kept += 1;
                 }
@@ -1247,7 +1248,7 @@ pub const Tabs = struct {
 
     /// Oldest ended slot with no open tab and no pending cleanup, or null when none is free.
     fn evict_ended_slot(self: *const Tabs) ?u16 {
-        var waits: [WORKERS_MAX]worker_activity.DependentWait = undefined;
+        var waits: [SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
         self.dependent_waits(null, &waits);
         for (0..self.count) |idx| {
             const i: u16 = @intCast(idx);
@@ -1273,16 +1274,16 @@ pub const Tabs = struct {
     pub fn update(self: *Tabs, data: wire.SubagentInfo) Error!void {
         const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidSubagent;
         if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidSubagent;
-        const worker = self.find(data.session) orelse add: {
-            const i: u16 = if (self.count < WORKERS_MAX) slot: {
+        const subagent = self.find(data.session) orelse add: {
+            const i: u16 = if (self.count < SUBAGENTS_MAX) slot: {
                 const next_slot = self.count;
                 self.count += 1;
                 break :slot next_slot;
             } else if (next.is_live()) slot: {
                 const evicted = self.evict_ended_slot() orelse
                     return self.count_past_slots(data, next);
-                // The evicted ended worker now has no row; count it in `+N more` unless the
-                // incoming worker was already counted there.
+                // The evicted ended subagent now has no row; count it in `+N more` unless the
+                // incoming subagent was already counted there.
                 if (!self.drop_past_id(data.session)) self.counts.more += 1;
                 break :slot evicted;
             } else {
@@ -1303,7 +1304,7 @@ pub const Tabs = struct {
             self.states[i] = next;
             break :add @as(Subagent, @fromBackingInt(i));
         };
-        const i = @backingInt(worker);
+        const i = @backingInt(subagent);
         if (self.states[i] != next) {
             self.cleanup_at[i] = null;
             self.cleanup_plan[i] = false;
@@ -1316,10 +1317,11 @@ pub const Tabs = struct {
             self.meta[i].task = prev_task;
         }
         if (self.meta[i].ctx_window <= 0 and self.meta[i].model.len > 0) {
-            self.meta[i].ctx_window = worker_activity.model_window(&.{}, self.meta[i].model.get());
+            self.meta[i].ctx_window =
+                subagent_activity.model_window(&.{}, self.meta[i].model.get());
         }
         if (data.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
-            self.set_name(worker, data.name);
+            self.set_name(subagent, data.name);
         }
         const plan = data.plan orelse 0;
         const step = data.step orelse 0;
@@ -1332,8 +1334,8 @@ pub const Tabs = struct {
         self.plan_lengths[i] = @intCast(label.len);
     }
 
-    /// Rebuild by session id, not snapshot order. An absent worker loses its tab.
-    /// `dismissed` is the owner's dismissals: a dismissed ended worker gets no slot.
+    /// Rebuild by session id, not snapshot order. An absent subagent loses its tab.
+    /// `dismissed` is the owner's dismissals: a dismissed ended subagent gets no slot.
     pub fn load(self: *Tabs, list: []const wire.SubagentInfo, dismissed: *const Dismissals) bool {
         const Saved = struct {
             id: RunId,
@@ -1347,10 +1349,10 @@ pub const Tabs = struct {
         };
         const OpenSaved = struct { id: RunId, kind: Kind, active: bool };
 
-        var saved_need_you: [WORKERS_MAX]NeedYou = undefined;
+        var saved_need_you: [SUBAGENTS_MAX]NeedYou = undefined;
         const saved_need_you_count = self.need_you_kept;
         for (0..saved_need_you_count) |i| saved_need_you[i] = self.need_you[i];
-        var saved: [WORKERS_MAX]Saved = undefined;
+        var saved: [SUBAGENTS_MAX]Saved = undefined;
         const saved_count = self.count;
         for (0..saved_count) |i| {
             saved[i] = .{
@@ -1364,7 +1366,7 @@ pub const Tabs = struct {
                 .cleanup_plan = self.cleanup_plan[i],
             };
         }
-        var open_saved: [WORKERS_MAX]OpenSaved = undefined;
+        var open_saved: [SUBAGENTS_MAX]OpenSaved = undefined;
         const open_saved_count = self.open_count;
         for (0..open_saved_count) |i| {
             open_saved[i] = .{
@@ -1378,9 +1380,9 @@ pub const Tabs = struct {
         self.open_count = 0;
         self.active = null;
 
-        // The live workers, then the newest ended ones, take the slots; the others and the
+        // The live subagents, then the newest ended ones, take the slots; the others and the
         // ones whose cleanup waits for a person count in `counts`.
-        const cut = cut_of(list, WORKERS_MAX, dismissed);
+        const cut = cut_of(list, SUBAGENTS_MAX, dismissed);
         self.counts = .{ .more = cut.more() };
         self.need_you_kept = 0;
         self.past_kept = 0;
@@ -1392,7 +1394,7 @@ pub const Tabs = struct {
             const place = place_of(list, entry_idx, dismissed);
             if (place == .need_you) {
                 self.counts.need_you += 1;
-                if (self.need_you_kept < WORKERS_MAX) {
+                if (self.need_you_kept < SUBAGENTS_MAX) {
                     var item = NeedYou.from_wire(entry) catch {
                         partial = true;
                         continue;
@@ -1419,10 +1421,10 @@ pub const Tabs = struct {
                 ended_skipped += 1;
                 continue;
             }
-            // Only a live worker past the slots is kept: its end changes the counts.
+            // Only a live subagent past the slots is kept: its end changes the counts.
             if (place == .live and live_skipped < cut.live) {
                 live_skipped += 1;
-                if (self.past_kept < WORKERS_MAX) {
+                if (self.past_kept < SUBAGENTS_MAX) {
                     if (RunId.from(entry.session)) |id| {
                         self.past_ids[self.past_kept] = id;
                         self.past_kept += 1;
@@ -1434,13 +1436,13 @@ pub const Tabs = struct {
                 partial = true;
                 continue;
             };
-            const worker = self.find(entry.session) orelse continue;
-            const i = @backingInt(worker);
+            const subagent = self.find(entry.session) orelse continue;
+            const i = @backingInt(subagent);
             for (saved[0..saved_count]) |old| {
                 if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
                 self.identities[i] = old.identity;
                 if (entry.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
-                    self.set_name(worker, entry.name);
+                    self.set_name(subagent, entry.name);
                 }
                 self.own_plans[i] = old.own_plan;
                 self.plan_picks[i] = old.plan_pick;
@@ -1453,8 +1455,8 @@ pub const Tabs = struct {
             }
         }
         for (open_saved[0..open_saved_count]) |old_tab| {
-            const worker = self.find(old_tab.id.get()) orelse continue;
-            self.opened[self.open_count] = worker;
+            const subagent = self.find(old_tab.id.get()) orelse continue;
+            self.opened[self.open_count] = subagent;
             self.kinds[self.open_count] = old_tab.kind;
             if (old_tab.active) self.active = self.open_count;
             self.open_count += 1;
@@ -1464,15 +1466,15 @@ pub const Tabs = struct {
     }
 
     pub fn restore(self: *Tabs, id: []const u8, pinned: bool) void {
-        const worker = self.find(id) orelse return;
-        for (self.opened[0..self.open_count]) |opened| if (opened == worker) return;
-        if (pinned) return self.add_tab(worker, .pinned);
-        if (self.states[@backingInt(worker)] == .running) {
-            return self.add_tab(worker, .automatic);
+        const subagent = self.find(id) orelse return;
+        for (self.opened[0..self.open_count]) |opened| if (opened == subagent) return;
+        if (pinned) return self.add_tab(subagent, .pinned);
+        if (self.states[@backingInt(subagent)] == .running) {
+            return self.add_tab(subagent, .automatic);
         }
         // The saved order records only the pin bit. Only its last unpinned tab is a preview.
         if (self.preview_tab()) |tab| self.kinds[tab] = .automatic;
-        self.add_tab(worker, .preview);
+        self.add_tab(subagent, .preview);
     }
 
     /// Leaving an unpinned tab closes it (user decision 2026-12-02): only a pinned tab
@@ -1492,11 +1494,11 @@ pub const Tabs = struct {
         return if (self.kinds[last] == .preview) last else null;
     }
 
-    fn add_tab(self: *Tabs, worker: Subagent, kind: Kind) void {
+    fn add_tab(self: *Tabs, subagent: Subagent, kind: Kind) void {
         std.debug.assert(self.open_count < self.count);
         const last = self.open_count;
         const preview = self.preview_tab();
-        self.opened[last] = worker;
+        self.opened[last] = subagent;
         self.kinds[last] = kind;
         self.open_count += 1;
         // A background tab does not replace the preview or take its selection.
@@ -1507,18 +1509,18 @@ pub const Tabs = struct {
         return tab < self.open_count and self.kinds[tab] == .pinned;
     }
 
-    pub fn find_tab(self: *const Tabs, worker: Subagent) ?u32 {
+    pub fn find_tab(self: *const Tabs, subagent: Subagent) ?u32 {
         for (0..self.open_count) |i| {
-            if (self.opened[i] == worker) return @intCast(i);
+            if (self.opened[i] == subagent) return @intCast(i);
         }
         return null;
     }
 
     pub fn open(self: *Tabs, index: u32) void {
         if (index >= self.count) return;
-        const worker: Subagent = @fromBackingInt(@intCast(index));
+        const subagent: Subagent = @fromBackingInt(@intCast(index));
         for (0..self.open_count) |i| {
-            if (self.opened[i] == worker) {
+            if (self.opened[i] == subagent) {
                 self.active = self.leave(@intCast(i));
                 return;
             }
@@ -1527,7 +1529,7 @@ pub const Tabs = struct {
         const preview = self.preview_tab();
         const tab = preview orelse self.open_count;
         if (preview == null) self.open_count += 1;
-        self.opened[tab] = worker;
+        self.opened[tab] = subagent;
         self.kinds[tab] = .preview;
         self.active = tab;
     }
@@ -1558,7 +1560,7 @@ pub const Tabs = struct {
         if (from == to) return;
         std.debug.assert(to < self.open_count);
         // Pin changes can move the sole preview to the end of the strip.
-        const worker = self.opened[from];
+        const subagent = self.opened[from];
         const kind = self.kinds[from];
         if (from < to) {
             @memmove(self.opened[from..to], self.opened[from + 1 .. to + 1]);
@@ -1567,7 +1569,7 @@ pub const Tabs = struct {
             @memmove(self.opened[to + 1 .. from + 1], self.opened[to..from]);
             @memmove(self.kinds[to + 1 .. from + 1], self.kinds[to..from]);
         }
-        self.opened[to] = worker;
+        self.opened[to] = subagent;
         self.kinds[to] = kind;
         if (self.active) |active| {
             if (active == from) self.active = to else if (active > from and active <= to)
@@ -1589,14 +1591,14 @@ pub const Tabs = struct {
     }
 };
 
-// ---- Worker View Cache (wcache_put, wcache_take, src/gui/app_workers.odin:482-629) ----
+// ---- Subagent View Cache (wcache_put, wcache_take, src/gui/app_subagents.odin:482-629) ----
 
-/// Maximum cached worker views retained for fast tab switching.
+/// Maximum cached subagent views retained for fast tab switching.
 pub const WCACHE_MAX: usize = 4;
-/// Maximum total payload budget across inactive cached worker views (32 MiB).
+/// Maximum total payload budget across inactive cached subagent views (32 MiB).
 pub const WCACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Validation stamp identifying an unchanged worker transcript snapshot.
+/// Validation stamp identifying an unchanged subagent transcript snapshot.
 pub const ViewStamp = struct {
     revision: u64 = 0,
     row_count: usize = 0,
@@ -1607,21 +1609,21 @@ pub const ViewStamp = struct {
     }
 };
 
-/// Expanded tool/thinking block set for a timeline view (expanded, src/gui/app_workers.odin:449).
+/// Expanded tool/thinking block set for a timeline view (expanded, src/gui/app_subagents.odin:449).
 pub const ExpandedSet = std.AutoHashMapUnmanaged(u32, bool);
 
-/// Return the expanded block map for the active view (worker view vs main session).
+/// Return the expanded block map for the active view (subagent view vs main session).
 pub fn active_expanded(
-    viewing_worker: bool,
+    viewing_subagent: bool,
     main_expanded: *ExpandedSet,
-    worker_expanded: *ExpandedSet,
+    subagent_expanded: *ExpandedSet,
 ) *ExpandedSet {
-    return if (viewing_worker) worker_expanded else main_expanded;
+    return if (viewing_subagent) subagent_expanded else main_expanded;
 }
 
-/// Cached inactive worker view state kept across tab switches.
+/// Cached inactive subagent view state kept across tab switches.
 pub const CachedView = struct {
-    kind: worker_activity.SubagentKind = .ymir,
+    kind: subagent_activity.SubagentKind = .ymir,
     id: RunId,
     stamp: ViewStamp = .{},
     weight: usize = 0,
@@ -1634,7 +1636,7 @@ pub const CachedView = struct {
     }
 };
 
-/// Bounded LRU-FIFO cache of up to `WCACHE_MAX` worker views within `WCACHE_BYTES`.
+/// Bounded LRU-FIFO cache of up to `WCACHE_MAX` subagent views within `WCACHE_BYTES`.
 pub const SubagentViewCache = struct {
     entries: std.ArrayList(CachedView) = .empty,
 
@@ -1656,11 +1658,11 @@ pub const SubagentViewCache = struct {
 
     /// Retain `timeline` and `expanded` for `(kind, id)` if within budget, taking ownership.
     /// Rejects oversized views (`weight > WCACHE_BYTES`) and frees them instead
-    /// (wcache_put, src/gui/app_workers.odin:550-585).
+    /// (wcache_put, src/gui/app_subagents.odin:550-585).
     pub fn put(
         self: *SubagentViewCache,
         gpa: std.mem.Allocator,
-        kind: worker_activity.SubagentKind,
+        kind: subagent_activity.SubagentKind,
         id_str: []const u8,
         stamp: ViewStamp,
         weight: usize,
@@ -1677,7 +1679,7 @@ pub const SubagentViewCache = struct {
             expanded.clearRetainingCapacity();
             return;
         }
-        // Replace any older entry for the same worker first.
+        // Replace any older entry for the same subagent first.
         for (self.entries.items, 0..) |*entry, k| {
             if (entry.kind == kind and std.mem.eql(u8, entry.id.get(), id.get())) {
                 entry.deinit(gpa);
@@ -1711,11 +1713,11 @@ pub const SubagentViewCache = struct {
 
     /// Restore a cached view if its stamp matches `expected_stamp` (or if `expected_stamp == null`).
     /// A mismatched entry is evicted instead of serving stale bytes
-    /// (wcache_take, src/gui/app_workers.odin:603-629).
+    /// (wcache_take, src/gui/app_subagents.odin:603-629).
     pub fn take(
         self: *SubagentViewCache,
         gpa: std.mem.Allocator,
-        kind: worker_activity.SubagentKind,
+        kind: subagent_activity.SubagentKind,
         id_str: []const u8,
         expected_stamp: ?ViewStamp,
         timeline: *client.timeline.Timeline,
@@ -1741,7 +1743,7 @@ pub const SubagentViewCache = struct {
     }
 };
 
-// ---- Panel keep per view (open_worker / close_worker, src/gui/app_workers.odin:465, 837) ----
+// ---- Panel keep per view (open_subagent / close_subagent, app_subagents.odin:465, 837) ----
 
 pub const PanelChoice = struct {
     right_open: bool = false,
@@ -1778,12 +1780,12 @@ pub const PanelKeep = struct {
     }
 };
 
-// ---- Session / Delegate / Poll helpers (src/gui/app_workers.odin:35-268) ----
+// ---- Session / Delegate / Poll helpers (src/gui/app_subagents.odin:35-268) ----
 
-/// Poll cadence for refreshing open sessions' worker rosters (SUBS_MS, src/gui/app_workers.odin:59).
+/// Poll cadence for refreshing open sessions' subagent rosters (SUBS_MS, app_subagents.odin:59).
 pub const SUBS_MS: u64 = 2000;
 
-/// Generation-guarded polling cadence tracker (subs_invalidate, subs_scan, worker_poll_apply).
+/// Generation-guarded polling cadence tracker (subs_invalidate, subs_scan, subagent_poll_apply).
 pub const PollCadence = struct {
     generation: u64 = 0,
     next_ms: u64 = 0,
@@ -1813,16 +1815,16 @@ pub const PollCadence = struct {
     }
 };
 
-/// Open session descriptor for `run_owner` (src/gui/app_workers.odin:35-46).
+/// Open session descriptor for `run_owner` (src/gui/app_subagents.odin:35-46).
 pub const OpenSessionRef = struct {
     id: []const u8,
     is_btw: bool = false,
     parent_id: []const u8 = "",
 };
 
-/// Assign a worker run's parent string to its open root session index.
+/// Assign a subagent run's parent string to its open root session index.
 /// Strips the `"sup:"` prefix and resolves `/btw` side sessions to their parent root session
-/// (run_owner, src/gui/app_workers.odin:35-46).
+/// (run_owner, src/gui/app_subagents.odin:35-46).
 pub fn run_owner(
     open_sessions: []const OpenSessionRef,
     parent: []const u8,
@@ -1849,7 +1851,7 @@ pub fn run_owner(
 }
 
 /// Mutable delegate row updated from a matching registry run
-/// (delegates_follow_runs, src/gui/app_workers.odin:191-265).
+/// (delegates_follow_runs, src/gui/app_subagents.odin:191-265).
 pub const DelegateRow = struct {
     id: RunId,
     state: State = .running,
@@ -1908,7 +1910,10 @@ pub fn delegates_follow_runs(delegates: []DelegateRow, runs: *const Tabs) bool {
             d.meta.diff_pending = r_meta.diff_pending;
             changed = true;
         }
-        if (!worker_activity.worker_stats_same(d.meta.snapshot(d.state), r_meta.snapshot(r_state))) {
+        if (!subagent_activity.subagent_stats_same(
+            d.meta.snapshot(d.state),
+            r_meta.snapshot(r_state),
+        )) {
             d.meta.model = r_meta.model;
             d.meta.thinking = r_meta.thinking;
             d.meta.input = r_meta.input;
@@ -1925,8 +1930,8 @@ pub fn delegates_follow_runs(delegates: []DelegateRow, runs: *const Tabs) bool {
 
 const testing = std.testing;
 
-// reference: src/gui/app_workers.odin:35 (run_owner)
-test "worker_tabs: run_owner strips sup prefix and resolves btw parent" {
+// reference: src/gui/app_subagents.odin:35 (run_owner)
+test "subagent_tabs: run_owner strips sup prefix and resolves btw parent" {
     const open = [_]OpenSessionRef{
         .{ .id = "ys_root" },
         .{ .id = "ys_btw", .is_btw = true, .parent_id = "ys_root" },
@@ -1937,8 +1942,8 @@ test "worker_tabs: run_owner strips sup prefix and resolves btw parent" {
     try testing.expectEqual(@as(?usize, null), run_owner(&open, "ys_other", ""));
 }
 
-// reference: src/gui/app_workers.odin:191 (delegates_follow_runs)
-test "worker_tabs: delegates_follow_runs syncs metadata, status, diff and stats" {
+// reference: src/gui/app_subagents.odin:191 (delegates_follow_runs)
+test "subagent_tabs: delegates_follow_runs syncs metadata, status, diff and stats" {
     var tabs: Tabs = .{};
     try tabs.update(.{
         .session = "yw_1",
@@ -1954,16 +1959,19 @@ test "worker_tabs: delegates_follow_runs syncs metadata, status, diff and stats"
     var delegates = [_]DelegateRow{.{ .id = try RunId.from("yw_1"), .state = .running }};
     try testing.expect(delegates_follow_runs(&delegates, &tabs));
     try testing.expectEqual(State.done, delegates[0].state);
-    try testing.expectEqual(worker_activity.SubagentRole.reviewer, delegates[0].meta.role);
-    try testing.expectEqual(worker_activity.SubagentSpecialty.review, delegates[0].meta.specialty);
+    try testing.expectEqual(subagent_activity.SubagentRole.reviewer, delegates[0].meta.role);
+    try testing.expectEqual(
+        subagent_activity.SubagentSpecialty.review,
+        delegates[0].meta.specialty,
+    );
     try testing.expectEqual(@as(i32, 12), delegates[0].meta.diff_add);
     try testing.expectEqual(@as(i64, 1000), delegates[0].meta.input);
     // Second sync with unchanged data reports no change.
     try testing.expect(!delegates_follow_runs(&delegates, &tabs));
 }
 
-// reference: src/gui/app_workers.odin:550 (wcache_put), :603 (wcache_take)
-test "worker_tabs: SubagentViewCache respects count and byte limits and validates stamps" {
+// reference: src/gui/app_subagents.odin:550 (wcache_put), :603 (wcache_take)
+test "subagent_tabs: SubagentViewCache respects count and byte limits and validates stamps" {
     var cache: SubagentViewCache = .{};
     defer cache.deinit(testing.allocator);
 
@@ -2002,8 +2010,8 @@ test "worker_tabs: SubagentViewCache respects count and byte limits and validate
     try testing.expectEqual(@as(?bool, true), out_exp.get(4));
 }
 
-// reference: src/gui/app_workers.odin:63 (subs_scan), :125 (worker_poll_apply)
-test "worker_tabs: PollCadence enforces SUBS_MS and rejects stale generations" {
+// reference: src/gui/app_subagents.odin:63 (subs_scan), :125 (subagent_poll_apply)
+test "subagent_tabs: PollCadence enforces SUBS_MS and rejects stale generations" {
     var cadence: PollCadence = .{};
     const gen1 = cadence.start_scan(1000).?;
     try testing.expectEqual(@as(?u64, null), cadence.start_scan(1500));
@@ -2017,8 +2025,8 @@ test "worker_tabs: PollCadence enforces SUBS_MS and rejects stale generations" {
     try testing.expect(cadence.start_scan(1500 + SUBS_MS) != null);
 }
 
-// reference: src/gui/app_workers.odin:696 (dismissals_follow_runs)
-test "worker_tabs: dismissals clear held state when failed run records ended_ms" {
+// reference: src/gui/app_subagents.odin:696 (dismissals_follow_runs)
+test "subagent_tabs: dismissals clear held state when failed run records ended_ms" {
     var tabs: Tabs = .{};
     try tabs.update(.{ .session = "yw_fail", .state = "running" });
     var dismissals: Dismissals = .{};
@@ -2041,9 +2049,9 @@ test "worker_tabs: dismissals clear held state when failed run records ended_ms"
     try testing.expect(!dismissals.hidden("yw_fail"));
 }
 
-// reference: src/agent/ymir_workers.odin:165 (a run whose cleanup waits for a person shows its why
+// reference: ymir_subagents.odin:165 (a run whose cleanup waits for a person shows its why
 // as its result); the host sends that why as held_by "user" (server/src/subagent/info.zig:49).
-test "worker_tabs: a worker held by the user keeps its cleanup why as its result" {
+test "subagent_tabs: a subagent held by the user keeps its cleanup why as its result" {
     const why = "- /nowhere/yr-1 (branch b1) has uncommitted changes\n- and a second line of why";
     const held = Meta.from_wire(.{
         .session = "yr_1",
@@ -2073,7 +2081,7 @@ test "worker_tabs: a worker held by the user keeps its cleanup why as its result
     try testing.expectEqualStrings("Unnamed subagent", waiting.label());
 }
 
-test "worker_tabs: the context ring is the last model call, not the run's token sums" {
+test "subagent_tabs: the context ring is the last model call, not the run's token sums" {
     // 42 calls summed: 605k input and 6.6M cache reads; the last call held 62k.
     const sums = Meta.from_wire(.{
         .session = "yw_sum",
@@ -2086,34 +2094,34 @@ test "worker_tabs: the context ring is the last model call, not the run's token 
     try testing.expectEqual(@as(i64, 63_144), last.ctx_tokens);
 }
 
-test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
-    var buf: [worker_activity.METADATA_BYTES_MAX]u8 = undefined;
-    const worker_meta = Meta.from_wire(.{
+test "subagent_tabs: snapshot carries the wire agent for role metadata labels" {
+    var buf: [subagent_activity.METADATA_BYTES_MAX]u8 = undefined;
+    const subagent_meta = Meta.from_wire(.{
         .session = "yw_s",
         .state = "running",
-        .agent = "worker",
+        .agent = "subagent",
     });
-    const worker_snap = worker_meta.snapshot(.running);
-    try testing.expectEqualStrings("worker", worker_snap.agent);
+    const subagent_snap = subagent_meta.snapshot(.running);
+    try testing.expectEqualStrings("subagent", subagent_snap.agent);
     try testing.expectEqualStrings(
         "Subagent",
-        worker_activity.worker_metadata_label(worker_snap, &buf),
+        subagent_activity.subagent_metadata_label(subagent_snap, &buf),
     );
     const sup_meta = Meta.from_wire(.{
         .session = "yw_t",
         .state = "running",
-        .agent = "supervisor",
+        .agent = "orchestrator",
     });
     const sup_snap = sup_meta.snapshot(.running);
-    try testing.expectEqualStrings("supervisor", sup_snap.agent);
+    try testing.expectEqualStrings("orchestrator", sup_snap.agent);
     try testing.expectEqualStrings(
         "Orchestrator",
-        worker_activity.worker_metadata_label(sup_snap, &buf),
+        subagent_activity.subagent_metadata_label(sup_snap, &buf),
     );
 }
 
-/// A roster in start order: `running` live workers first, then ended ones. The shots of
-/// 2026-12-05: long-running workers that started before many short ones ended.
+/// A roster in start order: `running` live subagents first, then ended ones. The shots of
+/// 2026-12-05: long-running subagents that started before many short ones ended.
 fn roster_live_first(rows: []wire.SubagentInfo, ids: [][16]u8, running: u32) !void {
     for (rows, ids, 0..) |*row, *bytes, i| {
         const live = i < running;
@@ -2133,31 +2141,31 @@ fn has_id(ids: []const RunId, id: []const u8) bool {
 }
 
 // no reference test: the reference cut the roster with no "+N more" row (user shots
-//   2026-12-05: "+6 more" and no row while 6 workers ran).
-test "worker_tabs: running workers take the slots before 70 ended ones" {
+//   2026-12-05: "+6 more" and no row while 6 subagents ran).
+test "subagent_tabs: running subagents take the slots before 70 ended ones" {
     var rows: [76]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
     var tabs: Tabs = .{};
     try testing.expect(tabs.load(&rows, &.{}));
-    try testing.expectEqual(WORKERS_MAX, tabs.count);
+    try testing.expectEqual(SUBAGENTS_MAX, tabs.count);
     for (rows[0..6]) |row| try testing.expect(tabs.find(row.session) != null);
-    // The newest ended workers take the slots left; the 12 oldest have no row.
+    // The newest ended subagents take the slots left; the 12 oldest have no row.
     for (rows[6..18]) |row| try testing.expect(tabs.find(row.session) == null);
     for (rows[18..]) |row| try testing.expect(tabs.find(row.session) != null);
     try testing.expectEqual(12, tabs.counts.more);
 }
 
 // no reference test: the reference cut the roster with no "+N more" row (user shots
-//   2026-12-05: "+6 more" and no row while 6 workers ran).
-test "worker_tabs: a background owner's running workers take the slots before 70 ended ones" {
+//   2026-12-05: "+6 more" and no row while 6 subagents ran).
+test "subagent_tabs: a background owner's running subagents take the slots before 70 ended ones" {
     var rows: [76]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
     var background: Background = .{};
     try background.append("owner", &rows, &.{});
     const range = background.range("owner");
-    try testing.expectEqual(WORKERS_MAX, range.count);
+    try testing.expectEqual(SUBAGENTS_MAX, range.count);
     const kept = background.ids[range.start..][0..range.count];
     for (rows[0..6]) |row| try testing.expect(has_id(kept, row.session));
     for (rows[6..18]) |row| try testing.expect(!has_id(kept, row.session));
@@ -2165,9 +2173,9 @@ test "worker_tabs: a background owner's running workers take the slots before 70
     try testing.expectEqual(12, background.counts_of("owner").more);
 }
 
-// no reference test: user shots 2026-12-05 (a dismissed ended worker took a running one's slot).
-test "worker_tabs: a background owner's dismissed ended worker takes no slot or count" {
-    var rows: [WORKERS_MAX + 1]wire.SubagentInfo = undefined;
+// no reference test: user shots 2026-12-05 (a dismissed ended subagent took a running one's slot).
+test "subagent_tabs: a background owner's dismissed ended subagent takes no slot or count" {
+    var rows: [SUBAGENTS_MAX + 1]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
     var dismissed: Dismissals = .{};
@@ -2178,7 +2186,7 @@ test "worker_tabs: a background owner's dismissed ended worker takes no slot or 
     var background: Background = .{};
     try background.append("owner", &rows, &dismissed);
     const range = background.range("owner");
-    try testing.expectEqual(WORKERS_MAX, range.count);
+    try testing.expectEqual(SUBAGENTS_MAX, range.count);
     const kept = background.ids[range.start..][0..range.count];
     for (rows[0 .. rows.len - 1]) |row| try testing.expect(has_id(kept, row.session));
     try testing.expect(!has_id(kept, last));
@@ -2188,24 +2196,24 @@ test "worker_tabs: a background owner's dismissed ended worker takes no slot or 
     try testing.expect(dismissed.hidden(last));
 }
 
-test "worker_tabs: a live update evicts the oldest free ended slot when full" {
-    var rows: [WORKERS_MAX]wire.SubagentInfo = undefined;
+test "subagent_tabs: a live update evicts the oldest free ended slot when full" {
+    var rows: [SUBAGENTS_MAX]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 0);
     var tabs: Tabs = .{};
     try testing.expect(!tabs.load(&rows, &.{}));
-    try testing.expectEqual(WORKERS_MAX, tabs.count);
+    try testing.expectEqual(SUBAGENTS_MAX, tabs.count);
     try testing.expectEqual(0, tabs.counts.more);
 
-    try tabs.update(.{ .session = "run_new", .state = "running", .name = "New worker" });
-    try testing.expectEqual(WORKERS_MAX, tabs.count);
+    try tabs.update(.{ .session = "run_new", .state = "running", .name = "New subagent" });
+    try testing.expectEqual(SUBAGENTS_MAX, tabs.count);
     const added = tabs.find("run_new") orelse return error.TestExpectedEqual;
     try testing.expectEqual(0, @backingInt(added));
     try testing.expectEqual(1, tabs.counts.more);
     try testing.expect(tabs.find(rows[0].session) == null);
     try testing.expect(tabs.find(rows[1].session) != null);
 
-    // An ended worker with pending cleanup stays; the next free ended slot is evicted.
+    // An ended subagent with pending cleanup stays; the next free ended slot is evicted.
     tabs.schedule_cleanup(1, 5000, false);
     try tabs.update(.{ .session = "run_second", .state = "queued" });
     try testing.expectEqual(2, tabs.counts.more);
@@ -2214,14 +2222,14 @@ test "worker_tabs: a live update evicts the oldest free ended slot when full" {
     try testing.expect(tabs.find(rows[2].session) == null);
 }
 
-test "worker_tabs: a live update falls back to +N more when every ended slot is open" {
-    var rows: [WORKERS_MAX]wire.SubagentInfo = undefined;
+test "subagent_tabs: a live update falls back to +N more when every ended slot is open" {
+    var rows: [SUBAGENTS_MAX]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 0);
     var tabs: Tabs = .{};
     try testing.expect(!tabs.load(&rows, &.{}));
     for (rows) |row| tabs.restore(row.session, true);
-    try testing.expectEqual(WORKERS_MAX, tabs.open_count);
+    try testing.expectEqual(SUBAGENTS_MAX, tabs.open_count);
 
     try tabs.update(.{ .session = "run_new", .state = "running" });
     try testing.expect(tabs.find("run_new") == null);
@@ -2229,7 +2237,7 @@ test "worker_tabs: a live update falls back to +N more when every ended slot is 
     try testing.expect(tabs.find(rows[0].session) != null);
 }
 
-test "worker_tabs: a removed background owner leaves the other owners their rows" {
+test "subagent_tabs: a removed background owner leaves the other owners their rows" {
     const first = [_]wire.SubagentInfo{
         .{ .session = "w_1", .state = "running" },
         .{ .session = "w_2", .state = "done", .needs_you = true },

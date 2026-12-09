@@ -1,4 +1,4 @@
-//! SideRow: a row of a sidebar list (a project header, a session, a worker). It shows a pill
+//! SideRow: a row of a sidebar list (a project header, a session, a subagent). It shows a pill
 //! under the pointer and on the selected row; its children are the caller's: an `icon`, a
 //! `label` that takes the room left and a trailing `meta`. The caller reads the row's input
 //! first (`element.interact`), so that an action in the row takes its click before the row,

@@ -6,7 +6,7 @@ const storage = @import("state_store.zig");
 const draft_images = @import("draft_images.zig");
 const DRAFTS_MAX = @import("ymir_app").composer.DRAFTS_MAX;
 const App = @import("ymir_app").App;
-const workers = @import("ymir_app").subagents;
+const subagents = @import("ymir_app").subagents;
 const storage_scan = @import("storage_scan.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -114,9 +114,9 @@ pub const Persistence = struct {
         return if (p.store) |store| store.dir else null;
     }
 
-    pub fn restore_workers(p: *const Persistence, io: Io, app: *App) Allocator.Error!void {
+    pub fn restore_subagents(p: *const Persistence, io: Io, app: *App) Allocator.Error!void {
         const dir = p.directory() orelse return;
-        try workers.load(&app.subagent_profiles.config, io, dir, workers.FILE);
+        try subagents.load(&app.subagent_profiles.config, io, dir, subagents.FILE);
     }
 
     pub fn refresh_storage(io: Io, app: *App, directory_handle: ?Dir) bool {
@@ -204,8 +204,8 @@ pub const Persistence = struct {
         p.save(io, gpa, app, project) catch |err| std.log.warn("GUI state not saved: {t}", .{err});
         if (app.subagent_profiles.changed) {
             const dir = p.directory() orelse return;
-            if (!workers.save(&app.subagent_profiles.config, io, dir)) {
-                std.log.warn("Worker profiles not saved.", .{});
+            if (!subagents.save(&app.subagent_profiles.config, io, dir)) {
+                std.log.warn("Subagent profiles not saved.", .{});
             }
         }
     }

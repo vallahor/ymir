@@ -1,4 +1,4 @@
-//! The worker-side GitHub data path. Fixture sources cannot use curl or the Keychain.
+//! The loader-side GitHub data path. Fixture sources cannot use curl or the Keychain.
 const Source = @This();
 const std = @import("std");
 const builtin = @import("builtin");

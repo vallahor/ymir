@@ -1,4 +1,4 @@
-//! Tab strips the user orders (the center's workers and /btw, the right panel's tabs): drag and
+//! Tab strips the user orders (the center's subagents and /btw, the right panel's tabs): drag and
 //! drop, Pin, Move to start or end. A strip shows its pinned tabs first, then the others, each
 //! group in the order last left. The order is kept per session (State.tab_orders) as the ids in
 //! it, "*id" for a pinned one. Tabs never placed come after those, in their own order.

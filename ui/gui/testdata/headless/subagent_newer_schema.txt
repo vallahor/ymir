@@ -1,4 +1,4 @@
-# A newer project DB must not hide an existing worker's transcript.
+# A newer project DB must not hide an existing subagent's transcript.
 size 1400 900
 wait "Write the lexer" 8000
 click "Write the lexer"

@@ -1,0 +1,16 @@
+# No plan, no assigned step: the popup is the same fixed card, showing the subagent's title, status and task.
+size 1400 900
+density 1
+wait "Supervise the stats" 5000
+wait "=subagent: Count" 5000
+click "=subagent: Count"
+wait "planner" 8000
+click "planner"
+wait "Running"
+# the task is the subagent view's header line above the card
+expect "Task: Count the stats"
+expect-not "No plan: it works from the task above."
+expect-not "P1 ·"
+shot build/headless-shots/subagent_plan_task_page.png 290 40 540 330 scale 1
+key Escape
+expect "planner"

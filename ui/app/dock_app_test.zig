@@ -532,7 +532,7 @@ test "dock split: dropping on a pane outer edge splits it and dropping on its st
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
-    const kinds = [_]dock.Item{ .files, .file, .plan, .worker, .settings };
+    const kinds = [_]dock.Item{ .files, .file, .plan, .subagent, .settings };
     inline for (kinds) |kind| {
         const tag = "dock_tab_" ++ @tagName(kind);
         var f: Fixture = undefined;
@@ -1038,7 +1038,7 @@ test "right pane strip: each terminal tab names its terminal and its × closes i
     try std.testing.expectEqual(null, std.mem.find(u8, t.recorded(), "\"Terminal 1\""));
 }
 
-// no reference test: the reference has no dock panels; user decision 12-02 (supervisor mail
+// no reference test: the reference has no dock panels; user decision 12-02 (orchestrator mail
 // 8690): the sidebar's dock panel is named "Explorer".
 test "dock strip: the sidebar's tab reads Explorer" {
     var app: App = .init(gpa);

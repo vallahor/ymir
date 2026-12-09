@@ -1,13 +1,13 @@
 //! `ymir-tui -p PROMPT [dir]`: one prompt through the host with no screen. It is a client of
 //! the wire only, as the app screen is: it creates a session, writes its mode and model, starts
 //! one turn, answers every approval and dialog with no (nobody is there to answer), and waits
-//! until the session is idle with no live worker. The output is the answer (`text`), one result
+//! until the session is idle with no live subagent. The output is the answer (`text`), one result
 //! object (`json`), or each event of the session on its own line and then the result object
 //! (`stream-json`). The cost is the session's own (the `turn.completed` usages, and
-//! `session/stats`) plus the session's worker tree: `subagents/list`, the host's project.db rows of
+//! `session/stats`) plus the session's subagent tree: `subagents/list`, the project.db rows of
 //! every run under the session, each with its own usage. Both are read every `STATS_POLL_MS`, at
 //! the cap and at the end. With `--max-cost`, when the cost reaches the value it interrupts the
-//! session's turn and cancels each live worker of the session.
+//! session's turn and cancels each live subagent of the session.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -38,18 +38,18 @@ pub const Mode = enum { @"read-only", ask, auto, full };
 /// The highest `--max-cost` in US$: a guard against a typo, not a budget.
 pub const COST_MAX: f64 = 1_000_000;
 pub const PROMPT_BYTES_MAX: u32 = 1024 * 1024;
-/// Idle with no live worker this long: the turn chain ended (a worker's answer can start a
+/// Idle with no live subagent this long: the turn chain ended (a subagent's answer can start a
 /// turn after an idle moment).
 pub const SETTLE_MS: i64 = 1000;
 /// After the cap: the longest wait for the interrupted turn to end.
 pub const CAP_WAIT_MS: i64 = 30_000;
 /// The longest run: past it the run ends as failed.
 pub const RUN_MS_MAX: i64 = 24 * 60 * 60 * 1000;
-/// The workers of the session one run tracks.
-pub const WORKERS_MAX: u32 = 256;
+/// The subagents of the session one run tracks.
+pub const SUBAGENTS_MAX: u32 = 256;
 /// The wait between two reads of the socket when nothing came.
 const POLL_MS: u32 = 20;
-/// The wait between two reads of `session/stats` and the worker tree while the run goes on.
+/// The wait between two reads of `session/stats` and the subagent tree while the run goes on.
 const STATS_POLL_MS: i64 = 500;
 /// The host's messages one pass reads; the rest wait for the next pass.
 const MESSAGES_PER_PASS_MAX: u32 = 256;
@@ -218,7 +218,7 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
 }
 
 /// What a one-shot run fails with past its exit codes: the output, the wire, the JSON of a
-/// reply, and a worker list over its limit.
+/// reply, and a subagent list over its limit.
 pub const MainError = Writer.Error || ymir_client.client.Error ||
     std.json.ParseError(std.json.Scanner) ||
     error{TooManySubagents};
@@ -348,7 +348,7 @@ fn fail(err_out: *Writer, comptime format: []const u8, args: anytype) Writer.Err
     return @backingInt(Exit.failed);
 }
 
-/// The worker states of a live worker; any other state is an ended one.
+/// The subagent states of a live subagent; any other state is an ended one.
 const LiveState = enum { queued, running, sleeping };
 
 const Subagent = struct {
@@ -358,8 +358,8 @@ const Subagent = struct {
     /// `subagents/cancel` went out for it.
     cancel_sent: bool = false,
 
-    fn id(worker: *const Subagent) []const u8 {
-        return worker.id_buffer[0..worker.id_len];
+    fn id(subagent: *const Subagent) []const u8 {
+        return subagent.id_buffer[0..subagent.id_len];
     }
 };
 
@@ -383,29 +383,29 @@ const Run = struct {
     /// `session/stats`: the session's own, read every `STATS_POLL_MS` and at the end.
     stats_cost: f64 = 0,
     stats_tokens: i64 = 0,
-    /// The session's worker tree at the last `subagents/list`: the sums of each run's own usage.
-    worker_cost: f64 = 0,
-    worker_tokens: i64 = 0,
-    workers: [WORKERS_MAX]Subagent = undefined,
-    worker_count: u32 = 0,
+    /// The session's subagent tree at the last `subagents/list`: the sums of each run's own usage.
+    subagent_cost: f64 = 0,
+    subagent_tokens: i64 = 0,
+    subagents: [SUBAGENTS_MAX]Subagent = undefined,
+    subagent_count: u32 = 0,
     capped: bool = false,
     /// A turn runs past the cap: the next pass interrupts it.
     interrupt_wanted: bool = false,
     /// The cap was reached and `subagents/list` was not read yet.
-    workers_wanted: bool = false,
+    subagents_wanted: bool = false,
 
     fn deinit(state: *Run) void {
         state.answer.deinit(state.gpa);
         state.failure.deinit(state.gpa);
     }
 
-    /// The cost so far in US$: the session's own and its workers'.
+    /// The cost so far in US$: the session's own and its subagents'.
     fn cost(state: *const Run) f64 {
-        return @max(state.turn_cost, state.stats_cost) + state.worker_cost;
+        return @max(state.turn_cost, state.stats_cost) + state.subagent_cost;
     }
 
     fn tokens(state: *const Run) i64 {
-        return @max(state.turn_tokens, state.stats_tokens) + state.worker_tokens;
+        return @max(state.turn_tokens, state.stats_tokens) + state.subagent_tokens;
     }
 
     fn over_cap(state: *const Run) bool {
@@ -423,17 +423,17 @@ const Run = struct {
         return if (state.ok()) .done else .failed;
     }
 
-    fn live_workers(state: *const Run) u32 {
+    fn live_subagents(state: *const Run) u32 {
         var count: u32 = 0;
-        for (state.workers[0..state.worker_count]) |worker| {
-            if (worker.live) count += 1;
+        for (state.subagents[0..state.subagent_count]) |subagent| {
+            if (subagent.live) count += 1;
         }
         return count;
     }
 
-    /// The turn chain ended: a turn ended, none runs and no worker lives.
+    /// The turn chain ended: a turn ended, none runs and no subagent lives.
     fn settled(state: *const Run) bool {
-        return state.turns_done > 0 and !state.busy and state.live_workers() == 0;
+        return state.turns_done > 0 and !state.busy and state.live_subagents() == 0;
     }
 
     fn set(state: *Run, list: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
@@ -492,49 +492,49 @@ const Run = struct {
                 const data = try decode(wire.SubagentUpdatedData, arena, event.data) orelse
                     return null;
                 const live = std.meta.stringToEnum(LiveState, data.state) != null;
-                _ = try state.set_worker(data.session, live);
+                _ = try state.set_subagent(data.session, live);
             },
             else => {},
         }
         return null;
     }
 
-    /// A `subagents/list` of the session: the worker tree's totals (they replace the last ones)
-    /// and the state of each run. The list holds the whole tree: a worker it leaves out ended
+    /// A `subagents/list` of the session: the subagent tree's totals (they replace the last ones)
+    /// and the state of each run. The list holds the whole tree: a subagent it leaves out ended
     /// (its row went away), so it no longer counts as live.
-    fn take_workers(state: *Run, listed: wire.SubagentsListResult) error{TooManySubagents}!void {
-        state.worker_cost = 0;
-        state.worker_tokens = 0;
-        var seen: std.bit_set.Static(WORKERS_MAX) = .empty;
-        for (listed.workers) |info| {
+    fn take_subagents(state: *Run, listed: wire.SubagentsListResult) error{TooManySubagents}!void {
+        state.subagent_cost = 0;
+        state.subagent_tokens = 0;
+        var seen: std.bit_set.Static(SUBAGENTS_MAX) = .empty;
+        for (listed.subagents) |info| {
             if (info.usage) |usage| {
-                state.worker_cost += usage.cost;
-                state.worker_tokens += usage.input + usage.output;
+                state.subagent_cost += usage.cost;
+                state.subagent_tokens += usage.input + usage.output;
             }
             const live = std.meta.stringToEnum(LiveState, info.state) != null;
-            seen.set(try state.set_worker(info.session, live));
+            seen.set(try state.set_subagent(info.session, live));
         }
-        for (state.workers[0..state.worker_count], 0..) |*worker, index| {
-            if (!seen.isSet(index)) worker.live = false;
+        for (state.subagents[0..state.subagent_count], 0..) |*subagent, index| {
+            if (!seen.isSet(index)) subagent.live = false;
         }
     }
 
-    /// Records the state of worker `id` and returns its index in `workers`.
-    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManySubagents}!u32 {
-        for (state.workers[0..state.worker_count], 0..) |*worker, index| {
-            if (std.mem.eql(u8, worker.id(), id)) {
-                worker.live = live;
+    /// Records the state of subagent `id` and returns its index in `subagents`.
+    fn set_subagent(state: *Run, id: []const u8, live: bool) error{TooManySubagents}!u32 {
+        for (state.subagents[0..state.subagent_count], 0..) |*subagent, index| {
+            if (std.mem.eql(u8, subagent.id(), id)) {
+                subagent.live = live;
                 return @intCast(index);
             }
         }
-        if (state.worker_count == WORKERS_MAX) return error.TooManySubagents;
-        const worker = &state.workers[state.worker_count];
-        worker.* = .{ .live = live };
-        const length = @min(id.len, worker.id_buffer.len);
-        @memcpy(worker.id_buffer[0..length], id[0..length]);
-        worker.id_len = @intCast(length);
-        state.worker_count += 1;
-        return state.worker_count - 1;
+        if (state.subagent_count == SUBAGENTS_MAX) return error.TooManySubagents;
+        const subagent = &state.subagents[state.subagent_count];
+        subagent.* = .{ .live = live };
+        const length = @min(id.len, subagent.id_buffer.len);
+        @memcpy(subagent.id_buffer[0..length], id[0..length]);
+        subagent.id_len = @intCast(length);
+        state.subagent_count += 1;
+        return state.subagent_count - 1;
     }
 };
 
@@ -571,7 +571,7 @@ const ResultLine = struct {
     result: []const u8,
     session_id: []const u8,
     status: ResultStatus,
-    /// US$: the session's and its workers'.
+    /// US$: the session's and its subagents'.
     cost: f64,
     tokens: i64,
     /// The turns that ended.
@@ -654,7 +654,7 @@ pub fn run(
                 host_closed = true;
                 break;
             }
-            if (try read_workers(&state, client, pass)) {
+            if (try read_subagents(&state, client, pass)) {
                 host_closed = true;
                 break;
             }
@@ -662,12 +662,12 @@ pub fn run(
         if (!state.capped and state.over_cap()) {
             state.capped = true;
             state.interrupt_wanted = true;
-            state.workers_wanted = true;
+            state.subagents_wanted = true;
             capped_at_ms = now;
         }
-        // Past the cap no worker goes on: each live one is cancelled, also one that starts later.
+        // Past the cap no subagent goes on: each live one is cancelled, also one that starts later.
         if (state.capped) {
-            cancel_workers(&state, client, pass) catch |err| switch (err) {
+            cancel_subagents(&state, client, pass) catch |err| switch (err) {
                 error.Closed, error.NotConnected => {
                     host_closed = true;
                     break;
@@ -826,18 +826,18 @@ fn interrupt(client: *Client, arena: Allocator, session: []const u8) !void {
     };
 }
 
-/// Cancels each live worker of the session with `subagents/cancel`, once per worker. The first
-/// call after the cap reads `subagents/list` first: it has the workers that no event showed yet.
-/// A host that refuses a call (an older host, a worker that ended) leaves the rest to the events.
-fn cancel_workers(state: *Run, client: *Client, arena: Allocator) !void {
-    if (state.workers_wanted) {
-        state.workers_wanted = false;
-        if (try read_workers(state, client, arena)) return error.Closed;
+/// Cancels each live subagent of the session with `subagents/cancel`, once per subagent. The first
+/// call after the cap reads `subagents/list` first: it has the subagents that no event showed yet.
+/// A host that refuses a call (an older host, a subagent that ended) leaves the rest to the events.
+fn cancel_subagents(state: *Run, client: *Client, arena: Allocator) !void {
+    if (state.subagents_wanted) {
+        state.subagents_wanted = false;
+        if (try read_subagents(state, client, arena)) return error.Closed;
     }
-    for (state.workers[0..state.worker_count]) |*worker| {
-        if (!worker.live or worker.cancel_sent) continue;
-        worker.cancel_sent = true;
-        const params: wire.SessionParams = .{ .session = worker.id() };
+    for (state.subagents[0..state.subagent_count]) |*subagent| {
+        if (!subagent.live or subagent.cancel_sent) continue;
+        subagent.cancel_sent = true;
+        const params: wire.SessionParams = .{ .session = subagent.id() };
         _ = client.call(arena, .@"subagents/cancel", params) catch |err| switch (err) {
             error.Remote => {},
             else => |other| return other,
@@ -860,15 +860,15 @@ fn read_stats(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}
     return false;
 }
 
-/// `subagents/list` into the run: the worker tree's totals and states. True when the host closed
+/// `subagents/list` into the run: the subagent tree's totals and states. True when the host closed
 /// the link.
-fn read_workers(
+fn read_subagents(
     state: *Run,
     client: *Client,
     arena: Allocator,
 ) error{ OutOfMemory, TooManySubagents }!bool {
     if (client.call(arena, .@"subagents/list", .{ .session = state.session })) |listed| {
-        try state.take_workers(listed);
+        try state.take_subagents(listed);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
@@ -886,7 +886,7 @@ fn end_session(
     arena: Allocator,
 ) error{ OutOfMemory, TooManySubagents }!bool {
     if (try read_stats(state, client, arena)) return true;
-    if (try read_workers(state, client, arena)) return true;
+    if (try read_subagents(state, client, arena)) return true;
     client.unsubscribe(arena, state.session) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
@@ -991,7 +991,7 @@ fn expect_output_listed(
     } else return error.TooManyEvents;
     if (listed) |text| {
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        try state.take_workers(
+        try state.take_subagents(
             try std.json.parseFromSliceLeaky(wire.SubagentsListResult, arena, text, options),
         );
     }
@@ -1049,7 +1049,7 @@ test "oneshot: a run that --max-cost stops has the cap note: with the costs on s
 }
 
 // reference: src/one_shot/one_shot_test.odin:148
-test "oneshot: the cap checks the session and worker total and is off by default" {
+test "oneshot: the cap checks the session and subagent total and is off by default" {
     const gpa = testing.allocator;
     var state: Run = .{ .gpa = gpa, .session = "s1", .max_cost = 1.0 };
     defer state.deinit();
@@ -1057,7 +1057,7 @@ test "oneshot: the cap checks the session and worker total and is off by default
     defer stats.deinit();
     state.stats_cost = stats.value.cost orelse return error.MissingCost;
     try testing.expect(!state.over_cap());
-    state.worker_cost = 0.4;
+    state.subagent_cost = 0.4;
     try testing.expect(state.over_cap());
     state.capped = true;
     state.status = .interrupted;
@@ -1084,7 +1084,7 @@ test "oneshot: the cap checks the session and worker total and is off by default
     try testing.expect(!uncapped.over_cap());
 }
 
-test "oneshot: the cost is the session's own plus the worker tree of subagents/list" {
+test "oneshot: the cost is the session's own plus the subagent tree of subagents/list" {
     const events =
         "{\"session\":\"s1\",\"type\":\"turn.started\",\"at\":\"t\",\"data\":{}}\n" ++
         "{\"session\":\"s1\",\"type\":\"subagent.updated\",\"at\":\"t\",\"data\":" ++
@@ -1092,7 +1092,7 @@ test "oneshot: the cost is the session's own plus the worker tree of subagents/l
         "{\"input\":90,\"output\":9,\"cache_read\":0,\"cache_write\":0,\"cost\":9}}}\n" ++
         "{\"session\":\"s1\",\"type\":\"turn.completed\",\"at\":\"t\",\"data\":" ++
         "{\"status\":\"completed\",\"usage\":{\"input\":10,\"output\":2,\"cost\":0.5}}}";
-    // The usage of a worker event counts for nothing: the totals come from the list.
+    // The usage of a subagent event counts for nothing: the totals come from the list.
     try expect_output(.json, null, events,
         \\{"type":"result","result":"","session_id":"s1","status":"completed","cost":0.5,"tokens":12,"turns":1,"is_error":false}
         \\--
@@ -1100,16 +1100,18 @@ test "oneshot: the cost is the session's own plus the worker tree of subagents/l
     );
     // The tree: a top run, its child and a run with no usage; each row has its own usage.
     const listed =
-        \\{"workers":[{"session":"yw_1","state":"done","usage":{"input":10,"output":2,"cache_read":7,"cache_write":7,"cost":0.25}},
+        "{\"subagents\":[{\"session\":\"yw_1\",\"state\":\"done\"," ++
+        "\"usage\":{\"input\":10,\"output\":2,\"cache_read\":7,\"cache_write\":7," ++
+        "\"cost\":0.25}},\n" ++
         \\ {"session":"yw_2","state":"done","usage":{"input":4,"output":1,"cache_read":0,"cache_write":0,"cost":0.25}},
         \\ {"session":"yw_3","state":"queued"}]}
-    ;
+        ;
     try expect_output_listed(.json, null, events, listed,
         \\{"type":"result","result":"","session_id":"s1","status":"completed","cost":1,"tokens":29,"turns":1,"is_error":false}
         \\--
         \\
     );
-    // Past the cap only with the workers: the session's own US$ 0.5 is under it.
+    // Past the cap only with the subagents: the session's own US$ 0.5 is under it.
     try expect_output_listed(.json, 0.75, events, listed,
         \\{"type":"result","result":"","session_id":"s1","status":"cost_cap","cost":1,"tokens":29,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
         \\--
@@ -1117,41 +1119,41 @@ test "oneshot: the cost is the session's own plus the worker tree of subagents/l
     );
 }
 
-test "oneshot: a worker that a later subagents/list leaves out is ended" {
+test "oneshot: a subagent that a later subagents/list leaves out is ended" {
     var state: Run = .{ .gpa = testing.allocator, .session = "s1", .max_cost = null };
     defer state.deinit();
-    try state.take_workers(.{ .workers = &.{
+    try state.take_subagents(.{ .subagents = &.{
         .{ .session = "yw_1", .state = "running" },
         .{ .session = "yw_2", .state = "sleeping" },
     } });
-    try testing.expectEqual(@as(u32, 2), state.live_workers());
-    try state.take_workers(.{ .workers = &.{.{ .session = "yw_1", .state = "running" }} });
-    try testing.expectEqual(@as(u32, 1), state.live_workers());
-    try testing.expectEqual(@as(u32, 2), state.worker_count);
-    try testing.expectEqualStrings("yw_2", state.workers[1].id());
-    try testing.expect(!state.workers[1].live);
-    try state.take_workers(.{ .workers = &.{} });
-    try testing.expectEqual(@as(u32, 0), state.live_workers());
+    try testing.expectEqual(@as(u32, 2), state.live_subagents());
+    try state.take_subagents(.{ .subagents = &.{.{ .session = "yw_1", .state = "running" }} });
+    try testing.expectEqual(@as(u32, 1), state.live_subagents());
+    try testing.expectEqual(@as(u32, 2), state.subagent_count);
+    try testing.expectEqualStrings("yw_2", state.subagents[1].id());
+    try testing.expect(!state.subagents[1].live);
+    try state.take_subagents(.{ .subagents = &.{} });
+    try testing.expectEqual(@as(u32, 0), state.live_subagents());
 }
 
-test "oneshot: each subagents/list replaces the worker totals and sets the worker states" {
+test "oneshot: each subagents/list replaces the subagent totals and sets the subagent states" {
     var state: Run = .{ .gpa = testing.allocator, .session = "s1", .max_cost = null };
     defer state.deinit();
     const usage: wire.Usage = .{ .input = 3, .output = 1, .cost = 0.5 };
-    try state.take_workers(.{ .workers = &.{
+    try state.take_subagents(.{ .subagents = &.{
         .{ .session = "yw_1", .state = "running", .usage = usage },
         .{ .session = "yw_2", .state = "running", .usage = usage },
     } });
-    try testing.expectEqual(@as(f64, 1), state.worker_cost);
-    try testing.expectEqual(@as(i64, 8), state.worker_tokens);
-    try testing.expectEqual(@as(u32, 2), state.live_workers());
-    try state.take_workers(.{ .workers = &.{
+    try testing.expectEqual(@as(f64, 1), state.subagent_cost);
+    try testing.expectEqual(@as(i64, 8), state.subagent_tokens);
+    try testing.expectEqual(@as(u32, 2), state.live_subagents());
+    try state.take_subagents(.{ .subagents = &.{
         .{ .session = "yw_1", .state = "done", .usage = usage },
         .{ .session = "yw_2", .state = "cancelled", .usage = usage },
     } });
-    try testing.expectEqual(@as(f64, 1), state.worker_cost);
-    try testing.expectEqual(@as(i64, 8), state.worker_tokens);
-    try testing.expectEqual(@as(u32, 0), state.live_workers());
+    try testing.expectEqual(@as(f64, 1), state.subagent_cost);
+    try testing.expectEqual(@as(i64, 8), state.subagent_tokens);
+    try testing.expectEqual(@as(u32, 0), state.live_subagents());
 }
 
 test "oneshot: an interrupted turn with no error text is an error with no error field" {

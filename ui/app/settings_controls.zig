@@ -11,7 +11,7 @@ const Key = ymui.id.Key;
 const Source = std.lang.SourceLocation;
 
 pub const PAGE_WIDTH_MAX = ymui.components.SettingsRow.PAGE_WIDTH_MAX;
-/// The width of a value field (fonts, voice model, worker profiles, skills).
+/// The width of a value field (fonts, voice model, subagent profiles, skills).
 pub const VALUE_FIELD_WIDTH: f32 = 240;
 /// Minimum width of a value field on a narrow page.
 pub const VALUE_FIELD_WIDTH_MIN: f32 = 80;

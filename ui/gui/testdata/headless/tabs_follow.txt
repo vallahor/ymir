@@ -24,21 +24,21 @@ tabs-native btw
 wait "Side job 1" 5000
 agent {"type": "agent_end"}
 settle
-# /btw stays second after Main. The last worker starts outside the visible strip.
+# /btw stays second after Main. The last subagent starts outside the visible strip.
 dump "Side job"
 dump "/btw"
 dump "Task number"
 expect-order "/btw" "Side job 1 for the strip"
 # One sidebar occurrence is visible; a second would be the clipped strip tab.
 expect-not "Side job 7 for the strip" #2
-# Ctrl+Tab walks to the last /btw worker. The strip shows it whole, not the first.
+# Ctrl+Tab walks to the last /btw subagent. The strip shows it whole, not the first.
 key ctrl+tab ctrl+tab ctrl+tab ctrl+tab ctrl+tab ctrl+tab ctrl+tab
 settle
 dump "Side job"
 dump "/btw"
 expect "Side job 7 for the strip" #2
 expect-not "Side job 1 for the strip" #2
-# Six MAIN workers arrive while its /btw worker remains selected.
+# Six MAIN subagents arrive while its /btw subagent remains selected.
 tabs-native background
 wait "Task number 13" 5000
 settle

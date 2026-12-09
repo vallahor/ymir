@@ -68,13 +68,13 @@ test "plan popup: pages walk newest first and fall back cleanly" {
     for ([_]i64{ 7, 5, 4, 3, 2 }, 0..) |want, i| {
         try testing.expectEqual(want, ids.v[i]);
     }
-    try testing.expectEqual(@as(i64, 5), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 5), plan_popup.subagent_plan_selected(&w));
     w.plan_pick = 3;
-    try testing.expectEqual(@as(i64, 3), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 3), plan_popup.subagent_plan_selected(&w));
     w.plan_pick = 99;
-    try testing.expectEqual(@as(i64, 5), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 5), plan_popup.subagent_plan_selected(&w));
     w.plan_pick = plan_popup.PLAN_TASK_PICK;
-    try testing.expectEqual(@as(i64, 5), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 5), plan_popup.subagent_plan_selected(&w));
 
     // No own plan: assigned plan opens; task page ends the list.
     w.own_plan = 0;
@@ -83,9 +83,9 @@ test "plan popup: pages walk newest first and fall back cleanly" {
     try testing.expectEqual(@as(usize, 6), ids.n);
     try testing.expectEqual(@as(i64, 7), ids.v[0]);
     try testing.expectEqual(@as(i64, 0), ids.v[5]);
-    try testing.expectEqual(@as(i64, 7), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 7), plan_popup.subagent_plan_selected(&w));
     w.plan_pick = plan_popup.PLAN_TASK_PICK;
-    try testing.expectEqual(@as(i64, 0), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 0), plan_popup.subagent_plan_selected(&w));
 
     // Nothing assigned: task page opens first, followed by history.
     w.plan = 0;
@@ -96,7 +96,7 @@ test "plan popup: pages walk newest first and fall back cleanly" {
     try testing.expectEqual(@as(i64, 0), ids.v[0]);
     try testing.expectEqual(@as(i64, 5), ids.v[1]);
     w.plan_pick = 0;
-    try testing.expectEqual(@as(i64, 0), plan_popup.worker_plan_selected(&w));
+    try testing.expectEqual(@as(i64, 0), plan_popup.subagent_plan_selected(&w));
     w.plan_history = &.{};
     ids = plan_popup.plan_popup_ids(&w);
     try testing.expectEqual(@as(usize, 1), ids.n);
@@ -205,7 +205,7 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
         .scale = 1,
         .generation = 1,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
     });
     try testing.expect(layout.summary_h > 16);
     const pitch = plan_popup.plan_popup_pitch(16, 1);
@@ -224,11 +224,11 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
         .scale = 1,
         .generation = 1,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
     });
     try testing.expect(layout.height < h);
 
-    // Worker with no plan: title, run status, task brief, and last report fill the page.
+    // Subagent with no plan: title, run status, task brief, and last report fill the page.
     const w2: plan_popup.SubagentFacts = .{
         .id = "idle",
         .display_title = "Investigate cleanup",
@@ -242,7 +242,7 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
         .scale = 1,
         .generation = 1,
         .line_h = TEST_LINE_H,
-        .worker = &w2,
+        .subagent = &w2,
     });
     try testing.expectEqualStrings("Investigate cleanup", layout.title);
     try testing.expectEqualStrings("Running", layout.meta);
@@ -304,7 +304,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
         w: *plan_popup.SubagentFacts,
         outcome: plan_popup.PopupOutcome = .{},
         pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
-            self.outcome = try plan_popup.worker_plan_popup(
+            self.outcome = try plan_popup.subagent_plan_popup(
                 gpa,
                 self.state,
                 c,
@@ -340,7 +340,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     try testing.expect(!state.layout.valid);
     try testing.expectEqualStrings("", state.layout.title);
 
-    // Absent worker (navigation) releases storage.
+    // Absent subagent (navigation) releases storage.
     try plan_popup.plan_popup_measure(gpa, &state.layout, null, p, .{
         .width = 200,
         .scale = 1,
@@ -350,7 +350,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
     const NilStep = struct {
         state: *plan_popup.PopupState,
         pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
-            _ = try plan_popup.worker_plan_popup(
+            _ = try plan_popup.subagent_plan_popup(
                 gpa,
                 self.state,
                 c,
@@ -376,7 +376,7 @@ test "plan popup: close releases layout ownership and reopen rebuilds" {
         state: *plan_popup.PopupState,
         w: *const plan_popup.SubagentFacts,
         pub fn run(self: *@This(), c: *ymui.Context) plan_popup.DrawError!void {
-            _ = try plan_popup.worker_plan_popup(gpa, self.state, c, .{}, self.w, true);
+            _ = try plan_popup.subagent_plan_popup(gpa, self.state, c, .{}, self.w, true);
         }
     };
     var zero_step: ZeroStep = .{ .state = &state, .w = &w };
@@ -427,7 +427,7 @@ test "plan popup: missing page stays idle without redraw loop and closes on Esca
                 0,
                 TEST_LINE_H,
             );
-            self.outcome = try plan_popup.worker_plan_popup(
+            self.outcome = try plan_popup.subagent_plan_popup(
                 gpa,
                 self.state,
                 c,
@@ -470,7 +470,7 @@ test "plan popup: assigned parent plan hides sibling steps and tracks availabili
         .{
             .n = 1,
             .title = "Repair the parser",
-            .who = "worker",
+            .who = "subagent",
             .summary = "Keep saved entries intact.",
         },
         .{ .n = 2, .title = "Sibling task", .who = "sibling" },
@@ -483,7 +483,7 @@ test "plan popup: assigned parent plan hides sibling steps and tracks availabili
     };
     const assigned = [_]i64{1};
     var w: plan_popup.SubagentFacts = .{
-        .id = "worker",
+        .id = "subagent",
         .display_title = "Repair saved entries",
         .plan = 1,
         .plan_step = 1,
@@ -496,7 +496,7 @@ test "plan popup: assigned parent plan hides sibling steps and tracks availabili
         .scale = 1,
         .generation = 1,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
     });
     try testing.expectEqualStrings("Parent delivery", layout.title);
     try testing.expectEqual(@as(usize, 1), layout.rows.items.len);
@@ -513,7 +513,7 @@ test "plan popup: assigned parent plan hides sibling steps and tracks availabili
         .scale = 1,
         .generation = 2,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
         .loading = true,
     });
     try testing.expect(layout.loading);
@@ -527,7 +527,7 @@ test "plan popup: distinguishes unknown planner from confirmed task-only absence
 
     var w: plan_popup.SubagentFacts = .{
         .id = "untracked",
-        .display_title = "Investigate worker cleanup",
+        .display_title = "Investigate subagent cleanup",
         .display_description = "Find why completed worktrees remain.",
         .plans_ready = false,
     };
@@ -536,7 +536,7 @@ test "plan popup: distinguishes unknown planner from confirmed task-only absence
         .scale = 1,
         .generation = 0,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
     });
     try testing.expect(std.mem.find(u8, layout.summary, "unavailable") != null);
 
@@ -546,7 +546,7 @@ test "plan popup: distinguishes unknown planner from confirmed task-only absence
         .scale = 1,
         .generation = 0,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
     });
     try testing.expect(std.mem.find(u8, layout.summary, "No plan: it works from") == null);
     try testing.expect(std.mem.find(u8, layout.summary, "unavailable") == null);
@@ -562,7 +562,7 @@ test "plan popup: cache removal bumps generation and clears stale step detail" {
     defer plan_popup.plan_popup_layout_destroy(gpa, &layout);
 
     const steps = [_]plan_popup.Step{
-        .{ .n = 1, .title = "Assigned task", .who = "worker" },
+        .{ .n = 1, .title = "Assigned task", .who = "subagent" },
     };
     _ = try plans.poll_apply(gpa, "/project", null, .{
         .cwd = "/project",
@@ -573,7 +573,7 @@ test "plan popup: cache removal bumps generation and clears stale step detail" {
         }},
     });
     const w: plan_popup.SubagentFacts = .{
-        .id = "worker",
+        .id = "subagent",
         .plan = 7,
         .plan_step = 1,
         .plans_ready = true,
@@ -583,7 +583,7 @@ test "plan popup: cache removal bumps generation and clears stale step detail" {
         .scale = 1,
         .generation = plans.generation,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
     });
     try testing.expectEqual(@as(usize, 1), layout.rows.items.len);
 
@@ -601,14 +601,14 @@ test "plan popup: cache removal bumps generation and clears stale step detail" {
         .scale = 1,
         .generation = plans.generation,
         .line_h = TEST_LINE_H,
-        .worker = &w,
+        .subagent = &w,
         .loading = true,
     });
     try testing.expectEqual(@as(usize, 0), layout.rows.items.len);
 }
 
-// no reference test: git grep worker_planner a0301b53d -- src (only app_layout.odin)
-test "plan popup: worker bar button opens popup, navigates pages, and closes cleanly" {
+// no reference test: git grep subagent_planner a0301b53d -- src (only app_layout.odin)
+test "plan popup: subagent bar button opens popup, navigates pages, and closes cleanly" {
     var app: App = .init(gpa);
     defer app.deinit();
     var ctx = try ymui.Context.create(gpa, .{});
@@ -619,19 +619,19 @@ test "plan popup: worker bar button opens popup, navigates pages, and closes cle
     app.set_project_root("/project");
     try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
     try app.set_current("s_1");
-    _ = app.load_workers(&.{.{
+    _ = app.load_subagents(&.{.{
         .session = "yw_1",
         .state = "running",
         .plan = 7,
         .step = 1,
     }});
-    app.open_worker(0);
+    app.open_subagent(0);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const steps7 = [_]wire.PlanStep{
-        .{ .step = 1, .title = "Worker step", .state = .active, .worker = "yw_1" },
-        .{ .step = 2, .title = "Other step", .state = .todo, .worker = "yw_2" },
+        .{ .step = 1, .title = "Subagent step", .state = .active, .subagent = "yw_1" },
+        .{ .step = 2, .title = "Other step", .state = .todo, .subagent = "yw_2" },
     };
     const wire_plans = [_]wire.Plan{
         .{ .id = 7, .title = "Shared Plan", .state = .open, .steps = &steps7 },
@@ -646,34 +646,34 @@ test "plan popup: worker bar button opens popup, navigates pages, and closes cle
 
     _ = try renderer.settle(ctx, &app);
     _ = app.take_intent();
-    try testing.expect(ctx.find_tag("worker_planner") != null);
-    try testing.expect(ctx.find_tag("worker_plan_popup") == null);
+    try testing.expect(ctx.find_tag("subagent_planner") != null);
+    try testing.expect(ctx.find_tag("subagent_plan_popup") == null);
 
-    // Click "Plan" button in worker bar: opens popup and asks for read_plan.
-    try renderer.click_tag(ctx, "worker_planner");
+    // Click "Plan" button in subagent bar: opens popup and asks for read_plan.
+    try renderer.click_tag(ctx, "subagent_planner");
     _ = try renderer.settle(ctx, &app);
-    try testing.expect(app.workers.plan_popups[0]);
+    try testing.expect(app.subagents.plan_popups[0]);
     try testing.expectEqual(app_file.Intent.read_plan, app.take_intent());
-    try testing.expect(ctx.find_tag("worker_plan_popup") != null);
+    try testing.expect(ctx.find_tag("subagent_plan_popup") != null);
     try testing.expect(ctx.find_tag("plan_popup_prev") != null);
     try testing.expect(ctx.find_tag("plan_popup_next") != null);
-    try testing.expect(ctx.find_tag("worker_plan_close") != null);
+    try testing.expect(ctx.find_tag("subagent_plan_close") != null);
     try testing.expectEqual(@as(usize, 1), app.plan_popup.layout.rows.items.len);
 
     // Click Previous navigates from assigned plan P7 to Task page (PLAN_TASK_PICK).
     try renderer.click_tag(ctx, "plan_popup_prev");
     _ = try renderer.settle(ctx, &app);
-    try testing.expectEqual(plan_popup.PLAN_TASK_PICK, app.workers.plan_picks[0]);
+    try testing.expectEqual(plan_popup.PLAN_TASK_PICK, app.subagents.plan_picks[0]);
 
     // Click Close closes popup and destroys layout.
-    try renderer.click_tag(ctx, "worker_plan_close");
+    try renderer.click_tag(ctx, "subagent_plan_close");
     _ = try renderer.settle(ctx, &app);
-    try testing.expect(!app.workers.plan_popups[0]);
+    try testing.expect(!app.subagents.plan_popups[0]);
     try testing.expect(!app.plan_popup.layout.valid);
-    try testing.expect(ctx.find_tag("worker_plan_popup") == null);
+    try testing.expect(ctx.find_tag("subagent_plan_popup") == null);
 }
 
-test "plan popup: worker without plan shows task brief and last report without nav arrows" {
+test "plan popup: subagent without plan shows task brief and last report without nav arrows" {
     var app: App = .init(gpa);
     defer app.deinit();
     var ctx = try ymui.Context.create(gpa, .{});
@@ -687,22 +687,22 @@ test "plan popup: worker without plan shows task brief and last report without n
     app.set_project_root("/project");
     try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
     try app.set_current("s_1");
-    _ = app.load_workers(&.{.{
+    _ = app.load_subagents(&.{.{
         .session = "yw_task",
         .state = "done",
         .task = "Audit sidebar hover cards",
         .result = "Removed placeholder text and checked both scales.",
     }});
-    app.open_worker(0);
+    app.open_subagent(0);
     app.plan.plans_ready = true;
 
     _ = try renderer.settle(ctx, &app);
-    try renderer.click_tag(ctx, "worker_planner");
+    try renderer.click_tag(ctx, "subagent_planner");
     _ = try renderer.settle(ctx, &app);
-    try testing.expect(ctx.find_tag("worker_plan_popup") != null);
+    try testing.expect(ctx.find_tag("subagent_plan_popup") != null);
     try testing.expect(ctx.find_tag("plan_popup_prev") == null);
     try testing.expect(ctx.find_tag("plan_popup_next") == null);
-    try testing.expect(ctx.find_tag("worker_plan_close") != null);
+    try testing.expect(ctx.find_tag("subagent_plan_close") != null);
     try testing.expect(std.mem.find(
         u8,
         app.plan_popup.layout.summary,
@@ -720,7 +720,7 @@ test "plan popup: worker without plan shows task brief and last report without n
     ) == null);
 }
 
-test "plan popup: worker without plan or task brief does not open empty panel" {
+test "plan popup: subagent without plan or task brief does not open empty panel" {
     var app: App = .init(gpa);
     defer app.deinit();
     var ctx = try ymui.Context.create(gpa, .{});
@@ -734,16 +734,16 @@ test "plan popup: worker without plan or task brief does not open empty panel" {
     app.set_project_root("/project");
     try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
     try app.set_current("s_1");
-    _ = app.load_workers(&.{.{
+    _ = app.load_subagents(&.{.{
         .session = "yw_empty",
         .state = "running",
     }});
-    app.open_worker(0);
+    app.open_subagent(0);
     app.plan.plans_ready = true;
 
     _ = try renderer.settle(ctx, &app);
-    try renderer.click_tag(ctx, "worker_planner");
+    try renderer.click_tag(ctx, "subagent_planner");
     _ = try renderer.settle(ctx, &app);
-    try testing.expect(!app.workers.plan_popups[0]);
-    try testing.expect(ctx.find_tag("worker_plan_popup") == null);
+    try testing.expect(!app.subagents.plan_popups[0]);
+    try testing.expect(ctx.find_tag("subagent_plan_popup") == null);
 }

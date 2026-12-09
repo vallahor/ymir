@@ -115,7 +115,7 @@ pub const DrawResult = struct {
     submitted: ?ymir_client.wire.TurnMode = null,
     /// The box holds the focus (a press may give it).
     focused: bool = false,
-    /// A file, symbol or worker chip activated by click or focused Enter.
+    /// A file, symbol or subagent chip activated by click or focused Enter.
     activated_chip: ?ActivatedChip = null,
 };
 
@@ -262,15 +262,15 @@ pub const Composer = struct {
     undo_kept: bool = false,
     /// The chips of the run (big pastes, diffs, quotes, files) and the texts they stand for.
     tokens: mention_file.Tokens = .{},
-    /// Composer trigger table for drawing inline `@path`, symbol and worker chips.
+    /// Composer trigger table for drawing inline `@path`, symbol and subagent chips.
     triggers: @import("state.zig").TriggerTable = @import("state.zig").TRIGGERS_DEFAULT,
     /// Byte offset of an open `@` mention popup; suppresses chip drawing while picking.
     mention_popup_start: ?u32 = null,
-    /// Current session workers for drawing and resolving inline worker chips.
-    workers: mention_file.SubagentRoster = .{},
-    /// Cached sorted inline visual chips for the current draft, triggers and worker roster.
+    /// Current session subagents for drawing and resolving inline subagent chips.
+    subagents: mention_file.SubagentRoster = .{},
+    /// Cached sorted inline visual chips for the current draft, triggers and subagent roster.
     inline_chips: mention_file.InlineChipCache = .{},
-    /// Interactive file/symbol/worker chips drawn in the last frame.
+    /// Interactive file/symbol/subagent chips drawn in the last frame.
     chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
     chip_target_count: u8 = 0,
     next_chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
@@ -942,7 +942,7 @@ pub const Composer = struct {
                 self.gpa,
                 draft,
                 &self.composer.triggers,
-                &self.composer.workers,
+                &self.composer.subagents,
             ) catch |err| {
                 self.composer.inline_chips.invalidate();
                 self.failed = err;
@@ -1011,7 +1011,7 @@ pub const Composer = struct {
             draft,
             from,
             &composer.triggers,
-            &composer.workers,
+            &composer.subagents,
             composer.mention_popup_start,
             caret,
         ) orelse return null;
@@ -1027,8 +1027,8 @@ pub const Composer = struct {
         if (std.mem.startsWith(u8, token, mention_file.TOK_PAD)) {
             return ctx.text_size(role, token).width;
         }
-        if (mention_file.worker_chip_id(token, &composer.triggers)) |wid| {
-            if (composer.workers.find(wid)) |entry| {
+        if (mention_file.subagent_chip_id(token, &composer.triggers)) |wid| {
+            if (composer.subagents.find(wid)) |entry| {
                 return inline_chip_advance(ctx, role, entry.title());
             }
         }
@@ -1066,8 +1066,8 @@ pub const Composer = struct {
         composer.next_chip_target_count += 1;
     }
 
-    /// A known context token chip or an inline file/symbol/worker reference chip
-    /// (reference: src/gui/app_tokens.odin:348-355, app_worker_refs.odin:218-252).
+    /// A known context token chip or an inline file/symbol/subagent reference chip
+    /// (reference: src/gui/app_tokens.odin:348-355, app_subagent_refs.odin:218-252).
     fn text_chip_draw(
         composer: *Composer,
         ctx: *Context,
@@ -1080,7 +1080,7 @@ pub const Composer = struct {
         const pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height);
         if (composer.tokens.info_of(chip)) |info| {
             const look: Images.ChipLook = switch (info.kind) {
-                .quote, .worker => .{
+                .quote, .subagent => .{
                     .pitch = pitch,
                     .advance = ctx.text_size(kind.role, chip).width,
                     .ink = .accent,
@@ -1118,14 +1118,14 @@ pub const Composer = struct {
             return true;
         }
         const st = composer.chip_state(id);
-        if (mention_file.worker_chip_id(chip, &composer.triggers)) |wid| {
-            if (composer.workers.find(wid)) |entry| {
-                composer.record_chip_target(id, start, @intCast(chip.len), .worker);
+        if (mention_file.subagent_chip_id(chip, &composer.triggers)) |wid| {
+            if (composer.subagents.find(wid)) |entry| {
+                composer.record_chip_target(id, start, @intCast(chip.len), .subagent);
                 try Images.draw_chip(ctx, id, entry.title(), .{
                     .pitch = pitch,
                     .advance = inline_chip_advance(ctx, kind.role, entry.title()),
                     .ink = .accent,
-                    .tag = "worker_mention_chip",
+                    .tag = "subagent_mention_chip",
                     .icon = entry.role_icon,
                     .file_icon = null,
                     .hovered = st.hovered,
@@ -1786,8 +1786,8 @@ pub const Composer = struct {
             const valid = switch (target.kind) {
                 .file => mention_file.file_chip_path(tok, &composer.triggers) != null,
                 .symbol => mention_file.symbol_chip_ref(tok, &composer.triggers) != null,
-                .worker => if (mention_file.worker_chip_id(tok, &composer.triggers)) |wid|
-                    composer.workers.find(wid) != null
+                .subagent => if (mention_file.subagent_chip_id(tok, &composer.triggers)) |wid|
+                    composer.subagents.find(wid) != null
                 else
                     false,
                 else => false,

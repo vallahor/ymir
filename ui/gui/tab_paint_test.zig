@@ -224,21 +224,21 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
     }
 }
 
-fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: State) !void {
+fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, subagent: State) !void {
     _ = try driver.settle(ctx, app);
     var image = try driver.inner.capture(gpa);
     defer image.deinit(gpa);
     const m = try box(ctx, "main_tab");
-    const w = try box(ctx, "worker_tab_0");
+    const w = try box(ctx, "subagent_tab_0");
     const main_fill = try check_tab(ctx, image, m, main, true);
     try expect_ink(image, try caption(ctx, m, "Main"), main_fill);
-    const worker_fill = try check_tab(ctx, image, w, worker, false);
-    const label = try caption(ctx, w, app.worker_label(0));
-    const close = try box(ctx, "worker_close");
+    const subagent_fill = try check_tab(ctx, image, w, subagent, false);
+    const label = try caption(ctx, w, app.subagent_label(0));
+    const close = try box(ctx, "subagent_close");
     try expect(w.contains(close.center()) and label.x + label.width <= close.x);
-    try expect_ink(image, label, worker_fill);
-    try expect_ink(image, close, worker_fill);
-    // A plain worker shows its role icon, the diamond, before the caption (lesson 205, user
+    try expect_ink(image, label, subagent_fill);
+    try expect_ink(image, close, subagent_fill);
+    // A plain subagent shows its role icon, the diamond, before the caption (lesson 205, user
     // decision 2026-12-04); a pinned tab also shows its pin there. Stay inside the straight
     // sides and middle height, so the tab edge or its foot cannot supply ink.
     const lead = w.x + 6;
@@ -246,19 +246,19 @@ fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: S
     try expect_ink(
         image,
         .{ .x = lead, .y = w.center().y - 6, .width = label.x - lead - 2, .height = 12 },
-        worker_fill,
+        subagent_fill,
     );
 }
 
 fn toggle_pin(driver: *Driver, ctx: *Context, app: *App) !void {
-    const at = (try box(ctx, "worker_tab_0")).center();
+    const at = (try box(ctx, "subagent_tab_0")).center();
     inline for (.{ .press, .release }) |action| {
         try driver.script.push(.{
             .mouse = .{ .button = .right, .action = action, .position = at },
         });
     }
     _ = try driver.settle(ctx, app);
-    try driver.script.click_tag(ctx, "worker_pin");
+    try driver.script.click_tag(ctx, "subagent_pin");
     _ = try driver.settle(ctx, app);
 }
 
@@ -552,7 +552,7 @@ fn icon_in(ctx: *Context, row: Rect, icon: ymui.command.Icon) !Rect {
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: the role
 // icon sits on the name line; its ink centers on the title's capitals (the reference's
-// worker arrow does so: src/gui/app_sidebar.odin:599-612), not on the two-line row.
+// subagent arrow does so: src/gui/app_sidebar.odin:599-612), not on the two-line row.
 test "sidebar paint: the role icon ink centers on the title's capitals at both densities" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);
@@ -560,7 +560,7 @@ test "sidebar paint: the role icon ink centers on the title's capitals at both d
         defer app.deinit();
         try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
         try app.set_current("root");
-        try app.workers.update(.{ .session = "child", .state = "failed" });
+        try app.subagents.update(.{ .session = "child", .state = "failed" });
         var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
         try driver.inner.init(gpa, std.testing.io, .{
             .width = 1400,
@@ -632,10 +632,10 @@ test "sidebar paint: tree lines touch the icon ink at both densities" {
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
         defer app.deinit();
-        app.workers_cleanup_s = -1;
+        app.subagents_cleanup_s = -1;
         try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
         try app.set_current("root");
-        try expect(!app.load_workers(&.{
+        try expect(!app.load_subagents(&.{
             .{ .session = "lead", .state = "running", .parent_id = "sup:root" },
             .{ .session = "sub", .state = "failed", .parent_id = "lead", .depth = 1 },
             .{ .session = "sub_two", .state = "done", .parent_id = "lead", .depth = 1 },
@@ -690,15 +690,15 @@ test "sidebar paint: workflow layers_2 row connects tree tick and child trunk at
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
         defer app.deinit();
-        app.workers_cleanup_s = -1;
+        app.subagents_cleanup_s = -1;
         try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
         try app.set_current("root");
-        try expect(!app.load_workers(&.{
+        try expect(!app.load_subagents(&.{
             .{ .session = "wf", .state = "running", .role = "workflow", .parent_id = "sup:root" },
             .{
                 .session = "sub",
                 .state = "running",
-                .role = "worker",
+                .role = "subagent",
                 .parent_id = "wf",
                 .depth = 1,
             },
@@ -740,9 +740,9 @@ test "sidebar paint: workflow layers_2 row connects tree tick and child trunk at
 // with one child of each role under a session; the reference draws no lines.
 test "sidebar paint: each role's child gets its icon, a tick into it and one indent" {
     const roles = [_]struct { role: []const u8, icon: ymui.command.Icon }{
-        .{ .role = "supervisor", .icon = .diamond },
+        .{ .role = "orchestrator", .icon = .diamond },
         .{ .role = "workflow", .icon = .layers_2 },
-        .{ .role = "worker", .icon = .square },
+        .{ .role = "subagent", .icon = .square },
         .{ .role = "reviewer", .icon = .circle },
         .{ .role = "oracle", .icon = .triangle },
     };
@@ -750,14 +750,14 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
         defer app.deinit();
-        app.workers_cleanup_s = -1;
+        app.subagents_cleanup_s = -1;
         try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
         try app.set_current("root");
-        try expect(!app.load_workers(&.{
+        try expect(!app.load_subagents(&.{
             .{
                 .session = "w_sup",
                 .state = "running",
-                .role = "supervisor",
+                .role = "orchestrator",
                 .parent_id = "sup:root",
             },
             .{
@@ -769,7 +769,7 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
             .{
                 .session = "w_plain",
                 .state = "running",
-                .role = "worker",
+                .role = "subagent",
                 .parent_id = "sup:root",
             },
             .{
@@ -841,18 +841,18 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
     }
 }
 
-// no reference test: user decision 2026-12-05 (worker rows in the preview): a worker row's
+// no reference test: user decision 2026-12-05 (subagent rows in the preview): a subagent row's
 // fill has the same room above the name's capitals as below the state line's baseline, and
-// one gap parts two worker rows, so two fills never touch; the tree line runs through it.
-test "sidebar paint: a worker row has equal insets and a gap parts worker rows" {
+// one gap parts two subagent rows, so two fills never touch; the tree line runs through it.
+test "sidebar paint: a subagent row has equal insets and a gap parts subagent rows" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
         defer app.deinit();
-        app.workers_cleanup_s = -1;
+        app.subagents_cleanup_s = -1;
         try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
         try app.set_current("root");
-        try expect(!app.load_workers(&.{
+        try expect(!app.load_subagents(&.{
             .{ .session = "one", .state = "failed", .parent_id = "sup:root" },
             .{ .session = "two", .state = "failed", .parent_id = "sup:root" },
             .{ .session = "three", .state = "failed", .parent_id = "sup:root" },
@@ -984,7 +984,7 @@ test "tab paint: a theme with tab_outline draws a notebook outline of one physic
         _ = try driver.settle(ctx, &app);
         try driver.script.click_tag(ctx, "center_plus");
         _ = try driver.settle(ctx, &app);
-        try driver.script.click_tag(ctx, "worker_open_0");
+        try driver.script.click_tag(ctx, "subagent_open_0");
         _ = try driver.settle(ctx, &app);
         try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
         _ = try driver.settle(ctx, &app);
@@ -993,7 +993,7 @@ test "tab paint: a theme with tab_outline draws a notebook outline of one physic
         const theme = ctx.options.theme;
         const outline = rgba_color(theme.rgba(.tab_outline));
         const strip = gui.paint.pixel_rect(try box(ctx, "center_tabs"), d);
-        const tab = gui.paint.pixel_rect(try box(ctx, "worker_tab_0"), d);
+        const tab = gui.paint.pixel_rect(try box(ctx, "subagent_tab_0"), d);
         const idle = gui.paint.pixel_rect(try box(ctx, "main_tab"), d);
         const bottom = strip.y + strip.height - 1;
         try std.testing.expectEqual(strip.y + strip.height, tab.y + tab.height);
@@ -1031,9 +1031,9 @@ test "tab paint: a theme with tab_outline draws a notebook outline of one physic
 }
 
 // no reference test: git grep -nE 'test.*(pin|hover|close).*tab|tab.*(pin|hover|close)' a0301b53d
-// -- 'src/gui/*_test.odin' finds tab open and close behavior, no tab paint; the worker tab opens
+// -- 'src/gui/*_test.odin' finds tab open and close behavior, no tab paint; the subagent tab opens
 // on selection (lesson 19, user decision 2026-12-02).
-test "tab paint: Main and a wire worker select, hover, pin and close" {
+test "tab paint: Main and a wire subagent select, hover, pin and close" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var app = App.init(gpa);
@@ -1047,7 +1047,7 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
         .{},
     );
     _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
-    try std.testing.expectEqual(1, app.worker_count());
+    try std.testing.expectEqual(1, app.subagent_count());
     var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
     try driver.inner.init(gpa, std.testing.io, .{
         .width = 1280,
@@ -1060,43 +1060,45 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     const ctx = try Context.create(gpa, .{ .reduce_motion = true });
     defer ctx.destroy(gpa);
     _ = try driver.settle(ctx, &app);
-    // The reference gives a running worker a tab at once (src/gui/app_workers.odin:662,
-    // wtabs_adopt). User decision 2026-11-22 (lesson 19), applied 2026-12-02: a worker tab
-    // opens only when the user selects the worker.
-    try expect(ctx.find_tag("worker_tab_0") == null);
+    // The reference gives a running subagent a tab at once (src/gui/app_subagents.odin:662,
+    // wtabs_adopt). User decision 2026-11-22 (lesson 19), applied 2026-12-02: a subagent tab
+    // opens only when the user selects the subagent.
+    try expect(ctx.find_tag("subagent_tab_0") == null);
     try driver.script.click_tag(ctx, "center_plus");
     _ = try driver.settle(ctx, &app);
-    try driver.script.click_tag(ctx, "worker_open_0");
+    try driver.script.click_tag(ctx, "subagent_open_0");
     _ = try driver.settle(ctx, &app);
-    try expect(!app.worker_tab_pinned(0));
+    try expect(!app.subagent_tab_pinned(0));
     try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
     try check_frame(&driver, ctx, &app, .idle, .active);
     try driver.script.push(.{ .motion = .{ .position = (try box(ctx, "main_tab")).center() } });
     try check_frame(&driver, ctx, &app, .hover, .active);
     // Leaving an unpinned tab closes it (user decision 2026-12-02): pin it to keep it.
     try toggle_pin(&driver, ctx, &app);
-    try expect(app.worker_tab_pinned(0));
+    try expect(app.subagent_tab_pinned(0));
     try driver.script.click_tag(ctx, "main_tab");
     try check_frame(&driver, ctx, &app, .active, .idle);
-    try driver.script.push(.{ .motion = .{ .position = (try box(ctx, "worker_tab_0")).center() } });
+    try driver.script.push(.{
+        .motion = .{ .position = (try box(ctx, "subagent_tab_0")).center() },
+    });
     try check_frame(&driver, ctx, &app, .active, .hover);
-    try driver.script.click_tag(ctx, "worker_tab_0");
+    try driver.script.click_tag(ctx, "subagent_tab_0");
     try check_frame(&driver, ctx, &app, .idle, .active);
-    try expect(app.worker_tab_pinned(0));
+    try expect(app.subagent_tab_pinned(0));
     try toggle_pin(&driver, ctx, &app);
-    try expect(!app.worker_tab_pinned(0));
+    try expect(!app.subagent_tab_pinned(0));
     try toggle_pin(&driver, ctx, &app);
-    try expect(app.worker_tab_pinned(0));
+    try expect(app.subagent_tab_pinned(0));
     try toggle_pin(&driver, ctx, &app);
-    try expect(!app.worker_tab_pinned(0));
-    try driver.script.click_tag(ctx, "worker_close");
+    try expect(!app.subagent_tab_pinned(0));
+    try driver.script.click_tag(ctx, "subagent_close");
     _ = try driver.settle(ctx, &app);
-    try expect(ctx.find_tag("worker_tab_0") == null);
-    try expect(ctx.find_tag("worker_close") == null);
-    // A closed tab stays closed while the worker still runs.
+    try expect(ctx.find_tag("subagent_tab_0") == null);
+    try expect(ctx.find_tag("subagent_close") == null);
+    // A closed tab stays closed while the subagent still runs.
     _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
     _ = try driver.settle(ctx, &app);
-    try expect(ctx.find_tag("worker_tab_0") == null);
+    try expect(ctx.find_tag("subagent_tab_0") == null);
     var image = try driver.inner.capture(gpa);
     defer image.deinit(gpa);
     _ = try check_tab(ctx, image, try box(ctx, "main_tab"), .active, true);

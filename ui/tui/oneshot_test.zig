@@ -479,11 +479,11 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
     try testing.expectEqual(1, result.get("turns").?.integer);
 }
 
-test "oneshot: past --max-cost the run cancels each live worker of its session" {
+test "oneshot: past --max-cost the run cancels each live subagent of its session" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    // Each model call starts a worker through codemode and costs US$ 0.6. A worker's model calls
-    // get the same stream, so a worker never ends by itself: only a cancel ends it.
+    // Each model call starts a subagent via codemode and costs US$ 0.6. A subagent's model calls
+    // get the same stream, so a subagent never ends by itself: only a cancel ends it.
     const call =
         \\{\"code\":\"subagent.code{task='wait',name='w',accept={'a cancel'},scout_skip='a test'}\"}
     ;
@@ -500,7 +500,7 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
     defer fixture.stop(testing.io);
     try fixture.start(testing.allocator, testing.io, &.{ "--replay", replay.path() });
     const options: oneshot.Options = .{
-        .prompt = "start workers",
+        .prompt = "start subagents",
         .format = .@"stream-json",
         .mode = .full,
         .max_cost = 1.0,
@@ -509,8 +509,8 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
     defer ran.deinit();
     try testing.expectEqual(Exit.capped, ran.exit);
 
-    // The session's workers, as the host sent them: each one ended by its cancel. An ended
-    // worker leaves `subagents/list`, so its last `subagent.updated` event holds its end state.
+    // The session's subagents, as the host sent them: each one ended by its cancel. An ended
+    // subagent leaves `subagents/list`, so its last `subagent.updated` event holds its end state.
     const Seen = struct { id: []const u8, state: []const u8 };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -526,15 +526,15 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
         const data = (event.object.get("data") orelse return error.NoData).object;
         const id = (data.get("session") orelse return error.NoSubagent).string;
         const state = (data.get("state") orelse return error.NoState).string;
-        for (seen.items) |*worker| {
-            if (std.mem.eql(u8, worker.id, id)) {
-                worker.state = state;
+        for (seen.items) |*subagent| {
+            if (std.mem.eql(u8, subagent.id, id)) {
+                subagent.state = state;
                 break;
             }
         } else try seen.append(arena, .{ .id = id, .state = state });
     } else return error.TooManyLines;
     try testing.expect(seen.items.len > 0);
-    for (seen.items) |worker| try testing.expectEqualStrings("cancelled", worker.state);
+    for (seen.items) |subagent| try testing.expectEqualStrings("cancelled", subagent.state);
 }
 
 test "oneshot: an approval is answered no; the run goes on and exits 0" {

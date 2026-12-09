@@ -1,5 +1,5 @@
 size 1400 900
-wait "worker: Waiting f" 8000
+wait "subagent: Waiting f" 8000
 # Default sidebar is 260; reproduce the reported roughly 312 px width.
 drag 260 300 312 300
 move 900 800
@@ -7,7 +7,7 @@ wait "=Done" 8000
 expect-not "Done · Cleanup pending"
 expect-not "<Clock>"
 expect-not "<Broom>"
-expect "worker: Waiting f"
+expect "subagent: Waiting f"
 expect "Preserve saved"
 expect-not "card-diff-finite: awaiting"
 dump

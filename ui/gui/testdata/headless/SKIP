@@ -4,17 +4,17 @@
 real_approval: 2026-11-22 real-resource: the fake provider has no --rules (the model's write call)
 audit_usage_weekly_only: 2026-12-04 product-defect: audit: F3b (ui-audit-1204.md): an idle 0 % 5h window with no reset draws "5-hour limit" (line 10)
 a11y_keys_commits: 2026-11-22 product-defect: right pane: no git branches view: does not draw "=main" (line 4)
-a11y_keys_menus: 2026-12-03 script-timing: workers fixture runs; fails at line 9: still drawn after 5000 ms
+a11y_keys_menus: 2026-12-03 script-timing: subagents fixture runs; fails at line 9: still drawn after 5000 ms
 a11y_keys_tips: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 bash_progress: 2026-12-03 product-defect: the running bash row does not draw the tool_execution_status line: does not draw "=Checks 1/3 · agent" (line 10)
 bash_progress_nested: 2026-11-22 product-defect: does not draw "2 retained calls" (line 10)
-breadcrumb: 2026-12-03 product-defect: workers fixture runs; fails at line 8: not drawn: "=launch" #1
-btw_tabs: 2026-12-05 product-defect: /btw opens via Cmd+N, but running workers do not auto-open center tabs (line 17: item 2 is not right of the one before, 67 <= 320.5); later also needs acp_delegate tabs and Oracle center tab
-center_tabs: 2026-12-03 product-defect: workers fixture runs; fails at line 13: not drawn: "=Unnamed worker" #1
+breadcrumb: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "=launch" #1
+btw_tabs: 2026-12-05 product-defect: /btw opens via Cmd+N, but running subagents do not auto-open center tabs (line 17: item 2 is not right of the one before, 67 <= 320.5); later also needs acp_delegate tabs and Oracle center tab
+center_tabs: 2026-12-03 product-defect: subagents fixture runs; fails at line 13: not drawn: "=Unnamed subagent" #1
 claim_notices: 2026-11-22 product-defect: does not draw "Working on it." (line 12)
 code_blocks: 2026-11-22 product-defect: drawn 1 times, want none (line 18)
 code_run: 2026-11-22 product-defect: does not draw "<Play>" (line 11)
-complete_reference_chip: 2026-12-03 product-defect: Cite in Main inserts the raw text "@worker:yw_…" in the composer, with no reference chip: does not draw "supervisor" (line 12)
+complete_reference_chip: 2026-12-03 product-defect: Cite in Main inserts the raw text "@subagent:yw_…" in the composer, with no reference chip: does not draw "orchestrator" (line 12)
 context_reduction_estimates: 2026-11-22 product-defect: does not draw "History summarized · ~145,123 → ~98,765 tokens" (line 7)
 diff_copy: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
 diff_files: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
@@ -35,7 +35,7 @@ oracle: 2026-12-04 real-resource: the headless runner has no agent-oracle comman
 oracle_ends: 2026-12-04 product-defect: an oracle event sends no get_messages: the app sent no get_messages in 3000 ms (line 6)
 out_links: 2026-11-22 product-defect: timeline: the tool row of a command: does not draw "=make" (line 19)
 palette_actions: 2026-11-22 product-defect: the Actions menu: does not draw "Actions" (line 5)
-panel_keep_worker: 2026-12-03 product-defect: workers fixture runs; fails at line 9: not drawn: "a01.txt" #1
+panel_keep_subagent: 2026-12-03 product-defect: subagents fixture runs; fails at line 9: not drawn: "a01.txt" #1
 plugins_client: 2026-11-22 product-defect: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
 providers: 2026-12-03 product-defect: Settings → Providers stays at "Loading…": does not draw "=Add a provider" (line 8)
 qa2_bg_events: 2026-11-22 product-defect: timeline: no ask_user card (=Block, line 20)
@@ -56,9 +56,9 @@ spend_alert: 2026-11-22 real-resource: needs host state: usage
 storage_worktrees: 2026-12-03 script-timing: Settings → Storage stays at "Looking for worktrees…" for 5 s: does not draw "launch-done" (line 9)
 surfaces: 2026-12-03 product-defect: Cmd+Shift+E and the launcher's Files do not open Files: the panel draws the tabs "Views" and "Terminal" with "No active terminal" (line 11)
 tabs_follow: 2026-11-22 real-resource: center tabs: the reference runner's tabs-native command (line 9)
-tabs_order: 2026-12-03 product-defect: workers fixture runs; fails at line 9: item 2 is not right of the one before (54 <= 54)
-tabs_scroll: 2026-12-03 product-defect: a worker tab opens on a click and can be pinned, but the tab strip does not scroll with the wheel and a new tab past the right edge stays out of view; the script waits for tabs that opened on their own: does not draw "Task number 7 for the strip" #2 (line 10)
-tabs_scroll_reverse: 2026-12-03 product-defect: workers fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
+tabs_order: 2026-12-03 product-defect: subagents fixture runs; fails at line 9: item 2 is not right of the one before (54 <= 54)
+tabs_scroll: 2026-12-03 product-defect: a subagent tab opens on a click and can be pinned, but the tab strip does not scroll with the wheel and a new tab past the right edge stays out of view; the script waits for tabs that opened on their own: does not draw "Task number 7 for the strip" #2 (line 10)
+tabs_scroll_reverse: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
 terminal_select: 2026-12-04 product-defect: word and drag copy pass; wheel scrollback leaves "=200" visible (line 21)
 themes_targino_source: 2026-12-05 product-defect: expect-fill runs; fails at line 15: pixel (1640,1470) #121112, want #191319 (Appearance Interface theme menu draws around x=923..1026 y=436..685, not 820 735); right pane also has no Files view (line 24)
 tool_output: 2026-11-22 product-defect: drawn 1 times, want none (line 16)
@@ -66,20 +66,20 @@ tooltip: 2026-11-22 product-defect: sidebar: the session … menu: does not draw
 usage_gpt: 2026-11-22 real-resource: needs host state: usage
 usage_gpt_error: 2026-11-22 real-resource: needs host state: usage
 vis2_agent_signal: 2026-11-22 product-defect: does not draw "The agent was stopped by SIGKILL" (line 4)
-vis2_worker_result: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed worker" (line 22)
+vis2_subagent_result: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed subagent" (line 22)
 vis_working_holds: 2026-11-22 product-defect: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: 2026-11-22 product-defect: right pane: no Files view: does not draw "=README.md" (line 6)
 wave3_end_shortcuts: 2026-11-22 product-defect: sidebar: the session context menu: does not draw "=End session" (line 9)
 wave3_order: 2026-11-22 product-defect: the session … menu: does not draw "<Ellipsis>" (line 8)
-worker_chrome_cleanup: 2026-12-03 product-defect: workers fixture runs; fails at line 5: not drawn: "Cleanup pending" #1
-worker_detail: 2026-12-03 product-defect: the sidebar hover card of a worker has no assigned step line: does not draw "Assigned step 2: active" (line 29)
-worker_limits: 2026-12-03 product-defect: workers fixture runs; fails at line 8: not drawn: "Queued: at most 2 workers of this session run at once" #1; needs the queued and held notes of worker_tabs (HF WIP a51e341f, dropped)
-worker_link: 2026-12-03 product-defect: workers fixture runs; fails at line 15: not drawn: "=lexer" #1
-worker_missing_cards: 2026-12-03 product-defect: workers fixture runs; fails at line 53: not drawn: "8% · 76k/1M" #1; needs ctx_tokens from the host in the fixture and worker meta (HF WIP a51e341f, dropped)
-worker_reference_chips: 2026-12-03 product-defect: workers fixture runs; fails at line 10: not drawn: "typed-runtime-implementation" #1
-worker_role_metadata: 2026-12-03 product-defect: workers fixture runs; fails at line 5: not drawn: "<Square>" #1
-worker_shared_diff_source: 2026-12-03 product-defect: workers fixture runs; fails at line 4: not drawn: "Shared fixture Main" #1; the sidebar row draws "Shared fixture M…" at 1700 px: the row has the "▾ 2" fold of the host's background roster before the session opens, where the reference lists workers only under an open session (side_workers, src/gui/app_sidebar.odin:380; nw needs find_open, :740); needs a user decision on background rosters (HF3)
-worker_stats: 2026-12-03 product-defect: the sidebar hover card shows "claude-sonnet-4-6:high · reported $0.42 · 12k in / 1.1k out" with no ctx, and the status row draws "{model}" as raw text: does not draw "claude-sonnet-4-6 · reported $0.42 · ctx 8%" (line 22)
-workers_cleanup: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed worker" (line 25)
+subagent_chrome_cleanup: 2026-12-03 product-defect: subagents fixture runs; fails at line 5: not drawn: "Cleanup pending" #1
+subagent_detail: 2026-12-03 product-defect: the sidebar hover card of a subagent has no assigned step line: does not draw "Assigned step 2: active" (line 29)
+subagent_limits: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "Queued: at most 2 subagents of this session run at once" #1; needs the queued and held notes of subagent_tabs (HF WIP a51e341f, dropped)
+subagent_link: 2026-12-03 product-defect: subagents fixture runs; fails at line 15: not drawn: "=lexer" #1
+subagent_missing_cards: 2026-12-03 product-defect: subagents fixture runs; fails at line 53: not drawn: "8% · 76k/1M" #1; needs ctx_tokens from the host in the fixture and subagent meta (HF WIP a51e341f, dropped)
+subagent_reference_chips: 2026-12-03 product-defect: subagents fixture runs; fails at line 10: not drawn: "typed-runtime-implementation" #1
+subagent_role_metadata: 2026-12-03 product-defect: subagents fixture runs; fails at line 5: not drawn: "<Square>" #1
+subagent_shared_diff_source: 2026-12-03 product-defect: subagents fixture runs; fails at line 4: not drawn: "Shared fixture Main" #1; the sidebar row draws "Shared fixture M…" at 1700 px: the row has the "▾ 2" fold of the host's background roster before the session opens, where the reference lists subagents only under an open session (side_subagents, src/gui/app_sidebar.odin:380; nw needs find_open, :740); needs a user decision on background rosters (HF3)
+subagent_stats: 2026-12-03 product-defect: the sidebar hover card shows "claude-sonnet-4-6:high · reported $0.42 · 12k in / 1.1k out" with no ctx, and the status row draws "{model}" as raw text: does not draw "claude-sonnet-4-6 · reported $0.42 · ctx 8%" (line 22)
+subagents_cleanup: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed subagent" (line 25)
 wrap_lines: 2026-12-03 product-defect: a selection drag held at the right edge of a tool output does not scroll the box: the clipboard ends at the visible edge (line 57)
-ymir_worker_model: 2026-12-03 product-defect: the worker's Change model… menu lists the models but has no "provider/id" footer with Apply: does not draw "openai/gpt-5" (line 16)
+ymir_subagent_model: 2026-12-03 product-defect: the subagent's Change model… menu lists the models but has no "provider/id" footer with Apply: does not draw "openai/gpt-5" (line 16)

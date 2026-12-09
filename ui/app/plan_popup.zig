@@ -1,5 +1,5 @@
-//! Worker plan popup: page selection, layout measurement, anchoring, geometry,
-//! navigation, and rendering of a worker's own plans, assigned parent plan steps,
+//! Subagent plan popup: page selection, layout measurement, anchoring, geometry,
+//! navigation, and rendering of a subagent's own plans, assigned parent plan steps,
 //! or untracked task page.
 
 const std = @import("std");
@@ -48,7 +48,7 @@ pub const TEXT_UNAVAILABLE = "Planner tracking is unavailable.";
 pub const Error = Allocator.Error;
 pub const DrawError = ymui.context.Error || Allocator.Error;
 
-/// Snapshot of a worker's plan-related facts passed into popup measurement and draw.
+/// Snapshot of a subagent's plan-related facts passed into popup measurement and draw.
 pub const SubagentFacts = struct {
     id: []const u8 = "",
     name: []const u8 = "",
@@ -68,7 +68,7 @@ pub const SubagentFacts = struct {
     assigned_plans: []const i64 = &.{},
 };
 
-/// Pages one worker can walk, newest first; id 0 is the task page.
+/// Pages one subagent can walk, newest first; id 0 is the task page.
 pub const PlanIds = struct {
     n: u32 = 0,
     v: [PLAN_IDS_MAX + 1]i64 = @splat(0),
@@ -232,7 +232,7 @@ pub fn task_has_content(w: *const SubagentFacts) bool {
         !w.plans_ready;
 }
 
-/// True when the worker has at least one owned or assigned plan page.
+/// True when the subagent has at least one owned or assigned plan page.
 pub fn has_any_plan(w: *const SubagentFacts) bool {
     const ids = plan_popup_ids(w);
     for (ids.slice()) |id| {
@@ -241,21 +241,21 @@ pub fn has_any_plan(w: *const SubagentFacts) bool {
     return false;
 }
 
-/// True when opening the worker plan popup has a plan or task content to show.
+/// True when opening the subagent plan popup has a plan or task content to show.
 pub fn can_open(w: *const SubagentFacts) bool {
     return has_any_plan(w) or task_has_content(w);
 }
 
-/// Choose the worker's default plan or task page
+/// Choose the subagent's default plan or task page
 /// (reference: src/gui/app_plan_popup.odin:45).
-pub fn worker_plan_default(w: *const SubagentFacts) i64 {
+pub fn subagent_plan_default(w: *const SubagentFacts) i64 {
     if (w.own_plan != 0) return w.own_plan;
     if (w.plan != 0 and w.plan_step > 0) return w.plan;
     if (w.assigned_plans.len > 0) return w.assigned_plans[0];
     return 0;
 }
 
-/// List the worker's owned and assigned plan pages, newest first
+/// List the subagent's owned and assigned plan pages, newest first
 /// (reference: src/gui/app_plan_popup.odin:52).
 pub fn plan_popup_ids(w: *const SubagentFacts) PlanIds {
     var ids: PlanIds = .{};
@@ -272,7 +272,7 @@ pub fn plan_popup_ids(w: *const SubagentFacts) PlanIds {
         }
     }
     if (w.own_plan == 0) {
-        if (worker_plan_default(w) == 0) {
+        if (subagent_plan_default(w) == 0) {
             if (ids.n > 0) {
                 @memmove(ids.v[1 .. ids.n + 1], ids.v[0..ids.n]);
             }
@@ -287,7 +287,7 @@ pub fn plan_popup_ids(w: *const SubagentFacts) PlanIds {
 
 /// Validate the selected plan page or fall back to the default
 /// (reference: src/gui/app_plan_popup.odin:78).
-pub fn worker_plan_selected(w: *const SubagentFacts) i64 {
+pub fn subagent_plan_selected(w: *const SubagentFacts) i64 {
     if (w.plan_pick != 0) {
         const want = @max(w.plan_pick, 0);
         const ids = plan_popup_ids(w);
@@ -295,7 +295,7 @@ pub fn worker_plan_selected(w: *const SubagentFacts) i64 {
             if (id == want) return want;
         }
     }
-    return worker_plan_default(w);
+    return subagent_plan_default(w);
 }
 
 /// Calculate the plan step row height (reference: src/gui/app_plan_popup.odin:103).
@@ -303,7 +303,7 @@ pub fn plan_popup_pitch(line_h_ui: f32, scale: f32) f32 {
     return line_h_ui + 4 * scale;
 }
 
-/// Hash the worker facts displayed by the popup (reference: src/gui/app_plan_popup.odin:107).
+/// Hash the subagent facts displayed by the popup (reference: src/gui/app_plan_popup.odin:107).
 pub fn plan_popup_facts(maybe_w: ?*const SubagentFacts, status: []const u8) u64 {
     const w = maybe_w orelse return 0;
     var h = std.hash.Fnv1a_64.init();
@@ -325,7 +325,7 @@ pub fn plan_popup_facts(maybe_w: ?*const SubagentFacts, status: []const u8) u64 
     return h.final();
 }
 
-/// Check whether the worker owns a plan (reference: src/gui/app_plan_popup.odin:123).
+/// Check whether the subagent owns a plan (reference: src/gui/app_plan_popup.odin:123).
 pub fn plan_popup_own(w: *const SubagentFacts, id: i64) bool {
     if (id == w.own_plan) return true;
     for (w.plan_history) |hist| {
@@ -377,7 +377,7 @@ fn write_tip(w: *Writer, step: Step) Writer.Error!void {
     }
 }
 
-/// Key the popup by worker identity (reference: src/gui/app_plan_popup.odin:230).
+/// Key the popup by subagent identity (reference: src/gui/app_plan_popup.odin:230).
 pub fn plan_owner(maybe_w: ?*const SubagentFacts) Id {
     const w = maybe_w orelse return .none;
     if (w.id.len == 0) return .none;
@@ -464,7 +464,7 @@ pub const MeasureOptions = struct {
     generation: u64 = 0,
     font_gen: u64 = 0,
     line_h: LineHeights = .{},
-    worker: ?*const SubagentFacts = null,
+    subagent: ?*const SubagentFacts = null,
     loading: bool = false,
 };
 
@@ -476,7 +476,7 @@ pub fn plan_popup_measure(
     p: Plan,
     options: MeasureOptions,
 ) Error!void {
-    const w = options.worker;
+    const w = options.subagent;
     const owner = plan_owner(w);
     const status = if (w != null and p.id == 0) w.?.status else "";
     const facts = plan_popup_facts(w, status);
@@ -538,22 +538,22 @@ pub fn plan_popup_measure(
                 .{ p.id, plan_view.plan_state_text(p.state), done, shown },
             );
             if (own) c.summary = try gpa.dupe(u8, p.summary);
-        } else if (w) |worker| {
-            const title_src = if (worker.display_title.len > 0)
-                worker.display_title
-            else if (worker.name.len > 0)
-                worker.name
+        } else if (w) |subagent| {
+            const title_src = if (subagent.display_title.len > 0)
+                subagent.display_title
+            else if (subagent.name.len > 0)
+                subagent.name
             else
                 TEXT_TASK;
             c.title = try gpa.dupe(u8, title_src);
             c.meta = try gpa.dupe(u8, status);
             var sb: Writer.Allocating = .init(gpa);
             errdefer sb.deinit();
-            const desc = trim_blank(worker.display_description);
+            const desc = trim_blank(subagent.display_description);
             if (desc.len > 0) {
                 sb.writer.writeAll(desc) catch return error.OutOfMemory;
             }
-            const task = trim_blank(if (worker.brief.len > 0) worker.brief else worker.task);
+            const task = trim_blank(if (subagent.brief.len > 0) subagent.brief else subagent.task);
             if (task.len > 0) {
                 if (sb.written().len > 0) {
                     sb.writer.writeAll("\n\n") catch return error.OutOfMemory;
@@ -561,7 +561,7 @@ pub fn plan_popup_measure(
                 sb.writer.print("{s}: {s}", .{ TEXT_TASK, task }) catch
                     return error.OutOfMemory;
             }
-            const report = trim_blank(worker.result);
+            const report = trim_blank(subagent.result);
             if (report.len > 0) {
                 if (sb.written().len > 0) {
                     sb.writer.writeAll("\n\n") catch return error.OutOfMemory;
@@ -569,7 +569,7 @@ pub fn plan_popup_measure(
                 sb.writer.print("{s}: {s}", .{ TEXT_LAST_REPORT, report }) catch
                     return error.OutOfMemory;
             }
-            if (!worker.plans_ready) {
+            if (!subagent.plans_ready) {
                 if (sb.written().len > 0) {
                     sb.writer.writeAll("\n\n") catch return error.OutOfMemory;
                 }
@@ -640,7 +640,7 @@ pub fn plan_popup_close_rect(pop: Rect, scale: f32) Rect {
     };
 }
 
-/// Publish the active worker's popup anchor; returns true if a redo frame is needed
+/// Publish the active subagent's popup anchor; returns true if a redo frame is needed
 /// (reference: src/gui/app_plan_popup.odin:235).
 pub fn plan_anchor_publish(
     state: *PopupState,
@@ -680,7 +680,7 @@ pub fn plan_popup_geometry(
     line_h: LineHeights,
 ) Error!PlanFrame {
     const ids = plan_popup_ids(w);
-    const id = worker_plan_selected(w);
+    const id = subagent_plan_selected(w);
     if (id == 0 and ids.n <= 1 and !task_has_content(w)) return .{};
     const maybe_plan = plans.cached(id);
     const loading = maybe_plan == null and id != 0;
@@ -700,7 +700,7 @@ pub fn plan_popup_geometry(
         .generation = plans.generation,
         .font_gen = font_gen,
         .line_h = line_h,
-        .worker = w,
+        .subagent = w,
         .loading = loading,
     });
     const ph = if (id == 0 and ids.n <= 1) blk: {
@@ -791,9 +791,9 @@ pub fn plan_nav_button(
     return clicked and enabled;
 }
 
-/// Draw and navigate a worker's plan or task pages
+/// Draw and navigate a subagent's plan or task pages
 /// (reference: src/gui/app_plan_popup.odin:296).
-pub fn worker_plan_popup(
+pub fn subagent_plan_popup(
     gpa: Allocator,
     state: *PopupState,
     ctx: *Context,
@@ -835,7 +835,7 @@ pub fn worker_plan_popup(
     }
 
     const f = state.frame;
-    if (f.owner != plan_owner(w) or f.id != worker_plan_selected(w)) {
+    if (f.owner != plan_owner(w) or f.id != subagent_plan_selected(w)) {
         if (!state.attempted) outcome.redo_frame = true;
         return outcome;
     }
@@ -891,7 +891,7 @@ pub fn worker_plan_popup(
         .layer(.menu)
         .origin(.{ .x = pop.x, .y = pop.y })
         .card(.{
-            .tag = "worker_plan_popup",
+            .tag = "subagent_plan_popup",
             .direction = .column,
             .width = .{ .fixed = pop.width },
             .height = .{ .fixed = pop.height },
@@ -942,7 +942,7 @@ pub fn worker_plan_popup(
 
         if ((go_older or go_newer) and at != null) {
             const target = ids.v[if (go_older) at.? + 1 else at.? - 1];
-            const def = worker_plan_default(w);
+            const def = subagent_plan_default(w);
             outcome.new_pick = if (target == def)
                 0
             else if (target != 0)
@@ -963,7 +963,7 @@ pub fn worker_plan_popup(
         const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
             .gap(.sm).child(Gap.w(close_w)).child(meta_text));
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
-            .tag = "worker_plan_close",
+            .tag = "subagent_plan_close",
             .accessible_label = "Close",
         })) {
             outcome.closed = true;
@@ -984,7 +984,7 @@ pub fn worker_plan_popup(
         title_tree.close();
         try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
-            .tag = "worker_plan_close",
+            .tag = "subagent_plan_close",
             .accessible_label = "Close",
         })) {
             outcome.closed = true;
@@ -1024,7 +1024,7 @@ pub fn worker_plan_popup(
     const content_h = @max(1, c.height + summary_gaps);
     const bar_w = if (content_h > body_h) ymui.ScrollArea.bar_thickness(ctx) else 0;
     _ = try ymui.ScrollArea.begin(ctx, @src(), .{
-        .tag = "worker_plan_body",
+        .tag = "subagent_plan_body",
         .key = .{ .text = c.popup_id },
         .width = .{ .fixed = body_w },
         .height = .{ .fixed = body_h },

@@ -12,7 +12,7 @@ fn gesture(t: *Testing, from: ui.event.Point, to: ui.event.Point) !void {
 }
 
 // no reference test: git grep -n -i -E 'reorder|tab_drag|drag' a0301b53d -- 'src/gui/*test*'
-test "popup drag: the worker strip reorders on release within the pinned group" {
+test "popup drag: the subagent strip reorders on release within the pinned group" {
     const metrics_cases = [_]ui.Metrics{
         .cells(180, 40),
         .pixels(.{ .width = 1480, .height = 720 }, 1),
@@ -26,38 +26,38 @@ test "popup drag: the worker strip reorders on release within the pinned group" 
         defer t.deinit();
         try app.set_current("s_1");
         for ([_][]const u8{ "alpha", "bravo", "preview" }, 0..) |label, i| {
-            try app.workers.update(.{ .session = label, .state = "running" });
-            app.open_worker(@intCast(i));
-            if (i < 2) app.toggle_worker_tab_pin(@intCast(i));
+            try app.subagents.update(.{ .session = label, .state = "running" });
+            app.open_subagent(@intCast(i));
+            if (i < 2) app.toggle_subagent_tab_pin(@intCast(i));
         }
         // The preview stays active: leaving it would close it (user decision 2026-12-02).
         _ = try t.settle(ctx, &app);
-        const from = try Testing.center_of(ctx, "worker_tab_0");
-        const to = try Testing.center_of(ctx, "worker_tab_2");
+        const from = try Testing.center_of(ctx, "subagent_tab_0");
+        const to = try Testing.center_of(ctx, "subagent_tab_2");
         try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
         try t.push(.{ .motion = .{ .button = .left, .position = to } });
         _ = try ui.renderer.run_frame(ctx, &t, &app);
         try std.testing.expect(ctx.find_tag("tab_insertion") != null);
-        try std.testing.expectEqualStrings("alpha", app.worker_tab_id(0));
+        try std.testing.expectEqualStrings("alpha", app.subagent_tab_id(0));
         try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
         _ = try t.settle(ctx, &app);
-        try std.testing.expectEqualStrings("alpha", app.worker_tab_id(1));
-        try std.testing.expectEqualStrings("preview", app.worker_tab_id(2));
-        try std.testing.expectEqual(2, app.active_worker_tab().?);
+        try std.testing.expectEqualStrings("alpha", app.subagent_tab_id(1));
+        try std.testing.expectEqualStrings("preview", app.subagent_tab_id(2));
+        try std.testing.expectEqual(2, app.active_subagent_tab().?);
         // A complete reverse drag in one event batch uses the same release slot.
-        const last = try Testing.center_of(ctx, "worker_tab_1");
-        const first = ctx.box_of(ctx.find_tag("worker_tab_0").?).?;
+        const last = try Testing.center_of(ctx, "subagent_tab_1");
+        const first = ctx.box_of(ctx.find_tag("subagent_tab_0").?).?;
         try gesture(&t, last, .{ .x = first.x, .y = first.center().y });
         _ = try t.settle(ctx, &app);
-        try std.testing.expectEqualStrings("alpha", app.worker_tab_id(0));
-        try std.testing.expectEqualStrings("bravo", app.worker_tab_id(1));
-        try std.testing.expectEqual(2, app.active_worker_tab().?);
+        try std.testing.expectEqualStrings("alpha", app.subagent_tab_id(0));
+        try std.testing.expectEqualStrings("bravo", app.subagent_tab_id(1));
+        try std.testing.expectEqual(2, app.active_subagent_tab().?);
     }
 }
 
 // no reference test: the user asked on 2026-12-02 that leaving an unpinned tab closes it, so
-//   this setup has no preview tab; the active tab follows its worker through the drag.
-test "popup drag: the active pinned tab keeps its worker when a drag moves it" {
+//   this setup has no preview tab; the active tab follows its subagent through the drag.
+test "popup drag: the active pinned tab keeps its subagent when a drag moves it" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ui.Context.create(gpa, .{});
@@ -66,19 +66,19 @@ test "popup drag: the active pinned tab keeps its worker when a drag moves it" {
     defer t.deinit();
     try app.set_current("s_1");
     for ([_][]const u8{ "alpha", "bravo", "charlie" }, 0..) |label, i| {
-        try app.workers.update(.{ .session = label, .state = "running" });
-        app.open_worker(@intCast(i));
-        app.toggle_worker_tab_pin(@intCast(i));
+        try app.subagents.update(.{ .session = label, .state = "running" });
+        app.open_subagent(@intCast(i));
+        app.toggle_subagent_tab_pin(@intCast(i));
     }
-    app.activate_worker_tab(1);
+    app.activate_subagent_tab(1);
     _ = try t.settle(ctx, &app);
-    try std.testing.expectEqual(1, app.active_worker_tab().?);
-    const from = try Testing.center_of(ctx, "worker_tab_0");
-    const to = try Testing.center_of(ctx, "worker_tab_2");
+    try std.testing.expectEqual(1, app.active_subagent_tab().?);
+    const from = try Testing.center_of(ctx, "subagent_tab_0");
+    const to = try Testing.center_of(ctx, "subagent_tab_2");
     try gesture(&t, from, to);
     _ = try t.settle(ctx, &app);
-    try std.testing.expectEqualStrings("bravo", app.worker_tab_id(0));
-    try std.testing.expectEqual(0, app.active_worker_tab().?);
+    try std.testing.expectEqualStrings("bravo", app.subagent_tab_id(0));
+    try std.testing.expectEqual(0, app.active_subagent_tab().?);
 }
 
 // no reference test: the Odin app caps the panel at DIFF_MAX 800 (src/gui/app_layout.odin:23);

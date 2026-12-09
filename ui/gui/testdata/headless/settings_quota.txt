@@ -1,4 +1,4 @@
-# Settings → Workers: the weekly quota confirm line (src/agent_core/quota.odin; state.Settings.worker_quota_confirm,
+# Settings → Subagents: the weekly quota confirm line (src/agent_core/quota.odin; state.Settings.subagent_quota_confirm,
 # published in the settings snapshot) is a list of % values, 80 the default, "off" = 0.
 size 1400 1400
 wait "Main"

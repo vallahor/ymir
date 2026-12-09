@@ -813,7 +813,7 @@ test "tool row: an edit shows its patch counts at the right" {
 }
 
 /// Turn `t1` with status `turn` ("completed", "running"; null: the snapshot names no turn, as
-/// the read of a worker run's folder) that edits each of `paths`.
+/// the read of a subagent run's folder) that edits each of `paths`.
 fn turn_frame(paths: []const []const u8, turn: ?[]const u8) !MarkdownFrame {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
     errdefer f.deinit();
@@ -956,21 +956,21 @@ test "turn card: a running turn shows no card" {
     try testing.expect(std.mem.find(u8, recorded, "changed file") == null);
 }
 
-// no reference test: the user's capture of 2026-12-04 shows the card under a worker turn that
-// still runs. A worker run read from its run folder names no turn: the tab's `live` holds it.
-test "turn card: a running worker run that names no turn shows no card until it ends" {
+// no reference test: the user's capture of 2026-12-04 shows the card under a subagent turn that
+// still runs. A subagent run read from its run folder names no turn: the tab's `live` holds it.
+test "turn card: a running subagent run that names no turn shows no card until it ends" {
     var f = try turn_frame(&.{"a.zig"}, null);
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     f.live = true;
     try testing.expect(std.mem.find(u8, try f.record(), "changed file") == null);
-    // The worker ended: its turn ended, the card shows.
+    // The subagent ended: its turn ended, the card shows.
     f.live = false;
     try testing.expect(std.mem.find(u8, try f.record(), "\"1 changed file\"") != null);
 }
 
 // no reference test: the user's capture of 2026-12-04 shows the card on Main under a turn that
-// still runs, above the row of a worker's result that names no turn.
+// still runs, above the row of a subagent's result that names no turn.
 test "turn card: a row with no turn inside a running turn shows no card until the turn ends" {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
     defer f.deinit();
@@ -982,7 +982,7 @@ test "turn card: a row with no turn inside a running turn shows no card until th
         "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.zig\"}," ++
         "\"result\":{\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}}}," ++
         "{\"id\":\"n\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Worker w finished.\",\"x-ymir/notice\":true}}]}");
+        "\"data\":{\"text\":\"Subagent w finished.\",\"x-ymir/notice\":true}}]}");
     f.lines = 40;
     try testing.expect(std.mem.find(u8, try f.record(), "changed file") == null);
     const arena = f.arena.allocator();
@@ -1314,10 +1314,10 @@ test "timeline notice: each message kind has its icon" {
         .{ .text = "Your turn: a is yours now. Release it (claim release).", .icon = "icon=lock" },
         .{ .text = "[ymir wake] the time came", .icon = "icon=alarm_clock" },
         .{
-            .text = "[ymir_worker completed] **w** (runId `yw_1`)\\nok",
+            .text = "[ymir_subagent completed] **w** (runId `yw_1`)\\nok",
             .icon = "icon=circle_check",
         },
-        .{ .text = "[ymir_worker FAILED] **w** (runId `yw_2`)\\nx", .icon = "icon=circle_x" },
+        .{ .text = "[ymir_subagent FAILED] **w** (runId `yw_2`)\\nx", .icon = "icon=circle_x" },
     };
     inline for (cases) |case| {
         var f = try notice_frame(case.text);
@@ -1353,7 +1353,7 @@ fn notice_texts(result: *const ymui.Frame, out: []ymui.metrics.Rect) ![]ymui.met
     return out[0..count];
 }
 
-const WORKER_REPORT = "[ymir_worker completed] **w** (runId `yw_1`, agent worker)\\n" ++
+const SUBAGENT_REPORT = "[ymir_subagent completed] **w** (runId `yw_1`, agent subagent)\\n" ++
     "**What I found**\\n" ++
     "- word word word word word word word word word word word word word word word word " ++
     "word word word word word word word word word word word word word word word word\\n" ++
@@ -1364,7 +1364,7 @@ const WORKER_REPORT = "[ymir_worker completed] **w** (runId `yw_1`, agent worker
 // body line and "Show more" take one lh)
 test "timeline notice: each notice line is one Small line high" {
     var f = try notice_frame_at(
-        "[ymir_worker completed] **w** (runId `yw_1`)\\nl1\\nl2\\nl3\\nl4",
+        "[ymir_subagent completed] **w** (runId `yw_1`)\\nl1\\nl2\\nl3\\nl4",
         640,
     );
     defer f.deinit();
@@ -1382,7 +1382,7 @@ test "timeline notice: each notice line is one Small line high" {
 // reference: src/gui/app_notices.odin:62 and 67 (the header and the body take
 // tw - (x - left); the body wraps at that width)
 test "timeline notice: the body wraps at the drawn column and no line passes it" {
-    var f = try notice_frame_at(WORKER_REPORT, 420);
+    var f = try notice_frame_at(SUBAGENT_REPORT, 420);
     defer f.deinit();
     _ = try f.record();
     const result = try f.frame();
@@ -1403,8 +1403,8 @@ test "timeline notice: the body wraps at the drawn column and no line passes it"
 }
 
 // reference: src/gui/app_notices.odin:67-75 (the wrapped lines: 3 shown, then "Show more")
-test "timeline notice: a wrapped worker report shows 3 lines then Show more" {
-    var f = try notice_frame_at(WORKER_REPORT, 420);
+test "timeline notice: a wrapped subagent report shows 3 lines then Show more" {
+    var f = try notice_frame_at(SUBAGENT_REPORT, 420);
     defer f.deinit();
     _ = try f.record();
     const result = try f.frame();
@@ -1420,7 +1420,7 @@ test "timeline notice: a wrapped worker report shows 3 lines then Show more" {
 // drawn with label_ellipsis in tw - (x - left))
 test "timeline notice: the header ends with its time and ellipsizes in the column" {
     {
-        var f = try notice_frame_at("[ymir_worker completed] **w** (runId `yw_1`)\\nok", 640);
+        var f = try notice_frame_at("[ymir_subagent completed] **w** (runId `yw_1`)\\nok", 640);
         defer f.deinit();
         // 14:03:22Z at UTC-3 is 11:03 local.
         f.tz_offset_s = -3 * 3600;
@@ -1428,7 +1428,7 @@ test "timeline notice: the header ends with its time and ellipsizes in the colum
         const result = try f.frame();
         _ = try label_box(&result, "w · Subagent ended · 11:03");
     }
-    var f = try notice_frame_at("[ymir_worker completed] **a-very-long-worker-name-" ++
+    var f = try notice_frame_at("[ymir_subagent completed] **a-very-long-subagent-name-" ++
         "that-does-not-fit-in-the-narrow-column-of-the-chat** (runId `yw_1`)\\nok", 420);
     defer f.deinit();
     _ = try f.record();
@@ -4905,7 +4905,7 @@ test "timeline view: nothing in a narrowed pane draws past its clip" {
 
 // no reference test: the table wrap is a user request (2026-12-04): cells wrap at word breaks
 // inside their columns, rows grow to the tallest cell, nothing scrolls sideways or clips.
-const TABLE_WORKERS = "| Worker | Estado | Progresso |\n" ++
+const TABLE_SUBAGENTS = "| Subagent | Estado | Progresso |\n" ++
     "|---|---|---|\n" ++
     "| HS1 | rodando | Leu `ui/app/timeline_view.zig` e mediu as colunas; " ++
     "nada desde a última mensagem |\n" ++
@@ -4918,7 +4918,7 @@ const TABLE_WORKERS = "| Worker | Estado | Progresso |\n" ++
     "\nafter";
 
 fn table_frame(width: f32) !MarkdownFrame {
-    var f = try MarkdownFrame.init(TABLE_WORKERS);
+    var f = try MarkdownFrame.init(TABLE_SUBAGENTS);
     errdefer f.deinit();
     f.renderer.frame_metrics.size.width = width;
     f.renderer.frame_metrics.size.height = 1200;
@@ -4966,7 +4966,8 @@ test "markdown table: a table wider than the chat wraps each cell inside its col
 }
 
 test "markdown table: a table that fits keeps one line per row" {
-    var f = try MarkdownFrame.init("| Worker | Estado |\n|---|---|\n| HS1 | rodando `a.zig` |\n" ++
+    var f = try MarkdownFrame.init("| Subagent | Estado |\n|---|---|\n" ++
+        "| HS1 | rodando `a.zig` |\n" ++
         "| W3 | parado |\n\nafter");
     defer f.deinit();
     const result = try f.frame();

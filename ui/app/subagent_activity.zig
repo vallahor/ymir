@@ -1,12 +1,12 @@
-//! Worker activity, lifecycle status text, role metadata, stats formatting, context-window
-//! lookup, and symmetric worker footer layout.
+//! Subagent activity, lifecycle status text, role metadata, stats formatting, context-window
+//! lookup, and symmetric subagent footer layout.
 const std = @import("std");
 const ymui = @import("ymui");
 const elements = ymui.elements;
 const div = elements.div;
 const kit = ymui.components;
 const client = @import("ymir_client");
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const status_file = @import("status.zig");
 const DrawError = @import("usage_view.zig").Error;
 
@@ -17,14 +17,13 @@ const Rect = ymui.metrics.Rect;
 const TextRole = ymui.metrics.TextRole;
 const wire = client.wire;
 
-/// Closed set of worker run kinds (Ymir managed worker, starter delegate, or provider subagent).
+/// Closed set of subagent run kinds (Ymir subagent, starter delegate, or provider subagent).
 pub const SubagentKind = enum(u8) { ymir, delegate, subagent };
 
-/// Closed set of accepted worker roles reported on the wire.
+/// Closed set of accepted subagent roles reported on the wire.
 pub const SubagentRole = enum(u8) {
     unknown,
-    worker,
-    supervisor,
+    subagent,
     orchestrator,
     workflow,
     reviewer,
@@ -34,9 +33,7 @@ pub const SubagentRole = enum(u8) {
     pub fn parse(raw: []const u8) SubagentRole {
         if (raw.len == 0) return .unknown;
         const map = std.StaticStringMap(SubagentRole).initComptime(.{
-            .{ "subagent", .worker },
-            .{ "worker", .worker },
-            .{ "supervisor", .orchestrator },
+            .{ "subagent", .subagent },
             .{ "orchestrator", .orchestrator },
             .{ "workflow", .workflow },
             .{ "reviewer", .reviewer },
@@ -49,8 +46,8 @@ pub const SubagentRole = enum(u8) {
     pub fn tag(role: SubagentRole) []const u8 {
         return switch (role) {
             .unknown => "",
-            .worker => "subagent",
-            .supervisor, .orchestrator => "orchestrator",
+            .subagent => "subagent",
+            .orchestrator => "orchestrator",
             .workflow => "workflow",
             .reviewer => "reviewer",
             .specialist => "specialist",
@@ -59,7 +56,7 @@ pub const SubagentRole = enum(u8) {
     }
 };
 
-/// Closed set of worker specialties carried with role metadata.
+/// Closed set of subagent specialties carried with role metadata.
 pub const SubagentSpecialty = enum(u8) {
     unknown,
     scout,
@@ -90,7 +87,7 @@ pub const SubagentSpecialty = enum(u8) {
     }
 };
 
-/// Closed set of observed live worker activities.
+/// Closed set of observed live subagent activities.
 pub const Activity = enum(u8) {
     unknown,
     requesting,
@@ -118,7 +115,7 @@ pub const Activity = enum(u8) {
     }
 };
 
-/// Closed set of worker attention/status reasons named after the worker state.
+/// Closed set of subagent attention/status reasons named after the subagent state.
 pub const Reason = enum(u8) {
     none,
     no_report,
@@ -126,7 +123,7 @@ pub const Reason = enum(u8) {
     waiting_lock,
     waiting_message,
     waiting_reply,
-    waiting_worker,
+    waiting_subagent,
     waiting_children,
     waiting_timer,
     retrying_provider,
@@ -145,7 +142,7 @@ pub const Reason = enum(u8) {
             .{ "waiting_lock", .waiting_lock },
             .{ "waiting_message", .waiting_message },
             .{ "waiting_reply", .waiting_reply },
-            .{ "waiting_worker", .waiting_worker },
+            .{ "waiting_subagent", .waiting_subagent },
             .{ "waiting_children", .waiting_children },
             .{ "waiting_timer", .waiting_timer },
             .{ "retrying_provider", .retrying_provider },
@@ -181,13 +178,13 @@ pub const CleanupPhase = enum(u8) {
     }
 };
 
-/// Closed set of what holds a worker (the wire's `held_by`, server/src/subagent/info.zig:40).
+/// Closed set of what holds a subagent (the wire's `held_by`, server/src/subagent/info.zig:40).
 pub const HeldBy = enum(u8) {
     none,
     global,
     session,
     tree,
-    supervisor,
+    orchestrator,
     limit,
     user,
     lock,
@@ -198,7 +195,7 @@ pub const HeldBy = enum(u8) {
     }
 };
 
-/// Closed set of cost accounting confidence states for worker stats.
+/// Closed set of cost accounting confidence states for subagent stats.
 pub const CostKind = enum(u8) { unknown, reported, estimated };
 
 /// Closed set of reasons a finished subagent stays in the sidebar tree for live dependents.
@@ -222,10 +219,10 @@ pub const DependentWait = enum(u8) {
     }
 };
 
-/// Read-only view of worker metrics and lifecycle facts for status, activity, detail, and cards.
+/// Read-only view of subagent metrics and lifecycle facts for status, activity, detail, and cards.
 pub const Snapshot = struct {
     kind: SubagentKind = .ymir,
-    state: worker_tabs.State = .running,
+    state: subagent_tabs.State = .running,
     role: SubagentRole = .unknown,
     specialty: SubagentSpecialty = .unknown,
     agent: []const u8 = "",
@@ -281,8 +278,8 @@ pub const TOKEN_BYTES_MAX = 32;
 pub const TIP_BYTES_MAX = 512;
 pub const MODEL_LABEL_BYTES_MAX = 192;
 
-/// Name the reason a worker needs attention, or "" for none.
-pub fn worker_reason_text(reason: Reason) []const u8 {
+/// Name the reason a subagent needs attention, or "" for none.
+pub fn subagent_reason_text(reason: Reason) []const u8 {
     return switch (reason) {
         .none => "",
         .no_report => "No report",
@@ -290,7 +287,7 @@ pub fn worker_reason_text(reason: Reason) []const u8 {
         .waiting_lock => "Waiting for a lock",
         .waiting_message => "Waiting on a message",
         .waiting_reply => "Waiting on a reply",
-        .waiting_worker => "Waiting on a subagent",
+        .waiting_subagent => "Waiting on a subagent",
         .waiting_children => "Waiting on children",
         .waiting_timer => "Waiting on a timer",
         .retrying_provider => "Retrying",
@@ -303,8 +300,8 @@ pub fn worker_reason_text(reason: Reason) []const u8 {
     };
 }
 
-/// Name worker lifecycle and cleanup state.
-pub fn worker_state_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+/// Name subagent lifecycle and cleanup state.
+pub fn subagent_state_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
     const base = snapshot.state.caption();
     const dep_wait = if (!snapshot.state.is_live()) snapshot.dependent_wait else .none;
     if (snapshot.cleanup_active()) {
@@ -347,11 +344,11 @@ pub fn worker_state_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []co
     return base;
 }
 
-/// Show a worker state and its attention reason when not in active/waiting cleanup.
-pub fn worker_status_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+/// Show a subagent state and its attention reason when not in active/waiting cleanup.
+pub fn subagent_status_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
     var base_buf: [STATUS_BYTES_MAX]u8 = undefined;
-    const base = worker_state_text(snapshot, &base_buf);
-    const note = worker_reason_text(snapshot.reason);
+    const base = subagent_state_text(snapshot, &base_buf);
+    const note = subagent_reason_text(snapshot.reason);
     if (note.len > 0 and !snapshot.cleanup_active() and !snapshot.cleanup_waiting()) {
         if (snapshot.is_sleeping() and std.mem.startsWith(u8, note, "Waiting ")) {
             @memcpy(buffer[0..note.len], note);
@@ -365,16 +362,16 @@ pub fn worker_status_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []c
 
 /// Report current activity with lifecycle overrides
 /// (running phase, cleanup, pause, wait, terminal).
-pub fn worker_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+pub fn subagent_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
     if (snapshot.needs_you or snapshot.is_failed() or snapshot.state == .cancelled) {
-        return worker_status_text(snapshot, buffer);
+        return subagent_status_text(snapshot, buffer);
     }
     if (snapshot.is_cleaning()) {
         return if (snapshot.cleanup_active()) "Cleaning up" else "Cleanup pending";
     }
     if (snapshot.paused) return "Paused (app quit)";
     if (snapshot.is_queued() or snapshot.is_sleeping()) return "Waiting";
-    if (snapshot.state != .running) return worker_status_text(snapshot, buffer);
+    if (snapshot.state != .running) return subagent_status_text(snapshot, buffer);
     return switch (snapshot.activity) {
         .requesting => "Requesting",
         .thinking => "Thinking",
@@ -408,15 +405,15 @@ pub const WorkflowFacts = struct {
     reason: []const u8 = "",
 };
 
-/// What a worker does now: the facts of its "now" line and its detail line.
+/// What a subagent does now: the facts of its "now" line and its detail line.
 pub const NowFacts = struct {
     snapshot: Snapshot,
     /// The call of the running tool; "": none.
     tool_call: []const u8 = "",
     tool_elapsed_s: u64 = 0,
-    /// What holds a queued or waiting worker; "": nothing named.
+    /// What holds a queued or waiting subagent; "": nothing named.
     held: []const u8 = "",
-    /// Why a worker reported blocked; "": none.
+    /// Why a subagent reported blocked; "": none.
     blocked_reason: []const u8 = "",
     step: u32 = 0,
     step_title: []const u8 = "",
@@ -425,14 +422,14 @@ pub const NowFacts = struct {
 
 pub const NOW_BYTES_MAX = 320;
 
-/// The "now" line (activity or state, with what holds or blocks the worker) and the detail
+/// The "now" line (activity or state, with what holds or blocks the subagent) and the detail
 /// line (the plan step and the workflow progress).
 pub const Now = struct {
     line: []const u8 = "",
     detail: []const u8 = "",
-    /// The line names a running tool or what holds/blocks the worker, not only its state.
+    /// The line names a running tool or what holds/blocks the subagent, not only its state.
     live: bool = false,
-    /// True when the worker's last workflow step is in `failed` state.
+    /// True when the subagent's last workflow step is in `failed` state.
     workflow_failed: bool = false,
 };
 
@@ -464,22 +461,22 @@ pub fn workflow_line(wf: WorkflowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
     return w.buffered();
 }
 
-/// Formats the "now" and detail lines of a worker.
-pub fn worker_now(facts: NowFacts, buffers: *NowBuffers) Now {
+/// Formats the "now" and detail lines of a subagent.
+pub fn subagent_now(facts: NowFacts, buffers: *NowBuffers) Now {
     var now: Now = .{
         .detail = now_detail(facts, &buffers.detail),
         .workflow_failed = if (facts.workflow) |wf| wf.state == .failed else false,
     };
     const snapshot = facts.snapshot;
     if (snapshot.needs_you or snapshot.is_cleaning() or snapshot.paused) {
-        now.line = worker_status_text(snapshot, &buffers.status);
+        now.line = subagent_status_text(snapshot, &buffers.status);
     } else if (snapshot.reason == .reported_blocked and facts.blocked_reason.len > 0) {
         now.live = true;
         now.line = std.mem.print(&buffers.line, "Blocked · {s}", .{
             facts.blocked_reason,
         }) catch "Reported blocked";
     } else if (snapshot.reason != .none) {
-        now.line = worker_status_text(snapshot, &buffers.status);
+        now.line = subagent_status_text(snapshot, &buffers.status);
     } else if (facts.tool_call.len > 0) {
         const call = call_text(facts.tool_call, &buffers.call);
         now.live = true;
@@ -491,7 +488,7 @@ pub fn worker_now(facts: NowFacts, buffers: *NowBuffers) Now {
         now.live = true;
         now.line = std.mem.print(&buffers.line, "{s} · {s}", .{ base, facts.held }) catch base;
     } else {
-        now.line = worker_activity_text(snapshot, &buffers.status);
+        now.line = subagent_activity_text(snapshot, &buffers.status);
     }
     return now;
 }
@@ -592,8 +589,8 @@ fn now_detail(facts: NowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
     return w.buffered();
 }
 
-/// Show model work only for a running eligible Ymir worker. Terminal and unknown phases clear it.
-pub fn worker_footer_activity(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+/// Show model work only for a running eligible Ymir subagent. Terminal and unknown phases clear it.
+pub fn subagent_footer_activity(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
     if (snapshot.kind != .ymir or snapshot.state != .running or snapshot.is_sleeping() or
         snapshot.is_queued() or snapshot.needs_you or snapshot.is_cleaning() or snapshot.paused)
     {
@@ -602,7 +599,7 @@ pub fn worker_footer_activity(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8)
     return switch (snapshot.activity) {
         .thinking => "Thinking",
         .writing, .tool => "Working",
-        .requesting, .waiting, .approval, .retry => worker_activity_text(snapshot, buffer),
+        .requesting, .waiting, .approval, .retry => subagent_activity_text(snapshot, buffer),
         .unknown => "",
     };
 }
@@ -614,7 +611,7 @@ pub const FooterSlots = struct {
     model: Rect,
 };
 
-pub fn worker_footer_slots(row: Rect, activity_width: f32, scale: f32) FooterSlots {
+pub fn subagent_footer_slots(row: Rect, activity_width: f32, scale: f32) FooterSlots {
     var activity = row;
     activity.width = @min(@max(0, activity_width), row.width * 0.4);
     activity.x = row.x + (row.width - activity.width) / 2;
@@ -627,11 +624,11 @@ pub fn worker_footer_slots(row: Rect, activity_width: f32, scale: f32) FooterSlo
     return .{ .usage = usage, .activity = activity, .model = model };
 }
 
-/// Logical px between the worker status row's ink and the edge below it, and between its ink
+/// Logical px between the subagent status row's ink and the edge below it, and between its ink
 /// and the end of the timeline above it (src/gui/app_statusrow.odin:141).
 pub const WSTATUS_GAP_PX = 10;
 
-/// The worker status row's vertical band: the space above its line, the line, the space below.
+/// The subagent status row's vertical band: the space above its line, the line, the space below.
 pub const StatusBand = struct {
     above: f32 = 0,
     line: f32 = 0,
@@ -644,7 +641,7 @@ pub const StatusBand = struct {
 
 /// One gap from the edge below to the row's ink, and one from its ink up to the timeline; a
 /// renderer with no ink band uses the line box (src/gui/app_statusrow.odin:95-99, 128).
-pub fn worker_status_band(ctx: *const Context, width: f32) StatusBand {
+pub fn subagent_status_band(ctx: *const Context, width: f32) StatusBand {
     const line = ctx.metrics.line;
     const gap = WSTATUS_GAP_PX * line / 20;
     const ink = ctx.cap_ink(.small, .{ .width = width, .height = line }) orelse
@@ -656,54 +653,62 @@ pub fn worker_status_band(ctx: *const Context, width: f32) StatusBand {
     };
 }
 
-/// The worker view's status row, read-only, where a session's composer sits: the usage
+/// The subagent view's status row, read-only, where a session's composer sits: the usage
 /// ({ctx} {tokens} {cost}) on the left with its hover, the live activity centered, the model
 /// and thinking level on the right, its ellipsis anchored right, with its hover
 /// (src/gui/app_statusrow.odin:86-129).
-pub fn draw_worker_status_row(
+pub fn draw_subagent_status_row(
     ctx: *Context,
     snapshot: Snapshot,
     width: f32,
 ) DrawError!void {
     const line = ctx.metrics.line;
     var activity_buf: [STATUS_BYTES_MAX]u8 = undefined;
-    const activity = worker_footer_activity(snapshot, &activity_buf);
+    const activity = subagent_footer_activity(snapshot, &activity_buf);
     const activity_width = if (activity.len > 0) ctx.text_size(.small, activity).width else 0;
-    const slots = worker_footer_slots(
+    const slots = subagent_footer_slots(
         .{ .width = width, .height = line },
         activity_width,
         line / 20,
     );
-    const status = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("worker_status")
-        .w(.{ .fixed = width }).h(.{ .fixed = line }).items_center());
+    const status = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().at(@src()).tag("subagent_status")
+            .w(.{ .fixed = width }).h(.{ .fixed = line }).items_center(),
+    );
     defer status.end(ctx);
     const usage_id = try ctx.make_id(@src(), .none);
     const usage = try elements.open(ctx).begin_and_close(ctx, div().with_id(usage_id)
-        .tag("worker_status_usage").w(.{ .fixed = slots.usage.width }).h(.{ .fixed = line })
+        .tag("subagent_status_usage").w(.{ .fixed = slots.usage.width }).h(.{ .fixed = line })
         .gap(.sm).items_center().overflow_x_hidden());
-    try draw_worker_usage(ctx, snapshot);
+    try draw_subagent_usage(ctx, snapshot);
     usage.end(ctx);
     if (slots.usage.width > 0) {
         var tip_buf: [TIP_BYTES_MAX]u8 = undefined;
         try ymui.Tooltip.new(usage_id)
-            .text(worker_status_tip(snapshot, &tip_buf))
+            .text(subagent_status_tip(snapshot, &tip_buf))
             .side(.above)
             .show(ctx);
     }
     try kit.Gap.put_w(ctx, @src(), slots.activity.x - slots.usage.width);
-    const status_activity = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .tag("worker_status_activity").w(.{ .fixed = slots.activity.width }).h(.{ .fixed = line }));
+    const status_activity = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().at(@src())
+            .tag("subagent_status_activity")
+            .w(.{ .fixed = slots.activity.width })
+            .h(.{ .fixed = line }),
+    );
     const activity_slot: Rect = .{ .width = slots.activity.width, .height = line };
-    try worker_center_label(ctx, activity_slot, activity, .small, .muted);
+    try subagent_center_label(ctx, activity_slot, activity, .small, .muted);
     status_activity.end(ctx);
     try kit.Gap.put_w(ctx, @src(), slots.model.x - slots.activity.x - slots.activity.width);
     var label_buf: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
-    const label = worker_model_label(snapshot, &label_buf);
+    const label = subagent_model_label(snapshot, &label_buf);
     var fit_buf: [MODEL_LABEL_BYTES_MAX + 8]u8 = undefined;
-    const fitted = worker_chrome_fit(ctx, label, .small, slots.model.width, &fit_buf);
+    const fitted = subagent_chrome_fit(ctx, label, .small, slots.model.width, &fit_buf);
     const model_id = try ctx.make_id(@src(), .none);
     const model = try elements.open(ctx).begin_and_close(ctx, div().with_id(model_id)
-        .tag("worker_status_model").w(.{ .fixed = slots.model.width }).h(.{ .fixed = line })
+        .tag("subagent_status_model").w(.{ .fixed = slots.model.width }).h(.{ .fixed = line })
         .justify_end().items_center().overflow_x_hidden());
     if (fitted.len > 0) {
         _ = try ymui.label(ctx, @src(), fitted, .{
@@ -719,9 +724,9 @@ pub fn draw_worker_status_row(
         .show(ctx);
 }
 
-/// The usage fields of a worker: the context ring and "42% · 84k/200k" when both counts are
+/// The usage fields of a subagent: the context ring and "42% · 84k/200k" when both counts are
 /// known, "↑12k" "↓1.1k", then the known cost (src/gui/app_statusrow.odin:178-198).
-fn draw_worker_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
+fn draw_subagent_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
     const small: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
     if (snapshot.ctx_window > 0 and snapshot.ctx_tokens > 0) {
         const tokens: f64 = @floatFromInt(snapshot.ctx_tokens);
@@ -755,7 +760,7 @@ fn draw_worker_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
 }
 
 /// Fit text inside a bounded width using the shared sidebar ellipsizer.
-pub fn worker_chrome_fit(
+pub fn subagent_chrome_fit(
     ctx: *const Context,
     text: []const u8,
     role: TextRole,
@@ -766,8 +771,8 @@ pub fn worker_chrome_fit(
     return @import("sidebar.zig").fit_text(ctx, role, text, width, buffer);
 }
 
-/// Draw centered fitted worker text in `slot` and attach an above tooltip when truncated.
-pub fn worker_center_label(
+/// Draw centered fitted subagent text in `slot` and attach an above tooltip when truncated.
+pub fn subagent_center_label(
     ctx: *Context,
     slot: Rect,
     text: []const u8,
@@ -776,7 +781,7 @@ pub fn worker_center_label(
 ) ymui.context.Error!void {
     if (slot.width <= 0 or text.len == 0) return;
     var buf: [256]u8 = undefined;
-    const fitted = worker_chrome_fit(ctx, text, role, slot.width, &buf);
+    const fitted = subagent_chrome_fit(ctx, text, role, slot.width, &buf);
     const id = try ctx.make_id(@src(), .none);
     const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
         .w(.{ .fixed = slot.width }).h(if (slot.height > 0) .{ .fixed = slot.height } else .fit)
@@ -792,8 +797,8 @@ pub fn worker_center_label(
     }
 }
 
-/// Maximum byte length of a derived worker display title, matching DISPLAY_TITLE_MAX_BYTES
-/// (src/worker_data/display.odin:8).
+/// Maximum byte length of a derived subagent display title, matching DISPLAY_TITLE_MAX_BYTES
+/// (src/subagent_data/display.odin:8).
 pub const DISPLAY_TITLE_BYTES_MAX: usize = 96;
 /// Caller buffer size for `derived_display_title`: `DISPLAY_TITLE_BYTES_MAX` plus `"…"`.
 pub const DISPLAY_TITLE_BUF_MAX: usize = DISPLAY_TITLE_BYTES_MAX + "…".len;
@@ -810,11 +815,11 @@ pub const DisplayTitleInput = struct {
     specialty: SubagentSpecialty = .unknown,
     /// Validated explicit `display_title` from session metadata; when non-empty it wins.
     display_title: []const u8 = "",
-    /// Raw worker `name` from the wire (never the run id).
+    /// Raw subagent `name` from the wire (never the run id).
     name: []const u8 = "",
     /// Fallback plan step label (e.g. `"P7 step 2"`).
     plan_label: []const u8 = "",
-    /// For a reviewer targeting another run (`of` or worker parent): that target's title/name.
+    /// For a reviewer targeting another run (`of` or subagent parent): that target's title/name.
     target_title: []const u8 = "",
 };
 
@@ -849,11 +854,11 @@ pub fn derived_display_title(
 
     return switch (input.role) {
         .oracle => "Oracle",
-        .supervisor, .orchestrator => "Orchestrator",
+        .orchestrator => "Orchestrator",
         .workflow => "Workflow",
         .reviewer => "Reviewer",
         .specialist => "Specialist",
-        .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed subagent",
+        .subagent, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed subagent",
     };
 }
 
@@ -1056,21 +1061,21 @@ fn clip_utf8_ellipsis(text: []const u8, limit: usize, out: []u8) []const u8 {
     return out[0 .. trimmed.len + ell.len];
 }
 
-/// The icon of a worker's role, in its sidebar row, its card and its tab (lesson 326):
+/// The icon of a subagent's role, in its sidebar row, its card and its tab (lesson 326):
 /// orchestrator `diamond`, workflow `layers_2`, subagent `square`, reviewer `circle`, oracle
 /// `triangle`. The shape names the role; the status changes only its color.
-pub fn worker_role_icon(role: SubagentRole, specialty: SubagentSpecialty) Icon {
+pub fn subagent_role_icon(role: SubagentRole, specialty: SubagentSpecialty) Icon {
     return switch (role) {
-        .supervisor, .orchestrator => .diamond,
+        .orchestrator => .diamond,
         .workflow => .layers_2,
         .reviewer => .circle,
         .oracle => .triangle,
-        .worker, .specialist, .unknown => if (specialty == .review) .circle else .square,
+        .subagent, .specialist, .unknown => if (specialty == .review) .circle else .square,
     };
 }
 
-/// Build the worker role / specialty metadata label shown on hover cards and tabs.
-pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8) []const u8 {
+/// Build the subagent role / specialty metadata label shown on hover cards and tabs.
+pub fn subagent_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8) []const u8 {
     const is_review = snapshot.specialty == .review or
         (snapshot.role == .unknown and SubagentSpecialty.parse(snapshot.agent) == .review);
     const effective_role = if (snapshot.role != .unknown)
@@ -1079,12 +1084,12 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
         SubagentRole.parse(snapshot.agent);
 
     const role_label: []const u8 = switch (effective_role) {
-        .supervisor, .orchestrator => "Orchestrator",
+        .orchestrator => "Orchestrator",
         .workflow => "Workflow",
         .reviewer => "Reviewer",
         .specialist => "Specialist",
         .oracle => "Oracle",
-        .worker => if (is_review) "Reviewer" else "Subagent",
+        .subagent => if (is_review) "Reviewer" else "Subagent",
         .unknown => if (is_review)
             "Reviewer"
         else if (snapshot.agent.len > 0)
@@ -1095,7 +1100,7 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
 
     const specialty_tag: []const u8 = switch (snapshot.specialty) {
         .unknown => "",
-        .review => if (effective_role == .worker or
+        .review => if (effective_role == .subagent or
             effective_role == .reviewer or
             effective_role == .unknown)
             ""
@@ -1195,9 +1200,9 @@ fn cost_split_text(snapshot: Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!vo
     }
 }
 
-/// The worker status row's hover, in the row's order: context, tokens, then the cost's total
+/// The subagent status row's hover, in the row's order: context, tokens, then the cost's total
 /// and its split when known (src/gui/app_statusrow.odin:132-139).
-pub fn worker_status_tip(snapshot: Snapshot, buffer: *[TIP_BYTES_MAX]u8) []const u8 {
+pub fn subagent_status_tip(snapshot: Snapshot, buffer: *[TIP_BYTES_MAX]u8) []const u8 {
     var w: std.Io.Writer = .fixed(buffer);
     write_tip(snapshot, &w) catch {};
     return w.buffered();
@@ -1223,22 +1228,22 @@ fn write_tip(snapshot: Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try cost_split_text(snapshot, w);
 }
 
-/// What a worker's model is called: its id without the provider; a Ymir run without one runs
-/// its agent's default. "" = not known (src/agent/worker_stats.odin:268).
-pub fn worker_model_text(snapshot: Snapshot) []const u8 {
+/// What a subagent's model is called: its id without the provider; a Ymir run without one runs
+/// its agent's default. "" = not known (src/agent/subagent_stats.odin:268).
+pub fn subagent_model_text(snapshot: Snapshot) []const u8 {
     if (snapshot.model.len > 0) return short_model_name(snapshot.model);
     return if (snapshot.kind == .ymir) "default" else "";
 }
 
-/// Its thinking value when it is not adaptive, "" else (src/agent/worker_stats.odin:274).
-pub fn worker_thinking_text(snapshot: Snapshot) []const u8 {
+/// Its thinking value when it is not adaptive, "" else (src/agent/subagent_stats.odin:274).
+pub fn subagent_thinking_text(snapshot: Snapshot) []const u8 {
     return if (std.mem.eql(u8, snapshot.thinking, "adaptive")) "" else snapshot.thinking;
 }
 
 /// "model · thinking", or the part that is known (src/gui/app_statusrow.odin:107-108).
-pub fn worker_model_label(snapshot: Snapshot, buffer: *[MODEL_LABEL_BYTES_MAX]u8) []const u8 {
-    const model = worker_model_text(snapshot);
-    const thinking = worker_thinking_text(snapshot);
+pub fn subagent_model_label(snapshot: Snapshot, buffer: *[MODEL_LABEL_BYTES_MAX]u8) []const u8 {
+    const model = subagent_model_text(snapshot);
+    const thinking = subagent_thinking_text(snapshot);
     if (thinking.len == 0) return model;
     if (model.len == 0) return thinking;
     return std.mem.print(buffer, "{s} · {s}", .{ model, thinking }) catch model;
@@ -1253,7 +1258,7 @@ pub fn short_model_name(model: []const u8) []const u8 {
 }
 
 /// Build the sidebar hover card stats line: "model · cost · ctx 38% · 12k in / 1.1k out".
-pub fn worker_stats_line(snapshot: Snapshot, buffer: *[STATS_BYTES_MAX]u8) []const u8 {
+pub fn subagent_stats_line(snapshot: Snapshot, buffer: *[STATS_BYTES_MAX]u8) []const u8 {
     var len: usize = 0;
     const append_part = struct {
         fn push(out: *[STATS_BYTES_MAX]u8, cur: *usize, part: []const u8) void {
@@ -1282,7 +1287,7 @@ pub fn worker_stats_line(snapshot: Snapshot, buffer: *[STATS_BYTES_MAX]u8) []con
     }
 
     // The cost part is always there: "cost unknown" when nothing is known
-    // (src/agent/worker_stats.odin:284).
+    // (src/agent/subagent_stats.odin:284).
     var cost_buf: [TOKEN_BYTES_MAX]u8 = undefined;
     const kind: CostKind = if (snapshot.cost_kind != .unknown)
         snapshot.cost_kind
@@ -1321,8 +1326,8 @@ pub fn worker_stats_line(snapshot: Snapshot, buffer: *[STATS_BYTES_MAX]u8) []con
     return buffer[0..len];
 }
 
-/// Compare visible worker metrics to decide whether cards/status rows changed.
-pub fn worker_stats_same(a: Snapshot, b: Snapshot) bool {
+/// Compare visible subagent metrics to decide whether cards/status rows changed.
+pub fn subagent_stats_same(a: Snapshot, b: Snapshot) bool {
     return std.mem.eql(u8, a.model, b.model) and
         std.mem.eql(u8, a.thinking, b.thinking) and
         a.input == b.input and
@@ -1379,62 +1384,62 @@ pub fn model_window(catalogs: []const []const ModelEntry, model: []const u8) i64
 
 const testing = std.testing;
 
-// reference: src/gui/app_worker_activity.odin:26
-test "worker_footer_activity: reports live model work only for running eligible Ymir workers" {
+// reference: src/gui/app_subagent_activity.odin:26
+test "subagent_footer_activity: reports live model work only for running eligible Ymir subagents" {
     var buf: [STATUS_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("Thinking", worker_footer_activity(.{
+    try testing.expectEqualStrings("Thinking", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("Working", worker_footer_activity(.{
+    try testing.expectEqualStrings("Working", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .writing,
     }, &buf));
-    try testing.expectEqualStrings("Working", worker_footer_activity(.{
+    try testing.expectEqualStrings("Working", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .tool,
     }, &buf));
-    try testing.expectEqualStrings("Requesting", worker_footer_activity(.{
+    try testing.expectEqualStrings("Requesting", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .requesting,
     }, &buf));
-    try testing.expectEqualStrings("Waiting for approval", worker_footer_activity(.{
+    try testing.expectEqualStrings("Waiting for approval", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .approval,
     }, &buf));
-    try testing.expectEqualStrings("Retrying", worker_footer_activity(.{
+    try testing.expectEqualStrings("Retrying", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .retry,
     }, &buf));
     // Terminal, sleeping, queued, cleanup, needs_you, non-Ymir and unknown phases clear it.
-    try testing.expectEqualStrings("", worker_footer_activity(.{
+    try testing.expectEqualStrings("", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .activity = .unknown,
     }, &buf));
-    try testing.expectEqualStrings("", worker_footer_activity(.{
+    try testing.expectEqualStrings("", subagent_footer_activity(.{
         .kind = .subagent,
         .state = .running,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("", worker_footer_activity(.{
+    try testing.expectEqualStrings("", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .done,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("", worker_footer_activity(.{
+    try testing.expectEqualStrings("", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .needs_you = true,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("", worker_footer_activity(.{
+    try testing.expectEqualStrings("", subagent_footer_activity(.{
         .kind = .ymir,
         .state = .running,
         .cleanup = .active,
@@ -1442,37 +1447,37 @@ test "worker_footer_activity: reports live model work only for running eligible 
     }, &buf));
 }
 
-// reference: src/gui/app_worker_activity.odin:38
-test "worker_activity_text: lifecycle overrides outrank observed activity phase" {
+// reference: src/gui/app_subagent_activity.odin:38
+test "subagent_activity_text: lifecycle overrides outrank observed activity phase" {
     var buf: [STATUS_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("Cleaning up", worker_activity_text(.{
+    try testing.expectEqualStrings("Cleaning up", subagent_activity_text(.{
         .state = .running,
         .cleanup = .active,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("Cleanup pending", worker_activity_text(.{
+    try testing.expectEqualStrings("Cleanup pending", subagent_activity_text(.{
         .state = .running,
         .cleanup = .waiting,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("Paused (app quit)", worker_activity_text(.{
+    try testing.expectEqualStrings("Paused (app quit)", subagent_activity_text(.{
         .state = .running,
         .paused = true,
         .activity = .writing,
     }, &buf));
-    try testing.expectEqualStrings("Waiting", worker_activity_text(.{
+    try testing.expectEqualStrings("Waiting", subagent_activity_text(.{
         .state = .queued,
         .activity = .thinking,
     }, &buf));
-    try testing.expectEqualStrings("Running tool", worker_activity_text(.{
+    try testing.expectEqualStrings("Running tool", subagent_activity_text(.{
         .state = .running,
         .activity = .tool,
     }, &buf));
-    try testing.expectEqualStrings("Running", worker_activity_text(.{
+    try testing.expectEqualStrings("Running", subagent_activity_text(.{
         .state = .running,
         .activity = .unknown,
     }, &buf));
-    try testing.expectEqualStrings("Failed · Provider failed", worker_activity_text(.{
+    try testing.expectEqualStrings("Failed · Provider failed", subagent_activity_text(.{
         .state = .failed,
         .reason = .provider,
         .activity = .tool,
@@ -1480,71 +1485,71 @@ test "worker_activity_text: lifecycle overrides outrank observed activity phase"
 }
 
 // no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04.
-test "worker role icon: each role has its own shape" {
-    try testing.expectEqual(Icon.diamond, worker_role_icon(.supervisor, .unknown));
-    try testing.expectEqual(Icon.diamond, worker_role_icon(.orchestrator, .unknown));
-    try testing.expectEqual(Icon.layers_2, worker_role_icon(.workflow, .unknown));
-    try testing.expectEqual(Icon.square, worker_role_icon(.worker, .unknown));
-    try testing.expectEqual(Icon.square, worker_role_icon(.unknown, .unknown));
-    try testing.expectEqual(Icon.square, worker_role_icon(.worker, .scout));
-    try testing.expectEqual(Icon.circle, worker_role_icon(.worker, .review));
-    try testing.expectEqual(Icon.triangle, worker_role_icon(.oracle, .unknown));
+test "subagent role icon: each role has its own shape" {
+    try testing.expectEqual(Icon.diamond, subagent_role_icon(.orchestrator, .unknown));
+    try testing.expectEqual(Icon.diamond, subagent_role_icon(.orchestrator, .unknown));
+    try testing.expectEqual(Icon.layers_2, subagent_role_icon(.workflow, .unknown));
+    try testing.expectEqual(Icon.square, subagent_role_icon(.subagent, .unknown));
+    try testing.expectEqual(Icon.square, subagent_role_icon(.unknown, .unknown));
+    try testing.expectEqual(Icon.square, subagent_role_icon(.subagent, .scout));
+    try testing.expectEqual(Icon.circle, subagent_role_icon(.subagent, .review));
+    try testing.expectEqual(Icon.triangle, subagent_role_icon(.oracle, .unknown));
 }
 
-test "worker metadata label: display role once and specialty only when informative" {
+test "subagent metadata label: display role once and specialty only when informative" {
     var buf: [METADATA_BYTES_MAX]u8 = undefined;
-    try testing.expectEqual(SubagentRole.worker, SubagentRole.parse("worker"));
-    try testing.expectEqual(SubagentRole.worker, SubagentRole.parse("subagent"));
-    try testing.expectEqualStrings("subagent", SubagentRole.worker.tag());
-    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
-        .role = .worker,
-        .agent = "worker",
+    try testing.expectEqual(SubagentRole.subagent, SubagentRole.parse("subagent"));
+    try testing.expectEqual(SubagentRole.subagent, SubagentRole.parse("subagent"));
+    try testing.expectEqualStrings("subagent", SubagentRole.subagent.tag());
+    try testing.expectEqualStrings("Subagent", subagent_metadata_label(.{
+        .role = .subagent,
+        .agent = "subagent",
     }, &buf));
-    try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
-        .role = .supervisor,
-        .agent = "supervisor",
+    try testing.expectEqualStrings("Orchestrator", subagent_metadata_label(.{
+        .role = .orchestrator,
+        .agent = "orchestrator",
     }, &buf));
-    try testing.expectEqualStrings("Reviewer", worker_metadata_label(.{
-        .role = .worker,
+    try testing.expectEqualStrings("Reviewer", subagent_metadata_label(.{
+        .role = .subagent,
         .specialty = .review,
         .agent = "reviewer",
     }, &buf));
     try testing.expectEqual(SubagentRole.workflow, SubagentRole.parse("workflow"));
     try testing.expectEqualStrings("workflow", SubagentRole.workflow.tag());
-    try testing.expectEqualStrings("Workflow", worker_metadata_label(.{
+    try testing.expectEqualStrings("Workflow", subagent_metadata_label(.{
         .role = .workflow,
         .agent = "workflow",
     }, &buf));
-    try testing.expectEqualStrings("Workflow", worker_metadata_label(.{
+    try testing.expectEqualStrings("Workflow", subagent_metadata_label(.{
         .role = .unknown,
         .agent = "workflow",
     }, &buf));
-    try testing.expectEqualStrings("Oracle", worker_metadata_label(.{
+    try testing.expectEqualStrings("Oracle", subagent_metadata_label(.{
         .role = .oracle,
         .agent = "oracle",
     }, &buf));
-    try testing.expectEqualStrings("Subagent · scout", worker_metadata_label(.{
-        .role = .worker,
+    try testing.expectEqualStrings("Subagent · scout", subagent_metadata_label(.{
+        .role = .subagent,
         .specialty = .scout,
-        .agent = "worker",
+        .agent = "subagent",
     }, &buf));
-    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
-        .role = .unknown,
-        .agent = "worker",
-    }, &buf));
-    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
+    try testing.expectEqualStrings("Subagent", subagent_metadata_label(.{
         .role = .unknown,
         .agent = "subagent",
     }, &buf));
-    try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
+    try testing.expectEqualStrings("Subagent", subagent_metadata_label(.{
         .role = .unknown,
-        .agent = "supervisor",
+        .agent = "subagent",
     }, &buf));
-    try testing.expectEqualStrings("Reviewer", worker_metadata_label(.{
+    try testing.expectEqualStrings("Orchestrator", subagent_metadata_label(.{
+        .role = .unknown,
+        .agent = "orchestrator",
+    }, &buf));
+    try testing.expectEqualStrings("Reviewer", subagent_metadata_label(.{
         .role = .unknown,
         .agent = "reviewer",
     }, &buf));
-    try testing.expectEqualStrings("Subagent", worker_metadata_label(.{
+    try testing.expectEqualStrings("Subagent", subagent_metadata_label(.{
         .role = .unknown,
         .agent = "",
     }, &buf));
@@ -1555,7 +1560,7 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
 
     // Explicit validated display_title always wins.
     try testing.expectEqualStrings("Review the doorbell", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .display_title = "Review the doorbell",
         .name = "doorbell-review",
@@ -1563,8 +1568,8 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
     }, &buf));
 
     // Short code forms normalize ":" and "-" to space; non-codes stay untouched.
-    try testing.expectEqualStrings("NM worker display names", derived_display_title(.{
-        .name = "NM worker display names",
+    try testing.expectEqualStrings("NM subagent display names", derived_display_title(.{
+        .name = "NM subagent display names",
     }, &buf));
     try testing.expectEqualStrings("DX diff budgets", derived_display_title(.{
         .name = "DX: diff budgets",
@@ -1575,8 +1580,8 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
     try testing.expectEqualStrings("U2b settings caret", derived_display_title(.{
         .name = "  U2b:\t settings\ncaret  ",
     }, &buf));
-    try testing.expectEqualStrings("worker: Waiting", derived_display_title(.{
-        .name = "worker: Waiting",
+    try testing.expectEqualStrings("subagent: Waiting", derived_display_title(.{
+        .name = "subagent: Waiting",
     }, &buf));
     try testing.expectEqualStrings("entry-store", derived_display_title(.{
         .name = "entry-store",
@@ -1584,43 +1589,43 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
 
     // Reviewer of a coded target derives "review of <CODE>" or "review of <CODE> · <topic>".
     try testing.expectEqualStrings("review of DX", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "",
         .target_title = "DX: diff budgets and width",
     }, &buf));
     try testing.expectEqualStrings("review of DX", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "DX review",
         .target_title = "DX diff budgets",
     }, &buf));
     try testing.expectEqualStrings("review of DX", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "DX-review",
         .target_title = "DX diff budgets",
     }, &buf));
     try testing.expectEqualStrings("review of DX", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "review of DX",
         .target_title = "DX diff budgets",
     }, &buf));
     try testing.expectEqualStrings("review of DX · sandbox", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "DX sandbox review",
         .target_title = "DX diff budgets",
     }, &buf));
     try testing.expectEqualStrings("re-review of WE2", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "WE2 re-review",
         .target_title = "WE2 purge",
     }, &buf));
     try testing.expectEqualStrings("re-review of WE2 · purge", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "WE2 purge re-review",
         .target_title = "WE2 purge",
@@ -1628,13 +1633,13 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
 
     // Reviewer of a codeless target uses the target's short name.
     try testing.expectEqualStrings("review of doorbell", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "doorbell-review",
         .target_title = "doorbell",
     }, &buf));
     try testing.expectEqualStrings("re-review of doorbell", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
         .name = "doorbell-rereview",
         .target_title = "doorbell",
@@ -1650,13 +1655,13 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
 
     // Role-aware empty fallbacks and plan step fallback.
     try testing.expectEqualStrings("Orchestrator", derived_display_title(.{
-        .role = .supervisor,
+        .role = .orchestrator,
     }, &buf));
     try testing.expectEqualStrings("Oracle", derived_display_title(.{
         .role = .oracle,
     }, &buf));
     try testing.expectEqualStrings("Reviewer", derived_display_title(.{
-        .role = .worker,
+        .role = .subagent,
         .specialty = .review,
     }, &buf));
     try testing.expectEqualStrings("P7 step 2", derived_display_title(.{
@@ -1666,44 +1671,44 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
-test "worker now: a tool's JSON arguments show as their command, never as JSON" {
+test "subagent now: a tool's JSON arguments show as their command, never as JSON" {
     var buffers: NowBuffers = .{};
     const running: Snapshot = .{ .state = .running, .activity = .tool };
-    const bash = worker_now(.{
+    const bash = subagent_now(.{
         .snapshot = running,
         .tool_call = "{\"command\":\"zig build test -Dfilter=sidebar: 2>&1\",\"timeout\":900}",
         .tool_elapsed_s = 73,
     }, &buffers);
     try testing.expectEqualStrings("73s · zig build test -Dfilter=sidebar: 2>&1", bash.line);
     // The host cuts the call at 120 bytes: a cut value ends in "…".
-    const cut = worker_now(.{
+    const cut = subagent_now(.{
         .snapshot = running,
         .tool_call = "{\"command\":\"zig buil",
         .tool_elapsed_s = 73,
     }, &buffers);
     try testing.expectEqualStrings("73s · zig buil…", cut.line);
     // Escapes decode; a second line does not show.
-    const escaped = worker_now(.{
+    const escaped = subagent_now(.{
         .snapshot = running,
         .tool_call = "{\"command\":\"echo \\\"hi\\\"\\nls\"}",
         .tool_elapsed_s = 1,
     }, &buffers);
     try testing.expectEqualStrings("1s · echo \"hi\"…", escaped.line);
-    const read = worker_now(.{
+    const read = subagent_now(.{
         .snapshot = running,
         .tool_call = "{\"path\":\"ui/app/sidebar.zig\",\"offset\":10}",
         .tool_elapsed_s = 2,
     }, &buffers);
     try testing.expectEqualStrings("2s · ui/app/sidebar.zig", read.line);
     // No known key: the tool's arguments do not show.
-    const unknown = worker_now(.{
+    const unknown = subagent_now(.{
         .snapshot = running,
         .tool_call = "{\"ids\":[1,2]}",
         .tool_elapsed_s = 3,
     }, &buffers);
     try testing.expectEqualStrings("3s · Running tool", unknown.line);
     // A plain command line and a tool's name show as they are.
-    const plain = worker_now(.{
+    const plain = subagent_now(.{
         .snapshot = running,
         .tool_call = "zig build",
         .tool_elapsed_s = 4,
@@ -1711,59 +1716,59 @@ test "worker now: a tool's JSON arguments show as their command, never as JSON" 
     try testing.expectEqualStrings("4s · zig build", plain.line);
 }
 
-// reference: src/gui/app_worker_activity.odin:62
-test "worker_footer_slots: centers activity symmetrically and clamps to 40%" {
+// reference: src/gui/app_subagent_activity.odin:62
+test "subagent_footer_slots: centers activity symmetrically and clamps to 40%" {
     const row: Rect = .{ .x = 10, .y = 0, .width = 400, .height = 24 };
-    const slots = worker_footer_slots(row, 80, 1);
+    const slots = subagent_footer_slots(row, 80, 1);
     try testing.expectEqual(@as(f32, 80), slots.activity.width);
     try testing.expectEqual(@as(f32, 170), slots.activity.x);
     try testing.expectEqual(@as(f32, 152), slots.usage.width);
     try testing.expectEqual(@as(f32, 152), slots.model.width);
 
-    const wide = worker_footer_slots(row, 300, 1);
+    const wide = subagent_footer_slots(row, 300, 1);
     try testing.expectEqual(@as(f32, 160), wide.activity.width);
     try testing.expectEqual(wide.usage.width, wide.model.width);
 }
 
-// reference: src/gui/app_workers.odin:301
-test "worker_reason_text and worker_status_text: format every reason and cleanup combination" {
+// reference: src/gui/app_subagents.odin:301
+test "subagent_reason_text and subagent_status_text: format every reason and cleanup combination" {
     var buf: [STATUS_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("No report", worker_reason_text(.no_report));
-    try testing.expectEqualStrings("Asked to report", worker_reason_text(.report_nudge));
-    try testing.expectEqualStrings("Waiting for a lock", worker_reason_text(.waiting_lock));
-    try testing.expectEqualStrings("Retrying", worker_reason_text(.retrying_provider));
-    try testing.expectEqualStrings("Stalled", worker_reason_text(.stalled));
-    try testing.expectEqualStrings("Needs an answer", worker_reason_text(.needs_answer));
-    try testing.expectEqualStrings("Reported blocked", worker_reason_text(.reported_blocked));
-    try testing.expectEqualStrings("Provider failed", worker_reason_text(.provider));
-    try testing.expectEqualStrings("Limit reached", worker_reason_text(.limit));
+    try testing.expectEqualStrings("No report", subagent_reason_text(.no_report));
+    try testing.expectEqualStrings("Asked to report", subagent_reason_text(.report_nudge));
+    try testing.expectEqualStrings("Waiting for a lock", subagent_reason_text(.waiting_lock));
+    try testing.expectEqualStrings("Retrying", subagent_reason_text(.retrying_provider));
+    try testing.expectEqualStrings("Stalled", subagent_reason_text(.stalled));
+    try testing.expectEqualStrings("Needs an answer", subagent_reason_text(.needs_answer));
+    try testing.expectEqualStrings("Reported blocked", subagent_reason_text(.reported_blocked));
+    try testing.expectEqualStrings("Provider failed", subagent_reason_text(.provider));
+    try testing.expectEqualStrings("Limit reached", subagent_reason_text(.limit));
 
-    try testing.expectEqualStrings("Done · No report", worker_status_text(.{
+    try testing.expectEqualStrings("Done · No report", subagent_status_text(.{
         .state = .done,
         .reason = .no_report,
     }, &buf));
-    try testing.expectEqualStrings("Done · Cleaning up", worker_status_text(.{
+    try testing.expectEqualStrings("Done · Cleaning up", subagent_status_text(.{
         .state = .done,
         .reason = .no_report,
         .cleanup = .active,
     }, &buf));
     try testing.expectEqualStrings(
         "Done · Cleanup pending · Awaiting cleanup",
-        worker_status_text(.{
+        subagent_status_text(.{
             .state = .done,
             .cleanup = .waiting,
             .needs_you = true,
         }, &buf),
     );
-    try testing.expectEqualStrings("Paused (app quit) · Stalled", worker_status_text(.{
+    try testing.expectEqualStrings("Paused (app quit) · Stalled", subagent_status_text(.{
         .state = .running,
         .paused = true,
         .reason = .stalled,
     }, &buf));
 }
 
-// reference: src/gui/app_workers.odin:269
-test "worker_stats_same and model_window: detect metric changes and resolve context windows" {
+// reference: src/gui/app_subagents.odin:269
+test "subagent_stats_same and model_window: detect metric changes and resolve context windows" {
     const a: Snapshot = .{
         .model = "anthropic/claude-opus-5-5",
         .thinking = "high",
@@ -1774,9 +1779,9 @@ test "worker_stats_same and model_window: detect metric changes and resolve cont
         .ctx_window = 200_000,
     };
     var b = a;
-    try testing.expect(worker_stats_same(a, b));
+    try testing.expect(subagent_stats_same(a, b));
     b.output = 1_200;
-    try testing.expect(!worker_stats_same(a, b));
+    try testing.expect(!subagent_stats_same(a, b));
 
     const custom = [_]ModelEntry{
         .{ .provider = "acme", .id = "fast-1", .ctx_window = 128_000 },
@@ -1791,12 +1796,12 @@ test "worker_stats_same and model_window: detect metric changes and resolve cont
     try testing.expectEqual(@as(i64, 0), model_window(&catalogs, "no-slash"));
 }
 
-// reference: src/agent/worker_stats_test.odin:275
-test "worker_stats_line: formats model, cost, context percentage and tokens" {
+// reference: src/agent/subagent_stats_test.odin:275
+test "subagent_stats_line: formats model, cost, context percentage and tokens" {
     var buf: [STATS_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings(
         "claude-opus-4-1 · reported $0.42 · ctx 38% · 12k in / 1.1k out",
-        worker_stats_line(.{
+        subagent_stats_line(.{
             .model = "anthropic/claude-opus-4-1",
             .cost = 0.42,
             .cost_kind = .reported,
@@ -1808,7 +1813,7 @@ test "worker_stats_line: formats model, cost, context percentage and tokens" {
     );
     try testing.expectEqualStrings(
         "default · cost unknown · 12k in / 1.1k out",
-        worker_stats_line(.{
+        subagent_stats_line(.{
             .kind = .ymir,
             .input = 12_000,
             .output = 1_100,
@@ -1816,7 +1821,7 @@ test "worker_stats_line: formats model, cost, context percentage and tokens" {
     );
     try testing.expectEqualStrings(
         "estimated $0.30 · ctx 25% · 1k in / 50 out",
-        worker_stats_line(.{
+        subagent_stats_line(.{
             .kind = .subagent,
             .cost = 0.30,
             .cost_kind = .estimated,
@@ -1826,12 +1831,15 @@ test "worker_stats_line: formats model, cost, context percentage and tokens" {
             .output = 50,
         }, &buf),
     );
-    // reference: src/agent/worker_stats_test.odin:301-303 (another kind, no usage).
-    try testing.expectEqualStrings("cost unknown", worker_stats_line(.{ .kind = .subagent }, &buf));
+    // reference: src/agent/subagent_stats_test.odin:301-303 (another kind, no usage).
+    try testing.expectEqualStrings(
+        "cost unknown",
+        subagent_stats_line(.{ .kind = .subagent }, &buf),
+    );
 }
 
 // reference: src/gui/app_statusrow_cost_test.odin:40
-test "worker status tip: context, tokens, then the cost's total and its split" {
+test "subagent status tip: context, tokens, then the cost's total and its split" {
     var buf: [TIP_BYTES_MAX]u8 = undefined;
     var snapshot: Snapshot = .{
         .input = 1000,
@@ -1846,8 +1854,8 @@ test "worker status tip: context, tokens, then the cost's total and its split" {
     try testing.expectEqualStrings("Context: 500 / 2000\nTokens: 1050\n" ++
         "Input: 1000 · Output: 50\n" ++
         "Answer cost: estimated $0.30 (excludes summaries and keepwarm)\n" ++
-        "input $0.10 · output $0.20", worker_status_tip(snapshot, &buf));
+        "input $0.10 · output $0.20", subagent_status_tip(snapshot, &buf));
     // No split saved (older answers): the total only.
     snapshot.output_usd = 0;
-    try testing.expect(std.mem.find(u8, worker_status_tip(snapshot, &buf), "input $") == null);
+    try testing.expect(std.mem.find(u8, subagent_status_tip(snapshot, &buf), "input $") == null);
 }
