@@ -2968,10 +2968,39 @@ fn tool_part(name: []const u8) []const u8 {
     return name;
 }
 
-/// The catalog entry for a bare discovery name, including tools that are not nested.
+/// The catalog entry for a bare discovery name, including tools that are not nested
+/// and human-readable `mcp.<server>.<tool>` names.
 fn discovery_tool(tools: []const catalog_module.Tool, name: []const u8) ?catalog_module.Tool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, name)) return tool;
+    }
+    if (std.mem.startsWith(u8, name, "mcp.")) {
+        const rest = name["mcp.".len..];
+        if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+            const want_srv = rest[0..dot];
+            const want_mem = rest[dot + 1 ..];
+            if (want_srv.len > 0 and want_mem.len > 0) {
+                for (tools) |tool| {
+                    if (catalog_module.mcp_display_parts(tool.name, tool.description)) |parts| {
+                        if (catalog_module.mcp_part_eql(parts.server, want_srv) and
+                            catalog_module.mcp_part_eql(parts.member, want_mem))
+                        {
+                            return tool;
+                        }
+                    }
+                    if (std.mem.startsWith(u8, tool.name, "mcp__")) {
+                        const raw = tool.name["mcp__".len..];
+                        if (std.mem.indexOf(u8, raw, "__")) |sep| {
+                            if (std.mem.eql(u8, raw[0..sep], want_srv) and
+                                std.mem.eql(u8, raw[sep + 2 ..], want_mem))
+                            {
+                                return tool;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     return null;
 }
@@ -3094,8 +3123,22 @@ fn schema_type(arena: Allocator, schema: Schema, depth: u8, report: *Report) All
 }
 
 const VERB_TOOLS = std.StaticStringMap(void).initComptime(.{
-    .{"plan"}, .{"msg"}, .{"subagent"}, .{"wait"},
+    .{"plan"}, .{"msg"}, .{"subagent"}, .{"wait"}, .{"edit"}, .{"grep"},
 });
+
+/// True when a unified bare-global tool (`edit`, `grep`, `run`) is backed by a callable
+/// catalog tool in `tools`. Returns true for non-catalog helpers.
+fn unified_tool_available(tools: []const catalog_module.Tool, name: []const u8) bool {
+    const Unified = enum { edit, grep, run };
+    const kind = std.meta.stringToEnum(Unified, name) orelse return true;
+    return switch (kind) {
+        .edit => if (discovery_tool(tools, "edit")) |t| t.nested_refusal == null else false,
+        .grep => (if (discovery_tool(tools, "grep")) |t| t.nested_refusal == null else false) or
+            (if (discovery_tool(tools, "find")) |t| t.nested_refusal == null else false),
+        .run => (if (discovery_tool(tools, "bash")) |t| t.nested_refusal == null else false) or
+            (if (discovery_tool(tools, "powershell")) |t| t.nested_refusal == null else false),
+    };
+}
 const SIGNATURE_ALIAS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "re.find", "re" },        .{ "re.match", "re" }, .{ "re.gmatch", "re" }, .{ "re.gsub", "re" },
     .{ "string.format", "fmt" },
@@ -3237,7 +3280,11 @@ pub fn signature(
     const bare = tool_part(name);
     const native = bare.len < name.len;
     const lookup_name = SIGNATURE_ALIAS.get(bare) orelse bare;
-    const known = if (native and VERB_TOOLS.has(lookup_name)) null else help.SIGNATURES.get(lookup_name);
+    const known = if ((native and VERB_TOOLS.has(lookup_name)) or
+        !unified_tool_available(tools, lookup_name))
+        null
+    else
+        help.SIGNATURES.get(lookup_name);
     var report: Report = .empty;
     if (known) |text| {
         try report.appendSlice(arena, text);
@@ -3324,7 +3371,10 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         std.meta.stringToEnum(git_ops.Verb, name["git.".len..])
     else
         null;
-    const helper_args = if (native) null else help.ARGUMENTS.get(name);
+    const helper_args = if (native or !unified_tool_available(c.context.catalog, name))
+        null
+    else
+        help.ARGUMENTS.get(name);
     const is_helper = !native and
         (helper_args != null or args_of != null or git_verb != null or tool == null);
     if (native and tool == null) return eval.throw(ev, try ev.arena.print(
@@ -3332,7 +3382,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         .{name},
     ));
     const has_help = helper_args != null or args_of != null or git_verb != null or
-        help.SIGNATURES.has(name);
+        (unified_tool_available(c.context.catalog, name) and help.SIGNATURES.has(name));
     if (is_helper and !has_help) {
         if (!value.truthy(get(ev, ev.globals, name))) return eval.throw(ev, try ev.arena.print(
             "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers",

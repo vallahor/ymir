@@ -39,6 +39,83 @@ pub const CallName = union(enum) {
     }
 };
 
+pub const McpDisplay = struct {
+    server: []const u8,
+    member: []const u8,
+};
+
+/// Extracts the human-readable MCP server and remote tool names from the catalog entry.
+/// Prefers the canonical `"MCP server <server>, tool <member>."` description prefix (which
+/// survives FNV-1a hashing of hyphenated names) and falls back to splitting `mcp__<srv>__<tool>`.
+pub fn mcp_display_parts(tool_name: []const u8, description: []const u8) ?McpDisplay {
+    if (!std.mem.startsWith(u8, tool_name, "mcp__")) return null;
+    const prefix = "MCP server ";
+    if (std.mem.startsWith(u8, description, prefix)) {
+        const after_srv = description[prefix.len..];
+        const mid = ", tool ";
+        if (std.mem.indexOf(u8, after_srv, mid)) |mid_idx| {
+            const srv = after_srv[0..mid_idx];
+            const after_tool = after_srv[mid_idx + mid.len ..];
+            const end_idx = std.mem.indexOf(u8, after_tool, ". ") orelse
+                (if (std.mem.endsWith(u8, after_tool, ".")) after_tool.len - 1 else after_tool.len);
+            const member = after_tool[0..end_idx];
+            if (srv.len > 0 and member.len > 0) {
+                return .{ .server = srv, .member = member };
+            }
+        }
+    }
+    const rest = tool_name["mcp__".len..];
+    const sep = std.mem.indexOf(u8, rest, "__") orelse return null;
+    const srv = rest[0..sep];
+    const member = rest[sep + 2 ..];
+    if (srv.len == 0 or member.len == 0) return null;
+    return .{ .server = srv, .member = member };
+}
+
+/// True when `s` is a plain Lua identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_lua_ident(s: []const u8) bool {
+    if (s.len == 0) return false;
+    switch (s[0]) {
+        'a'...'z', 'A'...'Z', '_' => {},
+        else => return false,
+    }
+    for (s[1..]) |b| switch (b) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Converts a hyphenated MCP server/tool name (e.g. `resolve-library-id`) into a valid Lua
+/// snake_case identifier alias (`resolve_library_id`), or returns null if unchanged or non-ident.
+pub fn mcp_ident_alias(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (raw.len == 0 or std.mem.indexOfScalar(u8, raw, '-') == null) return null;
+    switch (raw[0]) {
+        'a'...'z', 'A'...'Z', '_' => {},
+        else => return null,
+    }
+    for (raw[1..]) |b| switch (b) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-' => {},
+        else => return null,
+    };
+    const out = try arena.dupe(u8, raw);
+    for (out) |*b| {
+        if (b.* == '-') b.* = '_';
+    }
+    return out;
+}
+
+/// True when `a` and `b` match either verbatim or after normalizing `-` to `_`.
+pub fn mcp_part_eql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const na = if (ca == '-') '_' else ca;
+        const nb = if (cb == '-') '_' else cb;
+        if (na != nb) return false;
+    }
+    return true;
+}
+
 /// What a tool can change: codemode stops before a call with an effect when an earlier failure
 /// was not read (codemode.zig, outcomes).
 pub const Effect = enum { read, write, process, agents };

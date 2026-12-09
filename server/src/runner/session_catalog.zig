@@ -2090,7 +2090,7 @@ test "session catalog: the codemode edit tool has the fields of the outcome piec
             gpa,
             arena,
             view.catalog(),
-            "text(signature(\"edit\"))",
+            "text(signature(\"tools.edit\"))",
             .{ .stop = &stop },
         );
         try testing.expect(!ran.failed);

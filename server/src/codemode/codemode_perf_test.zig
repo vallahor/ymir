@@ -416,7 +416,7 @@ test "codemode discovery: signature() of a session is compact in a later run unt
     const full = try codemode.run(testing.allocator, arena, Catalog.catalog(), source, options);
     try testing.expect(!full.failed);
     try testing.expect(std.mem.find(u8, full.text, "tools.read(args:") != null);
-    try testing.expect(std.mem.find(u8, full.text, "\nExample: text(tools.read{") != null);
+    try testing.expect(std.mem.find(u8, full.text, "\nExample: text(read{") != null);
     const compact = try codemode.run(testing.allocator, arena, Catalog.catalog(), source, options);
     try testing.expect(std.mem.find(u8, compact.text, "signature(\"read\"): unchanged") != null);
     try testing.expect(std.mem.find(u8, compact.text, "tools.read(args:") == null);
@@ -439,7 +439,7 @@ test "codemode discovery: signature() of a session is compact in a later run unt
         "return contract('read').example",
         options,
     );
-    try testing.expect(std.mem.startsWith(u8, example.text, "text(tools.read{"));
+    try testing.expect(std.mem.startsWith(u8, example.text, "text(read{"));
 }
 
 test "codemode discovery: a run without a session gives the full signature each time" {
@@ -776,7 +776,7 @@ test "codemode discovery: a changed text is full again; tools.read and read are 
         native_source,
         options,
     );
-    try testing.expect(std.mem.find(u8, native.text, "\nExample: text(tools.read{") != null);
+    try testing.expect(std.mem.find(u8, native.text, "\nExample: text(read{") != null);
     const native_again = try codemode.run(
         testing.allocator,
         arena,
@@ -793,7 +793,7 @@ test "codemode discovery: a changed text is full again; tools.read and read are 
         bare_source,
         options,
     );
-    try testing.expect(std.mem.find(u8, bare.text, "\nExample: text(tools.read{") != null);
+    try testing.expect(std.mem.find(u8, bare.text, "\nExample: text(read{") != null);
     // The same lookup: the text that differs from the one seen shows in full, the same is
     // compact.
     const after_bare = try codemode.run(
@@ -1215,7 +1215,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
     );
     try testing.expect(!first.failed);
     try testing.expect(std.mem.find(u8, first.text, "hint: avoid ls in bash. Next step:") != null);
-    try testing.expect(std.mem.find(u8, first.text, "tools.ls{path=\"server/src\"}") != null);
+    try testing.expect(std.mem.find(u8, first.text, "grep{path=\"server/src\"}") != null);
 
     // Second ls in the same session is deduped.
     const second = try codemode.run(
@@ -1335,7 +1335,7 @@ test "codemode discovery: contract dedup, alias dedup, synthesized MCP example, 
         "text(contract('read'))",
         opts,
     );
-    try testing.expect(std.mem.find(u8, c1.text, "Example: text(tools.read{") != null);
+    try testing.expect(std.mem.find(u8, c1.text, "Example: text(read{") != null);
     const c2 = try codemode.run(
         testing.allocator,
         arena,

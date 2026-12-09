@@ -500,6 +500,20 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "under the list policy; raises where statvfs is not available." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
+    .{ "edit", "edit{path:string, old:string, new:string, near?:integer, dry?:boolean} | " ++
+        "edit{path:string, edits:{{old:string, new:string, near?:integer}, ...}, dry?:boolean} | " ++
+        "edit{glob|paths|qid, find:string, with:string, regex?:boolean, kinds?:string[], " ++
+        "expect?:integer, dry?:boolean} | edit{glob|paths|qid, steps:{{find,with,...}|" ++
+        "{insert,before|after}|{delete,...}}, expect?:integer, dry?:boolean} -> " ++
+        "{ok, files_changed, edits_applied, changed_paths, mode, text}. Atomic per call; " ++
+        "old must match once (add context or near=LINE)." },
+    .{ "grep", "grep{pattern?:string, path?:string, glob?:string, regex?:boolean, " ++
+        "limit?:integer, kind?:string} -> {rows, paths, qid, text}. Omit pattern to list files. " ++
+        "Pipes directly via r.qid into read{paths=r.qid} and edit{paths=r.qid, find=..., with=...}." },
+    .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, " ++
+        "timeout?:integer, background?:boolean, job?:string, wait?:integer, stop?:boolean, " ++
+        "stdin?:string} -> text (or {ok, exit, text, tail, spill, ms, timed_out, job} with " ++
+        "{structured=true}). Native fast-path for unambiguous reads; shell fallback for builds/tests." },
     .{ "signature", "signature(name:string) -> string: the call form of a tool or helper, its fields and " ++
         "what it returns. \"-> 2 values\" means several values, not a table: local a, b = " ++
         "f{...}." },
@@ -600,9 +614,39 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"status"},
         },
     } } },
+    .{ "edit", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "path", "old", "new", "near", "dry" },
+            .required = &.{ "path", "old", "new" },
+        },
+        .{
+            .fields = &.{ "path", "edits", "dry" },
+            .required = &.{ "path", "edits" },
+        },
+        .{
+            .fields = &.{ "glob", "paths", "qid", "find", "with", "regex", "kinds", "expect", "dry" },
+            .required = &.{ "find", "with" },
+        },
+        .{
+            .fields = &.{ "glob", "paths", "qid", "steps", "expect", "dry" },
+            .required = &.{"steps"},
+        },
+    } } },
     .{ "gate", Arguments{ .variants = &.{
         .{
             .fields = &.{ "seconds", "wait", "job" },
+            .required = &.{},
+        },
+    } } },
+    .{ "grep", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "pattern", "path", "glob", "regex", "limit", "kind" },
+            .required = &.{},
+        },
+    } } },
+    .{ "run", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "cmd", "command", "argv", "cwd", "timeout", "background", "job", "wait", "stop", "stdin" },
             .required = &.{},
         },
     } } },
@@ -1007,6 +1051,12 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\]
     },
     .{
+        "edit",
+        \\[
+        \\    {"mode":"data","optional":["ok","files_changed","edits_applied","changed_paths","mode"],"required":["text"],"shape":"table","when":"always"}
+        \\]
+    },
+    .{
         "git",
         \\[
         \\    {"mode":"text","shape":"string","when":"always"}
@@ -1061,6 +1111,13 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "read_lines",
         \\[
         \\    {"item":{"required":["line","text"]},"mode":"data","optional":["total"],"required":["path","items","missing","text"],"shape":"table","when":"always"}
+        \\]
+    },
+    .{
+        "run",
+        \\[
+        \\    {"mode":"text","shape":"string","when":"default"},
+        \\    {"mode":"run","optional":["tail","killed","spill","job","state"],"required":["text","ok","exit","ms","timed_out","lines","bytes","metadata"],"shape":"table","when":"structured=true"}
         \\]
     },
     .{

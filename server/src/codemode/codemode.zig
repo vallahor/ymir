@@ -2579,27 +2579,38 @@ fn setup(ev: *Eval) LuaFailure!void {
         } else {
             try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
         }
-        // Mount connected MCP tools into nested `mcp.<server>.<tool>` namespace (while keeping
-        // `tools.mcp__<server>__<tool>` working as silent alias).
-        if (std.mem.startsWith(u8, tool.name, "mcp__")) {
+        // Mount connected MCP tools into nested `mcp.<server>.<tool>` namespace using
+        // human-readable server/tool names plus snake_case aliases for hyphenated names
+        // (while keeping hashed raw names and `tools.mcp__<server>__<tool>` as silent aliases).
+        if (catalog_module.mcp_display_parts(tool.name, tool.description)) |disp| {
+            const srv_tbl = try ensure_mcp_server_table(ev, mcp_table, disp.server);
+            try value.raw_set_str(&ev.o, ev.arena, srv_tbl, disp.member, f);
+            if (try catalog_module.mcp_ident_alias(ev.arena, disp.member)) |alias_member| {
+                if (value.raw_get_str(&ev.o, srv_tbl, alias_member).kind == .nil) {
+                    try value.raw_set_str(&ev.o, ev.arena, srv_tbl, alias_member, f);
+                }
+            }
+            if (try catalog_module.mcp_ident_alias(ev.arena, disp.server)) |alias_srv| {
+                if (value.raw_get_str(&ev.o, mcp_table, alias_srv).kind == .nil) {
+                    try value.raw_set_str(
+                        &ev.o,
+                        ev.arena,
+                        mcp_table,
+                        alias_srv,
+                        value.table_value(srv_tbl),
+                    );
+                }
+            }
             const rest = tool.name["mcp__".len..];
             if (std.mem.indexOf(u8, rest, "__")) |sep| {
-                const srv = rest[0..sep];
-                const member = rest[sep + 2 ..];
-                if (srv.len > 0 and member.len > 0) {
-                    const existing = value.raw_get_str(&ev.o, mcp_table, srv);
-                    const srv_tbl = if (existing.kind == .table) existing.u.t else blk: {
-                        const fresh = try value.new_table(&ev.o, ev.arena, 0, .none);
-                        try value.raw_set_str(
-                            &ev.o,
-                            ev.arena,
-                            mcp_table,
-                            srv,
-                            value.table_value(fresh),
-                        );
-                        break :blk fresh;
-                    };
-                    try value.raw_set_str(&ev.o, ev.arena, srv_tbl, member, f);
+                const raw_srv = rest[0..sep];
+                const raw_member = rest[sep + 2 ..];
+                if (raw_srv.len > 0 and raw_member.len > 0 and
+                    (!std.mem.eql(u8, raw_srv, disp.server) or
+                        !std.mem.eql(u8, raw_member, disp.member)))
+                {
+                    const raw_tbl = try ensure_mcp_server_table(ev, mcp_table, raw_srv);
+                    try value.raw_set_str(&ev.o, ev.arena, raw_tbl, raw_member, f);
                 }
             }
         }
@@ -9566,6 +9577,99 @@ fn execute_live_http(
     };
 }
 
+fn ensure_mcp_server_table(
+    ev: *Eval,
+    mcp_table: value.TableId,
+    server: []const u8,
+) LuaFailure!value.TableId {
+    const existing = value.raw_get_str(&ev.o, mcp_table, server);
+    if (existing.kind == .table) return existing.u.t;
+    const fresh = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mcp_table, server, value.table_value(fresh));
+    return fresh;
+}
+
+fn format_mcp_call_name(
+    arena: std.mem.Allocator,
+    server: []const u8,
+    member: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const srv_ident = if (catalog_module.is_lua_ident(server))
+        server
+    else
+        (try catalog_module.mcp_ident_alias(arena, server));
+    const mem_ident = if (catalog_module.is_lua_ident(member))
+        member
+    else
+        (try catalog_module.mcp_ident_alias(arena, member));
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "mcp");
+    if (srv_ident) |s| {
+        try out.print(arena, ".{s}", .{s});
+    } else {
+        try out.print(arena, "[\"{s}\"]", .{server});
+    }
+    if (mem_ident) |m| {
+        try out.print(arena, ".{s}", .{m});
+    } else {
+        try out.print(arena, "[\"{s}\"]", .{member});
+    }
+    return out.items;
+}
+
+fn format_tool_help_sig(
+    arena: std.mem.Allocator,
+    disp: []const u8,
+    schema_json: []const u8,
+    fallback_fields: []const []const u8,
+) std.mem.Allocator.Error!struct { sig: []const u8, ex: []const u8, args: []const []const u8 } {
+    if (try helpers.schema_fields(arena, schema_json)) |sf| {
+        if (sf.names.len > 0) {
+            var sig: std.ArrayList(u8) = .empty;
+            var ex: std.ArrayList(u8) = .empty;
+            try sig.print(arena, "{s}{{", .{disp});
+            try ex.print(arena, "{s}{{", .{disp});
+            var ex_count: usize = 0;
+            for (sf.names, 0..) |fname, idx| {
+                if (idx > 0) try sig.appendSlice(arena, ", ");
+                const is_req = for (sf.required) |req| {
+                    if (std.mem.eql(u8, req, fname)) break true;
+                } else false;
+                try sig.appendSlice(arena, fname);
+                if (!is_req) try sig.append(arena, '?');
+                if (is_req and ex_count < 3) {
+                    if (ex_count > 0) try ex.appendSlice(arena, ", ");
+                    try ex.print(arena, "{s}=\"...\"", .{fname});
+                    ex_count += 1;
+                }
+            }
+            try sig.append(arena, '}');
+            try ex.append(arena, '}');
+            return .{ .sig = sig.items, .ex = ex.items, .args = sf.names };
+        }
+    }
+    if (fallback_fields.len > 0) {
+        var sig: std.ArrayList(u8) = .empty;
+        try sig.print(arena, "{s}{{", .{disp});
+        for (fallback_fields, 0..) |fname, idx| {
+            if (idx > 0) try sig.appendSlice(arena, ", ");
+            try sig.appendSlice(arena, fname);
+        }
+        try sig.append(arena, '}');
+        return .{
+            .sig = sig.items,
+            .ex = try arena.print("{s}{{}}", .{disp}),
+            .args = fallback_fields,
+        };
+    }
+    return .{
+        .sig = try arena.print("{s}{{...}}", .{disp}),
+        .ex = try arena.print("{s}{{}}", .{disp}),
+        .args = fallback_fields,
+    };
+}
+
 fn is_builtin_catalog_tool(name: []const u8) bool {
     const BuiltinName = enum {
         read,
@@ -9580,6 +9684,9 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         skill,
         wait,
         lsp,
+        codemode,
+        reload_settings,
+        ask_user,
     };
     return std.meta.stringToEnum(BuiltinName, name) != null;
 }
@@ -9629,31 +9736,32 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     // 2. Connected MCP tools (`mcp.<server>.<tool>`) and plugins from `runner.tools`.
     for (runner.tools) |tool| {
         if (!tool.listed) continue;
-        if (std.mem.startsWith(u8, tool.name, "mcp__")) {
-            const rest = tool.name["mcp__".len..];
-            if (std.mem.indexOf(u8, rest, "__")) |sep| {
-                const srv = rest[0..sep];
-                const member = rest[sep + 2 ..];
-                if (srv.len > 0 and member.len > 0) {
-                    const disp = try ev.arena.print("mcp.{s}.{s}", .{ srv, member });
-                    const sig = try ev.arena.print("{s}{{...}}", .{disp});
-                    const ex = try ev.arena.print("{s}{{}}", .{disp});
-                    const tags = try ev.arena.dupe([]const u8, &.{ "mcp", srv, member });
-                    const sum = if (tool.description.len > 0)
-                        tool.description
-                    else
-                        "Connected MCP tool";
-                    try catalog.append(ev.arena, .{
-                        .name = disp,
-                        .kind = .mcp,
-                        .summary = sum,
-                        .signature = sig,
-                        .example = ex,
-                        .tags = tags,
-                        .args = tool.fields,
-                    });
-                }
+        if (catalog_module.mcp_display_parts(tool.name, tool.description)) |parts| {
+            const disp = try format_mcp_call_name(ev.arena, parts.server, parts.member);
+            const rendered = try format_tool_help_sig(
+                ev.arena,
+                disp,
+                tool.schema_json,
+                tool.fields,
+            );
+            var tag_list: std.ArrayList([]const u8) = .empty;
+            try tag_list.appendSlice(ev.arena, &.{ "mcp", parts.server, parts.member });
+            if (try catalog_module.mcp_ident_alias(ev.arena, parts.member)) |alias_m| {
+                try tag_list.append(ev.arena, alias_m);
             }
+            const sum = if (tool.description.len > 0)
+                tool.description
+            else
+                "Connected MCP tool";
+            try catalog.append(ev.arena, .{
+                .name = disp,
+                .kind = .mcp,
+                .summary = sum,
+                .signature = rendered.sig,
+                .example = rendered.ex,
+                .tags = tag_list.items,
+                .args = rendered.args,
+            });
         } else if (!is_builtin_catalog_tool(tool.name)) {
             const sig = try ev.arena.print("{s}{{...}}", .{tool.name});
             const ex = try ev.arena.print("{s}{{}}", .{tool.name});

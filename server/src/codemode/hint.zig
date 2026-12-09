@@ -2559,7 +2559,7 @@ test "reference contract: codemode audit hints" {
         "tool call limit (65536)",
         &.{},
     );
-    try testing.expect(std.mem.find(u8, limit, "replace_all{") != null);
+    try testing.expect(std.mem.find(u8, limit, "edit{find=..., with=..., glob=...}") != null);
     try testing.expect(std.mem.find(u8, limit, "store(key, value)") != null);
     for ([_][]const u8{ "dbg", "report" }) |name| {
         const source = try arena.print("{s}(1)", .{name});
