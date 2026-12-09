@@ -42,8 +42,8 @@ pub const Choice = union(enum) {
     submit,
 };
 
-/// What opened the menu: `/` at the start of the text (commands), or a `$` token at the
-/// caret (skills, src/trigger/trigger.odin:31).
+/// What opened the menu: `/` at the start of the text (commands and skills), or a `$`
+/// token / mid-prompt `/` token at the caret (skills only).
 pub const Trigger = enum(u8) { slash, skill };
 
 pub const SlashMenu = struct {
@@ -52,7 +52,7 @@ pub const SlashMenu = struct {
     trigger: Trigger = .slash,
     /// The symbol that opened the menu: its rows show it before the name.
     symbol: u21 = '/',
-    /// The byte of the `$` of a skill token.
+    /// The byte of the trigger symbol (`$` or `/`) of a skill token.
     start: u32 = 0,
     /// The word after `/` or `$` that the rows are for.
     word_bytes: [FILTER_BYTES_MAX]u8 = undefined,
@@ -87,12 +87,14 @@ pub const SlashMenu = struct {
             menu.dismissed = false;
             return was_active;
         };
-        const same_token = menu.active and menu.trigger == trigger and menu.start == start;
+        const symbol = (first_code_point(text[start..]) orelse unreachable).code_point;
+        const same_token = menu.active and menu.trigger == trigger and menu.start == start and
+            menu.symbol == symbol;
         if (same_token and std.mem.eql(u8, typed, menu.word())) return false;
         if (!same_token) menu.dismissed = false;
         menu.trigger = trigger;
         menu.start = start;
-        menu.symbol = (first_code_point(text[start..]) orelse unreachable).code_point;
+        menu.symbol = symbol;
         @memcpy(menu.word_bytes[0..typed.len], typed);
         menu.word_len = @intCast(typed.len);
         menu.active = true;
@@ -306,7 +308,13 @@ pub const SlashMenu = struct {
             const name_width = @min(label_width, cap);
             const name_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                 .w(.{ .fixed = name_width }).overflow_x_hidden());
-            try palette_file.draw_matched(ctx, name, menu.word(), .text, role);
+            const typed_word = menu.word();
+            const match_word = if (menu.trigger == .skill and
+                std.mem.startsWith(u8, typed_word, palette_file.SKILL_PREFIX))
+                typed_word[palette_file.SKILL_PREFIX.len..]
+            else
+                typed_word;
+            try palette_file.draw_matched(ctx, name, match_word, .text, role);
             name_box.end(ctx);
             var detail_buffer: [DETAIL_BYTES_MAX]u8 = undefined;
             const gap_width: f32 = @floatFromInt(ctx.metrics.space(gap));
@@ -373,6 +381,16 @@ const Guess = struct {
         const typed = slash_word(text, triggers) orelse if (token_or_null) |token| typed: {
             guess.trigger = .skill;
             break :typed token.query;
+        } else if (menu.active and menu.start < text.len) typed: {
+            const first = first_code_point(text[menu.start..]) orelse return guess;
+            if (first.code_point != menu.symbol) return guess;
+            const query_start = menu.start + first.width;
+            const query_end = query_start + menu.word_len;
+            if (query_end > text.len) return guess;
+            const query = text[query_start..query_end];
+            if (!std.mem.eql(u8, query, menu.word())) return guess;
+            guess.trigger = menu.trigger;
+            break :typed query;
         } else return guess;
         @memcpy(guess.word_bytes[0..typed.len], typed);
         guess.word_len = @intCast(typed.len);
@@ -392,7 +410,8 @@ const Guess = struct {
         if (!guess.active) {
             const action = symbol_action(guess.triggers, bytes);
             const slash = guess.empty and action == .commands;
-            const skill = guess.after_space and action == .skills;
+            const skill = guess.after_space and
+                (action == .skills or (!guess.empty and action == .commands));
             if (slash or skill) {
                 guess.trigger = if (slash) .slash else .skill;
                 guess.active = true;
@@ -423,7 +442,7 @@ const Guess = struct {
         if (guess.word_len == 0) {
             guess.active = false;
             guess.empty = guess.trigger == .slash;
-            guess.after_space = false;
+            guess.after_space = true;
             return;
         }
         guess.word_len = last_codepoint_start(guess.word());
@@ -463,12 +482,14 @@ pub fn slash_word(text: []const u8, triggers: *const state.TriggerTable) ?[]cons
 /// The bytes before the caret that a `$` token may have (src/trigger/trigger.odin:28).
 const SKILL_SCAN_MAX = 4096;
 
-/// A `$` token: `start` is the byte of the `$`, `query` the name typed after it.
+/// A skill trigger token (`$` anywhere or `/` mid-prompt): `start` is the byte of the
+/// trigger symbol and `query` is the filter text typed after it.
 pub const SkillToken = struct { start: u32, query: []const u8 };
 
-/// The `$` token that the caret ends, as src/trigger/trigger.odin:88 detects it: a token that
-/// starts with the skills symbol (`$`), then name bytes; a digit first is a price (`$20`), no
-/// token.
+/// The skill token that the caret ends: a token starting at column 0 or after whitespace/newline
+/// with either the skills symbol (`$`) or mid-prompt commands symbol (`/`), followed by name
+/// bytes. A leading digit (`$20`, `/20`) or non-name bytes (paths like `src/foo/bar`, URLs like
+/// `https://...`, or `/usr/local`) do not match.
 pub fn skill_token(text: []const u8, caret: u32, triggers: *const state.TriggerTable) ?SkillToken {
     if (caret > text.len) return null;
     var start = caret;
@@ -478,8 +499,14 @@ pub fn skill_token(text: []const u8, caret: u32, triggers: *const state.TriggerT
     }
     if (start == caret) return null;
     const first = first_code_point(text[start..caret]) orelse return null;
-    if (action_of(triggers, first.code_point) != .skills) return null;
     const query = text[start + first.width .. caret];
+    const action = action_of(triggers, first.code_point);
+    const allowed = switch (action) {
+        .skills => true,
+        .commands => start > 0 or std.mem.startsWith(u8, query, palette_file.SKILL_PREFIX),
+        .files, .bash, .off => false,
+    };
+    if (!allowed) return null;
     if (query.len > FILTER_BYTES_MAX) return null;
     if (query.len > 0 and std.ascii.isDigit(query[0])) return null;
     if (!name_bytes(query)) return null;
@@ -523,9 +550,9 @@ fn name_bytes(bytes: []const u8) bool {
     return true;
 }
 
-/// Accepting a skill row: `insert` opens the text and the `$` token goes, with the space after
-/// it when a space or the start is before it (src/trigger/trigger.odin:194-203). The caret
-/// goes where the token was.
+/// Accepting a skill row: replaces only the active trigger token (`start..caret`) with
+/// `insert`, preserving all text before and after the cursor. When `insert` ends with a space
+/// and the suffix already starts with a space, avoids doubling the space.
 pub fn skill_edit(
     text: []const u8,
     start: u32,
@@ -534,14 +561,20 @@ pub fn skill_edit(
 ) mention_file.Edit {
     assert(start < caret and caret <= text.len);
     assert(insert.len <= mention_file.INSERT_BYTES_MAX);
-    const before = text[0..start];
     const rest = text[caret..];
-    const space_before = before.len == 0 or before[before.len - 1] == ' ';
-    const drop: u32 = if (space_before and rest.len > 0 and rest[0] == ' ') 1 else 0;
-    var edit: mention_file.Edit = .{ .count = 2, .caret = @intCast(insert.len + start) };
-    edit.parts[0] = .{ .start = 0, .end = 0, .len = @intCast(insert.len) };
+    const trailing_space = insert.len > 0 and insert[insert.len - 1] == ' ';
+    const space_after = rest.len > 0 and rest[0] == ' ';
+    const replace_end: u32 = if (trailing_space and space_after) caret + 1 else caret;
+    var edit: mention_file.Edit = .{
+        .count = 1,
+        .caret = @intCast(start + insert.len),
+    };
+    edit.parts[0] = .{
+        .start = start,
+        .end = replace_end,
+        .len = @intCast(insert.len),
+    };
     @memcpy(edit.parts[0].bytes[0..insert.len], insert);
-    edit.parts[1] = .{ .start = start, .end = caret + drop };
     return edit;
 }
 
@@ -667,20 +700,47 @@ test "slash menu: the word after / at the start of the text, with no space" {
     try testing.expectEqual(1, last_codepoint_start("aé"));
 }
 
-// reference: src/trigger/trigger_test.odin:73
-test "slash menu: the $ skill token at the caret, as the reference detect" {
+test "slash menu: $ and mid-prompt / skill token detection and negative cases" {
     const brain = skill_token("use $brain", 10, TRIGGERS_DEFAULT).?;
     try testing.expectEqualStrings("brain", brain.query);
     try testing.expectEqual(4, brain.start);
     const empty = skill_token("$", 1, TRIGGERS_DEFAULT).?;
     try testing.expectEqualStrings("", empty.query);
+    try testing.expectEqual(0, empty.start);
+    const newline_dollar = skill_token("first\n$zig", 10, TRIGGERS_DEFAULT).?;
+    try testing.expectEqualStrings("zig", newline_dollar.query);
+    try testing.expectEqual(6, newline_dollar.start);
+
+    // Mid-prompt `/` after space or newline triggers skill token (including `/skill:NAME`).
+    const mid_slash = skill_token("review this using /zig", 22, TRIGGERS_DEFAULT).?;
+    try testing.expectEqualStrings("zig", mid_slash.query);
+    try testing.expectEqual(18, mid_slash.start);
+    const mid_skill_prefix = skill_token("review this using /skill:zig", 28, TRIGGERS_DEFAULT).?;
+    try testing.expectEqualStrings("skill:zig", mid_skill_prefix.query);
+    try testing.expectEqual(18, mid_skill_prefix.start);
+    const newline_slash = skill_token("first\n/ymir", 11, TRIGGERS_DEFAULT).?;
+    try testing.expectEqualStrings("ymir", newline_slash.query);
+    try testing.expectEqual(6, newline_slash.start);
+    const leading_skill = skill_token("/skill:zig fix this", 10, TRIGGERS_DEFAULT).?;
+    try testing.expectEqualStrings("skill:zig", leading_skill.query);
+    try testing.expectEqual(0, leading_skill.start);
+
+    // Negative cases: prices, words, paths, URLs, trailing space, start-of-prompt `/cmd`.
     try testing.expectEqual(null, skill_token("it costs $20", 12, TRIGGERS_DEFAULT));
     try testing.expectEqual(null, skill_token("$5", 2, TRIGGERS_DEFAULT));
     try testing.expectEqual(null, skill_token("a$b", 3, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("foo$bar", 7, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("price$10", 8, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("$ ", 2, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("use / ", 6, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("src/foo/bar", 11, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("https://example.com", 19, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("see /usr/local/bin", 18, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("ratio 1 /2", 10, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, skill_token("/compact now", 8, TRIGGERS_DEFAULT));
 }
 
-// reference: src/trigger/trigger_test.odin:168
-test "slash menu: accepting a $ skill puts it first and drops the token" {
+test "slash menu: accepting a skill replaces only the active token and preserves text around it" {
     const Case = struct {
         text: []const u8,
         caret: u32,
@@ -693,7 +753,7 @@ test "slash menu: accepting a $ skill puts it first and drops the token" {
             .text = "fix the bug $brai",
             .caret = 17,
             .insert = "/skill:brainstorm ",
-            .out = "/skill:brainstorm fix the bug ",
+            .out = "fix the bug /skill:brainstorm ",
             .at = 30,
         },
         .{
@@ -703,7 +763,21 @@ test "slash menu: accepting a $ skill puts it first and drops the token" {
             .out = "/skill:brainstorm please",
             .at = 18,
         },
-        .{ .text = "a $s b", .caret = 4, .insert = "/skill:x ", .out = "/skill:x a b", .at = 11 },
+        .{ .text = "a $s b", .caret = 4, .insert = "/skill:x ", .out = "a /skill:x b", .at = 11 },
+        .{
+            .text = "audit layout with /ymir now",
+            .caret = 23,
+            .insert = "/skill:ymir-ui ",
+            .out = "audit layout with /skill:ymir-ui now",
+            .at = 33,
+        },
+        .{
+            .text = "line1\n/zig\nline2",
+            .caret = 10,
+            .insert = "/skill:zig-lang ",
+            .out = "line1\n/skill:zig-lang \nline2",
+            .at = 22,
+        },
     };
     for (cases) |case| {
         const token = skill_token(case.text, case.caret, TRIGGERS_DEFAULT).?;

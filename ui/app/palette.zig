@@ -726,9 +726,11 @@ pub const Palette = struct {
             try palette.add(gpa, .command, command.name, command.description);
         }
         for (commands.skills) |skill| {
+            const trimmed = std.mem.trim(u8, skill.name, " \t\r\n");
+            if (trimmed.len == 0) continue;
             var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-            const name = std.mem.print(&name_buffer, SKILL_PREFIX ++ "{s}", .{skill.name}) catch
-                markdown.clip_utf8(skill.name, TEXT_BYTES_MAX);
+            const name = std.mem.print(&name_buffer, SKILL_PREFIX ++ "{s}", .{trimmed}) catch
+                markdown.clip_utf8(trimmed, TEXT_BYTES_MAX);
             const before = palette.entries.items.len;
             try palette.add(gpa, .skill, name, skill.description);
             if (palette.entries.items.len > before) palette.entries.items[before].on = skill.on;
@@ -867,29 +869,36 @@ pub const Palette = struct {
         return ranked(buffer, count, needle);
     }
 
-    /// The rows of the `$` menu: the session's skills by name, best match first, each
-    /// inserting its entry (src/gui/app_mention.odin:360).
+    /// The rows of the skill trigger menu (`$` anywhere or `/` mid-prompt): the session's
+    /// skills by name, best match first, each inserting its entry.
     pub fn skill_trigger_rows(
         palette: *const Palette,
         needle: []const u8,
         buffer: *[ROWS_MAX]Row,
     ) []const Row {
+        const query = if (std.mem.startsWith(u8, needle, SKILL_PREFIX))
+            needle[SKILL_PREFIX.len..]
+        else
+            needle;
         var count: usize = 0;
         for (palette.entries.items, 0..) |entry, index| {
             if (entry.kind != .skill) continue;
             if (count == ROWS_MAX) break;
-            const label = palette.text(entry.name);
+            const full = palette.text(entry.name);
+            const label = if (std.mem.startsWith(u8, full, SKILL_PREFIX))
+                full[SKILL_PREFIX.len..]
+            else
+                full;
+            if (label.len == 0) continue;
             buffer[count] = .{
-                .label = if (std.mem.startsWith(u8, label, SKILL_PREFIX))
-                    label[SKILL_PREFIX.len..]
-                else
-                    label,
+                .label = label,
                 .detail = palette.text(entry.detail),
+                .marked = entry.on,
                 .action = .{ .insert = @intCast(index) },
             };
             count += 1;
         }
-        return ranked(buffer, count, needle);
+        return ranked(buffer, count, query);
     }
 
     fn level_rows(
