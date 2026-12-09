@@ -1573,9 +1573,18 @@ test "sidebar: running subagents get rows before 70 ended ones; +N more counts t
     try s.frame();
     try T.expect(s.shown("child_0_0"));
     for (rows[0..6]) |row| try T.expect(s.app.subagents.find(row.session) != null);
+    try T.expectEqual(@as(u32, 12), s.app.subagent_counts(0).more);
     s.app.side.wheeled = true;
     s.app.side.first = std.math.maxInt(u32);
     try s.frame();
+    // Initially paginated to SUBAGENT_ROWS (16): 48 hidden loaded + 12 beyond the 64-slot cap.
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+60 more") != null);
+    // Expand all loaded rows; the 12 runs beyond the 64-slot cap remain in "+12 more".
+    for (0..3) |_| {
+        try s.click("subagent_more_0");
+        s.app.side.first = std.math.maxInt(u32);
+        try s.frame();
+    }
     try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more") != null);
 }
 
@@ -2033,4 +2042,187 @@ test "subagent_tabs: background remove adjusts earlier owner ranges after out-of
     try T.expectEqual(@as(u32, 0), bg_reg.owner_count);
     try T.expectEqual(@as(u32, 0), bg_reg.count);
     try T.expectEqual(@as(u32, 0), bg_reg.need_you_kept);
+}
+
+fn planned_child_count(app: *const App, owner: u32) u32 {
+    var n: u32 = 0;
+    for (app.side.lines()) |item| switch (item.line) {
+        .child => |c| if (c.owner == owner) {
+            n += 1;
+        },
+        else => {},
+    };
+    return n;
+}
+
+fn has_planned_subagent(app: *const App, owner: u32, id: []const u8) bool {
+    const idx = app.subagents.find(id) orelse return false;
+    for (app.side.lines()) |item| switch (item.line) {
+        .child => |c| if (c.owner == owner and c.index == @backingInt(idx)) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "sidebar subagent tree: connector lines clip to sessions viewport and never overlap footer" {
+    const heights = [_]f32{ 220, 235, 250, 265, 280, 295, 310 };
+    var saw_clipped_child = false;
+    for (heights) |height| {
+        var s: Screen = .{
+            .app = .init(gpa),
+            .ctx = try ymui.Context.create(gpa, .{}),
+            .t = .init(gpa, .pixels(.{ .width = 1400, .height = height }, 1)),
+        };
+        defer s.deinit();
+        try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+        try s.app.set_current("root");
+        try s.load_subagents(&.{
+            .{ .session = "w_lead", .state = "running", .name = "Lead" },
+            .{ .session = "w_sub1", .state = "running", .name = "Sub 1", .parent_id = "w_lead" },
+            .{ .session = "w_sub2", .state = "running", .name = "Sub 2", .parent_id = "w_lead" },
+            .{ .session = "w_sib", .state = "running", .name = "Sibling" },
+            .{ .session = "w_sib2", .state = "running", .name = "Sibling 2" },
+        });
+        const list_id = s.ctx.find_tag("sessions") orelse return error.TagNotFound;
+        const list = s.ctx.box_of(list_id) orelse return error.TagNotFound;
+        const foot_id = s.ctx.find_tag("side_foot") orelse return error.TagNotFound;
+        const foot = s.ctx.box_of(foot_id) orelse return error.TagNotFound;
+        const list_bottom = list.y + list.height;
+        try T.expect(foot.y >= list_bottom - 0.01);
+
+        // Confirm at least one height exercises a child row partially crossing the list bottom.
+        for (0..5) |idx| {
+            var tag_buf: [24]u8 = undefined;
+            const tag = std.mem.print(&tag_buf, "child_0_{d}", .{idx}) catch unreachable;
+            if (s.ctx.find_tag(tag)) |id| {
+                if (s.ctx.box_of(id)) |box| {
+                    if (box.y < list_bottom and box.y + box.height > list_bottom + 1) {
+                        saw_clipped_child = true;
+                    }
+                }
+            }
+        }
+
+        // Every faint 1 px tree connector inside the sidebar column must stay within `sessions`.
+        var tree_segments: u32 = 0;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .rectangle or c.data == .none) continue;
+            if (s.ctx.data.items[@backingInt(c.data)].color != .faint) continue;
+            if (c.box.width > 1.01 and c.box.height > 1.01) continue;
+            if (c.box.x < list.x or c.box.x >= list.x + list.width) continue;
+            tree_segments += 1;
+            try T.expect(c.box.y >= list.y - 0.01);
+            try T.expect(c.box.y + c.box.height <= list_bottom + 0.01);
+            try T.expect(c.box.y + c.box.height <= foot.y + 0.01);
+        }
+        try T.expect(tree_segments > 0);
+    }
+    try T.expect(saw_clipped_child);
+}
+
+test "sidebar: clicking +N more expands hidden subagents and Show less collapses back" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [24]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        const id = try std.mem.print(bytes, "w_{d:0>2}", .{i});
+        // Place a live reviewer nested under a finished late parent to verify ancestor retention.
+        if (i == 22) {
+            row.* = .{ .session = id, .state = "done", .name = "Finished parent" };
+        } else if (i == 23) {
+            row.* = .{
+                .session = id,
+                .state = "running",
+                .name = "Live reviewer",
+                .parent_id = rows[22].session,
+            };
+        } else {
+            row.* = .{
+                .session = id,
+                .state = if (i < 2) "running" else "done",
+                .name = "Worker",
+            };
+        }
+    }
+    try s.load_subagents(&rows);
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+    // Scroll to the bottom so "+8 more" is visible and clickable.
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(!s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+8 more") != null);
+    // Active nested reviewer and its finished parent are kept in the initial planned slice.
+    try T.expect(has_planned_subagent(&s.app, 0, "w_22"));
+    try T.expect(has_planned_subagent(&s.app, 0, "w_23"));
+
+    // Clicking "+8 more" expands the remaining 8 loaded rows and exposes "Show less".
+    try s.click("subagent_more_0");
+    try T.expectEqual(@as(u32, 24), planned_child_count(&s.app, 0));
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(!s.shown("subagent_more_0"));
+    try T.expect(s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Show less") != null);
+
+    // Clicking "Show less" collapses back to SUBAGENT_ROWS and restores "+8 more".
+    try s.click("subagent_less_0");
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(!s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+8 more") != null);
+}
+
+test "sidebar: +N more pages through 64 loaded subagents, indicates limit, and collapses" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [76]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{
+            .session = try std.mem.print(bytes, "r_{d:0>2}", .{i}),
+            .state = if (i < 4) "running" else "done",
+        };
+    }
+    try T.expect(s.app.load_subagents(&rows));
+    try s.frame();
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+
+    // Page through all 64 loaded items in SUBAGENT_MORE (16) increments.
+    const expected_shown = [_]u32{ 32, 48, 64 };
+    for (expected_shown) |want| {
+        s.app.side.wheeled = true;
+        s.app.side.first = std.math.maxInt(u32);
+        try s.frame();
+        try T.expect(s.shown("subagent_more_0"));
+        try s.click("subagent_more_0");
+        try T.expectEqual(want, planned_child_count(&s.app, 0));
+    }
+
+    // At the 64-run cap, "+12 more (limit 64)" and "Show less" both show; clicking explains cap.
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more (limit 64)") != null);
+    const toasts_before = s.app.toasts.items().len;
+    try s.click("subagent_more_0");
+    try T.expectEqual(toasts_before + 1, s.app.toasts.items().len);
+    try T.expectEqual(@as(u32, 64), planned_child_count(&s.app, 0));
+
+    // Clicking "Show less" collapses back to SUBAGENT_ROWS.
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try s.click("subagent_less_0");
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
 }
