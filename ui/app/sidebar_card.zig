@@ -7,6 +7,18 @@ const ymui = @import("ymui");
 const app_file = @import("app.zig");
 const subagents = @import("subagent_tabs.zig");
 const subagent_activity = @import("subagent_activity.zig");
+pub const card_associations = @import("card_associations.zig");
+
+pub const AssociationKind = card_associations.AssociationKind;
+pub const AssociationState = card_associations.AssociationState;
+pub const Association = card_associations.Association;
+pub const AssociationList = card_associations.AssociationList;
+pub const MAX_ASSOCIATIONS = card_associations.MAX_ASSOCIATIONS;
+pub const CHIP_BYTES_MAX = card_associations.CHIP_BYTES_MAX;
+pub const MODEL_BADGE_BYTES_MAX = card_associations.MODEL_BADGE_BYTES_MAX;
+pub const strip_markdown_links_for_preview = card_associations.strip_markdown_links_for_preview;
+pub const clip_grapheme_safe = card_associations.clip_grapheme_safe;
+pub const format_model_effort_badge = card_associations.format_model_effort_badge;
 
 const Context = ymui.Context;
 const elements = ymui.elements;
@@ -44,7 +56,7 @@ pub const METADATA_BYTES_MAX = subagent_activity.STATUS_BYTES_MAX + 64;
 pub const AWAITING_YOU_PREFIX = "awaiting cleanup · needs you: ";
 
 /// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
-pub const CardKind = enum(u8) { subagent, oracle, need_you };
+pub const CardKind = enum(u8) { subagent, oracle, need_you, associations };
 
 /// One waiting subagent entry shown on the "N need you" hover card.
 pub const NeedYouItem = struct {
@@ -61,10 +73,13 @@ pub const View = struct {
     kind: []const u8,
     /// The role's icon before `kind`, in `status_color`; `.none`: no icon.
     role_icon: ymui.command.Icon = .none,
+    /// Live compact model + effort badge (e.g. "Neon High" / "Opus High").
+    model_badge: []const u8 = "",
     title: []const u8,
     identity: []const u8,
     stats: []const u8 = "",
     metadata: []const u8,
+    associations: AssociationList = .{},
     description: []const u8 = "",
     description_kind: DescriptionKind = .description,
     progress: []const u8 = "",
@@ -81,6 +96,7 @@ pub const View = struct {
 /// Buffers holding formatted slices borrowed by `View` for one frame.
 pub const Buffers = struct {
     kind: [subagent_activity.METADATA_BYTES_MAX]u8 = undefined,
+    model_badge: [MODEL_BADGE_BYTES_MAX]u8 = undefined,
     identity: [IDENTITY_BYTES_MAX]u8 = undefined,
     stats: [subagent_activity.STATS_BYTES_MAX]u8 = undefined,
     metadata: [METADATA_BYTES_MAX]u8 = undefined,
@@ -105,6 +121,8 @@ pub const Subagent = struct {
     progress: []const u8 = "",
     /// What it does now, with its plan step and its net.
     now: subagent_activity.Now = .{},
+    /// Pre-populated associations (merged with refs extracted from title/description/task).
+    associations: AssociationList = .{},
     /// Unix timestamp in seconds when the subagent ended (0 if unknown or still running).
     ended_s: i64 = 0,
     /// Current Unix timestamp in seconds (0 if unknown).
@@ -226,13 +244,30 @@ pub fn subagent_view(subagent: Subagent, buffers: *Buffers) View {
     else
         .none;
 
+    const model_badge = format_model_effort_badge(
+        snap.model,
+        snap.thinking,
+        &buffers.model_badge,
+    );
+    var associations = subagent.associations;
+    const assoc_state: AssociationState = switch (subagent.state) {
+        .queued, .running, .sleeping => .running,
+        .done => .done,
+        .failed, .died, .cancelled => .failed,
+    };
+    associations.extract_from_text(subagent.title, subagent.title, assoc_state);
+    associations.extract_from_text(desc, subagent.title, assoc_state);
+    associations.extract_from_text(task, subagent.title, assoc_state);
+
     return .{
         .kind = subagent_activity.subagent_metadata_label(snap, &buffers.kind),
         .role_icon = subagent_activity.subagent_role_icon(snap.role, snap.specialty),
+        .model_badge = model_badge,
         .title = subagent.title,
         .identity = identity,
         .stats = stats,
         .metadata = metadata,
+        .associations = associations,
         .description = summary,
         .description_kind = summary_kind,
         .progress = subagent.progress,
@@ -423,8 +458,9 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     const small = ctx.label_size(.{ .role = .small }, "H").height;
     const medium = ctx.label_size(.{ .role = .medium }, "H").height;
     const identity_height: f32 = if (view.identity.len > 0) small else 0;
+    const assoc_height: f32 = if (view.associations.count() > 0) small else 0;
     const detail_height: f32 = if (view.detail.len > 0) small else 0;
-    const chrome = 2 * pad + medium + identity_height +
+    const chrome = 2 * pad + medium + identity_height + assoc_height +
         @as(f32, @floatFromInt(4 + stats_lines.count)) * small +
         gap_run + gap_reply + detail_height;
     const available = frame.height - 2 * margin - chrome;
@@ -523,7 +559,7 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
         .progress = prog_pieces.items[0..prog_count],
         .progress_more = prog_count < prog_pieces.items.len,
     };
-    try draw_overlay(ctx, x, y, width, height, .{ .card = &card });
+    _ = try draw_overlay(ctx, x, y, width, height, .{ .card = &card });
 }
 
 /// Hover card beside the sidebar "N need you" count row listing waiting subagents with
@@ -572,12 +608,182 @@ pub fn draw_need_you(
         .gap_run = gap_run,
         .gap_reply = gap_reply,
     };
-    try draw_overlay(ctx, x, y, width, height, .{ .need_you = &card });
+    _ = try draw_overlay(ctx, x, y, width, height, .{ .need_you = &card });
 }
+
+pub const AssocPopoverResult = struct {
+    overlay_id: ymui.Id = .none,
+    clicked: ?usize = null,
+};
+
+/// Bounded hover popover listing all associated issues, PRs, and subagents for a multi-ref chip.
+/// Clamped strictly within the frame so it never overflows or clips under adjacent rows.
+pub fn draw_associations_popover(
+    ctx: *Context,
+    anchor: Rect,
+    list: *const AssociationList,
+    gap_run: f32,
+) Error!AssocPopoverResult {
+    if (list.count() == 0) return .{};
+    const pixels = ctx.metrics.unit == .pixel;
+    const unit: f32 = if (pixels) ctx.metrics.line / 20 else 1;
+    const frame = ctx.metrics.size;
+    const pad: f32 = if (pixels) 10 * unit else 0;
+    const margin: f32 = if (pixels) MARGIN * unit else 1;
+    const width_max: f32 = if (pixels) 320 * unit else 36;
+    const width_min: f32 = if (pixels) 180 * unit else 16;
+    const max_avail_w = @max(0, frame.width - 2 * margin);
+    if (max_avail_w < width_min) return .{};
+    const width = @min(width_max, max_avail_w);
+    const inner = @max(1, width - 2 * pad);
+
+    // Place to the right of the anchor when room exists; else left; always clamped inside frame.
+    const right_x = anchor.x + anchor.width + margin;
+    const x = if (right_x + width <= frame.width - margin)
+        right_x
+    else if (anchor.x - margin - width >= margin)
+        anchor.x - margin - width
+    else
+        std.math.clamp(right_x, margin, @max(margin, frame.width - margin - width));
+
+    const small = ctx.label_size(.{ .role = .small }, "H").height;
+    const row_h: f32 = if (pixels) @max(small + 6 * unit, 22 * unit) else 1;
+    const header_h = small + (if (pixels) 4 * unit else 0);
+    const chrome = 2 * pad + header_h + (if (pixels) gap_run else 0);
+    const avail_h = frame.height - 2 * margin - chrome;
+    if (avail_h < row_h) return .{};
+
+    const max_rows: usize = @intFromFloat(@floor(avail_h / row_h));
+    var shown = @min(list.count(), max_rows);
+    var has_more = list.total() > shown;
+    if (has_more and shown > 0 and shown == max_rows) {
+        shown -= 1;
+        has_more = list.total() > shown;
+    }
+    const more_h: f32 = if (has_more) small else 0;
+    const height = chrome + @as(f32, @floatFromInt(shown)) * row_h + more_h;
+    const y = std.math.clamp(anchor.y, margin, @max(margin, frame.height - margin - height));
+
+    var popover: AssocPopover = .{
+        .list = list,
+        .shown = shown,
+        .has_more = has_more,
+        .pixels = pixels,
+        .unit = unit,
+        .width = width,
+        .height = height,
+        .inner = inner,
+        .pad = pad,
+        .header_h = header_h,
+        .row_h = row_h,
+        .small = small,
+        .gap_run = gap_run,
+    };
+    const overlay_id = try draw_overlay(
+        ctx,
+        x,
+        y,
+        width,
+        height,
+        .{ .associations = &popover },
+    );
+    return .{ .overlay_id = overlay_id, .clicked = popover.clicked };
+}
+
+const AssocPopover = struct {
+    list: *const AssociationList,
+    shown: usize,
+    has_more: bool,
+    pixels: bool,
+    unit: f32,
+    width: f32,
+    height: f32,
+    inner: f32,
+    pad: f32,
+    header_h: f32,
+    row_h: f32,
+    small: f32,
+    gap_run: f32,
+    clicked: ?usize = null,
+
+    fn draw_rows(pop: *AssocPopover, ctx: *Context) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var box = try tree.begin(ctx, div().at(@src()).flex_col().w(.{ .fixed = pop.width })
+            .h(.{ .fixed = pop.height }));
+        if (pop.pad > 0) try box.lower(ctx, div().h(.{ .fixed = pop.pad }));
+        var content = try box.begin(ctx, div().at(@src()).flex_row().w(.{ .fixed = pop.width }));
+        if (pop.pad > 0) try content.lower(ctx, div().w(.{ .fixed = pop.pad }));
+        var col = try content.begin(ctx, div().at(@src()).flex_col().w(.{ .fixed = pop.inner }));
+
+        var head_buf: [48]u8 = undefined;
+        const head_text = std.mem.print(&head_buf, "Linked ({d})", .{pop.list.total()}) catch
+            "Linked";
+        try col.lower(
+            ctx,
+            div().w(.{ .fixed = pop.inner }).h(.{ .fixed = pop.header_h }).items_center()
+                .child(elements.fmt_text("{s}", .{head_text}).text_role(.small).text_color(.muted)
+                .whitespace_nowrap()),
+        );
+        if (pop.pixels and pop.gap_run > 0) try col.lower(ctx, div().h(.{ .fixed = pop.gap_run }));
+
+        const dot_w = ctx.text_size(.small, "● ").width;
+        const gap_w: f32 = if (pop.pixels) 6 * pop.unit else 1;
+        var tag_buf: [32]u8 = undefined;
+        var title_fit_buf: [LINE_BYTES_MAX]u8 = undefined;
+
+        for (0..pop.shown) |idx| {
+            const item = pop.list.get(idx);
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+            if (hit.clicked) pop.clicked = idx;
+            const row_tag = std.mem.print(&tag_buf, "assoc_item_{d}", .{idx}) catch "assoc_item";
+            const label_w = ctx.text_size(.small, item.label).width;
+            const title_room = @max(0, pop.inner - dot_w - label_w - 2 * gap_w);
+            const shown_title = if (item.title.len > 0 and title_room > 0)
+                fit_role(ctx, .small, item.title, title_room, &title_fit_buf)
+            else
+                "";
+            var row_el = div().with_id(row_id).tag(row_tag).semantic(.button)
+                .flex_row().w(.{ .fixed = pop.inner }).h(.{ .fixed = pop.row_h })
+                .items_center().overflow_x_hidden();
+            if (hit.hovered) row_el = row_el.bg(.hover).rounded(.round);
+            _ = row_el.child(elements.text("●").text_role(.small)
+                .text_color(item.state.color()).whitespace_nowrap())
+                .child(div().w(.{ .fixed = gap_w }))
+                .child(elements.fmt_text("{s}", .{item.label}).text_role(.small)
+                .text_color(.strong).whitespace_nowrap());
+            if (shown_title.len > 0) {
+                _ = row_el.child(div().w(.{ .fixed = gap_w }))
+                    .child(elements.fmt_text("{s}", .{shown_title}).text_role(.small)
+                    .text_color(.muted).whitespace_nowrap());
+            }
+            try col.lower(ctx, row_el);
+        }
+
+        if (pop.has_more) {
+            const extra = pop.list.total() -| pop.shown;
+            var more_buf: [32]u8 = undefined;
+            const more_text = std.mem.print(&more_buf, "+{d} more", .{extra}) catch "+more";
+            try col.lower(
+                ctx,
+                div().w(.{ .fixed = pop.inner }).h(.{ .fixed = pop.small }).items_center()
+                    .child(elements.fmt_text("{s}", .{more_text}).text_role(.small)
+                    .text_color(.faint_text).whitespace_nowrap()),
+            );
+        }
+
+        col.end(ctx);
+        if (pop.pad > 0) try content.lower(ctx, div().w(.{ .fixed = pop.pad }));
+        content.end(ctx);
+        box.end(ctx);
+    }
+};
 
 const OverlayBody = union(enum) {
     card: *Card,
     need_you: *NeedYouCard,
+    associations: *AssocPopover,
 };
 
 fn draw_overlay(
@@ -587,12 +793,20 @@ fn draw_overlay(
     width: f32,
     height: f32,
     body: OverlayBody,
-) Error!void {
-    _ = try ymui.Overlay.new()
+) Error!ymui.Id {
+    const tag: []const u8 = switch (body) {
+        .card, .need_you => "subagent_card",
+        .associations => "assoc_popover",
+    };
+    const direction: ymui.element.Direction = switch (body) {
+        .card, .need_you => .row,
+        .associations => .column,
+    };
+    const id = try ymui.Overlay.new()
         .origin(.{ .x = x, .y = y })
         .card(.{
-            .tag = "subagent_card",
-            .direction = .row,
+            .tag = tag,
+            .direction = direction,
             .width = .{ .fixed = width },
             .height = .{ .fixed = height },
             .fill = .surface,
@@ -606,7 +820,9 @@ fn draw_overlay(
     switch (body) {
         .card => |card| try elements.mount(ctx, Card, card, Card.render),
         .need_you => |card| try elements.mount(ctx, NeedYouCard, card, NeedYouCard.render),
+        .associations => |pop| try pop.draw_rows(ctx),
     }
+    return id;
 }
 
 fn first_cleanup_line(text: []const u8) []const u8 {
@@ -703,6 +919,13 @@ const Card = struct {
             _ = column.child(line(ctx, card.stats.slice(index), .small, .muted, true, inner));
         }
         _ = column.child(line(ctx, view.metadata, .small, view.status_color, true, inner));
+        if (view.associations.count() > 0) {
+            var chip_buf: [CHIP_BYTES_MAX]u8 = undefined;
+            const chip = view.associations.format_chip(&chip_buf);
+            if (chip.len > 0) {
+                _ = column.child(line(ctx, chip, .small, .accent, true, inner));
+            }
+        }
         if (card.pieces.len > 0) {
             _ = column.child(space(card.gap_run));
             wrapped(ctx, column, card.description, card.pieces, card.more, inner);
@@ -820,16 +1043,36 @@ fn line(
         .whitespace_nowrap());
 }
 
-/// The kind line: the role's icon, then the role and the agent, centered together.
+/// The kind line: the role's icon, role/agent, and optional live model+effort pill.
 fn role_line(ctx: *const Context, view: *const View, width: f32) Element {
-    if (view.role_icon == .none) return line(ctx, view.kind, .small, .muted, true, width);
-    const side = view.role_icon.side(&ctx.metrics);
+    const has_badge = view.model_badge.len > 0;
+    const side: f32 = if (view.role_icon == .none) 0 else view.role_icon.side(&ctx.metrics);
+    if (!has_badge and view.role_icon == .none) {
+        return line(ctx, view.kind, .small, .muted, true, width);
+    }
+    const badge_gap: f32 = if (has_badge) 6 else 0;
+    const badge_pad: f32 = if (has_badge) 10 else 0;
+    const badge_w: f32 = if (has_badge)
+        ctx.text_size(.small, view.model_badge).width + badge_pad
+    else
+        0;
+    const kind_room = @max(0, width - side - badge_gap - badge_w);
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
-    const shown = fit_role(ctx, .small, view.kind, @max(0, width - side), &buffer);
-    return div().w(.{ .fixed = width }).overflow_x_hidden().justify_center().items_center()
-        .child(ymui.components.IconTile.new(view.role_icon, side).text_color(view.status_color))
-        .child(elements.fmt_text("{s}", .{shown}).text_role(.small).text_color(.muted)
+    const shown = fit_role(ctx, .small, view.kind, kind_room, &buffer);
+    const row = div().w(.{ .fixed = width }).overflow_x_hidden().justify_center().items_center();
+    if (view.role_icon != .none) {
+        _ = row.child(ymui.components.IconTile.new(view.role_icon, side)
+            .text_color(view.status_color));
+    }
+    _ = row.child(elements.fmt_text("{s}", .{shown}).text_role(.small).text_color(.muted)
         .whitespace_nowrap());
+    if (has_badge) {
+        _ = row.child(space(badge_gap))
+            .child(div().tag("card_model_badge").bg(.raised).rounded(.round).px(.xs)
+            .child(elements.fmt_text("{s}", .{view.model_badge}).text_role(.small)
+            .text_color(.accent).whitespace_nowrap()));
+    }
+    return row;
 }
 
 /// An empty room `size` wide in a row, or high in a column; none for a size of 0.
@@ -845,31 +1088,36 @@ fn joined(buffer: *[LINE_BYTES_MAX]u8, label: []const u8, text: []const u8) []co
     return buffer[0 .. head.len + rest.len];
 }
 
-/// `text` on one line: each control character and line or paragraph separator becomes a space
-/// (side_card_inline, src/gui/app_sidebar_card.odin:96-114). Cut at a codepoint to `out`.
+/// `text` on one line: strips Markdown links before truncation so long paths keep verdicts,
+/// turns control and separator runes into spaces, and clips on grapheme boundaries.
 fn inline_text(out: []u8, text: []const u8) []const u8 {
+    if (out.len == 0 or text.len == 0) return "";
+    const scan_slice = clip_grapheme_safe(text, INLINE_SCAN_MAX);
+    const scan_truncated = scan_slice.len < text.len;
+    var stripped_buf: [INLINE_SCAN_MAX]u8 = undefined;
+    const stripped = strip_markdown_links_for_preview(scan_slice, &stripped_buf);
+
     var length: usize = 0;
-    const view = std.unicode.Utf8View.init(text) catch return "";
+    const view = std.unicode.Utf8View.init(stripped) catch return "";
     var it = view.iterator();
-    var scanned: usize = 0;
     while (it.nextCodepointSlice()) |bytes| {
-        if (scanned >= INLINE_SCAN_MAX) {
-            const ell = "…";
-            if (length + ell.len <= out.len) {
-                @memcpy(out[length..][0..ell.len], ell);
-                length += ell.len;
-            }
-            break;
-        }
-        scanned += bytes.len;
         const cp = std.unicode.utf8Decode(bytes) catch unreachable; // A valid view.
         const blank = cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or cp == 0x2028 or cp == 0x2029;
         const size = if (blank) 1 else bytes.len;
-        if (length + size > out.len) break;
+        if (length + size > out.len) {
+            return clip_grapheme_safe(out[0..length], length);
+        }
         if (blank) out[length] = ' ' else @memcpy(out[length..][0..bytes.len], bytes);
         length += size;
     }
-    return out[0..length];
+    if (scan_truncated) {
+        const ell = "…";
+        if (length + ell.len <= out.len) {
+            @memcpy(out[length..][0..ell.len], ell);
+            length += ell.len;
+        }
+    }
+    return clip_grapheme_safe(out[0..length], length);
 }
 
 /// side_card_line (src/gui/app_sidebar_card.odin:116-121): the text when it fits and no line
@@ -903,6 +1151,10 @@ fn fit_role(
 }
 
 const testing = std.testing;
+
+test {
+    _ = card_associations;
+}
 
 // reference: src/gui/app_sidebar_card.odin:20 (subagent_card_view)
 test "sidebar_card: subagent_view includes stats, activity, cleanup and age" {
@@ -1173,4 +1425,150 @@ test "sidebar_card: running subagent shows loading state, not empty text, in fra
             std.mem.find(u8, t.recorded(), "Why it failed: No error details recorded.") != null,
         );
     }
+}
+
+test "sidebar_card: markdown link in long result strips URL before truncation so verdict survives" {
+    const gpa = testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 480 }, 1));
+    defer t.deinit();
+
+    const Screen = struct {
+        pub fn run(_: *@This(), c: *Context) Error!void {
+            var bufs: Buffers = .{};
+            const view = subagent_view(.{
+                .title = "Review",
+                .id = "yw_link",
+                .state = .done,
+                .result = "Checked [sidebar.zig](file:///Users/dev/very/deep/worktree/path/" ++
+                    "with/lots/of/nested/folders/to/push/verdict/past/truncation/" ++
+                    "ui/app/sidebar.zig#L10-L99) — PASS",
+            }, &bufs);
+            try draw(c, .{ .x = 8, .y = 20, .width = 180, .height = 24 }, view, 6, 8);
+        }
+    };
+    var screen: Screen = .{};
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Checked sidebar.zig") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "PASS") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "file:///") == null);
+}
+
+test "sidebar_card: running subagent displays live model and effort badge before completion" {
+    var bufs: Buffers = .{};
+    const neon = subagent_view(.{
+        .title = "Implement",
+        .id = "yw_neon",
+        .state = .running,
+        .snapshot = .{
+            .state = .running,
+            .model = "antigravity/gemini-4-neon",
+            .thinking = "high",
+        },
+    }, &bufs);
+    try testing.expectEqualStrings("Neon High", neon.model_badge);
+
+    var bufs2: Buffers = .{};
+    const opus = subagent_view(.{
+        .title = "Review",
+        .id = "yw_opus",
+        .state = .running,
+        .snapshot = .{
+            .state = .running,
+            .model = "anthropic/claude-opus-4-6",
+            .thinking = "high",
+        },
+    }, &bufs2);
+    try testing.expectEqualStrings("Opus High", opus.model_badge);
+
+    const gpa = testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 480 }, 1));
+    defer t.deinit();
+    const Screen = struct {
+        pub fn run(_: *@This(), c: *Context) Error!void {
+            var b: Buffers = .{};
+            const view = subagent_view(.{
+                .title = "Implement",
+                .id = "yw_live",
+                .state = .running,
+                .snapshot = .{
+                    .state = .running,
+                    .model = "antigravity/gemini-4-neon",
+                    .thinking = "high",
+                },
+            }, &b);
+            try draw(c, .{ .x = 8, .y = 20, .width = 180, .height = 24 }, view, 6, 8);
+        }
+    };
+    var screen: Screen = .{};
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("card_model_badge") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Neon High") != null);
+}
+
+test "sidebar_card: draw_associations_popover renders bounded rows and routes click" {
+    const gpa = testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    defer t.deinit();
+
+    var list: AssociationList = .{};
+    list.append(.{
+        .kind = .issue,
+        .number = 123,
+        .title = "Card display polish",
+        .state = .open,
+    });
+    list.append(.{
+        .kind = .pr,
+        .number = 45,
+        .title = "Multi-issue hover popover",
+        .state = .merged,
+    });
+    list.append(.{
+        .kind = .issue,
+        .number = 200,
+        .title = "Waiting on you indicator",
+        .state = .open,
+    });
+    list.append(.{
+        .kind = .subagent,
+        .label = "reviewer",
+        .title = "Review diff",
+        .state = .running,
+    });
+
+    const Screen = struct {
+        list: *const AssociationList,
+        last_clicked: ?usize = null,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            const res = try draw_associations_popover(
+                c,
+                .{ .x = 120, .y = 40, .width = 64, .height = 22 },
+                self.list,
+                6,
+            );
+            if (res.clicked) |idx| self.last_clicked = idx;
+        }
+    };
+    var screen: Screen = .{ .list = &list };
+    _ = try t.settle(ctx, &screen);
+    const pop_id = ctx.find_tag("assoc_popover") orelse return error.MissingPopover;
+    const box = ctx.box_of(pop_id) orelse return error.MissingPopoverBox;
+    try testing.expect(box.x >= 0 and box.y >= 0);
+    try testing.expect(box.x + box.width <= 640);
+    try testing.expect(box.y + box.height <= 400);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Linked (4)") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "#123") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "PR #45") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "#200") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "reviewer") != null);
+
+    try t.click_tag(ctx, "assoc_item_1");
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(@as(?usize, 1), screen.last_clicked);
 }

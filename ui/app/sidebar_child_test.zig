@@ -2226,3 +2226,142 @@ test "sidebar: +N more pages through 64 loaded subagents, indicates limit, and c
     try s.click("subagent_less_0");
     try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
 }
+
+test "sidebar: running subagent row displays live model and effort badge before completion" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 360;
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{
+            .session = "r_neon",
+            .name = "coder",
+            .state = "running",
+            .model = "antigravity/gemini-4-neon",
+            .effort = .high,
+        },
+        .{
+            .session = "r_opus",
+            .name = "reviewer",
+            .state = "running",
+            .model = "anthropic/claude-opus-4-6",
+            .effort = .high,
+        },
+    });
+    try T.expect(s.shown("subagent_model_badge"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Neon High") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Opus High") != null);
+}
+
+test "sidebar: compact association chip shows single ref or +N summary with bounded hover popover" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 340;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_none", .title = "Plain session", .status = .idle },
+        .{ .id = "s_one", .title = "fix{issue=\"#123\"} single ref", .status = .idle },
+        .{
+            .id = "s_many",
+            .title = "fix{issue=\"#123\"} fix{pr=\"#45\"} #200 PR #99",
+            .status = .running,
+        },
+    });
+    try s.app.set_current("s_many");
+    try s.frame();
+
+    // 0 refs -> no chip; 1 ref -> single chip "#123"; 4 refs -> "#123 +3".
+    try T.expect(!s.shown("session_assoc_0"));
+    try T.expect(s.shown("session_assoc_1"));
+    try T.expect(s.shown("session_assoc_2"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"#123\"") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"#123 +3\"") != null);
+    try T.expect(!s.shown("assoc_popover"));
+
+    // Hovering the single-ref chip does not open the multi-item popover.
+    try s.t.move_to(s.ctx, "session_assoc_1");
+    try s.frame();
+    try T.expect(!s.shown("assoc_popover"));
+
+    // Hovering the multi-ref chip opens the bounded hover popover listing all 4 items.
+    try s.t.move_to(s.ctx, "session_assoc_2");
+    try s.frame();
+    const pop_id = s.ctx.find_tag("assoc_popover") orelse return error.MissingAssocPopover;
+    const box = s.ctx.box_of(pop_id) orelse return error.MissingAssocPopoverBox;
+    try T.expect(box.x >= 0 and box.y >= 0);
+    try T.expect(box.x + box.width <= 1400);
+    try T.expect(box.y + box.height <= 900);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Linked (4)") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "PR #45") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "#200") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "PR #99") != null);
+
+    // Clicking an item in the popover records activation and closes the popover.
+    try s.click("assoc_item_1");
+    try T.expect(!s.shown("assoc_popover"));
+    try T.expect(s.app.side.last_activated_assoc != null);
+    try T.expectEqualStrings("PR #45", s.app.side.last_activated_assoc.?.view().label);
+}
+
+test "sidebar: Waiting on you derives live count, routes clicks, and hides when cleared" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 340;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_app", .title = "Deploy lane", .status = .running },
+        .{ .id = "s_ask", .title = "Design lane", .status = .running },
+        .{ .id = "s_mcp", .title = "GitHub sync", .status = .running },
+        .{ .id = "s_cur", .title = "Active lane", .status = .idle },
+    });
+    try s.app.set_current("s_cur");
+    try s.frame();
+
+    // Empty state -> hidden (zero visual noise).
+    var list: sidebar.WaitingList = .{};
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 0), list.count());
+    try T.expect(!s.shown("waiting_on_you"));
+
+    // Pending approval + ask_user + wait_continue -> count 3.
+    s.app.sessions.items[0].set_waiting_prompt("Allow bash command?", false);
+    s.app.sessions.items[1].set_waiting_prompt("Which branch should we target?", true);
+    s.app.continuation.set(1_700_000_000_000, true, "in 5m", "Resume integration");
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 3), list.count());
+    try T.expectEqual(sidebar.WaitingKind.approval, list.slice()[0].kind);
+    try T.expectEqual(sidebar.WaitingKind.ask_user, list.slice()[1].kind);
+    try T.expectEqual(sidebar.WaitingKind.wait_continue, list.slice()[2].kind);
+    try s.frame();
+    try T.expect(s.shown("waiting_on_you"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Waiting on you (3)") != null);
+
+    // Add MCP auth waiting prompt -> count 4 with .mcp_auth kind.
+    s.app.sessions.items[2].set_waiting_prompt("Authenticate MCP server github", false);
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 4), list.count());
+    try T.expectEqual(sidebar.WaitingKind.mcp_auth, list.slice()[2].kind);
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Waiting on you (4)") != null);
+
+    // Clicking the pill expands actionable items; clicking item 0 jumps to s_app.
+    try s.click("waiting_on_you");
+    try T.expect(s.shown("waiting_item_0"));
+    try T.expect(s.shown("waiting_item_1"));
+    try T.expect(s.shown("waiting_item_2"));
+    try T.expect(s.shown("waiting_item_3"));
+    try s.click("waiting_item_0");
+    try T.expectEqual(@as(u32, 0), s.app.selected);
+    try T.expectEqual(@import("app.zig").Intent{ .open = 0 }, s.app.take_intent());
+    try T.expect(!s.app.side.waiting_expanded);
+
+    // Clearing all live waiting conditions drops count to 0 and hides the pill automatically.
+    s.app.sessions.items[0].set_waiting_prompt("", false);
+    s.app.sessions.items[1].set_waiting_prompt("", false);
+    s.app.sessions.items[2].set_waiting_prompt("", false);
+    s.app.continuation.clear();
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 0), list.count());
+    try s.frame();
+    try T.expect(!s.shown("waiting_on_you"));
+}

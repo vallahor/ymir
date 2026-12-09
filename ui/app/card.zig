@@ -21,7 +21,9 @@ const assert = std.debug.assert;
 const ask_card = @import("ask_card.zig");
 const AskCard = ask_card.AskCard;
 pub const dialogs = @import("dialogs.zig");
-const clip_utf8 = ymui.markdown.clip_utf8;
+const card_associations = @import("card_associations.zig");
+pub const strip_markdown_links_for_preview = card_associations.strip_markdown_links_for_preview;
+pub const clip_grapheme_safe = card_associations.clip_grapheme_safe;
 
 /// A longer request id is not shown as a card.
 pub const REQUEST_BYTES_MAX = 128;
@@ -190,7 +192,7 @@ pub const Card = struct {
             card.code_scroll = 0;
             // Editor dialogs prefill from `default`; other kinds start empty.
             if (kind == .editor and view.default_text.len > 0) {
-                const prefill = clip_utf8(view.default_text, INPUT_BYTES_MAX);
+                const prefill = clip_grapheme_safe(view.default_text, INPUT_BYTES_MAX);
                 @memcpy(card.input_bytes[0..prefill.len], prefill);
                 card.input_len = @intCast(prefill.len);
             } else {

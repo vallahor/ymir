@@ -5,6 +5,7 @@ const ymui = @import("ymui");
 const plan_view = @import("plan_view.zig");
 const subagent_activity = @import("subagent_activity.zig");
 const subagent_tabs = @import("subagent_tabs.zig");
+const card_associations = @import("card_associations.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
@@ -20,6 +21,130 @@ pub const COUNT_TIP =
 
 pub const COUNT_BYTES_MAX = 40;
 pub const DETAIL_BYTES_MAX = 256;
+pub const WAITING_ITEMS_MAX: usize = 32;
+pub const WAITING_TEXT_BYTES_MAX: usize = 128;
+
+/// Closed set of live attention kinds unified under the sidebar "Waiting on you" indicator.
+pub const WaitingKind = enum(u8) {
+    approval,
+    ask_user,
+    wait_continue,
+    mcp_auth,
+
+    pub fn label(kind: WaitingKind) []const u8 {
+        return switch (kind) {
+            .approval => "Approval",
+            .ask_user => "Question",
+            .wait_continue => "Continue",
+            .mcp_auth => "MCP auth",
+        };
+    }
+
+    pub fn icon(kind: WaitingKind) ymui.command.Icon {
+        return switch (kind) {
+            .approval => .shield,
+            .ask_user => .circle_alert,
+            .wait_continue => .clock,
+            .mcp_auth => .link,
+        };
+    }
+
+    pub fn color(kind: WaitingKind) ColorToken {
+        return switch (kind) {
+            .approval, .ask_user, .mcp_auth => .warning,
+            .wait_continue => .accent,
+        };
+    }
+};
+
+/// One live actionable item waiting on the user, derived directly from live state.
+pub const WaitingItem = struct {
+    kind: WaitingKind = .approval,
+    session_index: ?u32 = null,
+    subagent_index: ?u32 = null,
+    title_buf: [WAITING_TEXT_BYTES_MAX]u8 = undefined,
+    title_len: u8 = 0,
+    detail_buf: [WAITING_TEXT_BYTES_MAX]u8 = undefined,
+    detail_len: u8 = 0,
+
+    pub fn title(self: *const WaitingItem) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+
+    pub fn detail(self: *const WaitingItem) []const u8 {
+        return self.detail_buf[0..self.detail_len];
+    }
+};
+
+/// Bounded, stack-allocated list of live "Waiting on you" items (zero stale state, zero leaks).
+pub const WaitingList = struct {
+    items: [WAITING_ITEMS_MAX]WaitingItem = undefined,
+    len: usize = 0,
+    overflow: u32 = 0,
+
+    pub fn clear(self: *WaitingList) void {
+        self.len = 0;
+        self.overflow = 0;
+    }
+
+    pub fn count(self: *const WaitingList) usize {
+        return self.len + self.overflow;
+    }
+
+    pub fn slice(self: *const WaitingList) []const WaitingItem {
+        return self.items[0..self.len];
+    }
+
+    pub fn append(
+        self: *WaitingList,
+        kind: WaitingKind,
+        session_index: ?u32,
+        subagent_index: ?u32,
+        title_text: []const u8,
+        detail_text: []const u8,
+    ) void {
+        if (self.len >= WAITING_ITEMS_MAX) {
+            self.overflow += 1;
+            return;
+        }
+        var item: WaitingItem = .{
+            .kind = kind,
+            .session_index = session_index,
+            .subagent_index = subagent_index,
+        };
+        var strip_buf: [WAITING_TEXT_BYTES_MAX * 2]u8 = undefined;
+        const clean_title = std.mem.trim(
+            u8,
+            card_associations.strip_markdown_links_for_preview(title_text, &strip_buf),
+            " \t\r\n",
+        );
+        const clipped_title = card_associations.clip_grapheme_safe(clean_title, item.title_buf.len);
+        @memcpy(item.title_buf[0..clipped_title.len], clipped_title);
+        item.title_len = @intCast(clipped_title.len);
+
+        const clean_detail = std.mem.trim(
+            u8,
+            card_associations.strip_markdown_links_for_preview(detail_text, &strip_buf),
+            " \t\r\n",
+        );
+        const clipped_detail = card_associations.clip_grapheme_safe(
+            clean_detail,
+            item.detail_buf.len,
+        );
+        @memcpy(item.detail_buf[0..clipped_detail.len], clipped_detail);
+        item.detail_len = @intCast(clipped_detail.len);
+
+        self.items[self.len] = item;
+        self.len += 1;
+    }
+
+    /// Format `"Waiting on you (N)"` or `""` when empty.
+    pub fn format_header(self: *const WaitingList, buf: *[48]u8) []const u8 {
+        const total = self.count();
+        if (total == 0) return "";
+        return std.mem.print(buf, "Waiting on you ({d})", .{total}) catch "Waiting on you";
+    }
+};
 
 /// Display text for an available subagent plan, or "" when no plan is cached.
 pub fn subagent_detail_progress(gpa: Allocator, maybe_plan: ?plan_view.Plan) Allocator.Error![]u8 {
@@ -74,6 +199,8 @@ pub const DiffCounts = struct {
 pub const FormattedDetail = struct {
     status: []const u8,
     full_status: []const u8,
+    /// Live compact model + effort badge shown while running (e.g. "Neon High" / "Opus High").
+    model_badge: []const u8 = "",
     added: []const u8,
     deleted: []const u8,
     color: ColorToken,
@@ -83,6 +210,7 @@ pub const FormattedDetail = struct {
 pub const DetailBuffers = struct {
     status: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined,
     full_status: [DETAIL_BYTES_MAX]u8 = undefined,
+    model_badge: [card_associations.MODEL_BADGE_BYTES_MAX]u8 = undefined,
     added: [COUNT_BYTES_MAX]u8 = undefined,
     deleted: [COUNT_BYTES_MAX]u8 = undefined,
     shared: [COUNT_BYTES_MAX]u8 = undefined,
@@ -182,9 +310,19 @@ pub fn format_detail(
     else
         "";
 
+    const model_badge = if (snapshot.state.is_live() and snapshot.model.len > 0)
+        card_associations.format_model_effort_badge(
+            snapshot.model,
+            snapshot.thinking,
+            &bufs.model_badge,
+        )
+    else
+        "";
+
     return .{
         .status = status,
         .full_status = full_status,
+        .model_badge = model_badge,
         .added = added,
         .deleted = deleted,
         .color = color,
@@ -212,13 +350,24 @@ pub fn draw(
     const counts_w = (if (detail.added.len > 0) ctx.text_size(.mono, detail.added).width else 0) +
         (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
         (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
-    const status_room = @max(0, col_width - status_indent - counts_w);
+    const badge_gap: f32 = if (detail.model_badge.len > 0) @max(gap_run, 4) else 0;
+    const badge_w: f32 = if (detail.model_badge.len > 0)
+        ctx.text_size(.mono, detail.model_badge).width + badge_gap
+    else
+        0;
+    const base_status_room = @max(0, col_width - status_indent - counts_w);
+    const show_badge = detail.model_badge.len > 0 and base_status_room > badge_w + 24;
+    const status_room = if (show_badge)
+        @max(0, base_status_room - badge_w)
+    else
+        base_status_room;
     var status_fit_buf: [subagent_activity.NOW_BYTES_MAX + 4]u8 = undefined;
     var detail_fit_buf: [subagent_activity.NOW_BYTES_MAX + 4]u8 = undefined;
     var status_tip_buf: [DETAIL_BYTES_MAX * 2 + subagent_activity.NOW_BYTES_MAX * 2]u8 = undefined;
     var tip: std.Io.Writer = .fixed(&status_tip_buf);
     // The buffer holds every part whole: the writes cannot fail.
     tip.writeAll(detail.full_status) catch unreachable;
+    if (detail.model_badge.len > 0) tip.print(" · {s}", .{detail.model_badge}) catch unreachable;
     if (now.live) tip.print("\n{s}", .{now.line}) catch unreachable;
     if (progress_text.len > 0) tip.print("\n{s}", .{progress_text}) catch unreachable;
     if (now.detail.len > 0) tip.print("\n{s}", .{now.detail}) catch unreachable;
@@ -228,6 +377,7 @@ pub fn draw(
     var line: Line = .{
         .detail = detail,
         .ready = diff.ready,
+        .show_badge = show_badge,
         .status_indent = status_indent,
         .gap_run = gap_run,
         .status = sidebar_mod.fit_text(
@@ -257,6 +407,7 @@ pub fn draw(
 const Line = struct {
     detail: FormattedDetail,
     ready: bool,
+    show_badge: bool = false,
     status_indent: f32,
     gap_run: f32,
     status: []const u8,
@@ -272,6 +423,15 @@ const Line = struct {
         _ = row.child(div().w_full().overflow_x_hidden()
             .tooltip_with(line.status_tip, .{ .side = .above })
             .child(stat(line.status, detail.color)));
+        if (line.show_badge and detail.model_badge.len > 0) {
+            if (line.gap_run > 0) _ = row.child(div().w(.{ .fixed = line.gap_run }));
+            _ = row.child(div().tag("subagent_model_badge").items_center()
+                .tooltip_with(line.status_tip, .{ .side = .above })
+                .child(stat(detail.model_badge, .accent)));
+            if (detail.added.len > 0 or detail.deleted.len > 0) {
+                if (line.gap_run > 0) _ = row.child(div().w(.{ .fixed = line.gap_run }));
+            }
+        }
         if (detail.added.len > 0 or detail.deleted.len > 0) {
             const counts = div().items_center().tooltip_with(line.count_tip, .{ .side = .above });
             if (detail.added.len > 0) {
