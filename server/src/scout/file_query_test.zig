@@ -774,5 +774,17 @@ test "file_query: nested key segment fallback and agg string/array shorthands" {
         const res_arr = try file_query.execute_json(io, arena, tmp.dir, req_arr, .{});
         try testing.expect(!res_arr.failed);
         try testing.expectEqual(res_str.total, res_arr.total);
+
+        // Non-count "*" and empty parens fail closed consistently across backends.
+        for ([_][]const u8{ "\"sum(*)\"", "\"sum()\"", "\"avg\"" }) |bad_agg| {
+            const raw = try std.fmt.allocPrint(
+                arena,
+                "{{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"group\":\"type\",\"agg\":{s}}}",
+                .{bad_agg},
+            );
+            const req_bad = try parse_json(arena, raw);
+            const res_bad = try file_query.execute_json(io, arena, tmp.dir, req_bad, .{});
+            try testing.expect(res_bad.failed);
+        }
     }
 }

@@ -936,9 +936,22 @@ fn execute_single(
         raw_rows = prev_rows;
     } else if (std.meta.stringToEnum(RepoEntity, from_name)) |entity| {
         known_columns = entity_columns(entity);
-        // Validate `where` / `select` column names for non-AST entities.
+        // Validate `where` / `select` column names and AST-only fields for non-AST entities.
         if (entity != .ast) {
             try validate_entity_fields(arena, obj, known_columns, &issues);
+            if (obj.get("pattern") != null) {
+                const sugg = try ast_query.did_you_mean(
+                    arena,
+                    "pattern",
+                    RequestField.ALL_NAMES,
+                    3,
+                );
+                try issues.append(arena, .{
+                    .kind = .unknown_field,
+                    .message = "unknown query field \"pattern\" (only valid for from=\"ast\")",
+                    .did_you_mean = sugg,
+                });
+            }
         }
 
         // Resolve roots via scout's clean_roots
@@ -1477,14 +1490,17 @@ fn scan_entity(
     if (entity == .ast) {
         const ast_next =
             "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}";
+        const has_match = obj.get("match") != null;
+        const match_key: []const u8 = if (has_match) "match" else "pattern";
         if (obj.get("match") orelse obj.get("pattern")) |mv| {
             if (mv != .string or mv.string.len == 0) {
+                const msg = try std.fmt.allocPrint(
+                    arena,
+                    "\"{s}\" must be a nonempty string",
+                    .{match_key},
+                );
                 return .{
-                    .fatal_error = try format_error_prompt(
-                        arena,
-                        "\"match\" must be a nonempty string",
-                        ast_next,
-                    ),
+                    .fatal_error = try format_error_prompt(arena, msg, ast_next),
                 };
             }
             ast_match_src = mv.string;
@@ -2427,13 +2443,16 @@ const AggSpec = struct {
 fn parse_agg_expr_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } {
     const s = std.mem.trim(u8, raw, " \t");
     if (std.meta.stringToEnum(AggOp, s)) |op| {
-        return .{ .op = op, .field = "*" };
+        if (op != .count) return null;
+        return .{ .op = .count, .field = "*" };
     }
     const open = std.mem.findScalar(u8, s, '(') orelse return null;
     if (s[s.len - 1] != ')') return null;
     const fname = std.mem.trim(u8, s[0..open], " \t");
     const op = std.meta.stringToEnum(AggOp, fname) orelse return null;
     const field = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+    const is_star = field.len == 0 or std.mem.eql(u8, field, "*");
+    if (op != .count and is_star) return null;
     return .{ .op = op, .field = if (field.len == 0) "*" else field };
 }
 
@@ -2466,12 +2485,22 @@ fn apply_group_agg(
     if (agg_val) |av| {
         switch (av) {
             .string => |s| try append_shorthand_agg_spec(arena, s, &specs, issues),
-            .array => |arr| for (arr.items) |item| {
-                if (item == .string) {
-                    try append_shorthand_agg_spec(arena, item.string, &specs, issues);
+            .array => |arr| {
+                if (arr.items.len == 0) {
+                    try append_unique_issue(arena, issues, .unknown_agg, "[]", &.{});
+                }
+                for (arr.items) |item| {
+                    if (item == .string) {
+                        try append_shorthand_agg_spec(arena, item.string, &specs, issues);
+                    } else {
+                        try append_unique_issue(arena, issues, .unknown_agg, "non-string", &.{});
+                    }
                 }
             },
             .object => {
+                if (av.object.count() == 0) {
+                    try append_unique_issue(arena, issues, .unknown_agg, "{}", &.{});
+                }
                 var it = av.object.iterator();
                 while (it.next()) |entry| {
                     const alias = entry.key_ptr.*;
@@ -2555,14 +2584,14 @@ fn apply_group_agg(
                                 }
                             }
                         },
-                        else => {},
+                        else => try append_unique_issue(arena, issues, .unknown_agg, alias, &.{}),
                     }
                 }
             },
-            else => {},
+            else => try append_unique_issue(arena, issues, .unknown_agg, "invalid", &.{}),
         }
     }
-    if (specs.items.len == 0) {
+    if (agg_val == null and specs.items.len == 0) {
         try specs.append(arena, .{ .alias = "count", .op = .count, .field = "*" });
     }
 

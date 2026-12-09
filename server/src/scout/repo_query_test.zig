@@ -1871,5 +1871,46 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
             true,
         );
         try std.testing.expect(r_bad.failed);
+
+        // Reject bare non-count ops, non-count "*"/empty targets, non-string array items,
+        // empty agg containers, and non-table agg values.
+        const bad_aggs = [_][]const u8{
+            "\"sum\"",
+            "[\"avg(*)\"]",
+            "\"sum()\"",
+            "{\"total\":\"sum\"}",
+            "[123]",
+            "[]",
+            "{}",
+            "42",
+        };
+        for (bad_aggs) |bad_agg| {
+            const req = try std.fmt.allocPrint(
+                arena,
+                "{{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":{s}}}",
+                .{bad_agg},
+            );
+            const r_inv = try run_repo_query(&fx.scout, arena, req, true);
+            try std.testing.expect(r_inv.failed);
+        }
+
+        // Non-AST entities reject unknown `pattern` field via issues; AST names `pattern` on error.
+        const r_sym_pat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"pattern\":\"foo\"}",
+            true,
+        );
+        try std.testing.expect(
+            std.mem.find(u8, r_sym_pat.text, "unknown query field \"pattern\"") != null,
+        );
+        const r_ast_pat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src\",\"pattern\":123}",
+            true,
+        );
+        try std.testing.expect(r_ast_pat.failed);
+        try std.testing.expect(std.mem.find(u8, r_ast_pat.text, "\"pattern\"") != null);
     }
 }

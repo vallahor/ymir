@@ -2216,6 +2216,8 @@ fn parse_file_agg_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } 
     const fname = std.mem.trim(u8, s[0..open], " \t");
     const op = std.meta.stringToEnum(AggOp, fname) orelse return null;
     const field = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+    const is_star = field.len == 0 or std.mem.eql(u8, field, "*");
+    if (op != .count and is_star) return null;
     return .{ .op = op, .field = if (field.len == 0) "*" else field };
 }
 

@@ -349,8 +349,8 @@ test "quote refusal: query quotes a text value of the wrong type" {
     try expect_calls(&.{.{
         .source = "return select(2, pcall(tools.query, {from='plans', where={id=" ++
             LUA_VALUE ++ "}}))",
-        .text = "query: plans.id takes an integer; got text \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
-            "\u{1f600}\u{fffd}\"",
+        .text = "Error: query: plans.id takes an integer; got text \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
+            "\u{1f600}\u{fffd}\"\nNext step: query{from=\"plans\", limit=20}",
     }});
 }
 
@@ -389,13 +389,15 @@ test "user request: unknown state string is refused at the edge" {
         },
         .{
             .source = "return select(2, pcall(query, {from='requests', where={state='bogus'}}))",
-            .text = "query: requests.state is one of open, approved, rejected, done, blocked, " ++
-                "queued, in_lane, dropped; got text \"bogus\"",
+            .text = "Error: query: requests.state is one of open, approved, rejected, done, " ++
+                "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
+                "Next step: query{from=\"requests\", limit=20}",
         },
         .{
             .source = "return select(2, pcall(query, {from='backlog', where={state='bogus'}}))",
-            .text = "query: backlog.state is one of open, approved, rejected, done, blocked, " ++
-                "queued, in_lane, dropped; got text \"bogus\"",
+            .text = "Error: query: backlog.state is one of open, approved, rejected, done, " ++
+                "blocked, queued, in_lane, dropped; got text \"bogus\"\n" ++
+                "Next step: query{from=\"backlog\", limit=20}",
         },
     });
 }
