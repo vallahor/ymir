@@ -48,6 +48,14 @@ pub const ContextBudget = struct {
     scout_explicit_file_bytes_max: u32,
     /// Total source bytes loaded in one `scout` call.
     scout_source_bytes_max: u32,
+    /// Default inline row limit for `query{}` when the caller omits `limit=`.
+    query_default_rows: u32,
+    /// Inline rendered TOON/fx2 text byte cap for `query{}` results.
+    query_inline_bytes: u32,
+    /// Per-row body/snippet byte cap for `query{}` results that return code/text bodies.
+    query_body_bytes_max: u32,
+    /// Maximum rendered packet bytes for a `query={{clone=qid}}` subagent handoff.
+    query_handoff_bytes_max: u32,
 
     /// Classifies `context_window` into a closed `ContextTier`. Unknown (`0`) uses `.standard`.
     pub fn tier_for_window(context_window: u64) ContextTier {
@@ -70,6 +78,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 256 * 1024,
                 .scout_explicit_file_bytes_max = 512 * 1024,
                 .scout_source_bytes_max = 8 * 1024 * 1024,
+                .query_default_rows = 20,
+                .query_inline_bytes = 8 * 1024,
+                .query_body_bytes_max = 2 * 1024,
+                .query_handoff_bytes_max = 6 * 1024,
             },
             .standard => .{
                 .tier = .standard,
@@ -80,6 +92,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 512 * 1024,
                 .scout_explicit_file_bytes_max = 1024 * 1024,
                 .scout_source_bytes_max = 16 * 1024 * 1024,
+                .query_default_rows = 40,
+                .query_inline_bytes = 16 * 1024,
+                .query_body_bytes_max = 4 * 1024,
+                .query_handoff_bytes_max = 8 * 1024,
             },
             .large => .{
                 .tier = .large,
@@ -90,6 +106,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 768 * 1024,
                 .scout_explicit_file_bytes_max = 1536 * 1024,
                 .scout_source_bytes_max = 24 * 1024 * 1024,
+                .query_default_rows = 80,
+                .query_inline_bytes = 24 * 1024,
+                .query_body_bytes_max = 8 * 1024,
+                .query_handoff_bytes_max = 12 * 1024,
             },
             .huge => .{
                 .tier = .huge,
@@ -100,6 +120,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 1024 * 1024,
                 .scout_explicit_file_bytes_max = 2 * 1024 * 1024,
                 .scout_source_bytes_max = 32 * 1024 * 1024,
+                .query_default_rows = 120,
+                .query_inline_bytes = 32 * 1024,
+                .query_body_bytes_max = 12 * 1024,
+                .query_handoff_bytes_max = 16 * 1024,
             },
         };
     }
@@ -221,6 +245,10 @@ test "codemode context_budget: tiers, monotonicity, raw < code, and transport cl
         try testing.expect(lo.scout_file_bytes_max < hi.scout_file_bytes_max);
         try testing.expect(lo.scout_explicit_file_bytes_max < hi.scout_explicit_file_bytes_max);
         try testing.expect(lo.scout_source_bytes_max < hi.scout_source_bytes_max);
+        try testing.expect(lo.query_default_rows < hi.query_default_rows);
+        try testing.expect(lo.query_inline_bytes < hi.query_inline_bytes);
+        try testing.expect(lo.query_body_bytes_max < hi.query_body_bytes_max);
+        try testing.expect(lo.query_handoff_bytes_max < hi.query_handoff_bytes_max);
     }
 
     // Transport ceiling clamping respects proven hard limits and leaves smaller caps intact.
