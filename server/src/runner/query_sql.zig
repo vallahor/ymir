@@ -12,6 +12,7 @@ const Query = @import("../subagent/query.zig");
 const db_read = @import("db_read.zig");
 const query_session = @import("query_session.zig");
 const peer = @import("../policy/peer.zig");
+const model_text = @import("../harness/model_text.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 
 const Allocator = std.mem.Allocator;
@@ -51,6 +52,185 @@ const ArgKey = enum {
 };
 
 const LogicalKey = enum { any, not };
+
+/// Closed set of accepted `where` operators including forgiving aliases.
+const SqlWhereOp = enum {
+    ne,
+    gt,
+    lt,
+    ge,
+    le,
+    like,
+    in,
+    one_of,
+    any_of,
+    not_in,
+    null,
+    contains,
+    icontains,
+    prefix,
+    starts_with,
+    suffix,
+    ends_with,
+    between,
+    any,
+    not,
+
+    fn to_operator(op: SqlWhereOp) Query.Operator {
+        return switch (op) {
+            .ne => .ne,
+            .gt => .gt,
+            .lt => .lt,
+            .ge => .ge,
+            .le => .le,
+            .like => .like,
+            .in, .one_of, .any_of => .in,
+            .not_in => .not_in,
+            .null => .null,
+            .contains => .contains,
+            .icontains => .icontains,
+            .prefix, .starts_with => .prefix,
+            .suffix, .ends_with => .suffix,
+            .between => .between,
+            .any => .any,
+            .not => .not,
+        };
+    }
+
+    fn canonical_name(op: SqlWhereOp) []const u8 {
+        return @tagName(op.to_operator());
+    }
+};
+
+const SQL_WHERE_OP_NAMES = blk: {
+    const fields = @typeInfo(SqlWhereOp).@"enum".field_names;
+    var arr: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |f, i| arr[i] = f;
+    break :blk arr;
+};
+
+const OrderDir = enum { asc, desc };
+const OrderSpec = struct { field: []const u8, desc: bool };
+
+fn parse_order_spec(raw: []const u8) OrderSpec {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return .{ .field = "", .desc = false };
+    if (trimmed[0] == '-') {
+        return .{ .field = std.mem.trim(u8, trimmed[1..], " \t"), .desc = true };
+    }
+    if (trimmed[0] == '+') {
+        return .{ .field = std.mem.trim(u8, trimmed[1..], " \t"), .desc = false };
+    }
+    if (std.mem.findLastAny(u8, trimmed, " \t")) |sp| {
+        const tail = trimmed[sp + 1 ..];
+        var low_buf: [8]u8 = undefined;
+        if (tail.len <= low_buf.len) {
+            for (tail, 0..) |c, i| low_buf[i] = std.ascii.toLower(c);
+            if (std.meta.stringToEnum(OrderDir, low_buf[0..tail.len])) |dir| {
+                const field = std.mem.trimEnd(u8, trimmed[0..sp], " \t");
+                return .{ .field = field, .desc = dir == .desc };
+            }
+        }
+    }
+    return .{ .field = trimmed, .desc = false };
+}
+
+const YmirEntity = enum {
+    runs,
+    events,
+    mail,
+    messages,
+    settings,
+    session_settings,
+    kv,
+    lessons,
+    plans,
+    steps,
+    criteria,
+    entries,
+    decisions,
+    plan_runs,
+    plan_sessions,
+    reports,
+    checks,
+    projects,
+    sessions,
+    branches,
+    reviews,
+    created,
+    backlog,
+    requests,
+    commitments,
+    commitment_parts,
+    strategies,
+};
+
+const SafeFieldAlias = enum {
+    from,
+    to,
+    head,
+    summary,
+    created_at,
+    updated_at,
+};
+
+fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
+    const entity = std.meta.stringToEnum(YmirEntity, from_name) orelse return col;
+    const alias = std.meta.stringToEnum(SafeFieldAlias, col) orelse return col;
+    return switch (entity) {
+        .mail => switch (alias) {
+            .from => "sender",
+            .to => "recipient",
+            .created_at => "at",
+            else => col,
+        },
+        .runs => switch (alias) {
+            .head => "branch",
+            .summary => "answer",
+            .created_at => "created",
+            else => col,
+        },
+        .created => col,
+        .plans, .lessons, .backlog, .commitments, .projects, .sessions => switch (alias) {
+            .created_at => "created",
+            .updated_at => "updated",
+            else => col,
+        },
+        .steps => switch (alias) {
+            .updated_at => "updated",
+            else => col,
+        },
+        .messages, .decisions, .entries => switch (alias) {
+            .created_at => "at",
+            else => col,
+        },
+        else => col,
+    };
+}
+
+fn resolve_generic_alias(
+    table: *const query_session.TableInfo,
+    col: []const u8,
+) ?query_session.ColumnInfo {
+    const alias = std.meta.stringToEnum(SafeFieldAlias, col) orelse return null;
+    const target: []const u8 = switch (alias) {
+        .from => "sender",
+        .to => "recipient",
+        .head => "branch",
+        .summary => "answer",
+        .created_at => "created",
+        .updated_at => "updated",
+    };
+    return table.find_column(target);
+}
+
+fn format_error_prompt(
+    arena: Allocator,
+    what: []const u8,
+    next_step: []const u8,
+) Allocator.Error![]const u8 {
+    return arena.print("Error: {s}\nNext step: {s}", .{ what, next_step });
+}
 
 const BATCH_MAX: usize = 16;
 const CTE_MAX: usize = 8;
@@ -322,18 +502,57 @@ fn run_single(
 
     // Route: omitted/null `db` -> Ymir entities; string `db` -> generic SQLite engine.
     const db_val = effective_obj.get("db");
-    const result = if (db_val == null or db_val.? == .null) blk: {
+    const is_ymir = (db_val == null or db_val.? == .null);
+    const from_name = if (effective_obj.get("from")) |fv|
+        (if (fv == .string) fv.string else "")
+    else
+        "";
+
+    // Normalize forgiving where operators, order syntax, and safe field aliases.
+    const norm_res = try normalize_query_object(arena, effective_obj, from_name, is_ymir);
+    switch (norm_res) {
+        .err => |msg| return .{ .failed = true, .text = msg },
+        .ok => |norm_obj| effective_obj = norm_obj,
+    }
+
+    var result = if (is_ymir) blk: {
         const args = object_to_query_args(effective_obj);
-        break :blk try Query.run_with_options(place, arena, args, .{
+        var res = try Query.run_with_options(place, arena, args, .{
             .qid = assigned_qid,
             .initial_issues = initial_issues.items,
             .partial_override = partial_flag,
         });
+        // Graceful partial degradation on `select`: when some selected fields are unknown
+        // alongside valid fields, return usable rows + compact warning instead of failing.
+        if (res.failed and !partial_flag and effective_obj.get("select") != null and
+            std.meta.stringToEnum(YmirEntity, from_name) != null)
+        {
+            const partial_res = try Query.run_with_options(place, arena, args, .{
+                .qid = assigned_qid,
+                .initial_issues = initial_issues.items,
+                .partial_override = true,
+            });
+            if (!partial_res.failed) {
+                switch (try check_partial_select(arena, effective_obj, from_name, partial_res)) {
+                    .usable => res = partial_res,
+                    .all_unknown => |msg| res = .{ .failed = true, .text = msg },
+                    .not_select_only => {},
+                }
+            }
+        }
+        if (res.failed and !std.mem.startsWith(u8, res.text, "Error: ")) {
+            res.text = try wrap_ymir_error_prompt(arena, from_name, res.text);
+        }
+        break :blk res;
     } else blk: {
         if (db_val.? != .string or db_val.?.string.len == 0) {
             break :blk Result{
                 .failed = true,
-                .text = "query: db must be a non-empty database name or path",
+                .text = try format_error_prompt(
+                    arena,
+                    "query: db must be a non-empty database name or path",
+                    "query{db=\"project\", from=\"run\", limit=20}",
+                ),
             };
         }
         break :blk try run_generic_db(
@@ -348,6 +567,18 @@ fn run_single(
             partial_flag,
         );
     };
+
+    // Format default table output as compact TOON 4.4 / fx2 text for models.
+    const out_fmt: Query.Format = blk: {
+        const fv = effective_obj.get("format") orelse break :blk .table;
+        if (fv != .string) break :blk .table;
+        break :blk std.meta.stringToEnum(Query.Format, fv.string) orelse .table;
+    };
+    if (!result.failed and out_fmt == .table and result.details_json.len > 0) {
+        if (try render_sql_toon(arena, from_name, result.details_json)) |toon_text| {
+            result.text = toon_text;
+        }
+    }
 
     // Update QID pagination metadata on success.
     if (!result.failed and assigned_qid.len > 0) {
@@ -609,6 +840,10 @@ const SqlBuilder = struct {
         if (std.mem.findScalar(u8, path, '.') == null) {
             const table = b.base_table.?;
             if (table.find_column(path)) |col| {
+                const q = try query_session.quote_ident(b.arena, col.name);
+                return try b.arena.print("t.{s}", .{q});
+            }
+            if (resolve_generic_alias(table, path)) |col| {
                 const q = try query_session.quote_ident(b.arena, col.name);
                 return try b.arena.print("t.{s}", .{q});
             }
@@ -890,15 +1125,9 @@ const SqlBuilder = struct {
                 .{field_name},
             ));
         }
-        const op_names = comptime blk: {
-            const fields = @typeInfo(Query.Operator).@"enum".field_names;
-            var arr: [fields.len][]const u8 = undefined;
-            for (fields, 0..) |f, i| arr[i] = f;
-            break :blk arr;
-        };
         for (try sorted_object_keys(b.arena, input.object)) |op_key| {
-            const op = std.meta.stringToEnum(Query.Operator, op_key) orelse {
-                const dym = try Query.suggest_closest(b.arena, op_key, &op_names);
+            const sql_op = std.meta.stringToEnum(SqlWhereOp, op_key) orelse {
+                const dym = try Query.suggest_closest(b.arena, op_key, &SQL_WHERE_OP_NAMES);
                 const msg = if (dym.len > 0)
                     try b.arena.print(
                         "query: unknown operator '{s}' on '{s}'; did you mean '{s}'?",
@@ -918,9 +1147,14 @@ const SqlBuilder = struct {
                     });
                     continue;
                 }
-                return b.invalid(msg);
+                const sug = if (dym.len > 0) dym else "contains";
+                const next = try b.arena.print(
+                    "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
+                    .{ if (b.base_table) |t| t.name else "table", field_name, sug },
+                );
+                return b.invalid(try format_error_prompt(b.arena, msg, next));
             };
-            try b.emit_op(out, field_name, expr, op, input.object.get(op_key).?);
+            try b.emit_op(out, field_name, expr, sql_op.to_operator(), input.object.get(op_key).?);
         }
     }
 
@@ -1072,13 +1306,16 @@ const SqlBuilder = struct {
         } else {
             const cands = try b.all_table_names();
             const dym = try Query.suggest_closest(b.arena, from_name, cands);
-            return b.invalid(if (dym.len > 0)
+            const what = if (dym.len > 0)
                 try b.arena.print(
                     "query: unknown table '{s}'; did you mean '{s}'?",
                     .{ from_name, dym },
                 )
             else
-                try b.arena.print("query: unknown table '{s}'", .{from_name}));
+                try b.arena.print("query: unknown table '{s}'", .{from_name});
+            const sug = if (dym.len > 0) dym else if (cands.len > 0) cands[0] else "table";
+            const next = try b.arena.print("query{{from=\"{s}\", limit=20}}", .{sug});
+            return b.invalid(try format_error_prompt(b.arena, what, next));
         }
 
         const count_flag = if (obj.get("count")) |cv| switch (cv) {
@@ -1118,9 +1355,12 @@ const SqlBuilder = struct {
         var head: Writer.Allocating = .init(b.arena);
         try head.writer.writeAll("SELECT ");
         var emitted: usize = 0;
+        const explicit_select = !aggregate and obj.get("select") != null;
         for (sel_cols) |col_name| {
             const expr = b.resolve_expr(col_name) catch |err| {
-                if (err == error.InvalidQuery and b.partial_mode) {
+                const secret_col = !db_read.readable_column(col_name);
+                const allow_skip = b.partial_mode or explicit_select;
+                if (err == error.InvalidQuery and !secret_col and allow_skip) {
                     const cands = try b.base_column_names();
                     const dym = try Query.suggest_closest(b.arena, col_name, cands);
                     try b.issues.append(b.arena, .{
@@ -1142,6 +1382,24 @@ const SqlBuilder = struct {
             emitted += 1;
         }
         if (!aggregate and emitted == 0) {
+            if (explicit_select and !b.partial_mode) {
+                const cands = try b.base_column_names();
+                var sample: Writer.Allocating = .init(b.arena);
+                for (cands[0..@min(cands.len, 4)], 0..) |c, i| {
+                    if (i != 0) try sample.writer.writeAll(", ");
+                    try sample.writer.print("\"{s}\"", .{c});
+                }
+                const tbl_name = if (b.base_cte) |cte| cte.name else b.base_table.?.name;
+                const what = try b.arena.print(
+                    "query: all selected fields are unknown on '{s}'",
+                    .{tbl_name},
+                );
+                const next = try b.arena.print(
+                    "query{{from=\"{s}\", select={{{s}}}}}",
+                    .{ tbl_name, sample.written() },
+                );
+                return b.invalid(try format_error_prompt(b.arena, what, next));
+            }
             // Fallback to all base columns if partial mode skipped every select column.
             for (try b.base_column_names()) |col_name| {
                 const expr = try b.resolve_expr(col_name);
@@ -1206,8 +1464,9 @@ const SqlBuilder = struct {
             var ord_buf: Writer.Allocating = .init(b.arena);
             var ord_emitted: usize = 0;
             for (ord_cols) |raw_ord| {
-                const desc = std.mem.startsWith(u8, raw_ord, "-");
-                const fname = raw_ord[@intFromBool(desc)..];
+                const spec = parse_order_spec(raw_ord);
+                const desc = spec.desc;
+                const fname = spec.field;
                 const expr = if (aggregate and b.find_agg(fname) != null)
                     try query_session.quote_ident(b.arena, fname)
                 else if (aggregate and std.mem.eql(u8, fname, "count"))
@@ -1529,6 +1788,487 @@ fn run_generic_db(
         };
     }
     return result;
+}
+
+const NormalizeResult = union(enum) {
+    ok: std.json.ObjectMap,
+    err: []const u8,
+};
+
+fn normalize_query_object(
+    arena: Allocator,
+    raw: std.json.ObjectMap,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error!NormalizeResult {
+    var out = try clone_object(arena, raw);
+
+    if (out.get("where")) |wv| {
+        if (wv == .object) {
+            switch (try normalize_where_obj(arena, wv.object, from_name, is_ymir)) {
+                .ok => |norm_w| try out.put(arena, "where", .{ .object = norm_w }),
+                .err => |msg| return .{ .err = msg },
+            }
+        }
+    }
+
+    if (out.get("order")) |ov| {
+        const norm_ord = try normalize_order_value(arena, ov, from_name, is_ymir);
+        try out.put(arena, "order", norm_ord);
+    }
+
+    if (is_ymir and from_name.len > 0) {
+        if (out.get("select")) |sv| {
+            try out.put(arena, "select", try normalize_field_list_value(arena, sv, from_name));
+        }
+        if (out.get("group")) |gv| {
+            try out.put(arena, "group", try normalize_field_list_value(arena, gv, from_name));
+        }
+        if (out.get("by")) |bv| {
+            if (bv == .string) {
+                try out.put(arena, "by", .{ .string = map_ymir_alias(from_name, bv.string) });
+            }
+        }
+    }
+
+    return .{ .ok = out };
+}
+
+fn normalize_field_list_value(
+    arena: Allocator,
+    val: Value,
+    from_name: []const u8,
+) Allocator.Error!Value {
+    return switch (val) {
+        .string => |s| .{ .string = map_ymir_alias(from_name, s) },
+        .array => |arr| blk: {
+            var next: std.json.Array = .init(arena);
+            for (arr.items) |it| {
+                if (it == .string) {
+                    try next.append(.{ .string = map_ymir_alias(from_name, it.string) });
+                } else {
+                    try next.append(it);
+                }
+            }
+            break :blk .{ .array = next };
+        },
+        else => val,
+    };
+}
+
+fn normalize_order_one(
+    arena: Allocator,
+    raw: []const u8,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error![]const u8 {
+    const spec = parse_order_spec(raw);
+    if (spec.field.len == 0) return raw;
+    const mapped = if (is_ymir and from_name.len > 0)
+        map_ymir_alias(from_name, spec.field)
+    else
+        spec.field;
+    return if (spec.desc) try arena.print("-{s}", .{mapped}) else mapped;
+}
+
+fn normalize_order_value(
+    arena: Allocator,
+    val: Value,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error!Value {
+    return switch (val) {
+        .string => |s| .{ .string = try normalize_order_one(arena, s, from_name, is_ymir) },
+        .array => |arr| blk: {
+            var next: std.json.Array = .init(arena);
+            for (arr.items) |it| {
+                if (it == .string) {
+                    try next.append(.{
+                        .string = try normalize_order_one(arena, it.string, from_name, is_ymir),
+                    });
+                } else {
+                    try next.append(it);
+                }
+            }
+            break :blk .{ .array = next };
+        },
+        else => val,
+    };
+}
+
+const CondNormalizeResult = union(enum) {
+    ok: Value,
+    err: []const u8,
+};
+
+fn normalize_where_obj(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error!NormalizeResult {
+    var out: std.json.ObjectMap = .empty;
+    for (try sorted_object_keys(arena, obj)) |k| {
+        const val = obj.get(k).?;
+        if (std.meta.stringToEnum(LogicalKey, k)) |logical| {
+            switch (logical) {
+                .any => {
+                    if (val == .array) {
+                        var arr: std.json.Array = .init(arena);
+                        for (val.array.items) |branch| {
+                            if (branch == .object) {
+                                const sub = try normalize_where_obj(
+                                    arena,
+                                    branch.object,
+                                    from_name,
+                                    is_ymir,
+                                );
+                                switch (sub) {
+                                    .ok => |nb| try arr.append(.{ .object = nb }),
+                                    .err => |msg| return .{ .err = msg },
+                                }
+                            } else {
+                                try arr.append(branch);
+                            }
+                        }
+                        try out.put(arena, k, .{ .array = arr });
+                    } else {
+                        try out.put(arena, k, val);
+                    }
+                },
+                .not => {
+                    if (val == .object) {
+                        switch (try normalize_where_obj(arena, val.object, from_name, is_ymir)) {
+                            .ok => |nb| try out.put(arena, k, .{ .object = nb }),
+                            .err => |msg| return .{ .err = msg },
+                        }
+                    } else {
+                        try out.put(arena, k, val);
+                    }
+                },
+            }
+            continue;
+        }
+
+        const mapped_key = if (is_ymir and from_name.len > 0)
+            map_ymir_alias(from_name, k)
+        else
+            k;
+        switch (try normalize_field_cond(arena, mapped_key, val, from_name)) {
+            .ok => |nv| try out.put(arena, mapped_key, nv),
+            .err => |msg| return .{ .err = msg },
+        }
+    }
+    return .{ .ok = out };
+}
+
+fn normalize_field_cond(
+    arena: Allocator,
+    field_name: []const u8,
+    val: Value,
+    from_name: []const u8,
+) Allocator.Error!CondNormalizeResult {
+    if (val != .object) return .{ .ok = val };
+    var out: std.json.ObjectMap = .empty;
+    for (try sorted_object_keys(arena, val.object)) |op_key| {
+        const arg = val.object.get(op_key).?;
+        const sql_op = std.meta.stringToEnum(SqlWhereOp, op_key) orelse {
+            const dym = try Query.suggest_closest(arena, op_key, &SQL_WHERE_OP_NAMES);
+            const what = if (dym.len > 0)
+                try arena.print(
+                    "query: unknown operator '{s}' on '{s}'; did you mean '{s}'?",
+                    .{ op_key, field_name, dym },
+                )
+            else
+                try arena.print(
+                    "query: unknown operator '{s}' on '{s}'",
+                    .{ op_key, field_name },
+                );
+            const sug = if (dym.len > 0) dym else "contains";
+            const tbl = if (from_name.len > 0) from_name else "runs";
+            const next = try arena.print(
+                "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
+                .{ tbl, field_name, sug },
+            );
+            return .{ .err = try format_error_prompt(arena, what, next) };
+        };
+        const canon = sql_op.canonical_name();
+        switch (sql_op) {
+            .any => {
+                if (arg == .array) {
+                    var arr: std.json.Array = .init(arena);
+                    for (arg.array.items) |sub| {
+                        switch (try normalize_field_cond(arena, field_name, sub, from_name)) {
+                            .ok => |ns| try arr.append(ns),
+                            .err => |msg| return .{ .err = msg },
+                        }
+                    }
+                    try out.put(arena, canon, .{ .array = arr });
+                } else {
+                    try out.put(arena, canon, arg);
+                }
+            },
+            .not => {
+                switch (try normalize_field_cond(arena, field_name, arg, from_name)) {
+                    .ok => |ns| try out.put(arena, canon, ns),
+                    .err => |msg| return .{ .err = msg },
+                }
+            },
+            else => try out.put(arena, canon, arg),
+        }
+    }
+    return .{ .ok = .{ .object = out } };
+}
+
+const PartialSelectCheck = union(enum) {
+    usable,
+    all_unknown: []const u8,
+    not_select_only,
+};
+
+fn check_partial_select(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    from_name: []const u8,
+    partial_res: Result,
+) Allocator.Error!PartialSelectCheck {
+    const sel_val = obj.get("select") orelse return .not_select_only;
+    var sel_list: std.ArrayList([]const u8) = .empty;
+    switch (sel_val) {
+        .string => |s| if (s.len > 0) try sel_list.append(arena, s),
+        .array => |arr| for (arr.items) |it| {
+            if (it == .string and it.string.len > 0) try sel_list.append(arena, it.string);
+        },
+        else => return .not_select_only,
+    }
+    if (sel_list.items.len == 0) return .not_select_only;
+
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, partial_res.details_json, .{
+        .allocate = .alloc_always,
+    }) catch return .not_select_only;
+    if (parsed != .object) return .not_select_only;
+    const issues_val = parsed.object.get("issues") orelse return .not_select_only;
+    if (issues_val != .array or issues_val.array.items.len == 0) return .not_select_only;
+
+    var unknown_select_count: usize = 0;
+    var first_dym: []const u8 = "";
+    for (issues_val.array.items) |iss| {
+        if (iss != .object) return .not_select_only;
+        const kind_str = json_str_field(iss.object, "kind");
+        const kind_tag = std.meta.stringToEnum(Query.IssueKind, kind_str) orelse
+            return .not_select_only;
+        if (kind_tag != .unknown_column) return .not_select_only;
+        const field = json_str_field(iss.object, "field");
+        var in_select = false;
+        for (sel_list.items) |s| {
+            if (std.mem.eql(u8, s, field)) {
+                in_select = true;
+                break;
+            }
+        }
+        if (!in_select) return .not_select_only;
+        unknown_select_count += 1;
+        if (first_dym.len == 0) {
+            if (iss.object.get("did_you_mean")) |dv| {
+                if (dv == .string and dv.string.len > 0) first_dym = dv.string;
+            }
+        }
+    }
+
+    if (unknown_select_count >= sel_list.items.len) {
+        const what = if (first_dym.len > 0)
+            try arena.print(
+                "query: all selected fields are unknown on '{s}'; did you mean '{s}'?",
+                .{ from_name, first_dym },
+            )
+        else
+            try arena.print("query: all selected fields are unknown on '{s}'", .{from_name});
+        const next = if (first_dym.len > 0)
+            try arena.print("query{{from=\"{s}\", select={{\"{s}\"}}}}", .{ from_name, first_dym })
+        else
+            try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name});
+        return .{ .all_unknown = try format_error_prompt(arena, what, next) };
+    }
+    return .usable;
+}
+
+fn wrap_ymir_error_prompt(
+    arena: Allocator,
+    from_name: []const u8,
+    err_text: []const u8,
+) Allocator.Error![]const u8 {
+    const all_from = comptime blk: {
+        const fields = @typeInfo(YmirEntity).@"enum".field_names;
+        var arr: [fields.len][]const u8 = undefined;
+        for (fields, 0..) |f, i| arr[i] = f;
+        break :blk arr;
+    };
+    const sug_from = if (from_name.len > 0 and std.meta.stringToEnum(YmirEntity, from_name) == null)
+        try Query.suggest_closest(arena, from_name, &all_from)
+    else
+        "";
+    const next = if (sug_from.len > 0)
+        try arena.print("query{{from=\"{s}\", limit=20}}", .{sug_from})
+    else if (from_name.len > 0 and std.meta.stringToEnum(YmirEntity, from_name) != null)
+        try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name})
+    else
+        "query{from=\"runs\", limit=20}";
+    return format_error_prompt(arena, err_text, next);
+}
+
+const RawTailCol = enum {
+    text,
+    answer,
+    summary,
+    snippet,
+    message,
+    brief,
+    title,
+    fix,
+    cause,
+    symptom,
+};
+
+fn is_raw_tail_col(name: []const u8) bool {
+    return std.meta.stringToEnum(RawTailCol, name) != null;
+}
+
+const NoisyCol = enum { col };
+
+fn is_noisy_col(name: []const u8) bool {
+    return std.meta.stringToEnum(NoisyCol, name) != null;
+}
+
+fn json_str_field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+fn write_json_toon_cell(w: *Writer, val: Value, as_raw: bool) Writer.Error!void {
+    switch (val) {
+        .null => try w.writeAll(if (as_raw) "-" else "null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| {
+            if (as_raw) {
+                try model_text.raw(w, s);
+            } else {
+                try model_text.cell(w, s);
+            }
+        },
+        .array, .object => try w.writeAll("..."),
+    }
+}
+
+fn render_sql_toon(
+    arena: Allocator,
+    from_name: []const u8,
+    details_json: []const u8,
+) Allocator.Error!?[]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
+        .allocate = .alloc_always,
+    }) catch return null;
+    if (parsed != .object) return null;
+    const obj = parsed.object;
+    const rows_val = obj.get("rows") orelse return null;
+    if (rows_val != .array) return null;
+    const cols_val = obj.get("columns") orelse return null;
+    if (cols_val != .array) return null;
+
+    var cols: std.ArrayList([]const u8) = .empty;
+    for (cols_val.array.items) |cv| {
+        if (cv == .string and !is_noisy_col(cv.string)) {
+            try cols.append(arena, cv.string);
+        }
+    }
+    if (cols.items.len == 0) {
+        for (cols_val.array.items) |cv| {
+            if (cv == .string) try cols.append(arena, cv.string);
+        }
+    }
+
+    const count: usize = rows_val.array.items.len;
+    const more = if (obj.get("more")) |mv| (mv == .bool and mv.bool) else false;
+    const qid = if (obj.get("qid")) |qv| (if (qv == .string) qv.string else "") else "";
+    const scope = if (obj.get("scope")) |sv| (if (sv == .string) sv.string else "") else "";
+    const label = if (from_name.len > 0) from_name else "query";
+
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+
+    // sum: first line is `summary: ...`
+    w.print("summary: {s} ({d} {s}", .{
+        label,
+        count,
+        if (count == 1) "row" else "rows",
+    }) catch return error.OutOfMemory;
+    if (qid.len > 0) w.print(", qid={s}", .{qid}) catch return error.OutOfMemory;
+    if (scope.len > 0) w.print(", {s}", .{scope}) catch return error.OutOfMemory;
+    w.writeAll(")\n") catch return error.OutOfMemory;
+
+    // shown: `shown: all`, `shown: none`, or `shown: S of S+ ...`
+    if (count == 0) {
+        w.writeAll("shown: none\n") catch return error.OutOfMemory;
+    } else if (!more) {
+        w.writeAll("shown: all\n") catch return error.OutOfMemory;
+    } else if (qid.len > 0) {
+        w.print("shown: {d} of {d}+ (continue=\"{s}\")\n", .{ count, count, qid }) catch
+            return error.OutOfMemory;
+    } else {
+        w.print("shown: {d} of {d}+\n", .{ count, count }) catch return error.OutOfMemory;
+    }
+
+    if (count > 0 and cols.items.len > 0) {
+        const last_is_raw = is_raw_tail_col(cols.items[cols.items.len - 1]);
+        w.print("[{d}]{{", .{count}) catch return error.OutOfMemory;
+        for (cols.items, 0..) |col, i| {
+            if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll(col) catch return error.OutOfMemory;
+            if (last_is_raw and i + 1 == cols.items.len) {
+                w.writeAll(":raw") catch return error.OutOfMemory;
+            }
+        }
+        w.writeAll("}:\n") catch return error.OutOfMemory;
+        for (rows_val.array.items) |row_val| {
+            if (row_val != .object) continue;
+            w.writeAll("  ") catch return error.OutOfMemory;
+            for (cols.items, 0..) |col, i| {
+                if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                const cell_val = row_val.object.get(col) orelse Value.null;
+                const as_raw = last_is_raw and i + 1 == cols.items.len;
+                write_json_toon_cell(w, cell_val, as_raw) catch return error.OutOfMemory;
+            }
+            w.writeByte('\n') catch return error.OutOfMemory;
+        }
+    }
+
+    if (obj.get("issues")) |iv| {
+        if (iv == .array) {
+            for (iv.array.items) |iss| {
+                if (iss != .object) continue;
+                const field = json_str_field(iss.object, "field");
+                const dym = json_str_field(iss.object, "did_you_mean");
+                const msg = json_str_field(iss.object, "message");
+                if (field.len > 0) {
+                    if (dym.len > 0) {
+                        w.print(
+                            "note: ignored unknown field '{s}' (did you mean '{s}'?)\n",
+                            .{ field, dym },
+                        ) catch return error.OutOfMemory;
+                    } else {
+                        w.print("note: ignored unknown field '{s}'\n", .{field}) catch
+                            return error.OutOfMemory;
+                    }
+                } else if (msg.len > 0) {
+                    w.print("note: {s}\n", .{msg}) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
+
+    return out.written();
 }
 
 test {

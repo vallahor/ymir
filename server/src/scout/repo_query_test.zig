@@ -931,3 +931,85 @@ test "repo_query: binary files with NUL bytes are handled safely without corrupt
         );
     }
 }
+
+test "repo_query: forgiving ops, order, partial select, fallback, and TOON fx2" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    // 1. Plain array implicit `in`, `one_of`, `any_of`, `starts_with`, `ends_with`, `ne`, `not_in`
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\"," ++
+                "\"where\":{\"kind\":[\"function\",\"method\"]," ++
+                "\"name\":{\"starts_with\":\"start_\",\"ends_with\":\"server\"}}," ++
+                "\"order\":\"line Desc\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.startsWith(u8, r.text, "summary: symbols ("));
+        try std.testing.expect(std.mem.find(u8, r.text, "shown: all") != null);
+        // Grouped by path with rawtail on text:raw
+        try std.testing.expect(std.mem.find(u8, r.text, "\"src/main.zig\"[") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "text:raw") != null);
+    }
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\"," ++
+                "\"where\":{\"kind\":{\"one_of\":[\"function\"]}," ++
+                "\"name\":{\"any_of\":[\"start_server\"],\"ne\":\"other\"," ++
+                "\"not_in\":[\"missing\"]}}," ++
+                "\"order\":\"line ASC\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "start_server") != null);
+    }
+
+    // 2. Partial select degradation: valid + unknown -> usable rows + note
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"select\":[\"name\",\"line\",\"namme\"]}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "note: ignored") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "did you mean: name") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "start_server") != null);
+    }
+
+    // 3. All-unknown select -> Error-as-prompt
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"select\":[\"totally_unknown_field\"]}",
+            true,
+        );
+        try std.testing.expect(r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "Next step:") != null);
+    }
+
+    // 4. Zero exact hits -> automatic bounded fallback with `fallback:` note
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"where\":{\"name\":\"START_SERVER\"}}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "fallback:") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "start_server") != null);
+    }
+}

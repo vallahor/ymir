@@ -108,7 +108,9 @@ pub const StartVerb = enum {
             .lessons, .step,     .plan,     .brief,  .group,
             .policy,  .metadata, .strategy,
         });
-        if (verb.takes_scope()) set.setUnion(.initMany(&.{ .scout, .scout_skip, .worktree }));
+        if (verb.takes_scope()) {
+            set.setUnion(.initMany(&.{ .scout, .scout_skip, .query, .worktree }));
+        }
         if (verb.requires_accept()) set.insert(.accept);
         if (verb.takes_of()) set.insert(.of);
         if (verb == .eval) set.setUnion(.initMany(&.{ .goal, .accept, .checks }));
@@ -142,6 +144,7 @@ const Field = enum {
     accept,
     scout,
     scout_skip,
+    query,
     of,
     audience,
     scope,
@@ -167,7 +170,7 @@ const Field = enum {
             .task, .name, .scout_skip, .of, .audience, .scope => .string,
             .model, .effort, .lessons, .brief, .group, .goal, .specialist, .strategy => .string,
             .accept, .checks => .check_list,
-            .scout => .scout_list,
+            .scout, .query => .scout_list,
             .@"inline", .worktree => .boolean,
             .step => .integer,
             .plan, .since => .plan_id,
@@ -183,7 +186,7 @@ const Field = enum {
             .lessons => comptime names_of(Lessons),
             .audience => comptime names_of(Audience),
             .scope => comptime names_of(Scope),
-            .task, .name, .accept, .scout, .scout_skip, .of, .model => null,
+            .task, .name, .accept, .scout, .scout_skip, .query, .of, .model => null,
             .@"inline", .worktree, .step, .plan, .brief => null,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => null,
         };
@@ -195,7 +198,7 @@ const Field = enum {
             .lessons => std.meta.stringToEnum(Lessons, text) != null,
             .audience => std.meta.stringToEnum(Audience, text) != null,
             .scope => std.meta.stringToEnum(Scope, text) != null,
-            .task, .name, .accept, .scout, .scout_skip, .of, .model => true,
+            .task, .name, .accept, .scout, .scout_skip, .query, .of, .model => true,
             .@"inline", .worktree, .step, .plan, .brief => true,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => true,
         };
@@ -370,7 +373,8 @@ pub fn validate_json(
     }
     if (options.require_scout and verb.takes_scope() and !inline_on) {
         const skip_given = if (string_of(object, .scout_skip)) |text| !is_blank(text) else false;
-        if (list_length(object, .scout) == 0 and !skip_given) {
+        const query_given = list_length(object, .query) > 0;
+        if (list_length(object, .scout) == 0 and !query_given and !skip_given) {
             return .{ .refusal = .no_scout, .verb = verb, .field = "scout" };
         }
     }

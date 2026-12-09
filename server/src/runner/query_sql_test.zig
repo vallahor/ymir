@@ -963,3 +963,151 @@ test "query_sql: non-table formats respect DB_DETAILS_BYTES_MAX and do not leak 
         try testing.expectEqual(@as(i64, 1), d.object.get("count").?.integer);
     }
 }
+
+test "query_sql: forgiving ergonomics, aliases, partial select, errors, and TOON fx2" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Seed mail + runs rows in project DB to test safe aliases on Ymir entities.
+    try f.project.exec(
+        \\CREATE TABLE IF NOT EXISTS mail (
+        \\  id INTEGER PRIMARY KEY, at INTEGER, sender TEXT, recipient TEXT,
+        \\  urgent INTEGER DEFAULT 0, text TEXT
+        \\);
+        \\INSERT INTO run(id, name, state, supervisor, created, answer, data) VALUES
+        \\  ('yw_s1', 'one', 'running', 's_one', 500, 'shipped v1',
+        \\   '{"role":"worker","wt_branch":"feat/one"}'),
+        \\  ('yw_s2', 'two', 'sleeping', 's_one', 600, 'waiting review',
+        \\   '{"role":"worker","wt_branch":"feat/two"}'),
+        \\  ('yw_s3', 'three', 'done', 's_one', 700, 'merged',
+        \\   '{"role":"worker","wt_branch":"feat/three"}');
+        \\INSERT INTO mail(id, at, sender, recipient, urgent, text) VALUES
+        \\  (1, 50, 'yw_s1', 'sup:s_one', 0, 'hello from one'),
+        \\  (2, 60, 'sup:s_one', 'yw_s2', 0, 'reply to two');
+    );
+
+    // 1. Plain array implicit `in`, `one_of`, `any_of`, `ne`, `not_in`, `starts_with`, `ends_with`
+    {
+        const r_arr = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"where\":{\"state\":[\"running\",\"sleeping\"]," ++
+                "\"id\":{\"starts_with\":\"yw_s\"}},\"order\":\"created desc\"}",
+            .{},
+        );
+        try testing.expect(!r_arr.failed);
+        const d = try parse_details(arena, r_arr);
+        try testing.expectEqual(@as(i64, 2), d.object.get("count").?.integer);
+        const first_id = d.object.get("rows").?.array.items[0].object.get("id").?.string;
+        try testing.expectEqualStrings("yw_s2", first_id);
+        // TOON fx2 format check: summary + shown + tabular header
+        try testing.expect(std.mem.startsWith(u8, r_arr.text, "summary: runs (2 rows"));
+        try testing.expect(std.mem.find(u8, r_arr.text, "shown: all") != null);
+        try testing.expect(std.mem.find(u8, r_arr.text, "[2]{") != null);
+    }
+    {
+        const r_ops = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"where\":{\"state\":{\"one_of\":[\"running\",\"done\"]}," ++
+                "\"name\":{\"starts_with\":\"o\"},\"summary\":{\"ends_with\":\"v1\"}," ++
+                "\"head\":{\"contains\":\"feat/\"}}," ++
+                "\"select\":[\"id\",\"head\",\"summary\",\"created_at\"]," ++
+                "\"order\":\"created_at ASC\"}",
+            .{},
+        );
+        try testing.expect(!r_ops.failed);
+        const d = try parse_details(arena, r_ops);
+        try testing.expectEqual(@as(i64, 1), d.object.get("count").?.integer);
+        const row = d.object.get("rows").?.array.items[0].object;
+        try testing.expectEqualStrings("yw_s1", row.get("id").?.string);
+        try testing.expectEqualStrings("feat/one", row.get("branch").?.string);
+        try testing.expectEqualStrings("shipped v1", row.get("answer").?.string);
+    }
+    {
+        const r_any_not = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"where\":{\"id\":{\"starts_with\":\"yw_s\"}," ++
+                "\"state\":{\"any_of\":[\"running\",\"sleeping\",\"done\"]," ++
+                "\"not_in\":[\"done\"],\"ne\":\"sleeping\"}}}",
+            .{},
+        );
+        try testing.expect(!r_any_not.failed);
+        const d = try parse_details(arena, r_any_not);
+        try testing.expectEqual(@as(i64, 1), d.object.get("count").?.integer);
+        const first_id = d.object.get("rows").?.array.items[0].object.get("id").?.string;
+        try testing.expectEqualStrings("yw_s1", first_id);
+    }
+
+    // 2. Mail safe aliases: `from` -> `sender`, `to` -> `recipient`
+    {
+        const r_mail = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"mail\",\"where\":{\"from\":\"yw_s1\",\"to\":\"sup:s_one\"}," ++
+                "\"select\":[\"id\",\"from\",\"to\",\"text\"],\"order\":\"id DESC\"}",
+            .{},
+        );
+        try testing.expect(!r_mail.failed);
+        const d = try parse_details(arena, r_mail);
+        try testing.expectEqual(@as(i64, 1), d.object.get("count").?.integer);
+        try testing.expect(std.mem.find(u8, r_mail.text, "text:raw") != null);
+        try testing.expect(std.mem.find(u8, r_mail.text, "hello from one") != null);
+    }
+
+    // 3. Partial degradation on `select` (valid + unknown -> usable rows + note)
+    {
+        const r_part = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"select\":[\"id\",\"statte\"]}",
+            .{},
+        );
+        try testing.expect(!r_part.failed);
+        const has_note = std.mem.find(
+            u8,
+            r_part.text,
+            "note: ignored unknown field 'statte'",
+        ) != null;
+        try testing.expect(has_note);
+        try testing.expect(std.mem.find(u8, r_part.text, "did you mean 'state'") != null);
+    }
+
+    // 4. All-unknown `select` -> Error-as-prompt
+    {
+        const r_all_bad = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"select\":[\"totally_unknown_col\"]}",
+            .{},
+        );
+        try testing.expect(r_all_bad.failed);
+        try testing.expect(std.mem.find(u8, r_all_bad.text, "Error:") != null);
+        try testing.expect(std.mem.find(u8, r_all_bad.text, "Next step:") != null);
+    }
+
+    // 5. Invalid operator -> Error-as-prompt
+    {
+        const r_bad_op = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"where\":{\"state\":{\"bogus_op\":\"x\"}}}",
+            .{},
+        );
+        try testing.expect(r_bad_op.failed);
+        try testing.expect(std.mem.find(u8, r_bad_op.text, "Error:") != null);
+        try testing.expect(std.mem.find(u8, r_bad_op.text, "Next step:") != null);
+    }
+}

@@ -14,6 +14,7 @@ const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const Finder = @import("finder.zig");
 const Stop = @import("../search/stop.zig");
+const model_text = @import("../harness/model_text.zig");
 
 pub const RepoEntity = universal.RepoEntity;
 
@@ -37,12 +38,16 @@ pub const WhereOp = enum {
     le,
     like,
     in,
+    one_of,
+    any_of,
     not_in,
     null,
     contains,
     icontains,
     prefix,
+    starts_with,
     suffix,
+    ends_with,
     between,
     any,
     not,
@@ -883,6 +888,54 @@ fn execute_single(
         try filtered.appendSlice(arena, raw_rows);
     }
 
+    // 1b. Bounded fallback on zero exact hits for repo/symbol/path queries so the model
+    // gets actionable orientation in 1 turn instead of an empty result.
+    if (filtered.items.len == 0 and !has_fatal_where_issue(issues.items)) {
+        if (std.meta.stringToEnum(RepoEntity, from_name)) |entity| {
+            const has_filter = obj.get("where") != null or obj.get("contains") != null or
+                obj.get("literal") != null or obj.get("match") != null;
+            if (entity != .ast and has_filter) {
+                var pool = raw_rows;
+                if (pool.len == 0 and roots.len > 0) {
+                    const glob_pat = if (obj.get("glob")) |v|
+                        (if (v == .string) v.string else "")
+                    else
+                        "";
+                    const lang_filter = if (obj.get("lang")) |v|
+                        (if (v == .string) v.string else "")
+                    else
+                        "";
+                    const collected = try cache.ensure(scout, arena, roots, true);
+                    var dummy_issues: std.ArrayList(Issue) = .empty;
+                    const rescan = try scan_entity(
+                        scout,
+                        arena,
+                        entity,
+                        collected.sources,
+                        obj,
+                        glob_pat,
+                        lang_filter,
+                        &.{},
+                        start_file_index,
+                        &dummy_issues,
+                        opts,
+                    );
+                    pool = rescan.rows;
+                }
+                if (pool.len > 0) {
+                    const fb = try build_zero_hit_fallback(arena, pool, obj);
+                    if (fb.rows.len > 0) {
+                        try filtered.appendSlice(arena, fb.rows);
+                        var notes: std.ArrayList([]const u8) = .empty;
+                        try notes.appendSlice(arena, fallback_notes);
+                        try notes.append(arena, fb.note);
+                        fallback_notes = notes.items;
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Group & Aggregate (`group` / `agg`)
     var group_cols: std.ArrayList([]const u8) = .empty;
     if (obj.get("group")) |gv| {
@@ -937,7 +990,57 @@ fn execute_single(
     }
 
     // 5. Slice / full text normalization & `select` projection
-    const select_cols = try parse_string_list(arena, obj.get("select"));
+    const raw_select_cols = try parse_string_list(arena, obj.get("select"));
+    var select_cols: []const []const u8 = raw_select_cols;
+    if (raw_select_cols.len > 0 and known_columns.len > 0 and
+        group_cols.items.len == 0 and obj.get("agg") == null)
+    {
+        var valid_sel: std.ArrayList([]const u8) = .empty;
+        for (raw_select_cols) |col| {
+            if (contains_str(known_columns, col)) {
+                try valid_sel.append(arena, col);
+            }
+        }
+        if (valid_sel.items.len == 0) {
+            var sample: std.Io.Writer.Allocating = .init(arena);
+            for (known_columns[0..@min(known_columns.len, 4)], 0..) |c, i| {
+                if (i != 0) sample.writer.writeAll(", ") catch return error.OutOfMemory;
+                sample.writer.print("\"{s}\"", .{c}) catch return error.OutOfMemory;
+            }
+            const first_bad = raw_select_cols[0];
+            const sugg = try ast_query.did_you_mean(arena, first_bad, known_columns, 2);
+            const what = if (sugg.len > 0)
+                try std.fmt.allocPrint(
+                    arena,
+                    "all selected fields are unknown on \"{s}\" (did you mean: {s}?)",
+                    .{ from_name, sugg[0] },
+                )
+            else
+                try std.fmt.allocPrint(
+                    arena,
+                    "all selected fields are unknown on \"{s}\"",
+                    .{from_name},
+                );
+            const next = try std.fmt.allocPrint(
+                arena,
+                "query{{from=\"{s}\", select={{{s}}}}}",
+                .{ from_name, sample.written() },
+            );
+            return .{
+                .entity_name = from_name,
+                .request = request,
+                .roots = roots,
+                .issues = issues.items,
+                .failed = true,
+                .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "Error: {s}\nNext step: {s}",
+                    .{ what, next },
+                ),
+            };
+        }
+        select_cols = valid_sel.items;
+    }
     var projected: std.ArrayList(Row) = .empty;
     for (working_rows) |row| {
         try projected.append(arena, try project_row(arena, row, select_cols, full_text));
@@ -1668,6 +1771,8 @@ fn eval_field_pred(
             }
             return true;
         },
+        // Plain Lua array acts as implicit `in`
+        .array => return eval_op(arena, cell, .in, pred, issues),
         // Implicit equality
         else => return cell_equals_json(cell, pred),
     }
@@ -1698,7 +1803,7 @@ fn eval_op(
             const text = try cell.format_text(arena);
             break :blk sql_like(arg.string, text);
         },
-        .in => blk: {
+        .in, .one_of, .any_of => blk: {
             if (arg != .array) break :blk false;
             for (arg.array.items) |item| {
                 if (cell_equals_json(cell, item)) break :blk true;
@@ -1727,12 +1832,12 @@ fn eval_op(
             const text = try cell.format_text(arena);
             break :blk contains_ci(text, arg.string);
         },
-        .prefix => blk: {
+        .prefix, .starts_with => blk: {
             if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
             break :blk std.mem.startsWith(u8, text, arg.string);
         },
-        .suffix => blk: {
+        .suffix, .ends_with => blk: {
             if (arg != .string) break :blk false;
             const text = try cell.format_text(arena);
             break :blk std.mem.endsWith(u8, text, arg.string);
@@ -1866,7 +1971,9 @@ fn extract_where_literals(
         switch (val) {
             .string => |s| if (s.len >= 2) try out.append(arena, s),
             .object => |ops| {
-                const keys = [_][]const u8{ "eq", "contains", "prefix", "suffix" };
+                const keys = [_][]const u8{
+                    "eq", "contains", "prefix", "starts_with", "suffix", "ends_with",
+                };
                 for (keys) |k| {
                     if (ops.get(k)) |v| {
                         if (v == .string and v.string.len >= 2) try out.append(arena, v.string);
@@ -2106,30 +2213,40 @@ pub fn compare_cells(a: CellValue, b: CellValue) std.math.Order {
 // Ordering & Projection
 // ---------------------------------------------------------------------------
 
+const OrderDir = enum { asc, desc };
 const OrderSpec = struct { field: []const u8, desc: bool };
+
+fn parse_order_spec(raw: []const u8) OrderSpec {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return .{ .field = "", .desc = false };
+    if (trimmed[0] == '-') {
+        return .{ .field = std.mem.trim(u8, trimmed[1..], " \t"), .desc = true };
+    }
+    if (trimmed[0] == '+') {
+        return .{ .field = std.mem.trim(u8, trimmed[1..], " \t"), .desc = false };
+    }
+    if (std.mem.findLastAny(u8, trimmed, " \t")) |sp| {
+        const tail = trimmed[sp + 1 ..];
+        var low_buf: [8]u8 = undefined;
+        if (tail.len <= low_buf.len) {
+            for (tail, 0..) |c, i| low_buf[i] = std.ascii.toLower(c);
+            if (std.meta.stringToEnum(OrderDir, low_buf[0..tail.len])) |dir| {
+                const f = std.mem.trimEnd(u8, trimmed[0..sp], " \t");
+                return .{ .field = f, .desc = dir == .desc };
+            }
+        }
+    }
+    return .{ .field = trimmed, .desc = false };
+}
 
 fn apply_order(arena: Allocator, rows: []Row, order_val: JsonValue) Allocator.Error!void {
     const raw_specs = try parse_string_list(arena, order_val);
     if (raw_specs.len == 0) return;
     var specs: std.ArrayList(OrderSpec) = .empty;
     for (raw_specs) |s| {
-        const trimmed = std.mem.trim(u8, s, " \t");
-        if (trimmed.len == 0) continue;
-        if (trimmed[0] == '-') {
-            try specs.append(arena, .{ .field = trimmed[1..], .desc = true });
-        } else if (std.mem.endsWith(u8, trimmed, " desc") or
-            std.mem.endsWith(u8, trimmed, " DESC"))
-        {
-            const f = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 5], " \t");
-            try specs.append(arena, .{ .field = f, .desc = true });
-        } else if (std.mem.endsWith(u8, trimmed, " asc") or
-            std.mem.endsWith(u8, trimmed, " ASC"))
-        {
-            const f = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 4], " \t");
-            try specs.append(arena, .{ .field = f, .desc = false });
-        } else {
-            try specs.append(arena, .{ .field = trimmed, .desc = false });
-        }
+        const sp = parse_order_spec(s);
+        if (sp.field.len == 0) continue;
+        try specs.append(arena, sp);
     }
     const Ctx = struct {
         specs: []const OrderSpec,
@@ -2201,23 +2318,22 @@ fn render_outcome(
     try render_format(bw, arena, outcome);
 
     if (outcome.issues.len > 0) {
-        bw.writeAll("\nissues:\n") catch return error.OutOfMemory;
         for (outcome.issues) |iss| {
-            bw.print("  - {s}", .{iss.message}) catch return error.OutOfMemory;
+            bw.print("note: ignored {s}", .{iss.message}) catch return error.OutOfMemory;
             if (iss.did_you_mean.len > 0) {
                 bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
                 for (iss.did_you_mean, 0..) |s, idx| {
                     if (idx > 0) bw.writeAll(", ") catch return error.OutOfMemory;
                     bw.writeAll(s) catch return error.OutOfMemory;
                 }
-                bw.writeAll(")") catch return error.OutOfMemory;
+                bw.writeAll("?)") catch return error.OutOfMemory;
             }
             bw.writeAll("\n") catch return error.OutOfMemory;
         }
     }
 
     if (outcome.fallback_notes.len > 0) {
-        bw.writeAll("\nfallback:\n") catch return error.OutOfMemory;
+        bw.writeAll("fallback:\n") catch return error.OutOfMemory;
         for (outcome.fallback_notes) |note| {
             bw.print("  - {s}\n", .{note}) catch return error.OutOfMemory;
         }
@@ -2248,35 +2364,45 @@ fn render_outcome(
 
     var final_text: std.Io.Writer.Allocating = .init(arena);
     const fw = &final_text.writer;
-    if (qid.len > 0) {
-        fw.print("qid={s} from={s} rows={d}/{d}", .{
-            qid,
-            outcome.entity_name,
-            outcome.page_rows.len,
-            outcome.total,
-        }) catch return error.OutOfMemory;
-    } else {
-        fw.print("from={s} rows={d}/{d}", .{
-            outcome.entity_name,
-            outcome.page_rows.len,
-            outcome.total,
-        }) catch return error.OutOfMemory;
-    }
-    if (outcome.partial) fw.writeAll(" partial=true") catch return error.OutOfMemory;
+    // fx2 `sum` + `shown` header lines.
+    fw.print("summary: {s} ({d} {s}", .{
+        outcome.entity_name,
+        outcome.total,
+        if (outcome.total == 1) "row" else "rows",
+    }) catch return error.OutOfMemory;
+    if (qid.len > 0) fw.print(", qid={s}", .{qid}) catch return error.OutOfMemory;
+    if (outcome.partial) fw.writeAll(", partial=true") catch return error.OutOfMemory;
     if (outcome.fallback_files > 0) {
-        fw.print(" coverage={s} fallback_files={d}", .{
+        fw.print(", coverage={s} fallback_files={d}", .{
             @tagName(outcome.coverage),
             outcome.fallback_files,
         }) catch return error.OutOfMemory;
     }
-    if (outcome.more) {
-        if (outcome.next_offset) |no| {
-            fw.print(" next={d}", .{no}) catch return error.OutOfMemory;
-        } else if (outcome.next_file_index) |nf| {
-            fw.print(" next_file={d}", .{nf}) catch return error.OutOfMemory;
-        }
+    fw.writeAll(")\n") catch return error.OutOfMemory;
+    if (outcome.total == 0) {
+        fw.writeAll("shown: none\n") catch return error.OutOfMemory;
+    } else if (!outcome.more and outcome.offset == 0 and outcome.page_rows.len == outcome.total) {
+        fw.writeAll("shown: all\n") catch return error.OutOfMemory;
+    } else if (outcome.next_offset) |no| {
+        fw.print("shown: {d} of {d} (limit={d}, next={d})\n", .{
+            outcome.page_rows.len,
+            outcome.total,
+            outcome.total,
+            no,
+        }) catch return error.OutOfMemory;
+    } else if (outcome.next_file_index) |nf| {
+        fw.print("shown: {d} of {d}+ (next_file={d})\n", .{
+            outcome.page_rows.len,
+            outcome.total,
+            nf,
+        }) catch return error.OutOfMemory;
+    } else {
+        fw.print("shown: {d} of {d} (limit={d})\n", .{
+            outcome.page_rows.len,
+            outcome.total,
+            outcome.total,
+        }) catch return error.OutOfMemory;
     }
-    fw.writeAll("\n") catch return error.OutOfMemory;
     fw.writeAll(body_text) catch return error.OutOfMemory;
 
     const details_json = if (structured)
@@ -2293,24 +2419,7 @@ fn render_outcome(
 fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator.Error!void {
     switch (o.format) {
         .table => {
-            if (o.columns.len == 0 or o.page_rows.len == 0) {
-                w.writeAll("(0 rows)\n") catch return error.OutOfMemory;
-                return;
-            }
-            for (o.columns, 0..) |col, i| {
-                if (i > 0) w.writeAll("\t") catch return error.OutOfMemory;
-                w.writeAll(col) catch return error.OutOfMemory;
-            }
-            w.writeAll("\n") catch return error.OutOfMemory;
-            for (o.page_rows) |row| {
-                for (o.columns, 0..) |col, i| {
-                    if (i > 0) w.writeAll("\t") catch return error.OutOfMemory;
-                    const cell = row.get(col) orelse CellValue.null;
-                    const txt = try cell.format_text(arena);
-                    try write_single_line(w, txt);
-                }
-                w.writeAll("\n") catch return error.OutOfMemory;
-            }
+            try render_toon_table(w, arena, o);
         },
         .rows => {
             try write_rows_json(w, o.page_rows);
@@ -2671,6 +2780,7 @@ fn append_unique_issue(
 fn format_issue_error(arena: Allocator, iss: Issue) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
+    w.writeAll("Error: ") catch return error.OutOfMemory;
     w.writeAll(iss.message) catch return error.OutOfMemory;
     if (iss.did_you_mean.len > 0) {
         w.writeAll("; did you mean: ") catch return error.OutOfMemory;
@@ -2680,7 +2790,258 @@ fn format_issue_error(arena: Allocator, iss: Issue) Allocator.Error![]const u8 {
         }
         w.writeAll("?") catch return error.OutOfMemory;
     }
+    w.writeAll("\nNext step: ") catch return error.OutOfMemory;
+    const sug = if (iss.did_you_mean.len > 0) iss.did_you_mean[0] else "";
+    switch (iss.kind) {
+        .unknown_entity => w.print("query{{from=\"{s}\", path=\".\", limit=20}}", .{
+            if (sug.len > 0) sug else "symbols",
+        }) catch return error.OutOfMemory,
+        .unknown_operator => w.print("query{{from=\"symbols\", where={{name={{{s}=\"...\"}}}}}}", .{
+            if (sug.len > 0) sug else "contains",
+        }) catch return error.OutOfMemory,
+        .unknown_format => w.print("query{{from=\"symbols\", format=\"{s}\"}}", .{
+            if (sug.len > 0) sug else "table",
+        }) catch return error.OutOfMemory,
+        .unknown_agg => w.print(
+            "query{{from=\"symbols\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
+            .{if (sug.len > 0) sug else "count"},
+        ) catch return error.OutOfMemory,
+        else => w.writeAll("query{from=\"symbols\", path=\".\", limit=20}") catch
+            return error.OutOfMemory,
+    }
     return out.written();
+}
+
+const RawTailColumn = enum { text, snippet, signature, value };
+
+fn is_raw_tail_column(col: []const u8) bool {
+    return std.meta.stringToEnum(RawTailColumn, col) != null;
+}
+
+const NoisyTextCol = enum { col };
+const PathCol = enum { path };
+
+fn is_noisy_text_column(col: []const u8) bool {
+    return std.meta.stringToEnum(NoisyTextCol, col) != null;
+}
+
+fn is_path_col(col: []const u8) bool {
+    return std.meta.stringToEnum(PathCol, col) != null;
+}
+
+fn write_toon_cell(w: *std.Io.Writer, cell: CellValue, as_raw: bool) Allocator.Error!void {
+    switch (cell) {
+        .null => w.writeAll(if (as_raw) "-" else "null") catch return error.OutOfMemory,
+        .boolean => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
+        .int => |n| w.print("{d}", .{n}) catch return error.OutOfMemory,
+        .float => |f| w.print("{d}", .{f}) catch return error.OutOfMemory,
+        .string => |s| {
+            if (as_raw) {
+                model_text.raw(w, s) catch return error.OutOfMemory;
+            } else {
+                model_text.cell(w, s) catch return error.OutOfMemory;
+            }
+        },
+    }
+}
+
+fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator.Error!void {
+    if (o.page_rows.len == 0 or o.columns.len == 0) return;
+
+    var has_path = false;
+    for (o.columns) |c| {
+        if (is_path_col(c)) {
+            has_path = true;
+            break;
+        }
+    }
+
+    // `group` + `samehdr` for repo/symbol/call/ref/string/comment/ast rows grouped by "path".
+    const is_files_entity = std.meta.stringToEnum(RepoEntity, o.entity_name) == .files;
+    const group_by_path = has_path and !is_files_entity and o.group_by.len == 0;
+    if (group_by_path) {
+        var display_cols: std.ArrayList([]const u8) = .empty;
+        for (o.columns) |c| {
+            if (is_path_col(c) or is_noisy_text_column(c)) continue;
+            try display_cols.append(arena, c);
+        }
+        if (display_cols.items.len > 0) {
+            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+            for (o.page_rows) |row| {
+                const pcell = row.get("path") orelse CellValue.null;
+                const pstr = try pcell.format_text(arena);
+                const gop = try groups.getOrPut(arena, pstr);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(arena, row);
+            }
+            const last_is_raw = is_raw_tail_column(display_cols.items[display_cols.items.len - 1]);
+            var git = groups.iterator();
+            var group_idx: usize = 0;
+            while (git.next()) |entry| : (group_idx += 1) {
+                model_text.key(w, entry.key_ptr.*) catch return error.OutOfMemory;
+                w.print("[{d}]", .{entry.value_ptr.items.len}) catch return error.OutOfMemory;
+                if (group_idx == 0) {
+                    w.writeByte('{') catch return error.OutOfMemory;
+                    for (display_cols.items, 0..) |col, i| {
+                        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                        w.writeAll(col) catch return error.OutOfMemory;
+                        if (last_is_raw and i + 1 == display_cols.items.len) {
+                            w.writeAll(":raw") catch return error.OutOfMemory;
+                        }
+                    }
+                    w.writeByte('}') catch return error.OutOfMemory;
+                }
+                w.writeAll(":\n") catch return error.OutOfMemory;
+                for (entry.value_ptr.items) |row| {
+                    w.writeAll("  ") catch return error.OutOfMemory;
+                    for (display_cols.items, 0..) |col, i| {
+                        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                        const cell = row.get(col) orelse CellValue.null;
+                        const as_raw = last_is_raw and i + 1 == display_cols.items.len;
+                        try write_toon_cell(w, cell, as_raw);
+                    }
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+            }
+            return;
+        }
+    }
+
+    // Flat tabular TOON: `[N]{col1,col2}:`
+    var cols: std.ArrayList([]const u8) = .empty;
+    for (o.columns) |c| {
+        if (!is_noisy_text_column(c)) try cols.append(arena, c);
+    }
+    if (cols.items.len == 0) try cols.appendSlice(arena, o.columns);
+    const last_is_raw = is_raw_tail_column(cols.items[cols.items.len - 1]);
+    w.print("[{d}]{{", .{o.page_rows.len}) catch return error.OutOfMemory;
+    for (cols.items, 0..) |col, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.writeAll(col) catch return error.OutOfMemory;
+        if (last_is_raw and i + 1 == cols.items.len) {
+            w.writeAll(":raw") catch return error.OutOfMemory;
+        }
+    }
+    w.writeAll("}:\n") catch return error.OutOfMemory;
+    for (o.page_rows) |row| {
+        w.writeAll("  ") catch return error.OutOfMemory;
+        for (cols.items, 0..) |col, i| {
+            if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+            const cell = row.get(col) orelse CellValue.null;
+            const as_raw = last_is_raw and i + 1 == cols.items.len;
+            try write_toon_cell(w, cell, as_raw);
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
+}
+
+fn has_fatal_where_issue(issues: []const Issue) bool {
+    for (issues) |iss| {
+        if (iss.kind == .unknown_operator or iss.kind == .unknown_agg) return true;
+    }
+    return false;
+}
+
+const ZeroHitFallback = struct {
+    rows: []Row,
+    note: []const u8,
+};
+
+const FALLBACK_HITS_MAX: usize = 10;
+const FALLBACK_NEARBY_MAX: usize = 5;
+
+fn collect_search_terms(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    terms: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const top_keys = [_][]const u8{ "contains", "literal", "match" };
+    for (top_keys) |k| {
+        if (obj.get(k)) |v| {
+            if (v == .string and v.string.len > 0) try terms.append(arena, v.string);
+        }
+    }
+    if (obj.get("where")) |wv| {
+        if (wv == .object) {
+            var it = wv.object.iterator();
+            while (it.next()) |entry| {
+                const v = entry.value_ptr.*;
+                switch (v) {
+                    .string => |s| if (s.len > 0) try terms.append(arena, s),
+                    .array => |arr| for (arr.items) |it_val| {
+                        if (it_val == .string and it_val.string.len > 0) {
+                            try terms.append(arena, it_val.string);
+                        }
+                    },
+                    .object => |ops| {
+                        var oit = ops.iterator();
+                        while (oit.next()) |oentry| {
+                            switch (oentry.value_ptr.*) {
+                                .string => |s| if (s.len > 0) try terms.append(arena, s),
+                                .array => |arr| for (arr.items) |it_val| {
+                                    if (it_val == .string and it_val.string.len > 0) {
+                                        try terms.append(arena, it_val.string);
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+}
+
+fn build_zero_hit_fallback(
+    arena: Allocator,
+    pool: []Row,
+    obj: std.json.ObjectMap,
+) Allocator.Error!ZeroHitFallback {
+    var terms: std.ArrayList([]const u8) = .empty;
+    try collect_search_terms(arena, obj, &terms);
+    if (terms.items.len == 0) return .{ .rows = &.{}, .note = "" };
+
+    var matched: std.ArrayList(Row) = .empty;
+    {
+        const search_cols = [_][]const u8{
+            "name", "callee", "path", "value", "key", "target", "text", "signature",
+        };
+        for (pool) |row| {
+            if (matched.items.len >= FALLBACK_HITS_MAX) break;
+            var hit = false;
+            for (search_cols) |col| {
+                const cell = row.get(col) orelse continue;
+                const txt = try cell.format_text(arena);
+                for (terms.items) |term| {
+                    if (contains_ci(txt, term)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) break;
+            }
+            if (hit) try matched.append(arena, row);
+        }
+    }
+    if (matched.items.len > 0) {
+        const note = try std.fmt.allocPrint(
+            arena,
+            "0 exact hits; showing {d} case-insensitive match(es) in scope",
+            .{matched.items.len},
+        );
+        return .{ .rows = matched.items, .note = note };
+    }
+
+    // No substring matches; return bounded nearby rows in scope for orientation.
+    const take = @min(pool.len, FALLBACK_NEARBY_MAX);
+    const note = try std.fmt.allocPrint(
+        arena,
+        "0 exact hits; showing {d} nearby item(s) in scope for orientation",
+        .{take},
+    );
+    return .{ .rows = pool[0..take], .note = note };
 }
 
 fn parse_string_list(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {

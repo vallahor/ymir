@@ -10,6 +10,7 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 const Store = @import("../scout/store.zig");
 const Scout = @import("../scout/tool.zig").Scout;
 const start_scout = @import("../subagent/start_scout.zig");
+const input_check = @import("../subagent/input_check.zig");
 
 const DispatchFixture = struct {
     tmp: testing.TmpDir,
@@ -396,4 +397,57 @@ test "query dispatch: pre-set stop and expired deadline abort repo query cleanly
     );
     try testing.expect(timed_out.failed);
     try testing.expect(std.mem.find(u8, timed_out.text, "deadline") != null);
+}
+
+test "query dispatch: deterministic qid handoff via subagent query={{clone=<qid>}}" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // 1. Run a repo query to obtain a stored qid packet in compact TOON/fx2 format.
+    const sym_res = try fx.coord.query(arena, "{\"from\":\"symbols\",\"path\":\"src\"}");
+    try testing.expect(!sym_res.failed);
+    try testing.expect(std.mem.startsWith(u8, sym_res.text, "summary: symbols ("));
+    const sym_json = try parse_json(arena, sym_res.details_json);
+    const repo_qid = sym_json.object.get("qid").?.string;
+    try testing.expect(repo_qid.len > 0);
+
+    // 2. input_check accepts `query={{clone="<qid>"}}` as a valid scope without scout/scout_skip.
+    const check_json = try std.fmt.allocPrint(
+        arena,
+        "{{\"task\":\"inspect packet\",\"accept\":[\"zig build check\"]," ++
+            "\"query\":[{{\"clone\":\"{s}\"}}]}}",
+        .{repo_qid},
+    );
+    const check_obj = (try parse_json(arena, check_json)).object;
+    const refusal = try input_check.validate_json(arena, .code, check_obj, .{});
+    try testing.expect(refusal == null);
+
+    // 3. start_scout.prepare_with clones the qid packet deterministically via `options.query`.
+    const clone_json_str = try std.fmt.allocPrint(arena, "[{{\"clone\":\"{s}\"}}]", .{repo_qid});
+    const clone_val = try parse_json(arena, clone_json_str);
+    const prep = try start_scout.prepare_with(
+        arena,
+        fx.coord.coordinator.scout,
+        null,
+        null,
+        "inspect symbols",
+        .{ .query = clone_val },
+    );
+    try testing.expect(!prep.failed);
+    try testing.expect(std.mem.find(u8, prep.text, repo_qid) != null);
+    try testing.expect(std.mem.find(u8, prep.text, "send_packet") != null);
+
+    // 4. Composes cleanly with `scout_skip` without failing.
+    const prep_with_skip = try start_scout.prepare_with(
+        arena,
+        fx.coord.coordinator.scout,
+        null,
+        "extra context already in query clone",
+        "inspect symbols",
+        .{ .query = clone_val },
+    );
+    try testing.expect(!prep_with_skip.failed);
+    try testing.expect(std.mem.find(u8, prep_with_skip.text, repo_qid) != null);
 }

@@ -126,6 +126,7 @@ const START_FIELDS = [_][]const u8{
     "group",
     "scout",
     "scout_skip",
+    "query",
     "lessons",
     "agent",
 };
@@ -1065,6 +1066,7 @@ const StartArgs = struct {
     group: []const u8 = "",
     scout: ?std.json.Value = null,
     scout_skip: ?[]const u8 = null,
+    query: ?std.json.Value = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
     /// Legacy alias for role ("worker" or "supervisor" -> orchestrator).
@@ -1152,9 +1154,9 @@ pub fn start_child_json(
     };
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
-        "task",     "kind",  "name",  "step",       "of",       "model",  "effort",
-        "worktree", "group", "scout", "scout_skip", "metadata", "policy", "agent",
-        "lessons",
+        "task",     "kind",    "name",  "step",       "of",    "model",    "effort",
+        "worktree", "group",   "scout", "scout_skip", "query", "metadata", "policy",
+        "agent",    "lessons",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -1558,6 +1560,7 @@ fn start_with_options(
                 .root = if (is_review) run_cwd else null,
                 .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
                 .verb = start_verb,
+                .query = args.query,
             },
         );
         if (scout.failed) {
