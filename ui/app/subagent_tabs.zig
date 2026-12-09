@@ -941,6 +941,14 @@ pub const Background = struct {
         return null;
     }
 
+    pub fn has_row(self: *const Background, owner: []const u8, id: []const u8) bool {
+        if (self.find_state(owner, id) != null) return true;
+        for (self.need_you_of(owner)) |item| {
+            if (std.mem.eql(u8, item.id.get(), id)) return true;
+        }
+        return false;
+    }
+
     pub fn dependent_waits(
         self: *const Background,
         rows: Range,
@@ -1040,12 +1048,14 @@ pub const Background = struct {
             self.ranges[o] = self.ranges[o + 1];
             self.need_you_ranges[o] = self.need_you_ranges[o + 1];
             self.counts[o] = self.counts[o + 1];
+        }
+        self.owner_count -= 1;
+        for (0..self.owner_count) |o| {
             if (self.ranges[o].start >= rows_end) self.ranges[o].start -= rows.count;
             if (self.need_you_ranges[o].start >= kept_end) {
                 self.need_you_ranges[o].start -= kept.count;
             }
         }
-        self.owner_count -= 1;
     }
 
     /// The live subagents, then the newest ended ones, take the slots left; the others count in

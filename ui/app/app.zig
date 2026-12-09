@@ -617,7 +617,6 @@ pub const App = struct {
     open_palette_due: bool = false,
     subagents_refresh_due: bool = false,
     subagent_event_epoch: u64 = 0,
-    subagents_list_epoch: u64 = 0,
     diff_pending: bool = false,
     /// The last Git answer of each project, held against the first answer back there.
     /// The file of a turn card row to open when the turn's recorded edits arrive.
@@ -1205,7 +1204,7 @@ pub const App = struct {
     pub fn seed_subagents_from_background(app: *App, owner: []const u8) void {
         app.subagents.seed_from_background(&app.side.background, owner);
         app.side.forest_cache.invalidate();
-        app.restore_subagent_order();
+        if (app.subagents.count > 0) app.restore_subagent_order();
     }
 
     /// Applies one `subagent.updated` payload to a background/parked owner's sidebar roster.
@@ -1219,6 +1218,36 @@ pub const App = struct {
         if (view) |found| app.views.items[found].dismissed.update_row(row);
         const dismissed: *const subagent_tabs.Dismissals =
             if (view) |found| &app.views.items[found].dismissed else &.{};
+        try app.side.background.upsert(owner, row, dismissed);
+        app.side.forest_cache.invalidate();
+    }
+
+    /// Merges one row from a stale `subagents/list` reply into the open owner's roster without
+    /// advancing `subagent_event_epoch`, overwriting existing rows, or re-showing dismissed rows.
+    pub fn merge_stale_subagent(app: *App, row: wire.SubagentInfo) subagent_tabs.Error!void {
+        if (app.subagents.find(row.session) != null or
+            app.subagents.find_need_you(row.session) != null)
+        {
+            return;
+        }
+        const dismissed = app.current_subagent_dismissed();
+        if (dismissed.hidden(row.session)) return;
+        try app.subagents.update(row);
+        app.side.forest_cache.invalidate();
+    }
+
+    /// Merges one row from a stale `subagents/list` reply into a background owner's roster without
+    /// advancing `subagent_event_epoch`, overwriting existing rows, or re-showing dismissed rows.
+    pub fn merge_stale_background_subagent(
+        app: *App,
+        owner: []const u8,
+        row: wire.SubagentInfo,
+    ) subagent_tabs.Error!void {
+        if (app.side.background.has_row(owner, row.session)) return;
+        const view = app.view_index(owner);
+        const dismissed: *const subagent_tabs.Dismissals =
+            if (view) |found| &app.views.items[found].dismissed else &.{};
+        if (dismissed.hidden(row.session)) return;
         try app.side.background.upsert(owner, row, dismissed);
         app.side.forest_cache.invalidate();
     }

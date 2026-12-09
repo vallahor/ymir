@@ -3873,7 +3873,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     const id = app.current() orelse return apply_parked(app, scratch, event);
     if (!std.mem.eql(u8, event.session, id)) {
         if (event.type == .@"subagent.updated" and
-            std.mem.eql(u8, event.session, app.btw.parent_of(id)))
+            std.mem.eql(u8, app.btw.parent_of(event.session), app.btw.parent_of(id)))
         {
             const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
                 return .ignored;
@@ -4303,12 +4303,15 @@ fn begin_subagents_list_async(
     current_id: []const u8,
 ) Error!void {
     if (client.has_async_tag(.subagents_list, owner)) return;
-    app.subagents_list_epoch = app.subagent_event_epoch;
     _ = client.begin_async(
         .subagents_list,
         .@"subagents/list",
         .{ .session = owner },
-        .{ .tag = owner, .aux = current_id },
+        .{
+            .tag = owner,
+            .aux = current_id,
+            .aux_i64 = @bitCast(app.subagent_event_epoch),
+        },
     ) catch |err| switch (err) {
         error.Backlog => {},
         else => try report_with(
@@ -4480,7 +4483,8 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                         std.mem.eql(u8, app.btw.parent_of(cur), owner)
                 else
                     false;
-                const stale = app.subagent_event_epoch != app.subagents_list_epoch;
+                const list_epoch: u64 = @bitCast(view.aux_i64);
+                const stale = app.subagent_event_epoch != list_epoch;
                 apply_subagents_list(app, owner, list.subagents, is_current_owner, stale);
                 changed = true;
             },
@@ -4869,19 +4873,13 @@ fn apply_subagents_list(
     var partial = false;
     if (is_current_owner) {
         for (rows) |row| {
-            if (app.subagents.find(row.session)) |existing| {
-                if (app.subagents.states[@backingInt(existing)].is_live()) continue;
-            }
-            app.update_subagent(row) catch {
+            app.merge_stale_subagent(row) catch {
                 partial = true;
             };
         }
     } else if (owner.len > 0) {
         for (rows) |row| {
-            if (app.side.background.find_state(owner, row.session)) |existing| {
-                if (existing.is_live()) continue;
-            }
-            app.update_background_subagent(owner, row) catch {
+            app.merge_stale_background_subagent(owner, row) catch {
                 partial = true;
             };
         }

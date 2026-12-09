@@ -288,7 +288,9 @@ pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
             try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);
         }
         if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0) {
-            try client.unsubscribe(arena, slot.session());
+            if (!app.side.background.has_live(slot.session())) {
+                try client.unsubscribe(arena, slot.session());
+            }
             slot.watching = false;
         }
     }
