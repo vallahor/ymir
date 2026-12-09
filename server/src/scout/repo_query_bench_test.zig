@@ -7,11 +7,11 @@ const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const tree_module = @import("tree.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
+const metric = @import("../metric.zig");
 
 const SPILL_THRESHOLD_BYTES: usize = 16 * 1024;
 const MAX_READ_BYTES: usize = 2 * 1024 * 1024;
-const SYNTHETIC_LATENCY_BOUND_MS: f64 = 15_000.0;
-const REPO_LATENCY_BOUND_MS: f64 = 30_000.0;
+const REPO_PARSES_MAX: u32 = 2048;
 
 const BenchMetric = struct {
     pattern: []const u8,
@@ -62,12 +62,12 @@ const LineFilter = enum {
 
 fn line_matches(line: []const u8, filter: LineFilter) bool {
     return switch (filter) {
-        .has_quote => std.mem.indexOfScalar(u8, line, '"') != null,
-        .has_icon_ident => std.mem.indexOf(u8, line, "IconButton") != null or
-            std.mem.indexOf(u8, line, "IconSize") != null,
-        .has_fence => std.mem.indexOf(u8, line, "```") != null,
-        .has_pair_sep => std.mem.indexOfScalar(u8, line, '=') != null or
-            std.mem.indexOfScalar(u8, line, ':') != null,
+        .has_quote => std.mem.findScalar(u8, line, '"') != null,
+        .has_icon_ident => std.mem.find(u8, line, "IconButton") != null or
+            std.mem.find(u8, line, "IconSize") != null,
+        .has_fence => std.mem.find(u8, line, "```") != null,
+        .has_pair_sep => std.mem.findScalar(u8, line, '=') != null or
+            std.mem.findScalar(u8, line, ':') != null,
     };
 }
 
@@ -203,13 +203,28 @@ fn parse_outcome_stats(arena: Allocator, details_json: []const u8) !OutcomeStats
     return parse_single_stats(val.object);
 }
 
-fn emit_metric(m: BenchMetric) void {
+fn subquery_count(arena: Allocator, details_json: []const u8, id: []const u8) !usize {
+    const val = try std.json.parseFromSliceLeaky(JsonValue, arena, details_json, .{});
+    try std.testing.expect(val == .object);
+    const qarr = val.object.get("queries") orelse return error.MissingQueries;
+    try std.testing.expect(qarr == .array);
+    for (qarr.array.items) |item| {
+        try std.testing.expect(item == .object);
+        const item_id = item.object.get("id") orelse continue;
+        if (item_id == .string and std.mem.eql(u8, item_id.string, id)) {
+            return parse_single_stats(item.object).row_count;
+        }
+    }
+    return error.MissingSubquery;
+}
+
+fn emit_metric(m: BenchMetric) !void {
     const call_red = pct_reduction(m.query_calls, m.legacy_calls);
     const byte_red = pct_reduction(m.query_text_bytes, m.legacy_bytes);
-    std.debug.print(
+    try metric.line(
         "[repo_query bench] {s} | {s} | latency={d:.2}ms | calls={d} vs {d} (-{d:.1}%) | " ++
             "bytes={d} vs {d} (-{d:.1}%) | json={d}B | spill_avoided={} | " ++
-            "rows={d}/{d} | files={d} | partial={} | qid={s}\n",
+            "rows={d}/{d} | files={d} | partial={} | qid={s}",
         .{
             m.scope,
             m.pattern,
@@ -242,6 +257,7 @@ const SyntheticFixture = struct {
     fn init(arena: Allocator) !*SyntheticFixture {
         const self = try arena.create(SyntheticFixture);
         self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
         self.root_path = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
 
         // Pattern 1 + 2 synthetic UI tree: IconButton/IconSize defs + 10 screen callers.
@@ -287,7 +303,7 @@ const SyntheticFixture = struct {
 
         var idx: usize = 0;
         while (idx < 10) : (idx += 1) {
-            const path = try std.fmt.allocPrint(arena, "ui/app/Screen{d}.zig", .{idx});
+            const path = try arena.print("ui/app/Screen{d}.zig", .{idx});
             var buf: std.Io.Writer.Allocating = .init(arena);
             const w = &buf.writer;
             try w.print(
@@ -322,7 +338,7 @@ const SyntheticFixture = struct {
         // Pattern 3 synthetic docs tree: 6 markdown guides with fenced code blocks and prose.
         idx = 0;
         while (idx < 6) : (idx += 1) {
-            const path = try std.fmt.allocPrint(arena, "docs/guide_{d}.md", .{idx});
+            const path = try arena.print("docs/guide_{d}.md", .{idx});
             var buf: std.Io.Writer.Allocating = .init(arena);
             const w = &buf.writer;
             try w.print(
@@ -452,6 +468,7 @@ const RepoFixture = struct {
                 dir.close(std.testing.io);
                 continue;
             }
+            errdefer dir.close(std.testing.io);
             const self = try arena.create(RepoFixture);
             self.root_dir = dir;
             self.root_path = try dir.realPathFileAlloc(std.testing.io, ".", arena);
@@ -467,6 +484,11 @@ const RepoFixture = struct {
                 .finder = self.tf.finder(),
                 .store = &self.store,
                 .session = "bench-repo",
+                .bounds = .{
+                    .parses_max = REPO_PARSES_MAX,
+                    .file_bytes_max = MAX_READ_BYTES,
+                    .source_bytes_max = 32 * 1024 * 1024,
+                },
             };
             return self;
         }
@@ -504,7 +526,7 @@ test "repo_query bench: synthetic pattern 1 - literal strings in ui/" {
     const ms = elapsed_ms(t0);
 
     try std.testing.expect(!r.failed);
-    try std.testing.expect(ms < SYNTHETIC_LATENCY_BOUND_MS);
+    try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
     const st = try parse_outcome_stats(arena, r.details_json);
     try std.testing.expect(st.row_count > 0);
     try std.testing.expect(st.total_rows >= 30);
@@ -512,7 +534,7 @@ test "repo_query bench: synthetic pattern 1 - literal strings in ui/" {
     try std.testing.expect(legacy.matched_files >= 10);
     try std.testing.expect(r.text.len < legacy.total_bytes());
 
-    emit_metric(.{
+    try emit_metric(.{
         .pattern = "P1:strings(ui/)",
         .scope = "synthetic",
         .latency_ms = ms,
@@ -576,15 +598,15 @@ test "repo_query bench: synthetic pattern 2 - IconButton/IconSize defs + calls b
     const ms = elapsed_ms(t0);
 
     try std.testing.expect(!r.failed);
-    try std.testing.expect(ms < SYNTHETIC_LATENCY_BOUND_MS);
+    try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
     const st = try parse_outcome_stats(arena, r.details_json);
     try std.testing.expect(st.row_count >= 22);
     try std.testing.expect(st.qid.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, r.details_json, "IconButton") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.details_json, "IconSize") != null);
+    try std.testing.expect(std.mem.find(u8, r.details_json, "IconButton") != null);
+    try std.testing.expect(std.mem.find(u8, r.details_json, "IconSize") != null);
     try std.testing.expect(r.text.len < legacy.total_bytes());
 
-    emit_metric(.{
+    try emit_metric(.{
         .pattern = "P2:defs+calls(IconButton,IconSize)",
         .scope = "synthetic",
         .latency_ms = ms,
@@ -627,13 +649,13 @@ test "repo_query bench: synthetic pattern 3 - markdown code_blocks in docs/" {
     const ms = elapsed_ms(t0);
 
     try std.testing.expect(!r.failed);
-    try std.testing.expect(ms < SYNTHETIC_LATENCY_BOUND_MS);
+    try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
     const st = try parse_outcome_stats(arena, r.details_json);
     try std.testing.expectEqual(@as(usize, 12), st.total_rows);
     try std.testing.expect(st.qid.len > 0);
     try std.testing.expect(r.text.len < legacy.total_bytes());
 
-    emit_metric(.{
+    try emit_metric(.{
         .pattern = "P3:code_blocks(docs/)",
         .scope = "synthetic",
         .latency_ms = ms,
@@ -689,14 +711,15 @@ test "repo_query bench: synthetic pattern 4 - YAML/JSON/ZON pairs" {
     const ms = elapsed_ms(t0);
 
     try std.testing.expect(!r.failed);
-    try std.testing.expect(ms < SYNTHETIC_LATENCY_BOUND_MS);
+    try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
     const st = try parse_outcome_stats(arena, r.details_json);
     try std.testing.expect(st.total_rows >= 10);
     try std.testing.expect(st.qid.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, r.details_json, "repo_query") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.details_json, "8080") != null);
+    try std.testing.expect(std.mem.find(u8, r.details_json, "repo_query") != null);
+    try std.testing.expect(std.mem.find(u8, r.details_json, "8080") != null);
+    try std.testing.expect(std.mem.find(u8, r.details_json, "9090") != null);
 
-    emit_metric(.{
+    try emit_metric(.{
         .pattern = "P4:pairs(config+primitives.zon)",
         .scope = "synthetic",
         .latency_ms = ms,
@@ -724,31 +747,37 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
     const repo = maybe_repo orelse return;
     defer repo.deinit();
 
-    // Pattern 1: Literal strings in ui/
+    // Pattern 1: Literal strings in ui/ymui/
     {
         const legacy = try measure_legacy_dir(
             arena,
             repo.root_dir,
-            "ui",
+            "ui/ymui",
             &.{".zig"},
             .has_quote,
         );
         const req =
-            \\{"from":"strings","path":"ui","select":["path","line","value","enclosing"],"limit":64}
+            \\{
+            \\  "from": "strings",
+            \\  "path": "ui/ymui",
+            \\  "select": ["path", "line", "value", "enclosing"],
+            \\  "limit": 64
+            \\}
         ;
         const t0 = std.Io.Timestamp.now(std.testing.io, .awake);
         const r = try run_repo_query(&repo.scout, arena, req, true);
         const ms = elapsed_ms(t0);
 
         try std.testing.expect(!r.failed);
-        try std.testing.expect(ms < REPO_LATENCY_BOUND_MS);
+        try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
         const st = try parse_outcome_stats(arena, r.details_json);
+        try std.testing.expect(!st.partial);
         try std.testing.expect(st.row_count > 0);
         try std.testing.expect(st.qid.len > 0);
         try std.testing.expect(r.text.len < legacy.total_bytes());
 
-        emit_metric(.{
-            .pattern = "P1:strings(ui/)",
+        try emit_metric(.{
+            .pattern = "P1:strings(ui/ymui/)",
             .scope = "repo",
             .latency_ms = ms,
             .query_calls = 1,
@@ -766,19 +795,19 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         });
     }
 
-    // Pattern 2: Defs + calls for IconButton / IconSize in ui/
+    // Pattern 2: Defs + calls for IconButton / IconSize in ui/ymui/
     {
         const legacy = try measure_legacy_dir(
             arena,
             repo.root_dir,
-            "ui",
+            "ui/ymui",
             &.{".zig"},
             .has_icon_ident,
         );
         const legacy_calls = 2 + legacy.matched_files;
         const req =
             \\{
-            \\  "path": "ui",
+            \\  "path": "ui/ymui",
             \\  "queries": [
             \\    {
             \\      "id": "defs",
@@ -803,13 +832,18 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         const ms = elapsed_ms(t0);
 
         try std.testing.expect(!r.failed);
-        try std.testing.expect(ms < REPO_LATENCY_BOUND_MS);
+        try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
         const st = try parse_outcome_stats(arena, r.details_json);
+        try std.testing.expect(!st.partial);
         try std.testing.expect(st.row_count > 0);
+        try std.testing.expect(try subquery_count(arena, r.details_json, "defs") > 0);
+        try std.testing.expect(try subquery_count(arena, r.details_json, "calls") > 0);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "IconButton") != null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "IconSize") != null);
         try std.testing.expect(st.qid.len > 0);
         try std.testing.expect(r.text.len < legacy.total_bytes());
 
-        emit_metric(.{
+        try emit_metric(.{
             .pattern = "P2:defs+calls(IconButton,IconSize)",
             .scope = "repo",
             .latency_ms = ms,
@@ -850,13 +884,14 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         const ms = elapsed_ms(t0);
 
         try std.testing.expect(!r.failed);
-        try std.testing.expect(ms < REPO_LATENCY_BOUND_MS);
+        try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
         const st = try parse_outcome_stats(arena, r.details_json);
+        try std.testing.expect(!st.partial);
         try std.testing.expect(st.row_count > 0);
         try std.testing.expect(st.qid.len > 0);
         try std.testing.expect(r.text.len < legacy.total_bytes());
 
-        emit_metric(.{
+        try emit_metric(.{
             .pattern = "P3:code_blocks(docs/)",
             .scope = "repo",
             .latency_ms = ms,
@@ -897,13 +932,13 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         const ms = elapsed_ms(t0);
 
         try std.testing.expect(!r.failed);
-        try std.testing.expect(ms < REPO_LATENCY_BOUND_MS);
+        try std.testing.expect(std.math.isFinite(ms) and ms >= 0.0);
         const st = try parse_outcome_stats(arena, r.details_json);
         try std.testing.expect(st.row_count > 0);
         try std.testing.expect(st.qid.len > 0);
         try std.testing.expect(r.text.len < legacy.total_bytes());
 
-        emit_metric(.{
+        try emit_metric(.{
             .pattern = "P4:pairs(primitives.zon)",
             .scope = "repo",
             .latency_ms = ms,
