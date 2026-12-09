@@ -1452,3 +1452,53 @@ test "subagents housekeeping: N5 bundle failure returns bundle refusal text and 
     // Worktree is still present because bundle failure aborted before removal.
     try testing.expect(!absent(io, wt_dir));
 }
+
+test "subagents housekeeping: find decodes legacy pre-rename run rows without BadRow" {
+    var t = try subagent_db.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rows = [_]struct { id: []const u8, state: []const u8, data: []const u8 }{
+        .{
+            .id = "yw_legacy_ws",
+            .state = "done",
+            .data = "{\"id\":\"yw_legacy_ws\",\"parent\":\"sup:s0\",\"name\":\"old-worker\"," ++
+                "\"state\":\"done\",\"role\":\"worker\",\"agent\":\"worker\"," ++
+                "\"thinking\":\"high\",\"thinking_from\":\"worker_start\"," ++
+                "\"wait_kind\":\"worker\",\"held\":\"supervisor\"," ++
+                "\"long_wait\":\"worker\",\"reason\":\"waiting_worker\"}",
+        },
+        .{
+            .id = "yw_legacy_wk",
+            .state = "done",
+            .data = "{\"id\":\"yw_legacy_wk\",\"parent\":\"sup:s0\",\"name\":\"old-sup\"," ++
+                "\"state\":\"done\",\"role\":\"supervisor\"," ++
+                "\"thinking\":\"medium\",\"thinking_from\":\"workers\"}",
+        },
+    };
+    for (rows, 0..) |row, index| {
+        var insert = try t.db.prepare(
+            "INSERT INTO run (id, parent, name, state, created, ended, data, answer, session)" ++
+                " VALUES (?1, 'sup:s0', 'legacy', ?2, ?3, ?3, ?4, '', 's0')",
+        );
+        defer insert.finalize();
+        try insert.bind_text(1, row.id);
+        try insert.bind_text(2, row.state);
+        try insert.bind_int(3, @intCast(index + 1));
+        try insert.bind_text(4, row.data);
+        _ = try insert.step();
+    }
+
+    const result = try inspect(arena, .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 10_000,
+    }, .find, .{});
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "yw_legacy_ws") != null);
+    try testing.expect(std.mem.find(u8, result.text, "yw_legacy_wk") != null);
+}

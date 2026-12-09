@@ -1523,6 +1523,18 @@ fn start_with_options(
                 .{subagent.AGENT_SUMMARIZE_AUDIENCE_ERROR},
             );
     }
+    if (args.of.len != 0 and coordinator.caller.id.len != 0 and
+        std.mem.eql(u8, args.of, coordinator.caller.id))
+    {
+        const of_verb: input_check.StartVerb = start_verb orelse .review;
+        return .{
+            .text = try route_module.text(arena, .of_self, .{
+                .verb = of_verb,
+                .target = args.of,
+            }),
+            .failed = true,
+        };
+    }
     const target: ?Run = if (args.of.len != 0)
         try db_module.run_get(coordinator.db, arena, args.of)
     else

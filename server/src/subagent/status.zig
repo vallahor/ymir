@@ -75,6 +75,20 @@ pub const Reason = enum {
     /// The turn reached its step limit.
     step_limit,
     other,
+
+    const LEGACY = std.StaticStringMap(Reason).initComptime(.{
+        .{ "waiting_worker", .waiting_subagent },
+    });
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: *std.json.Scanner,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(std.json.Scanner)!Reason {
+        const word = try std.json.innerParse([]const u8, arena, source, options);
+        return std.meta.stringToEnum(Reason, word) orelse LEGACY.get(word) orelse
+            error.InvalidEnumTag;
+    }
 };
 
 /// What the run row does not say; only the host knows them all.

@@ -200,6 +200,8 @@ pub const RouteRefusal = enum {
     workflow_dry_run,
     /// Only the main session sets the tree's concurrency limit (C14).
     limit_main_only,
+    /// `of=` names the caller's own running run; a run cannot target itself.
+    of_self,
     /// `of=` names a run that still runs; wait for it first (C9).
     of_not_ended,
     /// `of=` names a run outside the caller's session tree (C9).
@@ -322,9 +324,17 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         ),
         .limit_main_only => "subagent.handoff: only main sets the tree limit; " ++
             "ask your parent with msg{call=true}.",
+        .of_self => try arena.print(
+            "Error: subagent.{t}: {s} is your own running run; a run cannot target itself.\n" ++
+                "Next step: pass a finished child run id in of=\"<child_id>\" " ++
+                "(use subagent.list{{}} to find one).",
+            .{ context.verb, context.target },
+        ),
         .of_not_ended => try arena.print(
-            "subagent.{t}: {s} still runs; subagent.wait{{ids={{\"{s}\"}}}} first.",
-            .{ context.verb, context.target, context.target },
+            "Error: subagent.{t}: {s} is still running and cannot be targeted until it " ++
+                "finishes.\nNext step: wait for it to finish with " ++
+                "subagent.wait{{ids={{\"{s}\"}}}}, then call subagent.{t}{{of=\"{s}\", ...}}.",
+            .{ context.verb, context.target, context.target, context.verb, context.target },
         ),
         .of_not_yours => try arena.print(
             "subagent.{t}: {s} is not in your session tree.",
@@ -568,7 +578,15 @@ test "route: C9 of_not_ended and of_not_yours format exact text" {
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings(
-        "subagent.review: yw_live still runs; subagent.wait{ids={\"yw_live\"}} first.",
+        "Error: subagent.review: yw_self is your own running run; a run cannot target itself.\n" ++
+            "Next step: pass a finished child run id in of=\"<child_id>\" " ++
+            "(use subagent.list{} to find one).",
+        try text(arena, .of_self, .{ .verb = .review, .target = "yw_self" }),
+    );
+    try testing.expectEqualStrings(
+        "Error: subagent.review: yw_live is still running and cannot be targeted until it " ++
+            "finishes.\nNext step: wait for it to finish with " ++
+            "subagent.wait{ids={\"yw_live\"}}, then call subagent.review{of=\"yw_live\", ...}.",
         try text(arena, .of_not_ended, .{ .verb = .review, .target = "yw_live" }),
     );
     try testing.expectEqualStrings(
@@ -576,7 +594,9 @@ test "route: C9 of_not_ended and of_not_yours format exact text" {
         try text(arena, .of_not_yours, .{ .verb = .eval, .target = "yw_other" }),
     );
     try testing.expectEqualStrings(
-        "subagent.summarize: yw_sum still runs; subagent.wait{ids={\"yw_sum\"}} first.",
+        "Error: subagent.summarize: yw_sum is still running and cannot be targeted until it " ++
+            "finishes.\nNext step: wait for it to finish with " ++
+            "subagent.wait{ids={\"yw_sum\"}}, then call subagent.summarize{of=\"yw_sum\", ...}.",
         try text(arena, .of_not_ended, .{ .verb = .summarize, .target = "yw_sum" }),
     );
 }

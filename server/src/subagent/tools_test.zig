@@ -4550,7 +4550,7 @@ test "S7 C9: of= refuses live and foreign runs, admits ended run" {
         .task = "finished",
     }, "s1", null);
 
-    // 1. Live run -> of_not_ended naming subagent.wait{ids={"yw_live1"}}.
+    // 1. Live run -> of_not_ended with Error / Next step guidance.
     const rev_live = try rig.go(
         "return subagent.review({task='review live', of='yw_live1', scout_skip='diff'}, " ++
             "{expect='fail'})",
@@ -4558,7 +4558,9 @@ test "S7 C9: of= refuses live and foreign runs, admits ended run" {
     try testing.expect(std.mem.find(
         u8,
         rev_live.text,
-        "subagent.review: yw_live1 still runs; subagent.wait{ids={\"yw_live1\"}} first.",
+        "Error: subagent.review: yw_live1 is still running and cannot be targeted until it " ++
+            "finishes.\nNext step: wait for it to finish with " ++
+            "subagent.wait{ids={\"yw_live1\"}}, then call subagent.review{of=\"yw_live1\", ...}.",
     ) != null);
 
     const eval_live = try rig.go(
@@ -4567,7 +4569,9 @@ test "S7 C9: of= refuses live and foreign runs, admits ended run" {
     try testing.expect(std.mem.find(
         u8,
         eval_live.text,
-        "subagent.eval: yw_live1 still runs; subagent.wait{ids={\"yw_live1\"}} first.",
+        "Error: subagent.eval: yw_live1 is still running and cannot be targeted until it " ++
+            "finishes.\nNext step: wait for it to finish with " ++
+            "subagent.wait{ids={\"yw_live1\"}}, then call subagent.eval{of=\"yw_live1\", ...}.",
     ) != null);
 
     const sum_live = try rig.go(
@@ -4576,8 +4580,40 @@ test "S7 C9: of= refuses live and foreign runs, admits ended run" {
     try testing.expect(std.mem.find(
         u8,
         sum_live.text,
-        "subagent.summarize: yw_live1 still runs; subagent.wait{ids={\"yw_live1\"}} first.",
+        "Error: subagent.summarize: yw_live1 is still running and cannot be targeted until it " ++
+            "finishes.\nNext step: wait for it to finish with " ++
+            "subagent.wait{ids={\"yw_live1\"}}, then call " ++
+            "subagent.summarize{of=\"yw_live1\", ...}.",
     ) != null);
+
+    // 1b. Self-target -> of_self with Error / Next step guidance (not wait-on-self).
+    const saved_id = rig.coordinator.caller.id;
+    const saved_role = rig.coordinator.caller.role;
+    rig.coordinator.caller.id = "yw_wf_self";
+    rig.coordinator.caller.role = .workflow;
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_wf_self",
+        .parent = "sup:s1",
+        .role = .workflow,
+        .state = .running,
+        .name = "wf self",
+        .cwd = "/p",
+        .task = "workflow",
+    }, "s1", null);
+    const rev_self = try rig.go(
+        "return subagent.review({task='review self', of='yw_wf_self', scout_skip='diff'}, " ++
+            "{expect='fail'})",
+    );
+    rig.coordinator.caller.id = saved_id;
+    rig.coordinator.caller.role = saved_role;
+    try testing.expect(std.mem.find(
+        u8,
+        rev_self.text,
+        "Error: subagent.review: yw_wf_self is your own running run; a run cannot target " ++
+            "itself.\nNext step: pass a finished child run id in of=\"<child_id>\" " ++
+            "(use subagent.list{} to find one).",
+    ) != null);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 
     // 2. Foreign session run -> of_not_yours.
     const rev_foreign = try rig.go(

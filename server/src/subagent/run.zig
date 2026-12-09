@@ -345,7 +345,11 @@ pub const WaitKind = enum {
     /// A limit plugin holds it: only a resume wakes it; `error` holds the plugin's reason.
     limit,
 
-    pub const jsonParse = RowTagParser(WaitKind, .none).parse;
+    const LEGACY = [_]struct { []const u8, WaitKind }{
+        .{ "worker", .subagent },
+    };
+
+    pub const jsonParse = RowTagAliasParser(WaitKind, .none, &LEGACY).parse;
 };
 
 /// Token counts and the provider-reported USD of one model call, or a sum of calls.
@@ -402,7 +406,11 @@ pub const Held = enum {
     tree,
     orchestrator,
 
-    pub const jsonParse = RowTagParser(Held, .none).parse;
+    const LEGACY = [_]struct { []const u8, Held }{
+        .{ "supervisor", .orchestrator },
+    };
+
+    pub const jsonParse = RowTagAliasParser(Held, .none, &LEGACY).parse;
 };
 
 /// The cleanup of what a run made (its worktree and branch). It lives in the run's `data`
@@ -560,6 +568,12 @@ pub const LongWait = enum {
             .subagent => "subagent",
         };
     }
+
+    const LEGACY = [_]struct { []const u8, LongWait }{
+        .{ "worker", .subagent },
+    };
+
+    pub const jsonParse = RowTagAliasParser(LongWait, .none, &LEGACY).parse;
 };
 
 pub const Drift = enum {
@@ -650,9 +664,14 @@ pub const Role = enum {
         try writer.write(@tagName(role));
     }
 
-    /// Edge decode for stored DB rows: unknown or retired role strings default to `.subagent`.
+    /// Edge decode for stored DB rows: maps retired role names and falls back to `.subagent`.
     fn parse_db_word(word: []const u8) Role {
-        return std.meta.stringToEnum(Role, word) orelse .subagent;
+        const LEGACY = std.StaticStringMap(Role).initComptime(.{
+            .{ "supervisor", .orchestrator },
+            .{ "worker", .subagent },
+            .{ "unknown", .subagent },
+        });
+        return std.meta.stringToEnum(Role, word) orelse LEGACY.get(word) orelse .subagent;
     }
 
     pub fn jsonParse(
@@ -814,12 +833,23 @@ pub const ThinkingSource = enum {
         try writer.write(if (value == .unset) "" else @tagName(value));
     }
 
+    const LEGACY = std.StaticStringMap(ThinkingSource).initComptime(.{
+        .{ "worker_start", .start_subagent },
+        .{ "workers", .subagents },
+    });
+
     pub fn jsonParse(
         arena: std.mem.Allocator,
         source: *std.json.Scanner,
         options: std.json.ParseOptions,
     ) JsonReadError!ThinkingSource {
-        return read_setting(ThinkingSource, arena, source, options);
+        const word = try std.json.innerParse([]const u8, arena, source, options);
+        if (word.len == 0) return .unset;
+        if (LEGACY.get(word)) |legacy| return legacy;
+        const value = std.meta.stringToEnum(ThinkingSource, word) orelse
+            return error.InvalidEnumTag;
+        if (value == .unset) return error.InvalidEnumTag;
+        return value;
     }
 };
 
@@ -828,6 +858,16 @@ const JsonReadError = std.json.ParseError(std.json.Scanner);
 
 // Older run rows use empty strings for defaults. Requests still require named tags.
 fn RowTagParser(comptime T: type, comptime blank: T) type {
+    return RowTagAliasParser(T, blank, &.{});
+}
+
+// Edge decode for run row enums that also accept retired pre-rename tag names on read.
+fn RowTagAliasParser(
+    comptime T: type,
+    comptime blank: T,
+    comptime aliases: []const struct { []const u8, T },
+) type {
+    const LEGACY = std.StaticStringMap(T).initComptime(aliases);
     return struct {
         fn parse(
             arena: std.mem.Allocator,
@@ -836,7 +876,8 @@ fn RowTagParser(comptime T: type, comptime blank: T) type {
         ) JsonReadError!T {
             const word = try std.json.innerParse([]const u8, arena, source, options);
             if (word.len == 0) return blank;
-            return std.meta.stringToEnum(T, word) orelse error.InvalidEnumTag;
+            return std.meta.stringToEnum(T, word) orelse LEGACY.get(word) orelse
+                error.InvalidEnumTag;
         }
     };
 }
@@ -1464,4 +1505,46 @@ test "orch-role b1: legacy narrowest role wins" {
     var con = try Run.decode(gpa, "{\"agent\":\"consultant\",\"role\":\"orchestrator\"}");
     defer con.deinit(gpa);
     try testing.expectEqual(Role.consultant, con.role);
+}
+
+test "subagents run: legacy worker and supervisor enum words decode and re-encode canonically" {
+    const gpa = testing.allocator;
+    const legacy_worker_start =
+        \\{"id":"yw_old1","role":"worker","thinking":"high","thinking_from":"worker_start",
+        \\"wait_kind":"worker","held":"supervisor","long_wait":"worker","reason":"waiting_worker"}
+    ;
+    var row1 = try Run.decode(gpa, legacy_worker_start);
+    defer row1.deinit(gpa);
+    try testing.expectEqual(Role.subagent, row1.role);
+    try testing.expectEqual(Thinking.high, row1.thinking);
+    try testing.expectEqual(ThinkingSource.start_subagent, row1.thinking_from);
+    try testing.expectEqual(WaitKind.subagent, row1.wait_kind);
+    try testing.expectEqual(Held.orchestrator, row1.held);
+    try testing.expectEqual(LongWait.subagent, row1.long_wait);
+    try testing.expectEqual(Status.Reason.waiting_subagent, row1.reason);
+
+    const encoded1 = try row1.encode(gpa);
+    defer gpa.free(encoded1);
+    try testing.expect(std.mem.find(u8, encoded1, "\"role\":\"subagent\"") != null);
+    try testing.expect(std.mem.find(u8, encoded1, "\"thinking_from\":\"start_subagent\"") != null);
+    try testing.expect(std.mem.find(u8, encoded1, "\"wait_kind\":\"subagent\"") != null);
+    try testing.expect(std.mem.find(u8, encoded1, "\"held\":\"orchestrator\"") != null);
+    try testing.expect(std.mem.find(u8, encoded1, "\"long_wait\":\"subagent\"") != null);
+    try testing.expect(std.mem.find(u8, encoded1, "\"reason\":\"waiting_subagent\"") != null);
+
+    const legacy_workers =
+        \\{"id":"yw_old2","role":"supervisor","thinking":"medium","thinking_from":"workers"}
+    ;
+    var row2 = try Run.decode(gpa, legacy_workers);
+    defer row2.deinit(gpa);
+    try testing.expectEqual(Role.orchestrator, row2.role);
+    try testing.expectEqual(ThinkingSource.subagents, row2.thinking_from);
+
+    // Unknown values on strict enums are still refused.
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"thinking_from\":\"bogus\"}"));
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"thinking_from\":\"unset\"}"));
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"wait_kind\":\"bogus\"}"));
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"held\":\"bogus\"}"));
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"long_wait\":\"bogus\"}"));
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"reason\":\"bogus\"}"));
 }
