@@ -432,7 +432,7 @@ fn finish_pr_hydration(
         arena,
         fetcher,
         repo,
-        .{ .pr_comments = .{ .number = pr.number, .per_page = forge.PER_PAGE_DEFAULT } },
+        .{ .pr_review_comments = .{ .number = pr.number, .per_page = forge.PER_PAGE_DEFAULT } },
         token,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1015,19 +1015,19 @@ test "forge ref: parse_target accepts all ergonomic issue, pr, and fix forms" {
     try testing.expectEqual(@as(u32, 123), issue_num.number);
 
     const issue_repo = (try parse_target(arena, .{
-        .issue = .{ .text = "vallahor/ymir#123" },
+        .issue = .{ .text = "acme/widget#123" },
     })).spec;
     try testing.expectEqual(forge.ForgeKind.issue, issue_repo.kind);
     try testing.expectEqual(@as(u32, 123), issue_repo.number);
     try testing.expectEqualStrings("acme", issue_repo.repo_override.?.owner);
-    try testing.expectEqualStrings("ymir", issue_repo.repo_override.?.name);
+    try testing.expectEqualStrings("widget", issue_repo.repo_override.?.name);
 
     const issue_url = (try parse_target(arena, .{
-        .issue = .{ .text = "https://github.com/vallahor/ymir/issues/123#issuecomment-7" },
+        .issue = .{ .text = "https://github.com/acme/widget/issues/123#issuecomment-7" },
     })).spec;
     try testing.expectEqual(forge.ForgeKind.issue, issue_url.kind);
     try testing.expectEqual(@as(u32, 123), issue_url.number);
-    try testing.expectEqualStrings("ymir", issue_url.repo_override.?.name);
+    try testing.expectEqualStrings("widget", issue_url.repo_override.?.name);
 
     const pr_hash = (try parse_target(arena, .{ .pr = .{ .text = "#456" } })).spec;
     try testing.expectEqual(forge.ForgeKind.pr, pr_hash.kind);
@@ -1042,7 +1042,7 @@ test "forge ref: parse_target accepts all ergonomic issue, pr, and fix forms" {
     try testing.expectEqualStrings("org", pr_repo.repo_override.?.owner);
 
     const pr_url = (try parse_target(arena, .{
-        .pr = .{ .text = "https://github.com/vallahor/ymir/pull/456" },
+        .pr = .{ .text = "https://github.com/acme/widget/pull/456" },
     })).spec;
     try testing.expectEqual(forge.ForgeKind.pr, pr_url.kind);
     try testing.expectEqual(@as(u32, 456), pr_url.number);
@@ -1059,11 +1059,11 @@ test "forge ref: parse_target accepts all ergonomic issue, pr, and fix forms" {
     try testing.expectEqual(@as(u32, 77), fix_num.number);
 
     const fix_repo = (try parse_target(arena, .{
-        .fix = .{ .text = "vallahor/ymir#88" },
+        .fix = .{ .text = "acme/widget#88" },
     })).spec;
     try testing.expectEqual(forge.ForgeKind.auto, fix_repo.kind);
     try testing.expectEqual(@as(u32, 88), fix_repo.number);
-    try testing.expectEqualStrings("ymir", fix_repo.repo_override.?.name);
+    try testing.expectEqualStrings("widget", fix_repo.repo_override.?.name);
 
     const fix_pr = (try parse_target(arena, .{ .fix = .{ .text = "pr#456" } })).spec;
     try testing.expectEqual(forge.ForgeKind.pr, fix_pr.kind);
@@ -1074,13 +1074,13 @@ test "forge ref: parse_target accepts all ergonomic issue, pr, and fix forms" {
     try testing.expectEqual(@as(u32, 123), fix_issue.number);
 
     const fix_url_pr = (try parse_target(arena, .{
-        .fix = .{ .text = "https://github.com/vallahor/ymir/pull/456" },
+        .fix = .{ .text = "https://github.com/acme/widget/pull/456" },
     })).spec;
     try testing.expectEqual(forge.ForgeKind.pr, fix_url_pr.kind);
     try testing.expectEqual(@as(u32, 456), fix_url_pr.number);
 
     const fix_url_issue = (try parse_target(arena, .{
-        .fix = .{ .text = "https://github.com/vallahor/ymir/issues/123" },
+        .fix = .{ .text = "https://github.com/acme/widget/issues/123" },
     })).spec;
     try testing.expectEqual(forge.ForgeKind.issue, fix_url_issue.kind);
     try testing.expectEqual(@as(u32, 123), fix_url_issue.number);
@@ -1105,10 +1105,10 @@ test "forge ref: parse_target rejects malformed, zero, negative, and conflicting
         .{ .issue = .{ .text = "#12abc" } },
         .{ .issue = .{ .text = "pr#456" } },
         .{ .pr = .{ .text = "issue#123" } },
-        .{ .issue = .{ .text = "https://github.com/vallahor/ymir/pull/456" } },
-        .{ .pr = .{ .text = "https://github.com/vallahor/ymir/issues/123" } },
-        .{ .fix = .{ .text = "https://gitlab.com/vallahor/ymir/issues/123" } },
-        .{ .fix = .{ .text = "http://github.com/vallahor/ymir/issues/123" } },
+        .{ .issue = .{ .text = "https://github.com/acme/widget/pull/456" } },
+        .{ .pr = .{ .text = "https://github.com/acme/widget/issues/123" } },
+        .{ .fix = .{ .text = "https://gitlab.com/acme/widget/issues/123" } },
+        .{ .fix = .{ .text = "http://github.com/acme/widget/issues/123" } },
         .{ .fix = .{ .text = "../bad#12" } },
         .{ .fix = .{ .text = "foo#12" } },
     };
@@ -1130,7 +1130,7 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const repo: forge.RepoRef = .{ .owner = "vallahor", .name = "ymir" };
+    const repo: forge.RepoRef = .{ .owner = "acme", .name = "widget" };
 
     const pr_json =
         \\{
@@ -1143,7 +1143,7 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
         \\  "head": { "ref": "fix/macos-ci", "sha": "0123456789abcdef0123456789abcdef01234567" },
         \\  "base": { "ref": "main", "sha": "fedcba9876543210fedcba9876543210fedcba98" },
         \\  "labels": [ { "name": "ci" } ],
-        \\  "html_url": "https://github.com/vallahor/ymir/pull/456"
+        \\  "html_url": "https://github.com/acme/widget/pull/456"
         \\}
     ;
     const pr_comments_json =
@@ -1164,13 +1164,13 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
         \\      "name": "test-macos-aarch64",
         \\      "status": "completed",
         \\      "conclusion": "failure",
-        \\      "details_url": "https://github.com/vallahor/ymir/runs/42"
+        \\      "details_url": "https://github.com/acme/widget/runs/42"
         \\    },
         \\    {
         \\      "name": "diff-lint",
         \\      "status": "completed",
         \\      "conclusion": "success",
-        \\      "details_url": "https://github.com/vallahor/ymir/runs/43"
+        \\      "details_url": "https://github.com/acme/widget/runs/43"
         \\    }
         \\  ]
         \\}
@@ -1183,7 +1183,7 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
         \\  "body": "Empty input triggers UnexpectedToken.",
         \\  "user": { "login": "alice" },
         \\  "labels": [ { "name": "bug" } ],
-        \\  "html_url": "https://github.com/vallahor/ymir/issues/123"
+        \\  "html_url": "https://github.com/acme/widget/issues/123"
         \\}
     ;
     const issue_comments_json =
@@ -1196,16 +1196,16 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
     ;
 
     const checks_suffix =
-        "/repos/vallahor/ymir/commits/0123456789abcdef0123456789abcdef01234567" ++
+        "/repos/acme/widget/commits/0123456789abcdef0123456789abcdef01234567" ++
         "/check-runs?per_page=30";
     var fake: FakeFetcher = .{
         .routes = &.{
             .{
-                .url_suffix = "/repos/vallahor/ymir/pulls/456",
+                .url_suffix = "/repos/acme/widget/pulls/456",
                 .response = .{ .status = 200, .body = pr_json },
             },
             .{
-                .url_suffix = "/repos/vallahor/ymir/pulls/456/comments?per_page=30",
+                .url_suffix = "/repos/acme/widget/pulls/456/comments?per_page=30",
                 .response = .{ .status = 200, .body = pr_comments_json },
             },
             .{
@@ -1213,11 +1213,11 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
                 .response = .{ .status = 200, .body = pr_checks_json },
             },
             .{
-                .url_suffix = "/repos/vallahor/ymir/issues/123",
+                .url_suffix = "/repos/acme/widget/issues/123",
                 .response = .{ .status = 200, .body = issue_json },
             },
             .{
-                .url_suffix = "/repos/vallahor/ymir/issues/123/comments?per_page=30",
+                .url_suffix = "/repos/acme/widget/issues/123/comments?per_page=30",
                 .response = .{ .status = 200, .body = issue_comments_json },
             },
         },
@@ -1336,7 +1336,7 @@ test "forge ref: hydrate_target offline for issue, pr, auto fallback, task compo
     var auth_fake: FakeFetcher = .{
         .routes = &.{
             .{
-                .url_suffix = "/repos/vallahor/ymir/pulls/55",
+                .url_suffix = "/repos/acme/widget/pulls/55",
                 .response = .{ .status = 401, .body = "{\"message\":\"Bad credentials\"}" },
             },
         },

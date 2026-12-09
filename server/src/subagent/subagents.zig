@@ -89,4 +89,6 @@ test {
     _ = strategy;
     _ = run_summary;
     _ = @import("strategy_test.zig");
+    _ = @import("forge_github.zig");
+    _ = @import("forge_ref.zig");
 }

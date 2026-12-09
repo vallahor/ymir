@@ -17,6 +17,9 @@ pub const PER_PAGE_MAX: u32 = 100;
 pub const ITEMS_MAX: u32 = 100;
 pub const OWNER_BYTES_MAX: u32 = 100;
 pub const REPO_BYTES_MAX: u32 = 100;
+pub const SEARCH_QUERY_BYTES_MAX: u32 = 256;
+pub const LABEL_BYTES_MAX: u32 = 128;
+pub const REVIEW_PATH_BYTES_MAX: u32 = 4096;
 pub const SHA_BYTES_MIN: u32 = 7;
 pub const SHA_BYTES_MAX: u32 = 64;
 pub const TOKEN_BYTES_MIN: u32 = 20;
@@ -52,6 +55,14 @@ pub const ItemState = enum {
             .closed => "closed",
             .all => "all",
             .merged => null,
+        };
+    }
+
+    pub fn patch_value(state: ItemState) ?[]const u8 {
+        return switch (state) {
+            .open => "open",
+            .closed => "closed",
+            .merged, .all => null,
         };
     }
 };
@@ -162,29 +173,162 @@ pub const ReviewDecision = enum {
     }
 };
 
+pub fn parse_review_decision(raw: []const u8) ?ReviewDecision {
+    const map = std.StaticStringMap(ReviewDecision).initComptime(.{
+        .{ "approved", .approved },
+        .{ "approve", .approved },
+        .{ "APPROVE", .approved },
+        .{ "changes_requested", .changes_requested },
+        .{ "request_changes", .changes_requested },
+        .{ "REQUEST_CHANGES", .changes_requested },
+        .{ "comment", .comment },
+        .{ "COMMENT", .comment },
+        .{ "none", .none },
+    });
+    return map.get(raw);
+}
+
+pub const MergeMethod = enum {
+    merge,
+    squash,
+    rebase,
+
+    pub fn api_value(method: MergeMethod) []const u8 {
+        return switch (method) {
+            .merge => "merge",
+            .squash => "squash",
+            .rebase => "rebase",
+        };
+    }
+};
+
+pub fn parse_merge_method(raw: []const u8) ?MergeMethod {
+    const map = std.StaticStringMap(MergeMethod).initComptime(.{
+        .{ "merge", .merge },
+        .{ "squash", .squash },
+        .{ "rebase", .rebase },
+        .{ "MERGE", .merge },
+        .{ "SQUASH", .squash },
+        .{ "REBASE", .rebase },
+    });
+    return map.get(raw);
+}
+
+pub const IssueStateReason = enum {
+    completed,
+    not_planned,
+    reopened,
+
+    pub fn api_value(reason: IssueStateReason) []const u8 {
+        return switch (reason) {
+            .completed => "completed",
+            .not_planned => "not_planned",
+            .reopened => "reopened",
+        };
+    }
+};
+
+pub fn parse_issue_state_reason(raw: []const u8) ?IssueStateReason {
+    const map = std.StaticStringMap(IssueStateReason).initComptime(.{
+        .{ "completed", .completed },
+        .{ "not_planned", .not_planned },
+        .{ "reopened", .reopened },
+    });
+    return map.get(raw);
+}
+
+pub const DiffSide = enum {
+    left,
+    right,
+
+    pub fn api_value(side: DiffSide) []const u8 {
+        return switch (side) {
+            .left => "LEFT",
+            .right => "RIGHT",
+        };
+    }
+};
+
+pub fn parse_diff_side(raw: []const u8) ?DiffSide {
+    const map = std.StaticStringMap(DiffSide).initComptime(.{
+        .{ "left", .left },
+        .{ "right", .right },
+        .{ "LEFT", .left },
+        .{ "RIGHT", .right },
+    });
+    return map.get(raw);
+}
+
+pub const PrFileStatus = enum {
+    added,
+    removed,
+    modified,
+    renamed,
+    copied,
+    changed,
+    unchanged,
+    unknown,
+};
+
+pub fn parse_pr_file_status(raw: ?[]const u8) PrFileStatus {
+    const text = raw orelse return .unknown;
+    const map = std.StaticStringMap(PrFileStatus).initComptime(.{
+        .{ "added", .added },
+        .{ "removed", .removed },
+        .{ "modified", .modified },
+        .{ "renamed", .renamed },
+        .{ "copied", .copied },
+        .{ "changed", .changed },
+        .{ "unchanged", .unchanged },
+    });
+    return map.get(text) orelse .unknown;
+}
+
 pub const ForgeAction = enum {
     get_issue,
     list_issues,
-    comment_issue,
+    search_issues,
+    create_issue,
+    edit_issue,
     close_issue,
+    reopen_issue,
+    list_issue_comments,
+    comment_issue,
+    edit_issue_comment,
     get_pr,
     list_prs,
+    search_prs,
+    create_pr,
+    edit_pr,
+    close_pr,
+    reopen_pr,
+    merge_pr,
     pr_diff,
+    pr_files,
     pr_checks,
     pr_comments,
-    create_pr,
+    comment_pr,
+    pr_review_comments,
+    reply_pr_review_comment,
+    edit_pr_review_comment,
     review_pr,
 };
+
+pub fn parse_forge_action(raw: []const u8) ?ForgeAction {
+    return std.meta.stringToEnum(ForgeAction, raw);
+}
 
 pub const HttpMethod = enum {
     GET,
     POST,
+    PUT,
     PATCH,
 
     pub fn std_method(method: HttpMethod) std.http.Method {
         return switch (method) {
             .GET => .GET,
             .POST => .POST,
+            .PUT => .PUT,
             .PATCH => .PATCH,
         };
     }
@@ -349,6 +493,7 @@ pub fn git_ref_ok(ref: []const u8) bool {
 }
 
 pub const Comment = struct {
+    id: u64 = 0,
     author: []const u8 = "",
     body: []const u8 = "",
     url: []const u8 = "",
@@ -368,11 +513,41 @@ pub const IssueDetail = struct {
 };
 
 pub const ReviewComment = struct {
+    id: u64 = 0,
+    in_reply_to_id: ?u64 = null,
     author: []const u8 = "",
     path: []const u8 = "",
     line: u32 = 0,
     body: []const u8 = "",
     is_resolved: bool = false,
+};
+
+pub const InlineReviewComment = struct {
+    path: []const u8,
+    line: u32,
+    body: []const u8,
+    side: DiffSide = .right,
+};
+
+pub const PrFile = struct {
+    filename: []const u8,
+    status: PrFileStatus = .unknown,
+    additions: u32 = 0,
+    deletions: u32 = 0,
+    changes: u32 = 0,
+    patch: []const u8 = "",
+};
+
+pub const SearchIssuesResult = struct {
+    total_count: u32 = 0,
+    incomplete_results: bool = false,
+    items: []const IssueDetail = &.{},
+};
+
+pub const MergeResult = struct {
+    sha: []const u8 = "",
+    merged: bool = false,
+    message: []const u8 = "",
 };
 
 pub const CheckRun = struct {
@@ -456,6 +631,7 @@ const RawIssue = struct {
 };
 
 const RawComment = struct {
+    id: u64 = 0,
     user: ?RawUser = null,
     body: ?[]const u8 = null,
     html_url: []const u8 = "",
@@ -483,11 +659,34 @@ const RawPr = struct {
 };
 
 const RawReviewComment = struct {
+    id: u64 = 0,
+    in_reply_to_id: ?u64 = null,
     user: ?RawUser = null,
     path: []const u8 = "",
     line: ?u32 = null,
     original_line: ?u32 = null,
     body: ?[]const u8 = null,
+};
+
+const RawPrFile = struct {
+    filename: []const u8 = "",
+    status: ?[]const u8 = null,
+    additions: u32 = 0,
+    deletions: u32 = 0,
+    changes: u32 = 0,
+    patch: ?[]const u8 = null,
+};
+
+const RawSearchIssuesResponse = struct {
+    total_count: u32 = 0,
+    incomplete_results: bool = false,
+    items: []const RawIssue = &.{},
+};
+
+const RawMergeResponse = struct {
+    sha: ?[]const u8 = null,
+    merged: bool = false,
+    message: ?[]const u8 = null,
 };
 
 const RawCheckRun = struct {
@@ -582,19 +781,44 @@ pub fn decode_issue_list(arena: Allocator, body: []const u8) DecodeError![]const
     return out;
 }
 
+fn convert_comment(raw: RawComment) Comment {
+    return .{
+        .id = raw.id,
+        .author = if (raw.user) |user| user.login else "",
+        .body = raw.body orelse "",
+        .url = raw.html_url,
+        .created_at = raw.created_at,
+    };
+}
+
+pub fn decode_comment(arena: Allocator, body: []const u8) DecodeError!Comment {
+    const raw = try parse_json(RawComment, arena, body);
+    if (raw.id == 0) return error.InvalidPayload;
+    return convert_comment(raw);
+}
+
 pub fn decode_issue_comments(arena: Allocator, body: []const u8) DecodeError![]const Comment {
     const raw_list = try parse_json([]const RawComment, arena, body);
     if (raw_list.len > ITEMS_MAX) return error.TooManyItems;
     const out = try arena.alloc(Comment, raw_list.len);
     for (raw_list, 0..) |raw, idx| {
-        out[idx] = .{
-            .author = if (raw.user) |user| user.login else "",
-            .body = raw.body orelse "",
-            .url = raw.html_url,
-            .created_at = raw.created_at,
-        };
+        out[idx] = convert_comment(raw);
     }
     return out;
+}
+
+pub fn decode_search_issues(arena: Allocator, body: []const u8) DecodeError!SearchIssuesResult {
+    const raw = try parse_json(RawSearchIssuesResponse, arena, body);
+    if (raw.items.len > ITEMS_MAX) return error.TooManyItems;
+    const items = try arena.alloc(IssueDetail, raw.items.len);
+    for (raw.items, 0..) |item, idx| {
+        items[idx] = try convert_issue(arena, item);
+    }
+    return .{
+        .total_count = raw.total_count,
+        .incomplete_results = raw.incomplete_results,
+        .items = items,
+    };
 }
 
 pub fn decode_pr(arena: Allocator, body: []const u8) DecodeError!PrDetail {
@@ -612,6 +836,24 @@ pub fn decode_pr_list(arena: Allocator, body: []const u8) DecodeError![]const Pr
     return out;
 }
 
+fn convert_review_comment(raw: RawReviewComment) ReviewComment {
+    return .{
+        .id = raw.id,
+        .in_reply_to_id = raw.in_reply_to_id,
+        .author = if (raw.user) |user| user.login else "",
+        .path = raw.path,
+        .line = raw.line orelse raw.original_line orelse 0,
+        .body = raw.body orelse "",
+        .is_resolved = false,
+    };
+}
+
+pub fn decode_review_comment(arena: Allocator, body: []const u8) DecodeError!ReviewComment {
+    const raw = try parse_json(RawReviewComment, arena, body);
+    if (raw.id == 0) return error.InvalidPayload;
+    return convert_review_comment(raw);
+}
+
 pub fn decode_review_comments(
     arena: Allocator,
     body: []const u8,
@@ -620,15 +862,36 @@ pub fn decode_review_comments(
     if (raw_list.len > ITEMS_MAX) return error.TooManyItems;
     const out = try arena.alloc(ReviewComment, raw_list.len);
     for (raw_list, 0..) |raw, idx| {
+        out[idx] = convert_review_comment(raw);
+    }
+    return out;
+}
+
+pub fn decode_pr_files(arena: Allocator, body: []const u8) DecodeError![]const PrFile {
+    const raw_list = try parse_json([]const RawPrFile, arena, body);
+    if (raw_list.len > ITEMS_MAX) return error.TooManyItems;
+    const out = try arena.alloc(PrFile, raw_list.len);
+    for (raw_list, 0..) |raw, idx| {
+        if (raw.filename.len == 0) return error.InvalidPayload;
         out[idx] = .{
-            .author = if (raw.user) |user| user.login else "",
-            .path = raw.path,
-            .line = raw.line orelse raw.original_line orelse 0,
-            .body = raw.body orelse "",
-            .is_resolved = false,
+            .filename = raw.filename,
+            .status = parse_pr_file_status(raw.status),
+            .additions = raw.additions,
+            .deletions = raw.deletions,
+            .changes = raw.changes,
+            .patch = raw.patch orelse "",
         };
     }
     return out;
+}
+
+pub fn decode_merge_result(arena: Allocator, body: []const u8) DecodeError!MergeResult {
+    const raw = try parse_json(RawMergeResponse, arena, body);
+    return .{
+        .sha = raw.sha orelse "",
+        .merged = raw.merged,
+        .message = raw.message orelse "",
+    };
 }
 
 pub fn decode_check_runs(arena: Allocator, body: []const u8) DecodeError![]const CheckRun {
@@ -656,6 +919,10 @@ const GqlError = struct {
 };
 
 const GqlReviewComment = struct {
+    databaseId: ?u64 = null,
+    replyTo: ?struct {
+        databaseId: ?u64 = null,
+    } = null,
     author: ?RawUser = null,
     body: ?[]const u8 = null,
     path: []const u8 = "",
@@ -765,6 +1032,8 @@ fn decode_gql_review_threads(
             const path = if (item.path.len > 0) item.path else thread.path;
             const line = item.line orelse item.originalLine orelse thread.line orelse 0;
             try list.append(arena, .{
+                .id = item.databaseId orelse 0,
+                .in_reply_to_id = if (item.replyTo) |reply| reply.databaseId else null,
                 .author = if (item.author) |user| user.login else "",
                 .path = path,
                 .line = line,
@@ -839,12 +1108,43 @@ pub const ActionRequest = union(ForgeAction) {
         state: ItemState = .open,
         per_page: u32 = PER_PAGE_DEFAULT,
     },
+    search_issues: struct {
+        query: []const u8,
+        per_page: u32 = PER_PAGE_DEFAULT,
+    },
+    create_issue: struct {
+        title: []const u8,
+        body: ?[]const u8 = null,
+        labels: ?[]const []const u8 = null,
+        assignees: ?[]const []const u8 = null,
+    },
+    edit_issue: struct {
+        number: u32,
+        title: ?[]const u8 = null,
+        body: ?[]const u8 = null,
+        state: ?ItemState = null,
+        state_reason: ?IssueStateReason = null,
+        labels: ?[]const []const u8 = null,
+        assignees: ?[]const []const u8 = null,
+    },
+    close_issue: struct {
+        number: u32,
+        state_reason: ?IssueStateReason = null,
+    },
+    reopen_issue: struct {
+        number: u32,
+    },
+    list_issue_comments: struct {
+        number: u32,
+        per_page: u32 = PER_PAGE_DEFAULT,
+    },
     comment_issue: struct {
         number: u32,
         body: []const u8,
     },
-    close_issue: struct {
-        number: u32,
+    edit_issue_comment: struct {
+        comment_id: u64,
+        body: []const u8,
     },
     get_pr: struct {
         number: u32,
@@ -853,15 +1153,8 @@ pub const ActionRequest = union(ForgeAction) {
         state: ItemState = .open,
         per_page: u32 = PER_PAGE_DEFAULT,
     },
-    pr_diff: struct {
-        number: u32,
-    },
-    pr_checks: struct {
-        head_sha: []const u8,
-        per_page: u32 = PER_PAGE_DEFAULT,
-    },
-    pr_comments: struct {
-        number: u32,
+    search_prs: struct {
+        query: []const u8,
         per_page: u32 = PER_PAGE_DEFAULT,
     },
     create_pr: struct {
@@ -871,10 +1164,64 @@ pub const ActionRequest = union(ForgeAction) {
         body: []const u8 = "",
         draft: bool = false,
     },
+    edit_pr: struct {
+        number: u32,
+        title: ?[]const u8 = null,
+        body: ?[]const u8 = null,
+        base: ?[]const u8 = null,
+        state: ?ItemState = null,
+        maintainer_can_modify: ?bool = null,
+    },
+    close_pr: struct {
+        number: u32,
+    },
+    reopen_pr: struct {
+        number: u32,
+    },
+    merge_pr: struct {
+        number: u32,
+        merge_method: MergeMethod = .merge,
+        commit_title: ?[]const u8 = null,
+        commit_message: ?[]const u8 = null,
+        sha: ?[]const u8 = null,
+    },
+    pr_diff: struct {
+        number: u32,
+    },
+    pr_files: struct {
+        number: u32,
+        per_page: u32 = PER_PAGE_DEFAULT,
+    },
+    pr_checks: struct {
+        head_sha: []const u8,
+        per_page: u32 = PER_PAGE_DEFAULT,
+    },
+    pr_comments: struct {
+        number: u32,
+        per_page: u32 = PER_PAGE_DEFAULT,
+    },
+    comment_pr: struct {
+        number: u32,
+        body: []const u8,
+    },
+    pr_review_comments: struct {
+        number: u32,
+        per_page: u32 = PER_PAGE_DEFAULT,
+    },
+    reply_pr_review_comment: struct {
+        number: u32,
+        comment_id: u64,
+        body: []const u8,
+    },
+    edit_pr_review_comment: struct {
+        comment_id: u64,
+        body: []const u8,
+    },
     review_pr: struct {
         number: u32,
         decision: ReviewDecision,
         body: []const u8 = "",
+        comments: []const InlineReviewComment = &.{},
     },
 };
 
@@ -889,12 +1236,21 @@ pub const BuiltRequest = struct {
 pub const BuildError = Allocator.Error || error{
     InvalidRepo,
     InvalidNumber,
+    InvalidCommentId,
     InvalidState,
+    InvalidStateReason,
     InvalidPerPage,
     InvalidSha,
     InvalidRef,
     InvalidReviewDecision,
+    InvalidQuery,
+    InvalidLabel,
+    InvalidAssignee,
+    InvalidLine,
+    InvalidPath,
     EmptyField,
+    EmptyPatch,
+    TooManyItems,
     PayloadTooLarge,
 };
 
@@ -922,9 +1278,115 @@ pub fn build_request(
             );
             break :blk .{ .action = .list_issues, .method = .GET, .path = path };
         },
+        .search_issues => |params| blk: {
+            const path = try build_search_path(
+                arena,
+                repo,
+                .issue,
+                params.query,
+                params.per_page,
+            );
+            break :blk .{ .action = .search_issues, .method = .GET, .path = path };
+        },
+        .create_issue => |params| blk: {
+            if (is_blank(params.title)) return error.EmptyField;
+            if (params.labels) |labels| try validate_labels(labels);
+            if (params.assignees) |assignees| try validate_assignees(assignees);
+            const path = try arena.print("/repos/{s}/{s}/issues", .{ repo.owner, repo.name });
+            const body = try encode_create_issue_body(
+                arena,
+                params.title,
+                params.body,
+                params.labels,
+                params.assignees,
+            );
+            break :blk .{
+                .action = .create_issue,
+                .method = .POST,
+                .path = path,
+                .body = body,
+            };
+        },
+        .edit_issue => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const has_any = params.title != null or params.body != null or
+                params.state != null or params.state_reason != null or
+                params.labels != null or params.assignees != null;
+            if (!has_any) return error.EmptyPatch;
+            if (params.title) |title| {
+                if (is_blank(title)) return error.EmptyField;
+            }
+            const state_text: ?[]const u8 = if (params.state) |state|
+                state.patch_value() orelse return error.InvalidState
+            else
+                null;
+            const reason_text: ?[]const u8 = if (params.state_reason) |reason| reason_blk: {
+                if (params.state) |state| {
+                    if (state == .open and reason != .reopened) return error.InvalidStateReason;
+                    if (state == .closed and reason == .reopened) return error.InvalidStateReason;
+                }
+                break :reason_blk reason.api_value();
+            } else null;
+            if (params.labels) |labels| try validate_labels(labels);
+            if (params.assignees) |assignees| try validate_assignees(assignees);
+            const path = try arena.print("/repos/{s}/{s}/issues/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            const body = try encode_edit_issue_body(
+                arena,
+                params.title,
+                params.body,
+                state_text,
+                reason_text,
+                params.labels,
+                params.assignees,
+            );
+            break :blk .{
+                .action = .edit_issue,
+                .method = .PATCH,
+                .path = path,
+                .body = body,
+            };
+        },
+        .close_issue => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const reason_text: ?[]const u8 = if (params.state_reason) |reason| reason_blk: {
+                if (reason == .reopened) return error.InvalidStateReason;
+                break :reason_blk reason.api_value();
+            } else null;
+            const path = try arena.print("/repos/{s}/{s}/issues/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            const body = if (reason_text) |reason|
+                try encode_close_issue_body(arena, reason)
+            else
+                "{\"state\":\"closed\"}";
+            break :blk .{
+                .action = .close_issue,
+                .method = .PATCH,
+                .path = path,
+                .body = body,
+            };
+        },
+        .reopen_issue => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const path = try arena.print("/repos/{s}/{s}/issues/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            break :blk .{
+                .action = .reopen_issue,
+                .method = .PATCH,
+                .path = path,
+                .body = "{\"state\":\"open\"}",
+            };
+        },
+        .list_issue_comments => |params| blk: {
+            const path = try build_issue_comments_path(arena, repo, params.number, params.per_page);
+            break :blk .{ .action = .list_issue_comments, .method = .GET, .path = path };
+        },
         .comment_issue => |params| blk: {
             if (params.number == 0) return error.InvalidNumber;
-            if (std.mem.trim(u8, params.body, " \t\r\n").len == 0) return error.EmptyField;
+            if (is_blank(params.body)) return error.EmptyField;
             const path = try arena.print("/repos/{s}/{s}/issues/{d}/comments", .{
                 repo.owner, repo.name, params.number,
             });
@@ -936,14 +1398,15 @@ pub fn build_request(
                 .body = body,
             };
         },
-        .close_issue => |params| blk: {
-            if (params.number == 0) return error.InvalidNumber;
-            const path = try arena.print("/repos/{s}/{s}/issues/{d}", .{
-                repo.owner, repo.name, params.number,
+        .edit_issue_comment => |params| blk: {
+            if (params.comment_id == 0) return error.InvalidCommentId;
+            if (is_blank(params.body)) return error.EmptyField;
+            const path = try arena.print("/repos/{s}/{s}/issues/comments/{d}", .{
+                repo.owner, repo.name, params.comment_id,
             });
-            const body = "{\"state\":\"closed\"}";
+            const body = try encode_comment_body(arena, params.body);
             break :blk .{
-                .action = .close_issue,
+                .action = .edit_issue_comment,
                 .method = .PATCH,
                 .path = path,
                 .body = body,
@@ -965,38 +1428,18 @@ pub fn build_request(
             );
             break :blk .{ .action = .list_prs, .method = .GET, .path = path };
         },
-        .pr_diff => |params| blk: {
-            if (params.number == 0) return error.InvalidNumber;
-            const path = try arena.print("/repos/{s}/{s}/pulls/{d}", .{
-                repo.owner, repo.name, params.number,
-            });
-            break :blk .{
-                .action = .pr_diff,
-                .method = .GET,
-                .path = path,
-                .accept = .diff,
-            };
-        },
-        .pr_checks => |params| blk: {
-            if (!sha_ok(params.head_sha)) return error.InvalidSha;
-            const limit = try checked_per_page(params.per_page);
-            const path = try arena.print(
-                "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}",
-                .{ repo.owner, repo.name, params.head_sha, limit },
+        .search_prs => |params| blk: {
+            const path = try build_search_path(
+                arena,
+                repo,
+                .pr,
+                params.query,
+                params.per_page,
             );
-            break :blk .{ .action = .pr_checks, .method = .GET, .path = path };
-        },
-        .pr_comments => |params| blk: {
-            if (params.number == 0) return error.InvalidNumber;
-            const limit = try checked_per_page(params.per_page);
-            const path = try arena.print(
-                "/repos/{s}/{s}/pulls/{d}/comments?per_page={d}",
-                .{ repo.owner, repo.name, params.number, limit },
-            );
-            break :blk .{ .action = .pr_comments, .method = .GET, .path = path };
+            break :blk .{ .action = .search_prs, .method = .GET, .path = path };
         },
         .create_pr => |params| blk: {
-            if (std.mem.trim(u8, params.title, " \t\r\n").len == 0) return error.EmptyField;
+            if (is_blank(params.title)) return error.EmptyField;
             if (!git_ref_ok(params.head) or !git_ref_ok(params.base)) return error.InvalidRef;
             const path = try arena.print("/repos/{s}/{s}/pulls", .{ repo.owner, repo.name });
             const body = try encode_create_pr_body(
@@ -1014,16 +1457,187 @@ pub fn build_request(
                 .body = body,
             };
         },
+        .edit_pr => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const has_any = params.title != null or params.body != null or
+                params.base != null or params.state != null or
+                params.maintainer_can_modify != null;
+            if (!has_any) return error.EmptyPatch;
+            if (params.title) |title| {
+                if (is_blank(title)) return error.EmptyField;
+            }
+            if (params.base) |base| {
+                if (!git_ref_ok(base)) return error.InvalidRef;
+            }
+            const state_text: ?[]const u8 = if (params.state) |state|
+                state.patch_value() orelse return error.InvalidState
+            else
+                null;
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            const body = try encode_edit_pr_body(
+                arena,
+                params.title,
+                params.body,
+                params.base,
+                state_text,
+                params.maintainer_can_modify,
+            );
+            break :blk .{
+                .action = .edit_pr,
+                .method = .PATCH,
+                .path = path,
+                .body = body,
+            };
+        },
+        .close_pr => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            break :blk .{
+                .action = .close_pr,
+                .method = .PATCH,
+                .path = path,
+                .body = "{\"state\":\"closed\"}",
+            };
+        },
+        .reopen_pr => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            break :blk .{
+                .action = .reopen_pr,
+                .method = .PATCH,
+                .path = path,
+                .body = "{\"state\":\"open\"}",
+            };
+        },
+        .merge_pr => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            if (params.sha) |sha| {
+                if (!sha_ok(sha)) return error.InvalidSha;
+            }
+            if (params.commit_title) |title| {
+                if (is_blank(title)) return error.EmptyField;
+            }
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}/merge", .{
+                repo.owner, repo.name, params.number,
+            });
+            const body = try encode_merge_pr_body(
+                arena,
+                params.merge_method,
+                params.commit_title,
+                params.commit_message,
+                params.sha,
+            );
+            break :blk .{
+                .action = .merge_pr,
+                .method = .PUT,
+                .path = path,
+                .body = body,
+            };
+        },
+        .pr_diff => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}", .{
+                repo.owner, repo.name, params.number,
+            });
+            break :blk .{
+                .action = .pr_diff,
+                .method = .GET,
+                .path = path,
+                .accept = .diff,
+            };
+        },
+        .pr_files => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const limit = try checked_per_page(params.per_page);
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}/files?per_page={d}", .{
+                repo.owner, repo.name, params.number, limit,
+            });
+            break :blk .{ .action = .pr_files, .method = .GET, .path = path };
+        },
+        .pr_checks => |params| blk: {
+            if (!sha_ok(params.head_sha)) return error.InvalidSha;
+            const limit = try checked_per_page(params.per_page);
+            const path = try arena.print(
+                "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}",
+                .{ repo.owner, repo.name, params.head_sha, limit },
+            );
+            break :blk .{ .action = .pr_checks, .method = .GET, .path = path };
+        },
+        .pr_comments => |params| blk: {
+            const path = try build_issue_comments_path(arena, repo, params.number, params.per_page);
+            break :blk .{ .action = .pr_comments, .method = .GET, .path = path };
+        },
+        .comment_pr => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            if (is_blank(params.body)) return error.EmptyField;
+            const path = try arena.print("/repos/{s}/{s}/issues/{d}/comments", .{
+                repo.owner, repo.name, params.number,
+            });
+            const body = try encode_comment_body(arena, params.body);
+            break :blk .{
+                .action = .comment_pr,
+                .method = .POST,
+                .path = path,
+                .body = body,
+            };
+        },
+        .pr_review_comments => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            const limit = try checked_per_page(params.per_page);
+            const path = try arena.print(
+                "/repos/{s}/{s}/pulls/{d}/comments?per_page={d}",
+                .{ repo.owner, repo.name, params.number, limit },
+            );
+            break :blk .{ .action = .pr_review_comments, .method = .GET, .path = path };
+        },
+        .reply_pr_review_comment => |params| blk: {
+            if (params.number == 0) return error.InvalidNumber;
+            if (params.comment_id == 0) return error.InvalidCommentId;
+            if (is_blank(params.body)) return error.EmptyField;
+            const path = try arena.print("/repos/{s}/{s}/pulls/{d}/comments/{d}/replies", .{
+                repo.owner, repo.name, params.number, params.comment_id,
+            });
+            const body = try encode_comment_body(arena, params.body);
+            break :blk .{
+                .action = .reply_pr_review_comment,
+                .method = .POST,
+                .path = path,
+                .body = body,
+            };
+        },
+        .edit_pr_review_comment => |params| blk: {
+            if (params.comment_id == 0) return error.InvalidCommentId;
+            if (is_blank(params.body)) return error.EmptyField;
+            const path = try arena.print("/repos/{s}/{s}/pulls/comments/{d}", .{
+                repo.owner, repo.name, params.comment_id,
+            });
+            const body = try encode_comment_body(arena, params.body);
+            break :blk .{
+                .action = .edit_pr_review_comment,
+                .method = .PATCH,
+                .path = path,
+                .body = body,
+            };
+        },
         .review_pr => |params| blk: {
             if (params.number == 0) return error.InvalidNumber;
             const event = params.decision.github_event() orelse return error.InvalidReviewDecision;
-            if (params.decision == .changes_requested or params.decision == .comment) {
-                if (std.mem.trim(u8, params.body, " \t\r\n").len == 0) return error.EmptyField;
+            try validate_inline_comments(params.comments);
+            if (params.decision == .changes_requested) {
+                if (is_blank(params.body)) return error.EmptyField;
+            } else if (params.decision == .comment) {
+                if (is_blank(params.body) and params.comments.len == 0) return error.EmptyField;
             }
             const path = try arena.print("/repos/{s}/{s}/pulls/{d}/reviews", .{
                 repo.owner, repo.name, params.number,
             });
-            const body = try encode_review_body(arena, event, params.body);
+            const body = try encode_review_body(arena, event, params.body, params.comments);
             break :blk .{
                 .action = .review_pr,
                 .method = .POST,
@@ -1049,6 +1663,61 @@ pub fn build_issue_comments_path(
     });
 }
 
+const SearchScope = enum {
+    issue,
+    pr,
+
+    fn qualifier(scope: SearchScope) []const u8 {
+        return switch (scope) {
+            .issue => "is:issue",
+            .pr => "is:pr",
+        };
+    }
+};
+
+fn build_search_path(
+    arena: Allocator,
+    repo: RepoRef,
+    scope: SearchScope,
+    raw_query: []const u8,
+    per_page: u32,
+) BuildError![]const u8 {
+    const trimmed = std.mem.trim(u8, raw_query, " \t\r\n");
+    if (trimmed.len == 0) return error.EmptyField;
+    if (trimmed.len > SEARCH_QUERY_BYTES_MAX) return error.InvalidQuery;
+    const limit = try checked_per_page(per_page);
+    const encoded = try encode_search_query(arena, trimmed);
+    return arena.print("/search/issues?q=repo:{s}/{s}+{s}+{s}&per_page={d}", .{
+        repo.owner, repo.name, scope.qualifier(), encoded, limit,
+    });
+}
+
+/// Percent-encodes a GitHub search query fragment safely for `/search/issues?q=...`.
+pub fn encode_search_query(arena: Allocator, raw: []const u8) BuildError![]const u8 {
+    if (raw.len == 0) return error.EmptyField;
+    if (raw.len > SEARCH_QUERY_BYTES_MAX) return error.InvalidQuery;
+    var out: Io.Writer.Allocating = .init(arena);
+    const hex = "0123456789ABCDEF";
+    for (raw, 0..) |byte, idx| {
+        if (byte < 0x20 or byte == 0x7f) return error.InvalidQuery;
+        if (byte == ' ') {
+            out.writer.writeByte('+') catch return error.OutOfMemory;
+            continue;
+        }
+        const dot_pair = byte == '.' and
+            ((idx > 0 and raw[idx - 1] == '.') or (idx + 1 < raw.len and raw[idx + 1] == '.'));
+        const safe = !dot_pair and (std.ascii.isAlphanumeric(byte) or
+            byte == '-' or byte == '_' or byte == '.' or byte == '~' or byte == ':');
+        if (safe) {
+            out.writer.writeByte(byte) catch return error.OutOfMemory;
+        } else {
+            const pct = [3]u8{ '%', hex[byte >> 4], hex[byte & 0x0f] };
+            out.writer.writeAll(&pct) catch return error.OutOfMemory;
+        }
+    }
+    return out.written();
+}
+
 pub const ApiUrlError = Allocator.Error || error{InvalidPath};
 
 /// Combines `API_BASE` with a validated REST path.
@@ -1067,16 +1736,118 @@ pub fn api_path_ok(path: []const u8) bool {
     return true;
 }
 
+fn is_blank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
 fn checked_per_page(per_page: u32) BuildError!u32 {
     if (per_page == 0 or per_page > PER_PAGE_MAX) return error.InvalidPerPage;
     return per_page;
 }
 
-fn encode_comment_body(arena: Allocator, body: []const u8) BuildError![]const u8 {
-    const Payload = struct { body: []const u8 };
-    const encoded = try std.json.Stringify.valueAlloc(arena, Payload{ .body = body }, .{});
+fn validate_labels(labels: []const []const u8) BuildError!void {
+    if (labels.len > ITEMS_MAX) return error.TooManyItems;
+    for (labels) |label| {
+        if (is_blank(label) or label.len > LABEL_BYTES_MAX) return error.InvalidLabel;
+        for (label) |byte| {
+            if (byte < 0x20 or byte == 0x7f) return error.InvalidLabel;
+        }
+    }
+}
+
+fn validate_assignees(assignees: []const []const u8) BuildError!void {
+    if (assignees.len > ITEMS_MAX) return error.TooManyItems;
+    for (assignees) |login| {
+        if (!owner_ok(login)) return error.InvalidAssignee;
+    }
+}
+
+fn repo_file_path_ok(path: []const u8) bool {
+    if (path.len == 0 or path.len > REVIEW_PATH_BYTES_MAX) return false;
+    if (path[0] == '/' or std.mem.find(u8, path, "..") != null) return false;
+    for (path) |byte| {
+        if (byte < 0x20 or byte == 0x7f or byte == '\\') return false;
+    }
+    return true;
+}
+
+fn validate_inline_comments(comments: []const InlineReviewComment) BuildError!void {
+    if (comments.len > ITEMS_MAX) return error.TooManyItems;
+    for (comments) |comment| {
+        if (is_blank(comment.path)) return error.EmptyField;
+        if (!repo_file_path_ok(comment.path)) return error.InvalidPath;
+        if (comment.line == 0) return error.InvalidLine;
+        if (is_blank(comment.body)) return error.EmptyField;
+    }
+}
+
+fn encode_json_bounded(comptime T: type, arena: Allocator, value: T) BuildError![]const u8 {
+    const encoded = try std.json.Stringify.valueAlloc(arena, value, .{
+        .emit_null_optional_fields = false,
+    });
     if (encoded.len > REQUEST_BODY_BYTES_MAX) return error.PayloadTooLarge;
     return encoded;
+}
+
+fn encode_comment_body(arena: Allocator, body: []const u8) BuildError![]const u8 {
+    const Payload = struct { body: []const u8 };
+    return encode_json_bounded(Payload, arena, .{ .body = body });
+}
+
+fn encode_close_issue_body(arena: Allocator, state_reason: []const u8) BuildError![]const u8 {
+    const Payload = struct { state: []const u8, state_reason: []const u8 };
+    return encode_json_bounded(Payload, arena, .{
+        .state = "closed",
+        .state_reason = state_reason,
+    });
+}
+
+fn encode_create_issue_body(
+    arena: Allocator,
+    title: []const u8,
+    body: ?[]const u8,
+    labels: ?[]const []const u8,
+    assignees: ?[]const []const u8,
+) BuildError![]const u8 {
+    const Payload = struct {
+        title: []const u8,
+        body: ?[]const u8 = null,
+        labels: ?[]const []const u8 = null,
+        assignees: ?[]const []const u8 = null,
+    };
+    return encode_json_bounded(Payload, arena, .{
+        .title = title,
+        .body = body,
+        .labels = labels,
+        .assignees = assignees,
+    });
+}
+
+fn encode_edit_issue_body(
+    arena: Allocator,
+    title: ?[]const u8,
+    body: ?[]const u8,
+    state: ?[]const u8,
+    state_reason: ?[]const u8,
+    labels: ?[]const []const u8,
+    assignees: ?[]const []const u8,
+) BuildError![]const u8 {
+    const Payload = struct {
+        title: ?[]const u8 = null,
+        body: ?[]const u8 = null,
+        state: ?[]const u8 = null,
+        state_reason: ?[]const u8 = null,
+        labels: ?[]const []const u8 = null,
+        assignees: ?[]const []const u8 = null,
+    };
+    return encode_json_bounded(Payload, arena, .{
+        .title = title,
+        .body = body,
+        .state = state,
+        .state_reason = state_reason,
+        .labels = labels,
+        .assignees = assignees,
+    });
 }
 
 fn encode_create_pr_body(
@@ -1094,29 +1865,95 @@ fn encode_create_pr_body(
         body: []const u8,
         draft: bool,
     };
-    const encoded = try std.json.Stringify.valueAlloc(arena, Payload{
+    return encode_json_bounded(Payload, arena, .{
         .title = title,
         .head = head,
         .base = base,
         .body = body,
         .draft = draft,
-    }, .{});
-    if (encoded.len > REQUEST_BODY_BYTES_MAX) return error.PayloadTooLarge;
-    return encoded;
+    });
+}
+
+fn encode_edit_pr_body(
+    arena: Allocator,
+    title: ?[]const u8,
+    body: ?[]const u8,
+    base: ?[]const u8,
+    state: ?[]const u8,
+    maintainer_can_modify: ?bool,
+) BuildError![]const u8 {
+    const Payload = struct {
+        title: ?[]const u8 = null,
+        body: ?[]const u8 = null,
+        base: ?[]const u8 = null,
+        state: ?[]const u8 = null,
+        maintainer_can_modify: ?bool = null,
+    };
+    return encode_json_bounded(Payload, arena, .{
+        .title = title,
+        .body = body,
+        .base = base,
+        .state = state,
+        .maintainer_can_modify = maintainer_can_modify,
+    });
+}
+
+fn encode_merge_pr_body(
+    arena: Allocator,
+    method: MergeMethod,
+    commit_title: ?[]const u8,
+    commit_message: ?[]const u8,
+    sha: ?[]const u8,
+) BuildError![]const u8 {
+    const Payload = struct {
+        merge_method: []const u8,
+        commit_title: ?[]const u8 = null,
+        commit_message: ?[]const u8 = null,
+        sha: ?[]const u8 = null,
+    };
+    return encode_json_bounded(Payload, arena, .{
+        .merge_method = method.api_value(),
+        .commit_title = commit_title,
+        .commit_message = commit_message,
+        .sha = sha,
+    });
 }
 
 fn encode_review_body(
     arena: Allocator,
     event: []const u8,
     body: []const u8,
+    comments: []const InlineReviewComment,
 ) BuildError![]const u8 {
-    const Payload = struct { event: []const u8, body: []const u8 };
-    const encoded = try std.json.Stringify.valueAlloc(arena, Payload{
+    if (comments.len == 0) {
+        const Payload = struct { event: []const u8, body: []const u8 };
+        return encode_json_bounded(Payload, arena, .{ .event = event, .body = body });
+    }
+    const WireComment = struct {
+        path: []const u8,
+        line: u32,
+        side: []const u8,
+        body: []const u8,
+    };
+    const wire_comments = try arena.alloc(WireComment, comments.len);
+    for (comments, 0..) |item, idx| {
+        wire_comments[idx] = .{
+            .path = item.path,
+            .line = item.line,
+            .side = item.side.api_value(),
+            .body = item.body,
+        };
+    }
+    const Payload = struct {
+        event: []const u8,
+        body: []const u8,
+        comments: []const WireComment,
+    };
+    return encode_json_bounded(Payload, arena, .{
         .event = event,
         .body = body,
-    }, .{});
-    if (encoded.len > REQUEST_BODY_BYTES_MAX) return error.PayloadTooLarge;
-    return encoded;
+        .comments = wire_comments,
+    });
 }
 
 pub const HttpRequest = struct {
@@ -1426,7 +2263,7 @@ test "forge github: repo_from_origin parses SSH, HTTPS, and ssh:// remotes and r
 
     const ssh = try repo_from_origin("git@github.com:acme/widget.git");
     try testing.expectEqualStrings("acme", ssh.owner);
-    try testing.expectEqualStrings("ymir", ssh.name);
+    try testing.expectEqualStrings("widget", ssh.name);
 
     const ssh_no_git = try repo_from_origin("  git@github.com:org_1/repo-2.zig\n");
     try testing.expectEqualStrings("org_1", ssh_no_git.owner);
@@ -1457,13 +2294,13 @@ test "forge github: repo_from_origin parses SSH, HTTPS, and ssh:// remotes and r
         "git@gitlab.com:acme/widget.git",
         "https://github.com/acme",
         "https://github.com/acme/widget/extra",
-        "https://github.com/../ymir",
+        "https://github.com/../widget",
         "https://github.com/acme/..",
         "https://github.com/acme/widget?foo=1",
         "https://github.com/acme/widget#frag",
         "ssh://@github.com/acme/widget",
-        "ssh://git@github.com:0/vallahor/ymir",
-        "https://github.com/-bad/ymir",
+        "ssh://git@github.com:0/acme/widget",
+        "https://github.com/-bad/widget",
     };
     for (bad_cases) |bad| {
         try testing.expectError(error.NoRemote, repo_from_origin(bad));
@@ -1504,7 +2341,7 @@ test "forge github: decode REST issue, comments, PR, review comments, and check 
         \\  "body": "Steps to reproduce:\n1. Run parser on empty input.",
         \\  "user": { "login": "alice" },
         \\  "labels": [ { "name": "bug" }, { "name": "parser" } ],
-        \\  "html_url": "https://github.com/vallahor/ymir/issues/123"
+        \\  "html_url": "https://github.com/acme/widget/issues/123"
         \\}
     ;
     const issue = try decode_issue(arena, issue_json);
@@ -1521,7 +2358,7 @@ test "forge github: decode REST issue, comments, PR, review comments, and check 
         \\  {
         \\    "user": { "login": "bob" },
         \\    "body": "Confirmed on macOS aarch64.",
-        \\    "html_url": "https://github.com/vallahor/ymir/issues/123#issuecomment-1",
+        \\    "html_url": "https://github.com/acme/widget/issues/123#issuecomment-1",
         \\    "created_at": "2026-12-09T10:00:00Z"
         \\  }
         \\]
@@ -1543,7 +2380,7 @@ test "forge github: decode REST issue, comments, PR, review comments, and check 
         \\  "head": { "ref": "feat/egress", "sha": "0123456789abcdef0123456789abcdef01234567" },
         \\  "base": { "ref": "main", "sha": "fedcba9876543210fedcba9876543210fedcba98" },
         \\  "labels": [ { "name": "security" } ],
-        \\  "html_url": "https://github.com/vallahor/ymir/pull/456"
+        \\  "html_url": "https://github.com/acme/widget/pull/456"
         \\}
     ;
     const pr = try decode_pr(arena, pr_json);
@@ -1578,19 +2415,19 @@ test "forge github: decode REST issue, comments, PR, review comments, and check 
         \\      "name": "zig-build-linux",
         \\      "status": "completed",
         \\      "conclusion": "success",
-        \\      "details_url": "https://github.com/vallahor/ymir/runs/1"
+        \\      "details_url": "https://github.com/acme/widget/runs/1"
         \\    },
         \\    {
         \\      "name": "zig-test-macos",
         \\      "status": "completed",
         \\      "conclusion": "failure",
-        \\      "details_url": "https://github.com/vallahor/ymir/runs/2"
+        \\      "details_url": "https://github.com/acme/widget/runs/2"
         \\    },
         \\    {
         \\      "name": "diff-lint",
         \\      "status": "in_progress",
         \\      "conclusion": null,
-        \\      "html_url": "https://github.com/vallahor/ymir/runs/3"
+        \\      "html_url": "https://github.com/acme/widget/runs/3"
         \\    }
         \\  ]
         \\}
@@ -1601,7 +2438,7 @@ test "forge github: decode REST issue, comments, PR, review comments, and check 
     try testing.expectEqual(CheckState.failing, checks[1].state());
     try testing.expectEqual(CheckState.pending, checks[2].state());
     try testing.expectEqualStrings(
-        "https://github.com/vallahor/ymir/runs/3",
+        "https://github.com/acme/widget/runs/3",
         checks[2].details_url,
     );
     try testing.expectEqual(CheckState.failing, rollup_check_state(checks));
@@ -1629,7 +2466,7 @@ test "forge github: decode GraphQL PR fixture with review threads and status rol
         \\        "state": "MERGED",
         \\        "isDraft": false,
         \\        "body": "Implements native forge decoding.",
-        \\        "url": "https://github.com/vallahor/ymir/pull/789",
+        \\        "url": "https://github.com/acme/widget/pull/789",
         \\        "author": { "login": "erin" },
         \\        "headRefName": "feat/forge",
         \\        "baseRefName": "main",
@@ -1670,7 +2507,7 @@ test "forge github: decode GraphQL PR fixture with review threads and status rol
         \\                        "name": "test-server",
         \\                        "status": "COMPLETED",
         \\                        "conclusion": "FAILURE",
-        \\                        "detailsUrl": "https://github.com/vallahor/ymir/runs/99"
+        \\                        "detailsUrl": "https://github.com/acme/widget/runs/99"
         \\                      }
         \\                    ]
         \\                  }
@@ -1703,17 +2540,17 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const repo: RepoRef = .{ .owner = "vallahor", .name = "ymir" };
+    const repo: RepoRef = .{ .owner = "acme", .name = "widget" };
 
     const get_issue = try build_request(arena, repo, .{ .get_issue = .{ .number = 12 } });
     try testing.expectEqual(HttpMethod.GET, get_issue.method);
-    try testing.expectEqualStrings("/repos/vallahor/ymir/issues/12", get_issue.path);
+    try testing.expectEqualStrings("/repos/acme/widget/issues/12", get_issue.path);
 
     const list_issues = try build_request(arena, repo, .{
         .list_issues = .{ .state = .open, .per_page = 25 },
     });
     try testing.expectEqualStrings(
-        "/repos/vallahor/ymir/issues?state=open&per_page=25",
+        "/repos/acme/widget/issues?state=open&per_page=25",
         list_issues.path,
     );
 
@@ -1721,7 +2558,7 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
         .comment_issue = .{ .number = 12, .body = "Investigating now." },
     });
     try testing.expectEqual(HttpMethod.POST, comment_issue.method);
-    try testing.expectEqualStrings("/repos/vallahor/ymir/issues/12/comments", comment_issue.path);
+    try testing.expectEqualStrings("/repos/acme/widget/issues/12/comments", comment_issue.path);
     try testing.expect(std.mem.find(u8, comment_issue.body.?, "Investigating now.") != null);
 
     const close_issue = try build_request(arena, repo, .{ .close_issue = .{ .number = 12 } });
@@ -1729,13 +2566,13 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
     try testing.expectEqualStrings("{\"state\":\"closed\"}", close_issue.body.?);
 
     const get_pr = try build_request(arena, repo, .{ .get_pr = .{ .number = 34 } });
-    try testing.expectEqualStrings("/repos/vallahor/ymir/pulls/34", get_pr.path);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/34", get_pr.path);
 
     const list_prs = try build_request(arena, repo, .{
         .list_prs = .{ .state = .all, .per_page = 10 },
     });
     try testing.expectEqualStrings(
-        "/repos/vallahor/ymir/pulls?state=all&per_page=10",
+        "/repos/acme/widget/pulls?state=all&per_page=10",
         list_prs.path,
     );
 
@@ -1746,7 +2583,7 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
         .pr_checks = .{ .head_sha = "abcdef1234", .per_page = 50 },
     });
     try testing.expectEqualStrings(
-        "/repos/vallahor/ymir/commits/abcdef1234/check-runs?per_page=50",
+        "/repos/acme/widget/commits/abcdef1234/check-runs?per_page=50",
         pr_checks.path,
     );
 
@@ -1754,8 +2591,16 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
         .pr_comments = .{ .number = 34, .per_page = 20 },
     });
     try testing.expectEqualStrings(
-        "/repos/vallahor/ymir/pulls/34/comments?per_page=20",
+        "/repos/acme/widget/issues/34/comments?per_page=20",
         pr_comments.path,
+    );
+
+    const pr_review_comments = try build_request(arena, repo, .{
+        .pr_review_comments = .{ .number = 34, .per_page = 20 },
+    });
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/pulls/34/comments?per_page=20",
+        pr_review_comments.path,
     );
 
     const create_pr = try build_request(arena, repo, .{
@@ -1768,7 +2613,7 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
         },
     });
     try testing.expectEqual(HttpMethod.POST, create_pr.method);
-    try testing.expectEqualStrings("/repos/vallahor/ymir/pulls", create_pr.path);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls", create_pr.path);
     try testing.expect(std.mem.find(u8, create_pr.body.?, "\"draft\":true") != null);
 
     const review_pr = try build_request(arena, repo, .{
@@ -1779,7 +2624,7 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
         },
     });
     try testing.expectEqual(HttpMethod.POST, review_pr.method);
-    try testing.expectEqualStrings("/repos/vallahor/ymir/pulls/34/reviews", review_pr.path);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/34/reviews", review_pr.path);
     try testing.expect(std.mem.find(u8, review_pr.body.?, "REQUEST_CHANGES") != null);
 
     try testing.expectError(
@@ -1788,7 +2633,7 @@ test "forge github: build_request covers all ForgeActions and rejects unsafe inp
     );
     try testing.expectError(
         error.InvalidRepo,
-        build_request(arena, .{ .owner = "../bad", .name = "ymir" }, .{
+        build_request(arena, .{ .owner = "../bad", .name = "widget" }, .{
             .get_issue = .{ .number = 1 },
         }),
     );
@@ -1866,7 +2711,7 @@ test "forge github: StdHttpFetcher refuses live HTTP in test builds and lists de
     var live: StdHttpFetcher = .{ .client = &client };
     const blocked = try live.fetcher().send(arena, .{
         .method = .GET,
-        .url = API_BASE ++ "/repos/vallahor/ymir/issues/1",
+        .url = API_BASE ++ "/repos/acme/widget/issues/1",
     }, null);
     try testing.expect(!blocked.ok());
     try testing.expect(blocked.transport_error != null);
@@ -1892,8 +2737,664 @@ test "forge github: StdHttpFetcher refuses live HTTP in test builds and lists de
         error.PayloadTooLarge,
         build_request(
             arena,
-            .{ .owner = "vallahor", .name = "ymir" },
+            .{ .owner = "acme", .name = "widget" },
             .{ .comment_issue = .{ .number = 1, .body = oversized } },
         ),
+    );
+}
+
+test "forge github: build_request covers full issue CRUD, comments, and search" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const repo: RepoRef = .{ .owner = "acme", .name = "widget" };
+
+    const create_min = try build_request(arena, repo, .{
+        .create_issue = .{ .title = "Add native forge CRUD" },
+    });
+    try testing.expectEqual(HttpMethod.POST, create_min.method);
+    try testing.expectEqualStrings("/repos/acme/widget/issues", create_min.path);
+    try testing.expectEqualStrings("{\"title\":\"Add native forge CRUD\"}", create_min.body.?);
+
+    const create_full = try build_request(arena, repo, .{
+        .create_issue = .{
+            .title = "Track review replies",
+            .body = "Need inline thread replies.",
+            .labels = &.{ "forge", "enhancement" },
+            .assignees = &.{"acme"},
+        },
+    });
+    try testing.expectEqual(HttpMethod.POST, create_full.method);
+    try testing.expectEqualStrings(
+        "{\"title\":\"Track review replies\",\"body\":\"Need inline thread replies.\"," ++
+            "\"labels\":[\"forge\",\"enhancement\"],\"assignees\":[\"acme\"]}",
+        create_full.body.?,
+    );
+
+    const edit_issue = try build_request(arena, repo, .{
+        .edit_issue = .{
+            .number = 42,
+            .title = "Updated title",
+            .state = .closed,
+            .state_reason = .not_planned,
+            .labels = &.{"wontfix"},
+            .assignees = &.{},
+        },
+    });
+    try testing.expectEqual(HttpMethod.PATCH, edit_issue.method);
+    try testing.expectEqualStrings("/repos/acme/widget/issues/42", edit_issue.path);
+    try testing.expectEqualStrings(
+        "{\"title\":\"Updated title\",\"state\":\"closed\"," ++
+            "\"state_reason\":\"not_planned\",\"labels\":[\"wontfix\"],\"assignees\":[]}",
+        edit_issue.body.?,
+    );
+
+    const close_reason = try build_request(arena, repo, .{
+        .close_issue = .{ .number = 42, .state_reason = .completed },
+    });
+    try testing.expectEqual(HttpMethod.PATCH, close_reason.method);
+    try testing.expectEqualStrings(
+        "{\"state\":\"closed\",\"state_reason\":\"completed\"}",
+        close_reason.body.?,
+    );
+
+    const reopen_issue = try build_request(arena, repo, .{ .reopen_issue = .{ .number = 42 } });
+    try testing.expectEqual(HttpMethod.PATCH, reopen_issue.method);
+    try testing.expectEqualStrings("/repos/acme/widget/issues/42", reopen_issue.path);
+    try testing.expectEqualStrings("{\"state\":\"open\"}", reopen_issue.body.?);
+
+    const list_comments = try build_request(arena, repo, .{
+        .list_issue_comments = .{ .number = 42, .per_page = 15 },
+    });
+    try testing.expectEqual(HttpMethod.GET, list_comments.method);
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/issues/42/comments?per_page=15",
+        list_comments.path,
+    );
+
+    const edit_comment = try build_request(arena, repo, .{
+        .edit_issue_comment = .{ .comment_id = 9876543210, .body = "Updated comment." },
+    });
+    try testing.expectEqual(HttpMethod.PATCH, edit_comment.method);
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/issues/comments/9876543210",
+        edit_comment.path,
+    );
+    try testing.expectEqualStrings("{\"body\":\"Updated comment.\"}", edit_comment.body.?);
+
+    const search = try build_request(arena, repo, .{
+        .search_issues = .{
+            .query = "label:bug crash & #1 a..b",
+            .per_page = 12,
+        },
+    });
+    try testing.expectEqual(HttpMethod.GET, search.method);
+    try testing.expectEqualStrings(
+        "/search/issues?q=repo:acme/widget+is:issue+" ++
+            "label:bug+crash+%26+%231+a%2E%2Eb&per_page=12",
+        search.path,
+    );
+    const search_url = try build_api_url(arena, search.path);
+    try testing.expect(std.mem.startsWith(u8, search_url, API_BASE ++ "/search/issues?q="));
+}
+
+test "forge github: build_request covers full PR CRUD, merge, files, threads, and search" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const repo: RepoRef = .{ .owner = "acme", .name = "widget" };
+
+    const search_prs = try build_request(arena, repo, .{
+        .search_prs = .{ .query = "author:alice is:open", .per_page = 5 },
+    });
+    try testing.expectEqual(HttpMethod.GET, search_prs.method);
+    try testing.expectEqualStrings(
+        "/search/issues?q=repo:acme/widget+is:pr+author:alice+is:open&per_page=5",
+        search_prs.path,
+    );
+    _ = try build_api_url(arena, search_prs.path);
+
+    const edit_pr = try build_request(arena, repo, .{
+        .edit_pr = .{
+            .number = 88,
+            .title = "Refine PR title",
+            .body = "Updated description",
+            .base = "release/1.0",
+            .state = .open,
+            .maintainer_can_modify = true,
+        },
+    });
+    try testing.expectEqual(HttpMethod.PATCH, edit_pr.method);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/88", edit_pr.path);
+    try testing.expectEqualStrings(
+        "{\"title\":\"Refine PR title\",\"body\":\"Updated description\"," ++
+            "\"base\":\"release/1.0\",\"state\":\"open\",\"maintainer_can_modify\":true}",
+        edit_pr.body.?,
+    );
+
+    const close_pr = try build_request(arena, repo, .{ .close_pr = .{ .number = 88 } });
+    try testing.expectEqual(HttpMethod.PATCH, close_pr.method);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/88", close_pr.path);
+    try testing.expectEqualStrings("{\"state\":\"closed\"}", close_pr.body.?);
+
+    const reopen_pr = try build_request(arena, repo, .{ .reopen_pr = .{ .number = 88 } });
+    try testing.expectEqual(HttpMethod.PATCH, reopen_pr.method);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/88", reopen_pr.path);
+    try testing.expectEqualStrings("{\"state\":\"open\"}", reopen_pr.body.?);
+
+    const merge_pr = try build_request(arena, repo, .{
+        .merge_pr = .{
+            .number = 88,
+            .merge_method = .squash,
+            .commit_title = "Add forge CRUD (#88)",
+            .commit_message = "Full issue and PR lifecycle.",
+            .sha = "0123456789abcdef0123456789abcdef01234567",
+        },
+    });
+    try testing.expectEqual(HttpMethod.PUT, merge_pr.method);
+    try testing.expectEqual(std.http.Method.PUT, merge_pr.method.std_method());
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/88/merge", merge_pr.path);
+    try testing.expectEqualStrings(
+        "{\"merge_method\":\"squash\",\"commit_title\":\"Add forge CRUD (#88)\"," ++
+            "\"commit_message\":\"Full issue and PR lifecycle.\"," ++
+            "\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}",
+        merge_pr.body.?,
+    );
+
+    const merge_rebase = try build_request(arena, repo, .{
+        .merge_pr = .{ .number = 88, .merge_method = .rebase },
+    });
+    try testing.expectEqualStrings("{\"merge_method\":\"rebase\"}", merge_rebase.body.?);
+
+    const pr_files = try build_request(arena, repo, .{
+        .pr_files = .{ .number = 88, .per_page = 40 },
+    });
+    try testing.expectEqual(HttpMethod.GET, pr_files.method);
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/pulls/88/files?per_page=40",
+        pr_files.path,
+    );
+
+    const comment_pr = try build_request(arena, repo, .{
+        .comment_pr = .{ .number = 88, .body = "Looks good overall." },
+    });
+    try testing.expectEqual(HttpMethod.POST, comment_pr.method);
+    try testing.expectEqualStrings("/repos/acme/widget/issues/88/comments", comment_pr.path);
+    try testing.expectEqualStrings("{\"body\":\"Looks good overall.\"}", comment_pr.body.?);
+
+    const reply_review = try build_request(arena, repo, .{
+        .reply_pr_review_comment = .{
+            .number = 88,
+            .comment_id = 21474836480,
+            .body = "Fixed in the latest commit.",
+        },
+    });
+    try testing.expectEqual(HttpMethod.POST, reply_review.method);
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/pulls/88/comments/21474836480/replies",
+        reply_review.path,
+    );
+    try testing.expectEqualStrings(
+        "{\"body\":\"Fixed in the latest commit.\"}",
+        reply_review.body.?,
+    );
+
+    const edit_review = try build_request(arena, repo, .{
+        .edit_pr_review_comment = .{
+            .comment_id = 21474836481,
+            .body = "Clarified the invariant.",
+        },
+    });
+    try testing.expectEqual(HttpMethod.PATCH, edit_review.method);
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/pulls/comments/21474836481",
+        edit_review.path,
+    );
+    try testing.expectEqualStrings("{\"body\":\"Clarified the invariant.\"}", edit_review.body.?);
+
+    const review_inline = try build_request(arena, repo, .{
+        .review_pr = .{
+            .number = 88,
+            .decision = .comment,
+            .body = "",
+            .comments = &.{
+                .{
+                    .path = "server/src/subagent/forge_github.zig",
+                    .line = 42,
+                    .body = "Check limit here.",
+                },
+                .{
+                    .path = "server/src/subagent/subagents.zig",
+                    .line = 90,
+                    .body = "Old line note.",
+                    .side = .left,
+                },
+            },
+        },
+    });
+    try testing.expectEqual(HttpMethod.POST, review_inline.method);
+    try testing.expectEqualStrings("/repos/acme/widget/pulls/88/reviews", review_inline.path);
+    try testing.expectEqualStrings(
+        "{\"event\":\"COMMENT\",\"body\":\"\",\"comments\":[" ++
+            "{\"path\":\"server/src/subagent/forge_github.zig\",\"line\":42," ++
+            "\"side\":\"RIGHT\",\"body\":\"Check limit here.\"}," ++
+            "{\"path\":\"server/src/subagent/subagents.zig\",\"line\":90," ++
+            "\"side\":\"LEFT\",\"body\":\"Old line note.\"}]}",
+        review_inline.body.?,
+    );
+}
+
+test "forge github: negative validation for CRUD, enum parsers, patches, and bounds" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const repo: RepoRef = .{ .owner = "acme", .name = "widget" };
+
+    // Enum parsers accept closed sets and reject unknown strings.
+    try testing.expectEqual(MergeMethod.merge, parse_merge_method("merge").?);
+    try testing.expectEqual(MergeMethod.squash, parse_merge_method("SQUASH").?);
+    try testing.expectEqual(MergeMethod.rebase, parse_merge_method("rebase").?);
+    try testing.expect(parse_merge_method("fast-forward") == null);
+    try testing.expect(parse_merge_method("") == null);
+
+    try testing.expectEqual(IssueStateReason.completed, parse_issue_state_reason("completed").?);
+    try testing.expectEqual(
+        IssueStateReason.not_planned,
+        parse_issue_state_reason("not_planned").?,
+    );
+    try testing.expectEqual(IssueStateReason.reopened, parse_issue_state_reason("reopened").?);
+    try testing.expect(parse_issue_state_reason("duplicate") == null);
+
+    try testing.expectEqual(DiffSide.left, parse_diff_side("LEFT").?);
+    try testing.expectEqual(DiffSide.right, parse_diff_side("right").?);
+    try testing.expect(parse_diff_side("center") == null);
+
+    try testing.expectEqual(ForgeAction.merge_pr, parse_forge_action("merge_pr").?);
+    try testing.expectEqual(
+        ForgeAction.reply_pr_review_comment,
+        parse_forge_action("reply_pr_review_comment").?,
+    );
+    try testing.expect(parse_forge_action("delete_repo") == null);
+
+    try testing.expectEqual(ReviewDecision.approved, parse_review_decision("APPROVE").?);
+    try testing.expect(parse_review_decision("shipit") == null);
+
+    // Zero comment_id rejected across comment endpoints.
+    try testing.expectError(
+        error.InvalidCommentId,
+        build_request(arena, repo, .{
+            .edit_issue_comment = .{ .comment_id = 0, .body = "edit" },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidCommentId,
+        build_request(arena, repo, .{
+            .reply_pr_review_comment = .{ .number = 7, .comment_id = 0, .body = "reply" },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidCommentId,
+        build_request(arena, repo, .{
+            .edit_pr_review_comment = .{ .comment_id = 0, .body = "edit" },
+        }),
+    );
+
+    // Empty required fields rejected.
+    try testing.expectError(
+        error.EmptyField,
+        build_request(arena, repo, .{ .create_issue = .{ .title = "   " } }),
+    );
+    try testing.expectError(
+        error.EmptyField,
+        build_request(arena, repo, .{
+            .reply_pr_review_comment = .{ .number = 7, .comment_id = 9, .body = "\n\t " },
+        }),
+    );
+    try testing.expectError(
+        error.EmptyField,
+        build_request(arena, repo, .{ .comment_pr = .{ .number = 7, .body = "" } }),
+    );
+    try testing.expectError(
+        error.EmptyField,
+        build_request(arena, repo, .{ .search_issues = .{ .query = "   " } }),
+    );
+    try testing.expectError(
+        error.EmptyField,
+        build_request(arena, repo, .{
+            .edit_issue = .{ .number = 7, .title = "  " },
+        }),
+    );
+    try testing.expectError(
+        error.EmptyField,
+        build_request(arena, repo, .{
+            .merge_pr = .{ .number = 7, .commit_title = "   " },
+        }),
+    );
+
+    // Empty patches rejected on edit_issue and edit_pr.
+    try testing.expectError(
+        error.EmptyPatch,
+        build_request(arena, repo, .{ .edit_issue = .{ .number = 7 } }),
+    );
+    try testing.expectError(
+        error.EmptyPatch,
+        build_request(arena, repo, .{ .edit_pr = .{ .number = 7 } }),
+    );
+
+    // Invalid state, state_reason, ref, sha, query, labels, assignees, inline comments.
+    try testing.expectError(
+        error.InvalidState,
+        build_request(arena, repo, .{ .edit_issue = .{ .number = 7, .state = .merged } }),
+    );
+    try testing.expectError(
+        error.InvalidState,
+        build_request(arena, repo, .{ .edit_pr = .{ .number = 7, .state = .all } }),
+    );
+    try testing.expectError(
+        error.InvalidStateReason,
+        build_request(arena, repo, .{
+            .close_issue = .{ .number = 7, .state_reason = .reopened },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidStateReason,
+        build_request(arena, repo, .{
+            .edit_issue = .{ .number = 7, .state = .open, .state_reason = .completed },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidRef,
+        build_request(arena, repo, .{ .edit_pr = .{ .number = 7, .base = "a..b" } }),
+    );
+    try testing.expectError(
+        error.InvalidSha,
+        build_request(arena, repo, .{ .merge_pr = .{ .number = 7, .sha = "not-hex!" } }),
+    );
+    try testing.expectError(
+        error.InvalidQuery,
+        build_request(arena, repo, .{ .search_prs = .{ .query = "bug\nnewline" } }),
+    );
+    const long_query = try arena.alloc(u8, SEARCH_QUERY_BYTES_MAX + 1);
+    @memset(long_query, 'a');
+    try testing.expectError(
+        error.InvalidQuery,
+        build_request(arena, repo, .{ .search_issues = .{ .query = long_query } }),
+    );
+    try testing.expectError(
+        error.InvalidLabel,
+        build_request(arena, repo, .{
+            .create_issue = .{ .title = "ok", .labels = &.{"  "} },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidAssignee,
+        build_request(arena, repo, .{
+            .create_issue = .{ .title = "ok", .assignees = &.{"-bad"} },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidLine,
+        build_request(arena, repo, .{
+            .review_pr = .{
+                .number = 7,
+                .decision = .comment,
+                .comments = &.{.{ .path = "src/a.zig", .line = 0, .body = "note" }},
+            },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidPath,
+        build_request(arena, repo, .{
+            .review_pr = .{
+                .number = 7,
+                .decision = .comment,
+                .comments = &.{.{ .path = "../etc/passwd", .line = 1, .body = "note" }},
+            },
+        }),
+    );
+    try testing.expectError(
+        error.InvalidNumber,
+        build_request(arena, repo, .{ .merge_pr = .{ .number = 0 } }),
+    );
+    try testing.expectError(
+        error.InvalidNumber,
+        build_request(arena, repo, .{ .pr_files = .{ .number = 0 } }),
+    );
+    try testing.expectError(
+        error.InvalidNumber,
+        build_request(arena, repo, .{ .reopen_pr = .{ .number = 0 } }),
+    );
+    try testing.expectError(
+        error.InvalidNumber,
+        build_request(arena, repo, .{ .close_pr = .{ .number = 0 } }),
+    );
+}
+
+test "forge github: decode PrFile, Comment id, ReviewComment thread ids, search, and merge" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const repo: RepoRef = .{ .owner = "acme", .name = "widget" };
+
+    const files_json =
+        \\[
+        \\  {
+        \\    "filename": "server/src/subagent/forge_github.zig",
+        \\    "status": "modified",
+        \\    "additions": 120,
+        \\    "deletions": 14,
+        \\    "changes": 134,
+        \\    "patch": "@@ -1,3 +1,5 @@\n+pub const MergeMethod = enum {};"
+        \\  },
+        \\  {
+        \\    "filename": "assets/icon.png",
+        \\    "status": "added",
+        \\    "additions": 0,
+        \\    "deletions": 0,
+        \\    "changes": 0,
+        \\    "patch": null
+        \\  },
+        \\  {
+        \\    "filename": "docs/future.md",
+        \\    "status": "exotic_status"
+        \\  }
+        \\]
+    ;
+    const files = try decode_pr_files(arena, files_json);
+    try testing.expectEqual(@as(usize, 3), files.len);
+    try testing.expectEqualStrings("server/src/subagent/forge_github.zig", files[0].filename);
+    try testing.expectEqual(PrFileStatus.modified, files[0].status);
+    try testing.expectEqual(@as(u32, 120), files[0].additions);
+    try testing.expectEqual(@as(u32, 14), files[0].deletions);
+    try testing.expectEqual(@as(u32, 134), files[0].changes);
+    try testing.expect(std.mem.find(u8, files[0].patch, "MergeMethod") != null);
+    try testing.expectEqual(PrFileStatus.added, files[1].status);
+    try testing.expectEqualStrings("", files[1].patch);
+    try testing.expectEqual(PrFileStatus.unknown, files[2].status);
+    try testing.expectError(
+        error.InvalidPayload,
+        decode_pr_files(arena, "[{\"filename\":\"\",\"status\":\"added\"}]"),
+    );
+
+    const comments_json =
+        \\[
+        \\  {
+        \\    "id": 9876543210,
+        \\    "user": { "login": "alice" },
+        \\    "body": "Initial triage note.",
+        \\    "html_url": "https://github.com/acme/widget/issues/12#issuecomment-9876543210",
+        \\    "created_at": "2026-12-09T11:00:00Z"
+        \\  }
+        \\]
+    ;
+    const comments = try decode_issue_comments(arena, comments_json);
+    try testing.expectEqual(@as(usize, 1), comments.len);
+    try testing.expectEqual(@as(u64, 9876543210), comments[0].id);
+    const edit_from_decoded = try build_request(arena, repo, .{
+        .edit_issue_comment = .{ .comment_id = comments[0].id, .body = "Revised note." },
+    });
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/issues/comments/9876543210",
+        edit_from_decoded.path,
+    );
+
+    const single_comment = try decode_comment(
+        arena,
+        "{\"id\":5555,\"user\":{\"login\":\"bob\"},\"body\":\"Posted.\"}",
+    );
+    try testing.expectEqual(@as(u64, 5555), single_comment.id);
+    try testing.expectEqualStrings("bob", single_comment.author);
+    try testing.expectError(error.InvalidPayload, decode_comment(arena, "{\"body\":\"no id\"}"));
+
+    const review_json =
+        \\[
+        \\  {
+        \\    "id": 21474836480,
+        \\    "in_reply_to_id": null,
+        \\    "user": { "login": "carol" },
+        \\    "path": "server/src/subagent/forge_github.zig",
+        \\    "line": 210,
+        \\    "body": "Please bound this slice."
+        \\  },
+        \\  {
+        \\    "id": 21474836481,
+        \\    "in_reply_to_id": 21474836480,
+        \\    "user": { "login": "dave" },
+        \\    "path": "server/src/subagent/forge_github.zig",
+        \\    "original_line": 210,
+        \\    "body": "Bounded to ITEMS_MAX."
+        \\  }
+        \\]
+    ;
+    const reviews = try decode_review_comments(arena, review_json);
+    try testing.expectEqual(@as(usize, 2), reviews.len);
+    try testing.expectEqual(@as(u64, 21474836480), reviews[0].id);
+    try testing.expect(reviews[0].in_reply_to_id == null);
+    try testing.expectEqual(@as(u64, 21474836481), reviews[1].id);
+    try testing.expectEqual(@as(?u64, 21474836480), reviews[1].in_reply_to_id);
+    try testing.expectEqual(@as(u32, 210), reviews[1].line);
+
+    const reply_from_decoded = try build_request(arena, repo, .{
+        .reply_pr_review_comment = .{
+            .number = 88,
+            .comment_id = reviews[0].id,
+            .body = "Done!",
+        },
+    });
+    try testing.expectEqualStrings(
+        "/repos/acme/widget/pulls/88/comments/21474836480/replies",
+        reply_from_decoded.path,
+    );
+
+    const single_review = try decode_review_comment(
+        arena,
+        "{\"id\":7777,\"in_reply_to_id\":21474836480,\"user\":{\"login\":\"eve\"}," ++
+            "\"path\":\"a.zig\",\"line\":9,\"body\":\"Thanks\"}",
+    );
+    try testing.expectEqual(@as(u64, 7777), single_review.id);
+    try testing.expectEqual(@as(?u64, 21474836480), single_review.in_reply_to_id);
+    try testing.expectError(
+        error.InvalidPayload,
+        decode_review_comment(arena, "{\"path\":\"a.zig\",\"body\":\"no id\"}"),
+    );
+
+    const search_json =
+        \\{
+        \\  "total_count": 2,
+        \\  "incomplete_results": false,
+        \\  "items": [
+        \\    {
+        \\      "number": 101,
+        \\      "title": "Fix search encoding",
+        \\      "state": "open",
+        \\      "user": { "login": "alice" },
+        \\      "labels": [ { "name": "bug" } ],
+        \\      "html_url": "https://github.com/acme/widget/issues/101"
+        \\    },
+        \\    {
+        \\      "number": 102,
+        \\      "title": "Add PR merge",
+        \\      "state": "open",
+        \\      "user": { "login": "bob" },
+        \\      "pull_request": { "url": "https://api.github.com/repos/acme/widget/pulls/102" },
+        \\      "html_url": "https://github.com/acme/widget/pull/102"
+        \\    }
+        \\  ]
+        \\}
+    ;
+    const found = try decode_search_issues(arena, search_json);
+    try testing.expectEqual(@as(u32, 2), found.total_count);
+    try testing.expect(!found.incomplete_results);
+    try testing.expectEqual(@as(usize, 2), found.items.len);
+    try testing.expectEqual(@as(u32, 101), found.items[0].number);
+    try testing.expect(!found.items[0].is_pull_request);
+    try testing.expectEqual(@as(u32, 102), found.items[1].number);
+    try testing.expect(found.items[1].is_pull_request);
+    const bad_search = "{\"total_count\":1,\"items\":[{\"number\":0,\"title\":\"x\"}]}";
+    try testing.expectError(error.InvalidPayload, decode_search_issues(arena, bad_search));
+
+    const merge_json =
+        \\{
+        \\  "sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e",
+        \\  "merged": true,
+        \\  "message": "Pull Request successfully merged"
+        \\}
+    ;
+    const merged = try decode_merge_result(arena, merge_json);
+    try testing.expect(merged.merged);
+    try testing.expectEqualStrings("6dcb09b5b57875f334f61aebed695e2e4193db5e", merged.sha);
+    try testing.expectEqualStrings("Pull Request successfully merged", merged.message);
+}
+
+test "forge github: execute_action dispatches PUT, POST, PATCH, and encoded search offline" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const repo: RepoRef = .{ .owner = "acme", .name = "widget" };
+
+    const Recorder = struct {
+        last_method: HttpMethod = .GET,
+        last_url: []const u8 = "",
+        last_body: ?[]const u8 = null,
+
+        fn send(
+            ctx: *anyopaque,
+            _: Allocator,
+            req: HttpRequest,
+            _: ?*const Token,
+        ) Allocator.Error!HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_method = req.method;
+            self.last_url = req.url;
+            self.last_body = req.body;
+            return .{ .status = 200, .body = "{\"merged\":true}" };
+        }
+    };
+    var rec: Recorder = .{};
+    const fetcher: HttpFetcher = .{ .context = &rec, .send_fn = Recorder.send };
+
+    const resp = try execute_action(arena, fetcher, repo, .{
+        .merge_pr = .{ .number = 55, .merge_method = .squash },
+    }, null);
+    try testing.expect(resp.ok());
+    try testing.expectEqual(HttpMethod.PUT, rec.last_method);
+    try testing.expectEqualStrings(
+        API_BASE ++ "/repos/acme/widget/pulls/55/merge",
+        rec.last_url,
+    );
+    try testing.expectEqualStrings("{\"merge_method\":\"squash\"}", rec.last_body.?);
+
+    _ = try execute_action(arena, fetcher, repo, .{
+        .search_issues = .{ .query = "label:bug is:open" },
+    }, null);
+    try testing.expectEqual(HttpMethod.GET, rec.last_method);
+    try testing.expectEqualStrings(
+        API_BASE ++ "/search/issues?q=repo:acme/widget+is:issue+label:bug+is:open&per_page=30",
+        rec.last_url,
     );
 }
