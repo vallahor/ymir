@@ -60,22 +60,7 @@ pub fn hint_for(
             "rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; log=N is its own call " ++
             "(git{log=3}); show=\"REV:PATH\" reads a file at a commit.";
     }
-    if (has(msg, "query: unknown query handle") or has(msg, "query: unknown qid")) {
-        return "query handles (qid) are session-local and bounded; run the base query again, " ++
-            "then pass continue=r.qid to page or from=r.qid to refine.";
-    }
-    if (has(msg, "mixed SQL and repo items in queries batch")) {
-        return "split SQL/Ymir queries (queries={a={...}}) and repo/AST queries " ++
-            "(queries={{id=\"a\",...}}) into separate query{} calls.";
-    }
-    if (has(msg, "query: unknown field") or has(msg, "unknown query field") or
-        has(msg, "query: unknown entity") or has(msg, "unknown entity") or
-        has(msg, "unknown node kind") or has(msg, "invalid AST query"))
-    {
-        return "contract(\"query\") lists all fields and entities (Ymir, db=, repo universal " ++
-            "entities: files/symbols/calls/strings/comments/imports/refs/headings/code_blocks/" ++
-            "links/pairs, or from=\"ast\" with lang= and match=).";
-    }
+    if (try query_hint(arena, code, msg)) |h| return h;
     const plan_error = has(msg, "plan: ") or has(msg, "plan.steps") or has(msg, "plan.checks");
     if (plan_error and (has(msg, "is not a supported field") or has(msg, "does not accept"))) {
         return "signature(\"plan\") lists action-specific fields. A create step is " ++
@@ -1643,26 +1628,654 @@ test "reference contract: codemode audit hints" {
     try testing.expect(std.mem.find(u8, iterator, collect) != null);
 }
 
+const QueryField = enum {
+    from,
+    db,
+    path,
+    paths,
+    files,
+    glob,
+    lang,
+    where,
+    select,
+    group,
+    agg,
+    having,
+    order,
+    limit,
+    offset,
+    count,
+    format,
+    by,
+    value,
+    slice,
+    full,
+    with,
+    @"continue",
+    cursor,
+    recall,
+    queries,
+    id,
+    match,
+    inside,
+    not_inside,
+    contains,
+    literal,
+    captures,
+    of,
+    project,
+    partial,
+    rev,
+    range,
+    base,
+    window,
+    symbol,
+    from_line,
+    to_line,
+    callee,
+    tail,
+    to,
+    pipe,
+};
+
+const QUERY_FIELD_NAMES = enum_names(QueryField);
+
+const QueryFieldMistake = enum {
+    table,
+    entity,
+    source,
+    filter,
+    filters,
+    condition,
+    conditions,
+    fields,
+    columns,
+    cols,
+    sort,
+    sort_by,
+    order_by,
+    orderby,
+    dir,
+    folder,
+    root,
+    take,
+    top,
+    max,
+    skip,
+    next,
+    page,
+    group_by,
+    groupby,
+    aggregate,
+    aggs,
+
+    fn canonical(m: QueryFieldMistake) QueryField {
+        return switch (m) {
+            .table, .entity, .source => .from,
+            .filter, .filters, .condition, .conditions => .where,
+            .fields, .columns, .cols => .select,
+            .sort, .sort_by, .order_by, .orderby => .order,
+            .dir, .folder, .root => .path,
+            .take, .top, .max => .limit,
+            .skip => .offset,
+            .next, .page => .@"continue",
+            .group_by, .groupby => .group,
+            .aggregate, .aggs => .agg,
+        };
+    }
+};
+
+const QUERY_ENTITY_NAMES = [_][]const u8{
+    // Repo & AST
+    "files",            "symbols",          "calls",         "strings",
+    "comments",         "imports",          "refs",          "headings",
+    "code_blocks",      "links",            "pairs",         "ast",
+    // Structured files
+    "json",             "jsonl",            "sections",      "zon",
+    "toml",             "csv",              "env",
+    // Graph
+              "callers",
+    // Git
+    "commits",          "diff",             "hunks",         "blame",
+    "status",           "branches",         "git_coupled",   "git_churn",
+    "symbol_history",
+    // Observability
+      "logs",             "procs",         "diagnostics",
+    // Ymir
+    "runs",             "events",           "mail",          "messages",
+    "settings",         "session_settings", "kv",            "lessons",
+    "plans",            "steps",            "criteria",      "entries",
+    "decisions",        "plan_runs",        "plan_sessions", "reports",
+    "checks",           "projects",         "sessions",      "reviews",
+    "created",          "backlog",          "requests",      "commitments",
+    "commitment_parts", "strategies",
+};
+
+const QueryEntityMistake = enum {
+    funcs,
+    functions,
+    defs,
+    definitions,
+    types,
+    structs,
+    grep,
+    matches,
+    search,
+    uses,
+    references,
+    occurrences,
+    git,
+    log,
+    history,
+    git_log,
+    churn,
+    hotspots,
+    coupled,
+    coupling,
+    deps,
+    dependencies,
+    config,
+    markdown,
+    md,
+    docs,
+    errors,
+    diags,
+    warnings,
+    processes,
+    ps,
+    tasks,
+    subagents,
+    agents,
+
+    fn canonical(m: QueryEntityMistake) []const u8 {
+        return switch (m) {
+            .funcs, .functions, .defs, .definitions, .types, .structs => "symbols",
+            .grep, .matches, .search, .uses, .references, .occurrences => "refs",
+            .git, .log, .history, .git_log => "commits",
+            .churn, .hotspots => "git_churn",
+            .coupled, .coupling => "git_coupled",
+            .deps, .dependencies => "imports",
+            .config => "json",
+            .markdown, .md, .docs => "headings",
+            .errors, .diags, .warnings => "diagnostics",
+            .processes, .ps => "procs",
+            .tasks, .subagents, .agents => "runs",
+        };
+    }
+};
+
+const QueryOp = enum {
+    eq,
+    ne,
+    gt,
+    lt,
+    ge,
+    le,
+    like,
+    in,
+    not_in,
+    null,
+    contains,
+    icontains,
+    prefix,
+    suffix,
+    between,
+    any,
+    not,
+};
+
+const QUERY_OP_NAMES = enum_names(QueryOp);
+
+const QueryOpMistake = enum {
+    neq,
+    not_eq,
+    gte,
+    lte,
+    equals,
+    equal,
+    nin,
+    notin,
+    regex,
+    re,
+    matches,
+    substr,
+    includes,
+    has,
+    startswith,
+    endswith,
+    is_null,
+    isnull,
+    range,
+
+    fn canonical(m: QueryOpMistake) QueryOp {
+        return switch (m) {
+            .neq, .not_eq => .ne,
+            .gte => .ge,
+            .lte => .le,
+            .equals, .equal => .eq,
+            .nin, .notin => .not_in,
+            .regex, .re, .matches => .like,
+            .substr, .includes, .has => .contains,
+            .startswith => .prefix,
+            .endswith => .suffix,
+            .is_null, .isnull => .null,
+            .range => .between,
+        };
+    }
+};
+
+fn enum_names(comptime E: type) [@typeInfo(E).@"enum".field_names.len][]const u8 {
+    const raw = @typeInfo(E).@"enum".field_names;
+    var out: [raw.len][]const u8 = undefined;
+    for (raw, 0..) |name, i| out[i] = name;
+    return out;
+}
+
+fn closest_name(bad: []const u8, candidates: []const []const u8) ?[]const u8 {
+    if (bad.len == 0 or bad.len > NAME_MAX) return null;
+    var best: ?[]const u8 = null;
+    var best_dist: usize = NEAR_DISTANCE_MAX + 1;
+    for (candidates) |cand| {
+        const d = edit_distance(bad, cand);
+        if (d < best_dist) {
+            best_dist = d;
+            best = cand;
+        }
+    }
+    return best;
+}
+
+fn token_after_any(msg: []const u8, markers: []const []const u8) ?[]const u8 {
+    for (markers) |marker| {
+        const at = std.mem.find(u8, msg, marker) orelse continue;
+        var rest = std.mem.trimStart(u8, msg[at + marker.len ..], " \t");
+        if (rest.len == 0) continue;
+        if (rest[0] == '\'' or rest[0] == '"') {
+            const q = rest[0];
+            const inner = rest[1..];
+            const end = std.mem.findScalar(u8, inner, q) orelse continue;
+            if (end > 0) return inner[0..end];
+            continue;
+        }
+        var end: usize = 0;
+        while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or
+            rest[end] == '_' or rest[end] == '-' or rest[end] == '.')) : (end += 1)
+        {}
+        if (end > 0) return rest[0..end];
+    }
+    return null;
+}
+
+fn query_example_for_field(field: QueryField) []const u8 {
+    return switch (field) {
+        .from => "query{from=\"symbols\", path=\"src\", limit=20}",
+        .where => "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
+        .select => "query{from=\"symbols\", path=\"src\", " ++
+            "select={\"path\",\"name\",\"line\"}, limit=20}",
+        .order => "query{from=\"runs\", order=\"-created\", limit=10}",
+        .path, .paths, .files => "query{from=\"files\", path=\"src\", glob=\"*.zig\", limit=20}",
+        .limit, .offset => "query{from=\"files\", path=\"src\", limit=20, offset=0}",
+        .@"continue", .cursor => "local r = query{from=\"files\", path=\"src\"}; " ++
+            "query{continue=r.qid}",
+        .group, .agg, .having => "query{from=\"symbols\", path=\"src\", group=\"kind\", " ++
+            "agg={n=\"count\"}}",
+        .format => "query{from=\"files\", path=\"src\", format=\"table\", limit=20}",
+        .to, .pipe => "local s = query{from=\"symbols\", path=\"src\"}; " ++
+            "query{from=s.qid, to=\"callers\"}",
+        else => "query{from=\"symbols\", path=\"src\", limit=20}",
+    };
+}
+
+fn query_example_for_entity(arena: Allocator, entity: []const u8) Allocator.Error![]const u8 {
+    const Group = enum {
+        repo,
+        ast,
+        file,
+        git_window,
+        git_path,
+        git_plain,
+        obs_logs,
+        plain,
+    };
+    const MAP = std.StaticStringMap(Group).initComptime(.{
+        .{ "files", .repo },
+        .{ "symbols", .repo },
+        .{ "calls", .repo },
+        .{ "strings", .repo },
+        .{ "comments", .repo },
+        .{ "imports", .repo },
+        .{ "refs", .repo },
+        .{ "headings", .repo },
+        .{ "code_blocks", .repo },
+        .{ "links", .repo },
+        .{ "pairs", .repo },
+        .{ "callers", .repo },
+        .{ "ast", .ast },
+        .{ "json", .file },
+        .{ "jsonl", .file },
+        .{ "sections", .file },
+        .{ "zon", .file },
+        .{ "toml", .file },
+        .{ "csv", .file },
+        .{ "env", .file },
+        .{ "git_churn", .git_window },
+        .{ "git_coupled", .git_window },
+        .{ "blame", .git_path },
+        .{ "symbol_history", .git_path },
+        .{ "commits", .git_plain },
+        .{ "diff", .git_plain },
+        .{ "hunks", .git_plain },
+        .{ "status", .git_plain },
+        .{ "branches", .git_plain },
+        .{ "logs", .obs_logs },
+    });
+    const group = MAP.get(entity) orelse .plain;
+    return switch (group) {
+        .repo => arena.print("query{{from=\"{s}\", path=\"src\", limit=20}}", .{entity}),
+        .ast => "query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
+            "match=\"(function_declaration name: (identifier) @name)\"}",
+        .file => arena.print("query{{from=\"{s}\", path=\"config\", limit=20}}", .{entity}),
+        .git_window => arena.print("query{{from=\"{s}\", window=50, limit=10}}", .{entity}),
+        .git_path => arena.print("query{{from=\"{s}\", path=\"src/main.zig\"}}", .{entity}),
+        .git_plain => arena.print("query{{from=\"{s}\", limit=20}}", .{entity}),
+        .obs_logs => "query{from=\"logs\", path=\"run.log\", tail=100}",
+        .plain => arena.print("query{{from=\"{s}\", limit=20}}", .{entity}),
+    };
+}
+
+fn query_example_for_op(op: QueryOp) []const u8 {
+    return switch (op) {
+        .in => "query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, limit=10}",
+        .not_in => "query{from=\"runs\", where={state={not_in={\"done\"}}}, limit=10}",
+        .ne => "query{from=\"runs\", where={state={ne=\"done\"}}, limit=10}",
+        .ge => "query{from=\"files\", path=\"src\", where={lines={ge=100}}, limit=20}",
+        .le => "query{from=\"files\", path=\"src\", where={lines={le=200}}, limit=20}",
+        .gt => "query{from=\"files\", path=\"src\", where={lines={gt=50}}, limit=20}",
+        .lt => "query{from=\"files\", path=\"src\", where={lines={lt=50}}, limit=20}",
+        .like => "query{from=\"files\", path=\"src\", where={path={like=\"%.zig\"}}, limit=20}",
+        .contains => "query{from=\"refs\", path=\"src\", " ++
+            "where={text={contains=\"send\"}}, limit=20}",
+        .icontains => "query{from=\"refs\", path=\"src\", " ++
+            "where={text={icontains=\"error\"}}, limit=20}",
+        .prefix => "query{from=\"symbols\", path=\"src\", " ++
+            "where={name={prefix=\"parse_\"}}, limit=20}",
+        .suffix => "query{from=\"files\", path=\"src\", " ++
+            "where={path={suffix=\"_test.zig\"}}, limit=20}",
+        .between => "query{from=\"files\", path=\"src\", " ++
+            "where={lines={between={10,100}}}, limit=20}",
+        .null => "query{from=\"runs\", where={error={[\"null\"]=false}}, limit=10}",
+        .eq, .any, .not => "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
+    };
+}
+
+fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Error!?[]const u8 {
+    const is_query_ctx = has(msg, "query:") or has(msg, "file_query:") or
+        has(msg, "git_query:") or has(msg, "obs_query:") or
+        has(msg, "unknown query field") or has(msg, "unknown entity") or
+        has(msg, "unknown node kind") or has(msg, "invalid AST query") or
+        has(code, "query{") or has(code, "query(");
+    if (!is_query_ctx) return null;
+
+    // 1. Expired / unknown qid handle.
+    if (has(msg, "unknown query handle") or has(msg, "unknown qid") or
+        has(msg, "unknown source handle") or has(msg, "stored qid spec") or
+        has(msg, "stored query handle") or has(msg, "continue takes a qid") or
+        has(msg, "\"continue\" must be a qid") or has(msg, "continue requires an active"))
+    {
+        const handle = token_after_any(msg, &.{
+            "unknown query handle ",
+            "unknown qid ",
+            "unknown source handle ",
+        });
+        if (handle) |id| {
+            return try arena.print(
+                "Error: query handle '{s}' is unknown or expired (qid handles are " ++
+                    "session-local and bounded).\n" ++
+                    "Next step: local r = query{{from=\"files\", path=\".\"}}; " ++
+                    "query{{continue=r.qid}} -- or query{{from=r.qid, to=\"callers\"}}",
+                .{id},
+            );
+        }
+        return "Error: query handle (qid) is unknown or expired (qid handles are " ++
+            "session-local and bounded).\n" ++
+            "Next step: local r = query{from=\"files\", path=\".\"}; " ++
+            "query{continue=r.qid} -- or query{from=r.qid, to=\"callers\"}";
+    }
+
+    // 2. Mixed SQL/repo batch or virtual table batch.
+    if (has(msg, "mixed SQL and repo items in queries batch")) {
+        return "Error: cannot mix SQL/Ymir and repo/AST items in one queries={} batch.\n" ++
+            "Next step: local a = query{from=\"runs\", limit=10}; " ++
+            "local b = query{from=\"symbols\", path=\"src\"} -- run separate query{} calls";
+    }
+    if (has(msg, "virtual tables (file/graph/git/obs) do not support")) {
+        return "Error: virtual tables do not support queries={} batching.\n" ++
+            "Next step: local d = query{from=\"diff\", base=\"main\"}; " ++
+            "query{from=d.qid, to=\"callers\"}";
+    }
+
+    // 3. Unknown top-level field (including table=/filter=/fields=/sort=/order=).
+    if (has(msg, "query: unknown field") or has(msg, "unknown query field")) {
+        const bad = token_after_any(msg, &.{
+            "query: unknown field ",
+            "unknown query field ",
+        });
+        if (bad) |name| {
+            if (std.meta.stringToEnum(QueryFieldMistake, name)) |mistake| {
+                const canon = mistake.canonical();
+                return try arena.print(
+                    "Error: unknown query field '{s}' (use '{s}').\n" ++
+                        "Next step: {s} -- see contract(\"query\")",
+                    .{ name, @tagName(canon), query_example_for_field(canon) },
+                );
+            }
+            if (closest_name(name, &QUERY_FIELD_NAMES)) |near| {
+                const canon = std.meta.stringToEnum(QueryField, near) orelse .from;
+                return try arena.print(
+                    "Error: unknown query field '{s}' (closest: '{s}').\n" ++
+                        "Next step: {s} -- see contract(\"query\")",
+                    .{ name, near, query_example_for_field(canon) },
+                );
+            }
+            return try arena.print(
+                "Error: unknown query field '{s}'.\n" ++
+                    "Next step: query{{from=\"symbols\", path=\"src\", where={{name=\"main\"}}, " ++
+                    "select={{\"path\",\"name\",\"line\"}}, order=\"line\", limit=20}} -- " ++
+                    "see contract(\"query\")",
+                .{name},
+            );
+        }
+        return "Error: unknown query field.\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", where={name=\"main\"}, " ++
+            "select={\"path\",\"name\",\"line\"}, order=\"line\", limit=20} -- " ++
+            "see contract(\"query\")";
+    }
+
+    // 4. Invalid order field or syntax.
+    if (has(msg, "invalid order") or has(msg, "order must be") or has(msg, "unknown order")) {
+        return "Error: invalid order field or syntax in query{}.\n" ++
+            "Next step: query{from=\"runs\", order=\"-created\", limit=10} -- " ++
+            "use \"field\", \"-field\", or \"field desc\"; see contract(\"query\")";
+    }
+
+    // 5. Unknown column or all selected fields unknown.
+    if (has(msg, "query: unknown column") or has(msg, "all selected fields are unknown")) {
+        const bad = token_after_any(msg, &.{"query: unknown column "});
+        const tbl = token_after_any(msg, &.{ " on ", "unknown on " }) orelse "runs";
+        if (bad) |col| {
+            return try arena.print(
+                "Error: unknown column '{s}' on '{s}'.\n" ++
+                    "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
+                    "columns, or call contract(\"query\")",
+                .{ col, tbl, tbl },
+            );
+        }
+        return try arena.print(
+            "Error: selected columns are unknown on '{s}'.\n" ++
+                "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
+                "columns, or call contract(\"query\")",
+            .{ tbl, tbl },
+        );
+    }
+
+    // 6. Unknown entity or table.
+    if (has(msg, "unknown entity") or has(msg, "unknown table")) {
+        const bad = token_after_any(msg, &.{
+            "unknown entity or handle ",
+            "unknown entity ",
+            "unknown table ",
+        });
+        if (bad) |name| {
+            const suggestion: ?[]const u8 = if (std.meta.stringToEnum(QueryEntityMistake, name)) |m|
+                m.canonical()
+            else
+                closest_name(name, &QUERY_ENTITY_NAMES);
+            if (suggestion) |sugg| {
+                return try arena.print(
+                    "Error: unknown query entity '{s}' (closest: '{s}').\n" ++
+                        "Next step: {s} -- see contract(\"query\")",
+                    .{ name, sugg, try query_example_for_entity(arena, sugg) },
+                );
+            }
+            return try arena.print(
+                "Error: unknown query entity '{s}'.\n" ++
+                    "Next step: query{{from=\"symbols\", path=\"src\", limit=20}} -- valid: " ++
+                    "files/symbols/refs/calls/ast, json/zon/toml/sections, callers/imports, " ++
+                    "commits/diff/blame/git_churn, logs/procs/diagnostics, runs/plans/steps; " ++
+                    "see contract(\"query\")",
+                .{name},
+            );
+        }
+        return "Error: unknown query entity.\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")";
+    }
+
+    // 7. Unknown/invalid operator, aggregation, or format.
+    if (has(msg, "unknown operator") or has(msg, "unknown_operator") or
+        has(msg, "invalid operator") or has(msg, "unsupported operator"))
+    {
+        const bad = token_after_any(msg, &.{
+            "unknown operator ",
+            "invalid operator ",
+            "unsupported operator ",
+        });
+        if (bad) |op| {
+            const matched: ?QueryOp = if (std.meta.stringToEnum(QueryOpMistake, op)) |m|
+                m.canonical()
+            else if (closest_name(op, &QUERY_OP_NAMES)) |near|
+                std.meta.stringToEnum(QueryOp, near)
+            else
+                null;
+            if (matched) |canon| {
+                return try arena.print(
+                    "Error: unknown query operator '{s}' (closest: '{s}').\n" ++
+                        "Next step: {s} -- see contract(\"query\")",
+                    .{ op, @tagName(canon), query_example_for_op(canon) },
+                );
+            }
+            return try arena.print(
+                "Error: unknown query operator '{s}' (valid: eq, ne, gt, lt, ge, le, like, " ++
+                    "in, not_in, null, contains, icontains, prefix, suffix, between, any, " ++
+                    "not).\n" ++
+                    "Next step: query{{from=\"runs\", where={{state={{[\"in\"]={{\"running\"," ++
+                    "\"failed\"}}}}}}, limit=10}}",
+                .{op},
+            );
+        }
+        return "Error: unknown query operator (valid: eq, ne, gt, lt, ge, le, like, in, " ++
+            "not_in, null, contains, icontains, prefix, suffix, between, any, not).\n" ++
+            "Next step: query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, " ++
+            "limit=10}";
+    }
+    if (has(msg, "unknown agg") or has(msg, "invalid \"agg\"") or has(msg, "invalid agg")) {
+        return "Error: invalid query aggregation (valid: count, sum, avg, min, max).\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", group=\"kind\", agg={n=\"count\"}}";
+    }
+    if (has(msg, "unknown format")) {
+        return "Error: unknown query format (valid: table, rows, map, values, grouped, " ++
+            "summary).\nNext step: query{from=\"files\", path=\"src\", format=\"table\", " ++
+            "limit=20}";
+    }
+
+    // 8. Missing `from`, invalid AST query, or parse/schema errors.
+    if (has(msg, "query: from is required") or has(msg, "missing \"from\"")) {
+        return "Error: query{} requires from=\"...\" (or continue=r.qid / recall=r.qid / " ++
+            "queries={...}).\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")";
+    }
+    if (has(msg, "unknown node kind") or has(msg, "invalid AST query")) {
+        return "Error: invalid AST query or unknown tree-sitter node kind.\n" ++
+            "Next step: query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
+            "match=\"(function_declaration name: (identifier) @name)\"} -- or use " ++
+            "from=\"symbols\"; see contract(\"query\")";
+    }
+    if (has(msg, "query:") or has(msg, "file_query:") or has(msg, "git_query:") or
+        has(msg, "obs_query:"))
+    {
+        const line_end = std.mem.findScalar(u8, msg, '\n') orelse msg.len;
+        const first = std.mem.trim(u8, msg[0..line_end], " \t\r");
+        const clean = if (std.mem.startsWith(u8, first, "Error: "))
+            first["Error: ".len..]
+        else
+            first;
+        return try arena.print(
+            "Error: {s}\nNext step: query{{from=\"files\", path=\"src\", limit=20}} -- " ++
+                "see contract(\"query\")",
+            .{clean},
+        );
+    }
+    return null;
+}
+
 test "codemode hint: unified query recovery hints" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    // Expired / unknown qid
     const qid_hint = try hint_for(
         arena,
         "query{continue='q9-zz'}",
         "query: unknown query handle 'q9-zz' (not found in SQL or repo query session)",
         &.{},
     );
+    try testing.expect(std.mem.startsWith(u8, qid_hint, "Error: "));
+    try testing.expect(std.mem.find(u8, qid_hint, "q9-zz") != null);
+    try testing.expect(std.mem.find(u8, qid_hint, "Next step: ") != null);
     try testing.expect(std.mem.find(u8, qid_hint, "continue=r.qid") != null);
 
+    // Mixed SQL/repo batch
     const mixed_hint = try hint_for(
         arena,
         "query{queries={}}",
         "query: mixed SQL and repo items in queries batch are not supported",
         &.{},
     );
+    try testing.expect(std.mem.startsWith(u8, mixed_hint, "Error: "));
+    try testing.expect(std.mem.find(u8, mixed_hint, "Next step: ") != null);
     try testing.expect(std.mem.find(u8, mixed_hint, "separate query{}") != null);
+
+    // Wrong entity: fuzzy match + semantic mistake + unknown fallback
+    const fuzzy_entity = try hint_for(
+        arena,
+        "query{from='symbolz'}",
+        "query: unknown entity 'symbolz'",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, fuzzy_entity, "Error: "));
+    try testing.expect(std.mem.find(u8, fuzzy_entity, "closest: 'symbols'") != null);
+    try testing.expect(std.mem.find(u8, fuzzy_entity, "Next step: query{from=\"symbols\"") != null);
+
+    const semantic_entity = try hint_for(
+        arena,
+        "query{from='functions'}",
+        "Error: query: unknown table 'functions'.",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, semantic_entity, "closest: 'symbols'") != null);
+    try testing.expect(
+        std.mem.find(u8, semantic_entity, "Next step: query{from=\"symbols\"") != null,
+    );
 
     const entity_hint = try hint_for(
         arena,
@@ -1670,5 +2283,85 @@ test "codemode hint: unified query recovery hints" {
         "query: unknown entity 'bogus'",
         &.{},
     );
+    try testing.expect(std.mem.startsWith(u8, entity_hint, "Error: "));
+    try testing.expect(std.mem.find(u8, entity_hint, "Next step: query{from=") != null);
     try testing.expect(std.mem.find(u8, entity_hint, "contract(\"query\")") != null);
+
+    // Unknown fields: table=, filter=, fields=, sort=, order_by=, and typo whre=
+    const field_cases = [_]struct { bad: []const u8, want_sugg: []const u8, want_next: []const u8 }{
+        .{ .bad = "table", .want_sugg = "use 'from'", .want_next = "from=\"symbols\"" },
+        .{ .bad = "filter", .want_sugg = "use 'where'", .want_next = "where={state=" },
+        .{ .bad = "fields", .want_sugg = "use 'select'", .want_next = "select={" },
+        .{ .bad = "sort", .want_sugg = "use 'order'", .want_next = "order=\"-created\"" },
+        .{ .bad = "order_by", .want_sugg = "use 'order'", .want_next = "order=\"-created\"" },
+        .{ .bad = "whre", .want_sugg = "closest: 'where'", .want_next = "where={state=" },
+    };
+    for (field_cases) |case| {
+        const msg = try arena.print("query: unknown field {s}; fields: from, where", .{case.bad});
+        const got = try hint_for(arena, "query{}", msg, &.{});
+        try testing.expect(std.mem.startsWith(u8, got, "Error: "));
+        try testing.expect(std.mem.find(u8, got, case.want_sugg) != null);
+        try testing.expect(std.mem.find(u8, got, "Next step: query{") != null);
+        try testing.expect(std.mem.find(u8, got, case.want_next) != null);
+    }
+
+    // Invalid order syntax
+    const order_hint = try hint_for(
+        arena,
+        "query{from='runs', order='created descending'}",
+        "query: invalid order 'created descending'",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, order_hint, "Error: "));
+    try testing.expect(
+        std.mem.find(u8, order_hint, "Next step: query{from=\"runs\", order=\"-created\"") != null,
+    );
+
+    // Bad operator: semantic mistake + fuzzy typo + generic
+    const op_neq = try hint_for(
+        arena,
+        "query{from='runs', where={state={neq='done'}}}",
+        "query: unknown operator 'neq' in where",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, op_neq, "Error: "));
+    try testing.expect(std.mem.find(u8, op_neq, "closest: 'ne'") != null);
+    try testing.expect(std.mem.find(u8, op_neq, "Next step: query{") != null);
+
+    const op_fuzzy = try hint_for(
+        arena,
+        "query{from='refs', path='src', where={text={contans='send'}}}",
+        "query: unknown operator 'contans'",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, op_fuzzy, "closest: 'contains'") != null);
+    try testing.expect(std.mem.find(u8, op_fuzzy, "contains=\"send\"") != null);
+
+    // Missing from & invalid AST & generic parse error
+    const missing_from = try hint_for(
+        arena,
+        "query{limit=5}",
+        "query: from is required (entity/table/qid, or continue=/recall=/queries=)",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, missing_from, "Error: "));
+    try testing.expect(std.mem.find(u8, missing_from, "Next step: query{from=\"symbols\"") != null);
+
+    const bad_ast = try hint_for(
+        arena,
+        "query{from='ast', lang='zig', match='(nope)'}",
+        "invalid AST query: unknown node kind 'nope'",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, bad_ast, "Error: "));
+    try testing.expect(std.mem.find(u8, bad_ast, "Next step: query{from=\"ast\"") != null);
+
+    const parse_err = try hint_for(
+        arena,
+        "query{from='runs', limit=99999}",
+        "query: limit must be 1..200",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, parse_err, "Error: query: limit must be 1..200"));
+    try testing.expect(std.mem.find(u8, parse_err, "Next step: query{from=") != null);
 }
