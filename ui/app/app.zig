@@ -2487,6 +2487,9 @@ pub const App = struct {
         app.take_diff(&.{});
         app.diff.truncated = false;
         app.restore_choices(shown.text());
+        // Switching between Main and a subagent tab stays within the same session; do not trigger
+        // a cross-session unseen divider reveal on return.
+        app.timeline_of(shown.text()).loaded_seen_checked = true;
         app.restore_surface(shown.text());
         const no_file: FileKeep = .{};
         app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|

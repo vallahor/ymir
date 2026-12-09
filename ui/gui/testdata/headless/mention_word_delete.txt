@@ -44,7 +44,7 @@ key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @missing/:ask_refs_parse:OtherName"
 key right
-key alt+backspace
+key ctrl+backspace
 key cmd+a
 key cmd+c
 expect-clip "=Preserved prompt @missing/:ask_refs_parse:Other"

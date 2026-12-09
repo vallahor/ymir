@@ -5,11 +5,11 @@ size 1400 900
 wait "Send a prompt to start"
 # 1 typing over a selection
 type "alpha beta"
-key shift+alt+left
+key shift+cmd+left
 type "GAMMA"
 wait "alpha GAMMA"
 # 2 backspace deletes the selection
-key shift+alt+left
+key shift+cmd+left
 key backspace
 wait-gone "GAMMA"
 expect "alpha"

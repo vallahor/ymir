@@ -5308,7 +5308,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             target_row = anc.row;
         } else if (view.rail_go) |r_row| {
             target_row = @min(r_row, rows_now - 1);
-        } else if (view.unseen_reveal and !view.follow_requested and !view.restore_top and
+        } else if (view.unseen_reveal and !view.restore_top and
             view.unseen_at != null and view.unseen_at.? > 0)
         {
             target_row = @min(@as(u32, @intCast(view.unseen_at.? - 1)), rows_now - 1);
@@ -5443,7 +5443,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else null;
     const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
         if (!vbar_changed) view.unseen_reveal = false;
-        if (view.follow_requested or view.restore_top) break :blk null;
+        if (view.restore_top) break :blk null;
         if (view.unseen_at) |unseen_idx| {
             const u_row = unseen_idx - 1;
             if (u_row < view.line_starts.items.len) {
