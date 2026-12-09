@@ -212,6 +212,8 @@ pub const TokSpan = struct {
     snapshot: []const u8 = "",
     source_lo: usize = 0,
     source_hi: usize = 0,
+    forge_kind: ?mention.ForgeItemKind = null,
+    forge_number: u32 = 0,
 };
 
 pub const UserTokens = struct {
@@ -392,6 +394,142 @@ pub fn bubble_mention_tokens(
         .text = try buf.toOwnedSlice(gpa),
         .spans = try out.toOwnedSlice(gpa),
     };
+}
+
+/// Replaces linked `#<number>` issue/PR references in `source` with non-breaking chip pills
+/// and records each chip's source range, tooltip, kind, and number.
+pub fn bubble_forge_tokens(
+    gpa: Allocator,
+    source: []const u8,
+    existing_spans: []const TokSpan,
+    refs: []const mention.ForgeSearchItem,
+) Allocator.Error!UserTokens {
+    if (refs.len == 0 or std.mem.findScalar(u8, source, '#') == null) {
+        return dup_unchanged(gpa, source, existing_spans);
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    var out: std.ArrayList(TokSpan) = .empty;
+    errdefer {
+        for (out.items) |sp| if (sp.tip.len > 0) gpa.free(sp.tip);
+        out.deinit(gpa);
+    }
+
+    var at: usize = 0;
+    var from: u32 = 0;
+    var si: usize = 0;
+
+    while (mention.next_forge_ref(source, from)) |found| {
+        from = found.end;
+        const item = find_forge_item(refs, found.number) orelse continue;
+
+        var overlap = false;
+        for (existing_spans) |sp| {
+            if (found.start < sp.hi and found.end > sp.lo) {
+                overlap = true;
+                break;
+            }
+        }
+        if (overlap) continue;
+
+        try buf.appendSlice(gpa, source[at..found.start]);
+        while (si < existing_spans.len and existing_spans[si].hi <= found.start) : (si += 1) {
+            var sp = existing_spans[si];
+            const shift: isize = @as(isize, @intCast(buf.items.len)) -
+                @as(isize, @intCast(found.start));
+            sp.lo = @intCast(@as(isize, @intCast(sp.lo)) + shift);
+            sp.hi = @intCast(@as(isize, @intCast(sp.hi)) + shift);
+            sp.tip = if (sp.tip.len > 0) try gpa.dupe(u8, sp.tip) else &.{};
+            try out.append(gpa, sp);
+        }
+
+        var name_buf: [MENTION_CHIP_NAME_MAX + 4]u8 = undefined;
+        const short_title = bound_chip_title(&name_buf, item.title);
+        var pill_raw: [MENTION_CHIP_NAME_MAX + 48]u8 = undefined;
+        const pill = if (short_title.len > 0)
+            std.mem.print(&pill_raw, "{s} #{d} · {s}", .{
+                item.kind.label(),
+                item.number,
+                short_title,
+            }) catch source[found.start..found.end]
+        else
+            std.mem.print(&pill_raw, "{s} #{d}", .{
+                item.kind.label(),
+                item.number,
+            }) catch source[found.start..found.end];
+
+        const lo = buf.items.len;
+        try buf.appendSlice(gpa, mention.TOK_PAD);
+        try append_nbsp(gpa, &buf, pill);
+        try buf.appendSlice(gpa, mention.TOK_END);
+
+        try out.ensureUnusedCapacity(gpa, 1);
+        const tip = if (item.author.len > 0)
+            try std.fmt.allocPrint(gpa, "{s} #{d} · {s} · @{s}\n{s}", .{
+                item.kind.label(),
+                item.number,
+                item.state.label(),
+                item.author,
+                item.title,
+            })
+        else
+            try std.fmt.allocPrint(gpa, "{s} #{d} · {s}\n{s}", .{
+                item.kind.label(),
+                item.number,
+                item.state.label(),
+                item.title,
+            });
+
+        out.appendAssumeCapacity(.{
+            .lo = lo,
+            .hi = buf.items.len,
+            .mention_text = source[found.start..found.end],
+            .tip = tip,
+            .source_lo = found.start,
+            .source_hi = found.end,
+            .forge_kind = item.kind,
+            .forge_number = item.number,
+        });
+        at = found.end;
+    }
+
+    if (at == 0) {
+        buf.deinit(gpa);
+        out.deinit(gpa);
+        return dup_unchanged(gpa, source, existing_spans);
+    }
+
+    try buf.appendSlice(gpa, source[at..]);
+    while (si < existing_spans.len) : (si += 1) {
+        var sp = existing_spans[si];
+        const shift: isize = @as(isize, @intCast(buf.items.len)) -
+            @as(isize, @intCast(source.len));
+        sp.lo = @intCast(@as(isize, @intCast(sp.lo)) + shift);
+        sp.hi = @intCast(@as(isize, @intCast(sp.hi)) + shift);
+        sp.tip = if (sp.tip.len > 0) try gpa.dupe(u8, sp.tip) else &.{};
+        try out.append(gpa, sp);
+    }
+    return .{
+        .text = try buf.toOwnedSlice(gpa),
+        .spans = try out.toOwnedSlice(gpa),
+    };
+}
+
+fn find_forge_item(refs: []const mention.ForgeSearchItem, number: u32) ?mention.ForgeSearchItem {
+    for (refs) |item| {
+        if (item.number == number) return item;
+    }
+    return null;
+}
+
+fn bound_chip_title(buf: *[MENTION_CHIP_NAME_MAX + 4]u8, title: []const u8) []const u8 {
+    if (title.len <= MENTION_CHIP_NAME_MAX) return title;
+    const ellipsis = "…";
+    var cut = MENTION_CHIP_NAME_MAX;
+    while (cut > 0 and (title[cut] & 0xc0) == 0x80) cut -= 1;
+    @memcpy(buf[0..cut], title[0..cut]);
+    @memcpy(buf[cut..][0..ellipsis.len], ellipsis);
+    return buf[0 .. cut + ellipsis.len];
 }
 
 /// Extracts a bounded diagnostic message from a mention failure JSON record.
@@ -630,6 +768,47 @@ test "mention chips: mention_chip_path resolves home, absolute, parent and relat
 }
 
 // reference: src/gui/app_mention_chips.odin:142
+test "mention chips: bubble_forge_tokens chips linked #refs and skips negatives" {
+    const gpa = testing.allocator;
+    const refs = [_]mention.ForgeSearchItem{
+        .{
+            .kind = .pr,
+            .number = 42,
+            .title = "Fix scroll bar thumb alignment",
+            .state = .open,
+            .author = "alice",
+        },
+        .{
+            .kind = .issue,
+            .number = 7,
+            .title = "Crash on startup",
+            .state = .open,
+            .author = "bob",
+        },
+    };
+    const prompt = "compare #42 and #7 (ignore foo#42, notes.md#42, `#42`, ### 42)";
+    var res = try bubble_forge_tokens(gpa, prompt, &.{}, &refs);
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), res.spans.len);
+    try testing.expectEqual(mention.ForgeItemKind.pr, res.spans[0].forge_kind.?);
+    try testing.expectEqual(@as(u32, 42), res.spans[0].forge_number);
+    try testing.expectEqualStrings("#42", res.spans[0].mention_text);
+    try testing.expect(std.mem.find(u8, res.spans[0].tip, "PR #42 · Open · @alice") != null);
+
+    var label_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "PR #42 · Fix scroll bar thumb alignment",
+        chip_label(res.text, res.spans[0], &label_buf),
+    );
+    try testing.expectEqual(mention.ForgeItemKind.issue, res.spans[1].forge_kind.?);
+    try testing.expectEqual(@as(u32, 7), res.spans[1].forge_number);
+    try testing.expect(std.mem.find(u8, res.text, "foo#42") != null);
+    try testing.expect(std.mem.find(u8, res.text, "notes.md#42") != null);
+    try testing.expect(std.mem.find(u8, res.text, "`#42`") != null);
+    try testing.expect(std.mem.find(u8, res.text, "### 42") != null);
+}
+
 test "mention chips: draw_chip renders tooltip and activates on click" {
     const gpa = testing.allocator;
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 400, .height = 100 }, 1));

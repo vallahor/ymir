@@ -2,6 +2,7 @@
 const PullRequests = @This();
 const std = @import("std");
 const gh = @import("github.zig");
+const issue_pr_search = @import("issue_pr_search.zig");
 const CACHE_MAX = 32;
 pub const TTL_MS = 3 * 60 * 1000;
 const TABS_MAX = 8;
@@ -177,4 +178,162 @@ pub fn browse(state: *PullRequests, repo: gh.Repo, number: u32) void {
         repo.owner, repo.name, number,
     }, 0) catch return;
     state.url_len = @intCast(path.len);
+}
+
+fn kind_from_url(url: []const u8) issue_pr_search.ForgeItemKind {
+    if (std.mem.find(u8, url, "/issues/") != null) return .issue;
+    return .pr;
+}
+
+pub fn row_to_search_item(row: gh.Row) issue_pr_search.ForgeSearchItem {
+    const item_state: issue_pr_search.ForgeItemState = switch (row.state) {
+        .open => if (row.isDraft) .draft else .open,
+        .merged => .merged,
+        .closed => .closed,
+    };
+    return .{
+        .kind = kind_from_url(row.url),
+        .number = row.number,
+        .title = row.title,
+        .body = "",
+        .state = item_state,
+        .author = if (row.author) |author| author.login else "",
+        .updated_at = row.updatedAt,
+    };
+}
+
+pub fn detail_to_search_item(detail: gh.Detail) issue_pr_search.ForgeSearchItem {
+    const pull = detail.pull;
+    const item_state: issue_pr_search.ForgeItemState = if (pull.merged_at != null)
+        .merged
+    else switch (pull.state) {
+        .open => if (pull.draft) .draft else .open,
+        .merged => .merged,
+        .closed => .closed,
+    };
+    return .{
+        .kind = kind_from_url(pull.html_url),
+        .number = pull.number,
+        .title = pull.title,
+        .body = pull.body orelse "",
+        .state = item_state,
+        .author = if (pull.user) |user| user.login else "",
+        .updated_at = "",
+    };
+}
+
+/// Populates `catalog` from all cached list and detail answers in `state`.
+/// Preserves existing non-empty fields when list rows and fetched details share an item.
+pub fn collect_search_items(
+    state: *const PullRequests,
+    gpa: std.mem.Allocator,
+    catalog: *issue_pr_search.ForgeCatalog,
+) std.mem.Allocator.Error!void {
+    for (state.cache[0..state.cache_len]) |*entry| {
+        const payload = entry.answer.payload orelse continue;
+        switch (payload) {
+            .failed => {},
+            .rows => |list| {
+                for (0..list.len) |i| {
+                    try catalog.upsert(gpa, row_to_search_item(list.get(i)));
+                }
+            },
+            .detail => |detail| {
+                try catalog.upsert(gpa, detail_to_search_item(detail));
+            },
+        }
+    }
+}
+
+test "PullRequests: collect_search_items populates catalog from cached rows and details" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var prs: PullRequests = .{ .project = true, .source = .keychain };
+    defer prs.deinit();
+
+    // Inject a cached list response containing both PRs and an issue.
+    var list_arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer list_arena.deinit();
+    var rows: gh.List = .empty;
+    try rows.append(list_arena.allocator(), .{
+        .number = 42,
+        .title = "Fix scroll bar thumb",
+        .state = .open,
+        .url = "https://github.com/acme/ship/pull/42",
+        .updatedAt = "2026-12-09T10:00:00Z",
+        .author = .{ .login = "alice" },
+    });
+    try rows.append(list_arena.allocator(), .{
+        .number = 99,
+        .title = "Track auth token expiry",
+        .state = .open,
+        .url = "https://github.com/acme/ship/issues/99",
+        .updatedAt = "2026-12-09T12:00:00Z",
+        .author = .{ .login = "bob" },
+    });
+    try rows.append(list_arena.allocator(), .{
+        .number = 15,
+        .title = "WIP draft refactor",
+        .state = .open,
+        .isDraft = true,
+        .url = "https://github.com/acme/ship/pull/15",
+        .updatedAt = "2026-12-09T13:00:00Z",
+    });
+
+    prs.ask(.{ .list = .{} }, 100, true);
+    var work: gh.Work = undefined;
+    try testing.expect(prs.take(&work));
+    prs.receive(.{ .arena = list_arena, .source = .keychain, .payload = .{ .rows = rows } }, 100);
+
+    // Inject a cached detail response for PR #42 with body text.
+    const detail_arena = std.heap.ArenaAllocator.init(gpa);
+    prs.ask(.{ .detail = @fromBackingInt(@as(u32, 42)) }, 200, true);
+    try testing.expect(prs.take(&work));
+    prs.receive(.{
+        .arena = detail_arena,
+        .source = .keychain,
+        .payload = .{ .detail = .{
+            .repo = .{ .owner = "acme", .name = "ship" },
+            .pull = .{
+                .number = 42,
+                .title = "Fix scroll bar thumb",
+                .body = "Updates vbar_id calculation when scrolling long documents.",
+                .state = .open,
+                .user = .{ .login = "alice" },
+                .html_url = "https://github.com/acme/ship/pull/42",
+            },
+        } },
+    }, 200);
+
+    var catalog: issue_pr_search.ForgeCatalog = .{};
+    defer catalog.deinit(gpa);
+    try prs.collect_search_items(gpa, &catalog);
+
+    try testing.expectEqual(@as(usize, 3), catalog.count());
+    const pr42 = catalog.find_by_number(42).?;
+    try testing.expectEqual(issue_pr_search.ForgeItemKind.pr, pr42.kind);
+    try testing.expectEqual(issue_pr_search.ForgeItemState.open, pr42.state);
+    try testing.expectEqualStrings("2026-12-09T10:00:00Z", pr42.updated_at);
+    try testing.expect(std.mem.find(u8, pr42.body, "vbar_id") != null);
+
+    const issue99 = catalog.find_by_number(99).?;
+    try testing.expectEqual(issue_pr_search.ForgeItemKind.issue, issue99.kind);
+
+    const draft15 = catalog.find_by_number(15).?;
+    try testing.expectEqual(issue_pr_search.ForgeItemState.draft, draft15.state);
+
+    // Body search finds PR #42 via detail body;
+    // empty search orders newest open first (#99, #42, #15).
+
+    var hits: [issue_pr_search.RESULTS_MAX]issue_pr_search.SearchHit = undefined;
+    const body_hits = catalog.search("vbar_id", &hits);
+    try testing.expectEqual(@as(usize, 1), body_hits.len);
+    try testing.expectEqual(@as(u32, 42), catalog.get(body_hits[0].index).number);
+
+    const recent = catalog.search("", &hits);
+    try testing.expectEqual(@as(usize, 3), recent.len);
+    try testing.expectEqual(@as(u32, 99), catalog.get(recent[0].index).number);
+    try testing.expectEqual(@as(u32, 42), catalog.get(recent[1].index).number);
+    try testing.expectEqual(@as(u32, 15), catalog.get(recent[2].index).number);
 }

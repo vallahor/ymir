@@ -25,6 +25,14 @@ const palette_file = @import("palette.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const state = @import("state.zig");
 const wire = @import("ymir_client").wire;
+const PullRequests = @import("PullRequests.zig");
+pub const issue_pr_search = @import("issue_pr_search.zig");
+pub const ForgeItemKind = issue_pr_search.ForgeItemKind;
+pub const ForgeItemState = issue_pr_search.ForgeItemState;
+pub const ForgeSearchItem = issue_pr_search.ForgeSearchItem;
+pub const ForgeCatalog = issue_pr_search.ForgeCatalog;
+pub const ForgeSearchHit = issue_pr_search.SearchHit;
+pub const ForgeMatchField = issue_pr_search.MatchField;
 
 const elements = ymui.elements;
 const div = elements.div;
@@ -502,6 +510,174 @@ pub fn subagent_edit(text: []const u8, active: Active, subagent_id: []const u8) 
     return edit;
 }
 
+/// A `#` issue or pull-request trigger span in prompt text.
+pub const ForgeTrigger = struct {
+    start: u32,
+    end: u32,
+    query_start: u32,
+    query_end: u32,
+    quoted: bool = false,
+
+    pub fn query(trigger: ForgeTrigger, text: []const u8) []const u8 {
+        return text[trigger.query_start..trigger.query_end];
+    }
+};
+
+/// The `#` issue/PR trigger that holds the caret.
+pub const ForgeActive = struct {
+    trigger: ForgeTrigger,
+    caret: u32,
+
+    pub fn query(active: ForgeActive, text: []const u8) []const u8 {
+        return text[active.trigger.query_start..active.caret];
+    }
+};
+
+/// A concrete `#<number>` issue or pull-request reference found in prompt or message text.
+pub const ForgeRefSpan = struct {
+    start: u32,
+    end: u32,
+    number: u32,
+};
+
+fn is_forge_stop_punct(cp: u21) bool {
+    return switch (cp) {
+        ',', ';', ')', ']', '}', '"', '\'', '<', '>', '!', '?' => true,
+        else => false,
+    };
+}
+
+/// The first `#` trigger starting at or after `from`, outside inline code spans and fences.
+/// Requires column 0 or preceding whitespace, and rejects Markdown headings (`##`, `###`, `# `).
+pub fn next_forge(text: []const u8, from: u32) ?ForgeTrigger {
+    const len: u32 = @intCast(text.len);
+    var fence: u8 = 0;
+    var fence_width: u32 = 0;
+    var at: u32 = 0;
+    while (at < len) {
+        if (step_fence(text, at, &fence, &fence_width)) |end| {
+            at = end;
+            continue;
+        }
+        if (fence == 0 and text[at] == '#') {
+            const boundary = at == 0 or is_space(code_point_before(text, at));
+            if (boundary) {
+                const next_pos = at + 1;
+                if (next_pos < len and text[next_pos] == '#') {
+                    // Markdown heading (`##`, `###`, ...): skip the entire `#` run.
+                    at = next_pos;
+                    while (at < len and text[at] == '#') at += 1;
+                    continue;
+                }
+                if (next_pos < len and (text[next_pos] == ' ' or text[next_pos] == '\t')) {
+                    // Markdown H1 heading or `# + space`: never triggers.
+                    at = next_pos;
+                    continue;
+                }
+                const found = forge_at(text, at);
+                if (found.start >= from) return found;
+                assert(found.end > at);
+                at = found.end;
+                continue;
+            }
+        }
+        at = text_edit.next_boundary(text, at);
+    }
+    return null;
+}
+
+fn forge_at(text: []const u8, start: u32) ForgeTrigger {
+    assert(start < text.len and text[start] == '#');
+    const len: u32 = @intCast(text.len);
+    var at = start + 1;
+    if (at < len and text[at] == '"') {
+        at += 1;
+        const query_start = at;
+        while (at < len and text[at] != '"' and text[at] != '\n') at += 1;
+        const query_end = at;
+        const end = if (at < len and text[at] == '"') at + 1 else at;
+        return .{
+            .start = start,
+            .end = end,
+            .query_start = query_start,
+            .query_end = query_end,
+            .quoted = true,
+        };
+    }
+    const query_start = at;
+    while (at < len) {
+        const cp = text_edit.code_point_at(text, at);
+        if (is_space(cp) or cp == '`' or cp == '#' or is_forge_stop_punct(cp)) break;
+        at = text_edit.next_boundary(text, at);
+    }
+    var end = at;
+    // Exclude trailing sentence punctuation (`.` / `:`) when the token ends there.
+    while (end > query_start and (text[end - 1] == '.' or text[end - 1] == ':')) {
+        end -= 1;
+    }
+    return .{
+        .start = start,
+        .end = end,
+        .query_start = query_start,
+        .query_end = end,
+    };
+}
+
+/// The `#` trigger that holds the caret, or null.
+pub fn active_forge_at(text: []const u8, caret: u32) ?ForgeActive {
+    if (caret > text.len) return null;
+    if (caret < text.len and text[caret] & 0xc0 == 0x80) return null;
+    var from: u32 = 0;
+    for (0..text.len + 1) |_| {
+        const trigger = next_forge(text, from) orelse return null;
+        if (trigger.start >= caret) return null;
+        from = trigger.end;
+        if (caret > trigger.end) continue;
+        if (caret - trigger.start > SCAN_MAX) return null;
+        if (caret < trigger.query_start or caret > trigger.query_end) return null;
+        return .{ .trigger = trigger, .caret = caret };
+    }
+    return null;
+}
+
+/// The first `#<number>` issue or PR reference starting at or after `from`.
+pub fn next_forge_ref(text: []const u8, from: u32) ?ForgeRefSpan {
+    var cursor = from;
+    while (next_forge(text, cursor)) |trigger| {
+        cursor = trigger.end;
+        if (trigger.quoted) continue;
+        const q = trigger.query(text);
+        if (q.len == 0 or q.len > 10) continue;
+        var all_digits = true;
+        for (q) |byte| {
+            if (!std.ascii.isDigit(byte)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (!all_digits) continue;
+        const number = std.fmt.parseInt(u32, q, 10) catch continue;
+        if (number == 0) continue;
+        return .{ .start = trigger.start, .end = trigger.end, .number = number };
+    }
+    return null;
+}
+
+/// Replaces only the active `#query` token with `#<number>`, preserving text before and after.
+pub fn forge_edit(text: []const u8, active: ForgeActive, item: ForgeSearchItem) ?Edit {
+    if (item.number == 0) return null;
+    const trigger = active.trigger;
+    assert(trigger.end <= text.len);
+    var ref_buf: [20]u8 = undefined;
+    const ref_text = std.mem.print(&ref_buf, "#{d}", .{item.number}) catch return null;
+    var edit: Edit = .{ .count = 1 };
+    const replace = &edit.parts[0];
+    replace.* = .{ .start = trigger.start, .end = trigger.end };
+    replace.put(&.{ref_text});
+    edit.caret = trigger.start + replace.len;
+    return edit;
+}
+
 /// A selector row: `name` in place of the selector at the caret. With `bind`, or when the
 /// mention has no path, `path` also takes the mention's path.
 pub fn selector_edit(
@@ -604,15 +780,99 @@ pub fn kind_of(word: []const u8) ?Kind {
     return null;
 }
 
-pub const RowKind = enum(u8) { file, kind, symbol, subagent };
+pub const RowKind = enum(u8) { file, kind, symbol, subagent, forge };
 
-/// A row of the popup: a path, a kind, a declaration, or a subagent of the open session.
+/// A row of the popup: a path, a kind, a declaration, a subagent, or an issue/PR.
 pub const Row = struct {
     kind: RowKind,
     index: u16,
 };
 
-pub const ROWS_MAX = @max(PATHS_MAX + SUBAGENTS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
+pub const ROWS_MAX = @max(
+    PATHS_MAX + SUBAGENTS_MAX,
+    SYMBOLS_MAX,
+    std.enums.values(Kind).len,
+    issue_pr_search.RESULTS_MAX,
+);
+
+pub const FORGE_REFS_MAX: usize = 32;
+pub const FORGE_AUTHOR_BYTES_MAX: usize = 64;
+
+/// Owned display facts of one issue/PR reference selected from the `#` picker.
+pub const RecordedForgeRef = struct {
+    kind: ForgeItemKind = .pr,
+    number: u32 = 0,
+    state: ForgeItemState = .open,
+    title_bytes: [LABEL_BYTES_MAX]u8 = undefined,
+    title_len: u8 = 0,
+    author_bytes: [FORGE_AUTHOR_BYTES_MAX]u8 = undefined,
+    author_len: u8 = 0,
+
+    pub fn title(ref: *const RecordedForgeRef) []const u8 {
+        return ref.title_bytes[0..ref.title_len];
+    }
+
+    pub fn author(ref: *const RecordedForgeRef) []const u8 {
+        return ref.author_bytes[0..ref.author_len];
+    }
+
+    pub fn as_search_item(ref: *const RecordedForgeRef) ForgeSearchItem {
+        return .{
+            .kind = ref.kind,
+            .number = ref.number,
+            .title = ref.title(),
+            .body = "",
+            .state = ref.state,
+            .author = ref.author(),
+        };
+    }
+};
+
+/// Bounded list of issue/PR references chosen in the composer for chips and submission metadata.
+pub const ForgeRefList = struct {
+    entries: [FORGE_REFS_MAX]RecordedForgeRef = undefined,
+    count: u8 = 0,
+
+    pub fn clear(list: *ForgeRefList) void {
+        list.count = 0;
+    }
+
+    pub fn slice(list: *const ForgeRefList) []const RecordedForgeRef {
+        return list.entries[0..list.count];
+    }
+
+    pub fn find(list: *const ForgeRefList, number: u32) ?*const RecordedForgeRef {
+        for (list.entries[0..list.count]) |*entry| {
+            if (entry.number == number) return entry;
+        }
+        return null;
+    }
+
+    pub fn record(list: *ForgeRefList, item: ForgeSearchItem) void {
+        if (item.number == 0) return;
+        var entry: RecordedForgeRef = .{
+            .kind = item.kind,
+            .number = item.number,
+            .state = item.state,
+        };
+        const title_fit = clip_utf8_bytes(item.title, LABEL_BYTES_MAX);
+        @memcpy(entry.title_bytes[0..title_fit.len], title_fit);
+        entry.title_len = @intCast(title_fit.len);
+        const author_fit = clip_utf8_bytes(item.author, FORGE_AUTHOR_BYTES_MAX);
+        @memcpy(entry.author_bytes[0..author_fit.len], author_fit);
+        entry.author_len = @intCast(author_fit.len);
+
+        for (list.entries[0..list.count]) |*existing| {
+            if (existing.number == item.number) {
+                existing.* = entry;
+                return;
+            }
+        }
+        if (list.count >= FORGE_REFS_MAX) return;
+        list.entries[list.count] = entry;
+        list.count += 1;
+    }
+};
 
 /// Owned display facts of one subagent in the current session (value-only, no pointers).
 pub const SubagentEntry = struct {
@@ -726,6 +986,10 @@ pub const Menu = struct {
     start: u32 = 0,
     /// The caret is in a selector: the rows are declarations or kinds.
     in_selector: bool = false,
+    /// The caret is in a `#` issue/PR trigger rather than an `@` mention.
+    in_forge: bool = false,
+    /// The active `#` trigger is quoted (`#"..."`), so spaces stay in the query.
+    forge_quoted: bool = false,
     /// Start byte of the selector at the last follow/accept.
     selector_start: u32 = 0,
     /// The mention has a path.
@@ -759,6 +1023,13 @@ pub const Menu = struct {
     bind_path: bool = false,
     store: std.ArrayList(u8) = .empty,
     subagents: SubagentRoster = .{},
+    /// Unified issue/PR catalog searched by `#`.
+    forge: ForgeCatalog = .{},
+    /// Ranked hits for the active `#` query.
+    forge_hits: [issue_pr_search.RESULTS_MAX]ForgeSearchHit = undefined,
+    forge_hit_count: u8 = 0,
+    /// Issue/PR references selected in the composer.
+    forge_refs: ForgeRefList = .{},
     /// The keys of this frame after a typed character, for `take_pending`.
     pending: [PENDING_MAX]MenuKey = undefined,
     pending_len: u8 = 0,
@@ -767,7 +1038,78 @@ pub const Menu = struct {
         menu.paths.deinit(gpa);
         menu.symbols.deinit(gpa);
         menu.store.deinit(gpa);
+        menu.forge.deinit(gpa);
         menu.* = undefined;
+    }
+
+    pub fn set_forge_items(
+        menu: *Menu,
+        gpa: Allocator,
+        items: []const ForgeSearchItem,
+    ) Allocator.Error!void {
+        try menu.forge.set_items(gpa, items);
+        if (menu.in_forge) menu.refresh_forge_hits();
+    }
+
+    pub fn add_forge_item(
+        menu: *Menu,
+        gpa: Allocator,
+        item: ForgeSearchItem,
+    ) Allocator.Error!void {
+        try menu.forge.upsert(gpa, item);
+        if (menu.in_forge) menu.refresh_forge_hits();
+    }
+
+    /// Populates the `#` catalog from all cached `PullRequests` list and detail answers.
+    pub fn sync_pull_requests(
+        menu: *Menu,
+        gpa: Allocator,
+        prs: *const PullRequests,
+    ) Allocator.Error!void {
+        menu.forge.clear();
+        try prs.collect_search_items(gpa, &menu.forge);
+        if (menu.in_forge) menu.refresh_forge_hits();
+    }
+
+    /// Resolves unique `#<number>` references currently present in `text` from recorded
+    /// selections (falling back to the cached catalog) for chips and submission metadata.
+    pub fn active_forge_refs(
+        menu: *const Menu,
+        text: []const u8,
+        out: []ForgeSearchItem,
+    ) []ForgeSearchItem {
+        var count: usize = 0;
+        var from: u32 = 0;
+        while (next_forge_ref(text, from)) |span| {
+            from = span.end;
+            if (count >= out.len) break;
+            var dup = false;
+            for (out[0..count]) |existing| {
+                if (existing.number == span.number) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (menu.forge_refs.find(span.number)) |rec| {
+                out[count] = rec.as_search_item();
+                count += 1;
+            } else if (menu.forge.find_by_number(span.number)) |item| {
+                out[count] = item;
+                count += 1;
+            }
+        }
+        return out[0..count];
+    }
+
+    fn refresh_forge_hits(menu: *Menu) void {
+        const hits = menu.forge.search(menu.query(), &menu.forge_hits);
+        menu.forge_hit_count = @intCast(hits.len);
+        if (menu.forge_hit_count == 0) {
+            menu.cursor = 0;
+        } else {
+            menu.cursor = @min(menu.cursor, menu.forge_hit_count - 1);
+        }
     }
 
     pub fn query(menu: *const Menu) []const u8 {
@@ -818,10 +1160,18 @@ pub const Menu = struct {
     /// Follows the composer's text and caret. True when the server must be asked for the paths
     /// or the declarations of a new query.
     pub fn follow(menu: *Menu, text: []const u8, caret: u32) bool {
-        const active = active_at(text, caret, &menu.triggers) orelse return menu.close();
+        const at_active = active_at(text, caret, &menu.triggers);
+        const forge_active = active_forge_at(text, caret);
+        const use_forge = if (forge_active) |fa|
+            if (at_active) |aa| fa.trigger.start < aa.mention.start else true
+        else
+            false;
+        if (use_forge) return menu.follow_forge(text, forge_active.?);
+
+        const active = at_active orelse return menu.close();
         const typed = active.query(text);
         if (typed.len > QUERY_BYTES_MAX) return menu.close();
-        const same_mention = menu.active and menu.start == active.mention.start;
+        const same_mention = menu.active and !menu.in_forge and menu.start == active.mention.start;
         const in_selector = active.in_selector();
         const selector_changed = in_selector != menu.in_selector or
             (in_selector and active.selector_start != menu.selector_start);
@@ -849,6 +1199,9 @@ pub const Menu = struct {
             menu.asked = false;
         }
         menu.active = true;
+        menu.in_forge = false;
+        menu.forge_quoted = false;
+        menu.forge_hit_count = 0;
         menu.start = active.mention.start;
         menu.in_selector = in_selector;
         menu.selector_start = if (in_selector) active.selector_start else 0;
@@ -858,8 +1211,42 @@ pub const Menu = struct {
         return !menu.asked;
     }
 
+    fn follow_forge(menu: *Menu, text: []const u8, active: ForgeActive) bool {
+        const typed = active.query(text);
+        if (typed.len > QUERY_BYTES_MAX) return menu.close();
+        const same_trigger = menu.active and menu.in_forge and menu.start == active.trigger.start;
+        const changed = !same_trigger or !std.mem.eql(u8, typed, menu.query());
+        if (menu.accepted) {
+            menu.accepted = false;
+            menu.dismissed = true;
+        } else if (changed) {
+            menu.dismissed = false;
+        }
+        if (changed) {
+            menu.row_count = 0;
+            menu.keep_first = false;
+            @memcpy(menu.query_bytes[0..typed.len], typed);
+            menu.query_len = @intCast(typed.len);
+            menu.cursor = 0;
+            menu.asked = false;
+        }
+        menu.active = true;
+        menu.in_forge = true;
+        menu.forge_quoted = active.trigger.quoted;
+        menu.in_selector = false;
+        menu.selector_start = 0;
+        menu.has_path = false;
+        menu.path_len = 0;
+        menu.start = active.trigger.start;
+        menu.refresh_forge_hits();
+        return false;
+    }
+
     fn close(menu: *Menu) bool {
         menu.active = false;
+        menu.in_forge = false;
+        menu.forge_quoted = false;
+        menu.forge_hit_count = 0;
         menu.dismissed = false;
         menu.accepted = false;
         return false;
@@ -956,7 +1343,7 @@ pub const Menu = struct {
 
     /// The server has not answered the query yet.
     pub fn searching(menu: *const Menu) bool {
-        if (menu.kind_selector() or menu.subagent_query() != null) return false;
+        if (menu.in_forge or menu.kind_selector() or menu.subagent_query() != null) return false;
         if (menu.in_selector) return !menu.symbols_current();
         if (!menu.answered or menu.answered_selector) return true;
         return !std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query());
@@ -965,6 +1352,9 @@ pub const Menu = struct {
     /// The line the popup shows with no row, or over the declarations of a cut answer; null:
     /// none.
     pub fn status(menu: *const Menu, row_count: usize) ?[]const u8 {
+        if (menu.in_forge) {
+            return if (row_count == 0) "No matching issues or pull requests" else null;
+        }
         if (menu.kind_selector()) {
             if (!menu.has_path) return "Kind selectors require a file or directory path";
             if (row_count == 0) return "No matching structural kinds";
@@ -987,8 +1377,14 @@ pub const Menu = struct {
     }
 
     /// The paths of the newest answer that the query keeps (in the server's order: an answer
-    /// for an older query beats an empty popup), matching subagents, or the kinds after `$`.
+    /// for an older query beats an empty popup), matching subagents, issue/PR hits, or kinds.
     pub fn rows(menu: *const Menu, buffer: *[ROWS_MAX]Row) []const Row {
+        if (menu.in_forge) {
+            for (0..menu.forge_hit_count) |index| {
+                buffer[index] = .{ .kind = .forge, .index = @intCast(index) };
+            }
+            return buffer[0..menu.forge_hit_count];
+        }
         if (menu.kind_selector()) return menu.kind_rows(buffer);
         if (menu.in_selector) {
             if (!menu.symbols_current()) return buffer[0..0];
@@ -1057,6 +1453,7 @@ pub const Menu = struct {
     /// The popup shows: a mention, rows or a search, and no Escape.
     pub fn visible(menu: *const Menu) bool {
         if (!menu.active or menu.dismissed) return false;
+        if (menu.in_forge) return menu.forge_hit_count > 0;
         if (menu.in_selector or menu.subagent_query() != null) return true;
         var buffer: [ROWS_MAX]Row = undefined;
         return menu.rows(&buffer).len > 0 or menu.searching();
@@ -1110,7 +1507,9 @@ pub const Menu = struct {
                     if (slash_menu_file.edit_key(key)) return null;
                     continue;
                 }
-                if (key.code == .codepoint and is_space(key.codepoint)) stays = false;
+                if (!menu.forge_quoted and key.code == .codepoint and is_space(key.codepoint)) {
+                    stays = false;
+                }
                 typed = true;
                 continue;
             };
@@ -1167,6 +1566,9 @@ pub const Menu = struct {
                 if (listed.len == 0) return if (menu_key == .enter) .submit else null;
                 const row = listed[@min(menu.cursor, listed.len - 1)];
                 const edit = menu.edit_of(text, caret, row) orelse return null;
+                if (row.kind == .forge and row.index < menu.forge_hit_count) {
+                    menu.forge_refs.record(menu.forge.get(menu.forge_hits[row.index].index));
+                }
                 menu.cursor = 0;
                 menu.keep_first = false;
                 menu.accepted = true;
@@ -1178,6 +1580,12 @@ pub const Menu = struct {
 
     /// The text change that a row makes.
     pub fn edit_of(menu: *const Menu, text: []const u8, caret: u32, row: Row) ?Edit {
+        if (row.kind == .forge) {
+            const active = active_forge_at(text, caret) orelse return null;
+            if (row.index >= menu.forge_hit_count) return null;
+            const hit = menu.forge_hits[row.index];
+            return forge_edit(text, active, menu.forge.get(hit.index));
+        }
         const active = active_at(text, caret, &menu.triggers) orelse return null;
         return switch (row.kind) {
             .file => file_edit(text, active, menu.path(row.index)),
@@ -1196,6 +1604,7 @@ pub const Menu = struct {
                     menu.bind_path,
                 );
             } else null,
+            .forge => unreachable,
         };
     }
 
@@ -1256,6 +1665,7 @@ pub const Menu = struct {
             menu.row_ids[menu.row_count] = id;
             menu.row_count += 1;
             var symbol_detail: [SYMBOL_DETAIL_BYTES_MAX]u8 = undefined;
+            var forge_label_buf: [LABEL_BYTES_MAX]u8 = undefined;
             const label, const detail = switch (row.kind) {
                 .file => .{ menu.path(row.index), "" },
                 .subagent => subagent: {
@@ -1278,6 +1688,34 @@ pub const Menu = struct {
                         menu.stored(symbol.signature),
                     }) catch "";
                     break :symbol .{ menu.stored(symbol.name), described };
+                },
+                .forge => forge: {
+                    const hit = &menu.forge_hits[row.index];
+                    const item = menu.forge.get(hit.index);
+                    const clipped_title = clip_utf8_bytes(item.title, LABEL_BYTES_MAX - 16);
+                    const title_label = std.mem.print(&forge_label_buf, "#{d} {s}", .{
+                        item.number,
+                        clipped_title,
+                    }) catch "";
+                    const snip = hit.snippet();
+                    const described = if (hit.field == .body and snip.len > 0)
+                        std.mem.print(&symbol_detail, "{s} · {s} · {s}", .{
+                            item.kind.label(),
+                            item.state.label(),
+                            snip,
+                        }) catch ""
+                    else if (item.author.len > 0)
+                        std.mem.print(&symbol_detail, "{s} · {s} · @{s}", .{
+                            item.kind.label(),
+                            item.state.label(),
+                            item.author,
+                        }) catch ""
+                    else
+                        std.mem.print(&symbol_detail, "{s} · {s}", .{
+                            item.kind.label(),
+                            item.state.label(),
+                        }) catch "";
+                    break :forge .{ title_label, described };
                 },
             };
             if (ctx.metrics.unit == .pixel) switch (row.kind) {
@@ -1307,6 +1745,19 @@ pub const Menu = struct {
                     _ = try ymui.label(ctx, @src(), ymui.command.Icon.at_sign.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = .at_sign,
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                },
+                .forge => {
+                    const item = menu.forge.get(menu.forge_hits[row.index].index);
+                    const icon: ymui.command.Icon = switch (item.kind) {
+                        .pr => .git_pull_request,
+                        .issue => .circle_dot,
+                    };
+                    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                        .key = .{ .number = @intCast(index) },
+                        .icon = icon,
                         .color = .faint_text,
                         .wrap = .none,
                     });
@@ -2795,4 +3246,8 @@ test "mention: Menu lists matching subagents, skips path queries, and formats su
     // Filesystem path queries (`@../`) exclude subagents.
     _ = menu.follow("@../", 4);
     try testing.expectEqual(@as(usize, 0), menu.rows(&rows_buf).len);
+}
+
+test {
+    _ = issue_pr_search;
 }
