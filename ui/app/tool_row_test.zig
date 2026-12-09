@@ -249,3 +249,27 @@ test "tool row: parse_ansi_plain, ToolOuts cache, and LuaDisplayCache" {
     const cached = (try lua_cache.lookup_or_put(gpa, "local x = 1", "x=1")).?;
     try expectEqualStrings("x=1", cached);
 }
+
+test "tool row: ToolOuts evicts only the least recently used entry" {
+    const gpa = std.testing.allocator;
+    var outs: tool_row.ToolOuts = .{};
+    defer outs.deinit(gpa);
+
+    for (0..tool_row.TOOL_OUT_CACHE_MAX) |i| {
+        _ = try outs.get_or_prepare(gpa, @intCast(i), "bash", "a\tb\n", true, null);
+    }
+    // Touch row 0 so row 1 becomes the least recently used entry.
+    _ = try outs.get_or_prepare(gpa, 0, "bash", "a\tb\n", true, null);
+    _ = try outs.get_or_prepare(
+        gpa,
+        tool_row.TOOL_OUT_CACHE_MAX,
+        "bash",
+        "x\ty\n",
+        true,
+        null,
+    );
+    try expectEqual(@as(usize, tool_row.TOOL_OUT_CACHE_MAX), outs.entries.count());
+    try std.testing.expect(outs.find(0) != null);
+    try std.testing.expect(outs.find(1) == null);
+    try std.testing.expect(outs.find(tool_row.TOOL_OUT_CACHE_MAX) != null);
+}

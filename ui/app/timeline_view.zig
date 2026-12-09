@@ -1140,6 +1140,20 @@ pub const View = struct {
         return default_wrap;
     }
 
+    /// Ensures `view.tool_outs` holds the prepared plain output for `row` before rendering or
+    /// copying cached `.output` line offsets (an older row may have been LRU-evicted after layout).
+    fn ensure_tool_out(view: *View, gpa: Allocator, row: RowView) Allocator.Error!void {
+        if (row.body.len == 0) return;
+        _ = try view.tool_outs.get_or_prepare(
+            gpa,
+            row.index,
+            row.title,
+            row.body,
+            row.body_code.len == 0,
+            if (row.detail == .tool) row.detail.tool.presentation else null,
+        );
+    }
+
     /// The prepared plain output text for `row` (ANSI stripped, tabs expanded, bash exit line
     /// removed), falling back to `row.body` if not prepared yet.
     pub fn out_text(view: *const View, row_index: u32, row: RowView) []const u8 {
@@ -6924,6 +6938,7 @@ fn draw_output_box(
     shift_width: f32,
     sideways: *f32,
 ) Error!u32 {
+    try view.ensure_tool_out(gpa, row);
     const scale = rich_scale(ctx);
     const pad_x = rich.FENCE_PAD_X * scale;
     const pad_y = rich.FENCE_PAD_Y * scale;
@@ -8615,6 +8630,9 @@ fn draw_line(
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
+    if (line.kind == .output or line.kind == .output_bar) {
+        try view.ensure_tool_out(gpa, row);
+    }
     const diff = draw_options.diff;
     const part = view_part_of(view, line, row);
     const marks = view.source_marks(ctx, row, line_source(line));

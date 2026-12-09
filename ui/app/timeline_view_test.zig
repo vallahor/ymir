@@ -8189,3 +8189,32 @@ test "timeline_view: mid-bubble scroll with quote hides cite_chip and fits botto
     const below_bubble = (vp.y + vp.height) - (bubble_box.y + bubble_box.height);
     try testing.expectApproxEqAbs(chat.action_line + chat.footer, below_bubble, 1.5);
 }
+
+test "tool output: evicted ToolOuts cache re-prepares cleanly on history scroll" {
+    const output = "path: a.zig\n1\talpha line\n2\tbeta line\n3\tgamma line\n";
+    var fields: std.ArrayList(u8) = .empty;
+    defer fields.deinit(gpa);
+    try fields.print(gpa, "\"args\":{{\"command\":\"cat a.zig\"}},\"output\":{f}", .{
+        std.json.fmt(output, .{}),
+    });
+    var f = try MarkdownFrame.init_tool("bash", fields.items, "completed");
+    defer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 600 }, 1));
+    f.lines = 40;
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+
+    // Simulate scrolling through > TOOL_OUT_CACHE_MAX later tool rows evicting row 0.
+    f.view.tool_outs.clear(gpa);
+    try testing.expect(f.view.tool_outs.find(0) == null);
+
+    // Drawing row 0 again must re-prepare plain text so cached offsets never slice raw tabs/\n.
+    const after = try f.record();
+    try testing.expect(f.view.tool_outs.find(0) != null);
+    _ = try text_at(after, "\"1    alpha line\"");
+    _ = try text_at(after, "\"2    beta line\"");
+    _ = try text_at(after, "\"3    gamma line\"");
+    try testing.expect(std.mem.find(u8, after, "\\n") == null);
+}
