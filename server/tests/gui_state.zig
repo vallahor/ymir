@@ -148,13 +148,14 @@ test "GUI state leaves older and newer server databases unchanged" {
     const level = testing.log_level;
     testing.log_level = .err;
     defer testing.log_level = level;
-    for ([_]u32{ known_version - 1, known_version + 1 }) |version| {
+    // v4 ymir databases migrate forward to v5; v3 is refused as VersionOlder.
+    for ([_]u32{ 3, known_version + 1 }) |version| {
         var home = try server.ymir_db.TestHome.init();
         defer home.deinit();
         {
             var db = try home.open_db();
             defer db.close();
-            try server.ymir_db.kv_put(db, "state", "leave alone", 0);
+            try server.ymir_db.kv_put(db, "state", "{\"version\":1}", 0);
             try db.set_user_version(version);
         }
         const path = try home.layout.file(gpa, .native, server.ymir_db.FILE_NAME);

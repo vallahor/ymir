@@ -828,7 +828,8 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
         try guide_answer(arena, "", &.{.{
             .id = "ask",
             .name = "codemode",
-            .args_json = "{\"language\":\"lua\",\"code\":\"assert(not pcall(tools.worker,{})); " ++
+            .args_json = "{\"language\":\"lua\",\"code\":\"assert(tools.worker==nil); " ++
+                "assert(not pcall(subagent.code,{})); " ++
                 "tools.write{path='approved.txt',content='once'}\"}",
         }}),
         .{ .script = .{ .text = "done" } },

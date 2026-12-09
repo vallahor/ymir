@@ -177,7 +177,7 @@ test "worker_scout: first request uses the receiver checkout" {
         arena,
         coord.catalog(),
         \\local r=subagent.code{task="Supervise source inspection.",name="supervisor",
-        \\  worktree=false,scout={{path="src",mode="tree"}}}
+        \\  accept={"zig build check"},worktree=false,scout={{path="src",mode="tree"}}}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt); text(id)
     ,
@@ -197,7 +197,7 @@ test "worker_scout: first request uses the receiver checkout" {
         arena,
         coord.catalog(),
         \\local r=subagent.code{task="Inspect only the assigned source.",name="narrow child",
-        \\  worktree=false,lessons="scout parse budget",scout={{path="src/narrow",
+        \\  accept={"zig build check"},worktree=false,lessons="on",scout={{path="src/narrow",
         \\  queries={{id="fact",op="symbols",symbol="Worker_Checkout_Fact"}},run={"fact"},
         \\  json=true}}}
         \\local id,receipt=r.run,r.text
@@ -210,6 +210,12 @@ test "worker_scout: first request uses the receiver checkout" {
     try testing.expect(!child_start.failed);
     const child_id = std.mem.trim(u8, child_start.text, " \r\n\t");
     try testing.expect(std.mem.find(u8, child_start.text, CHECKOUT_FACT) == null);
+
+    // End the narrow child before reviewing it (of= requires a terminal target run).
+    var ended_child = (try worker_db.run_get(db, arena, child_id)) orelse
+        return error.MissingChildRow;
+    ended_child.state = .done;
+    try worker_db.run_put(db, arena, &ended_child, supervisor_id, null);
 
     // 3. Supervisor starts review child of the narrow child with body query and view="full".
     const review_lua = try arena.print(
@@ -233,7 +239,8 @@ test "worker_scout: first request uses the receiver checkout" {
         arena,
         coord.catalog(),
         \\local r=subagent.code{task="Inspect the assigned source without orientation.",
-        \\  name="plain child",worktree=false,scout_skip="The assigned source is already " ..
+        \\  name="plain child",accept={"zig build check"},worktree=false,
+        \\  scout_skip="The assigned source is already " ..
         \\  "specified; this fixture checks an unscouted first request."}
         \\local id,receipt=r.run,r.text
         \\assert(receipt:find("Scout skipped:",1,true) and
@@ -260,7 +267,7 @@ test "worker_scout: first request uses the receiver checkout" {
 
     try testing.expectEqualStrings(supervisor_id, child_row.parent);
     try testing.expectEqual(worker.Role.worker, child_row.role);
-    try testing.expectEqualStrings("scout parse budget", child_row.lessons);
+    try testing.expectEqualStrings("on", child_row.lessons);
     try expect_contains(child_row.scout_seed, "\"path\":\"src/narrow\"");
     try testing.expect(std.mem.find(u8, child_row.task, CHECKOUT_FACT) == null);
 
@@ -355,7 +362,7 @@ fn expect_checkout_request(
     try testing.expect(evidence.len <= 24 * 1024);
     if (row.lessons.len != 0) {
         try expect_contains(evidence, "<lessons>");
-        try expect_contains(evidence, "no lesson about scout parse budget");
+        try expect_contains(evidence, "no lesson about on");
         try expect_contains(evidence, "</lessons>");
     } else try testing.expect(std.mem.find(u8, evidence, "<lessons>") == null);
     if (row.scout_seed.len == 0) {
