@@ -1263,14 +1263,15 @@ const script_snapshot_json =
     \\{"snapshot_seq":3,"session":{"id":"s_beta","status":"idle","last_seq":3},
     \\ "items":[
 ++ "\n" ++
-    "  {\"id\":\"i_1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{\"tool\":\"codemode\"," ++
-    "\"args\":{\"code\":" ++
+    "  {\"id\":\"i_1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+    "\"data\":{\"tool\":\"codemode\",\"args\":{\"code\":" ++
     "\"-- rename in two files\\nlocal paths = {\\\"a.zig\\\", 'b.zig'}\\n" ++
     "for i = 1, #paths do\\n  tools.edit{path = paths[i], old = \\\"x\\\", new = [[y\\nz]]}\\n" ++
     "end\\n--[==[ a long\\ncomment ]==] return 0x1F + 2.5e3\\ntext(\\\"done\\\")\\n\"}," ++
-    "\"output\":\"done\",\"x-ymir/call_id\":\"c_1\",\"x-ymir/highlight\":[{\"field\":\"args.code\"," ++
-    "\"spans\":[[0,22,12],[23,5,1],[37,1,14],[38,7,8],[47,7,8],[54,1,14],[56,3,2],[64,1,10]," ++
-    "[74,2,2],[85,4,5],[113,3,8],[124,7,8],[133,3,1],[137,26,12],[164,6,2],[171,4,10],[178,5,10]," ++
+    "\"output\":\"done\",\"x-ymir/call_id\":\"c_1\"," ++
+    "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[" ++
+    "[0,22,12],[23,5,1],[37,1,14],[38,7,8],[47,7,8],[54,1,14],[56,3,2],[64,1,10],[74,2,2]," ++
+    "[85,4,5],[113,3,8],[124,7,8],[133,3,1],[137,26,12],[164,6,2],[171,4,10],[178,5,10]," ++
     "[184,4,5],[189,6,8]]}]}},\n" ++
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
     \\   "args":{"path":"a.zig","old":"x","new":"y\nz"},
