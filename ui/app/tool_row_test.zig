@@ -21,6 +21,10 @@ test "tool row: exit code and label" {
     const delegate = tool_row.tool_label("mcp__agent__delegate_task", &buffer);
     try expectEqualStrings("Delegate task", delegate);
     try expectEqualStrings("Lsp diagnostics", tool_row.tool_label("lsp_diagnostics", &buffer));
+    try expectEqualStrings("Subagent", tool_row.tool_label("ymir_worker", &buffer));
+    try expectEqualStrings("Subagent", tool_row.tool_label("worker", &buffer));
+    try expectEqualStrings("Subagent", tool_row.tool_label("ymir_subagent", &buffer));
+    try expectEqualStrings("Subagent", tool_row.tool_label("subagent", &buffer));
     try expectEqual(.bot, tool_row.tool_icon("acp_delegate_wait"));
 }
 

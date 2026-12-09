@@ -117,7 +117,7 @@ pub fn role_color(role: model.Role) ColorToken {
 pub fn role_name(role: model.Role) []const u8 {
     return switch (role) {
         .main => "Main",
-        .worker => "Worker",
+        .worker => "Subagent",
         .scout => "Scout",
         .researcher => "Researcher",
         .reviewer => "Reviewer",
@@ -1299,9 +1299,9 @@ fn thinking_workers_row(
 }
 
 fn prewalk_row(ctx: *Context, value: *bool, def: bool) Error!void {
-    const row = try SettingsRow.new("Plan on Main, edit on Worker")
+    const row = try SettingsRow.new("Plan on Main, edit on Subagent")
         .description("A new session reads and plans on Main's model; at its first edit it " ++
-            "goes on with the Worker role's model of Settings \u{2192} Subagents " ++
+            "goes on with the Subagent role's model of Settings \u{2192} Subagents " ++
             "(cheaper, faster). Applies to sessions started from now on")
         .dirty(value.* != def)
         .begin(ctx, @src());

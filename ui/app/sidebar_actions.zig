@@ -163,8 +163,8 @@ pub fn side_target_ask_reason(
     if (target.kind == .oracle) {
         return "Oracle has no separate message target. Cite its session instead.";
     }
-    const w = worker orelse return "This provider agent cannot receive a ymir worker message.";
-    if (w.kind != .ymir) return "This provider agent cannot receive a ymir worker message.";
+    const w = worker orelse return "This provider agent cannot receive a ymir subagent message.";
+    if (w.kind != .ymir) return "This provider agent cannot receive a ymir subagent message.";
     return "";
 }
 
@@ -195,10 +195,10 @@ pub fn side_target_reference(
     }
     const w = worker orelse return target.target_id();
     if (w.kind == .ymir and is_worker_ref_id(w.id)) {
-        return std.mem.print(buffer, "@worker:{s}", .{w.id}) catch w.id;
+        return std.mem.print(buffer, "@subagent:{s}", .{w.id}) catch w.id;
     }
     const role = if (w.role != .unknown) w.role.tag() else "unknown";
-    const label = if (w.kind == .ymir) "worker ID" else "provider agent ID";
+    const label = if (w.kind == .ymir) "subagent ID" else "provider agent ID";
     if (w.name.len > 0) {
         return std.mem.print(buffer, "\"{s}\" \"{s}\" ({s}: {s})", .{
             role, w.name, label, w.id,
@@ -387,7 +387,7 @@ test "side_target_draft_reason, ask_reason, reference, pick, and tip match refer
         .worker_kind = .subagent,
     };
     try testing.expectEqualStrings(
-        "This provider agent cannot receive a ymir worker message.",
+        "This provider agent cannot receive a ymir subagent message.",
         side_target_ask_reason(&sub_target, ready, workers[1]),
     );
     try testing.expectEqualStrings(
@@ -406,12 +406,12 @@ test "side_target_draft_reason, ask_reason, reference, pick, and tip match refer
     try testing.expectEqualStrings("yw_row1", copy.copy);
 
     const cite = side_target_pick(&yw_target, &sessions, ready, .cite, "hello", 5, true, &out_buf);
-    try testing.expectEqualStrings("hello\n@worker:yw_row1\n", cite.insert.text);
+    try testing.expectEqualStrings("hello\n@subagent:yw_row1\n", cite.insert.text);
     try testing.expect(cite.insert.close_worker);
 
     const ask = side_target_pick(&yw_target, &sessions, ready, .ask, "", 0, false, &out_buf);
     try testing.expectEqualStrings(
-        "Ask Main to send a message to @worker:yw_row1.\nMessage: [write message]\n",
+        "Ask Main to send a message to @subagent:yw_row1.\nMessage: [write message]\n",
         ask.insert.text,
     );
 

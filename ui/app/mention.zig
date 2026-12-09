@@ -62,8 +62,8 @@ const FENCE_MIN = 3;
 const FENCE_INDENT_MAX = 3;
 /// A session mention: its colon is part of the path.
 const SESSION_PREFIX = "ymir:";
-/// A worker mention: its colon is part of the reference, not a symbol selector.
-pub const WORKER_MENTION_PREFIX = "worker:";
+/// A subagent mention: its colon is part of the reference, not a symbol selector.
+pub const WORKER_MENTION_PREFIX = "subagent:";
 /// Canonical worker reference envelope (reference: src/gui/app_worker_refs.odin:218-219).
 pub const WORKER_REF_PREFIX = "‹agent:";
 pub const WORKER_REF_SUFFIX = "›";
@@ -190,11 +190,7 @@ fn mention_at(text: []const u8, start: u32, symbol_len: u32) Mention {
     } else {
         const session = len - at >= SESSION_PREFIX.len and
             std.ascii.eqlIgnoreCase(text[at..][0..SESSION_PREFIX.len], SESSION_PREFIX);
-        const worker = len - at >= WORKER_MENTION_PREFIX.len and
-            std.ascii.eqlIgnoreCase(
-                text[at..][0..WORKER_MENTION_PREFIX.len],
-                WORKER_MENTION_PREFIX,
-            );
+        const worker = strip_worker_mention_prefix(text[at..]) != null;
         while (at < len) {
             const code_point = text_edit.code_point_at(text, at);
             if (is_space(code_point) or code_point == '`') break;
@@ -491,7 +487,7 @@ pub fn file_edit(text: []const u8, active: Active, path: []const u8) ?Edit {
     return edit;
 }
 
-/// A worker row: `@worker:<id>` in place of the mention's `@` and query.
+/// A subagent row: `@subagent:<id>` in place of the mention's `@` and query.
 pub fn worker_edit(text: []const u8, active: Active, worker_id: []const u8) ?Edit {
     if (!is_worker_ref_id(worker_id)) return null;
     const mention = active.mention;
@@ -666,11 +662,11 @@ pub const SubagentRoster = struct {
         var entry: SubagentEntry = .{ .role_icon = role_icon };
         @memcpy(entry.id_bytes[0..worker_id.len], worker_id);
         entry.id_len = @intCast(worker_id.len);
-        const title_src = if (display_title.len > 0) display_title else "Worker";
+        const title_src = if (display_title.len > 0) display_title else "Subagent";
         const title_fit = clip_utf8_bytes(title_src, LABEL_BYTES_MAX);
         @memcpy(entry.title_bytes[0..title_fit.len], title_fit);
         entry.title_len = @intCast(title_fit.len);
-        const role_src = if (role_tag.len > 0) role_tag else "worker";
+        const role_src = if (role_tag.len > 0) role_tag else "subagent";
         const role_fit = role_src[0..@min(role_src.len, WORKER_ROLE_BYTES_MAX)];
         @memcpy(entry.role_tag_bytes[0..role_fit.len], role_fit);
         entry.role_tag_len = @intCast(role_fit.len);
@@ -801,16 +797,10 @@ pub const Menu = struct {
         return menu.in_selector and typed.len > 0 and typed[0] == '$';
     }
 
-    /// The filter after `@worker:` when the query explicitly targets workers; null otherwise.
+    /// The filter after `@subagent:` when targeting subagents; else null.
     fn worker_query(menu: *const Menu) ?[]const u8 {
         if (menu.in_selector) return null;
-        const typed = menu.query();
-        if (typed.len < WORKER_MENTION_PREFIX.len) return null;
-        if (!std.ascii.eqlIgnoreCase(
-            typed[0..WORKER_MENTION_PREFIX.len],
-            WORKER_MENTION_PREFIX,
-        )) return null;
-        return typed[WORKER_MENTION_PREFIX.len..];
+        return strip_worker_mention_prefix(menu.query());
     }
 
     /// Looks up a cached 1-based line for `(path, name)` in the last `set_symbols` answer.
@@ -1453,12 +1443,17 @@ fn is_file_chip_path(path: []const u8) bool {
         std.mem.eql(u8, path, "~")) return false;
     if (path.len >= SESSION_PREFIX.len and
         std.ascii.eqlIgnoreCase(path[0..SESSION_PREFIX.len], SESSION_PREFIX)) return false;
-    if (path.len >= WORKER_MENTION_PREFIX.len and
-        std.ascii.eqlIgnoreCase(
-            path[0..WORKER_MENTION_PREFIX.len],
-            WORKER_MENTION_PREFIX,
-        )) return false;
+    if (strip_worker_mention_prefix(path) != null) return false;
     return true;
+}
+
+fn strip_worker_mention_prefix(text: []const u8) ?[]const u8 {
+    if (text.len >= WORKER_MENTION_PREFIX.len and
+        std.ascii.eqlIgnoreCase(text[0..WORKER_MENTION_PREFIX.len], WORKER_MENTION_PREFIX))
+    {
+        return text[WORKER_MENTION_PREFIX.len..];
+    }
+    return null;
 }
 
 /// True when `id` is a valid worker reference ID (`yw_` followed by safe ID bytes).
@@ -1483,7 +1478,7 @@ fn worker_matches(entry: *const SubagentEntry, filter: []const u8, explicit: boo
     if (palette_file.fuzzy_match(entry.title(), filter, &runs) != null) return true;
     if (palette_file.fuzzy_match(entry.id(), filter, &runs) != null) return true;
     if (palette_file.fuzzy_match(entry.role_tag(), filter, &runs) != null) return true;
-    if (!explicit and palette_file.fuzzy_match("worker", filter, &runs) != null) return true;
+    if (!explicit and palette_file.fuzzy_match("subagent", filter, &runs) != null) return true;
     return false;
 }
 
@@ -1515,7 +1510,7 @@ fn worker_ref_boundary(text: []const u8, start: usize, end: usize) bool {
     return true;
 }
 
-/// Extracts the worker ID from a `‹agent:…›` or `@worker:…` chip token; null otherwise.
+/// Extracts the subagent ID from a `‹agent:…›` or `@subagent:…` chip token; null otherwise.
 pub fn worker_chip_id(token: []const u8, triggers: *const state.TriggerTable) ?[]const u8 {
     if (std.mem.startsWith(u8, token, WORKER_REF_PREFIX) and
         std.mem.endsWith(u8, token, WORKER_REF_SUFFIX))
@@ -1528,12 +1523,7 @@ pub fn worker_chip_id(token: []const u8, triggers: *const state.TriggerTable) ?[
     if (!files_symbol(cp, triggers)) return null;
     const width = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
     const rest = token[width..];
-    if (rest.len < WORKER_MENTION_PREFIX.len) return null;
-    if (!std.ascii.eqlIgnoreCase(
-        rest[0..WORKER_MENTION_PREFIX.len],
-        WORKER_MENTION_PREFIX,
-    )) return null;
-    const id = rest[WORKER_MENTION_PREFIX.len..];
+    const id = strip_worker_mention_prefix(rest) orelse return null;
     return if (is_worker_ref_id(id)) id else null;
 }
 
@@ -1585,8 +1575,8 @@ pub const InlineChip = struct {
 pub const CachedInlineChip = struct {
     range: Range,
     kind: ChipKind,
-    /// True for trigger-prefixed mentions (`@path`, `@path:symbol@`, `@worker:…`), which an
-    /// open `@` popup at `range.start` suppresses. False for `‹agent:…›` worker references.
+    /// True for trigger-prefixed mentions (`@path`, `@path:symbol@`, `@subagent:…`), which an
+    /// open `@` popup at `range.start` suppresses. False for `‹agent:…›` subagent references.
     from_mention: bool,
 };
 
@@ -1803,7 +1793,7 @@ pub const InlineChipCache = struct {
     }
 };
 
-/// The first inline visual chip (`@path`, `@path:symbol@`, `@worker:…`, or `‹agent:…›`)
+/// The first inline visual chip (`@path`, `@path:symbol@`, `@subagent:…`, or `‹agent:…›`)
 /// in `text` at or after `from`. Skips code spans/fences, actively edited mentions, and
 /// unknown worker IDs (reference: src/gui/app_worker_refs.odin:147-224).
 pub fn next_inline_chip(
@@ -2691,7 +2681,7 @@ test "mention: next_inline_chip classifies file, symbol, and worker chips and sk
     roster.add("yw_dup1111111111111", "Dup B", "worker", .square);
 
     const text = "a @src/foo.zig b @ui/app/mention.zig:next@ c ‹agent:yw_1111111111111111› " ++
-        "d @worker:yw_1111111111111111 e ‹agent:yw_dup1111111111111› " ++
+        "d @subagent:yw_1111111111111111 e ‹agent:yw_dup1111111111111› " ++
         "f `@src/code.zig` g @src/foo.zig:deferred h @src/foo.zig:$functions@";
 
     const c1 = next_inline_chip(text, 0, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
@@ -2730,8 +2720,8 @@ test "mention: InlineChipCache matches next_inline_chip and rescans only on vers
     roster.add("yw_1111111111111111", "Worker Alpha", "worker", .bot);
     const text =
         "see @src/main.zig and `@src/ignored.zig` plus @ui/app/mention.zig:next@ " ++
-        "with @worker:yw_1111111111111111 and ‹agent:yw_1111111111111111› " ++
-        "and @worker:yw_missing";
+        "with @subagent:yw_1111111111111111 and ‹agent:yw_1111111111111111› " ++
+        "and @subagent:yw_missing";
 
     var cache: InlineChipCache = .{};
     defer cache.deinit(testing.allocator);
@@ -2794,10 +2784,10 @@ test "mention: Menu lists matching workers, skips them on path queries, and form
     try testing.expectEqual(@as(usize, 1), matched.len);
     try testing.expectEqual(RowKind.worker, matched[0].kind);
     const edit = menu.edit_of("@Audit", 6, matched[0]).?;
-    try testing.expectEqualStrings("@worker:yw_2222222222222222", edit.parts[0].text());
+    try testing.expectEqualStrings("@subagent:yw_2222222222222222", edit.parts[0].text());
 
-    // Explicit `@worker:` prefix does not ask files/find and lists all workers.
-    try testing.expect(!menu.follow("@worker:", 8));
+    // Explicit `@subagent:` prefix lists subagents without files/find.
+    try testing.expect(!menu.follow("@subagent:", 10));
     try testing.expect(!menu.searching());
     try testing.expectEqual(@as(usize, 2), menu.rows(&rows_buf).len);
 

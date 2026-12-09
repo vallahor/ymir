@@ -6394,7 +6394,7 @@ pub const App = struct {
             else if (meta.role != .unknown)
                 meta.role.tag()
             else
-                "worker";
+                "subagent";
             roster.add(app.workers.session_id(idx), title, role_tag, role_icon);
         }
         app.composer.workers = roster;

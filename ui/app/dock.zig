@@ -34,7 +34,7 @@ pub const Item = enum(u8) {
             .files => "Files",
             .file => "File",
             .plan => "Plan",
-            .worker => "Worker",
+            .worker => "Subagent",
             .settings => "Settings",
         };
     }

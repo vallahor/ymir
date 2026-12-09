@@ -12,6 +12,7 @@ fn leaf_items(tree: *const Tree, item: dock.Item) []const dock.Item {
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
 // in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
 test "dock: the default tree is sidebar, chat and views side by side" {
+    try testing.expectEqualStrings("Subagent", dock.Item.worker.label());
     const tree: Tree = .default;
     try testing.expect(tree.valid());
     try testing.expectEqual(5, tree.used());

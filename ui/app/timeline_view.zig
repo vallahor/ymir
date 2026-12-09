@@ -7420,7 +7420,7 @@ fn note_label(kind: wire.ItemKind) []const u8 {
     return switch (kind) {
         .reasoning => "Thinking",
         .reference => "Reference",
-        .worker => "Worker",
+        .worker => "Subagent",
         else => "",
     };
 }
@@ -9508,8 +9508,9 @@ const CALL_LABELS: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "acp_delegate_cancel", "Cancelled" }, .{ "ymir_plan", "Plan" },
     .{ "plan", "Plan" },                     .{ "ymir_msg", "Sent to" },
     .{ "msg", "Sent to" },                   .{ "ymir_wait", "Waited for" },
-    .{ "wait", "Waited for" },               .{ "ymir_worker", "Worker" },
-    .{ "worker", "Worker" },                 .{ "ymir_claim", "Claimed" },
+    .{ "wait", "Waited for" },               .{ "ymir_subagent", "Subagent" },
+    .{ "subagent", "Subagent" },             .{ "ymir_worker", "Subagent" },
+    .{ "worker", "Subagent" },               .{ "ymir_claim", "Claimed" },
     .{ "claim", "Claimed" },                 .{ "ymir_link", "Read link" },
     .{ "read_link", "Read link" },           .{ "check", "Checked" },
     .{ "lsp", "Looked up" },                 .{ "ymir_decisions", "Decisions" },

@@ -133,7 +133,7 @@ pub const SETTINGS = [_]Setting{
     },
     .{
         .key = "review_risky",
-        .about = "a risky worker diff gets a review",
+        .about = "a risky subagent diff gets a review",
         .values = &.{ "off", "on" },
     },
     .{
