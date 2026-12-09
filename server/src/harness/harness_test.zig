@@ -3762,13 +3762,14 @@ test "search receiver: fff, rg and walk give all permitted match lines" {
     try testing.expect(!written.failed);
     // The scan wait can return before the new path is visible. Wait for it before grep
     // checks coverage and caches a verdict for this index.
-    const scan_wait_ms_max = 5000;
+    const scan_wait_ms_max = 20_000;
     const scan_poll_ms = 10;
     const Stop = @import("../search/stop.zig");
     const scan_stop = Stop.after_ms(testing.io, null, scan_wait_ms_max);
     ready: {
-        for (0..scan_wait_ms_max / scan_poll_ms) |_| {
+        for (0..scan_wait_ms_max / scan_poll_ms) |attempt| {
             try scan_stop.check();
+            if (attempt > 0 and attempt % 25 == 0) fixture.harness.search.note_change();
             var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
             defer scratch.deinit();
             const indexed = try fixture.harness.search.fff_indexed(

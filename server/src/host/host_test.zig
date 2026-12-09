@@ -5765,6 +5765,7 @@ test "host: session/items serves a worker run folder before a cursor" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
     const root_rel = try paths.join(gpa, .native, &.{ ".zig-cache/tmp", &tmp.sub_path });
     defer gpa.free(root_rel);
     const root = try paths.real_path(gpa, io, root_rel);

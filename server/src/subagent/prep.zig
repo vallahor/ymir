@@ -1317,7 +1317,7 @@ fn expect_single_add(layout: Checkout) !void {
         testing.allocator,
         memory.allocator(),
         catalog,
-        "return subagent.code{task='t', scout_skip='known'}",
+        "return subagent.code{task='t', accept={'ok'}, scout_skip='known'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!result.failed);
