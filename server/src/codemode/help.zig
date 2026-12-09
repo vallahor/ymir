@@ -397,8 +397,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "decisions/entries/messages/events (created_at/updated_at).\n" ++
         "Handles, Pipelines & Handoffs (qid):\n" ++
         "- Every query returns r.qid. Page: continue=r.qid; refine: from=r.qid; reprint: " ++
-        "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table\">} (or pipe=) or " ++
-        "query{from=\"<table\">, paths=r.qid}.\n" ++
+        "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table>\"} (or pipe=) or " ++
+        "query{from=\"<table>\", paths=r.qid}.\n" ++
         "- Deterministic subagent handoff: subagent.code{task=..., accept={\"<check>\"}, " ++
         "query={{clone=r.qid}}}.\n" ++
         "Combos:\n" ++

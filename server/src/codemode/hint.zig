@@ -1877,12 +1877,62 @@ fn closest_name(bad: []const u8, candidates: []const []const u8) ?[]const u8 {
     var best_dist: usize = NEAR_DISTANCE_MAX + 1;
     for (candidates) |cand| {
         const d = edit_distance(bad, cand);
+        if (d == 0) return null;
         if (d < best_dist) {
             best_dist = d;
             best = cand;
         }
     }
     return best;
+}
+
+const YmirEntityField = struct {
+    col: []const u8,
+    entity: []const u8,
+};
+
+fn ymir_unknown_entity_field(msg: []const u8) ?YmirEntityField {
+    const prefix = "query: unknown field ";
+    const at = std.mem.find(u8, msg, prefix) orelse return null;
+    const after = std.mem.trimStart(u8, msg[at + prefix.len ..], " \t");
+    if (after.len == 0) return null;
+    var col: []const u8 = "";
+    var rest: []const u8 = "";
+    if (after[0] == '\'' or after[0] == '"') {
+        const q = after[0];
+        const end = std.mem.findScalar(u8, after[1..], q) orelse return null;
+        if (end == 0) return null;
+        col = after[1 .. 1 + end];
+        rest = after[1 + end + 1 ..];
+    } else {
+        var end: usize = 0;
+        while (end < after.len and (std.ascii.isAlphanumeric(after[end]) or
+            after[end] == '_' or after[end] == '-' or after[end] == '.')) : (end += 1)
+        {}
+        if (end == 0) return null;
+        col = after[0..end];
+        rest = after[end..];
+    }
+    if (!std.mem.startsWith(u8, rest, " in ")) return null;
+    const entity = token_after_any(rest, &.{" in "}) orelse return null;
+    return .{ .col = col, .entity = entity };
+}
+
+fn has_query_prefix(msg: []const u8) bool {
+    return has(msg, "query:") or has(msg, "file_query:") or
+        has(msg, "git_query:") or has(msg, "obs_query:") or
+        has(msg, "dep_graph:");
+}
+
+fn is_ast_query_error(msg: []const u8) bool {
+    return has(msg, "unknown node kind") or
+        has(msg, "unknown AST node kind") or
+        has(msg, "unknown AST field name") or
+        has(msg, "unknown AST capture name") or
+        has(msg, "AST query syntax error") or
+        has(msg, "AST query compile failed") or
+        has(msg, "invalid AST query") or
+        has(msg, "incompatible tree-sitter language ABI");
 }
 
 fn token_after_any(msg: []const u8, markers: []const []const u8) ?[]const u8 {
@@ -1933,6 +1983,7 @@ fn query_example_for_entity(arena: Allocator, entity: []const u8) Allocator.Erro
         file,
         git_window,
         git_path,
+        git_symbol_history,
         git_plain,
         obs_logs,
         plain,
@@ -1961,7 +2012,7 @@ fn query_example_for_entity(arena: Allocator, entity: []const u8) Allocator.Erro
         .{ "git_churn", .git_window },
         .{ "git_coupled", .git_window },
         .{ "blame", .git_path },
-        .{ "symbol_history", .git_path },
+        .{ "symbol_history", .git_symbol_history },
         .{ "commits", .git_plain },
         .{ "diff", .git_plain },
         .{ "hunks", .git_plain },
@@ -1977,6 +2028,8 @@ fn query_example_for_entity(arena: Allocator, entity: []const u8) Allocator.Erro
         .file => arena.print("query{{from=\"{s}\", path=\"config\", limit=20}}", .{entity}),
         .git_window => arena.print("query{{from=\"{s}\", window=50, limit=10}}", .{entity}),
         .git_path => arena.print("query{{from=\"{s}\", path=\"src/main.zig\"}}", .{entity}),
+        .git_symbol_history => "query{from=\"symbol_history\", path=\"src/main.zig\", " ++
+            "symbol=\"main\"}",
         .git_plain => arena.print("query{{from=\"{s}\", limit=20}}", .{entity}),
         .obs_logs => "query{from=\"logs\", path=\"run.log\", tail=100}",
         .plain => arena.print("query{{from=\"{s}\", limit=20}}", .{entity}),
@@ -2009,10 +2062,9 @@ fn query_example_for_op(op: QueryOp) []const u8 {
 }
 
 fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Error!?[]const u8 {
-    const is_query_ctx = has(msg, "query:") or has(msg, "file_query:") or
-        has(msg, "git_query:") or has(msg, "obs_query:") or
+    const is_query_ctx = has_query_prefix(msg) or
         has(msg, "unknown query field") or has(msg, "unknown entity") or
-        has(msg, "unknown node kind") or has(msg, "invalid AST query") or
+        is_ast_query_error(msg) or
         has(code, "query{") or has(code, "query(");
     if (!is_query_ctx) return null;
 
@@ -2054,8 +2106,14 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
             "query{from=d.qid, to=\"callers\"}";
     }
 
+    // Detect Ymir entity column errors (`query: unknown field <col> in <entity>`)
+    // before Branch 3 so they route to Branch 5 instead of matching QueryField.
+    const entity_field = ymir_unknown_entity_field(msg);
+
     // 3. Unknown top-level field (including table=/filter=/fields=/sort=/order=).
-    if (has(msg, "query: unknown field") or has(msg, "unknown query field")) {
+    if (entity_field == null and (has(msg, "query: unknown field") or
+        has(msg, "unknown query field")))
+    {
         const bad = token_after_any(msg, &.{
             "query: unknown field ",
             "unknown query field ",
@@ -2099,9 +2157,18 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
     }
 
     // 5. Unknown column or all selected fields unknown.
-    if (has(msg, "query: unknown column") or has(msg, "all selected fields are unknown")) {
-        const bad = token_after_any(msg, &.{"query: unknown column "});
-        const tbl = token_after_any(msg, &.{ " on ", "unknown on " }) orelse "runs";
+    if (entity_field != null or has(msg, "query: unknown column") or
+        has(msg, "all selected fields are unknown"))
+    {
+        const bad = if (entity_field) |ef|
+            ef.col
+        else
+            token_after_any(msg, &.{"query: unknown column "});
+        const tbl = if (entity_field) |ef|
+            ef.entity
+        else
+            token_after_any(msg, &.{ " on related table ", " on ", "unknown on " }) orelse
+                "runs";
         if (bad) |col| {
             return try arena.print(
                 "Error: unknown column '{s}' on '{s}'.\n" ++
@@ -2152,13 +2219,18 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
 
     // 7. Unknown/invalid operator, aggregation, or format.
     if (has(msg, "unknown operator") or has(msg, "unknown_operator") or
+        has(msg, "unknown having operator") or
         has(msg, "invalid operator") or has(msg, "unsupported operator"))
     {
-        const bad = token_after_any(msg, &.{
-            "unknown operator ",
-            "invalid operator ",
-            "unsupported operator ",
-        });
+        const bad = if (has(msg, "unknown operator in \"where\""))
+            null
+        else
+            token_after_any(msg, &.{
+                "unknown having operator ",
+                "unknown operator ",
+                "invalid operator ",
+                "unsupported operator ",
+            });
         if (bad) |op| {
             const matched: ?QueryOp = if (std.meta.stringToEnum(QueryOpMistake, op)) |m|
                 m.canonical()
@@ -2203,15 +2275,13 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
             "queries={...}).\n" ++
             "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")";
     }
-    if (has(msg, "unknown node kind") or has(msg, "invalid AST query")) {
+    if (is_ast_query_error(msg)) {
         return "Error: invalid AST query or unknown tree-sitter node kind.\n" ++
             "Next step: query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
             "match=\"(function_declaration name: (identifier) @name)\"} -- or use " ++
             "from=\"symbols\"; see contract(\"query\")";
     }
-    if (has(msg, "query:") or has(msg, "file_query:") or has(msg, "git_query:") or
-        has(msg, "obs_query:"))
-    {
+    if (has_query_prefix(msg)) {
         const line_end = std.mem.findScalar(u8, msg, '\n') orelse msg.len;
         const first = std.mem.trim(u8, msg[0..line_end], " \t\r");
         const clean = if (std.mem.startsWith(u8, first, "Error: "))
@@ -2364,4 +2434,129 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.startsWith(u8, parse_err, "Error: query: limit must be 1..200"));
     try testing.expect(std.mem.find(u8, parse_err, "Next step: query{from=") != null);
+
+    // Ymir entity column errors route to unknown-column recovery, not QueryField.
+    const ymir_cots = try hint_for(
+        arena,
+        "query{from='runs', select={'id','cots'}}",
+        "query: unknown field cots in runs; fields: id, state, cost",
+        &.{},
+    );
+    try testing.expect(
+        std.mem.startsWith(u8, ymir_cots, "Error: unknown column 'cots' on 'runs'."),
+    );
+    try testing.expect(
+        std.mem.find(u8, ymir_cots, "Next step: query{from=\"runs\", limit=5}") != null,
+    );
+    try testing.expect(std.mem.find(u8, ymir_cots, "unknown query field") == null);
+
+    const ymir_stat = try hint_for(
+        arena,
+        "query{from='runs', where={stat='failed'}}",
+        "query: unknown field stat in runs; fields: id, state, cost",
+        &.{},
+    );
+    try testing.expect(
+        std.mem.startsWith(u8, ymir_stat, "Error: unknown column 'stat' on 'runs'."),
+    );
+    try testing.expect(
+        std.mem.find(u8, ymir_stat, "Next step: query{from=\"runs\", limit=5}") != null,
+    );
+    try testing.expect(std.mem.find(u8, ymir_stat, "unknown query field") == null);
+
+    const ymir_rel = try hint_for(
+        arena,
+        "query{from='runs', select={'plan.nope'}}",
+        "query: unknown field nope in plans (runs.plan -> plans); fields: id, title, state",
+        &.{},
+    );
+    try testing.expect(
+        std.mem.startsWith(u8, ymir_rel, "Error: unknown column 'nope' on 'plans'."),
+    );
+    try testing.expect(
+        std.mem.find(u8, ymir_rel, "Next step: query{from=\"plans\", limit=5}") != null,
+    );
+
+    // Related-table SQLite column error extracts target table, not 'related'.
+    const rel_col = try hint_for(
+        arena,
+        "query{from='steps', select={'plan.foo'}}",
+        "query: unknown column 'foo' on related table 'plans'",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, rel_col, "Error: unknown column 'foo' on 'plans'."));
+    try testing.expect(
+        std.mem.find(u8, rel_col, "Next step: query{from=\"plans\", limit=5}") != null,
+    );
+    try testing.expect(std.mem.find(u8, rel_col, "'related'") == null);
+
+    // file_query unknown operator in "where" falls through to generic valid-operators hint.
+    const file_op = try hint_for(
+        arena,
+        "query{from='json', path='config', where={port={nope=1}}}",
+        "query: unknown operator in \"where\"",
+        &.{},
+    );
+    try testing.expect(std.mem.startsWith(u8, file_op, "Error: unknown query operator (valid: "));
+    try testing.expect(std.mem.find(u8, file_op, "Next step: query{from=\"runs\"") != null);
+    try testing.expect(std.mem.find(u8, file_op, "closest:") == null);
+    try testing.expect(std.mem.find(u8, file_op, "'in'") == null);
+
+    // Exact candidate match in closest_name never suggests itself or a neighbor.
+    const exact_op = try hint_for(
+        arena,
+        "query{from='runs', where={plan={eq=1}}}",
+        "query: unknown operator eq on runs.plan; operators: in, null",
+        &.{},
+    );
+    try testing.expect(
+        std.mem.startsWith(u8, exact_op, "Error: unknown query operator 'eq' (valid: "),
+    );
+    try testing.expect(std.mem.find(u8, exact_op, "closest:") == null);
+
+    // Real AST compile errors match AST recovery branch even without code context.
+    const ast_msgs = [_][]const u8{
+        "[zig] unknown AST node kind \"nope\" at offset 1",
+        "[zig] unknown AST field name \"bad\" at offset 4",
+        "[zig] unknown AST capture name \"@bad\" at offset 8",
+        "[zig] AST query syntax error at offset 0",
+        "AST query compile failed",
+    };
+    for (ast_msgs) |ast_msg| {
+        const got = try hint_for(arena, "", ast_msg, &.{});
+        try testing.expect(std.mem.startsWith(u8, got, "Error: invalid AST query"));
+        try testing.expect(std.mem.find(u8, got, "Next step: query{from=\"ast\"") != null);
+    }
+
+    // symbol_history recovery example includes required symbol=.
+    const sym_hist = try hint_for(
+        arena,
+        "query{from='symbol_histor'}",
+        "query: unknown entity 'symbol_histor'",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, sym_hist, "closest: 'symbol_history'") != null);
+    try testing.expect(std.mem.find(u8, sym_hist, "path=\"src/main.zig\"") != null);
+    try testing.expect(std.mem.find(u8, sym_hist, "symbol=\"main\"") != null);
+
+    // dep_graph: prefix and unknown having operator coverage.
+    const dep_err = try hint_for(
+        arena,
+        "",
+        "dep_graph: request must be a JSON object",
+        &.{},
+    );
+    try testing.expect(
+        std.mem.startsWith(u8, dep_err, "Error: dep_graph: request must be a JSON object"),
+    );
+    try testing.expect(std.mem.find(u8, dep_err, "Next step: query{from=") != null);
+
+    const having_op = try hint_for(
+        arena,
+        "query{from='runs', group='state', agg={n='count'}, having={n={gte=2}}}",
+        "query: unknown having operator 'gte'",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, having_op, "closest: 'ge'") != null);
+    try testing.expect(std.mem.find(u8, having_op, "Next step: query{") != null);
 }
