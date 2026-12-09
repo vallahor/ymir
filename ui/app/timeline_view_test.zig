@@ -463,7 +463,7 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
         \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
         \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change a.zig"}},
         \\ {"id":"i_2","kind":"tool_call","status":"running","data":{"tool":"codemode","args":{"code":"edit(a)"},"x-ymir/call_id":"c_1"}},
-        \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"one","newText":"two"},
+        \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","old":"one","new":"two"},
         \\  "output":"Edited a.zig","parent":"i_2","x-ymir/call_id":"c_1/1"}},
         \\ {"id":"i_4","kind":"agent_message","status":"running","data":{"text":"one two three"}}]}
     ;
@@ -546,7 +546,7 @@ test "timeline_view: a backend script item without nested items draws its edit's
     const json =
         \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
         \\ {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\  "args":{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"},
+        \\  "args":{"code":"tools.edit{path='owned.txt', old='old', new='new'}"},
         \\  "output":"product-summary","x-ymir/call_id":"call-1","result":{"ms":3,
         \\  "nestedCalls":{"calls":[{"arguments":{"path":"owned.txt"},
         \\  "details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"},
@@ -1737,7 +1737,7 @@ test "tool card: a tab in an output line and in a diff line is four columns wide
 
     var edit = try MarkdownFrame.init_tool(
         "edit",
-        "\"args\":{\"path\":\"a.lua\",\"oldText\":\"a\",\"newText\":\"\\tb\"}",
+        "\"args\":{\"path\":\"a.lua\",\"old\":\"a\",\"new\":\"\\tb\"}",
         "completed",
     );
     defer edit.deinit();
@@ -1753,7 +1753,7 @@ test "tool card: a tab in an output line and in a diff line is four columns wide
 test "tool card: a diff line's bar and sign take the theme's diff inks" {
     var edit = try MarkdownFrame.init_tool(
         "edit",
-        "\"args\":{\"path\":\"a.lua\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        "\"args\":{\"path\":\"a.lua\",\"old\":\"a\",\"new\":\"b\"}",
         "completed",
     );
     defer edit.deinit();
@@ -4110,7 +4110,7 @@ test "script card: a long script line wraps inside the card under its indent" {
     for (1..40) |n| try line.print(gpa, " + w{d:0>2}", .{n});
     try line.appendSlice(gpa, " + LASTWORD");
     const fields = try std.mem.concat(gpa, u8, &.{
-        "\"args\":{\"code\":\"tools.edit{path=\\\"a.zig\\\", oldText=[=[\\n",
+        "\"args\":{\"code\":\"tools.edit{path=\\\"a.zig\\\", old=[=[\\n",
         line.items,
         "\\n]=]}\"},\"output\":\"done\"",
     });
@@ -4155,7 +4155,7 @@ test "script card: a long script line wraps inside the card under its indent" {
     _ = try f.record();
     try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
     const code = try std.mem.concat(gpa, u8, &.{
-        "tools.edit{path=\"a.zig\", oldText=[=[\n", line.items, "\n]=]}",
+        "tools.edit{path=\"a.zig\", old=[=[\n", line.items, "\n]=]}",
     });
     defer gpa.free(code);
     // The test renderer keeps the start of a copy.

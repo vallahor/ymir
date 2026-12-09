@@ -1197,11 +1197,11 @@ const diff_snapshot_json =
     \\ "items":[
     \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Rename them"}},
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","edits":[
-    \\   {"oldText":"const a = 1;\nconst b = 2;","newText":"const alpha = 1;\nconst beta = 2;"},
-    \\   {"oldText":"fn f() void {}\nfn g() void {}\n","newText":"fn first() void {}\nfn second() void {}\nfn third() void {}\n"}]},
+    \\   {"old":"const a = 1;\nconst b = 2;","new":"const alpha = 1;\nconst beta = 2;"},
+    \\   {"old":"fn f() void {}\nfn g() void {}\n","new":"fn first() void {}\nfn second() void {}\nfn third() void {}\n"}]},
     \\   "output":"Edited a.zig (2 changes)","x-ymir/call_id":"c_1"}},
-    \\  {"id":"i_3","kind":"tool_call","status":"failed","data":{"tool":"edit","args":{"path":"b.zig","oldText":"x","newText":"y"},
-    \\   "error":"oldText not found","x-ymir/call_id":"c_2"}},
+    \\  {"id":"i_3","kind":"tool_call","status":"failed","data":{"tool":"edit","args":{"path":"b.zig","old":"x","new":"y"},
+    \\   "error":"old not found","x-ymir/call_id":"c_2"}},
     \\  {"id":"i_4","kind":"file_change","status":"completed","data":{"path":"c.zig","kind":"modify",
     \\   "diff":"--- a/c.zig\n+++ b/c.zig\n@@ -1 +1 @@\n-old\n+new"}}
     \\ ]}
@@ -1261,12 +1261,12 @@ const script_snapshot_json =
     \\{"snapshot_seq":3,"session":{"id":"s_beta","status":"idle","last_seq":3},
     \\ "items":[
     \\  {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":
-    \\   "-- rename in two files\nlocal paths = {\"a.zig\", 'b.zig'}\nfor i = 1, #paths do\n  tools.edit{path = paths[i], oldText = \"x\", newText = [[y\nz]]}\nend\n--[==[ a long\ncomment ]==] return 0x1F + 2.5e3\ntext(\"done\")\n"},
+    \\   "-- rename in two files\nlocal paths = {\"a.zig\", 'b.zig'}\nfor i = 1, #paths do\n  tools.edit{path = paths[i], old = \"x\", new = [[y\nz]]}\nend\n--[==[ a long\ncomment ]==] return 0x1F + 2.5e3\ntext(\"done\")\n"},
     \\   "output":"done","x-ymir/call_id":"c_1","x-ymir/highlight":[{"field":"args.code","spans":[
     \\    [0,22,12],[23,5,1],[37,1,14],[38,7,8],[47,7,8],[54,1,14],[56,3,2],[64,1,10],[74,2,2],
-    \\    [85,4,5],[117,3,8],[132,7,8],[141,3,1],[145,26,12],[172,6,2],[179,4,10],[186,5,10],
-    \\    [192,4,5],[197,6,8]]}]}},
-    \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"x","newText":"y\nz"},
+    \\    [85,4,5],[113,3,8],[124,7,8],[133,3,1],[137,26,12],[164,6,2],[171,4,10],[178,5,10],
+    \\    [184,4,5],[189,6,8]]}]}},
+    \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","old":"x","new":"y\nz"},
     \\   "parent":"i_1","x-ymir/call_id":"c_1/1"}}
     \\ ]}
 ;
@@ -1321,21 +1321,21 @@ const patch_snapshot_json =
     \\ "items":[
     \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change them"}},
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode",
-    \\   "args":{"code":"tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}\ntools.write{path=\"b.zig\",content=\"x\"}"},
+    \\   "args":{"code":"tools.edit{path=\"a.zig\",old=\"one\",new=\"two\"}\ntools.write{path=\"b.zig\",content=\"x\"}"},
     \\   "output":"done","x-ymir/call_id":"c_1","result":{"nestedCalls":{"calls":[
     \\    {"id":"c_1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
     \\     "details":{"patch":"@@ -1,3 +1,3 @@\n const a = 0;\n-const b = one;\n+const b = two;\n const c = 2;\n"}},
     \\    {"id":"c_1/2","name":"write","status":"ok","arguments":{"path":"b.zig"},
     \\     "details":{"patch":"@@ -0,0 +1,5 @@\n+x1\n+x2\n\\ patch cut: 3 more lines not shown\n"}}],
     \\   "complete":false,"omitted":1}}}},
-    \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"one","newText":"two"},
+    \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","old":"one","new":"two"},
     \\   "result":{"path":"a.zig","edits":1,"line":2,"patch":"@@ -1,3 +1,3 @@\n const a = 0;\n-const b = one;\n+const b = two;\n const c = 2;\n"},
     \\   "parent":"i_2","x-ymir/call_id":"c_1/1"}},
-    \\  {"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"c.zig","oldText":"old","newText":"new"},
+    \\  {"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"c.zig","old":"old","new":"new"},
     \\   "output":"Edited c.zig","result":{"path":"c.zig","edits":1,"line":4,"patch":"@@ -3,3 +3,3 @@\n fn f() void {\n-    old();\n+    new();\n }\n"},
     \\   "x-ymir/call_id":"c_2","x-ymir/highlight":[{"field":"result.patch","spans":[
     \\    [17,2,1],[20,1,5],[24,4,4],[36,3,5],[48,3,5]]}]}},
-    \\  {"id":"i_5","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"d.zig","oldText":"x","newText":"y"},
+    \\  {"id":"i_5","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"d.zig","old":"x","new":"y"},
     \\   "output":"Edited d.zig","x-ymir/call_id":"c_3"}}
     \\ ]}
 ;
