@@ -2969,11 +2969,20 @@ test "settings chat: word editing mode toggles granular vs standard and updates 
     s.app.focus = .composer;
     s.app.composer.set_text("foo_bar");
     try s.settle();
-    try s.renderer.press_key(.backspace, .{ .super = true });
+    try s.renderer.press_key(.backspace, .{ .alt = true });
     try s.settle();
     try testing.expectEqualStrings("foo_", s.app.composer.text());
+    try s.renderer.press_key(.backspace, .{ .super = true });
+    try s.settle();
+    try testing.expectEqualStrings("", s.app.composer.text());
 
     s.app.client_settings.word_edit_mode = .default;
+    s.app.composer.set_text("foo_bar");
+    try s.settle();
+    try s.renderer.press_key(.backspace, .{ .alt = true });
+    try s.settle();
+    try testing.expectEqualStrings("", s.app.composer.text());
+
     s.app.composer.set_text("foo_bar");
     try s.settle();
     try s.renderer.press_key(.backspace, .{ .super = true });

@@ -23,7 +23,7 @@ pub const WordScope = *const fn (text: []const u8, caret: u32) ?Range;
 
 /// How word and line editing keys behave in a text field or editor.
 pub const WordEditMode = enum(u8) {
-    /// Cmd/Ctrl steps sub-words (`code_word_target`) across all text; Alt jumps to line start/end.
+    /// Alt/Ctrl steps sub-words (`code_word_target`) across all text; Cmd jumps to line start/end.
     granular,
     /// Standard OS bindings: Alt/Ctrl steps whole words (sub-words inside a word scope);
     /// Cmd jumps to line start/end.

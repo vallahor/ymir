@@ -52,10 +52,10 @@ const GROUPS = [_]Group{
         .{ .label = "Close a menu, cancel an edit", .keys = "Esc" },
     } },
     .{ .title = "Editing", .keys = &.{
-        .{ .label = "Previous / next sub-word", .keys = "⌘←  ⌘→" },
-        .{ .label = "Delete sub-word", .keys = "⌘⌫  ⌘⌦" },
-        .{ .label = "Line start / end", .keys = "⌥←  ⌥→" },
-        .{ .label = "Delete to line start / end", .keys = "⌥⌫  ⌥⌦" },
+        .{ .label = "Previous / next sub-word", .keys = "⌥←  ⌥→" },
+        .{ .label = "Delete sub-word", .keys = "⌥⌫  ⌥⌦" },
+        .{ .label = "Line start / end", .keys = "⌘←  ⌘→" },
+        .{ .label = "Delete to line start / end", .keys = "⌘⌫  ⌘⌦" },
     } },
 };
 
@@ -94,16 +94,6 @@ pub fn draw_with_options(
                     1 => if (send_key == .cmd_enter) "⌘⇧↩" else "⌘↩",
                     2 => if (send_key == .cmd_enter) "↩" else "⇧↩",
                     else => shortcut.keys,
-                },
-                3 => switch (word_edit_mode) {
-                    .granular => shortcut.keys,
-                    .default => switch (index) {
-                        0 => "⌥←  ⌥→",
-                        1 => "⌥⌫  ⌥⌦",
-                        2 => "⌘←  ⌘→",
-                        3 => "⌘⌫  ⌘⌦",
-                        else => shortcut.keys,
-                    },
                 },
                 else => shortcut.keys,
             };
@@ -205,8 +195,11 @@ test "settings keyboard: word edit mode adapts Editing labels and keycaps" {
         var h: Harness = .{ .mode = .granular };
         _ = try t.settle(ctx, &h);
         const rec = t.recorded();
+        var buf: [KEY_TEXT_BYTES_MAX]u8 = undefined;
         try std.testing.expect(std.mem.find(u8, rec, "Previous / next sub-word") != null);
         try std.testing.expect(std.mem.find(u8, rec, "Delete sub-word") != null);
+        try std.testing.expect(std.mem.find(u8, rec, key_text(&buf, "⌥←  ⌥→")) != null);
+        try std.testing.expect(std.mem.find(u8, rec, key_text(&buf, "⌘←  ⌘→")) != null);
     }
     {
         var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1600 }, 1));
@@ -214,7 +207,10 @@ test "settings keyboard: word edit mode adapts Editing labels and keycaps" {
         var h: Harness = .{ .mode = .default };
         _ = try t.settle(ctx, &h);
         const rec = t.recorded();
+        var buf: [KEY_TEXT_BYTES_MAX]u8 = undefined;
         try std.testing.expect(std.mem.find(u8, rec, "Previous / next word") != null);
         try std.testing.expect(std.mem.find(u8, rec, "Delete word") != null);
+        try std.testing.expect(std.mem.find(u8, rec, key_text(&buf, "⌥←  ⌥→")) != null);
+        try std.testing.expect(std.mem.find(u8, rec, key_text(&buf, "⌘←  ⌘→")) != null);
     }
 }

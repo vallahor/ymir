@@ -509,8 +509,8 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
     {
         const mode_labels = [_][]const u8{ "Granular", "Standard" };
         const row = try SettingsRow.new("Word editing")
-            .description("Granular: ⌘ or Ctrl + arrows/delete steps sub-words " ++
-                "(camelCase, snake_case, punctuation) and Alt jumps to line edges. " ++
+            .description("Granular: ⌥ or Ctrl + arrows/delete steps sub-words " ++
+                "(camelCase, snake_case, punctuation) and ⌘ jumps to line edges. " ++
                 "Standard: OS word and line bindings")
             .dirty(cs.word_edit_mode != .granular)
             .begin(ctx, @src());
