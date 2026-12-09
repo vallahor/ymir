@@ -165,6 +165,7 @@ pub fn init(gpa: Allocator, io: Io, root: []const u8) Searcher {
 }
 
 pub fn deinit(searcher: *Searcher) void {
+    unregister_active(searcher);
     switch (searcher.fff_state) {
         .open => |*open| {
             open.index.close(&open.library.api);
@@ -175,6 +176,57 @@ pub fn deinit(searcher: *Searcher) void {
     for (searcher.covers) |cover| searcher.gpa.free(cover.start);
     searcher.setup_arena.deinit();
     searcher.* = undefined;
+}
+
+const ACTIVE_MAX: usize = 16;
+var active_lock: std.atomic.Value(bool) = .init(false);
+var active_slots: [ACTIVE_MAX]?*Searcher = @splat(null);
+
+fn lock_active() void {
+    while (active_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlock_active() void {
+    active_lock.store(false, .release);
+}
+
+/// Registers a pinned `Searcher` so in-process callers (such as `repo_query`) can reuse its warm
+/// `fff` index for the same root without opening a duplicate index. Automatically unregistered by
+/// `deinit()`.
+pub fn register_active(searcher: *Searcher) void {
+    lock_active();
+    defer unlock_active();
+    for (active_slots) |slot| {
+        if (slot == searcher) return;
+    }
+    for (&active_slots) |*slot| {
+        if (slot.* == null) {
+            slot.* = searcher;
+            return;
+        }
+    }
+}
+
+fn unregister_active(searcher: *Searcher) void {
+    lock_active();
+    defer unlock_active();
+    for (&active_slots) |*slot| {
+        if (slot.* == searcher) slot.* = null;
+    }
+}
+
+/// Returns a registered `Searcher` whose root covers `path`, or `null` when none is registered.
+pub fn find_active(path: []const u8) ?*Searcher {
+    if (path.len == 0) return null;
+    lock_active();
+    defer unlock_active();
+    for (active_slots) |slot| {
+        const s = slot orelse continue;
+        if (scope_of(s.root, path) != null) return s;
+    }
+    return null;
 }
 
 /// Once, before the first search: finds rg and keeps where fff is looked for.
@@ -310,6 +362,193 @@ pub fn ranked(
         paths.appendAssumeCapacity(try normal_separators(arena, entry.path));
     }
     return paths.items;
+}
+
+/// Frecency-ranked fuzzy file search via `fff_search` under `start`; paths are relative to
+/// `start` with `/` separators. Returns `null` when `fff` is not first, absent, fails, or
+/// lacks the optional 0.11.0 `fff_search` symbol.
+pub fn search_files(
+    searcher: *Searcher,
+    arena: Allocator,
+    start: []const u8,
+    query: []const u8,
+    limit: u32,
+    stop: Stop,
+) Error!?fff.FileSearch {
+    assert(limit >= 1 and limit <= fff.RESULTS_MAX);
+    try stop.check();
+    switch (searcher.order.load(.acquire)) {
+        .fff => {},
+        .rg, .builtin => return null,
+    }
+    const scope = scope_of(searcher.root, start) orelse return null;
+    if (!fff_scope(scope)) return null;
+    const open = try searcher.fff_open(arena, stop) orelse return null;
+    const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+    const effective_query = if (scope.len > 0)
+        if (query.len > 0)
+            try std.mem.concat(arena, u8, &.{ prefix, " ", query })
+        else
+            prefix
+    else
+        query;
+    const raw = blk: {
+        try searcher.mutex.lock(searcher.io);
+        defer searcher.mutex.unlock(searcher.io);
+        break :blk open.index.search_files(
+            &open.library.api,
+            arena,
+            effective_query,
+            limit,
+        ) catch |err| switch (err) {
+            error.Failed, error.Unsupported => return null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    };
+    var out: std.ArrayList(fff.FileHit) = try .initCapacity(arena, raw.files.len);
+    for (raw.files) |item| {
+        const norm = try normal_separators(arena, item.relative_path);
+        if (!std.mem.startsWith(u8, norm, prefix)) continue;
+        var hit = item;
+        hit.relative_path = norm[prefix.len..];
+        out.appendAssumeCapacity(hit);
+    }
+    return .{
+        .files = out.items,
+        .total_matched = if (scope.len > 0) out.items.len else raw.total_matched,
+        .total_files = raw.total_files,
+    };
+}
+
+/// Extended `fff_live_grep_ex` search under `start` supporting plain, regex, and fuzzy modes
+/// plus definition classification (`is_definition`, `total_frecency`, `fuzzy_score`). Returns
+/// `null` when `fff` is not first, absent, or fails.
+pub fn grep_ex(
+    searcher: *Searcher,
+    arena: Allocator,
+    start: []const u8,
+    query: []const u8,
+    options: fff.GrepOptions,
+    stop: Stop,
+) Error!?fff.Grep {
+    assert(options.limit >= 1 and options.limit <= fff.RESULTS_MAX);
+    try stop.check();
+    switch (searcher.order.load(.acquire)) {
+        .fff => {},
+        .rg, .builtin => return null,
+    }
+    const scope = scope_of(searcher.root, start) orelse return null;
+    if (!fff_scope(scope)) return null;
+    const open = try searcher.fff_open(arena, stop) orelse return null;
+    const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+    const text = if (scope.len > 0)
+        try std.mem.concat(arena, u8, &.{ prefix, " ", query })
+    else
+        query;
+    const raw = blk: {
+        try searcher.mutex.lock(searcher.io);
+        defer searcher.mutex.unlock(searcher.io);
+        break :blk open.index.grep_ex(
+            &open.library.api,
+            arena,
+            text,
+            options,
+            stop,
+        ) catch |err| switch (err) {
+            error.Failed => return null,
+            else => |rest| return rest,
+        };
+    };
+    return try scope_grep_hits(arena, raw, prefix);
+}
+
+/// Convenience fuzzy grep via `fff_live_grep_ex` (`.mode = .fuzzy`, `.smart_case = true`).
+/// Returns `null` when `fff` is unavailable or fails.
+pub fn fuzzy_grep(
+    searcher: *Searcher,
+    arena: Allocator,
+    start: []const u8,
+    query: []const u8,
+    limit: u32,
+    classify: fff.ClassifyMode,
+    stop: Stop,
+) Error!?fff.Grep {
+    return searcher.grep_ex(arena, start, query, .{
+        .mode = .fuzzy,
+        .limit = limit,
+        .smart_case = true,
+        .classify = classify,
+    }, stop);
+}
+
+/// Single-pass multi-pattern grep via optional `fff_multi_grep_ex` under `start`.
+/// Returns `null` when `fff` is not first, absent, fails, or lacks `fff_multi_grep_ex`.
+pub fn multi_grep(
+    searcher: *Searcher,
+    arena: Allocator,
+    start: []const u8,
+    patterns: []const []const u8,
+    constraints: ?[]const u8,
+    options: fff.GrepOptions,
+    stop: Stop,
+) Error!?fff.Grep {
+    assert(options.limit >= 1 and options.limit <= fff.RESULTS_MAX);
+    try stop.check();
+    switch (searcher.order.load(.acquire)) {
+        .fff => {},
+        .rg, .builtin => return null,
+    }
+    const scope = scope_of(searcher.root, start) orelse return null;
+    if (!fff_scope(scope)) return null;
+    const open = try searcher.fff_open(arena, stop) orelse return null;
+    const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+    const effective_constraints: ?[]const u8 = if (scope.len > 0)
+        if (constraints) |c|
+            if (c.len > 0)
+                try std.mem.concat(arena, u8, &.{ prefix, " ", c })
+            else
+                prefix
+        else
+            prefix
+    else
+        constraints;
+    const raw = blk: {
+        try searcher.mutex.lock(searcher.io);
+        defer searcher.mutex.unlock(searcher.io);
+        break :blk open.index.multi_grep(
+            &open.library.api,
+            arena,
+            patterns,
+            effective_constraints,
+            options,
+            stop,
+        ) catch |err| switch (err) {
+            error.Failed, error.Unsupported => return null,
+            else => |rest| return rest,
+        };
+    };
+    return try scope_grep_hits(arena, raw, prefix);
+}
+
+fn scope_grep_hits(
+    arena: Allocator,
+    raw: fff.Grep,
+    prefix: []const u8,
+) Allocator.Error!fff.Grep {
+    var out: std.ArrayList(fff.Hit) = try .initCapacity(arena, raw.hits.len);
+    for (raw.hits) |hit| {
+        const norm = try normal_separators(arena, hit.path);
+        if (!std.mem.startsWith(u8, norm, prefix)) continue;
+        var scoped = hit;
+        scoped.path = norm[prefix.len..];
+        out.appendAssumeCapacity(scoped);
+    }
+    return .{
+        .hits = out.items,
+        .total = if (prefix.len > 0) out.items.len else raw.total,
+        .complete = raw.complete,
+        .regex_error = raw.regex_error,
+    };
 }
 
 // fff --------------------------------------------------------------------------------------
@@ -521,7 +760,7 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
             &library.api,
             arena,
             searcher.root,
-            .{ .watch = true, .content = true },
+            .{ .watch = true, .content = true, .ai_mode = true },
         ) catch |err| switch (err) {
             error.OutOfMemory => {
                 library.close();
@@ -539,6 +778,7 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
         // The index starts with every file: the changes before it need no rescan.
         searcher.changed.store(false, .release);
         searcher.fff_state = .{ .open = .{ .library = library, .index = index, .scanned = false } };
+        register_active(searcher);
         break :blk .{ &searcher.fff_state.open, false };
     };
     const api = &open.library.api;
@@ -1368,6 +1608,86 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
     try testing.expectEqualStrings("b.txt", best[0]);
     const empty = (try searcher.ranked(arena, "", 5, Stop.after_ms(testing.io, null, 20_000))).?;
     try testing.expectEqual(2, empty.len);
+    // 0.11.0 AI methods through backends.Searcher.
+    const fsearch = (try searcher.search_files(
+        arena,
+        root,
+        "b.txt",
+        5,
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
+    try testing.expect(fsearch.files.len >= 1);
+    try testing.expectEqualStrings("b.txt", fsearch.files[0].relative_path);
+    const classified = (try searcher.grep_ex(
+        arena,
+        root,
+        "word",
+        .{ .mode = .plain, .limit = 10, .classify = .classify },
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
+    try testing.expectEqual(@as(usize, 2), classified.hits.len);
+    const fuzzy = (try searcher.fuzzy_grep(
+        arena,
+        root,
+        "wrd",
+        10,
+        .classify,
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
+    try testing.expect(fuzzy.hits.len >= 1);
+    const multi = (try searcher.multi_grep(
+        arena,
+        root,
+        &.{ "word", "missing_pat" },
+        null,
+        .{ .limit = 10, .classify = .classify },
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
+    try testing.expectEqual(@as(usize, 2), multi.hits.len);
+    try testing.expectEqual(&searcher, find_active(root).?);
+
     searcher.set_order(.rg);
     try testing.expectEqual(null, try searcher.ranked(arena, "b.txt", 5, .{ .io = testing.io }));
+    const no_stop: Stop = .{ .io = testing.io };
+    try testing.expectEqual(null, try searcher.search_files(arena, root, "b.txt", 5, no_stop));
+    try testing.expectEqual(null, try searcher.grep_ex(arena, root, "word", .{}, no_stop));
+    try testing.expectEqual(
+        null,
+        try searcher.fuzzy_grep(arena, root, "word", 5, .classify, no_stop),
+    );
+    try testing.expectEqual(
+        null,
+        try searcher.multi_grep(arena, root, &.{"word"}, null, .{}, no_stop),
+    );
+}
+
+test "search backends: AI helpers fall back cleanly when fff is missing or fake_fff fails" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const open_stop: Stop = .{ .io = testing.io };
+
+    var broken = try test_searcher(root, .{
+        .rg = "",
+        .fff = .{ .override = test_options.fake_fff },
+    });
+    defer broken.deinit();
+    try testing.expectEqual(null, try broken.search_files(arena, root, "a", 10, open_stop));
+    try testing.expectEqual(
+        null,
+        try broken.grep_ex(arena, root, "a", .{ .classify = .classify }, open_stop),
+    );
+    try testing.expectEqual(
+        null,
+        try broken.fuzzy_grep(arena, root, "a", 10, .classify, open_stop),
+    );
+    try testing.expectEqual(
+        null,
+        try broken.multi_grep(arena, root, &.{ "a", "b" }, null, .{}, open_stop),
+    );
+    try testing.expectEqual(@as(?*Searcher, null), find_active(root));
 }
