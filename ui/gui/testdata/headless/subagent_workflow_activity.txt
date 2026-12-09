@@ -1,4 +1,4 @@
-# Smoke journey for worker workflow progress line (detailed checks live in ui/app/worker_tab_test.zig).
+# Smoke journey for subagent workflow progress line (detailed checks live in ui/app/subagent_tab_test.zig).
 size 1400 900
 wait "workflow: review" 8000
 click "=workflow: review"

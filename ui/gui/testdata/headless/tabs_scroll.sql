@@ -1,4 +1,4 @@
--- Synthetic native workers for both tab scrolling directions.
+-- Synthetic native subagents for both tab scrolling directions.
 WITH RECURSIVE labels(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM labels WHERE n<7)
 INSERT INTO run(id,parent,name,state,created,data)
 SELECT 'del_'||n,parent,'del_'||n,'running',n,

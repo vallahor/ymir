@@ -468,7 +468,7 @@ pub const Window = struct {
         code_font: *i32,
         themes: *WindowThemes,
         profiles: *SubagentProfiles,
-        worker_opts: *SubagentProfiles.PageOptions,
+        subagent_opts: *SubagentProfiles.PageOptions,
         sandbox_view: *const SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
@@ -531,7 +531,7 @@ pub const Window = struct {
                 .images_folded = client_settings.images_folded,
                 .wrap_lines = client_settings.wrap_lines,
                 .tabs_wheel_reverse = client_settings.tabs_wheel_reverse,
-                .worker_bar_bottom = client_settings.worker_bar_bottom,
+                .subagent_bar_bottom = client_settings.subagent_bar_bottom,
                 .send = client_settings.send != .enter,
                 .word_edit_mode = client_settings.word_edit_mode != .granular,
                 .triggers = !std.meta.eql(client_settings.triggers, state_file.TRIGGERS_DEFAULT),
@@ -544,17 +544,19 @@ pub const Window = struct {
                 .projects_last = client_settings.projects_last,
             },
             .status_bar => .{ .status_row = status_format.value().len > 0 },
-            .workers => blk: {
+            .subagents => blk: {
                 const def = SubagentProfiles.PageOptions.DEFAULT;
                 break :blk .{
-                    .workers_max = worker_opts.workers_max != def.workers_max,
-                    .workers_max_session = worker_opts.workers_max_session !=
-                        def.workers_max_session,
-                    .workers_extra = worker_opts.workers_extra != def.workers_extra,
-                    .worker_quota = worker_opts.worker_quota_confirm != def.worker_quota_confirm,
-                    .workers_cleanup = worker_opts.workers_cleanup_s != def.workers_cleanup_s,
-                    .quit_workers = worker_opts.quit_workers != def.quit_workers,
-                    .prewalk = worker_opts.prewalk != def.prewalk,
+                    .subagents_max = subagent_opts.subagents_max != def.subagents_max,
+                    .subagents_max_session = subagent_opts.subagents_max_session !=
+                        def.subagents_max_session,
+                    .subagents_extra = subagent_opts.subagents_extra != def.subagents_extra,
+                    .subagent_quota = subagent_opts.subagent_quota_confirm !=
+                        def.subagent_quota_confirm,
+                    .subagents_cleanup = subagent_opts.subagents_cleanup_s !=
+                        def.subagents_cleanup_s,
+                    .quit_subagents = subagent_opts.quit_subagents != def.quit_subagents,
+                    .prewalk = subagent_opts.prewalk != def.prewalk,
                 };
             },
             .advanced => .{
@@ -609,7 +611,7 @@ pub const Window = struct {
                     client_settings.images_folded = false;
                     client_settings.wrap_lines = false;
                     client_settings.tabs_wheel_reverse = false;
-                    client_settings.worker_bar_bottom = false;
+                    client_settings.subagent_bar_bottom = false;
                     client_settings.send = .enter;
                     client_settings.word_edit_mode = .granular;
                     client_settings.reset_triggers();
@@ -625,15 +627,15 @@ pub const Window = struct {
                     ctx.refresh(@src());
                 },
                 .status_bar => status_format.* = .{},
-                .workers => {
+                .subagents => {
                     const def = SubagentProfiles.PageOptions.DEFAULT;
-                    worker_opts.workers_max = def.workers_max;
-                    worker_opts.workers_max_session = def.workers_max_session;
-                    worker_opts.workers_extra = def.workers_extra;
-                    worker_opts.worker_quota_confirm = def.worker_quota_confirm;
-                    worker_opts.workers_cleanup_s = def.workers_cleanup_s;
-                    worker_opts.quit_workers = def.quit_workers;
-                    worker_opts.prewalk = def.prewalk;
+                    subagent_opts.subagents_max = def.subagents_max;
+                    subagent_opts.subagents_max_session = def.subagents_max_session;
+                    subagent_opts.subagents_extra = def.subagents_extra;
+                    subagent_opts.subagent_quota_confirm = def.subagent_quota_confirm;
+                    subagent_opts.subagents_cleanup_s = def.subagents_cleanup_s;
+                    subagent_opts.quit_subagents = def.quit_subagents;
+                    subagent_opts.prewalk = def.prewalk;
                     ctx.refresh(@src());
                 },
                 .advanced => {
@@ -656,7 +658,7 @@ pub const Window = struct {
             return keyed;
         }
         const page_field: ymui.Id = switch (window.schema_page orelse .general) {
-            .workers => profiles.field,
+            .subagents => profiles.field,
             .skills => install_skills.field,
             .plugins => window.plugins.field,
             else => .none,
@@ -731,7 +733,7 @@ pub const Window = struct {
             code_font,
             themes,
             profiles,
-            worker_opts,
+            subagent_opts,
             sandbox_view,
             code_checks,
             storage_page,
@@ -1077,7 +1079,7 @@ pub const Window = struct {
         code_font: *i32,
         themes: *WindowThemes,
         profiles: *SubagentProfiles,
-        worker_opts: *SubagentProfiles.PageOptions,
+        subagent_opts: *SubagentProfiles.PageOptions,
         sandbox_view: *const SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
@@ -1162,9 +1164,9 @@ pub const Window = struct {
             return null;
         }
         if (page == .projects and pixel) {
-            window.ensure_project_thinking_root(worker_opts.project_root, ctx.now_ms);
-            const project_name = if (worker_opts.project_root.len > 0)
-                std.fs.path.basename(worker_opts.project_root)
+            window.ensure_project_thinking_root(subagent_opts.project_root, ctx.now_ms);
+            const project_name = if (subagent_opts.project_root.len > 0)
+                std.fs.path.basename(subagent_opts.project_root)
             else
                 "project";
             switch (try thinking_levels.draw_project_row(
@@ -1204,7 +1206,7 @@ pub const Window = struct {
                 ctx,
                 gpa,
                 client_settings,
-                worker_opts.project_root,
+                subagent_opts.project_root,
                 skill_names[0..skill_count],
                 auto_skills,
                 auto_skills_project,
@@ -1220,15 +1222,15 @@ pub const Window = struct {
             try SettingsPages.draw_advanced_local(ctx, client_settings, toasts);
             return action;
         }
-        if (page == .workers and pixel) {
-            window.ensure_project_thinking_root(worker_opts.project_root, ctx.now_ms);
-            worker_opts.general_thinking = window.general_thinking_of(palette, main_session);
-            worker_opts.project_thinking = &window.thinking_project;
+        if (page == .subagents and pixel) {
+            window.ensure_project_thinking_root(subagent_opts.project_root, ctx.now_ms);
+            subagent_opts.general_thinking = window.general_thinking_of(palette, main_session);
+            subagent_opts.project_thinking = &window.thinking_project;
             const action = if (main_session)
                 try window.schema_rows(ctx, palette, status, page)
             else
                 null;
-            try profiles.draw(ctx, worker_opts, palette, status);
+            try profiles.draw(ctx, subagent_opts, palette, status);
             return action;
         }
         if (page == .github) {
@@ -1308,7 +1310,7 @@ pub const Window = struct {
                 const sandbox_action: ?Action = if (pixel)
                     if (try sandbox_view.draw(
                         ctx,
-                        worker_opts.project_root.len > 0 or main_session,
+                        subagent_opts.project_root.len > 0 or main_session,
                         main_session,
                     )) |edit| .{ .chosen = .{ .sandbox = edit } } else null
                 else
@@ -1324,7 +1326,7 @@ pub const Window = struct {
                     });
                 }
                 break :blk try window.schema_rows_with_dir(ctx, palette, status, page, .{
-                    .project_dir = worker_opts.project_root,
+                    .project_dir = subagent_opts.project_root,
                     .client = client_settings,
                     .prices = ctx.metrics.unit == .pixel,
                 });
@@ -1512,7 +1514,7 @@ pub const Window = struct {
             }
         }
         if (models.prices and !prices_drawn) _ = try window.prices.draw_settings(ctx);
-        if (!shown and !(page == .workers and ctx.metrics.unit == .pixel)) {
+        if (!shown and !(page == .subagents and ctx.metrics.unit == .pixel)) {
             // The reference's section of the page, with no rows under it until the server has keys.
             const heading: ?[]const u8 = switch (page) {
                 .context => "Context summary",
@@ -2076,7 +2078,7 @@ const LocalDiffs = struct {
     images_folded: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
-    worker_bar_bottom: bool = false,
+    subagent_bar_bottom: bool = false,
     send: bool = false,
     word_edit_mode: bool = false,
     triggers: bool = false,
@@ -2084,12 +2086,12 @@ const LocalDiffs = struct {
     full_access_highlight_s: bool = false,
     projects_last: bool = false,
     status_row: bool = false,
-    workers_max: bool = false,
-    workers_max_session: bool = false,
-    workers_extra: bool = false,
-    worker_quota: bool = false,
-    workers_cleanup: bool = false,
-    quit_workers: bool = false,
+    subagents_max: bool = false,
+    subagents_max_session: bool = false,
+    subagents_extra: bool = false,
+    subagent_quota: bool = false,
+    subagents_cleanup: bool = false,
+    quit_subagents: bool = false,
     prewalk: bool = false,
     no_tree_sitter: bool = false,
     grammars_auto: bool = false,
@@ -2144,24 +2146,24 @@ const LocalDiffs = struct {
 
     fn list(diffs: LocalDiffs) [LABELS.len]bool {
         return .{
-            diffs.notify,            diffs.ask,
-            diffs.chat_width,        diffs.rail_hidden,
-            diffs.ui_scale,          diffs.contrast,
-            diffs.theme_ui,          diffs.theme_code,
-            diffs.shadows,           diffs.motion,
-            diffs.spacing,           diffs.font_ui,
-            diffs.font_code,         diffs.ui_font,
-            diffs.code_font,         diffs.images_folded,
-            diffs.wrap_lines,        diffs.tabs_wheel_reverse,
-            diffs.worker_bar_bottom, diffs.send,
-            diffs.word_edit_mode,    diffs.triggers,
-            diffs.full_access_quiet, diffs.full_access_highlight_s,
-            diffs.projects_last,     diffs.status_row,
-            diffs.workers_max,       diffs.workers_max_session,
-            diffs.workers_extra,     diffs.worker_quota,
-            diffs.workers_cleanup,   diffs.quit_workers,
-            diffs.prewalk,           diffs.no_tree_sitter,
-            diffs.grammars_auto,     diffs.vsync_off,
+            diffs.notify,              diffs.ask,
+            diffs.chat_width,          diffs.rail_hidden,
+            diffs.ui_scale,            diffs.contrast,
+            diffs.theme_ui,            diffs.theme_code,
+            diffs.shadows,             diffs.motion,
+            diffs.spacing,             diffs.font_ui,
+            diffs.font_code,           diffs.ui_font,
+            diffs.code_font,           diffs.images_folded,
+            diffs.wrap_lines,          diffs.tabs_wheel_reverse,
+            diffs.subagent_bar_bottom, diffs.send,
+            diffs.word_edit_mode,      diffs.triggers,
+            diffs.full_access_quiet,   diffs.full_access_highlight_s,
+            diffs.projects_last,       diffs.status_row,
+            diffs.subagents_max,       diffs.subagents_max_session,
+            diffs.subagents_extra,     diffs.subagent_quota,
+            diffs.subagents_cleanup,   diffs.quit_subagents,
+            diffs.prewalk,             diffs.no_tree_sitter,
+            diffs.grammars_auto,       diffs.vsync_off,
             diffs.update_check,
         };
     }

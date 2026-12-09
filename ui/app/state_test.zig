@@ -336,11 +336,11 @@ test "state: a parse dedupes pins and rejects repeated keys" {
         ,
         \\{"version":1,"version":1}
         ,
-        \\{"version":1,"settings":{"workers_budget":{"unknown":true},"workers_budget":{}}}
+        \\{"version":1,"settings":{"subagents_budget":{"unknown":true},"subagents_budget":{}}}
         ,
-        \\{"version":1,"settings":{"workers_budget":{"growth_cost":1,"growth_cost":2}}}
+        \\{"version":1,"settings":{"subagents_budget":{"growth_cost":1,"growth_cost":2}}}
         ,
-        \\{"version":1,"settings":{"workers_budget":{"unknown":true}},"settings":{}}
+        \\{"version":1,"settings":{"subagents_budget":{"unknown":true}},"settings":{}}
         ,
     }) |text| {
         errdefer std.debug.print("{s}\n", .{text});
@@ -465,7 +465,7 @@ test "state: the settings round trip" {
         .images_folded = false,
         .wrap_lines = false,
         .tabs_wheel_reverse = true,
-        .worker_bar_bottom = false,
+        .subagent_bar_bottom = false,
         .reduce_motion = true,
         .vsync_off = true,
         .spacing = .{
@@ -477,12 +477,12 @@ test "state: the settings round trip" {
             .tool_row = 1,
             .notice = 0,
             .queue = 8,
-            .worker_row = 22,
+            .subagent_row = 22,
         },
-        .workers_max = 6,
-        .workers_max_session = 3,
-        .workers_extra = 2,
-        .workers_cleanup_s = 30,
+        .subagents_max = 6,
+        .subagents_max_session = 3,
+        .subagents_extra = 2,
+        .subagents_cleanup_s = 30,
         .vcs = .jj,
         .side_active_only = true,
         .stub_days = 7,
@@ -1077,35 +1077,39 @@ test "state: the full access highlight settings" {
 
 // The weekly quota confirm line: 80 when the file has none; 0 (off) and other values survive a
 // save; a value out of range is clamped.
-test "state: the worker quota confirm setting" {
-    try testing.expectEqual(80, state_file.defaults(.{}).settings.worker_quota_confirm);
+test "state: the subagent quota confirm setting" {
+    try testing.expectEqual(80, state_file.defaults(.{}).settings.subagent_quota_confirm);
     const cases = [_]struct { []const u8, i32 }{
         .{ "{\"version\":1}", 80 },
         .{ "{\"version\":1,\"settings\":{}}", 80 },
-        .{ "{\"version\":1,\"settings\":{\"worker_quota_confirm\":0}}", 0 },
-        .{ "{\"version\":1,\"settings\":{\"worker_quota_confirm\":90}}", 90 },
-        .{ "{\"version\":1,\"settings\":{\"worker_quota_confirm\":500}}", 100 },
-        .{ "{\"version\":1,\"settings\":{\"worker_quota_confirm\":-5}}", 0 },
+        .{ "{\"version\":1,\"settings\":{\"subagent_quota_confirm\":0}}", 0 },
+        .{ "{\"version\":1,\"settings\":{\"subagent_quota_confirm\":90}}", 90 },
+        .{ "{\"version\":1,\"settings\":{\"subagent_quota_confirm\":500}}", 100 },
+        .{ "{\"version\":1,\"settings\":{\"subagent_quota_confirm\":-5}}", 0 },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var s = try parse_text(case[0]);
         defer s.deinit(gpa);
-        try testing.expectEqual(case[1], s.settings.worker_quota_confirm);
+        try testing.expectEqual(case[1], s.settings.subagent_quota_confirm);
         const data = try state_file.marshal(gpa, &s);
         defer gpa.free(data);
         var again = try parse_text(data);
         defer again.deinit(gpa);
-        try testing.expectEqual(case[1], again.settings.worker_quota_confirm);
+        try testing.expectEqual(case[1], again.settings.subagent_quota_confirm);
     }
 }
 
 // The server owns these settings (server/src/settings): a state file that has them loads, they
 // are not read, and a save never writes them.
 test "state: the server's settings in a state file are ignored and not saved" {
-    var s = try parse_text(
-        \\{"version":1,"settings":{"tools_mode":"codemode","codemode_preferred":false,"default_mode":"full","ctx":{"main":{"at":1},"workers":{"at":190000,"keep":120000}},"search":"rg","start_at":"git_root","workers_budget":{"rounds":4},"default_model":"zai/glm-5","fallback_model":"openai-chatgpt/gpt-6","ui_scale":110},"tools_mode_models":{"p/m":"codemode"}}
-    );
+    const json = "{\"version\":1,\"settings\":{\"tools_mode\":\"codemode\"," ++
+        "\"codemode_preferred\":false,\"default_mode\":\"full\",\"ctx\":{\"main\":{\"at\":1}," ++
+        "\"subagents\":{\"at\":190000,\"keep\":120000}},\"search\":\"rg\"," ++
+        "\"start_at\":\"git_root\",\"subagents_budget\":{\"rounds\":4}," ++
+        "\"default_model\":\"zai/glm-5\",\"fallback_model\":\"openai-chatgpt/gpt-6\"," ++
+        "\"ui_scale\":110},\"tools_mode_models\":{\"p/m\":\"codemode\"}}";
+    var s = try parse_text(json);
     defer s.deinit(gpa);
     // The rest of the state is read.
     try testing.expectEqual(110, s.settings.ui_scale);
@@ -1118,7 +1122,7 @@ test "state: the server's settings in a state file are ignored and not saved" {
         "\"ctx\"",
         "\"search\"",
         "start_at",
-        "workers_budget",
+        "subagents_budget",
         "default_model",
         "zai/glm-5",
         "fallback_model",

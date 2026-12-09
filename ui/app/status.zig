@@ -22,7 +22,7 @@ const themes = ymui.themes;
 const Context = ymui.Context;
 const Usage = @import("ProviderUsage.zig");
 const usage_view = @import("usage_view.zig");
-const worker_activity = @import("subagent_activity.zig");
+const subagent_activity = @import("subagent_activity.zig");
 const Error = usage_view.Error;
 const assert = std.debug.assert;
 
@@ -1071,11 +1071,11 @@ pub const Status = struct {
 
     /// The text after the ring: "42% · 84k/200k", or "–/200k" while the agent has no count.
     fn ring_text(status: *const Status, buffer: *[PART_BYTES_MAX]u8) []const u8 {
-        var window_buffer: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
-        const window = worker_activity.fmt_tokens(status.context_window, &window_buffer);
+        var window_buffer: [subagent_activity.TOKEN_BYTES_MAX]u8 = undefined;
+        const window = subagent_activity.fmt_tokens(status.context_window, &window_buffer);
         if (status.context_percent()) |percent| {
-            var used_buffer: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
-            const used = worker_activity.fmt_tokens(status.context_tokens.?, &used_buffer);
+            var used_buffer: [subagent_activity.TOKEN_BYTES_MAX]u8 = undefined;
+            const used = subagent_activity.fmt_tokens(status.context_tokens.?, &used_buffer);
             return std.mem.print(buffer, "{d}% · {s}/{s}", .{ percent, used, window }) catch
                 unreachable;
         }

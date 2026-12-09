@@ -1,27 +1,27 @@
 # No provider. Use real sidebar insertion, canonical copy, submission and navigation.
 size 1100 820
-wait "Worker reference target" 8000
+wait "Subagent reference target" 8000
 wait "Send a prompt to start"
 agent {"type":"response","command":"get_state","success":true,"data":{"sessionFile":"main","sessionId":"main"}}
 wait 250
-# Target the sidebar row (no worker tab is open).
-rclick "Worker reference target"
+# Target the sidebar row (no subagent tab is open).
+rclick "Subagent reference target"
 dump
 click "Cite in Main"
 dump
-expect "supervisor"
+expect "orchestrator"
 expect "typed-runtime-"
 expect "implementation"
-# The sidebar hover card also says supervisor. Keep absence checks scoped to the composer.
+# The sidebar hover card also says orchestrator. Keep absence checks scoped to the composer.
 move 700 500
 key cmd+a
 key cmd+c
 expect-clip "‹agent:yw_da91e6f9c88e15b4›"
 key cmd+x
 expect-clip "‹agent:yw_da91e6f9c88e15b4›"
-expect-not "supervisor"
+expect-not "orchestrator"
 key cmd+z
-expect "supervisor"
+expect "orchestrator"
 key cmd+a
 key cmd+c
 expect-clip "‹agent:yw_da91e6f9c88e15b4›"
@@ -35,19 +35,19 @@ agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
 wait "esta parado"
-expect-not "worker ID:"
+expect-not "subagent ID:"
 dump
 shot "build/complete-reference-sent-1.png" 275 80 650 220 scale 1
 shot "build/complete-reference-sent-2.png" 275 80 650 220 scale 2
-click "supervisor"
-wait "Stable worker click reached the" 5000
+click "orchestrator"
+wait "Stable subagent click reached the" 5000
 expect "intended transcript"
-# The bounded worker bar ellipsizes its return label at this panel width.
+# The bounded subagent bar ellipsizes its return label at this panel width.
 click "Back t"
 wait "esta parado"
 # Assistant full source copy must survive the clipboard and composer paste ingress.
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
-agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"‹agent:yw_da91e6f9c88e15b4›\n\n\"worker\" \"typed-runtime-implementation\" (worker ID: yw_da91e6f9c88e15b4)"}],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"‹agent:yw_da91e6f9c88e15b4›\n\n\"subagent\" \"typed-runtime-implementation\" (subagent ID: yw_da91e6f9c88e15b4)"}],"timestamp":1761700001000}}
 wait 250
 dump
 # Copy the first assistant chip across both visual lines, then paste once.
@@ -73,15 +73,15 @@ key backspace
 # Copy the second assistant chip. Its legacy envelope must survive as well.
 drag 289 255 410 280
 key cmd+c
-expect-clip "\"worker\" \"typed-runtime-implementation\" (worker ID: yw_da91e6f9c88e15b4)"
+expect-clip "\"subagent\" \"typed-runtime-implementation\" (subagent ID: yw_da91e6f9c88e15b4)"
 key escape
 click 350 735
 key cmd+v
-expect-not "worker ID:"
+expect-not "subagent ID:"
 dump
 key cmd+a
 key cmd+c
-expect-clip "\"worker\" \"typed-runtime-implementation\" (worker ID: yw_da91e6f9c88e15b4)"
+expect-clip "\"subagent\" \"typed-runtime-implementation\" (subagent ID: yw_da91e6f9c88e15b4)"
 key backspace
 paste "‹agent:yw_1111111111111111›"
 key cmd+a
@@ -96,7 +96,7 @@ key cmd+c
 expect-clip "‹agent:yw_da91e6f9c88e15b4›"
 key escape
 size 720 820
-expect "supervisor"
+expect "orchestrator"
 expect "typed-runtime-"
 expect "implementation"
 dump

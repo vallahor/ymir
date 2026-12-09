@@ -1,4 +1,4 @@
-# Plan 738 wave 2: the worker cleanup modal at rest and hovered; shots compare before / after the move to the deferred
+# Plan 738 wave 2: the subagent cleanup modal at rest and hovered; shots compare before / after the move to the deferred
 # layer.
 size 1400 900
 drag 260 300 640 300

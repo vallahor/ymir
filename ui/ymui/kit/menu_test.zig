@@ -515,7 +515,7 @@ test "kit menu: dropdown primary button is independent of the caret" {
     try equal(probe.ctx.find_tag("caret").?, probe.ctx.focus);
 }
 
-// no reference test: the worker tab menu draws its pin glyph in the mark column (lane L7).
+// no reference test: the subagent tab menu draws its pin glyph in the mark column (lane L7).
 test "kit menu: an action row draws its icon in the mark column, inside the row" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();

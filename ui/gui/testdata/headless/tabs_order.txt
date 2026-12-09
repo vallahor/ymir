@@ -7,7 +7,7 @@ agent-expect prompt
 wait "=Delta task that runs long" 8000
 expect-not "PRIVATE TAB INSTRUCTIONS"
 expect-order "Alpha task that runs long" "Bravo task that runs long" "Charlie task that runs long" "Delta task that runs long"
-# drag Charlie before Alpha (the first worker tab: Main stays first)
+# drag Charlie before Alpha (the first subagent tab: Main stays first)
 down "Charlie task that runs long"
 move 600 48
 move 330 48
@@ -16,8 +16,8 @@ settle
 expect-order "Charlie task that runs long" "Alpha task that runs long" "Bravo task that runs long" "Delta task that runs long"
 # a click on a tab after a drag still opens it (the drag ended)
 click "Alpha task that runs long"
-# Admission uses the actual native worker view, not a provider transport setup.
-# The objective is centered in the read-only worker bar, below the tabs.
+# Admission uses the actual native subagent view, not a provider transport setup.
+# The objective is centered in the read-only subagent bar, below the tabs.
 move 700 400
 move 692 86
 wait "Runs on its own"

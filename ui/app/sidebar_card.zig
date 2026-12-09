@@ -1,12 +1,12 @@
-//! The hover card beside a sidebar worker or Oracle row: its role, title, identity, usage stats,
+//! The hover card beside a sidebar subagent or Oracle row: its role, title, identity, usage stats,
 //! status, description, plan progress, what it does now or its result, and what a click does.
-//! Layout and texts follow src/gui/app_sidebar_card.odin (worker_card_view, oracle_card_view,
+//! Layout and texts follow src/gui/app_sidebar_card.odin (subagent_card_view, oracle_card_view,
 //! side_card_stats, side_card) at a0301b53d.
 const std = @import("std");
 const ymui = @import("ymui");
 const app_file = @import("app.zig");
-const workers = @import("subagent_tabs.zig");
-const worker_activity = @import("subagent_activity.zig");
+const subagents = @import("subagent_tabs.zig");
+const subagent_activity = @import("subagent_activity.zig");
 
 const Context = ymui.Context;
 const elements = ymui.elements;
@@ -38,15 +38,15 @@ pub const STATS_LINES_MAX = 8;
 pub const IDENTITY_BYTES_MAX = app_file.TITLE_BYTES_MAX + " · ".len +
     app_file.SESSION_ID_BYTES_MAX;
 /// Status line with optional warning prefix, cleanup note and " · 5m ago".
-pub const METADATA_BYTES_MAX = worker_activity.STATUS_BYTES_MAX + 64;
+pub const METADATA_BYTES_MAX = subagent_activity.STATUS_BYTES_MAX + 64;
 /// Prefix trimmed from a cleanup result: the reference AWAITING_YOU
-/// (src/agent/ymir_workers.odin:83). The server sends the run result without it.
+/// (src/agent/ymir_subagents.odin:83). The server sends the run result without it.
 pub const AWAITING_YOU_PREFIX = "awaiting cleanup · needs you: ";
 
 /// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
-pub const CardKind = enum(u8) { worker, oracle, need_you };
+pub const CardKind = enum(u8) { subagent, oracle, need_you };
 
-/// One waiting worker entry shown on the "N need you" hover card.
+/// One waiting subagent entry shown on the "N need you" hover card.
 pub const NeedYouItem = struct {
     title: []const u8,
     why: []const u8 = "",
@@ -68,7 +68,7 @@ pub const View = struct {
     description: []const u8 = "",
     description_kind: DescriptionKind = .description,
     progress: []const u8 = "",
-    /// The plan step and the net of the worker.
+    /// The plan step and the net of the subagent.
     detail: []const u8 = "",
     detail_color: ColorToken = .muted,
     heading: []const u8,
@@ -80,11 +80,11 @@ pub const View = struct {
 
 /// Buffers holding formatted slices borrowed by `View` for one frame.
 pub const Buffers = struct {
-    kind: [worker_activity.METADATA_BYTES_MAX]u8 = undefined,
+    kind: [subagent_activity.METADATA_BYTES_MAX]u8 = undefined,
     identity: [IDENTITY_BYTES_MAX]u8 = undefined,
-    stats: [worker_activity.STATS_BYTES_MAX]u8 = undefined,
+    stats: [subagent_activity.STATS_BYTES_MAX]u8 = undefined,
     metadata: [METADATA_BYTES_MAX]u8 = undefined,
-    activity: [worker_activity.STATUS_BYTES_MAX]u8 = undefined,
+    activity: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined,
 };
 
 pub const Subagent = struct {
@@ -96,16 +96,16 @@ pub const Subagent = struct {
     description: []const u8 = "",
     /// Start brief shown in place of description when no explicit description is set.
     task: []const u8 = "",
-    state: workers.State,
+    state: subagents.State,
     /// Full lifecycle and usage snapshot when S8 fields are available.
-    snapshot: ?worker_activity.Snapshot = null,
+    snapshot: ?subagent_activity.Snapshot = null,
     /// Terminal result or error text.
     result: []const u8 = "",
     /// Cached planner progress summary (not the human objective).
     progress: []const u8 = "",
     /// What it does now, with its plan step and its net.
-    now: worker_activity.Now = .{},
-    /// Unix timestamp in seconds when the worker ended (0 if unknown or still running).
+    now: subagent_activity.Now = .{},
+    /// Unix timestamp in seconds when the subagent ended (0 if unknown or still running).
     ended_s: i64 = 0,
     /// Current Unix timestamp in seconds (0 if unknown).
     now_s: i64 = 0,
@@ -126,36 +126,36 @@ pub const Oracle = struct {
     ctx_tokens: i64 = 0,
     ctx_window: i64 = 0,
     cost: f64 = 0,
-    cost_kind: worker_activity.CostKind = .unknown,
+    cost_kind: subagent_activity.CostKind = .unknown,
 };
 
-/// The card of a worker (src/gui/app_sidebar_card.odin:20-55).
-pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
+/// The card of a subagent (src/gui/app_sidebar_card.odin:20-55).
+pub fn subagent_view(subagent: Subagent, buffers: *Buffers) View {
     const sidebar_mod = @import("sidebar.zig");
-    var snap = worker.snapshot orelse worker_activity.Snapshot{
-        .state = worker.state,
+    var snap = subagent.snapshot orelse subagent_activity.Snapshot{
+        .state = subagent.state,
     };
-    snap.state = worker.state;
+    snap.state = subagent.state;
 
     var identity: []const u8 = "";
-    if (worker.display) {
-        identity = worker.id;
-        if (worker.name.len > 0 and !std.mem.eql(u8, worker.name, worker.id)) {
+    if (subagent.display) {
+        identity = subagent.id;
+        if (subagent.name.len > 0 and !std.mem.eql(u8, subagent.name, subagent.id)) {
             identity = std.mem.print(&buffers.identity, "{s} · {s}", .{
-                worker.name,
-                worker.id,
+                subagent.name,
+                subagent.id,
             }) catch unreachable;
         }
     }
 
-    const stats = worker_activity.worker_stats_line(snap, &buffers.stats);
+    const stats = subagent_activity.subagent_stats_line(snap, &buffers.stats);
 
-    const failed = worker.state == .failed or worker.state == .died;
-    const running = worker.state == .running;
+    const failed = subagent.state == .failed or subagent.state == .died;
+    const running = subagent.state == .running;
     const queued = snap.is_queued();
 
-    var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
-    const base_meta = worker_activity.worker_status_text(snap, &status_buf);
+    var status_buf: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined;
+    const base_meta = subagent_activity.subagent_status_text(snap, &status_buf);
 
     var status_color: ColorToken = if (failed)
         .danger
@@ -165,7 +165,7 @@ pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
         .muted;
     var body_color: ColorToken = if (failed) .danger else .text;
     var heading: []const u8 = if (failed) "Why it failed" else "Result";
-    var body: []const u8 = worker.result;
+    var body: []const u8 = subagent.result;
     var footer: []const u8 = "Click to open its transcript";
 
     var took_buf: [sidebar_mod.TAG_BYTES_MAX + 8]u8 = undefined;
@@ -173,18 +173,18 @@ pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
     if (running) {
         heading = "Now";
         body_color = .muted;
-        if (worker.now.live) {
-            body = worker.now.line;
+        if (subagent.now.live) {
+            body = subagent.now.line;
         } else if (snap.activity != .unknown or snap.paused or snap.is_cleaning() or
             snap.is_queued() or snap.is_sleeping() or snap.reason != .none)
         {
-            body = worker_activity.worker_activity_text(snap, &buffers.activity);
+            body = subagent_activity.subagent_activity_text(snap, &buffers.activity);
         } else {
             body = "Starting…";
         }
-    } else if (worker.ended_s > 0 and worker.now_s > 0) {
+    } else if (subagent.ended_s > 0 and subagent.now_s > 0) {
         var age_buf: [sidebar_mod.TAG_BYTES_MAX]u8 = undefined;
-        const age = sidebar_mod.age_short(worker.now_s - worker.ended_s, &age_buf);
+        const age = sidebar_mod.age_short(subagent.now_s - subagent.ended_s, &age_buf);
         took = std.mem.print(&took_buf, "{s} ago", .{age}) catch "";
     }
 
@@ -192,7 +192,7 @@ pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
     var metadata: []const u8 = base_meta;
     if (snap.needs_you) {
         heading = "Its cleanup waits for you";
-        body = trim_prefix(worker.result, AWAITING_YOU_PREFIX);
+        body = trim_prefix(subagent.result, AWAITING_YOU_PREFIX);
         metadata = std.mem.print(&meta_work, "⚠ {s} · Awaiting cleanup", .{base_meta}) catch base_meta;
         status_color = .warning;
         footer = "Click to keep, retry or discard its files";
@@ -210,14 +210,14 @@ pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
             "No error details recorded."
         else if (queued)
             "Waiting for a subagent slot."
-        else if (worker.state == .sleeping)
+        else if (subagent.state == .sleeping)
             "Waiting for input or a wake signal."
         else
             "No summary recorded.";
     }
 
-    const desc = trim_blank(worker.description);
-    const task = trim_blank(worker.task);
+    const desc = trim_blank(subagent.description);
+    const task = trim_blank(subagent.task);
     const summary = if (desc.len > 0) desc else task;
     const summary_kind: DescriptionKind = if (desc.len > 0)
         .description
@@ -227,17 +227,17 @@ pub fn worker_view(worker: Subagent, buffers: *Buffers) View {
         .none;
 
     return .{
-        .kind = worker_activity.worker_metadata_label(snap, &buffers.kind),
-        .role_icon = worker_activity.worker_role_icon(snap.role, snap.specialty),
-        .title = worker.title,
+        .kind = subagent_activity.subagent_metadata_label(snap, &buffers.kind),
+        .role_icon = subagent_activity.subagent_role_icon(snap.role, snap.specialty),
+        .title = subagent.title,
         .identity = identity,
         .stats = stats,
         .metadata = metadata,
         .description = summary,
         .description_kind = summary_kind,
-        .progress = worker.progress,
-        .detail = worker.now.detail,
-        .detail_color = if (worker.now.workflow_failed) .danger else .muted,
+        .progress = subagent.progress,
+        .detail = subagent.now.detail,
+        .detail_color = if (subagent.now.workflow_failed) .danger else .muted,
         .heading = heading,
         .body = body,
         .footer = footer,
@@ -268,7 +268,7 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
     // Resident session usage only: cost, context percentage, token totals (no model prefix).
     var stats_len: usize = 0;
     const push = struct {
-        fn add(out: *[worker_activity.STATS_BYTES_MAX]u8, cur: *usize, part: []const u8) void {
+        fn add(out: *[subagent_activity.STATS_BYTES_MAX]u8, cur: *usize, part: []const u8) void {
             if (part.len == 0) return;
             if (cur.* > 0) {
                 if (cur.* + " · ".len > out.len) return;
@@ -282,37 +282,37 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
     }.add;
 
     if (oracle.cost_kind != .unknown or oracle.cost > 0) {
-        var cost_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
-        const ck: worker_activity.CostKind = if (oracle.cost_kind != .unknown)
+        var cost_buf: [subagent_activity.TOKEN_BYTES_MAX]u8 = undefined;
+        const ck: subagent_activity.CostKind = if (oracle.cost_kind != .unknown)
             oracle.cost_kind
         else
             .reported;
-        push(&buffers.stats, &stats_len, worker_activity.cost_text(ck, oracle.cost, &cost_buf));
+        push(&buffers.stats, &stats_len, subagent_activity.cost_text(ck, oracle.cost, &cost_buf));
     }
     if (oracle.ctx_window > 0 and oracle.ctx_tokens > 0) {
-        var ctx_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
+        var ctx_buf: [subagent_activity.TOKEN_BYTES_MAX]u8 = undefined;
         const pct: f64 = @as(f64, @floatFromInt(oracle.ctx_tokens)) /
             @as(f64, @floatFromInt(oracle.ctx_window)) * 100.0;
         const txt = std.mem.print(&ctx_buf, "ctx {d:.0}%", .{pct}) catch "";
         push(&buffers.stats, &stats_len, txt);
     }
-    var in_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
-    var out_buf: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
-    var tok_buf: [2 * worker_activity.TOKEN_BYTES_MAX + 16]u8 = undefined;
+    var in_buf: [subagent_activity.TOKEN_BYTES_MAX]u8 = undefined;
+    var out_buf: [subagent_activity.TOKEN_BYTES_MAX]u8 = undefined;
+    var tok_buf: [2 * subagent_activity.TOKEN_BYTES_MAX + 16]u8 = undefined;
     if (oracle.input > 0 and oracle.output > 0) {
         const tok = std.mem.print(&tok_buf, "{s} in / {s} out", .{
-            worker_activity.fmt_tokens(oracle.input, &in_buf),
-            worker_activity.fmt_tokens(oracle.output, &out_buf),
+            subagent_activity.fmt_tokens(oracle.input, &in_buf),
+            subagent_activity.fmt_tokens(oracle.output, &out_buf),
         }) catch "";
         push(&buffers.stats, &stats_len, tok);
     } else if (oracle.input > 0) {
         const tok = std.mem.print(&tok_buf, "{s} in", .{
-            worker_activity.fmt_tokens(oracle.input, &in_buf),
+            subagent_activity.fmt_tokens(oracle.input, &in_buf),
         }) catch "";
         push(&buffers.stats, &stats_len, tok);
     } else if (oracle.output > 0) {
         const tok = std.mem.print(&tok_buf, "{s} out", .{
-            worker_activity.fmt_tokens(oracle.output, &out_buf),
+            subagent_activity.fmt_tokens(oracle.output, &out_buf),
         }) catch "";
         push(&buffers.stats, &stats_len, tok);
     }
@@ -348,7 +348,7 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
     const desc = trim_blank(oracle.description);
     return .{
         .kind = "Oracle",
-        .role_icon = worker_activity.worker_role_icon(.oracle, .unknown),
+        .role_icon = subagent_activity.subagent_role_icon(.oracle, .unknown),
         .title = title,
         .identity = identity,
         .stats = buffers.stats[0..stats_len],
@@ -526,7 +526,7 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     try draw_overlay(ctx, x, y, width, height, .{ .card = &card });
 }
 
-/// Hover card beside the sidebar "N need you" count row listing waiting workers with
+/// Hover card beside the sidebar "N need you" count row listing waiting subagents with
 /// "Its cleanup waits for you:" (src/gui/app_sidebar_card.odin:46-51, 152-215).
 pub fn draw_need_you(
     ctx: *Context,
@@ -591,7 +591,7 @@ fn draw_overlay(
     _ = try ymui.Overlay.new()
         .origin(.{ .x = x, .y = y })
         .card(.{
-            .tag = "worker_card",
+            .tag = "subagent_card",
             .direction = .row,
             .width = .{ .fixed = width },
             .height = .{ .fixed = height },
@@ -630,7 +630,7 @@ const WrappedTask = struct {
     more: bool,
 };
 
-/// Wrap the first 1 or 2 non-empty lines of a worker start brief as "Task: …", keeping
+/// Wrap the first 1 or 2 non-empty lines of a subagent start brief as "Task: …", keeping
 /// line breaks and marking truncation when more text remains.
 fn wrap_task(
     scratch: std.mem.Allocator,
@@ -904,10 +904,10 @@ fn fit_role(
 
 const testing = std.testing;
 
-// reference: src/gui/app_sidebar_card.odin:20 (worker_card_view)
-test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
+// reference: src/gui/app_sidebar_card.odin:20 (subagent_card_view)
+test "sidebar_card: subagent_view includes stats, activity, cleanup and age" {
     var bufs: Buffers = .{};
-    const running = worker_view(.{
+    const running = subagent_view(.{
         .title = "Implement parser",
         .display = true,
         .name = "parser",
@@ -917,7 +917,7 @@ test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
         .progress = "Plan 2/4",
         .snapshot = .{
             .state = .running,
-            .role = .supervisor,
+            .role = .orchestrator,
             .activity = .thinking,
             .model = "anthropic/claude-sonnet-5-5",
             .input = 12_000,
@@ -934,7 +934,7 @@ test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
     try testing.expect(std.mem.find(u8, running.stats, "claude-sonnet-5-5") != null);
 
     var bufs2: Buffers = .{};
-    const cleanup = worker_view(.{
+    const cleanup = subagent_view(.{
         .title = "Cleanup lane",
         .id = "yw_2",
         .state = .done,
@@ -983,10 +983,10 @@ test "sidebar_card: oracle_view formats resident session status and usage" {
 }
 
 // reference: src/gui/app_sidebar_card_test.odin:134 (agent.AWAITING_YOU + "Retained files");
-// the prefix is src/agent/ymir_workers.odin:83.
+// the prefix is src/agent/ymir_subagents.odin:83.
 test "sidebar_card: the cleanup body drops the reference awaiting-you prefix" {
     var bufs: Buffers = .{};
-    const v = worker_view(.{
+    const v = subagent_view(.{
         .title = "entry-store",
         .id = "yw_1",
         .state = .done,
@@ -1005,9 +1005,9 @@ test "sidebar_card: real adapters give the reference card texts" {
         .id = "yw_1",
         .state = .done,
         .result = "Original result",
-        .snapshot = .{ .kind = .delegate, .state = .done, .agent = "supervisor" },
+        .snapshot = .{ .kind = .delegate, .state = .done, .agent = "orchestrator" },
     };
-    var v = worker_view(w, &bufs);
+    var v = subagent_view(w, &bufs);
     try testing.expectEqualStrings("Orchestrator", v.kind);
     try testing.expectEqualStrings("", v.description);
     try testing.expectEqual(.none, v.description_kind);
@@ -1016,7 +1016,7 @@ test "sidebar_card: real adapters give the reference card texts" {
 
     w.snapshot.?.needs_you = true;
     w.result = AWAITING_YOU_PREFIX ++ "Retained files";
-    v = worker_view(w, &bufs);
+    v = subagent_view(w, &bufs);
     try testing.expectEqualStrings("Its cleanup waits for you", v.heading);
     try testing.expectEqualStrings("Click to keep, retry or discard its files", v.footer);
     try testing.expectEqualStrings("Retained files", v.body);
@@ -1025,14 +1025,14 @@ test "sidebar_card: real adapters give the reference card texts" {
     w.snapshot.?.needs_you = false;
     w.state = .failed;
     w.result = "Storage failed";
-    v = worker_view(w, &bufs);
+    v = subagent_view(w, &bufs);
     try testing.expectEqualStrings("Why it failed", v.heading);
     try testing.expectEqualStrings("Storage failed", v.body);
     try testing.expectEqual(.danger, v.status_color);
     try testing.expectEqual(.danger, v.body_color);
 
-    // The reference Worker's zero kind is Delegate (src/agent/workers.odin:22).
-    v = worker_view(.{
+    // The reference Subagent's zero kind is Delegate (src/agent/subagents.odin:22).
+    v = subagent_view(.{
         .title = "Unnamed subagent",
         .id = "",
         .state = .queued,
@@ -1101,9 +1101,9 @@ test "sidebar_card: pack_stats wraps logical parts without splitting numbers fro
     try testing.expectEqualStrings("$0.05", lines.slice(1));
 }
 
-test "sidebar_card: worker_view falls back to task brief and omits empty description" {
+test "sidebar_card: subagent_view falls back to task brief and omits empty description" {
     var bufs: Buffers = .{};
-    const from_task = worker_view(.{
+    const from_task = subagent_view(.{
         .title = "Cleanup",
         .id = "yw_task",
         .task = "  Find stale worktrees\nKeep uncommitted edits  ",
@@ -1115,7 +1115,7 @@ test "sidebar_card: worker_view falls back to task brief and omits empty descrip
         from_task.description,
     );
 
-    const explicit = worker_view(.{
+    const explicit = subagent_view(.{
         .title = "Cleanup",
         .id = "yw_desc",
         .description = "Explicit description",
@@ -1125,7 +1125,7 @@ test "sidebar_card: worker_view falls back to task brief and omits empty descrip
     try testing.expectEqual(.description, explicit.description_kind);
     try testing.expectEqualStrings("Explicit description", explicit.description);
 
-    const blank = worker_view(.{
+    const blank = subagent_view(.{
         .title = "Cleanup",
         .id = "yw_blank",
         .description = "   ",
@@ -1136,7 +1136,7 @@ test "sidebar_card: worker_view falls back to task brief and omits empty descrip
     try testing.expectEqualStrings("", blank.description);
 }
 
-test "sidebar_card: running worker shows loading state, not empty text, in frame" {
+test "sidebar_card: running subagent shows loading state, not empty text, in frame" {
     const gpa = testing.allocator;
     const widths = [_]f32{ 520, 960 };
     for (widths) |w| {
@@ -1146,11 +1146,11 @@ test "sidebar_card: running worker shows loading state, not empty text, in frame
         defer t.deinit();
 
         const Screen = struct {
-            state: workers.State,
+            state: subagents.State,
             pub fn run(self: *@This(), c: *Context) Error!void {
                 var bufs: Buffers = .{};
-                const view = worker_view(.{
-                    .title = "Worker",
+                const view = subagent_view(.{
+                    .title = "Subagent",
                     .id = "yw_1",
                     .state = self.state,
                 }, &bufs);
@@ -1159,7 +1159,7 @@ test "sidebar_card: running worker shows loading state, not empty text, in frame
         };
         var screen: Screen = .{ .state = .running };
         _ = try t.settle(ctx, &screen);
-        try testing.expect(ctx.find_tag("worker_card") != null);
+        try testing.expect(ctx.find_tag("subagent_card") != null);
         try testing.expect(std.mem.find(u8, t.recorded(), "Now: Starting…") != null);
         try testing.expect(std.mem.find(u8, t.recorded(), "No current activity.") == null);
 

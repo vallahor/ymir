@@ -128,7 +128,7 @@ pub fn compute(
 }
 
 /// Keeps turns with failed tools, notices (including `x-ymir/notice` automatic rows), mid-turn
-/// user steers, workers, visible comm/plan tools, or a live group the user opened out of the turn
+/// user steers, subagents, visible comm/plan tools, or a live group the user opened out of the turn
 /// fold so their answers, groups, and failures stay directly visible (reference:
 /// a0301b53d:src/gui/app_compact_live.odin:81-83, 121-122; src/agent/fold.odin:53-59). Normal
 /// finished turns keep their turn fold summary row. A settled blank reply stays dropped and
@@ -145,7 +145,7 @@ pub fn clear_tool_turns(
         const row = timeline.row(@intCast(index));
         const open_group = index < ROWS_MAX and groups_open.isSet(index);
         const marks = open_group or is_failed_tool(row) or switch (row.kind) {
-            .worker, .notice => true,
+            .subagent, .notice => true,
             .user_message => row.automatic or row.steer,
             .tool_call => tool_row.is_visible_comm_tool(row.title) or
                 plan_view.is_plan_tool(row.title),
@@ -315,7 +315,7 @@ fn collect_entries(
                     len += 1;
                 }
             },
-            .command, .file_change, .worker => {
+            .command, .file_change, .subagent => {
                 buf[len] = .{ .tool = .{ .name = row.title } };
                 len += 1;
             },
@@ -824,7 +824,7 @@ test "turn_fold: keeps answer before sign-off separated only by housekeeping too
 
 // reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3181
 // no reference test: user-approved difference from a0301b53d (turn fold rule)
-test "turn_fold: counts worker, msg, and plan tools as real work blocking sign-off retention" {
+test "turn_fold: counts subagent, msg, and plan tools as real work blocking sign-off retention" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -834,7 +834,7 @@ test "turn_fold: counts worker, msg, and plan tools as real work blocking sign-o
         "mappers, and the ACP closing-segment narration filter. Both reviewers get the same " ++
         "brief before we open the pull request.";
     const work_items = [_][]const u8{
-        \\{"id":"w1","kind":"worker","status":"completed","data":{"text":"subagent"}}
+        \\{"id":"w1","kind":"subagent","status":"completed","data":{"text":"subagent"}}
         ,
         \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"ymir_msg"}}
         ,

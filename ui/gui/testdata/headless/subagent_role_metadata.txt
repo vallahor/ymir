@@ -1,6 +1,6 @@
 # Declared role shapes survive cleanup/wait presentation and narrow/wide layout.
 size 1400 900
-wait "worker: Waiting" 8000
+wait "subagent: Waiting" 8000
 expect "<Diamond>"
 expect "<Square>"
 expect "Waiting"
@@ -9,9 +9,9 @@ expect "=Done"
 expect-not "<Clock>"
 expect-not "<Broom>"
 expect-not "Done · Cleanup"
-move "worker: Waiting"
+move "subagent: Waiting"
 advance 1200
-expect "supervisor · review · worker"
+expect "orchestrator · review · subagent"
 move 800 700
 drag 260 300 480 300
 expect "=Done"
@@ -21,7 +21,7 @@ expect "<Diamond>"
 expect "<Square>"
 expect "Waiting"
 expect "Running"
-rclick "worker: Waiting"
+rclick "subagent: Waiting"
 expect "Copy ID"
 key down enter
 expect-clip "=waiting"

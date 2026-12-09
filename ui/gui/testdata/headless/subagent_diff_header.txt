@@ -1,4 +1,4 @@
-# Long worker source cannot displace totals or actions at either density.
+# Long subagent source cannot displace totals or actions at either density.
 size 1700 900
 density 1
 wait "Survey the harness" 8000
@@ -7,8 +7,8 @@ wait "Found 22 features so far"
 click "=Worktree changes"
 click "=Worktree changes"
 wait "Read-only subagent Git"
-wait "worker-only.txt"
-expect "worker edit"
+wait "subagent-only.txt"
+expect "subagent edit"
 expect "+1"
 expect "yw_911f8c8d9163ce77"
 expect "merge-base(main, HEAD)"
@@ -21,7 +21,7 @@ expect "yw_911f8c8d9163ce77"
 expect "merge-base(main, HEAD)"
 move "yw_911f8c8d9163ce77"
 advance 800
-# The path slot keeps the actual worker basename when elided.
+# The path slot keeps the actual subagent basename when elided.
 # Hover adds a second copy in the full-path tooltip; ancestor wrapping is not identity.
 expect "Read-only subagent Git"
 expect "yw_911f8c8d9163ce77" #2
@@ -39,7 +39,7 @@ density 2
 expect "Transcript patches"
 click "=All recorded edits"
 click "=Worktree changes"
-wait "worker-only.txt"
+wait "subagent-only.txt"
 expect "+1"
 expect "yw_911f8c8d9163ce77"
 size 1700 900
@@ -48,5 +48,5 @@ expect "merge-base(main, HEAD)"
 click "=Main"
 wait "=Changes"
 expect-not "Read-only subagent Git"
-expect-not "worker edit"
+expect-not "subagent edit"
 quit

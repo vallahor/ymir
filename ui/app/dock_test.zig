@@ -12,7 +12,7 @@ fn leaf_items(tree: *const Tree, item: dock.Item) []const dock.Item {
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
 // in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
 test "dock: the default tree is sidebar, chat and views side by side" {
-    try testing.expectEqualStrings("Subagent", dock.Item.worker.label());
+    try testing.expectEqualStrings("Subagent", dock.Item.subagent.label());
     const tree: Tree = .default;
     try testing.expect(tree.valid());
     try testing.expectEqual(5, tree.used());
@@ -413,7 +413,7 @@ test "dock layouts: an unknown version or a broken tree loads no tree and keeps 
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens and persists" {
-    const kinds = [_]dock.Item{ .files, .file, .plan, .worker, .settings };
+    const kinds = [_]dock.Item{ .files, .file, .plan, .subagent, .settings };
     for (kinds) |kind| {
         var tree: Tree = .default;
         try testing.expect(!tree.contains(kind));

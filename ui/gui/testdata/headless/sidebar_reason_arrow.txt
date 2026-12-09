@@ -1,6 +1,6 @@
 # A failed session row centers its icon, its title over its reason, and its age in the row
-# (reference: src/gui/app_sidebar.odin:740-765). A worker row's arrow ink centers on the
-# capital ink of its title (reference: src/gui/app_sidebar.odin:599-612). Fixture: worker_menu.
+# (reference: src/gui/app_sidebar.odin:740-765). A subagent row's arrow ink centers on the
+# capital ink of its title (reference: src/gui/app_sidebar.odin:599-612). Fixture: subagent_menu.
 size 1200 800
 wait "Send a prompt to start"
 click "alpha one"
@@ -13,8 +13,8 @@ agent {"type":"agent_start"}
 agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
 agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
-agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"codemode","arguments":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}],"timestamp":1761700001000}}
-agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"codemode","arguments":{"code":"start{task='Run the full test suite', name='test subagent', scout_skip='Fixture'}"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test subagent', scout_skip='Fixture'}"}}
 agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
 wait "=Unnamed subagent"
 agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate limit: too many requests","timestamp":1761700002000}}

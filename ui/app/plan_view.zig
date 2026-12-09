@@ -481,7 +481,7 @@ pub const PlanView = struct {
                     .n = if (ws.step > 0) @intCast(ws.step) else 0,
                     .title = ws.title,
                     .state = ws.state,
-                    .who = ws.worker orelse "",
+                    .who = ws.subagent orelse "",
                 };
             }
             const plan: Plan = .{
@@ -528,19 +528,19 @@ pub const PlanView = struct {
         return false;
     }
 
-    /// Collect cached plan IDs where `worker_id` owns at least one step (newest first).
+    /// Collect cached plan IDs where `subagent_id` owns at least one step (newest first).
     pub fn assigned_plans_for(
         view: *const PlanView,
-        worker_id: []const u8,
+        subagent_id: []const u8,
         out: []i64,
     ) []i64 {
         var n: usize = 0;
-        if (worker_id.len == 0 or out.len == 0) return out[0..0];
+        if (subagent_id.len == 0 or out.len == 0) return out[0..0];
         for (view.cache.values()) |*entry| {
             if (n >= out.len) break;
             if (entry.plan.state == .dropped) continue;
             for (entry.plan.steps) |s| {
-                if (std.mem.eql(u8, s.who, worker_id)) {
+                if (std.mem.eql(u8, s.who, subagent_id)) {
                     out[n] = entry.plan.id;
                     n += 1;
                     break;
@@ -628,7 +628,7 @@ pub fn step_icon(state: StepState) StepIcon {
 }
 
 /// Read-only scope summary (reference: src/planner/progress.odin:14).
-pub fn progress(p: Plan, step_filter: u32, worker: []const u8) Progress {
+pub fn progress(p: Plan, step_filter: u32, subagent: []const u8) Progress {
     var r: Progress = .{};
     if (p.id <= 0) return r;
     if (p.state == .dropped) {
@@ -640,8 +640,8 @@ pub fn progress(p: Plan, step_filter: u32, worker: []const u8) Progress {
     for (p.steps) |s| {
         if (step_filter != 0 and s.n != step_filter) continue;
         found = true;
-        if (step_filter != 0 and worker.len > 0 and s.who.len > 0 and
-            !std.mem.eql(u8, s.who, worker))
+        if (step_filter != 0 and subagent.len > 0 and s.who.len > 0 and
+            !std.mem.eql(u8, s.who, subagent))
         {
             r.state = .replaced;
             return r;
@@ -660,7 +660,7 @@ pub fn progress(p: Plan, step_filter: u32, worker: []const u8) Progress {
             }
         }
         if (r.next != 0 or (s.state != .todo and s.state != .active)) continue;
-        if (worker.len > 0 and !std.mem.eql(u8, s.who, worker) and
+        if (subagent.len > 0 and !std.mem.eql(u8, s.who, subagent) and
             !(step_filter > 0 and s.who.len == 0)) continue;
         var ready = true;
         for (s.needs) |need| {
@@ -707,13 +707,13 @@ pub fn progress_guidance(
     gpa: Allocator,
     maybe_plan: ?Plan,
     step_filter: u32,
-    worker: []const u8,
+    subagent: []const u8,
 ) Error![]u8 {
     const p = maybe_plan orelse return gpa.dupe(
         u8,
         "Plan unavailable. Inspect the parent plan before choosing the next action.",
     );
-    const v = progress(p, step_filter, worker);
+    const v = progress(p, step_filter, subagent);
     switch (v.state) {
         .unknown => return gpa.dupe(
             u8,
@@ -721,14 +721,14 @@ pub fn progress_guidance(
         ),
         .replaced => return gpa.dupe(
             u8,
-            "Scope replaced. Check the current assignment with the supervisor.",
+            "Scope replaced. Check the current assignment with the orchestrator.",
         ),
         .incomplete, .complete => {},
     }
     for (p.steps) |s| {
         if (step_filter > 0 and s.n != step_filter) continue;
         const fallback_blocked = v.next == 0 and s.state == .blocked and
-            (worker.len == 0 or std.mem.eql(u8, s.who, worker));
+            (subagent.len == 0 or std.mem.eql(u8, s.who, subagent));
         if (step_filter == 0 and s.n != v.next and !fallback_blocked) continue;
         const owner = if (s.who.len > 0) s.who else "unassigned";
         const detail = if (s.brief.len > 0) s.brief else s.summary;
@@ -746,13 +746,13 @@ pub fn progress_guidance(
     if (v.review_failed > 0) {
         return gpa.dupe(
             u8,
-            "Next / boundary: acceptance failed. The supervisor must resolve the failed checks.",
+            "Next / boundary: acceptance failed. The orchestrator must resolve the failed checks.",
         );
     }
     if (v.review_pending > 0) {
         return gpa.dupe(
             u8,
-            "Next / boundary: acceptance review pending. The supervisor must verify the checks.",
+            "Next / boundary: acceptance review pending. The orchestrator must verify the checks.",
         );
     }
     if (v.state == .complete) {
@@ -761,11 +761,11 @@ pub fn progress_guidance(
             "Boundary: all scoped steps ended. Skipped work is not delivered work.",
         );
     }
-    if (worker.len > 0) {
+    if (subagent.len > 0) {
         return gpa.dupe(
             u8,
             "Boundary: no eligible owned step. Remaining work is delegated or unassigned. " ++
-                "The supervisor must resolve the next assignment.",
+                "The orchestrator must resolve the next assignment.",
         );
     }
     return gpa.dupe(

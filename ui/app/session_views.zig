@@ -1,4 +1,4 @@
-//! Session preferences use wire ids, never positions in a project page or worker roster.
+//! Session preferences use wire ids, never positions in a project page or subagent roster.
 const std = @import("std");
 const ID_MAX = @import("ymir_client").client.SESSION_ID_BYTES_MAX;
 const Tabs = @import("subagent_tabs.zig").Tabs;

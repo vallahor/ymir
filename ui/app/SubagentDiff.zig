@@ -1,45 +1,45 @@
-//! The git counts of the open session's workers, for the counts slot of their sidebar rows.
-//! A count is the worker's Diff view read (`vcs/diff` with the worker) summed with the Diff
+//! The git counts of the open session's subagents, for the counts slot of their sidebar rows.
+//! A count is the subagent's Diff view read (`vcs/diff` with the subagent) summed with the Diff
 //! view's own rule (`count_result`), so a row and the view show the same numbers.
-//! The rules follow the old app's lesson docs/lessons/worker-view/sidebar-git-counts.md,
+//! The rules follow the old app's lesson docs/lessons/subagent-view/sidebar-git-counts.md,
 //! whose sidebar lost and changed its counts:
-//! - A count stays published while the worker keeps its identity (its start). Age, a failed
+//! - A count stays published while the subagent keeps its identity (its start). Age, a failed
 //!   read or a refresh that waits for its turn only mark it pending.
-//! - A poll reads at most `READS_MAX` workers: the most important due one first (running or
+//! - A poll reads at most `READS_MAX` subagents: the most important due one first (running or
 //!   cleaning, then ended within `RECENT_MS`, then the rest), then the one that waited longest.
 //! - A gone worktree keeps its last count and is not read again.
 const SubagentDiff = @This();
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 const diff_view = @import("diff_view.zig");
 
 const assert = std.debug.assert;
-const RunId = worker_tabs.RunId;
+const RunId = subagent_tabs.RunId;
 const changes = ymir_client.diff;
 const wire = ymir_client.wire;
 
-/// The roster holds at most this many workers, so no entry is evicted for a listed worker.
-pub const ENTRIES_MAX = worker_tabs.WORKERS_MAX;
+/// The roster holds at most this many subagents, so no entry is evicted for a listed subagent.
+pub const ENTRIES_MAX = subagent_tabs.SUBAGENTS_MAX;
 /// Git reads per poll.
 pub const READS_MAX = 1;
-/// Age after which the count of an active or recent worker is read again.
+/// Age after which the count of an active or recent subagent is read again.
 pub const REFRESH_MS: i64 = 5_000;
-/// Age after which the count of an old worker is read again.
+/// Age after which the count of an old subagent is read again.
 pub const OLD_REFRESH_MS: i64 = 60_000;
-/// A worker that ended this recently is still recent (its tab may be open).
+/// A subagent that ended this recently is still recent (its tab may be open).
 pub const RECENT_MS: i64 = 10 * 60_000;
 
-/// How soon a worker's count matters. Reads go to the lowest class first, so a busy sidebar
-/// cannot starve a running worker.
+/// How soon a subagent's count matters. Reads go to the lowest class first, so a busy sidebar
+/// cannot starve a running subagent.
 pub const Class = enum(u8) {
     active,
     recent,
     old,
 
-    pub fn of(state: worker_tabs.State, meta: *const worker_tabs.Meta, now_ms: i64) Class {
+    pub fn of(state: subagent_tabs.State, meta: *const subagent_tabs.Meta, now_ms: i64) Class {
         if (state == .running or meta.cleanup != .none) return .active;
         if (meta.ended_ms <= 0 or now_ms - meta.ended_ms <= RECENT_MS) return .recent;
         return .old;
@@ -60,21 +60,21 @@ pub const Counts = struct {
     deleted: u32 = 0,
     test_added: u32 = 0,
     test_deleted: u32 = 0,
-    /// The worker shares the main checkout: the counts are the shared tree's.
+    /// The subagent shares the main checkout: the counts are the shared tree's.
     shared: bool = false,
 };
 
-/// One worker of a poll.
+/// One subagent of a poll.
 pub const Candidate = struct {
     id: []const u8,
-    /// The worker's identity: a new start is another run of the worker.
+    /// The subagent's identity: a new start is another run of the subagent.
     started_ms: i64,
     class: Class,
 
     pub fn of(
         id: []const u8,
-        state: worker_tabs.State,
-        meta: *const worker_tabs.Meta,
+        state: subagent_tabs.State,
+        meta: *const subagent_tabs.Meta,
         now_ms: i64,
     ) Candidate {
         return .{ .id = id, .started_ms = meta.started_ms, .class = .of(state, meta, now_ms) };
@@ -111,10 +111,10 @@ count: u32 = 0,
 /// A read or a pending mark changed the rows since `take_redraw`: the frame loop draws again.
 redraw: bool = false,
 
-/// Starts a poll over `candidates`, the roster in its order: it forgets the workers that left
-/// and the counts of a worker that started again, returns the indexes of at most `READS_MAX`
+/// Starts a poll over `candidates`, the roster in its order: it forgets the subagents that left
+/// and the counts of a subagent that started again, returns the indexes of at most `READS_MAX`
 /// due candidates to read (lowest class first, then the longest waiting), and marks each other
-/// due worker pending.
+/// due subagent pending.
 pub fn begin(
     cache: *SubagentDiff,
     candidates: []const Candidate,
@@ -246,7 +246,7 @@ pub fn take_redraw(cache: *SubagentDiff) bool {
     return redraw;
 }
 
-/// The counts of worker `id` for its sidebar row, without the test files when `hide_tests`
+/// The counts of subagent `id` for its sidebar row, without the test files when `hide_tests`
 /// (the Diff view's switch); null: no read gave them.
 pub fn shown(
     cache: *const SubagentDiff,
@@ -279,7 +279,7 @@ pub fn count_result(arena: std.mem.Allocator, result: wire.VcsDiffResult) change
             counts.test_deleted +|= file.del;
         }
     }
-    // Keep worker totals equal to Git's even when files or omitted exceed FILES_MAX.
+    // Keep subagent totals equal to Git's even when files or omitted exceed FILES_MAX.
     if (files.files.len == diff_view.FILES_MAX and result.files.len > diff_view.FILES_MAX) {
         for (result.files[diff_view.FILES_MAX..]) |item| {
             const add: u32 = if (item.added > 0)
@@ -339,7 +339,7 @@ const testing = std.testing;
 
 const NOW_MS: i64 = 1_800_000_000_000;
 
-fn worker(id: []const u8, class: Class) Candidate {
+fn subagent(id: []const u8, class: Class) Candidate {
     return .{ .id = id, .started_ms = 1, .class = class };
 }
 
@@ -355,10 +355,10 @@ fn poll_once(cache: *SubagentDiff, candidates: []const Candidate, now_ms: i64, r
 
 // no reference test: the old app's sidebar-git-counts lesson names the rule, its test is a
 //   git fixture (see link_test.zig and host_test.zig)
-test "worker diff: a running worker is read before recent and old ones; old ones wait longer" {
+test "subagent diff: a running subagent is read before recent and old ones; old ones wait longer" {
     var cache: SubagentDiff = .{};
     var candidates = [_]Candidate{
-        worker("old", .old), worker("recent", .recent), worker("run", .active),
+        subagent("old", .old), subagent("recent", .recent), subagent("run", .active),
     };
     var picks: [READS_MAX]u32 = undefined;
     const first = cache.begin(&candidates, NOW_MS, &picks);
@@ -367,10 +367,10 @@ test "worker diff: a running worker is read before recent and old ones; old ones
     const second = cache.begin(&candidates, NOW_MS, &picks);
     try testing.expectEqualSlices(u32, &.{1}, second);
     cache.finish(candidates[1], NOW_MS, .{ .counts = SOME });
-    // The old worker waited for the higher-priority ones: it reads next.
+    // The old subagent waited for the higher-priority ones: it reads next.
     try testing.expectEqualSlices(u32, &.{0}, cache.begin(&candidates, NOW_MS, &picks));
     cache.finish(candidates[0], NOW_MS, .{ .counts = SOME });
-    // After REFRESH_MS the active and recent workers are due again; the old one is not.
+    // After REFRESH_MS the active and recent subagents are due again; the old one is not.
     const later_active = cache.begin(&candidates, NOW_MS + REFRESH_MS, &picks);
     try testing.expectEqualSlices(u32, &.{2}, later_active);
     cache.finish(candidates[2], NOW_MS + REFRESH_MS, .{ .counts = SOME });
@@ -382,11 +382,11 @@ test "worker diff: a running worker is read before recent and old ones; old ones
     try testing.expectEqual(1, poll_once(&cache, old, NOW_MS + OLD_REFRESH_MS, .failed));
 }
 
-test "worker diff: a count stays while the start stays; a late or failed read marks it pending" {
+test "subagent diff: a count stays while the start stays; a late or failed read marks it pending" {
     var cache: SubagentDiff = .{};
     const ids = [_][]const u8{ "w0", "w1", "w2", "w3" };
     var candidates: [ids.len]Candidate = undefined;
-    for (&candidates, ids) |*candidate, id| candidate.* = worker(id, .active);
+    for (&candidates, ids) |*candidate, id| candidate.* = subagent(id, .active);
     var now = NOW_MS;
     for (0..ids.len) |_| {
         try testing.expectEqual(1, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
@@ -418,14 +418,14 @@ test "worker diff: a count stays while the start stays; a late or failed read ma
     var picks: [READS_MAX]u32 = undefined;
     _ = cache.begin(&candidates, now + REFRESH_MS, &picks);
     try testing.expectEqual(null, cache.shown("w0", false));
-    // A worker that left the roster leaves the cache.
+    // A subagent that left the roster leaves the cache.
     _ = cache.begin(&.{}, now, &picks);
     try testing.expectEqual(null, cache.shown("w1", false));
 }
 
-test "worker diff: a gone worktree keeps its last count and is not read again" {
+test "subagent diff: a gone worktree keeps its last count and is not read again" {
     var cache: SubagentDiff = .{};
-    const candidates = [_]Candidate{worker("w", .active)};
+    const candidates = [_]Candidate{subagent("w", .active)};
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = SOME }));
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS + REFRESH_MS, .gone));
     const kept = cache.shown("w", false) orelse return error.CountDropped;
@@ -433,14 +433,14 @@ test "worker diff: a gone worktree keeps its last count and is not read again" {
     try testing.expect(!kept.pending);
     try testing.expectEqual(0, poll_once(&cache, &candidates, NOW_MS + OLD_REFRESH_MS, .failed));
     // A read that never gave counts shows none.
-    const fresh = [_]Candidate{worker("new", .active)};
+    const fresh = [_]Candidate{subagent("new", .active)};
     try testing.expectEqual(1, poll_once(&cache, &fresh, NOW_MS, .failed));
     try testing.expectEqual(null, cache.shown("new", false));
 }
 
-test "worker diff: hide-tests leaves the test files out of the shown count" {
+test "subagent diff: hide-tests leaves the test files out of the shown count" {
     var cache: SubagentDiff = .{};
-    const candidates = [_]Candidate{worker("w", .active)};
+    const candidates = [_]Candidate{subagent("w", .active)};
     const counts: Counts = .{ .added = 949, .deleted = 33, .test_added = 9, .test_deleted = 3 };
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = counts }));
     const all = cache.shown("w", false) orelse return error.TestExpectedCounts;
@@ -451,7 +451,7 @@ test "worker diff: hide-tests leaves the test files out of the shown count" {
     try testing.expectEqual(30, no_tests.deleted);
 }
 
-test "worker diff: count_result sums omitted files and splits test counts" {
+test "subagent diff: count_result sums omitted files and splits test counts" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const result: wire.VcsDiffResult = .{
@@ -474,7 +474,7 @@ test "worker diff: count_result sums omitted files and splits test counts" {
     try testing.expectEqual(10, counts.test_deleted);
 
     var cache: SubagentDiff = .{};
-    const candidates = [_]Candidate{worker("w", .active)};
+    const candidates = [_]Candidate{subagent("w", .active)};
     try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = counts }));
     const no_tests = cache.shown("w", true) orelse return error.TestExpectedCounts;
     try testing.expectEqual(1204, no_tests.added);

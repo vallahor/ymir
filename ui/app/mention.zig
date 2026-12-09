@@ -63,13 +63,13 @@ const FENCE_INDENT_MAX = 3;
 /// A session mention: its colon is part of the path.
 const SESSION_PREFIX = "ymir:";
 /// A subagent mention: its colon is part of the reference, not a symbol selector.
-pub const WORKER_MENTION_PREFIX = "subagent:";
-/// Canonical worker reference envelope (reference: src/gui/app_worker_refs.odin:218-219).
-pub const WORKER_REF_PREFIX = "‹agent:";
-pub const WORKER_REF_SUFFIX = "›";
-pub const WORKER_ID_BYTES_MAX = 64;
-pub const WORKER_ROLE_BYTES_MAX = 16;
-pub const WORKERS_MAX = 64;
+pub const SUBAGENT_MENTION_PREFIX = "subagent:";
+/// Canonical subagent reference envelope (reference: src/gui/app_subagent_refs.odin:218-219).
+pub const SUBAGENT_REF_PREFIX = "‹agent:";
+pub const SUBAGENT_REF_SUFFIX = "›";
+pub const SUBAGENT_ID_BYTES_MAX = 64;
+pub const SUBAGENT_ROLE_BYTES_MAX = 16;
+pub const SUBAGENTS_MAX = 64;
 
 pub const Status = enum(u8) {
     /// A path alone.
@@ -190,11 +190,11 @@ fn mention_at(text: []const u8, start: u32, symbol_len: u32) Mention {
     } else {
         const session = len - at >= SESSION_PREFIX.len and
             std.ascii.eqlIgnoreCase(text[at..][0..SESSION_PREFIX.len], SESSION_PREFIX);
-        const worker = strip_worker_mention_prefix(text[at..]) != null;
+        const subagent = strip_subagent_mention_prefix(text[at..]) != null;
         while (at < len) {
             const code_point = text_edit.code_point_at(text, at);
             if (is_space(code_point) or code_point == '`') break;
-            if (code_point == ':' and !session and !worker) {
+            if (code_point == ':' and !session and !subagent) {
                 // Only a first ASCII drive letter before a slash keeps its colon.
                 const drive = at == mention.path_start + 1 and
                     std.ascii.isAlphabetic(text[mention.path_start]) and at + 1 < len and
@@ -488,8 +488,8 @@ pub fn file_edit(text: []const u8, active: Active, path: []const u8) ?Edit {
 }
 
 /// A subagent row: `@subagent:<id>` in place of the mention's `@` and query.
-pub fn worker_edit(text: []const u8, active: Active, worker_id: []const u8) ?Edit {
-    if (!is_worker_ref_id(worker_id)) return null;
+pub fn subagent_edit(text: []const u8, active: Active, subagent_id: []const u8) ?Edit {
+    if (!is_subagent_ref_id(subagent_id)) return null;
     const mention = active.mention;
     var end = mention.path_end;
     if (mention.quoted and end < text.len and text[end] == '"') end += 1;
@@ -497,7 +497,7 @@ pub fn worker_edit(text: []const u8, active: Active, worker_id: []const u8) ?Edi
     const replace = &edit.parts[0];
     replace.* = .{ .start = mention.start, .end = end };
     const opening = if (mention.quoted) mention.path_start - 1 else mention.path_start;
-    replace.put(&.{ text[mention.start..opening], WORKER_MENTION_PREFIX, worker_id });
+    replace.put(&.{ text[mention.start..opening], SUBAGENT_MENTION_PREFIX, subagent_id });
     edit.caret = mention.start + replace.len;
     return edit;
 }
@@ -604,23 +604,23 @@ pub fn kind_of(word: []const u8) ?Kind {
     return null;
 }
 
-pub const RowKind = enum(u8) { file, kind, symbol, worker };
+pub const RowKind = enum(u8) { file, kind, symbol, subagent };
 
-/// A row of the popup: a path, a kind, a declaration, or a worker of the open session.
+/// A row of the popup: a path, a kind, a declaration, or a subagent of the open session.
 pub const Row = struct {
     kind: RowKind,
     index: u16,
 };
 
-pub const ROWS_MAX = @max(PATHS_MAX + WORKERS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
+pub const ROWS_MAX = @max(PATHS_MAX + SUBAGENTS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
 
-/// Owned display facts of one worker in the current session (value-only, no pointers).
+/// Owned display facts of one subagent in the current session (value-only, no pointers).
 pub const SubagentEntry = struct {
-    id_bytes: [WORKER_ID_BYTES_MAX]u8 = undefined,
+    id_bytes: [SUBAGENT_ID_BYTES_MAX]u8 = undefined,
     id_len: u8 = 0,
     title_bytes: [LABEL_BYTES_MAX]u8 = undefined,
     title_len: u8 = 0,
-    role_tag_bytes: [WORKER_ROLE_BYTES_MAX]u8 = undefined,
+    role_tag_bytes: [SUBAGENT_ROLE_BYTES_MAX]u8 = undefined,
     role_tag_len: u8 = 0,
     role_icon: ymui.command.Icon = .square,
 
@@ -637,9 +637,9 @@ pub const SubagentEntry = struct {
     }
 };
 
-/// Bounded worker snapshot shared by the composer and the `@` popup.
+/// Bounded subagent snapshot shared by the composer and the `@` popup.
 pub const SubagentRoster = struct {
-    entries: [WORKERS_MAX]SubagentEntry = undefined,
+    entries: [SUBAGENTS_MAX]SubagentEntry = undefined,
     count: u8 = 0,
 
     pub fn clear(roster: *SubagentRoster) void {
@@ -652,34 +652,34 @@ pub const SubagentRoster = struct {
 
     pub fn add(
         roster: *SubagentRoster,
-        worker_id: []const u8,
+        subagent_id: []const u8,
         display_title: []const u8,
         role_tag: []const u8,
         role_icon: ymui.command.Icon,
     ) void {
-        if (roster.count >= WORKERS_MAX) return;
-        if (!is_worker_ref_id(worker_id)) return;
+        if (roster.count >= SUBAGENTS_MAX) return;
+        if (!is_subagent_ref_id(subagent_id)) return;
         var entry: SubagentEntry = .{ .role_icon = role_icon };
-        @memcpy(entry.id_bytes[0..worker_id.len], worker_id);
-        entry.id_len = @intCast(worker_id.len);
+        @memcpy(entry.id_bytes[0..subagent_id.len], subagent_id);
+        entry.id_len = @intCast(subagent_id.len);
         const title_src = if (display_title.len > 0) display_title else "Subagent";
         const title_fit = clip_utf8_bytes(title_src, LABEL_BYTES_MAX);
         @memcpy(entry.title_bytes[0..title_fit.len], title_fit);
         entry.title_len = @intCast(title_fit.len);
         const role_src = if (role_tag.len > 0) role_tag else "subagent";
-        const role_fit = role_src[0..@min(role_src.len, WORKER_ROLE_BYTES_MAX)];
+        const role_fit = role_src[0..@min(role_src.len, SUBAGENT_ROLE_BYTES_MAX)];
         @memcpy(entry.role_tag_bytes[0..role_fit.len], role_fit);
         entry.role_tag_len = @intCast(role_fit.len);
         roster.entries[roster.count] = entry;
         roster.count += 1;
     }
 
-    /// Unique worker matching `worker_id`; null when absent or duplicated
-    /// (reference: src/gui/app_worker_refs.odin:71-80).
-    pub fn find(roster: *const SubagentRoster, worker_id: []const u8) ?*const SubagentEntry {
+    /// Unique subagent matching `subagent_id`; null when absent or duplicated
+    /// (reference: src/gui/app_subagent_refs.odin:71-80).
+    pub fn find(roster: *const SubagentRoster, subagent_id: []const u8) ?*const SubagentEntry {
         var found: ?*const SubagentEntry = null;
         for (roster.entries[0..roster.count]) |*entry| {
-            if (!std.mem.eql(u8, entry.id(), worker_id)) continue;
+            if (!std.mem.eql(u8, entry.id(), subagent_id)) continue;
             if (found != null) return null;
             found = entry;
         }
@@ -758,7 +758,7 @@ pub const Menu = struct {
     symbols_state: wire.SymbolsState = .hint,
     bind_path: bool = false,
     store: std.ArrayList(u8) = .empty,
-    workers: SubagentRoster = .{},
+    subagents: SubagentRoster = .{},
     /// The keys of this frame after a typed character, for `take_pending`.
     pending: [PENDING_MAX]MenuKey = undefined,
     pending_len: u8 = 0,
@@ -798,9 +798,9 @@ pub const Menu = struct {
     }
 
     /// The filter after `@subagent:` when targeting subagents; else null.
-    fn worker_query(menu: *const Menu) ?[]const u8 {
+    fn subagent_query(menu: *const Menu) ?[]const u8 {
         if (menu.in_selector) return null;
-        return strip_worker_mention_prefix(menu.query());
+        return strip_subagent_mention_prefix(menu.query());
     }
 
     /// Looks up a cached 1-based line for `(path, name)` in the last `set_symbols` answer.
@@ -853,7 +853,7 @@ pub const Menu = struct {
         menu.in_selector = in_selector;
         menu.selector_start = if (in_selector) active.selector_start else 0;
         menu.has_path = mention_path_now.len > 0;
-        if (menu.dismissed or menu.kind_selector() or menu.worker_query() != null) return false;
+        if (menu.dismissed or menu.kind_selector() or menu.subagent_query() != null) return false;
         if (in_selector and mention_path_now.len > PATH_BYTES_MAX) return false;
         return !menu.asked;
     }
@@ -956,7 +956,7 @@ pub const Menu = struct {
 
     /// The server has not answered the query yet.
     pub fn searching(menu: *const Menu) bool {
-        if (menu.kind_selector() or menu.worker_query() != null) return false;
+        if (menu.kind_selector() or menu.subagent_query() != null) return false;
         if (menu.in_selector) return !menu.symbols_current();
         if (!menu.answered or menu.answered_selector) return true;
         return !std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query());
@@ -970,7 +970,7 @@ pub const Menu = struct {
             if (row_count == 0) return "No matching structural kinds";
             return null;
         }
-        if (menu.worker_query() != null) {
+        if (menu.subagent_query() != null) {
             return if (row_count == 0) "No matching subagents" else null;
         }
         if (menu.in_selector) {
@@ -987,7 +987,7 @@ pub const Menu = struct {
     }
 
     /// The paths of the newest answer that the query keeps (in the server's order: an answer
-    /// for an older query beats an empty popup), matching workers, or the kinds after `$`.
+    /// for an older query beats an empty popup), matching subagents, or the kinds after `$`.
     pub fn rows(menu: *const Menu, buffer: *[ROWS_MAX]Row) []const Row {
         if (menu.kind_selector()) return menu.kind_rows(buffer);
         if (menu.in_selector) {
@@ -1000,14 +1000,14 @@ pub const Menu = struct {
         }
         const typed = menu.query();
         const pq = path_query_split(typed);
-        const wq = menu.worker_query();
+        const wq = menu.subagent_query();
         var count: u32 = 0;
         if (pq == null) {
             const filter = wq orelse typed;
-            for (menu.workers.slice(), 0..) |*entry, index| {
-                if (menu.workers.find(entry.id()) == null) continue;
-                if (!worker_matches(entry, filter, wq != null)) continue;
-                buffer[count] = .{ .kind = .worker, .index = @intCast(index) };
+            for (menu.subagents.slice(), 0..) |*entry, index| {
+                if (menu.subagents.find(entry.id()) == null) continue;
+                if (!subagent_matches(entry, filter, wq != null)) continue;
+                buffer[count] = .{ .kind = .subagent, .index = @intCast(index) };
                 count += 1;
             }
             if (wq != null) return buffer[0..count];
@@ -1057,7 +1057,7 @@ pub const Menu = struct {
     /// The popup shows: a mention, rows or a search, and no Escape.
     pub fn visible(menu: *const Menu) bool {
         if (!menu.active or menu.dismissed) return false;
-        if (menu.in_selector or menu.worker_query() != null) return true;
+        if (menu.in_selector or menu.subagent_query() != null) return true;
         var buffer: [ROWS_MAX]Row = undefined;
         return menu.rows(&buffer).len > 0 or menu.searching();
     }
@@ -1181,7 +1181,7 @@ pub const Menu = struct {
         const active = active_at(text, caret, &menu.triggers) orelse return null;
         return switch (row.kind) {
             .file => file_edit(text, active, menu.path(row.index)),
-            .worker => worker_edit(text, active, menu.workers.entries[row.index].id()),
+            .subagent => subagent_edit(text, active, menu.subagents.entries[row.index].id()),
             .kind => if (active.in_selector())
                 selector_edit(text, active, KIND_LABELS.get(kind_at(row.index)), "", false)
             else
@@ -1227,7 +1227,7 @@ pub const Menu = struct {
                 .text_color(.faint).whitespace_nowrap()));
         }
         const pq = if (!menu.in_selector) path_query_split(menu.query()) else null;
-        const wq = menu.worker_query();
+        const wq = menu.subagent_query();
         const filter = if (menu.kind_selector())
             kind_filter(menu.query())
         else if (wq) |w|
@@ -1258,13 +1258,13 @@ pub const Menu = struct {
             var symbol_detail: [SYMBOL_DETAIL_BYTES_MAX]u8 = undefined;
             const label, const detail = switch (row.kind) {
                 .file => .{ menu.path(row.index), "" },
-                .worker => worker: {
-                    const entry = &menu.workers.entries[row.index];
+                .subagent => subagent: {
+                    const entry = &menu.subagents.entries[row.index];
                     const described = std.mem.print(&symbol_detail, "{s} · {s}", .{
                         entry.role_tag(),
                         entry.id(),
                     }) catch "";
-                    break :worker .{ entry.title(), described };
+                    break :subagent .{ entry.title(), described };
                 },
                 .kind => .{
                     KIND_LABELS.get(kind_at(row.index)),
@@ -1294,8 +1294,8 @@ pub const Menu = struct {
                         .wrap = .none,
                     });
                 },
-                .worker => {
-                    const icon = menu.workers.entries[row.index].role_icon;
+                .subagent => {
+                    const icon = menu.subagents.entries[row.index].role_icon;
                     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = icon,
@@ -1352,7 +1352,7 @@ pub const TOKEN_BYTES_MAX = 4 * 1024 * 1024;
 /// The bytes of a chip's label, and of the chip.
 pub const LABEL_BYTES_MAX = 128;
 pub const CHIP_BYTES_MAX = TOK_PAD.len + LABEL_BYTES_MAX + TOK_END.len;
-/// Closed set of composer and bubble chip kinds (worker and symbol reserved for CH2).
+/// Closed set of composer and bubble chip kinds (subagent and symbol reserved for CH2).
 pub const ChipKind = enum(u8) {
     file,
     diff,
@@ -1360,7 +1360,7 @@ pub const ChipKind = enum(u8) {
     quote,
     paste,
     text,
-    worker,
+    subagent,
     symbol,
 };
 
@@ -1403,7 +1403,7 @@ pub fn is_paste_body(body: []const u8) bool {
 }
 
 /// The first plain file-path `@mention` in `text` at or after `from` that should draw as a
-/// visual chip. Skips symbol/kind/worker selectors, session refs, directories, and an actively
+/// visual chip. Skips symbol/kind/subagent selectors, session refs, directories, and an actively
 /// edited mention (popup open on it or caret strictly inside it).
 pub fn next_file_chip(
     text: []const u8,
@@ -1443,22 +1443,22 @@ fn is_file_chip_path(path: []const u8) bool {
         std.mem.eql(u8, path, "~")) return false;
     if (path.len >= SESSION_PREFIX.len and
         std.ascii.eqlIgnoreCase(path[0..SESSION_PREFIX.len], SESSION_PREFIX)) return false;
-    if (strip_worker_mention_prefix(path) != null) return false;
+    if (strip_subagent_mention_prefix(path) != null) return false;
     return true;
 }
 
-fn strip_worker_mention_prefix(text: []const u8) ?[]const u8 {
-    if (text.len >= WORKER_MENTION_PREFIX.len and
-        std.ascii.eqlIgnoreCase(text[0..WORKER_MENTION_PREFIX.len], WORKER_MENTION_PREFIX))
+fn strip_subagent_mention_prefix(text: []const u8) ?[]const u8 {
+    if (text.len >= SUBAGENT_MENTION_PREFIX.len and
+        std.ascii.eqlIgnoreCase(text[0..SUBAGENT_MENTION_PREFIX.len], SUBAGENT_MENTION_PREFIX))
     {
-        return text[WORKER_MENTION_PREFIX.len..];
+        return text[SUBAGENT_MENTION_PREFIX.len..];
     }
     return null;
 }
 
-/// True when `id` is a valid worker reference ID (`yw_` followed by safe ID bytes).
-pub fn is_worker_ref_id(id: []const u8) bool {
-    if (!std.mem.startsWith(u8, id, "yw_") or id.len <= 3 or id.len > WORKER_ID_BYTES_MAX) {
+/// True when `id` is a valid subagent reference ID (`yw_` followed by safe ID bytes).
+pub fn is_subagent_ref_id(id: []const u8) bool {
+    if (!std.mem.startsWith(u8, id, "yw_") or id.len <= 3 or id.len > SUBAGENT_ID_BYTES_MAX) {
         return false;
     }
     for (id) |byte| {
@@ -1471,7 +1471,7 @@ pub fn is_worker_ref_id(id: []const u8) bool {
     return true;
 }
 
-fn worker_matches(entry: *const SubagentEntry, filter: []const u8, explicit: bool) bool {
+fn subagent_matches(entry: *const SubagentEntry, filter: []const u8, explicit: bool) bool {
     if (filter.len == 0) return true;
     if (filter.len > palette_file.FILTER_BYTES_MAX) return false;
     var runs: [palette_file.FILTER_BYTES_MAX]palette_file.Span = undefined;
@@ -1489,42 +1489,42 @@ fn clip_utf8_bytes(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..cut];
 }
 
-// reference: src/gui/app_worker_refs.odin:104-118 (worker_ref_word, worker_ref_boundary)
-fn worker_ref_word(c: u8) bool {
+// reference: src/gui/app_subagent_refs.odin:104-118 (subagent_ref_word, subagent_ref_boundary)
+fn subagent_ref_word(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
         c == '_' or c == '-' or c >= 128;
 }
 
-fn worker_ref_boundary(text: []const u8, start: usize, end: usize) bool {
+fn subagent_ref_boundary(text: []const u8, start: usize, end: usize) bool {
     if (start > 0) {
         const c = text[start - 1];
-        if (worker_ref_word(c) or c == '/' or c == '\\' or c == '.' or c == '@' or c == '#' or
+        if (subagent_ref_word(c) or c == '/' or c == '\\' or c == '.' or c == '@' or c == '#' or
             c == '=' or c == ':' or c == '%') return false;
     }
     if (end < text.len) {
         const c = text[end];
-        if (worker_ref_word(c) or c == '/' or c == '\\' or c == '@' or c == '#' or c == '=' or
+        if (subagent_ref_word(c) or c == '/' or c == '\\' or c == '@' or c == '#' or c == '=' or
             c == '%' or c == '?' or c == ':') return false;
-        if (c == '.' and end + 1 < text.len and worker_ref_word(text[end + 1])) return false;
+        if (c == '.' and end + 1 < text.len and subagent_ref_word(text[end + 1])) return false;
     }
     return true;
 }
 
 /// Extracts the subagent ID from a `‹agent:…›` or `@subagent:…` chip token; null otherwise.
-pub fn worker_chip_id(token: []const u8, triggers: *const state.TriggerTable) ?[]const u8 {
-    if (std.mem.startsWith(u8, token, WORKER_REF_PREFIX) and
-        std.mem.endsWith(u8, token, WORKER_REF_SUFFIX))
+pub fn subagent_chip_id(token: []const u8, triggers: *const state.TriggerTable) ?[]const u8 {
+    if (std.mem.startsWith(u8, token, SUBAGENT_REF_PREFIX) and
+        std.mem.endsWith(u8, token, SUBAGENT_REF_SUFFIX))
     {
-        const id = token[WORKER_REF_PREFIX.len .. token.len - WORKER_REF_SUFFIX.len];
-        return if (is_worker_ref_id(id)) id else null;
+        const id = token[SUBAGENT_REF_PREFIX.len .. token.len - SUBAGENT_REF_SUFFIX.len];
+        return if (is_subagent_ref_id(id)) id else null;
     }
     if (token.len == 0) return null;
     const cp = text_edit.code_point_at(token, 0);
     if (!files_symbol(cp, triggers)) return null;
     const width = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
     const rest = token[width..];
-    const id = strip_worker_mention_prefix(rest) orelse return null;
-    return if (is_worker_ref_id(id)) id else null;
+    const id = strip_subagent_mention_prefix(rest) orelse return null;
+    return if (is_subagent_ref_id(id)) id else null;
 }
 
 pub const SymbolRef = struct {
@@ -1587,11 +1587,11 @@ fn classify_mention_chip(
     text: []const u8,
     m: Mention,
     triggers: *const state.TriggerTable,
-    workers: *const SubagentRoster,
+    subagents: *const SubagentRoster,
 ) ?ChipKind {
     const tok = text[m.start..m.end];
-    if (worker_chip_id(tok, triggers)) |id| {
-        return if (workers.find(id) != null) .worker else null;
+    if (subagent_chip_id(tok, triggers)) |id| {
+        return if (subagents.find(id) != null) .subagent else null;
     }
     if (symbol_chip_ref(tok, triggers) != null) return .symbol;
     if (m.status == .plain and m.selectors_start == 0 and is_file_chip_path(m.path(text))) {
@@ -1600,19 +1600,20 @@ fn classify_mention_chip(
     return null;
 }
 
-fn match_worker_ref_at(text: []const u8, at: u32, workers: *const SubagentRoster) ?u32 {
-    if (!std.mem.startsWith(u8, text[at..], WORKER_REF_PREFIX)) return null;
-    const id_start = at + @as(u32, WORKER_REF_PREFIX.len);
+fn match_subagent_ref_at(text: []const u8, at: u32, subagents: *const SubagentRoster) ?u32 {
+    if (!std.mem.startsWith(u8, text[at..], SUBAGENT_REF_PREFIX)) return null;
+    const id_start = at + @as(u32, SUBAGENT_REF_PREFIX.len);
     const window_end = @min(
         text.len,
-        @as(usize, id_start) + WORKER_ID_BYTES_MAX + WORKER_REF_SUFFIX.len,
+        @as(usize, id_start) + SUBAGENT_ID_BYTES_MAX + SUBAGENT_REF_SUFFIX.len,
     );
-    const rel = std.mem.find(u8, text[id_start..window_end], WORKER_REF_SUFFIX) orelse return null;
+    const rel = std.mem.find(u8, text[id_start..window_end], SUBAGENT_REF_SUFFIX) orelse
+        return null;
     const suffix_pos = @as(usize, id_start) + rel;
-    const end: u32 = @intCast(suffix_pos + WORKER_REF_SUFFIX.len);
+    const end: u32 = @intCast(suffix_pos + SUBAGENT_REF_SUFFIX.len);
     const id = text[id_start..suffix_pos];
-    if (!is_worker_ref_id(id) or !worker_ref_boundary(text, at, end)) return null;
-    if (workers.find(id) == null) return null;
+    if (!is_subagent_ref_id(id) or !subagent_ref_boundary(text, at, end)) return null;
+    if (subagents.find(id) == null) return null;
     return end;
 }
 
@@ -1644,7 +1645,7 @@ pub fn scan_inline_chips(
     out: *std.ArrayList(CachedInlineChip),
     text: []const u8,
     triggers: *const state.TriggerTable,
-    workers: *const SubagentRoster,
+    subagents: *const SubagentRoster,
 ) Allocator.Error!void {
     out.clearRetainingCapacity();
     const len: u32 = @intCast(text.len);
@@ -1658,11 +1659,11 @@ pub fn scan_inline_chips(
             continue;
         }
         if (fence == 0) {
-            if (match_worker_ref_at(text, at, workers)) |end| {
+            if (match_subagent_ref_at(text, at, subagents)) |end| {
                 if (out.items.len < INLINE_CHIPS_MAX) {
                     try out.append(gpa, .{
                         .range = .{ .start = at, .end = end },
-                        .kind = .worker,
+                        .kind = .subagent,
                         .from_mention = false,
                     });
                 }
@@ -1675,7 +1676,7 @@ pub fn scan_inline_chips(
                 // `code_point_at` returns valid Unicode scalar values or U+FFFD, never > U+10FFFF.
                 const width = std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
                 const m = mention_at(text, at, width);
-                if (classify_mention_chip(text, m, triggers, workers)) |kind| {
+                if (classify_mention_chip(text, m, triggers, subagents)) |kind| {
                     if (out.items.len < INLINE_CHIPS_MAX) {
                         try out.append(gpa, .{
                             .range = .{ .start = m.start, .end = m.end },
@@ -1695,7 +1696,7 @@ pub fn scan_inline_chips(
 
 fn inline_chip_context_hash(
     triggers: *const state.TriggerTable,
-    workers: *const SubagentRoster,
+    subagents: *const SubagentRoster,
 ) u64 {
     var hasher = std.hash.Wyhash.init(0);
     for (triggers.*) |trigger| {
@@ -1704,8 +1705,8 @@ fn inline_chip_context_hash(
         const act: u8 = @backingInt(trigger.action);
         hasher.update(&.{act});
     }
-    hasher.update(&.{workers.count});
-    for (workers.slice()) |entry| {
+    hasher.update(&.{subagents.count});
+    for (subagents.slice()) |entry| {
         const id = entry.id();
         const id_len: u32 = @intCast(id.len);
         hasher.update(std.mem.asBytes(&id_len));
@@ -1739,17 +1740,17 @@ pub const InlineChipCache = struct {
         gpa: Allocator,
         text: []const u8,
         triggers: *const state.TriggerTable,
-        workers: *const SubagentRoster,
+        subagents: *const SubagentRoster,
     ) Allocator.Error!void {
         const len: u32 = @intCast(text.len);
         const txt_hash = std.hash.Wyhash.hash(0, text);
-        const ctx_hash = inline_chip_context_hash(triggers, workers);
+        const ctx_hash = inline_chip_context_hash(triggers, subagents);
         if (cache.valid and cache.text_len == len and
             cache.text_hash == txt_hash and cache.context_hash == ctx_hash)
         {
             return;
         }
-        try scan_inline_chips(gpa, &cache.chips, text, triggers, workers);
+        try scan_inline_chips(gpa, &cache.chips, text, triggers, subagents);
         cache.rescans += 1;
         cache.bytes_scanned += len;
         cache.text_len = len;
@@ -1795,12 +1796,12 @@ pub const InlineChipCache = struct {
 
 /// The first inline visual chip (`@path`, `@path:symbol@`, `@subagent:…`, or `‹agent:…›`)
 /// in `text` at or after `from`. Skips code spans/fences, actively edited mentions, and
-/// unknown worker IDs (reference: src/gui/app_worker_refs.odin:147-224).
+/// unknown subagent IDs (reference: src/gui/app_subagent_refs.odin:147-224).
 pub fn next_inline_chip(
     text: []const u8,
     from: u32,
     triggers: *const state.TriggerTable,
-    workers: *const SubagentRoster,
+    subagents: *const SubagentRoster,
     active_popup_start: ?u32,
     caret: ?u32,
 ) ?InlineChip {
@@ -1815,10 +1816,10 @@ pub fn next_inline_chip(
             continue;
         }
         if (fence == 0) {
-            if (match_worker_ref_at(text, at, workers)) |end| {
+            if (match_subagent_ref_at(text, at, subagents)) |end| {
                 const editing = if (caret) |c| c > at and c < end else false;
                 if (at >= from and !editing) {
-                    return .{ .range = .{ .start = at, .end = end }, .kind = .worker };
+                    return .{ .range = .{ .start = at, .end = end }, .kind = .subagent };
                 }
                 at = end;
                 continue;
@@ -1832,7 +1833,7 @@ pub fn next_inline_chip(
                     const popup_here = if (active_popup_start) |p| p == m.start else false;
                     const editing = if (caret) |c| c > m.start and c < m.end else false;
                     if (!popup_here and !editing) {
-                        if (classify_mention_chip(text, m, triggers, workers)) |kind| {
+                        if (classify_mention_chip(text, m, triggers, subagents)) |kind| {
                             return .{
                                 .range = .{ .start = m.start, .end = m.end },
                                 .kind = kind,
@@ -2225,7 +2226,7 @@ pub const Tokens = struct {
                 .diff => "diff",
                 .file => "file",
                 .paste => "paste",
-                .text, .image, .worker, .symbol => if (std.mem.startsWith(u8, body, ">"))
+                .text, .image, .subagent, .symbol => if (std.mem.startsWith(u8, body, ">"))
                     "quote"
                 else if (path.len > 0)
                     "file"
@@ -2674,11 +2675,11 @@ test "mention: Tokens.expand writes ref quote and ref paste matching reference f
     ) != null);
 }
 
-test "mention: next_inline_chip classifies file, symbol, and worker chips and skips code/unknown" {
+test "mention: next_inline_chip classifies file/symbol/subagent chips and skips code/unknown" {
     var roster: SubagentRoster = .{};
-    roster.add("yw_1111111111111111", "NM1 Check", "supervisor", .diamond);
-    roster.add("yw_dup1111111111111", "Dup A", "worker", .square);
-    roster.add("yw_dup1111111111111", "Dup B", "worker", .square);
+    roster.add("yw_1111111111111111", "NM1 Check", "orchestrator", .diamond);
+    roster.add("yw_dup1111111111111", "Dup A", "subagent", .square);
+    roster.add("yw_dup1111111111111", "Dup B", "subagent", .square);
 
     const text = "a @src/foo.zig b @ui/app/mention.zig:next@ c ‹agent:yw_1111111111111111› " ++
         "d @subagent:yw_1111111111111111 e ‹agent:yw_dup1111111111111› " ++
@@ -2695,17 +2696,17 @@ test "mention: next_inline_chip classifies file, symbol, and worker chips and sk
     try testing.expectEqualStrings("mention.zig:next", symbol_chip_label(sym_ref, &label_buf));
 
     const c3 = next_inline_chip(text, c2.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
-    try testing.expectEqual(ChipKind.worker, c3.kind);
+    try testing.expectEqual(ChipKind.subagent, c3.kind);
     try testing.expectEqualStrings(
         "yw_1111111111111111",
-        worker_chip_id(text[c3.range.start..c3.range.end], &state.TRIGGERS_DEFAULT).?,
+        subagent_chip_id(text[c3.range.start..c3.range.end], &state.TRIGGERS_DEFAULT).?,
     );
 
     const c4 = next_inline_chip(text, c3.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
-    try testing.expectEqual(ChipKind.worker, c4.kind);
+    try testing.expectEqual(ChipKind.subagent, c4.kind);
     try testing.expectEqualStrings(
         "yw_1111111111111111",
-        worker_chip_id(text[c4.range.start..c4.range.end], &state.TRIGGERS_DEFAULT).?,
+        subagent_chip_id(text[c4.range.start..c4.range.end], &state.TRIGGERS_DEFAULT).?,
     );
 
     // Duplicate IDs, code spans, deferred symbols, and kind selectors stay plain text.
@@ -2717,7 +2718,7 @@ test "mention: next_inline_chip classifies file, symbol, and worker chips and sk
 
 test "mention: InlineChipCache matches next_inline_chip and rescans only on version changes" {
     var roster: SubagentRoster = .{};
-    roster.add("yw_1111111111111111", "Worker Alpha", "worker", .bot);
+    roster.add("yw_1111111111111111", "Subagent Alpha", "subagent", .bot);
     const text =
         "see @src/main.zig and `@src/ignored.zig` plus @ui/app/mention.zig:next@ " ++
         "with @subagent:yw_1111111111111111 and ‹agent:yw_1111111111111111› " ++
@@ -2756,7 +2757,7 @@ test "mention: InlineChipCache matches next_inline_chip and rescans only on vers
         }
     }
 
-    // Worker roster change invalidates cache.
+    // Subagent roster change invalidates cache.
     roster.clear();
     try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
     try testing.expectEqual(@as(u64, 2), cache.rescans);
@@ -2770,19 +2771,19 @@ test "mention: InlineChipCache matches next_inline_chip and rescans only on vers
     try testing.expectEqual(@as(usize, 0), cache.chips.items.len);
 }
 
-test "mention: Menu lists matching workers, skips them on path queries, and formats worker_edit" {
+test "mention: Menu lists matching subagents, skips path queries, and formats subagent_edit" {
     const gpa = testing.allocator;
     var menu: Menu = .{};
     defer menu.deinit(gpa);
-    menu.workers.add("yw_1111111111111111", "NM1 Check parser", "supervisor", .diamond);
-    menu.workers.add("yw_2222222222222222", "Audit gates", "reviewer", .circle);
+    menu.subagents.add("yw_1111111111111111", "NM1 Check parser", "orchestrator", .diamond);
+    menu.subagents.add("yw_2222222222222222", "Audit gates", "reviewer", .circle);
 
-    // Query matching worker title lists worker without waiting on files.
+    // Query matching subagent title lists subagent without waiting on files.
     _ = menu.follow("@Audit", 6);
     var rows_buf: [ROWS_MAX]Row = undefined;
     const matched = menu.rows(&rows_buf);
     try testing.expectEqual(@as(usize, 1), matched.len);
-    try testing.expectEqual(RowKind.worker, matched[0].kind);
+    try testing.expectEqual(RowKind.subagent, matched[0].kind);
     const edit = menu.edit_of("@Audit", 6, matched[0]).?;
     try testing.expectEqualStrings("@subagent:yw_2222222222222222", edit.parts[0].text());
 
@@ -2791,7 +2792,7 @@ test "mention: Menu lists matching workers, skips them on path queries, and form
     try testing.expect(!menu.searching());
     try testing.expectEqual(@as(usize, 2), menu.rows(&rows_buf).len);
 
-    // Filesystem path queries (`@../`) exclude workers.
+    // Filesystem path queries (`@../`) exclude subagents.
     _ = menu.follow("@../", 4);
     try testing.expectEqual(@as(usize, 0), menu.rows(&rows_buf).len);
 }

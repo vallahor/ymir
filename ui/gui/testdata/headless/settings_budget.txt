@@ -1,4 +1,4 @@
-# Worker budget controls are removed. Ordinary worker settings stay available.
+# Subagent budget controls are removed. Ordinary subagent settings stay available.
 size 1400 1400
 wait "Main"
 click "<Oct_Gear>"

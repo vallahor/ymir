@@ -1,8 +1,8 @@
-# A reviewer's row nests under the worker it reviews: one level deeper, right under it, oldest first; the others stay
+# A reviewer's row nests under the subagent it reviews: one level deeper, right under it, oldest first; the others stay
 # flat, newest first. "doorbell-review" names its target (of), "doorbell-rereview" only by its name. Fixture
-# worker_review_nest.sh (workers.db).
+# subagent_review_nest.sh (subagents.db).
 size 1400 900
-# Use full worker titles, not font-dependent ellipses. Keep default-width geometry in the in-process tests.
+# Use full subagent titles, not font-dependent ellipses. Keep default-width geometry in the in-process tests.
 drag 260 300 640 300
 expect-not "Private execution instructions"
 wait "Send a prompt to start"
@@ -11,8 +11,8 @@ wait "Build the doorbell" 8000
 dump
 # The sidebar rows use explicit public titles, not private tasks. Their order is, top to bottom: Another job, Build ↳ Review ↳ Look again, each right under the
 # one before, including status/counts and centered progress below each title
-# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
-# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# Zig differs from the reference (app_subagents.odin:662, wtabs_adopt opens a tab for each running
+# subagent): a subagent tab opens only when the user selects it (user decision 2026-12-02, see
 # docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
 expect-gap "Another job" "Build the doorbell" 38 1 1
 expect-gap "Build the doorbell" "Review the doorbell" 38 1 1

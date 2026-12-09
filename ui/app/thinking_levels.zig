@@ -1,5 +1,5 @@
 //! Thinking level catalog, model-menu options, cycling shortcut, and Settings inheritance
-//! rows (General, Project, Workers).
+//! rows (General, Project, Subagents).
 //! reference: src/gui/app_thinking_levels.odin:19-200
 const std = @import("std");
 const ymui = @import("ymui");
@@ -61,8 +61,8 @@ const PROVIDERS = std.StaticStringMap(ProviderKind).initComptime(.{
 /// reference: src/gui/app_thinking_levels.odin:19 (THINKING_SOURCES)
 pub const Source = enum(u8) {
     session,
-    worker_start,
-    workers,
+    subagent_start,
+    subagents,
     project,
     general,
     default,
@@ -70,8 +70,8 @@ pub const Source = enum(u8) {
     pub fn label(source: Source) []const u8 {
         return switch (source) {
             .session => "Session",
-            .worker_start => "Subagent start",
-            .workers => "Subagents",
+            .subagent_start => "Subagent start",
+            .subagents => "Subagents",
             .project => "Project",
             .general => "General",
             .default => "Default",
@@ -124,10 +124,10 @@ pub fn cycle_level(model: []const u8, current: Level) Level {
 pub const MenuTarget = struct {
     session_model: []const u8 = "",
     session_thinking: []const u8 = "",
-    worker_target: []const u8 = "",
-    worker_model: []const u8 = "",
-    worker_level: []const u8 = "",
-    worker_cur_level: []const u8 = "",
+    subagent_target: []const u8 = "",
+    subagent_model: []const u8 = "",
+    subagent_level: []const u8 = "",
+    subagent_cur_level: []const u8 = "",
 };
 
 pub const MenuLevels = struct {
@@ -148,20 +148,20 @@ pub const MenuLevels = struct {
 };
 
 /// Resolves the model picker's thinking levels, active choice, and readonly state
-/// for the session or a target worker, keeping any unsupported saved value visible.
+/// for the session or a target subagent, keeping any unsupported saved value visible.
 /// reference: src/gui/app_thinking_levels.odin:37 (model_menu_levels)
 pub fn model_menu_levels(target: MenuTarget) MenuLevels {
     var out: MenuLevels = .{};
-    if (target.worker_target.len > 0) {
-        if (target.worker_model.len == 0) return out;
-        const set = session_levels(target.worker_model);
+    if (target.subagent_target.len > 0) {
+        if (target.subagent_model.len == 0) return out;
+        const set = session_levels(target.subagent_model);
         for (std.enums.values(Level)) |lvl| {
             if (set.contains(lvl)) out.append(lvl.name());
         }
-        out.current = if (target.worker_level.len > 0)
-            target.worker_level
+        out.current = if (target.subagent_level.len > 0)
+            target.subagent_level
         else
-            target.worker_cur_level;
+            target.subagent_cur_level;
         return out;
     }
     if (target.session_model.len == 0) return out;
@@ -180,8 +180,8 @@ pub fn model_menu_levels(target: MenuTarget) MenuLevels {
 
 /// Band label: "Thinking", or "Thinking · <Scope>" when inherited.
 /// reference: src/gui/app_thinking_levels.odin:57 (thinking_band_label)
-pub fn band_label(buffer: *[64]u8, source: Source, has_worker_target: bool) []const u8 {
-    if (has_worker_target or source == .session or source == .default) return "Thinking";
+pub fn band_label(buffer: *[64]u8, source: Source, has_subagent_target: bool) []const u8 {
+    if (has_subagent_target or source == .session or source == .default) return "Thinking";
     return std.mem.print(buffer, "Thinking · {s}", .{source.label()}) catch unreachable;
 }
 
@@ -405,13 +405,13 @@ pub fn draw_project_row(
     return .none;
 }
 
-/// Settings > Workers: worker default thinking with project-else-general inheritance.
-/// reference: src/gui/app_thinking_levels.odin:186 (thinking_workers_row)
-pub fn draw_workers_row(
+/// Settings > Subagents: subagent default thinking with project-else-general inheritance.
+/// reference: src/gui/app_thinking_levels.odin:186 (thinking_subagents_row)
+pub fn draw_subagents_row(
     ctx: *Context,
     project_view: *const ProjectThinkingView,
     general_thinking: []const u8,
-    worker_thinking: []const u8,
+    subagent_thinking: []const u8,
 ) Error!RowChange {
     var base = thinking_general(general_thinking);
     if (project_view.value_len > 0) {
@@ -423,19 +423,19 @@ pub fn draw_workers_row(
         "Inherit ({s} from {s})",
         .{ base.value, base.from },
     ) catch unreachable;
-    const cur = if (worker_thinking.len > 0)
-        (if (Level.parse(worker_thinking)) |lvl| lvl.name() else worker_thinking)
+    const cur = if (subagent_thinking.len > 0)
+        (if (Level.parse(subagent_thinking)) |lvl| lvl.name() else subagent_thinking)
     else
         "";
     const line = try SettingsRow.new("Subagents' thinking")
-        .tag("thinking_workers_row")
+        .tag("thinking_subagents_row")
         .description("The subagents' value, over the project's and General's. " ++
             "A subagent start's effort wins over it.")
-        .dirty(worker_thinking.len > 0)
+        .dirty(subagent_thinking.len > 0)
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (line.reset) return .reset;
-    if (try thinking_select(ctx, "thinking_workers", inherit, cur)) |val| {
+    if (try thinking_select(ctx, "thinking_subagents", inherit, cur)) |val| {
         if (val.len == 0) return .reset;
         return .{ .set = val };
     }
@@ -471,14 +471,14 @@ test "thinking levels: session_levels, cycle_level, and model_menu_levels cover 
     try testing.expectEqual(@as(usize, 3), saved.slice().len);
     try testing.expectEqualStrings("xhigh", saved.slice()[2]);
 
-    // Worker target uses worker_model and worker_level / worker_cur_level.
-    const worker = model_menu_levels(.{
-        .worker_target = "w1",
-        .worker_model = "openai-codex/gpt-5",
-        .worker_cur_level = "medium",
+    // Subagent target uses subagent_model and subagent_level / subagent_cur_level.
+    const subagent = model_menu_levels(.{
+        .subagent_target = "w1",
+        .subagent_model = "openai-codex/gpt-5",
+        .subagent_cur_level = "medium",
     });
-    try testing.expectEqualStrings("medium", worker.current);
-    try testing.expectEqual(@as(usize, 5), worker.slice().len);
+    try testing.expectEqualStrings("medium", subagent.current);
+    try testing.expectEqual(@as(usize, 5), subagent.slice().len);
 }
 
 // reference: src/gui/app_thinking_levels.odin:80

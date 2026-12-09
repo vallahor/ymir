@@ -829,7 +829,7 @@ test "gui paint: kit title icons share the first line ink middle at both densiti
     }
 }
 
-fn worker_arrow_row(ctx: *ymui.Context) !void {
+fn subagent_arrow_row(ctx: *ymui.Context) !void {
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .fit, .align_y = .center });
     _ = try ymui.box_begin(ctx, @src(), .{
         .width = .{ .fixed = 14 },
@@ -843,14 +843,14 @@ fn worker_arrow_row(ctx: *ymui.Context) !void {
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    const title = try ymui.label(ctx, @src(), "Hello worker", .{ .role = .small, .wrap = .none });
+    const title = try ymui.label(ctx, @src(), "Hello subagent", .{ .role = .small, .wrap = .none });
     ctx.align_icon_to_capital(arrow, title);
     ymui.row_end(ctx);
 }
 
 // reference: src/gui/app_sidebar.odin:599-612 (the arrow moves by the ink center of "H" in the
 // Small font compared with its own ink center, rounded to a whole pixel)
-test "gui paint: the worker arrow ink centers on the capital ink of its title" {
+test "gui paint: the subagent arrow ink centers on the capital ink of its title" {
     const logical: ymui.metrics.Size = .{ .width = 1280, .height = 800 };
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -867,7 +867,7 @@ test "gui paint: the worker arrow ink centers on the capital ink of its title" {
             .events = &events,
             .measure = .of(&measure),
         });
-        try worker_arrow_row(ctx);
+        try subagent_arrow_row(ctx);
         const frame = try ymui.context.end(ctx);
         var title: ?Command = null;
         var arrow: ?Command = null;
@@ -875,7 +875,7 @@ test "gui paint: the worker arrow ink centers on the capital ink of its title" {
             if (command.kind != .text) continue;
             const data = frame.user_data(&command) orelse continue;
             if (data.icon == .corner_down_right) arrow = command;
-            if (std.mem.eql(u8, "Hello worker", frame.bytes(command.kind.text.text))) {
+            if (std.mem.eql(u8, "Hello subagent", frame.bytes(command.kind.text.text))) {
                 title = command;
             }
         }

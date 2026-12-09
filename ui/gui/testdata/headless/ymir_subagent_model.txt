@@ -1,7 +1,7 @@
-# A Ymir worker's "Change model…": the row's context menu opens the model dropdown with the worker as its target.
+# A Ymir subagent's "Change model…": the row's context menu opens the model dropdown with the subagent as its target.
 # A click on a model or a thinking value only selects; Apply sends "provider/id" (set_model) and the value that changed (set_thinking) from a thread; the menu stays ("Applying…") until the answer, then closes and the
-# card shows the new model. Fixture ymir_worker_model.sh (no daemon: the app changes workers.db itself). With a real
-# daemon: ymir_worker_model_daemon.txt; an older daemon's refusal: ymir_worker_model_old.txt.
+# card shows the new model. Fixture ymir_subagent_model.sh (no daemon: the app changes subagents.db itself). With a real
+# daemon: ymir_subagent_model_daemon.txt; an older daemon's refusal: ymir_subagent_model_old.txt.
 size 1400 900
 wait "Send a prompt to start"
 agent {"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"openai","id":"gpt-5","name":"OpenAI GPT","contextWindow":272000},{"provider":"anthropic","id":"claude-sonnet-5-5","name":"Sonnet 5.5","contextWindow":1000000},{"provider":"zai-api","id":"glm-5.3","name":"GLM 5.3","contextWindow":1000000}]}}
@@ -11,12 +11,12 @@ rclick "Tune the model"
 wait "Change model…"
 click "Change model…"
 wait "Filter models"
-# the worker's own model has the check (an older run's level suffix is not shown), nothing is applied yet; its run's
+# the subagent's own model has the check (an older run's level suffix is not shown), nothing is applied yet; its run's
 # thinking value is lit among the model's own (no xhigh on this wire)
 expect "openai/gpt-5"
 expect-not "xhigh"
 expect "=high"
-# the check marks the worker's provider and model (not the session's): the OpenAI header and the GPT row
+# the check marks the subagent's provider and model (not the session's): the OpenAI header and the GPT row
 expect "<Check>" #2
 expect-not "<Check>" #3
 expect-y "<Check>" 2 "OpenAI GPT" 1

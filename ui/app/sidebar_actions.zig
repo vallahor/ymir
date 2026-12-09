@@ -2,15 +2,15 @@
 //! and pick actions (Copy ID, Cite in Main, Ask to send message…) for sidebar rows.
 const std = @import("std");
 const ymui = @import("ymui");
-const worker_activity = @import("subagent_activity.zig");
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_activity = @import("subagent_activity.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 
 const Point = ymui.metrics.Point;
-const SubagentKind = worker_activity.SubagentKind;
-const RunId = worker_tabs.RunId;
+const SubagentKind = subagent_activity.SubagentKind;
+const RunId = subagent_tabs.RunId;
 
 /// Closed set of target menu kinds opened from a sidebar row.
-pub const SideTargetKind = enum(u8) { none, worker, oracle };
+pub const SideTargetKind = enum(u8) { none, subagent, oracle };
 
 /// Closed set of target context menu actions.
 pub const TargetAction = enum(u8) {
@@ -26,7 +26,7 @@ pub const SideTarget = struct {
     kind: SideTargetKind = .none,
     owner: ?RunId = null,
     id: ?RunId = null,
-    worker_kind: SubagentKind = .ymir,
+    subagent_kind: SubagentKind = .ymir,
 
     pub fn owner_id(t: *const SideTarget) []const u8 {
         return if (t.owner) |*id| id.get() else "";
@@ -37,7 +37,7 @@ pub const SideTarget = struct {
     }
 };
 
-/// Context menu state for sidebar Worker / Oracle targets.
+/// Context menu state for sidebar Subagent / Oracle targets.
 pub const TargetMenu = struct {
     open: bool = false,
     at: Point = .{ .x = 0, .y = 0 },
@@ -63,7 +63,7 @@ pub fn ctxm_open_target(
     owner: []const u8,
     kind: SideTargetKind,
     id: []const u8,
-    worker_kind: SubagentKind,
+    subagent_kind: SubagentKind,
     at: Point,
 ) void {
     if (kind == .none or owner.len == 0 or id.len == 0) return;
@@ -77,16 +77,16 @@ pub fn ctxm_open_target(
         .kind = kind,
         .owner = owner_run,
         .id = target_run,
-        .worker_kind = worker_kind,
+        .subagent_kind = subagent_kind,
     };
 }
 
-/// Live worker fact used for stable target resolution.
+/// Live subagent fact used for stable target resolution.
 pub const LiveSubagent = struct {
     id: []const u8,
     name: []const u8 = "",
     kind: SubagentKind = .ymir,
-    role: worker_activity.SubagentRole = .unknown,
+    role: subagent_activity.SubagentRole = .unknown,
     wanted: i32 = 0,
 };
 
@@ -95,16 +95,16 @@ pub const LiveSession = struct {
     id: []const u8,
     is_btw: bool = false,
     oracle_id: []const u8 = "",
-    workers: []const LiveSubagent = &.{},
+    subagents: []const LiveSubagent = &.{},
 };
 
 pub const ResolvedTarget = struct {
     owner_index: usize,
-    worker_index: ?usize = null,
-    worker: ?LiveSubagent = null,
+    subagent_index: ?usize = null,
+    subagent: ?LiveSubagent = null,
 };
 
-/// Resolve stable owner and target IDs against live sessions and workers.
+/// Resolve stable owner and target IDs against live sessions and subagents.
 pub fn side_target_resolve(
     target: *const SideTarget,
     sessions: []const LiveSession,
@@ -122,9 +122,9 @@ pub fn side_target_resolve(
             }
             return null;
         }
-        for (session.workers, 0..) |w, worker_i| {
-            if (std.mem.eql(u8, w.id, id) and w.kind == target.worker_kind and w.wanted <= 0) {
-                return .{ .owner_index = owner_i, .worker_index = worker_i, .worker = w };
+        for (session.subagents, 0..) |w, subagent_i| {
+            if (std.mem.eql(u8, w.id, id) and w.kind == target.subagent_kind and w.wanted <= 0) {
+                return .{ .owner_index = owner_i, .subagent_index = subagent_i, .subagent = w };
             }
         }
         return null;
@@ -156,20 +156,20 @@ pub fn side_target_draft_reason(draft: DraftState) []const u8 {
 pub fn side_target_ask_reason(
     target: *const SideTarget,
     draft: DraftState,
-    worker: ?LiveSubagent,
+    subagent: ?LiveSubagent,
 ) []const u8 {
     const why = side_target_draft_reason(draft);
     if (why.len > 0) return why;
     if (target.kind == .oracle) {
         return "Oracle has no separate message target. Cite its session instead.";
     }
-    const w = worker orelse return "This provider agent cannot receive a ymir subagent message.";
+    const w = subagent orelse return "This provider agent cannot receive a ymir subagent message.";
     if (w.kind != .ymir) return "This provider agent cannot receive a ymir subagent message.";
     return "";
 }
 
-/// True when `id` is a valid Ymir worker reference ID (e.g. `yw_` prefix with safe characters).
-pub fn is_worker_ref_id(id: []const u8) bool {
+/// True when `id` is a valid Ymir subagent reference ID (e.g. `yw_` prefix with safe characters).
+pub fn is_subagent_ref_id(id: []const u8) bool {
     if (!std.mem.startsWith(u8, id, "yw_") or id.len <= 3) return false;
     for (id) |byte| {
         const ok = (byte >= 'a' and byte <= 'z') or
@@ -187,14 +187,14 @@ pub const INSERT_BYTES_MAX = 512;
 /// Format a typed or human-readable target reference for insertion into Main's composer.
 pub fn side_target_reference(
     target: *const SideTarget,
-    worker: ?LiveSubagent,
+    subagent: ?LiveSubagent,
     buffer: *[REF_BYTES_MAX]u8,
 ) []const u8 {
     if (target.kind == .oracle) {
         return std.mem.print(buffer, "Oracle (session ID: {s})", .{target.target_id()}) catch "";
     }
-    const w = worker orelse return target.target_id();
-    if (w.kind == .ymir and is_worker_ref_id(w.id)) {
+    const w = subagent orelse return target.target_id();
+    if (w.kind == .ymir and is_subagent_ref_id(w.id)) {
         return std.mem.print(buffer, "@subagent:{s}", .{w.id}) catch w.id;
     }
     const role = if (w.role != .unknown) w.role.tag() else "unknown";
@@ -213,7 +213,7 @@ pub const PickResult = union(enum) {
     insert: struct {
         text: []const u8,
         caret: usize,
-        close_worker: bool,
+        close_subagent: bool,
     },
 };
 
@@ -225,7 +225,7 @@ pub fn side_target_pick(
     action: TargetAction,
     composer_text: []const u8,
     caret: usize,
-    viewing_worker: bool,
+    viewing_subagent: bool,
     out_buffer: *[INSERT_BYTES_MAX]u8,
 ) PickResult {
     const resolved = side_target_resolve(target, sessions) orelse return .none;
@@ -236,11 +236,11 @@ pub fn side_target_pick(
     }
     if (side_target_draft_reason(draft).len > 0) return .none;
     if (action == .ask) {
-        if (side_target_ask_reason(target, draft, resolved.worker).len > 0) return .none;
+        if (side_target_ask_reason(target, draft, resolved.subagent).len > 0) return .none;
     }
 
     var ref_buf: [REF_BYTES_MAX]u8 = undefined;
-    const ref = side_target_reference(target, resolved.worker, &ref_buf);
+    const ref = side_target_reference(target, resolved.subagent, &ref_buf);
     var msg_buf: [REF_BYTES_MAX + 64]u8 = undefined;
     const insert_text = if (action == .ask)
         std.mem.print(
@@ -263,7 +263,7 @@ pub fn side_target_pick(
     return .{ .insert = .{
         .text = joined,
         .caret = next_caret,
-        .close_worker = viewing_worker,
+        .close_subagent = viewing_subagent,
     } };
 }
 
@@ -280,7 +280,10 @@ pub fn side_target_tip(
         .cite => "Insert a visible reference into Main's draft. Do not submit.",
         .ask => "Prepare an editable request in Main. Nothing is sent.",
         .cite_disabled => if (resolved != null) side_target_draft_reason(draft) else "",
-        .ask_disabled => if (resolved) |r| side_target_ask_reason(target, draft, r.worker) else "",
+        .ask_disabled => if (resolved) |r|
+            side_target_ask_reason(target, draft, r.subagent)
+        else
+            "",
     };
 }
 
@@ -291,9 +294,9 @@ test "side_target_clear and ctxm_open_target: manage target identity and clear r
     const ctx = try ymui.Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);
     var menu: TargetMenu = .{};
-    ctxm_open_target(&menu, ctx, "sess_main", .worker, "yw_abc123", .ymir, .{ .x = 40, .y = 90 });
+    ctxm_open_target(&menu, ctx, "sess_main", .subagent, "yw_abc123", .ymir, .{ .x = 40, .y = 90 });
     try testing.expect(menu.open);
-    try testing.expectEqual(SideTargetKind.worker, menu.target.kind);
+    try testing.expectEqual(SideTargetKind.subagent, menu.target.kind);
     try testing.expectEqualStrings("sess_main", menu.target.owner_id());
     try testing.expectEqualStrings("yw_abc123", menu.target.target_id());
     try testing.expectEqual(null, ctx.tooltip_request);
@@ -305,29 +308,29 @@ test "side_target_clear and ctxm_open_target: manage target identity and clear r
 }
 
 // reference: src/gui/app_sidebar_actions.odin:25
-test "side_target_resolve: matches stable owner and live worker or oracle, ignoring placeholders" {
-    const workers = [_]LiveSubagent{
+test "side_target_resolve: matches owner and live subagent or oracle, ignoring placeholders" {
+    const subagents = [_]LiveSubagent{
         .{ .id = "yw_one", .name = "lane-1", .kind = .ymir, .wanted = 0 },
         .{ .id = "yw_placeholder", .name = "pending", .kind = .ymir, .wanted = 1 },
     };
     const sessions = [_]LiveSession{
-        .{ .id = "sess_main", .oracle_id = "oracle_1", .workers = &workers },
+        .{ .id = "sess_main", .oracle_id = "oracle_1", .subagents = &subagents },
     };
     const target_ok: SideTarget = .{
-        .kind = .worker,
+        .kind = .subagent,
         .owner = try RunId.from("sess_main"),
         .id = try RunId.from("yw_one"),
-        .worker_kind = .ymir,
+        .subagent_kind = .ymir,
     };
     const resolved = side_target_resolve(&target_ok, &sessions) orelse return error.NotResolved;
     try testing.expectEqual(@as(usize, 0), resolved.owner_index);
-    try testing.expectEqual(@as(usize, 0), resolved.worker_index.?);
+    try testing.expectEqual(@as(usize, 0), resolved.subagent_index.?);
 
     const target_placeholder: SideTarget = .{
-        .kind = .worker,
+        .kind = .subagent,
         .owner = try RunId.from("sess_main"),
         .id = try RunId.from("yw_placeholder"),
-        .worker_kind = .ymir,
+        .subagent_kind = .ymir,
     };
     try testing.expectEqual(null, side_target_resolve(&target_placeholder, &sessions));
 
@@ -339,17 +342,17 @@ test "side_target_resolve: matches stable owner and live worker or oracle, ignor
     const resolved_oracle = side_target_resolve(&target_oracle, &sessions) orelse
         return error.NotResolved;
     try testing.expectEqual(@as(usize, 0), resolved_oracle.owner_index);
-    try testing.expectEqual(null, resolved_oracle.worker_index);
+    try testing.expectEqual(null, resolved_oracle.subagent_index);
 }
 
 // reference: src/gui/app_sidebar_actions.odin:50
 test "side_target_draft_reason, ask_reason, reference, pick, and tip match reference texts" {
-    const workers = [_]LiveSubagent{
+    const subagents = [_]LiveSubagent{
         .{ .id = "yw_row1", .name = "alpha", .kind = .ymir },
         .{ .id = "sub_99", .name = "helper", .kind = .subagent },
     };
     const sessions = [_]LiveSession{
-        .{ .id = "sess_main", .oracle_id = "oracle_9", .workers = &workers },
+        .{ .id = "sess_main", .oracle_id = "oracle_9", .subagents = &subagents },
     };
     const ready: DraftState = .{ .owner_is_current = true };
     const other: DraftState = .{ .owner_is_current = false };
@@ -381,25 +384,25 @@ test "side_target_draft_reason, ask_reason, reference, pick, and tip match refer
     );
 
     const sub_target: SideTarget = .{
-        .kind = .worker,
+        .kind = .subagent,
         .owner = try RunId.from("sess_main"),
         .id = try RunId.from("sub_99"),
-        .worker_kind = .subagent,
+        .subagent_kind = .subagent,
     };
     try testing.expectEqualStrings(
         "This provider agent cannot receive a ymir subagent message.",
-        side_target_ask_reason(&sub_target, ready, workers[1]),
+        side_target_ask_reason(&sub_target, ready, subagents[1]),
     );
     try testing.expectEqualStrings(
         "\"unknown\" \"helper\" (provider agent ID: sub_99)",
-        side_target_reference(&sub_target, workers[1], &ref_buf),
+        side_target_reference(&sub_target, subagents[1], &ref_buf),
     );
 
     const yw_target: SideTarget = .{
-        .kind = .worker,
+        .kind = .subagent,
         .owner = try RunId.from("sess_main"),
         .id = try RunId.from("yw_row1"),
-        .worker_kind = .ymir,
+        .subagent_kind = .ymir,
     };
     var out_buf: [INSERT_BYTES_MAX]u8 = undefined;
     const copy = side_target_pick(&yw_target, &sessions, other, .copy_id, "", 0, false, &out_buf);
@@ -407,7 +410,7 @@ test "side_target_draft_reason, ask_reason, reference, pick, and tip match refer
 
     const cite = side_target_pick(&yw_target, &sessions, ready, .cite, "hello", 5, true, &out_buf);
     try testing.expectEqualStrings("hello\n@subagent:yw_row1\n", cite.insert.text);
-    try testing.expect(cite.insert.close_worker);
+    try testing.expect(cite.insert.close_subagent);
 
     const ask = side_target_pick(&yw_target, &sessions, ready, .ask, "", 0, false, &out_buf);
     try testing.expectEqualStrings(

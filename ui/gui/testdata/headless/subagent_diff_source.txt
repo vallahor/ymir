@@ -1,4 +1,4 @@
-# Worker Changes must not use clean parent main. All recorded edits remains transcript patches.
+# Subagent Changes must not use clean parent main. All recorded edits remains transcript patches.
 size 1700 900
 wait "Survey the harness" 8000
 click "Survey the harness"
@@ -6,8 +6,8 @@ wait "Found 22 features so far"
 click "=Worktree changes"
 click "=Worktree changes"
 wait "Read-only subagent Git"
-wait "worker-only.txt"
-expect "worker edit"
+wait "subagent-only.txt"
+expect "subagent edit"
 click "=Worktree changes"
 expect-not "=Uncommitted"
 expect-not "=Commits"
@@ -16,7 +16,7 @@ expect "Transcript patches"
 expect "No recorded patches."
 click "=Main"
 wait "=Changes"
-expect-not "worker edit"
+expect-not "subagent edit"
 click "Survey the harness"
 wait "=All recorded edits"
 expect "Transcript patches"

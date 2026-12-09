@@ -1,4 +1,4 @@
-# The center tabs: [Main] [workers at work or opened…]; Ctrl+Tab / Ctrl+Shift+Tab walk them.
+# The center tabs: [Main] [subagents at work or opened…]; Ctrl+Tab / Ctrl+Shift+Tab walk them.
 size 1400 900
 wait "Send a prompt to start"
 type "go"
@@ -9,8 +9,8 @@ agent {"type": "message_start", "message": {"role": "assistant", "content": [], 
 agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "d1", "name": "acp_delegate", "arguments": {"agent": "reviewer", "task": "Review the parser"}}], "timestamp": 1761700001000}}
 agent {"type": "tool_execution_start", "toolCallId": "d1", "toolName": "acp_delegate", "args": {"agent": "reviewer", "task": "Review the parser"}}
 agent {"type": "tool_execution_end", "toolCallId": "d1", "toolName": "acp_delegate", "result": {"content": [{"type": "text", "text": "started"}], "details": {"kind": "delegate", "runId": "del_center_1", "agent": "reviewer", "task": "Review the parser", "status": "running"}}, "isError": false}
-# a running worker gets a tab beside Main; Ctrl+Tab walks Main → the worker → Main
-wait "=Unnamed worker" 3000
+# a running subagent gets a tab beside Main; Ctrl+Tab walks Main → the subagent → Main
+wait "=Unnamed subagent" 3000
 click "1 tools"
 expect "Review the parser"
 key ctrl+tab
@@ -20,7 +20,7 @@ wait-gone "Runs on its own" 3000
 key ctrl+shift+tab
 wait "Runs on its own" 3000
 shot build/headless-shots/center_tabs-ymir_center_tabs.png 0 0 1400 120
-# Cmd+W: a worker's tab goes (the worker runs on: it opens again from the sidebar), Main does not close
+# Cmd+W: a subagent's tab goes (the subagent runs on: it opens again from the sidebar), Main does not close
 key cmd+w
 wait-gone "Runs on its own" 3000
 click "=Main"
@@ -35,10 +35,10 @@ expect-not "Runs on its own"
 click "=Main"
 click "=reviewer"
 wait "Runs on its own" 3000
-# its × closes the tab (and the view); a running worker stays out until it is opened again
+# its × closes the tab (and the view); a running subagent stays out until it is opened again
 click "<X>"
 wait-gone "Runs on its own" 3000
-# no worker tab left: Ctrl+Tab stays on Main
+# no subagent tab left: Ctrl+Tab stays on Main
 key ctrl+tab
 wait 300
 expect-not "Runs on its own"

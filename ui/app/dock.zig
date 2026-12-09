@@ -16,13 +16,13 @@ pub const Item = enum(u8) {
     files,
     file,
     plan,
-    worker,
+    subagent,
     settings,
 
     pub fn optional(item: Item) bool {
         return switch (item) {
             .sidebar, .chat, .views => false,
-            .files, .file, .plan, .worker, .settings => true,
+            .files, .file, .plan, .subagent, .settings => true,
         };
     }
 
@@ -34,7 +34,7 @@ pub const Item = enum(u8) {
             .files => "Files",
             .file => "File",
             .plan => "Plan",
-            .worker => "Subagent",
+            .subagent => "Subagent",
             .settings => "Settings",
         };
     }

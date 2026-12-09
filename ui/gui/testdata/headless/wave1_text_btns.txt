@@ -1,5 +1,5 @@
 # Plan 738 wave 1 (docs/design/ui-gpui.md): Settings' text buttons (ymui.button, was ui.cl_button) and the profile
-# pills of a narrow Workers page (was ui.cl_pill) at rest and hovered, in the base theme and the example theme. The
+# pills of a narrow Subagents page (was ui.cl_pill) at rest and hovered, in the base theme and the example theme. The
 # shots compare before / after the port; they leave out the scratch paths and sizes.
 size 1400 1000
 wait "Main"
@@ -9,9 +9,9 @@ click "=Subagents"
 wheel 650 500 60
 wheel 650 500 -20
 wait "=Duplicate"
-shot build/headless-shots/w1-text-workers$1.png 480 400 360 90 scale 1
+shot build/headless-shots/w1-text-subagents$1.png 480 400 360 90 scale 1
 move "=Duplicate"
-shot build/headless-shots/w1-text-workers-hover$1.png 480 400 360 90 scale 1
+shot build/headless-shots/w1-text-subagents-hover$1.png 480 400 360 90 scale 1
 # narrow: one pill per line
 size 560 1000
 wheel 280 500 -25

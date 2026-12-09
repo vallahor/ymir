@@ -153,9 +153,9 @@ pub const Chosen = union(enum) {
     sandbox: @import("SandboxView.zig").Edit,
 };
 
-/// A choice of the models level for a worker: `subagents/set_model`.
+/// A choice of the models level for a subagent: `subagents/set_model`.
 pub const SubagentPick = struct {
-    worker: SubagentId,
+    subagent: SubagentId,
     chosen: Chosen,
 };
 
@@ -329,9 +329,9 @@ pub const Palette = struct {
     loaded: bool = false,
     /// The model picker's card in the last frame: a press outside it closes the picker.
     model_card: ymui.Id = .none,
-    /// The worker whose model the models level picks (a worker's "Change model…"); null: the
+    /// The subagent whose model the models level picks (a subagent's "Change model…"); null: the
     /// session's model. Each other open of the models level clears it.
-    worker_target: ?SubagentId = null,
+    subagent_target: ?SubagentId = null,
     /// The host's state: the models level says why no list comes.
     host: HostStatus.State = .hidden,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
@@ -445,7 +445,7 @@ pub const Palette = struct {
 
     /// Open the session's models even while the catalog is loading.
     pub fn open_models(palette: *Palette) void {
-        palette.worker_target = null;
+        palette.subagent_target = null;
         palette.open_settings();
         palette.level = .models;
         palette.model_picked = false;
@@ -455,24 +455,24 @@ pub const Palette = struct {
         palette.model_caret_end = true;
     }
 
-    /// A worker's "Change model…": the models level picks the model of `worker`.
-    /// reference: src/gui/app_worker_model.odin:53 (worker_model_open).
-    pub fn open_worker_models(palette: *Palette, worker: SubagentId) void {
+    /// A subagent's "Change model…": the models level picks the model of `subagent`.
+    /// reference: src/gui/app_subagent_model.odin:53 (subagent_model_open).
+    pub fn open_subagent_models(palette: *Palette, subagent: SubagentId) void {
         palette.open_models();
-        palette.worker_target = worker;
+        palette.subagent_target = subagent;
     }
 
-    /// The pick for the worker target: a model row, the typed model, or the thinking column of
+    /// The pick for the subagent target: a model row, the typed model, or the thinking column of
     /// the open models level. Null: the choice is the session's (`settings/write`).
-    pub fn worker_pick(palette: *const Palette, chosen: Chosen) ?SubagentPick {
-        const worker = palette.worker_target orelse return null;
+    pub fn subagent_pick(palette: *const Palette, chosen: Chosen) ?SubagentPick {
+        const subagent = palette.subagent_target orelse return null;
         switch (chosen) {
             .model, .typed => {},
             // The thinking column keeps the models level open; elsewhere it is the session's.
             .thinking => if (!palette.shown or palette.level != .models) return null,
             else => return null,
         }
-        return .{ .worker = worker, .chosen = chosen };
+        return .{ .subagent = subagent, .chosen = chosen };
     }
 
     /// Ctrl+K, ⌘K on macOS: the command palette.
@@ -3327,10 +3327,10 @@ test "palette: the models stay grouped by provider under a filter; a provider wi
     try testing.expectEqual(null, row_provider(typed[typed.len - 1]));
 }
 
-// reference: src/gui/app_worker_model.odin:53 (worker_model_open: the model menu opens with the
-// worker as its target); no reference test: git grep -n worker_model_open a0301b53d --
+// reference: src/gui/app_subagent_model.odin:53 (subagent_model_open: the model menu opens with the
+// subagent as its target); no reference test: git grep -n subagent_model_open a0301b53d --
 // 'src/gui/*_test.odin' (none).
-test "palette: a worker's Change model picks for the worker until the next open" {
+test "palette: a subagent's Change model picks for the subagent until the next open" {
     var palette: Palette = .{};
     defer palette.deinit(testing.allocator);
     const status: Status = .{};
@@ -3338,24 +3338,24 @@ test "palette: a worker's Change model picks for the worker until the next open"
         .{ .provider = "zai", .id = "glm-flash", .name = "GLM Flash" },
     } };
     try palette.fill(testing.allocator, .{}, models, &.{});
-    const worker = try SubagentId.from("yw_1");
-    palette.open_worker_models(worker);
+    const subagent = try SubagentId.from("yw_1");
+    palette.open_subagent_models(subagent);
     try testing.expectEqual(Level.models, palette.level);
     var buffer: [ROWS_MAX]Row = undefined;
     const rows = palette.rows(&status, &buffer);
     const action = palette.take(rows[0].action, &status).?;
-    const pick = palette.worker_pick(action.chosen).?;
-    try testing.expectEqualStrings("yw_1", pick.worker.get());
+    const pick = palette.subagent_pick(action.chosen).?;
+    try testing.expectEqualStrings("yw_1", pick.subagent.get());
     try testing.expectEqualStrings("zai/glm-flash", palette.write_of(pick.chosen).?.value.string);
-    // The thinking column of the open models level is the worker's; a theme is not.
-    palette.open_worker_models(worker);
-    try testing.expect(palette.worker_pick(.{ .thinking = .high }) != null);
+    // The thinking column of the open models level is the subagent's; a theme is not.
+    palette.open_subagent_models(subagent);
+    try testing.expect(palette.subagent_pick(.{ .thinking = .high }) != null);
     const theme: Chosen = .{ .setting = .{ .setting = 0, .value = 0 } };
-    try testing.expectEqual(null, palette.worker_pick(theme));
+    try testing.expectEqual(null, palette.subagent_pick(theme));
     // The session's model chip opens the models level for the session again.
     palette.close();
     palette.open_footer(.model);
-    try testing.expectEqual(null, palette.worker_pick(action.chosen));
+    try testing.expectEqual(null, palette.subagent_pick(action.chosen));
 }
 
 test "palette: model groups match words across the provider and model; a pick clears the filter" {

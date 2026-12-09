@@ -14,11 +14,11 @@ size 1000 900
 wait "Compare role icons"
 wait "Task number 1 for the strip" 8000
 expect-not "PRIVATE SCROLL INSTRUCTIONS"
-# the sideways wheel that moves them back by default moves them left here: the first worker tab leaves, the last comes in
+# the sideways wheel that moves them back by default moves them left here: the first subagent tab leaves, the last comes in
 wheel 300 48 0 -600
 settle
 expect "Task number 7 for the strip" #2
-# P645.37: the sidebar now fits this full title after removing worker actions.
+# P645.37: the sidebar now fits this full title after removing subagent actions.
 # Exactly one visible occurrence is the sidebar; a second would be the tab.
 expect-not "Task number 1 for the strip" #2
 # the vertical wheel moves them back

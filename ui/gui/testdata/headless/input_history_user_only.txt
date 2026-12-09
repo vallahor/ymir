@@ -2,10 +2,10 @@
 size 1200 850
 wait "Send a prompt to start"
 agent {"type":"message_start","message":{"role":"user","ymirNotice":false,"content":"human main"}}
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir wake] worker ended"}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir wake] subagent ended"}}
 agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"Your turn: src/test.odin is yours now."}}
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_worker completed] worker finished"}}
-agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"#35 from yw_worker:\nchecked"}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_subagent completed] subagent finished"}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"#35 from yw_subagent:\nchecked"}}
 agent {"type":"message_start","message":{"role":"user","ymirNotice":false,"content":"[ymir wake] human steering"}}
 idle
 type "saved draft"

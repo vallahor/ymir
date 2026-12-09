@@ -47,8 +47,8 @@ pub const FONT_NAME_MAX: u32 = 200;
 pub const THEME_ID_MAX: u32 = 260;
 pub const STATUS_FORMAT_MAX: u32 = 500;
 pub const MIC_ID_MAX: u32 = 100;
-pub const WORKERS_CLEANUP_MAX: i32 = 3600;
-pub const WORKERS_MAX: i32 = 64;
+pub const SUBAGENTS_CLEANUP_MAX: i32 = 3600;
+pub const SUBAGENTS_MAX: i32 = 64;
 pub const QUOTA_CONFIRM_MAX: i32 = 100;
 pub const STUB_DAYS_MAX: i32 = 3650;
 pub const SPACING_SCALE_MIN: i32 = 25;
@@ -100,7 +100,7 @@ pub const Docks = struct {
     }
 };
 
-/// The vertical rhythm in logical pixels; scale (percent) multiplies every gap but worker_row.
+/// The vertical rhythm in logical pixels; scale (percent) multiplies every gap but subagent_row.
 pub const Spacing = struct {
     scale: i32 = 100,
     message: i32 = 8,
@@ -110,7 +110,7 @@ pub const Spacing = struct {
     tool_row: i32 = 2,
     notice: i32 = 3,
     queue: i32 = 12,
-    worker_row: i32 = 24,
+    subagent_row: i32 = 24,
 };
 
 /// What a composer trigger symbol opens.
@@ -165,19 +165,19 @@ pub const Settings = struct {
     images_folded: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
-    worker_bar_bottom: bool = false,
+    subagent_bar_bottom: bool = false,
     /// A file without the key takes the system's Reduce motion (Env).
     reduce_motion: bool = false,
     vsync_off: bool = false,
     spacing: Spacing = .{},
-    workers_max: i32 = 4,
-    workers_max_session: i32 = 4,
-    workers_extra: i32 = 4,
-    quit_workers: QuitSubagents = .ask,
-    /// A worker start asks when its plan's weekly quota is at or past this percent; 0: off.
-    worker_quota_confirm: i32 = 80,
-    /// Seconds before finished workers leave the sidebar; -1: never.
-    workers_cleanup_s: i32 = 10,
+    subagents_max: i32 = 4,
+    subagents_max_session: i32 = 4,
+    subagents_extra: i32 = 4,
+    quit_subagents: QuitSubagents = .ask,
+    /// A subagent start asks when its plan's weekly quota is at or past this percent; 0: off.
+    subagent_quota_confirm: i32 = 80,
+    /// Seconds before finished subagents leave the sidebar; -1: never.
+    subagents_cleanup_s: i32 = 10,
     vcs: VcsMode = .auto,
     side_active_only: bool = false,
     stub_days: i32 = 30,
@@ -413,11 +413,11 @@ pub fn settings_clamp(settings: *Settings) void {
         1,
         FULL_ACCESS_HIGHLIGHT_MAX,
     );
-    s.workers_cleanup_s = std.math.clamp(s.workers_cleanup_s, -1, WORKERS_CLEANUP_MAX);
-    s.workers_max = std.math.clamp(s.workers_max, 1, WORKERS_MAX);
-    s.workers_max_session = std.math.clamp(s.workers_max_session, 1, WORKERS_MAX);
-    s.workers_extra = std.math.clamp(s.workers_extra, 0, WORKERS_MAX);
-    s.worker_quota_confirm = std.math.clamp(s.worker_quota_confirm, 0, QUOTA_CONFIRM_MAX);
+    s.subagents_cleanup_s = std.math.clamp(s.subagents_cleanup_s, -1, SUBAGENTS_CLEANUP_MAX);
+    s.subagents_max = std.math.clamp(s.subagents_max, 1, SUBAGENTS_MAX);
+    s.subagents_max_session = std.math.clamp(s.subagents_max_session, 1, SUBAGENTS_MAX);
+    s.subagents_extra = std.math.clamp(s.subagents_extra, 0, SUBAGENTS_MAX);
+    s.subagent_quota_confirm = std.math.clamp(s.subagent_quota_confirm, 0, QUOTA_CONFIRM_MAX);
     s.stub_days = std.math.clamp(s.stub_days, 0, STUB_DAYS_MAX);
     s.ui_scale = std.math.clamp(s.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX);
     s.code_font = std.math.clamp(s.code_font, CODE_FONT_MIN, CODE_FONT_MAX);
@@ -428,7 +428,7 @@ pub fn settings_clamp(settings: *Settings) void {
     inline for (.{ "message", "footer", "reply", "run", "tool_row", "notice", "queue" }) |gap| {
         @field(spacing, gap) = std.math.clamp(@field(spacing, gap), 0, SPACING_GAP_MAX);
     }
-    spacing.worker_row = std.math.clamp(spacing.worker_row, SPACING_ROW_MIN, SPACING_ROW_MAX);
+    spacing.subagent_row = std.math.clamp(spacing.subagent_row, SPACING_ROW_MIN, SPACING_ROW_MAX);
     if (!triggers_valid(s.triggers)) s.triggers = TRIGGERS_DEFAULT;
 }
 

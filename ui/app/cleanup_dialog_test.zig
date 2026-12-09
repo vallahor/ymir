@@ -1,5 +1,5 @@
-//! Tests for the worker cleanup modal: shortcut blocking, run deduplication,
-//! discard preview formatting, resolve result toasts, and multi-worker selection.
+//! Tests for the subagent cleanup modal: shortcut blocking, run deduplication,
+//! discard preview formatting, resolve result toasts, and multi-subagent selection.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -24,7 +24,7 @@ test "cleanup dialog: open modal blocks session shortcuts and restores them on c
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
     defer t.deinit();
 
-    app.cleanup.open_worker(.{
+    app.cleanup.open_subagent(.{
         .id = "w1",
         .label = "Fix auth",
         .result = "needs you: dirty worktree",
@@ -49,34 +49,34 @@ test "cleanup dialog: open modal blocks session shortcuts and restores them on c
     try testing.expect(!app.cleanup.open);
 }
 
-// reference: src/gui/main.odin:841 (Open_Worker opens wcu_open_worker for a needs_you worker);
-//   git grep wcu_open_worker a0301b53d -- 'src/gui/*_test.odin' finds no test of it.
-test "cleanup dialog: opening a worker whose cleanup waits for you opens the modal" {
+// reference: src/gui/main.odin:841 (Open_Subagent opens wcu_open_subagent for needs_you);
+//   git grep wcu_open_subagent a0301b53d -- 'src/gui/*_test.odin' finds no test of it.
+test "cleanup dialog: opening a subagent whose cleanup waits for you opens the modal" {
     const gpa = testing.allocator;
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_sessions(&.{.{ .id = "s1", .title = "Main", .status = .idle }});
     try app.set_current("s1");
-    try app.workers.update(.{
+    try app.subagents.update(.{
         .session = "yw_1",
         .state = "done",
         .name = "Tune the parser",
         .needs_you = true,
         .result = "needs you: two dirty files",
     });
-    try app.workers.update(.{ .session = "yw_2", .state = "running", .name = "Drop the cache" });
+    try app.subagents.update(.{ .session = "yw_2", .state = "running", .name = "Drop the cache" });
 
-    app.open_worker(0);
+    app.open_subagent(0);
     try testing.expect(app.cleanup.open);
     try testing.expectEqual(@as(u32, 1), app.cleanup.run_count);
     try testing.expectEqualStrings("yw_1", app.cleanup.items()[0].id());
     try testing.expectEqualStrings("two dirty files", app.cleanup.items()[0].why());
-    try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+    try testing.expectEqual(@as(?u32, null), app.active_subagent_tab());
 
     app.cleanup.close();
-    app.open_worker(1);
+    app.open_subagent(1);
     try testing.expect(!app.cleanup.open);
-    try testing.expect(app.active_worker_tab() != null);
+    try testing.expect(app.active_subagent_tab() != null);
 }
 
 // reference: src/gui/app_cleanup.odin:222
@@ -119,7 +119,7 @@ test "cleanup dialog: add_run deduplicates, strips prefix, and filters by projec
 // reference: src/gui/app_cleanup.odin:60
 test "cleanup dialog: discard plan formats trees/artefacts and ignores stale gen" {
     var k: CleanupDialog = .{};
-    k.open_worker(.{ .id = "r1", .label = "Lane 1", .needs_you = true });
+    k.open_subagent(.{ .id = "r1", .label = "Lane 1", .needs_you = true });
     k.start(.plan);
     const req = k.take_request() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CleanupDialog.Action.plan, req.action);
@@ -185,7 +185,7 @@ test "cleanup dialog: resolve results produce exact toast messages and close mod
 
     for (cases) |c| {
         var k: CleanupDialog = .{};
-        k.open_worker(.{ .id = "r1", .label = "Lane 1", .needs_you = true });
+        k.open_subagent(.{ .id = "r1", .label = "Lane 1", .needs_you = true });
         k.act(c.action);
         const req = k.take_request() orelse return error.TestUnexpectedResult;
         try testing.expect(k.busy());
@@ -201,7 +201,7 @@ test "cleanup dialog: resolve results produce exact toast messages and close mod
 }
 
 // reference: src/gui/app_cleanup.odin:287
-test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
+test "cleanup dialog: modal draws single subagent, confirm, selection, and size" {
     const gpa = testing.allocator;
     const Screen = struct {
         cleanup: CleanupDialog = .{},
@@ -211,10 +211,10 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
         }
     };
     var screen: Screen = .{};
-    const workers = [_]CleanupDialog.SubagentInput{
+    const subagents = [_]CleanupDialog.SubagentInput{
         .{
             .id = "r1",
-            .label = "Worker A",
+            .label = "Subagent A",
             .result = "dirty worktree",
             .project_dir = "/p",
             .needs_you = true,
@@ -223,7 +223,7 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
         },
         .{
             .id = "r2",
-            .label = "Worker B",
+            .label = "Subagent B",
             .result = "unmerged branch",
             .project_dir = "/p",
             .needs_you = true,
@@ -231,7 +231,7 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
             .reclaimable_bytes = 3 * 1024 * 1024,
         },
     };
-    screen.cleanup.open_project(&workers, "/p");
+    screen.cleanup.open_project(&subagents, "/p");
     try testing.expectEqual(@as(u64, 5 * 1024 * 1024), screen.cleanup.selected_reclaimable_bytes());
 
     const ctx = try Context.create(gpa, .{});
@@ -241,8 +241,8 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
 
     _ = try t.settle(ctx, &screen);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Clean up subagents") != null);
-    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Worker A") != null);
-    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Worker B") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Subagent A") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "Subagent B") != null);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Reclaimable:") != null);
 
     // Toggle first item off -> reclaimable size drops to 3 MB.
@@ -251,8 +251,8 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
     try testing.expect(!screen.cleanup.runs[0].selected);
     try testing.expectEqual(@as(u64, 3 * 1024 * 1024), screen.cleanup.selected_reclaimable_bytes());
 
-    // Single-worker modal offers Discard changes... -> confirm stage -> Esc goes back.
-    screen.cleanup.open_worker(workers[1]);
+    // Single-subagent modal offers Discard changes... -> confirm stage -> Esc goes back.
+    screen.cleanup.open_subagent(subagents[1]);
     _ = try t.settle(ctx, &screen);
     try testing.expect(std.mem.indexOf(u8, t.recorded(), "Cleanup waits for you") != null);
     try t.click_tag(ctx, "wcu_discard");
@@ -272,9 +272,9 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
     try testing.expect(!screen.cleanup.confirm);
 }
 
-// Per-worker rows in the cleanup dialog: each waiting worker has Keep files / Retry cleanup /
+// Per-subagent rows in the cleanup dialog: each waiting subagent has Keep files / Retry cleanup /
 // Discard changes…, while Keep all / Retry all stay for the group.
-test "cleanup dialog: per-worker rows draw actions and keep group actions" {
+test "cleanup dialog: per-subagent rows draw actions and keep group actions" {
     const gpa = testing.allocator;
     const Screen = struct {
         cleanup: CleanupDialog = .{},
@@ -284,24 +284,24 @@ test "cleanup dialog: per-worker rows draw actions and keep group actions" {
         }
     };
     var screen: Screen = .{};
-    const workers = [_]CleanupDialog.SubagentInput{
+    const subagents = [_]CleanupDialog.SubagentInput{
         .{
             .id = "yr_3",
-            .label = "worker: Drop the cache",
+            .label = "subagent: Drop the cache",
             .result = "- /wt/yr-3 (branch b3) has uncommitted changes",
             .project_dir = "/p",
             .needs_you = true,
         },
         .{
             .id = "yr_1",
-            .label = "worker: Tune the parser",
+            .label = "subagent: Tune the parser",
             .result = "- /wt/yr-1 (branch b1) has uncommitted changes\n" ++
                 "- and a second line of why",
             .project_dir = "/p",
             .needs_you = true,
         },
     };
-    screen.cleanup.open_project(&workers, "/p");
+    screen.cleanup.open_project(&subagents, "/p");
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -310,8 +310,8 @@ test "cleanup dialog: per-worker rows draw actions and keep group actions" {
 
     _ = try t.settle(ctx, &screen);
     const frame = t.recorded();
-    try testing.expect(std.mem.indexOf(u8, frame, "worker: Drop the cache") != null);
-    try testing.expect(std.mem.indexOf(u8, frame, "worker: Tune the parser") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "subagent: Drop the cache") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "subagent: Tune the parser") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "and a second line of why") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "Keep files") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "Retry cleanup") != null);
@@ -330,7 +330,7 @@ test "cleanup dialog: per-worker rows draw actions and keep group actions" {
     // Reset busy state and click Retry cleanup on row 0 -> sends retry for yr_3 only.
     screen.cleanup.apply_result(keep_req.generation, &.{"yr_1"}, "");
     _ = screen.cleanup.tick();
-    screen.cleanup.open_project(&workers, "/p");
+    screen.cleanup.open_project(&subagents, "/p");
     _ = try t.settle(ctx, &screen);
     try t.click_tag(ctx, "wcu_retry_0");
     _ = try ymui.renderer.run_frame(ctx, &t, &screen);
@@ -340,8 +340,8 @@ test "cleanup dialog: per-worker rows draw actions and keep group actions" {
     try testing.expectEqualStrings("yr_3", retry_req.id_at(0));
 }
 
-// Per-worker Discard asks "Discard its changes?" and confirms discard for that worker only.
-test "cleanup dialog: per-worker discard confirms and targets that worker only" {
+// Per-subagent Discard asks "Discard its changes?" and confirms discard for that subagent only.
+test "cleanup dialog: per-subagent discard confirms and targets that subagent only" {
     const gpa = testing.allocator;
     const Screen = struct {
         cleanup: CleanupDialog = .{},
@@ -351,23 +351,23 @@ test "cleanup dialog: per-worker discard confirms and targets that worker only" 
         }
     };
     var screen: Screen = .{};
-    const workers = [_]CleanupDialog.SubagentInput{
+    const subagents = [_]CleanupDialog.SubagentInput{
         .{
             .id = "yr_3",
-            .label = "worker: Drop the cache",
+            .label = "subagent: Drop the cache",
             .result = "- /wt/yr-3 has uncommitted changes",
             .project_dir = "/p",
             .needs_you = true,
         },
         .{
             .id = "yr_1",
-            .label = "worker: Tune the parser",
+            .label = "subagent: Tune the parser",
             .result = "- /wt/yr-1 has uncommitted changes",
             .project_dir = "/p",
             .needs_you = true,
         },
     };
-    screen.cleanup.open_project(&workers, "/p");
+    screen.cleanup.open_project(&subagents, "/p");
 
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -392,8 +392,8 @@ test "cleanup dialog: per-worker discard confirms and targets that worker only" 
     _ = try t.settle(ctx, &screen);
     const confirm_frame = t.recorded();
     try testing.expect(std.mem.indexOf(u8, confirm_frame, "Discard its changes?") != null);
-    try testing.expect(std.mem.indexOf(u8, confirm_frame, "worker: Tune the parser") != null);
-    try testing.expect(std.mem.indexOf(u8, confirm_frame, "worker: Drop the cache") == null);
+    try testing.expect(std.mem.indexOf(u8, confirm_frame, "subagent: Tune the parser") != null);
+    try testing.expect(std.mem.indexOf(u8, confirm_frame, "subagent: Drop the cache") == null);
 
     try t.click_tag(ctx, "wcu_discard_btn");
     _ = try ymui.renderer.run_frame(ctx, &t, &screen);
@@ -403,7 +403,7 @@ test "cleanup dialog: per-worker discard confirms and targets that worker only" 
     try testing.expectEqualStrings("yr_1", discard_req.id_at(0));
 }
 
-test "cleanup dialog: pending workers do not open cleanup while need-you row does" {
+test "cleanup dialog: pending subagents do not open cleanup while need-you row does" {
     const gpa = testing.allocator;
     var app: App = .init(gpa);
     defer app.deinit();
@@ -417,7 +417,7 @@ test "cleanup dialog: pending workers do not open cleanup while need-you row doe
         .{ .id = "mmm", .title = "bring it back", .status = .idle },
     });
     try app.set_current("lll");
-    const lll_workers = [_]client.wire.SubagentInfo{
+    const lll_subagents = [_]client.wire.SubagentInfo{
         .{ .session = "yr_3", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
         .{ .session = "yr_2", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
         .{ .session = "yr_1", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
@@ -439,7 +439,7 @@ test "cleanup dialog: pending workers do not open cleanup while need-you row doe
         },
         .{ .session = "w_parent_a", .name = "active_parent", .state = "sleeping" },
     };
-    const mmm_workers = [_]client.wire.SubagentInfo{
+    const mmm_subagents = [_]client.wire.SubagentInfo{
         .{
             .session = "w_bring",
             .name = "pending_bring",
@@ -448,19 +448,19 @@ test "cleanup dialog: pending workers do not open cleanup while need-you row doe
             .needs_you = false,
         },
     };
-    _ = app.load_workers(&lll_workers);
+    _ = app.load_subagents(&lll_subagents);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
 
-    // Clicking pending workers must not open cleanup.
+    // Clicking pending subagents must not open cleanup.
     for ([_][]const u8{
         "w_review",
         "w_child_p",
         "w_parent_c",
         "w_running",
     }) |name| {
-        const idx = app.workers.find(name) orelse return error.TestUnexpectedResult;
-        app.open_worker(@backingInt(idx));
+        const idx = app.subagents.find(name) orelse return error.TestUnexpectedResult;
+        app.open_subagent(@backingInt(idx));
         _ = try t.settle(ctx, &app);
         try testing.expect(!app.cleanup.open);
         try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") == null);
@@ -470,20 +470,20 @@ test "cleanup dialog: pending workers do not open cleanup while need-you row doe
 
     // In the other session, pending_bring (cleanup_waiting, needs_you=false) stays closed.
     try app.set_current("mmm");
-    _ = app.load_workers(&mmm_workers);
+    _ = app.load_subagents(&mmm_subagents);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "pending_bring") != null);
-    app.open_worker(0);
+    app.open_subagent(0);
     _ = try t.settle(ctx, &app);
     try testing.expect(!app.cleanup.open);
     try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") == null);
 
     // Back in lll, clicking the 3 need you count row opens the cleanup modal.
     try app.set_current("lll");
-    _ = app.load_workers(&lll_workers);
+    _ = app.load_subagents(&lll_subagents);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
-    try t.click_tag(ctx, "worker_need_you_0");
+    try t.click_tag(ctx, "subagent_need_you_0");
     _ = try t.settle(ctx, &app);
     try testing.expect(app.cleanup.open);
     try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") != null);
@@ -506,7 +506,7 @@ test "cleanup dialog: modal backdrop blocks hover, click-through, and right-clic
         .{ .id = "lll", .title = "split the cleanup", .status = .idle },
     });
     try app.set_current("lll");
-    _ = app.load_workers(&.{
+    _ = app.load_subagents(&.{
         .{
             .session = "yr_3",
             .state = "done",
@@ -534,7 +534,7 @@ test "cleanup dialog: modal backdrop blocks hover, click-through, and right-clic
     });
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
-    const need_pos = try ymui.testing.Testing.center_of(ctx, "worker_need_you_0");
+    const need_pos = try ymui.testing.Testing.center_of(ctx, "subagent_need_you_0");
     const sess_pos = try ymui.testing.Testing.center_of(ctx, "session_0");
 
     // Open modal from count row; hovering behind backdrop must not draw the hover tooltip.

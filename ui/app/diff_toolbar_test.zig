@@ -1,4 +1,4 @@
-//! The Diff toolbar: main session and worker panes shrink the source label first, then move
+//! The Diff toolbar: main session and subagent panes shrink the source label first, then move
 //! view toggles to a second compact row so the right cluster never clips.
 
 const std = @import("std");
@@ -30,9 +30,9 @@ fn box_of(ctx: *const Context, tag: []const u8) !Rect {
 
 const Tab = enum { branch, session };
 
-// reference: src/gui/app_panel_test.odin:14-106 (test_worker_diff_header_geometry: the boxes of
-// the worker toolbar at 360, 540 and 800 px, scales 1 and 2, Branch and Session, 0 or 3 tests)
-test "diff toolbar: a narrow worker pane puts the views on a second row, inside the pane" {
+// reference: src/gui/app_panel_test.odin:14-106 (test_subagent_diff_header_geometry: the boxes of
+// the subagent toolbar at 360, 540 and 800 px, scales 1 and 2, Branch and Session, 0 or 3 tests)
+test "diff toolbar: a narrow subagent pane puts the views on a second row, inside the pane" {
     for ([2]f32{ 1, 2 }) |scale| {
         for ([3]f32{ 340, 540, 800 }) |width| {
             for ([2]Tab{ .branch, .session }) |tab| {
@@ -49,7 +49,7 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
     defer screen.view.clear();
     const view = &screen.view;
     try view.load(&.{.{ .path = "fixture.odin", .add = 1234567, .del = 987654 }}, "", "");
-    view.worker.set(
+    view.subagent.set(
         true,
         "/Users/someuser/projects/odin/ymir-wt/yw_911f8c8d9163ce77",
         "main",
@@ -88,8 +88,8 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
     const compact = width == 340;
     try testing.expectEqual(compact, tree.y > source.y + source.height);
     if (tab == .branch) {
-        const path = try box_of(ctx, "worker_path");
-        const base = try box_of(ctx, "worker_comparison");
+        const path = try box_of(ctx, "subagent_path");
+        const base = try box_of(ctx, "subagent_comparison");
         try testing.expect(path.width > 0 and base.width > 0);
         try testing.expect(path.x + path.width <= base.x and base.x + base.width <= pane);
         try testing.expect(path.y >= tree.y + tree.height);
@@ -108,7 +108,7 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
         try testing.expect(r.x >= source.x + source.width and r.x + r.width <= pane);
     }
     try testing.expectEqual(2, counts);
-    // app_diff.odin:357-370 (source_label): a worker's Branch source names its worktree.
+    // app_diff.odin:357-370 (source_label): a subagent's Branch source names its worktree.
     const label = if (tab == .branch) "\"Worktree changes\"" else "\"Turn 12345\"";
     try testing.expect(std.mem.find(u8, st.inner.recorded(), label) != null);
     // app_panel.odin:330-342: only the first row has the bottom border.
@@ -374,14 +374,14 @@ const ScaledTesting = struct {
     }
 };
 
-fn expect_recorded_edits_adapt(worker: bool) !void {
+fn expect_recorded_edits_adapt(subagent: bool) !void {
     for ([2]f32{ 1, 2 }) |scale| {
         var screen: Screen = .{ .view = .{ .gpa = gpa } };
         defer screen.view.clear();
         const view = &screen.view;
         try view.load(&.{.{ .path = "fixture.zig", .add = 200, .del = 482 }}, "", "");
         view.pick = .all;
-        if (worker) view.worker.set(true, "/tmp/worker-wt", "main", false, false);
+        if (subagent) view.subagent.set(true, "/tmp/subagent-wt", "main", false, false);
         const ctx = try Context.create(gpa, .{});
         defer ctx.destroy(gpa);
 
@@ -393,7 +393,7 @@ fn expect_recorded_edits_adapt(worker: bool) !void {
         };
         defer st.inner.deinit();
         _ = try ymui.testing.settle_frames(ctx, &st, &screen);
-        errdefer std.debug.print("worker={} scale={d}\n", .{ worker, scale });
+        errdefer std.debug.print("subagent={} scale={d}\n", .{ subagent, scale });
         try expect_controls_inside(ctx, st.inner.recorded(), wide, false);
         const wide_source = (try text_in_box(
             st.inner.recorded(),
@@ -442,7 +442,7 @@ test "diff toolbar: main session recorded edits shrink source and stay inside na
     try expect_recorded_edits_adapt(false);
 }
 
-test "diff toolbar: worker diff recorded edits shrink source and stay inside narrow pane" {
+test "diff toolbar: subagent diff recorded edits shrink source and stay inside narrow pane" {
     try expect_recorded_edits_adapt(true);
 }
 

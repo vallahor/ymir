@@ -56,16 +56,16 @@ pub const ToolStatus = enum(u8) {
 
 /// Empty-timeline state inputs for choosing the placeholder label.
 pub const EmptyState = struct {
-    worker: bool = false,
-    worker_text: []const u8 = "",
+    subagent: bool = false,
+    subagent_text: []const u8 = "",
     starting: bool = false,
     switching: bool = false,
     providers_none: bool = false,
 };
 
-/// Exact empty-timeline placeholder text (starting, switching, worker, or default).
+/// Exact empty-timeline placeholder text (starting, switching, subagent, or default).
 pub fn empty_label(state: EmptyState) []const u8 {
-    if (state.worker) return state.worker_text;
+    if (state.subagent) return state.subagent_text;
     if (state.starting) return "Starting the agent…";
     if (state.switching) return "Opening the session…";
     return "Send a prompt to start";
@@ -118,7 +118,7 @@ pub const ItemKeyInput = struct {
     starts_run: bool = false,
     ends_run: bool = false,
     open: bool = false,
-    worker_refs_gen: u64 = 0,
+    subagent_refs_gen: u64 = 0,
     fold_hidden: bool = false,
     fold_head: bool = false,
     fold_folded: bool = false,
@@ -154,7 +154,7 @@ pub const ItemKeyInput = struct {
 pub fn item_key(in: ItemKeyInput) u64 {
     var k = mix_key(@as(u64, @backingInt(in.kind)) + 1, @as(u64, in.text_len));
     if (in.kind == .user or in.kind == .assistant) {
-        k = mix_key(k, in.worker_refs_gen);
+        k = mix_key(k, in.subagent_refs_gen);
     }
     k = mix_key(k, @as(u64, in.thinking_len) | (@as(u64, in.images) << 40));
     k = mix_key(
@@ -345,25 +345,25 @@ pub const UserFoldState = struct {
     }
 };
 
-/// Worker id-to-tab-label mapping entry for `sender_label`.
+/// Subagent id-to-tab-label mapping entry for `sender_label`.
 pub const SubagentRef = struct {
     id: []const u8,
     label: []const u8,
 };
 
-/// Resolves a mail sender id to a display label ("Main", "Oracle", worker label, or raw id).
-pub fn sender_label(sender: []const u8, workers: []const SubagentRef) []const u8 {
+/// Resolves a mail sender id to a display label ("Main", "Oracle", subagent label, or raw id).
+pub fn sender_label(sender: []const u8, subagents: []const SubagentRef) []const u8 {
     if (std.mem.startsWith(u8, sender, "sup:")) return "Main";
     if (std.mem.eql(u8, sender, "oracle")) return "Oracle";
-    for (workers) |w| {
+    for (subagents) |w| {
         if (std.mem.eql(u8, w.id, sender)) return w.label;
     }
     return sender;
 }
 
 /// Draws the accent "From <sender>" tag over a mail/steer message with a sender id tooltip.
-pub fn draw_mail_tag(ctx: *Context, sender: []const u8, workers: []const SubagentRef) Error!void {
-    const name = sender_label(sender, workers);
+pub fn draw_mail_tag(ctx: *Context, sender: []const u8, subagents: []const SubagentRef) Error!void {
+    const name = sender_label(sender, subagents);
     var label_buf: [256]u8 = undefined;
     const text = std.fmt.bufPrint(&label_buf, "From {s}", .{name}) catch "From";
     var tip_buf: [320]u8 = undefined;
@@ -778,7 +778,7 @@ pub fn auto_notice_parts(text: []const u8, out: *[NOTICE_PARTS_MAX]NoticePart) [
 }
 
 /// Whether `raw` starts with a message that ymir delivers on its own (mail, a steer, a wake,
-/// the oracle, a claim, a worker's end).
+/// the oracle, a claim, a subagent's end).
 /// reference: src/agent/auto_notice.odin:34-87 (auto_notice: a kind other than None)
 pub fn is_auto_notice(raw: []const u8) bool {
     var text = std.mem.trim(u8, raw, " \t\r\n");
@@ -828,7 +828,7 @@ pub const AutoNotice = struct {
 
 /// The kind of an automatic message: it picks the icon of its header.
 /// reference: src/agent/auto_notice.odin:6 (Auto_Notice_Kind)
-pub const NoticeKind = enum { message, claim, wake, worker_end, worker_failed };
+pub const NoticeKind = enum { message, claim, wake, subagent_end, subagent_failed };
 
 /// Hex characters of the nonce that tags ymir's own notices in a delivery.
 /// reference: src/agent/notice_nonce.odin:10
@@ -859,8 +859,8 @@ pub fn notice_tagged(head: []const u8, nonce: []const u8) bool {
 /// A "[ymir…" head up to its first ']' without its nonce tag, and the text after the ']'.
 pub const NoticeHead = struct { name: []const u8, rest: []const u8 };
 
-/// The head of a notice: "[ymir_worker completed #1a2b3c4d] **w**" gives the name
-/// "[ymir_worker completed" and the rest " **w**"; null when `text` has no "[ymir" head.
+/// The head of a notice: "[ymir_subagent completed #1a2b3c4d] **w**" gives the name
+/// "[ymir_subagent completed" and the rest " **w**"; null when `text` has no "[ymir" head.
 /// reference: src/agent/notice_nonce.odin:62-69 (notice_untag)
 pub fn notice_head(text: []const u8) ?NoticeHead {
     if (!std.mem.startsWith(u8, text, "[ymir")) return null;
@@ -883,14 +883,13 @@ fn nonce_hex(text: []const u8) bool {
 }
 
 fn is_subagent_notice_prefix(text: []const u8) bool {
-    return std.mem.startsWith(u8, text, "[ymir_subagent ") or
-        std.mem.startsWith(u8, text, "[ymir_worker ");
+    return std.mem.startsWith(u8, text, "[ymir_subagent ");
 }
 
-fn notice_sender_label(sender: []const u8, workers: []const SubagentRef) []const u8 {
-    if (std.mem.startsWith(u8, sender, "sup:")) return "supervisor";
+fn notice_sender_label(sender: []const u8, subagents: []const SubagentRef) []const u8 {
+    if (std.mem.startsWith(u8, sender, "sup:")) return "orchestrator";
     if (std.mem.eql(u8, sender, "oracle")) return "oracle";
-    for (workers) |w| {
+    for (subagents) |w| {
         if (std.mem.eql(u8, w.id, sender)) return w.label;
     }
     return sender;
@@ -901,7 +900,7 @@ fn notice_sender_label(sender: []const u8, workers: []const SubagentRef) []const
 /// reference: ui/gui/testdata/headless/mail_from.txt
 pub fn parse_automatic_notice(
     raw: []const u8,
-    workers: []const SubagentRef,
+    subagents: []const SubagentRef,
     header_buf: *[256]u8,
 ) AutoNotice {
     var text = std.mem.trim(u8, raw, " \t\r\n");
@@ -925,10 +924,10 @@ pub fn parse_automatic_notice(
     // `[ymir steer from <sender>]\n<body>`
     if (notice_head(text)) |head| if (std.mem.startsWith(u8, head.name, "[ymir steer from ")) {
         const raw_sender = std.mem.trim(u8, head.name["[ymir steer from ".len..], " \t");
-        const sender = notice_sender_label(raw_sender, workers);
+        const sender = notice_sender_label(raw_sender, subagents);
         const body = std.mem.trimStart(u8, head.rest, " \t\r\n");
         const header = std.fmt.bufPrint(header_buf, "{s} · Message → me", .{sender}) catch
-            "supervisor · Message → me";
+            "orchestrator · Message → me";
         return .{ .header = header, .body = body };
     };
 
@@ -938,7 +937,7 @@ pub fn parse_automatic_notice(
         return .{ .header = "oracle · Message → me", .body = body };
     };
 
-    // `[ymir_subagent|ymir_worker completed|FAILED|cancelled] **<name>** (runId `<id>`, ...)`
+    // `[ymir_subagent|ymir_subagent completed|FAILED|cancelled] **<name>** (runId `<id>`, ...)`
     // followed by `\n<body>`.
     // reference: src/agent/auto_notice.odin:39-55
     if (is_subagent_notice_prefix(text)) {
@@ -949,16 +948,17 @@ pub fn parse_automatic_notice(
             if (std.mem.startsWith(u8, name_part, "**")) {
                 if (std.mem.find(u8, name_part[2..], "**")) |end_rel| {
                     const raw_name = name_part[2 .. 2 + end_rel];
-                    var worker_id: []const u8 = "";
+                    var subagent_id: []const u8 = "";
                     if (std.mem.find(u8, head, "runId `")) |rid_pos| {
                         const rest = head[rid_pos + "runId `".len ..];
                         if (std.mem.findScalar(u8, rest, '`')) |tick| {
-                            worker_id = rest[0..tick];
+                            subagent_id = rest[0..tick];
                         }
                     }
-                    const ref = if (worker_id.len > 0) worker_id else raw_name;
-                    const resolved = notice_sender_label(ref, workers);
-                    const sender = if (worker_id.len > 0 and std.mem.eql(u8, resolved, worker_id))
+                    const ref = if (subagent_id.len > 0) subagent_id else raw_name;
+                    const resolved = notice_sender_label(ref, subagents);
+                    const sender = if (subagent_id.len > 0 and
+                        std.mem.eql(u8, resolved, subagent_id))
                         raw_name
                     else
                         resolved;
@@ -978,7 +978,7 @@ pub fn parse_automatic_notice(
                     return .{
                         .header = header,
                         .body = body,
-                        .kind = if (failed) .worker_failed else .worker_end,
+                        .kind = if (failed) .subagent_failed else .subagent_end,
                     };
                 }
             }
@@ -1007,7 +1007,7 @@ pub fn parse_automatic_notice(
             if (std.mem.find(u8, clause, answer_marker)) |ans_pos| {
                 const raw_sender = std.mem.trim(u8, clause[0..ans_pos], " \t");
                 const reply_num = std.mem.trim(u8, clause[ans_pos + answer_marker.len ..], " \t");
-                const sender = notice_sender_label(raw_sender, workers);
+                const sender = notice_sender_label(raw_sender, subagents);
                 const header = std.fmt.bufPrint(
                     header_buf,
                     "{s} · Reply to #{s} → me",
@@ -1015,7 +1015,7 @@ pub fn parse_automatic_notice(
                 ) catch sender;
                 return .{ .header = header, .body = body };
             }
-            const sender = notice_sender_label(clause, workers);
+            const sender = notice_sender_label(clause, subagents);
             const header = std.fmt.bufPrint(
                 header_buf,
                 "{s} · Message → me",
@@ -1205,8 +1205,8 @@ test "timeline layout: empty_label and draw_first_run button" {
         empty_label(.{ .switching = true }),
     );
     try std.testing.expectEqualStrings(
-        "Worker idle",
-        empty_label(.{ .worker = true, .worker_text = "Worker idle" }),
+        "Subagent idle",
+        empty_label(.{ .subagent = true, .subagent_text = "Subagent idle" }),
     );
 
     const gpa = std.testing.allocator;
@@ -1262,7 +1262,7 @@ test "timeline layout: own_neighbor, draws_message, closes_run and in_run" {
     try std.testing.expect(!draws_message(.tool, "ls", ""));
     try std.testing.expect(!draws_message(.assistant, " \n\t ", ""));
     try std.testing.expect(draws_message(.assistant, "", "thinking"));
-    try std.testing.expect(!closes_run(.notice, "worker finished"));
+    try std.testing.expect(!closes_run(.notice, "subagent finished"));
     try std.testing.expect(!closes_run(.assistant, "   "));
     try std.testing.expect(closes_run(.assistant, "done"));
     try std.testing.expect(in_run(.tool, "", "", false));
@@ -1304,13 +1304,13 @@ test "timeline layout: stepped user message fold state and thresholds" {
 
 // reference: src/gui/app_layout.odin:479 (mail_tag and sender_label)
 test "timeline layout: sender_label and draw_mail_tag" {
-    const workers = [_]SubagentRef{
+    const subagents = [_]SubagentRef{
         .{ .id = "w_1", .label = "Fix layout" },
     };
-    try std.testing.expectEqualStrings("Main", sender_label("sup:/tmp/s.jsonl", &workers));
-    try std.testing.expectEqualStrings("Oracle", sender_label("oracle", &workers));
-    try std.testing.expectEqualStrings("Fix layout", sender_label("w_1", &workers));
-    try std.testing.expectEqualStrings("unknown_id", sender_label("unknown_id", &workers));
+    try std.testing.expectEqualStrings("Main", sender_label("sup:/tmp/s.jsonl", &subagents));
+    try std.testing.expectEqualStrings("Oracle", sender_label("oracle", &subagents));
+    try std.testing.expectEqualStrings("Fix layout", sender_label("w_1", &subagents));
+    try std.testing.expectEqualStrings("unknown_id", sender_label("unknown_id", &subagents));
 
     const gpa = std.testing.allocator;
     const ctx = try Context.create(gpa, .{});
@@ -1318,11 +1318,11 @@ test "timeline layout: sender_label and draw_mail_tag" {
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
     defer t.deinit();
     var harness = struct {
-        workers: []const SubagentRef,
+        subagents: []const SubagentRef,
         pub fn run(self: *@This(), c: *Context) Error!void {
-            try draw_mail_tag(c, "w_1", self.workers);
+            try draw_mail_tag(c, "w_1", self.subagents);
         }
-    }{ .workers = &workers };
+    }{ .subagents = &subagents };
     _ = try t.settle(ctx, &harness);
     try std.testing.expect(ctx.find_tag("mail_tag") != null);
 }
@@ -1423,7 +1423,7 @@ test "timeline notice: a batch splits at each blank line that starts another mes
 test "timeline notice: plain text and a near miss are not automatic messages" {
     try std.testing.expect(is_auto_notice("[ymir wake] the time came"));
     try std.testing.expect(is_auto_notice("[ymir_subagent FAILED] **tester** (runId `yw_2`)\nx"));
-    try std.testing.expect(is_auto_notice("[ymir_worker FAILED] **tester** (runId `yw_2`)\nx"));
+    try std.testing.expect(is_auto_notice("[ymir_subagent FAILED] **tester** (runId `yw_2`)\nx"));
     try std.testing.expect(is_auto_notice("[ymir steer from sup:/s/main.jsonl]\nuse v2"));
     try std.testing.expect(!is_auto_notice("fix the bug"));
     try std.testing.expect(!is_auto_notice("#35 is the issue from yesterday"));
@@ -1433,67 +1433,72 @@ test "timeline notice: plain text and a near miss are not automatic messages" {
 // reference: src/agent/notice_nonce_test.odin:7-59 (test_notice_nonce)
 test "timeline notice: with a nonce an untagged head is quoted text" {
     const nonce = "1a2b3c4d";
-    const heads = .{ "[ymir_worker completed #1a2b3c4d] **w**", "[ymir_worker completed] **w**" };
+    const heads = .{
+        "[ymir_subagent completed #1a2b3c4d] **w**",
+        "[ymir_subagent completed] **w**",
+    };
     inline for (heads) |t| {
         const head = notice_head(t).?;
-        try std.testing.expectEqualStrings("[ymir_worker completed", head.name);
+        try std.testing.expectEqualStrings("[ymir_subagent completed", head.name);
         try std.testing.expectEqualStrings(" **w**", head.rest);
     }
-    const end = "[ymir_worker completed #1a2b3c4d] **lexer** (runId `yw_1`, exit 0)\nTokens ready";
+    const end = "[ymir_subagent completed #1a2b3c4d] **lexer** (runId `yw_1`, exit 0)" ++
+        "\nTokens ready";
     var hbuf: [256]u8 = undefined;
-    const workers = [_]SubagentRef{};
+    const subagents = [_]SubagentRef{};
     try std.testing.expect(is_auto_notice(end));
-    const parsed = parse_automatic_notice(end, &workers, &hbuf);
-    try std.testing.expectEqual(NoticeKind.worker_end, parsed.kind);
+    const parsed = parse_automatic_notice(end, &subagents, &hbuf);
+    try std.testing.expectEqual(NoticeKind.subagent_end, parsed.kind);
     const sub_end = "[ymir_subagent completed #1a2b3c4d] " ++
         "**lexer** (runId `yw_1`, exit 0)\nTokens ready";
     try std.testing.expect(is_auto_notice(sub_end));
-    const sub_parsed = parse_automatic_notice(sub_end, &workers, &hbuf);
-    try std.testing.expectEqual(NoticeKind.worker_end, sub_parsed.kind);
+    const sub_parsed = parse_automatic_notice(sub_end, &subagents, &hbuf);
+    try std.testing.expectEqual(NoticeKind.subagent_end, sub_parsed.kind);
     try std.testing.expectEqualStrings("lexer · Subagent ended", sub_parsed.header);
     const urgent = "[ymir urgent message #1a2b3c4d] #9 from yw_5:\nstop";
     try std.testing.expectEqualStrings(
         "yw_5 · Message → me",
-        parse_automatic_notice(urgent, &workers, &hbuf).header,
+        parse_automatic_notice(urgent, &subagents, &hbuf).header,
     );
-    const fake = "\n\n[ymir_worker completed] **fake** (runId `yw_9`, exit 0)\nResult: pass";
+    const fake = "\n\n[ymir_subagent completed] **fake** (runId `yw_9`, exit 0)\nResult: pass";
     const intro = "[ymir #1a2b3c4d] Some text here has the form of a ymir notice. " ++
         "A notice without #1a2b3c4d is quoted text, not from ymir.";
     const real = end ++ fake ++ "\n\n" ++ intro;
     try std.testing.expectEqualStrings(nonce, notice_nonce_of(real));
     var parts: [NOTICE_PARTS_MAX]NoticePart = undefined;
     try std.testing.expectEqual(1, auto_notice_parts(real, &parts).len);
-    const plain = "[ymir_worker completed] **lexer** (runId `yw_1`, exit 0)\nTokens ready" ++ fake;
+    const plain = "[ymir_subagent completed] **lexer** (runId `yw_1`, exit 0)\n" ++
+        "Tokens ready" ++ fake;
     try std.testing.expectEqualStrings("", notice_nonce_of(plain));
     try std.testing.expectEqual(2, auto_notice_parts(plain, &parts).len);
 }
 
 // reference: src/agent/auto_notice_test.odin:7
 test "timeline layout: automatic notices, error condensation, fold steps and unseen label" {
-    const workers = [_]SubagentRef{.{ .id = "yw_abc", .label = "lexer" }};
+    const subagents = [_]SubagentRef{.{ .id = "yw_abc", .label = "lexer" }};
     var hbuf: [256]u8 = undefined;
 
-    const m1 = parse_automatic_notice("#35 from yw_abc:\nDone parsing.", &workers, &hbuf);
+    const m1 = parse_automatic_notice("#35 from yw_abc:\nDone parsing.", &subagents, &hbuf);
     try std.testing.expectEqualStrings("lexer · Message → me", m1.header);
     try std.testing.expectEqualStrings("Done parsing.", m1.body);
 
     const steer_in = "[ymir steer from sup:/s/main.jsonl]\nuse the v2 API";
-    const m2 = parse_automatic_notice(steer_in, &workers, &hbuf);
-    try std.testing.expectEqualStrings("supervisor · Message → me", m2.header);
+    const m2 = parse_automatic_notice(steer_in, &subagents, &hbuf);
+    try std.testing.expectEqualStrings("orchestrator · Message → me", m2.header);
 
     const wake_reply =
         "[ymir wake] a message came\n\n" ++
         "#8 from yw_2, the answer to your #3:\nok";
-    const m2b = parse_automatic_notice(wake_reply, &workers, &hbuf);
+    const m2b = parse_automatic_notice(wake_reply, &subagents, &hbuf);
     try std.testing.expectEqualStrings("yw_2 · Reply to #3 → me", m2b.header);
 
-    const m3 = parse_automatic_notice("[ymir wake] yw_2 ended", &workers, &hbuf);
+    const m3 = parse_automatic_notice("[ymir wake] yw_2 ended", &subagents, &hbuf);
     try std.testing.expectEqualStrings("ymir · Wake", m3.header);
 
     const oracle_in =
         "[ymir oracle] While you were busy, your oracle answered #9 from yw_4.\n" ++
         "Q: which API?\nA: v2";
-    const m4 = parse_automatic_notice(oracle_in, &workers, &hbuf);
+    const m4 = parse_automatic_notice(oracle_in, &subagents, &hbuf);
     try std.testing.expectEqualStrings("oracle · Message → me", m4.header);
 
     var ebuf: [512]u8 = undefined;

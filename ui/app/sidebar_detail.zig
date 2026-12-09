@@ -1,17 +1,17 @@
-//! Second line of a sidebar worker row: lifecycle status, plan progress hover, and verified
+//! Second line of a sidebar subagent row: lifecycle status, plan progress hover, and verified
 //! git worktree patch counts (+N -M or "—").
 const std = @import("std");
 const ymui = @import("ymui");
 const plan_view = @import("plan_view.zig");
-const worker_activity = @import("subagent_activity.zig");
-const worker_tabs = @import("subagent_tabs.zig");
+const subagent_activity = @import("subagent_activity.zig");
+const subagent_tabs = @import("subagent_tabs.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
-const Snapshot = worker_activity.Snapshot;
+const Snapshot = subagent_activity.Snapshot;
 
 pub const COUNT_TIP =
     "Net Git worktree changes from the merge base, including untracked text files. " ++
@@ -21,14 +21,14 @@ pub const COUNT_TIP =
 pub const COUNT_BYTES_MAX = 40;
 pub const DETAIL_BYTES_MAX = 256;
 
-/// Display text for an available worker plan, or "" when no plan is cached.
-pub fn worker_detail_progress(gpa: Allocator, maybe_plan: ?plan_view.Plan) Allocator.Error![]u8 {
+/// Display text for an available subagent plan, or "" when no plan is cached.
+pub fn subagent_detail_progress(gpa: Allocator, maybe_plan: ?plan_view.Plan) Allocator.Error![]u8 {
     const p = maybe_plan orelse return gpa.dupe(u8, "");
     return plan_view.progress_text(gpa, p);
 }
 
 /// Require a completed plan with all steps done and zero pending or failed reviews.
-pub fn worker_plan_done(maybe_plan: ?plan_view.Plan) bool {
+pub fn subagent_plan_done(maybe_plan: ?plan_view.Plan) bool {
     const p = maybe_plan orelse return false;
     const progress = plan_view.progress(p, 0, "");
     return p.state == .done and progress.state == .complete and
@@ -41,7 +41,7 @@ pub const SharedCounts = struct {
 };
 
 /// Mark shared worktree totals on the first present count ("Shared +N" or "Shared -M").
-pub fn worker_shared_counts(
+pub fn subagent_shared_counts(
     shared: bool,
     added: []const u8,
     deleted: []const u8,
@@ -81,14 +81,14 @@ pub const FormattedDetail = struct {
 };
 
 pub const DetailBuffers = struct {
-    status: [worker_activity.STATUS_BYTES_MAX]u8 = undefined,
+    status: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined,
     full_status: [DETAIL_BYTES_MAX]u8 = undefined,
     added: [COUNT_BYTES_MAX]u8 = undefined,
     deleted: [COUNT_BYTES_MAX]u8 = undefined,
     shared: [COUNT_BYTES_MAX]u8 = undefined,
 };
 
-/// Format the worker detail line (compact status, full hover status, color, and diff counts).
+/// Format the subagent detail line (compact status, full hover status, color, and diff counts).
 pub fn format_detail(
     snapshot: Snapshot,
     diff: DiffCounts,
@@ -113,7 +113,7 @@ pub fn format_detail(
             status_raw = dep_wait.caption();
         }
     }
-    const reason = worker_activity.worker_reason_text(snapshot.reason);
+    const reason = subagent_activity.subagent_reason_text(snapshot.reason);
     const status = if (failed_wait) blk: {
         break :blk if (reason.len > 0)
             std.mem.print(&bufs.status, "{s} · {s} · {s}", .{
@@ -134,8 +134,8 @@ pub fn format_detail(
     else
         status_raw;
 
-    var full_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
-    const base_full = worker_activity.worker_status_text(snapshot, &full_buf);
+    var full_buf: [subagent_activity.STATUS_BYTES_MAX]u8 = undefined;
+    const base_full = subagent_activity.subagent_status_text(snapshot, &full_buf);
     const full_status = if (snapshot.cleanup == .pending)
         std.mem.print(&bufs.full_status, "{s} · Cleanup pending", .{base_full}) catch base_full
     else blk: {
@@ -165,7 +165,7 @@ pub fn format_detail(
             const del_s = DiffStat.compact_count(&del_num, @intCast(@max(0, diff.deleted)));
             added = std.mem.print(&bufs.added, "+{s}", .{add_s}) catch "";
             deleted = std.mem.print(&bufs.deleted, "-{s}", .{del_s}) catch "";
-            const marked = worker_shared_counts(diff.shared, added, deleted, &bufs.shared);
+            const marked = subagent_shared_counts(diff.shared, added, deleted, &bufs.shared);
             added = marked.added;
             deleted = marked.deleted;
         }
@@ -192,16 +192,16 @@ pub fn format_detail(
     };
 }
 
-/// Draw the worker detail line: status left-aligned at `status_indent`, verified patch totals
+/// Draw the subagent detail line: status left-aligned at `status_indent`, verified patch totals
 /// right-aligned with tooltips for both lifecycle+plan and patch counts. A live `now` line (a
-/// running tool, what holds the worker) takes the status's place; its detail (the plan step and
+/// running tool, what holds the subagent) takes the status's place; its detail (the plan step and
 /// the net) joins the status tooltip.
 pub fn draw(
     ctx: *Context,
     snapshot: Snapshot,
     diff: DiffCounts,
     progress_text: []const u8,
-    now: worker_activity.Now,
+    now: subagent_activity.Now,
     base_color: ColorToken,
     status_indent: f32,
     gap_run: f32,
@@ -213,9 +213,9 @@ pub fn draw(
         (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
         (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
     const status_room = @max(0, col_width - status_indent - counts_w);
-    var status_fit_buf: [worker_activity.NOW_BYTES_MAX + 4]u8 = undefined;
-    var detail_fit_buf: [worker_activity.NOW_BYTES_MAX + 4]u8 = undefined;
-    var status_tip_buf: [DETAIL_BYTES_MAX * 2 + worker_activity.NOW_BYTES_MAX * 2]u8 = undefined;
+    var status_fit_buf: [subagent_activity.NOW_BYTES_MAX + 4]u8 = undefined;
+    var detail_fit_buf: [subagent_activity.NOW_BYTES_MAX + 4]u8 = undefined;
+    var status_tip_buf: [DETAIL_BYTES_MAX * 2 + subagent_activity.NOW_BYTES_MAX * 2]u8 = undefined;
     var tip: std.Io.Writer = .fixed(&status_tip_buf);
     // The buffer holds every part whole: the writes cannot fail.
     tip.writeAll(detail.full_status) catch unreachable;
@@ -302,11 +302,11 @@ const Line = struct {
 const testing = std.testing;
 
 // reference: src/gui/app_sidebar_detail.odin:13
-test "worker_detail_progress and worker_plan_done: enforce complete plan and clean reviews" {
-    const empty = try worker_detail_progress(testing.allocator, null);
+test "subagent_detail_progress and subagent_plan_done: enforce complete plan and clean reviews" {
+    const empty = try subagent_detail_progress(testing.allocator, null);
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings("", empty);
-    try testing.expect(!worker_plan_done(null));
+    try testing.expect(!subagent_plan_done(null));
 
     const clean_steps = [_]plan_view.Step{
         .{ .n = 1, .title = "Implement", .state = .done },
@@ -317,8 +317,8 @@ test "worker_detail_progress and worker_plan_done: enforce complete plan and cle
         .state = .done,
         .steps = &clean_steps,
     };
-    try testing.expect(worker_plan_done(done_plan));
-    const progress_str = try worker_detail_progress(testing.allocator, done_plan);
+    try testing.expect(subagent_plan_done(done_plan));
+    const progress_str = try subagent_detail_progress(testing.allocator, done_plan);
     defer testing.allocator.free(progress_str);
     try testing.expect(std.mem.indexOf(u8, progress_str, "Done 1") != null);
 
@@ -328,7 +328,7 @@ test "worker_detail_progress and worker_plan_done: enforce complete plan and cle
         .state = .open,
         .steps = &clean_steps,
     };
-    try testing.expect(!worker_plan_done(open_plan));
+    try testing.expect(!subagent_plan_done(open_plan));
 
     const pending_criteria = [_]plan_view.Criterion{
         .{ .n = 1, .text = "Check passes", .checked = false, .pass = false },
@@ -342,21 +342,21 @@ test "worker_detail_progress and worker_plan_done: enforce complete plan and cle
         .state = .done,
         .steps = &unreviewed_steps,
     };
-    try testing.expect(!worker_plan_done(unreviewed_plan));
+    try testing.expect(!subagent_plan_done(unreviewed_plan));
 }
 
 // reference: src/gui/app_sidebar_detail.odin:33
-test "worker_shared_counts: marks shared totals on the first present count" {
+test "subagent_shared_counts: marks shared totals on the first present count" {
     var buf: [COUNT_BYTES_MAX]u8 = undefined;
-    const unshared = worker_shared_counts(false, "+12", "-3", &buf);
+    const unshared = subagent_shared_counts(false, "+12", "-3", &buf);
     try testing.expectEqualStrings("+12", unshared.added);
     try testing.expectEqualStrings("-3", unshared.deleted);
 
-    const shared_both = worker_shared_counts(true, "+12", "-3", &buf);
+    const shared_both = subagent_shared_counts(true, "+12", "-3", &buf);
     try testing.expectEqualStrings("Shared +12", shared_both.added);
     try testing.expectEqualStrings("-3", shared_both.deleted);
 
-    const shared_del_only = worker_shared_counts(true, "", "-3", &buf);
+    const shared_del_only = subagent_shared_counts(true, "", "-3", &buf);
     try testing.expectEqualStrings("", shared_del_only.added);
     try testing.expectEqualStrings("Shared -3", shared_del_only.deleted);
 }
