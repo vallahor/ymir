@@ -86,6 +86,8 @@ usage_data: UsageSnapshot = .{},
 usage_error: Text(160) = .{},
 usage_session_hash: u64 = 0,
 usage_height: f32 = 0,
+usage_rev: u32 = 0,
+usage_drawn_rev: u32 = 0,
 open_usage_settings: ?UsageScope = null,
 requested: bool = false,
 
@@ -247,15 +249,23 @@ pub fn set_usage_summary(menu: *StatusMore, summary: wire.XUsageSummaryResult) v
     menu.usage_data = snap;
     menu.usage_error.len = 0;
     menu.usage_fetch = .ready;
+    menu.invalidate_usage_layout();
 }
 
 pub fn set_usage_failed(menu: *StatusMore, message: []const u8) void {
     menu.usage_fetch = .failed;
     menu.usage_error.set(if (message.len > 0) message else "The host did not send usage");
+    menu.invalidate_usage_layout();
 }
 
 pub fn set_usage_no_session(menu: *StatusMore) void {
     menu.usage_fetch = .no_session;
+    menu.invalidate_usage_layout();
+}
+
+fn invalidate_usage_layout(menu: *StatusMore) void {
+    menu.usage_height = 0;
+    menu.usage_rev +%= 1;
 }
 
 /// Returns the scope when the user clicked "Open full Usage" inside the popover.
@@ -569,7 +579,10 @@ pub fn draw_bar(
                     picker.close();
                     menu.plugins_open = false;
                     menu.usage_open = !menu.usage_open;
-                    if (menu.usage_open) menu.usage_fetch = .requested;
+                    if (menu.usage_open) {
+                        menu.usage_fetch = .requested;
+                        menu.invalidate_usage_layout();
+                    }
                 },
                 .payload => unreachable,
             }
@@ -679,12 +692,13 @@ fn draw_usage(
 ) Error!void {
     const Rule = ymui.components.Rule;
     const width = @min(row.width, ctx.metrics.line * 16);
-    const est_height: f32 = if (menu.usage_height > 0)
+    const est_height: f32 = if (menu.usage_drawn_rev == menu.usage_rev and menu.usage_height > 0)
         menu.usage_height
-    else if (menu.usage_fetch == .ready)
-        ctx.metrics.line * 11
-    else
-        ctx.metrics.line * 6;
+    else switch (menu.usage_fetch) {
+        .ready => ctx.metrics.line *
+            (11.5 + @as(f32, @floatFromInt(menu.usage_data.models_len)) * 2.2),
+        .idle, .requested, .loading, .failed, .no_session => ctx.metrics.line * 5.5,
+    };
     const x = std.math.clamp(center_x - width / 2, row.x, @max(row.x, row.x + row.width - width));
     const y = @max(0, bar_top - ctx.metrics.gap(.sm) - est_height);
     const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
@@ -694,7 +708,10 @@ fn draw_usage(
     defer card.end(ctx);
     menu.list = card.id;
 
-    if (ctx.box_of(menu.list)) |solved| {
+    if (menu.usage_drawn_rev != menu.usage_rev) {
+        menu.usage_drawn_rev = menu.usage_rev;
+        ctx.refresh(@src());
+    } else if (ctx.box_of(menu.list)) |solved| {
         if (solved.height > 0 and @abs(menu.usage_height - solved.height) > 0.5) {
             menu.usage_height = solved.height;
             ctx.refresh(@src());
@@ -718,6 +735,7 @@ fn draw_usage(
             if (next_scope != menu.usage_scope) {
                 menu.usage_scope = next_scope;
                 menu.usage_fetch = .requested;
+                menu.invalidate_usage_layout();
                 ctx.refresh(@src());
             }
         }
