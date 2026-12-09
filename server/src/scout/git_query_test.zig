@@ -516,3 +516,181 @@ test "git_query: security validation and error-as-prompt" {
     try testing.expect(std.mem.find(u8, bad_table.error_text, "Error:") != null);
     try testing.expect(std.mem.find(u8, bad_table.error_text, "Next step:") != null);
 }
+
+test "git_query: hunks preserve in-hunk diff header lines and honor noprefix config" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fx = try build_fixture(arena, io);
+    defer fx.deinit();
+
+    // Enable diff.noprefix to verify --src-prefix=a/ and --dst-prefix=b/ override repo config.
+    _ = try run_git(arena, io, &fx.env, fx.root, &.{ "config", "diff.noprefix", "true" });
+
+    try write_file(io, fx.tmp.dir, "src/patch_doc.txt",
+        \\header
+        \\-- a/fake_old.zig
+        \\footer
+        \\
+    );
+    _ = try run_git(arena, io, &fx.env, fx.root, &.{ "add", "src/patch_doc.txt" });
+    _ = try run_git(arena, io, &fx.env, fx.root, &.{ "commit", "-q", "-m", "Add patch doc" });
+
+    // Working tree deletes `-- a/fake_old.zig` (hunk line `--- a/fake_old.zig`) and adds
+    // `++ b/fake_new.zig` and `++ /dev/null` (hunk lines `+++ b/fake_new.zig`, `+++ /dev/null`).
+    try write_file(io, fx.tmp.dir, "src/patch_doc.txt",
+        \\header
+        \\++ b/fake_new.zig
+        \\++ /dev/null
+        \\footer
+        \\
+    );
+
+    const wt_hunks = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .hunks,
+        .path = "src/patch_doc.txt",
+    }, .{});
+    try testing.expect(!wt_hunks.failed);
+    try testing.expectEqual(@as(usize, 1), wt_hunks.total);
+    try testing.expectEqualStrings("src/patch_doc.txt", row_str(wt_hunks.rows[0], "path"));
+    const wt_snip = row_str(wt_hunks.rows[0], "snippet");
+    try testing.expect(std.mem.find(u8, wt_snip, "--- a/fake_old.zig") != null);
+    try testing.expect(std.mem.find(u8, wt_snip, "+++ b/fake_new.zig") != null);
+    try testing.expect(std.mem.find(u8, wt_snip, "+++ /dev/null") != null);
+
+    // Also verify `show` path (`rev = "HEAD"`) with diff.noprefix enabled.
+    _ = try run_git(arena, io, &fx.env, fx.root, &.{ "add", "src/patch_doc.txt" });
+    _ = try run_git(arena, io, &fx.env, fx.root, &.{ "commit", "-q", "-m", "Update patch doc" });
+    const rev_hunks = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .hunks,
+        .rev = "HEAD",
+        .path = "src/patch_doc.txt",
+    }, .{});
+    try testing.expect(!rev_hunks.failed);
+    try testing.expectEqual(@as(usize, 1), rev_hunks.total);
+    try testing.expectEqualStrings("src/patch_doc.txt", row_str(rev_hunks.rows[0], "path"));
+    const rev_snip = row_str(rev_hunks.rows[0], "snippet");
+    try testing.expect(std.mem.find(u8, rev_snip, "--- a/fake_old.zig") != null);
+    try testing.expect(std.mem.find(u8, rev_snip, "+++ b/fake_new.zig") != null);
+}
+
+test "git_query: blame rejects to_line == 0 when from_line is null" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fx = try build_fixture(arena, io);
+    defer fx.deinit();
+
+    const direct = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .blame,
+        .path = "src/alpha.zig",
+        .to_line = 0,
+    }, .{});
+    try testing.expect(direct.failed);
+    try testing.expect(std.mem.find(u8, direct.error_text, "Error:") != null);
+    try testing.expect(std.mem.find(u8, direct.error_text, "to_line") != null);
+    try testing.expect(std.mem.find(u8, direct.error_text, "Next step:") != null);
+
+    const neg_json_req = try parse_json(arena,
+        \\{"from": "blame", "path": "src/alpha.zig", "to_line": -3}
+    );
+    const from_json = try git_query.execute_json(io, arena, &fx.env, fx.root, neg_json_req, .{});
+    try testing.expect(from_json.failed);
+    try testing.expect(std.mem.find(u8, from_json.error_text, "Error:") != null);
+    try testing.expect(std.mem.find(u8, from_json.error_text, "to_line") != null);
+    try testing.expect(std.mem.find(u8, from_json.error_text, "Next step:") != null);
+}
+
+test "git_query: git_coupled caps pairs at COUPLED_PAIRS_MAX without UB" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var env = try make_git_env(arena, "Alice", "alice@example.org", "1700000100 +0000");
+    _ = try run_git(arena, io, &env, root, &.{ "init", "-q", "-b", "main" });
+
+    // Two oldest commits repeat the same overflow pair; `git log` reads them AFTER the 9 newer
+    // batches fill COUPLED_PAIRS_MAX (10,000), exercising repeated overflow hits without UB.
+    try write_file(io, tmp.dir, "overflow/a.zig", "pub const v = 1;\n");
+    try write_file(io, tmp.dir, "overflow/b.zig", "pub const v = 1;\n");
+    _ = try run_git(arena, io, &env, root, &.{ "add", "overflow/a.zig", "overflow/b.zig" });
+    _ = try run_git(arena, io, &env, root, &.{ "commit", "-q", "-m", "Overflow pair 1" });
+
+    try write_file(io, tmp.dir, "overflow/a.zig", "pub const v = 2;\n");
+    try write_file(io, tmp.dir, "overflow/b.zig", "pub const v = 2;\n");
+    _ = try run_git(arena, io, &env, root, &.{ "add", "overflow/a.zig", "overflow/b.zig" });
+    _ = try run_git(arena, io, &env, root, &.{ "commit", "-q", "-m", "Overflow pair 2" });
+
+    // 9 disjoint batches of 50 files each produce 9 * (50 * 49 / 2) = 11,025 > 10,000 pairs.
+    var batch: usize = 0;
+    while (batch < 9) : (batch += 1) {
+        var idx: usize = 0;
+        while (idx < 50) : (idx += 1) {
+            const rel = try std.fmt.allocPrint(arena, "b{d}/f{d:0>2}.zig", .{ batch, idx });
+            try write_file(io, tmp.dir, rel, "pub const v = 1;\n");
+        }
+        _ = try run_git(arena, io, &env, root, &.{ "add", "." });
+        const msg = try std.fmt.allocPrint(arena, "Batch {d}", .{batch});
+        _ = try run_git(arena, io, &env, root, &.{ "commit", "-q", "-m", msg });
+    }
+
+    // Re-touch one pair from the newest batch (tracked before cap) to verify accurate counting.
+    try write_file(io, tmp.dir, "b8/f00.zig", "pub const v = 2;\n");
+    try write_file(io, tmp.dir, "b8/f01.zig", "pub const v = 2;\n");
+    _ = try run_git(arena, io, &env, root, &.{ "add", "b8/f00.zig", "b8/f01.zig" });
+    _ = try run_git(arena, io, &env, root, &.{ "commit", "-q", "-m", "Repeat tracked pair" });
+
+    const coupled = try git_query.execute(io, arena, &env, root, .{
+        .table = .git_coupled,
+        .limit = 5,
+    }, .{});
+    try testing.expect(!coupled.failed);
+    try testing.expect(coupled.truncated);
+    try testing.expect(coupled.total >= 1);
+    try testing.expectEqualStrings("b8/f00.zig", row_str(coupled.rows[0], "file_a"));
+    try testing.expectEqualStrings("b8/f01.zig", row_str(coupled.rows[0], "file_b"));
+    try testing.expectEqual(@as(i64, 2), row_int(coupled.rows[0], "co_changes"));
+}
+
+test "git_query: empty paths still pass -- separator to disambiguate refs from worktree files" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fx = try build_fixture(arena, io);
+    defer fx.deinit();
+
+    // Create a worktree file with the exact name of the `main` branch. Without `--`, Git fails
+    // with "ambiguous argument 'main': both revision and filename".
+    try write_file(io, fx.tmp.dir, "main", "worktree file colliding with branch name\n");
+
+    const commits = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .commits,
+        .rev = "main",
+    }, .{});
+    try testing.expect(!commits.failed);
+    try testing.expectEqual(@as(usize, 3), commits.total);
+
+    const diff = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .diff,
+        .base = "main",
+    }, .{});
+    try testing.expect(!diff.failed);
+
+    const coupled = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .git_coupled,
+        .rev = "main",
+    }, .{});
+    try testing.expect(!coupled.failed);
+    try testing.expect(coupled.total >= 1);
+}

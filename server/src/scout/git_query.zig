@@ -391,7 +391,9 @@ fn exec_diff(
     try build_diff_args(arena, &num_args, req, "--numstat", paths);
 
     var ns_handle = try git_run.start(arena, io, env, repo_dir, ns_args.items);
+    errdefer if (ns_handle.child) |*c| c.kill(io);
     var num_handle = try git_run.start(arena, io, env, repo_dir, num_args.items);
+    errdefer if (num_handle.child) |*c| c.kill(io);
     const ns_res = try git_run.wait(arena, io, &ns_handle, OUTPUT_BYTES_MAX);
     const num_res = try git_run.wait(arena, io, &num_handle, OUTPUT_BYTES_MAX);
 
@@ -500,6 +502,8 @@ fn exec_hunks(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "-U3",
             req.rev,
         });
@@ -509,6 +513,8 @@ fn exec_hunks(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "-U3",
         });
         if (req.range.len > 0) {
@@ -568,17 +574,19 @@ fn exec_hunks(
             fallback_old_path = "";
             continue;
         }
-        if (std.mem.startsWith(u8, line, "--- a/")) {
-            fallback_old_path = line["--- a/".len..];
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "+++ ")) {
-            if (std.mem.startsWith(u8, line, "+++ b/")) {
-                current_path = line["+++ b/".len..];
-            } else if (std.mem.eql(u8, line, "+++ /dev/null") and fallback_old_path.len > 0) {
-                current_path = fallback_old_path;
+        if (!in_hunk) {
+            if (std.mem.startsWith(u8, line, "--- a/")) {
+                fallback_old_path = line["--- a/".len..];
+                continue;
             }
-            continue;
+            if (std.mem.startsWith(u8, line, "+++ ")) {
+                if (std.mem.startsWith(u8, line, "+++ b/")) {
+                    current_path = line["+++ b/".len..];
+                } else if (std.mem.eql(u8, line, "+++ /dev/null") and fallback_old_path.len > 0) {
+                    current_path = fallback_old_path;
+                }
+                continue;
+            }
         }
         if (std.mem.startsWith(u8, line, "@@ ")) {
             if (in_hunk) {
@@ -654,6 +662,14 @@ fn exec_blame(
     );
     if (clean_path.error_text.len > 0) return file_query.fail_result(clean_path.error_text);
 
+    if (req.to_line) |to_l| {
+        if (to_l == 0) {
+            return file_query.fail_result(
+                "Error: git_query: \"to_line\" must be >= 1.\n" ++
+                    "Next step: pass a 1-based line number.",
+            );
+        }
+    }
     if (req.from_line) |from_l| {
         if (from_l == 0) {
             return file_query.fail_result(
@@ -896,6 +912,7 @@ fn exec_git_coupled(
         try std.fmt.allocPrint(arena, "{d}", .{window}),
     });
     if (rev_spec.len > 0) try args.append(arena, rev_spec);
+    try args.append(arena, "--");
 
     const res = try git_run.run(arena, io, env, repo_dir, args.items, OUTPUT_BYTES_MAX);
     if (!res.success and !res.truncated) {
@@ -953,16 +970,16 @@ fn exec_git_coupled(
                     continue;
                 }
                 const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ a, b });
-                const gop = try pair_counts.getOrPut(arena, key);
-                if (!gop.found_existing) {
-                    if (pair_keys.items.len >= COUPLED_PAIRS_MAX) {
-                        truncated = true;
-                        continue;
-                    }
-                    gop.value_ptr.* = 0;
-                    try pair_keys.append(arena, .{ .a = a, .b = b, .key = key });
+                if (pair_counts.getPtr(key)) |count| {
+                    count.* += 1;
+                    continue;
                 }
-                gop.value_ptr.* += 1;
+                if (pair_keys.items.len >= COUPLED_PAIRS_MAX) {
+                    truncated = true;
+                    continue;
+                }
+                try pair_counts.put(arena, key, 1);
+                try pair_keys.append(arena, .{ .a = a, .b = b, .key = key });
             }
         }
     }
@@ -1422,9 +1439,10 @@ fn append_pathspecs(
     args: *std.ArrayList([]const u8),
     paths: []const []const u8,
 ) Allocator.Error!void {
-    if (paths.len == 0) return;
     try args.append(arena, "--");
-    try args.appendSlice(arena, paths);
+    if (paths.len > 0) {
+        try args.appendSlice(arena, paths);
+    }
 }
 
 fn git_failure(
