@@ -14,7 +14,7 @@ const Context = ymui.Context;
 const Rect = ymui.metrics.Rect;
 const Point = ymui.event.Point;
 const Error = ymui.context.Error;
-const RUNS_MAX = 512;
+const RUNS_MAX = 2048;
 /// The buttons and chips of one layout that take their own presses. A screen of file chips
 /// lists one per chip; a footer, a bar or a Cite button one each.
 const SKIPS_MAX = 512;
@@ -223,7 +223,10 @@ fn run_rects(
         else
             lane_box;
         break :blk shared.intersect(shared.intersect(local, card_r), lane_box);
-    } else lane_box;
+    } else if (r.clip_box != .none)
+        shared.intersect(ctx.box_of(r.clip_box) orelse lane_box, lane_box)
+    else
+        lane_box;
     const vis = shared.intersect(op_r, clip_r);
     if (vis.width <= 0 or vis.height <= 0) return null;
     return .{ .op = op_r, .vis = vis };

@@ -3683,7 +3683,7 @@ pub const View = struct {
                     base.heading_level = heading.level;
                     content = heading.content;
                     const role = kit.Markdown.heading_role(heading.level);
-                    break :runs plain_runs(content, role, &runs_buffer);
+                    break :runs inline_runs_role(layout, content, role, &runs_buffer);
                 },
                 .list => runs: {
                     base.kind = .list;
@@ -4590,13 +4590,26 @@ fn inline_runs(
     bytes: []const u8,
     buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
 ) []const text_wrap.Run {
+    return inline_runs_role(layout, bytes, .ui, buffer);
+}
+
+fn inline_runs_role(
+    layout: Layout,
+    bytes: []const u8,
+    base_role: ymui.metrics.TextRole,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
     while (parts.next()) |span| : (start = parts.position) {
         if (count + 1 == INLINE_SPANS_MAX) {
             // The rest of the line is one plain part.
-            buffer[count] = .{ .start = start, .len = @as(u32, @intCast(bytes.len)) - start };
+            buffer[count] = .{
+                .start = start,
+                .len = @as(u32, @intCast(bytes.len)) - start,
+                .role = base_role,
+            };
             return buffer[0 .. count + 1];
         }
         const text = bytes[span.start..][0..span.len];
@@ -4607,9 +4620,10 @@ fn inline_runs(
             span.kind;
         const role: ymui.metrics.TextRole = switch (kind) {
             .code => .mono,
-            .bold => .bold,
-            .link => if (span.bold) .bold else .ui,
-            .text, .italic, .strike, .path => .ui,
+            .bold => if (base_role == .ui) .bold else base_role,
+            .link => if (base_role == .ui and span.bold) .bold else base_role,
+            .path => .ui,
+            .text, .italic, .strike => base_role,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         const scale = layout.pixel_scale;
@@ -7471,6 +7485,7 @@ fn draw_grid(
         break :blk rebuilt;
     };
     const columns = markdown.table_cells(part_of(initial, row)).count;
+    const rev = view.rows.items[row.index].revision;
     const scale = rich_scale(ctx);
     var stop = first + 1;
     while (stop < end) : (stop += 1) {
@@ -7510,20 +7525,42 @@ fn draw_grid(
             try view.wrap_cell(gpa, layout, &grid, j, shown, head);
             const shown_lines = @min(view.pieces.items.len, TABLE_CELL_LINES_MAX);
             for (view.pieces.items[0..shown_lines], 0..) |piece, k| {
-                var piece_box = try text_box.begin(ctx, div().key(k)
+                const piece_id = try ctx.make_id(@src(), .{ .number = k });
+                var piece_box = try text_box.begin(ctx, div().with_id(piece_id)
                     .h(.{ .fixed = view.pixel_chat.body_line }).items_center());
                 if (head) {
-                    try marks.label(ctx, @src(), shown[piece.start..piece.end], .{
+                    const cell_text = shown[piece.start..piece.end];
+                    const lbl = try marks.label_id(ctx, @src(), cell_text, .{
                         .role = .bold,
                         .wrap = .none,
                         .text_width = .advance,
                     });
+                    const addr = @intFromPtr(cell_text.ptr);
+                    const base = @intFromPtr(row.body.ptr);
+                    if (cell_text.len > 0 and addr >= base and
+                        addr + cell_text.len <= base + row.body.len)
+                    {
+                        const start: u32 = @intCast(addr - base);
+                        view.selection.add_run(.{
+                            .box = lbl,
+                            .line_box = piece_id,
+                            .clip_box = column,
+                            .start = .{
+                                .row = .of(row.index),
+                                .revision = rev,
+                                .byte = start,
+                            },
+                            .end = start + @as(u32, @intCast(cell_text.len)),
+                            .role = .bold,
+                        });
+                    }
                 } else {
                     const site: LinkSite = .{
                         .view = view,
                         .row = &row,
                         .column = column,
                         .paths = paths,
+                        .selection_line = piece_id,
                     };
                     try draw_inline(marks, ctx, site, diff, shown, piece.start, piece.end);
                 }
@@ -8720,7 +8757,10 @@ fn draw_line(
                 marks,
                 ctx,
                 site,
-                piece_of(heading.content, line),
+                diff,
+                heading.content,
+                line.piece_start,
+                line.piece_end,
                 heading.level,
                 if (thought_body) .muted else .strong,
             );
@@ -9932,6 +9972,7 @@ const LinkSite = struct {
             site.view.selection.add_run(.{
                 .box = run.id,
                 .line_box = site.selection_line,
+                .clip_box = site.column,
                 .start = .{ .row = .of(index), .revision = rev, .byte = run.start },
                 .end = run.start + run.len,
                 .role = run.role,
@@ -9954,22 +9995,28 @@ fn draw_md_heading(
     marks: Marks,
     ctx: *Context,
     site: LinkSite,
-    content: []const u8,
+    diff: ?*DiffView,
+    bytes: []const u8,
+    from: u32,
+    to: u32,
     level: u8,
     color: ColorToken,
 ) Error!void {
     var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    const mask = try site.file_chip_mask(bytes, from, to);
     var events: kit.Markdown.InlineEvents = .{};
-    try kit.Markdown.draw_heading(
+    try kit.Markdown.draw_heading_span(
         ctx,
-        content,
+        bytes,
+        from,
+        to,
         level,
         color,
         to_text_marks(marks, &mark_buf),
-        site.link_options(null),
+        site.link_options(mask),
         &events,
     );
-    try site.apply_events(ctx, null, &events);
+    try site.apply_events(ctx, diff, &events);
 }
 
 fn draw_md_quote(

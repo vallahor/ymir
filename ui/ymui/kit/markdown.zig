@@ -419,12 +419,48 @@ pub fn draw_heading(
     link_opts: LinkOptions,
     events: *InlineEvents,
 ) Error!void {
-    const options: element.LabelOptions = .{
-        .role = heading_role(level),
-        .color = color,
-        .wrap = .none,
-    };
-    try emit_label(ctx, @src(), marks, link_opts, events, content, options);
+    try draw_heading_span(
+        ctx,
+        content,
+        0,
+        @intCast(content.len),
+        level,
+        color,
+        marks,
+        link_opts,
+        events,
+    );
+}
+
+pub fn draw_heading_span(
+    ctx: *Context,
+    bytes: []const u8,
+    from: u32,
+    to: u32,
+    level: u8,
+    color: ColorToken,
+    marks: TextMarks,
+    link_opts: LinkOptions,
+    events: *InlineEvents,
+) Error!void {
+    const role = heading_role(level);
+    var probe: markdown.Inline = .init(bytes);
+    const first_span = probe.next();
+    const is_plain = first_span == null or
+        (first_span.?.kind == .text and
+            first_span.?.start == 0 and
+            first_span.?.len == bytes.len and
+            probe.next() == null);
+    if (is_plain) {
+        const options: element.LabelOptions = .{
+            .role = role,
+            .color = color,
+            .wrap = .none,
+        };
+        try emit_label(ctx, @src(), marks, link_opts, events, bytes[from..to], options);
+        return;
+    }
+    try draw_inline_role(ctx, bytes, from, to, role, color, marks, link_opts, events);
 }
 
 pub fn draw_quote(
@@ -503,6 +539,20 @@ pub fn draw_inline(
     link_opts: LinkOptions,
     events: *InlineEvents,
 ) Error!void {
+    try draw_inline_role(ctx, bytes, from, to, .ui, color, marks, link_opts, events);
+}
+
+fn draw_inline_role(
+    ctx: *Context,
+    bytes: []const u8,
+    from: u32,
+    to: u32,
+    base_role: TextRole,
+    color: ColorToken,
+    marks: TextMarks,
+    link_opts: LinkOptions,
+    events: *InlineEvents,
+) Error!void {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
@@ -510,6 +560,7 @@ pub fn draw_inline(
         count += 1;
         var options: element.LabelOptions = .{
             .key = .{ .number = count },
+            .role = base_role,
             .color = color,
             .wrap = .none,
             .text_width = .advance,
@@ -534,10 +585,14 @@ pub fn draw_inline(
                 const selected = marks_selected(marks, shown);
                 var tree = elements.open(ctx);
                 defer tree.close();
-                var space_box = div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
-                    .h(.{ .fixed = ctx.metrics.line });
+                const space_h = if (base_role == .ui)
+                    ctx.metrics.line
+                else
+                    ctx.text_size(base_role, " ").height;
+                var space_box = div().key(count).w(.{ .fixed = ctx.text_advance(base_role, shown) })
+                    .h(.{ .fixed = space_h });
                 if (selected) space_box = space_box.bg(.text_selection);
-                record_run(link_opts, events, try tree.lower_id(ctx, space_box), shown, .ui);
+                record_run(link_opts, events, try tree.lower_id(ctx, space_box), shown, base_role);
                 continue;
             },
             .code, .path => {
@@ -574,12 +629,12 @@ pub fn draw_inline(
             .italic => options.mods.italic = true,
             .strike => options.mods.strike = true,
             .bold => {
-                options.role = .bold;
+                if (base_role == .ui) options.role = .bold;
                 if (color == .text) options.color = .strong;
             },
             .link => {
-                if (span.bold) options.role = .bold;
-                if (color == .text) options.color = .accent;
+                if (base_role == .ui and span.bold) options.role = .bold;
+                if (color == .text or base_role != .ui) options.color = .accent;
                 options.mods = .{ .underline = true };
                 const image = start > 0 and bytes[start - 1] == '!';
                 if (!image) {
@@ -616,11 +671,15 @@ pub fn draw_inline(
             const selected = marks_selected(marks, tail);
             var tree = elements.open(ctx);
             defer tree.close();
-            const rest = ctx.text_advance(.ui, tail);
+            const rest = ctx.text_advance(base_role, tail);
+            const space_h = if (base_role == .ui)
+                ctx.metrics.line
+            else
+                ctx.text_size(base_role, " ").height;
             var box = div().key(count).w(.{ .fixed = rest });
-            if (selected) box = box.h(.{ .fixed = ctx.metrics.line }).bg(.text_selection);
+            if (selected) box = box.h(.{ .fixed = space_h }).bg(.text_selection);
             const id = try tree.lower_id(ctx, box);
-            record_run(link_opts, events, id, tail, .ui);
+            record_run(link_opts, events, id, tail, base_role);
         }
     }
 }
@@ -2002,12 +2061,28 @@ fn doc_inline_runs(
     max_width: f32,
     buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
 ) []const text_wrap.Run {
+    return doc_inline_runs_role(measure, scale, paths, bytes, .ui, max_width, buffer);
+}
+
+fn doc_inline_runs_role(
+    measure: context.MeasureText,
+    scale: f32,
+    paths: ?PathCheck,
+    bytes: []const u8,
+    base_role: TextRole,
+    max_width: f32,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
     while (parts.next()) |span| : (start = parts.position) {
         if (count + 1 == INLINE_SPANS_MAX) {
-            buffer[count] = .{ .start = start, .len = @as(u32, @intCast(bytes.len)) - start };
+            buffer[count] = .{
+                .start = start,
+                .len = @as(u32, @intCast(bytes.len)) - start,
+                .role = base_role,
+            };
             return buffer[0 .. count + 1];
         }
         const slice = bytes[span.start..][0..span.len];
@@ -2015,9 +2090,10 @@ fn doc_inline_runs(
         const kind: markdown.SpanKind = if (span.kind == .path and !path_ok) .code else span.kind;
         const role: TextRole = switch (kind) {
             .code => .mono,
-            .bold => .bold,
-            .link => if (span.bold) .bold else .ui,
-            .text, .italic, .strike, .path => .ui,
+            .bold => if (base_role == .ui) .bold else base_role,
+            .link => if (base_role == .ui and span.bold) .bold else base_role,
+            .path => .ui,
+            .text, .italic, .strike => base_role,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         if (scale > 0) {
@@ -2389,7 +2465,15 @@ pub const Document = struct {
                     const heading = markdown.heading_of(part).?;
                     base.heading_level = heading.level;
                     content = heading.content;
-                    break :runs doc_plain_runs(content, heading_role(heading.level), &runs_buf);
+                    break :runs doc_inline_runs_role(
+                        measure,
+                        scale,
+                        options.paths,
+                        content,
+                        heading_role(heading.level),
+                        line_width,
+                        &runs_buf,
+                    );
                 },
                 .list => runs: {
                     base.kind = .list;
@@ -2726,8 +2810,23 @@ pub const Document = struct {
         switch (line.kind) {
             .heading => {
                 const heading = markdown.heading_of(part).?;
-                const shown = heading.content[line.piece_start..line.piece_end];
-                try draw_heading(ctx, shown, heading.level, .strong, marks, link_opts, &events);
+                link_opts.file_chip_mask = doc_path_mask(
+                    heading.content,
+                    line.piece_start,
+                    line.piece_end,
+                    options.paths,
+                );
+                try draw_heading_span(
+                    ctx,
+                    heading.content,
+                    line.piece_start,
+                    line.piece_end,
+                    heading.level,
+                    .strong,
+                    marks,
+                    link_opts,
+                    &events,
+                );
             },
             .quote => {
                 const mask = doc_path_mask(part, line.piece_start, line.piece_end, options.paths);
