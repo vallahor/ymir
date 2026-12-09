@@ -2382,21 +2382,21 @@ const WORD_BINDINGS_DEFAULT = [_]Binding{
     .{ .code = .delete, .held = .super, .command = .{ .delete_forward = .line } },
 };
 
-/// Granular sub-word bindings: Super (macOS Command) and Ctrl step sub-words across all text;
-/// Alt steps to line edges.
+/// Granular sub-word bindings: Alt and Ctrl step sub-words across all text; Super (macOS Command)
+/// steps to line edges.
 const WORD_BINDINGS_GRANULAR = [_]Binding{
-    .{ .code = .left, .held = .alt, .command = .{ .left = .line } },
+    .{ .code = .left, .held = .alt, .command = .{ .left = .subword } },
     .{ .code = .left, .held = .ctrl, .command = .{ .left = .subword } },
-    .{ .code = .left, .held = .super, .command = .{ .left = .subword } },
-    .{ .code = .right, .held = .alt, .command = .{ .right = .line } },
+    .{ .code = .left, .held = .super, .command = .{ .left = .line } },
+    .{ .code = .right, .held = .alt, .command = .{ .right = .subword } },
     .{ .code = .right, .held = .ctrl, .command = .{ .right = .subword } },
-    .{ .code = .right, .held = .super, .command = .{ .right = .subword } },
-    .{ .code = .backspace, .held = .alt, .command = .{ .delete_back = .line } },
+    .{ .code = .right, .held = .super, .command = .{ .right = .line } },
+    .{ .code = .backspace, .held = .alt, .command = .{ .delete_back = .subword } },
     .{ .code = .backspace, .held = .ctrl, .command = .{ .delete_back = .subword } },
-    .{ .code = .backspace, .held = .super, .command = .{ .delete_back = .subword } },
-    .{ .code = .delete, .held = .alt, .command = .{ .delete_forward = .line } },
+    .{ .code = .backspace, .held = .super, .command = .{ .delete_back = .line } },
+    .{ .code = .delete, .held = .alt, .command = .{ .delete_forward = .subword } },
     .{ .code = .delete, .held = .ctrl, .command = .{ .delete_forward = .subword } },
-    .{ .code = .delete, .held = .super, .command = .{ .delete_forward = .subword } },
+    .{ .code = .delete, .held = .super, .command = .{ .delete_forward = .line } },
 };
 
 /// The shared edit keys across both word-edit modes. Shift with a move extends the selection.
