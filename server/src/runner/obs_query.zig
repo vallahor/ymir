@@ -7,6 +7,7 @@ const Io = std.Io;
 const JsonValue = std.json.Value;
 const confine = @import("../search/confine.zig");
 const file_query = @import("../scout/file_query.zig");
+const repo_query = @import("../scout/repo_query.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const HarnessProcs = @import("../harness/procs.zig");
 const check_items_mod = @import("../codemode/check_items.zig");
@@ -1110,7 +1111,7 @@ fn walk_log_dir(
                 out,
             );
         } else if (entry.kind == .file) {
-            if (glob_pattern.len > 0 and !glob_match(glob_pattern, child_rel)) continue;
+            if (glob_pattern.len > 0 and !repo_query.glob_match(glob_pattern, child_rel)) continue;
             const rem = bounds.total_bytes_max - total_bytes.*;
             const cap = @min(bounds.file_bytes_max, rem);
             const read_res = read_confined_log(
@@ -1232,52 +1233,6 @@ fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]cons
     return arena.dupe(u8, trim_leading_dot_slash(path));
 }
 
-fn glob_match(pattern: []const u8, text: []const u8) bool {
-    var p: usize = 0;
-    var t: usize = 0;
-    var star_p: ?usize = null;
-    var star_t: usize = 0;
-    var star_double = false;
-
-    while (t < text.len) {
-        if (p + 1 < pattern.len and pattern[p] == '*' and pattern[p + 1] == '*') {
-            p += 2;
-            if (p < pattern.len and pattern[p] == '/') p += 1;
-            star_p = p;
-            star_t = t;
-            star_double = true;
-            continue;
-        }
-        if (p < pattern.len and pattern[p] == '*') {
-            p += 1;
-            star_p = p;
-            star_t = t;
-            star_double = false;
-            continue;
-        }
-        if (p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t])) {
-            if (pattern[p] == '?' and text[t] == '/') {
-                // '?' does not match path separator.
-            } else {
-                p += 1;
-                t += 1;
-                continue;
-            }
-        }
-        if (star_p) |sp| {
-            if (!star_double and text[star_t] == '/') return false;
-            star_t += 1;
-            t = star_t;
-            p = sp;
-            continue;
-        }
-        return false;
-    }
-
-    while (p < pattern.len and pattern[p] == '*') p += 1;
-    return p == pattern.len;
-}
-
 // ============================================================================
 // Table 2: `procs`
 // ============================================================================
@@ -1293,12 +1248,13 @@ fn execute_procs(
     req: QueryRequest,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    const fetch_cap = bounds.rows_max +| 1;
     const entries: []const ProcEntry = if (ctx.proc_provider) |provider|
-        try provider.list_fn(provider.ctx, io, arena, bounds.rows_max)
+        try provider.list_fn(provider.ctx, io, arena, fetch_cap)
     else if (ctx.proc_entries.len > 0)
         ctx.proc_entries
     else if (ctx.harness_procs) |hp|
-        try collect_harness_procs(hp, arena, bounds.rows_max)
+        try collect_harness_procs(hp, arena, fetch_cap)
     else
         &.{};
 
@@ -1351,60 +1307,61 @@ fn execute_procs(
     );
 }
 
-/// Collects owned background jobs from Ymir's `harness/procs.zig`.
+/// Collects owned background jobs from Ymir's `harness/procs.zig` under a single mutex lock.
 pub fn collect_harness_procs(
     procs: *HarnessProcs,
     arena: Allocator,
     max_rows: usize,
 ) Allocator.Error![]const ProcEntry {
     var out: std.ArrayList(ProcEntry) = .empty;
-    var job_buf: [HarnessProcs.JOB_NUMBERS_MAX]u32 = undefined;
-    const nums = procs.job_numbers(&job_buf);
+    {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
 
-    for (nums) |num| {
-        if (out.items.len >= max_rows) break;
-        const job = procs.find_job(num) orelse continue;
-        switch (job) {
-            .slot => |slot_id| {
-                const peek = try procs.peek_job(job, arena);
-                procs.mutex.lockUncancelable(procs.io);
-                const slot = &procs.slots[@backingInt(slot_id)];
-                const pid_val = slot.pid.load(.acquire);
-                const cmd_slice = if (slot.command_start <= slot.command.items.len)
-                    slot.command.items[slot.command_start..]
-                else
-                    slot.command.items;
-                const cmd_copy = arena.dupe(u8, cmd_slice) catch |err| {
-                    procs.mutex.unlock(procs.io);
-                    return err;
-                };
-                procs.mutex.unlock(procs.io);
-
-                const state_str: []const u8 = if (peek.running) "running" else "exited";
-                try out.append(arena, .{
-                    .pid = @intCast(pid_val),
-                    .ppid = 0,
-                    .pgid = @intCast(pid_val),
-                    .state = state_str,
-                    .name = command_basename(cmd_copy),
-                    .cmd = cmd_copy,
-                    .job = num,
-                    .owned = true,
-                });
-            },
-            .record => {
-                try out.append(arena, .{
-                    .pid = 0,
-                    .ppid = 0,
-                    .pgid = 0,
-                    .state = "exited",
-                    .name = "",
-                    .cmd = "",
-                    .job = num,
-                    .owned = true,
-                });
-            },
+        for (&procs.slots) |*slot| {
+            if (!slot.job or slot.phase == .free or slot.phase == .releasing) continue;
+            const pid_val = slot.pid.load(.acquire);
+            const cmd_slice = if (slot.command_start <= slot.command.items.len)
+                slot.command.items[slot.command_start..]
+            else
+                slot.command.items;
+            const cmd_copy = try arena.dupe(u8, cmd_slice);
+            const state_str: []const u8 = if (slot.phase != .ended) "running" else "exited";
+            try out.append(arena, .{
+                .pid = @intCast(pid_val),
+                .ppid = 0,
+                .pgid = @intCast(pid_val),
+                .state = state_str,
+                .name = command_basename(cmd_copy),
+                .cmd = cmd_copy,
+                .job = slot.job_number,
+                .owned = true,
+            });
         }
+
+        for (procs.records) |record| {
+            if (record.number == 0) continue;
+            try out.append(arena, .{
+                .pid = 0,
+                .ppid = 0,
+                .pgid = 0,
+                .state = "exited",
+                .name = "",
+                .cmd = "",
+                .job = record.number,
+                .owned = true,
+            });
+        }
+    }
+
+    std.mem.sort(ProcEntry, out.items, {}, struct {
+        fn less_than(_: void, a: ProcEntry, b: ProcEntry) bool {
+            return (a.job orelse 0) < (b.job orelse 0);
+        }
+    }.less_than);
+
+    if (out.items.len > max_rows) {
+        return out.items[0..max_rows];
     }
     return out.items;
 }

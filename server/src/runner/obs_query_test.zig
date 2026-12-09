@@ -463,7 +463,8 @@ test "obs_query: procs supports deterministic provider, where, select, group, or
     try testing.expectEqual(@as(?i64, 1002), cell_int(res_filter.rows[0], "pid"));
     try testing.expectEqual(@as(?i64, 2), cell_int(res_filter.rows[0], "job"));
     try testing.expectEqual(@as(?bool, true), cell_bool(res_filter.rows[0], "owned"));
-    try testing.expect(std.mem.find(u8, res_filter.text, "procs[") != null);
+    try testing.expect(std.mem.find(u8, res_filter.text, "summary: 2 procs rows") != null);
+    try testing.expect(std.mem.find(u8, res_filter.text, "rows[1]{pid,name,job,owned}:") != null);
 
     // Group by name
     const req_group = try parse_json(arena,
@@ -635,4 +636,101 @@ test "obs_query: error-as-prompt for unknown table and missing logs path" {
     );
     try testing.expect(res_no_path.failed);
     try testing.expect(std.mem.find(u8, res_no_path.error_text, "requires \"path\"") != null);
+}
+
+test "obs_query: logs recursive ** glob matches nested subdirectories" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "logs/sub");
+    try tmp.dir.createDirPath(io, "logs/a/b");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "logs/sub/a.log",
+        .data = "2026-12-09T10:00:00Z ERROR sub failure\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "logs/a/b/c.log",
+        .data = "2026-12-09T10:01:00Z WARN deep warning\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "logs/sub/ignore.txt",
+        .data = "2026-12-09T10:02:00Z ERROR should not match\n",
+    });
+
+    const req = try parse_json(arena,
+        \\{"from": "logs", "path": "logs/**/*.log", "order": ["path"]}
+    );
+    const res = try obs_query.execute_json(
+        io,
+        arena,
+        .{ .root_dir = tmp.dir },
+        req,
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.rows.len);
+    try testing.expectEqualStrings("logs/a/b/c.log", cell_str(res.rows[0], "path"));
+    try testing.expectEqualStrings("logs/sub/a.log", cell_str(res.rows[1], "path"));
+}
+
+test "obs_query: procs sets truncated when provider exceeds bounds.rows_max" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    const fake_entries = [_]obs_query.ProcEntry{
+        .{
+            .pid = 101,
+            .ppid = 1,
+            .pgid = 101,
+            .state = "running",
+            .name = "alpha",
+            .cmd = "alpha --run",
+            .job = 1,
+            .owned = true,
+        },
+        .{
+            .pid = 102,
+            .ppid = 1,
+            .pgid = 102,
+            .state = "running",
+            .name = "beta",
+            .cmd = "beta --run",
+            .job = 2,
+            .owned = true,
+        },
+        .{
+            .pid = 103,
+            .ppid = 1,
+            .pgid = 103,
+            .state = "running",
+            .name = "gamma",
+            .cmd = "gamma --run",
+            .job = 3,
+            .owned = true,
+        },
+    };
+    const fake: FakeProcs = .{ .entries = &fake_entries };
+    const ctx: obs_query.ObsContext = .{
+        .proc_provider = .{ .ctx = @ptrCast(@constCast(&fake)), .list_fn = FakeProcs.list },
+    };
+
+    var bounds = obs_query.DEFAULT_BOUNDS;
+    bounds.rows_max = 2;
+
+    const req = try parse_json(arena,
+        \\{"from": "procs", "order": ["pid"]}
+    );
+    const res = try obs_query.execute_json(io, arena, ctx, req, bounds);
+    try testing.expect(!res.failed);
+    try testing.expect(res.truncated);
+    try testing.expectEqual(@as(usize, 2), res.rows.len);
+    try testing.expectEqual(@as(?i64, 101), cell_int(res.rows[0], "pid"));
+    try testing.expectEqual(@as(?i64, 102), cell_int(res.rows[1], "pid"));
 }
