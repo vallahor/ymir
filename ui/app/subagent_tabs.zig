@@ -128,6 +128,7 @@ const RESULT_BYTES_MAX = 192;
 pub const TOOL_CALL_BYTES_MAX = 120;
 const PLAN_SUMMARY_BYTES_MAX = 96;
 const STEP_TITLE_BYTES_MAX = 96;
+const PHASE_NAME_BYTES_MAX = 96;
 const HELD_BYTES_MAX = 96;
 const WORKFLOW_NAME_BYTES_MAX = 64;
 const WORKFLOW_VERB_BYTES_MAX = 32;
@@ -193,6 +194,7 @@ pub const Meta = struct {
     plan_blocked: u32 = 0,
     step: u32 = 0,
     step_title: InlineText(STEP_TITLE_BYTES_MAX) = .{},
+    phase_name: InlineText(PHASE_NAME_BYTES_MAX) = .{},
     /// What holds a queued or waiting subagent (`held_reason`); empty: nothing named.
     held: InlineText(HELD_BYTES_MAX) = .{},
     /// The workflow progress of a workflow run; false: none.
@@ -238,6 +240,7 @@ pub const Meta = struct {
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
         if (data.task.len > 0) meta.task.set(data.task);
+        if (data.phase.len > 0 and meta.cleanup == .none) meta.phase_name.set(data.phase);
         const held_by = subagent_activity.HeldBy.parse(data.held_by);
         if (held_by != .none and held_by != .user) meta.held.set(data.held_reason);
         if (data.step) |step| meta.step = @intCast(std.math.clamp(step, 0, std.math.maxInt(u32)));
