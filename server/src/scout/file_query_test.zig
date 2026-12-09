@@ -775,8 +775,21 @@ test "file_query: nested key segment fallback and agg string/array shorthands" {
         try testing.expect(!res_arr.failed);
         try testing.expectEqual(res_str.total, res_arr.total);
 
-        // Non-count "*" and empty parens fail closed consistently across backends.
-        for ([_][]const u8{ "\"sum(*)\"", "\"sum()\"", "\"avg\"" }) |bad_agg| {
+        // Non-count "*", empty containers, and invalid inner values fail closed across backends.
+        const bad_aggs = [_][]const u8{
+            "\"sum(*)\"",
+            "\"sum()\"",
+            "\"avg\"",
+            "{\"x\":{}}",
+            "{\"x\":{\"sum\":\"*\"}}",
+            "{\"x\":{\"sum\":\"\"}}",
+            "{\"x\":{\"sum\":123}}",
+            "{\"x\":{\"count\":123}}",
+            "{\"x\":{\"sum\":true}}",
+            "{\"x\":{\"count\":false}}",
+            "{\"x\":{\"count\":\"*\",\"sum\":\"depth\"}}",
+        };
+        for (bad_aggs) |bad_agg| {
             const raw = try std.fmt.allocPrint(
                 arena,
                 "{{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"group\":\"type\",\"agg\":{s}}}",

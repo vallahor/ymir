@@ -2259,14 +2259,25 @@ fn apply_group_agg(
                     const v = entry.value_ptr.*;
                     if (v == .object) {
                         // Form 2: { "total_depth": { "sum": "depth" } }
+                        if (v.object.count() != 1) return error.InvalidAgg;
                         var vit = v.object.iterator();
-                        const first = vit.next() orelse return error.InvalidAgg;
+                        const first = vit.next().?;
                         const op = std.meta.stringToEnum(AggOp, first.key_ptr.*) orelse
                             return error.InvalidAgg;
-                        const field = if (first.value_ptr.* == .string)
-                            first.value_ptr.string
-                        else
-                            "*";
+                        const field = switch (first.value_ptr.*) {
+                            .string => |s| blk: {
+                                const trimmed = std.mem.trim(u8, s, " \t");
+                                const is_star = trimmed.len == 0 or
+                                    std.mem.eql(u8, trimmed, "*");
+                                if (op != .count and is_star) return error.InvalidAgg;
+                                break :blk if (trimmed.len == 0) "*" else trimmed;
+                            },
+                            .bool => |flag| blk: {
+                                if (op != .count or !flag) return error.InvalidAgg;
+                                break :blk "*";
+                            },
+                            else => return error.InvalidAgg,
+                        };
                         try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
                     } else if (v == .string) {
                         if (parse_file_agg_str(v.string)) |parsed| {

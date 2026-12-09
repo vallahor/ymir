@@ -1879,6 +1879,14 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
             "[\"avg(*)\"]",
             "\"sum()\"",
             "{\"total\":\"sum\"}",
+            "{\"x\":{}}",
+            "{\"x\":{\"sum\":\"*\"}}",
+            "{\"x\":{\"sum\":\"\"}}",
+            "{\"x\":{\"sum\":123}}",
+            "{\"x\":{\"count\":123}}",
+            "{\"x\":{\"sum\":true}}",
+            "{\"x\":{\"count\":false}}",
+            "{\"x\":{\"count\":\"*\",\"sum\":\"line\"}}",
             "[123]",
             "[]",
             "{}",
@@ -1894,7 +1902,8 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
             try std.testing.expect(r_inv.failed);
         }
 
-        // Non-AST entities reject unknown `pattern` field via issues; AST names `pattern` on error.
+        // Non-AST entities reject unknown `pattern` field via issues without self-suggesting it;
+        // AST names `pattern` on error.
         const r_sym_pat = try run_repo_query(
             &fx.scout,
             arena,
@@ -1903,6 +1912,9 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
         );
         try std.testing.expect(
             std.mem.find(u8, r_sym_pat.text, "unknown query field \"pattern\"") != null,
+        );
+        try std.testing.expect(
+            std.mem.find(u8, r_sym_pat.text, "did you mean: pattern") == null,
         );
         const r_ast_pat = try run_repo_query(
             &fx.scout,

@@ -940,16 +940,10 @@ fn execute_single(
         if (entity != .ast) {
             try validate_entity_fields(arena, obj, known_columns, &issues);
             if (obj.get("pattern") != null) {
-                const sugg = try ast_query.did_you_mean(
-                    arena,
-                    "pattern",
-                    RequestField.ALL_NAMES,
-                    3,
-                );
                 try issues.append(arena, .{
                     .kind = .unknown_field,
                     .message = "unknown query field \"pattern\" (only valid for from=\"ast\")",
-                    .did_you_mean = sugg,
+                    .did_you_mean = &.{},
                 });
             }
         }
@@ -2554,19 +2548,66 @@ fn apply_group_agg(
                             }
                         },
                         .object => |ao| {
-                            var ait = ao.iterator();
-                            if (ait.next()) |ae| {
+                            if (ao.count() != 1) {
+                                try append_unique_issue(
+                                    arena,
+                                    issues,
+                                    .unknown_agg,
+                                    alias,
+                                    &.{},
+                                );
+                            } else {
+                                var ait = ao.iterator();
+                                const ae = ait.next().?;
                                 const op_str = ae.key_ptr.*;
-                                const fld = if (ae.value_ptr.* == .string)
-                                    ae.value_ptr.*.string
-                                else
-                                    "*";
                                 if (std.meta.stringToEnum(AggOp, op_str)) |op| {
-                                    try specs.append(arena, .{
-                                        .alias = alias,
-                                        .op = op,
-                                        .field = fld,
-                                    });
+                                    switch (ae.value_ptr.*) {
+                                        .string => |s| {
+                                            const trimmed = std.mem.trim(u8, s, " \t");
+                                            const is_star = trimmed.len == 0 or
+                                                std.mem.eql(u8, trimmed, "*");
+                                            if (op != .count and is_star) {
+                                                try append_unique_issue(
+                                                    arena,
+                                                    issues,
+                                                    .unknown_agg,
+                                                    s,
+                                                    &.{},
+                                                );
+                                            } else {
+                                                const fld = if (trimmed.len == 0) "*" else trimmed;
+                                                try specs.append(arena, .{
+                                                    .alias = alias,
+                                                    .op = op,
+                                                    .field = fld,
+                                                });
+                                            }
+                                        },
+                                        .bool => |flag| {
+                                            if (op == .count and flag) {
+                                                try specs.append(arena, .{
+                                                    .alias = alias,
+                                                    .op = .count,
+                                                    .field = "*",
+                                                });
+                                            } else {
+                                                try append_unique_issue(
+                                                    arena,
+                                                    issues,
+                                                    .unknown_agg,
+                                                    op_str,
+                                                    &.{},
+                                                );
+                                            }
+                                        },
+                                        else => try append_unique_issue(
+                                            arena,
+                                            issues,
+                                            .unknown_agg,
+                                            op_str,
+                                            &.{},
+                                        ),
+                                    }
                                 } else {
                                     const sugg = try ast_query.did_you_mean(
                                         arena,
