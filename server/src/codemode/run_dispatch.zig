@@ -1,0 +1,1313 @@
+//! OS-neutral `run{}` command specification and unambiguous native fast-path translator.
+//!
+//! `run{}` accepts either a shell command string (`cmd` / `command`) or an explicit `argv` slice
+//! (avoiding POSIX and PowerShell quoting hazards). Strictly unambiguous read-only commands
+//! translate into typed `NativeFastPath` plans; every ambiguous, chained, redirected, dynamic,
+//! build, script, or mutating command produces `.shell_fallback` so semantics are never altered.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+/// Maximum shell command length inspected for native fast-path translation.
+pub const COMMAND_BYTES_MAX: usize = 8192;
+/// Maximum argument count inspected for native fast-path translation.
+pub const ARGS_MAX: usize = 64;
+/// Maximum numeric line count accepted for `head` / `tail` / `git log` fast paths.
+pub const LINE_LIMIT_MAX: u32 = 100_000;
+/// Maximum depth accepted for `find -maxdepth N`.
+pub const FIND_DEPTH_MAX: u32 = 128;
+
+/// Input to `run{}`: either a raw command string (`cmd` / `command`) or an explicit `argv` list.
+pub const RunInput = union(enum) {
+    command: []const u8,
+    argv: []const []const u8,
+};
+
+/// Fast-path parameters for `cat`, `head`, `tail`, and `wc -l`.
+pub const FastRead = struct {
+    path: []const u8,
+    /// Line limit for `head` / `tail`; null for full `cat` or `wc -l`.
+    lines: ?u32 = null,
+};
+
+/// Fast-path parameters for unambiguous `rg` / `grep` searches.
+pub const FastGrep = struct {
+    pattern: []const u8,
+    path: []const u8 = ".",
+    glob: ?[]const u8 = null,
+    fixed_strings: bool = false,
+    ignore_case: bool = false,
+    files_with_matches: bool = false,
+};
+
+/// Fast-path parameters for `ls [path]` and `find <path> -name <glob>`.
+pub const FastFind = struct {
+    path: []const u8,
+    glob: ?[]const u8 = null,
+    max_depth: ?u32 = null,
+    entry_type: EntryType = .any,
+
+    pub const EntryType = enum { any, file, dir };
+};
+
+/// Fast-path parameters for `stat <path>`.
+pub const FastStat = struct {
+    path: []const u8,
+};
+
+/// Fast-path parameters for `df [-h] [path]`.
+pub const FastDiskFree = struct {
+    path: ?[]const u8 = null,
+    human_readable: bool = false,
+};
+
+/// Fast-path parameters for read-only `git` commands (`status`, `diff`, `log`, `show`).
+pub const FastGitRead = struct {
+    op: GitOp,
+    path: ?[]const u8 = null,
+    rev: ?[]const u8 = null,
+    staged: bool = false,
+    limit: ?u32 = null,
+    compact: bool = false,
+
+    pub const GitOp = enum { status, diff, log, show };
+};
+
+/// Unambiguous read-only operation that can execute through native Zig helpers.
+pub const NativeFastPath = union(enum) {
+    read_file: FastRead,
+    read_head: FastRead,
+    read_tail: FastRead,
+    line_count: FastRead,
+    stat: FastStat,
+    disk_free: FastDiskFree,
+    list_dir: FastFind,
+    grep: FastGrep,
+    find_files: FastFind,
+    git_read: FastGitRead,
+};
+
+/// Why a `run{}` input fell back to shell execution rather than a native fast path.
+pub const FallbackReason = enum {
+    empty,
+    too_long,
+    too_many_args,
+    shell_syntax,
+    env_assignment,
+    unclosed_quote,
+    unsupported_command,
+    unsupported_flag,
+    missing_operand,
+    multiple_operands,
+    unsafe_argument,
+};
+
+/// Fallback plan when an input must run via the OS shell or process executor.
+pub const ShellFallback = struct {
+    input: RunInput,
+    reason: FallbackReason,
+};
+
+/// Result of classifying a `run{}` input.
+pub const DispatchPlan = union(enum) {
+    native: NativeFastPath,
+    shell_fallback: ShellFallback,
+};
+
+const FastBin = enum {
+    cat,
+    head,
+    tail,
+    wc,
+    stat,
+    df,
+    ls,
+    rg,
+    grep,
+    find,
+    git,
+};
+
+const FAST_BINS = std.StaticStringMap(FastBin).initComptime(.{
+    .{ "cat", .cat },
+    .{ "head", .head },
+    .{ "tail", .tail },
+    .{ "wc", .wc },
+    .{ "stat", .stat },
+    .{ "df", .df },
+    .{ "ls", .ls },
+    .{ "rg", .rg },
+    .{ "grep", .grep },
+    .{ "find", .find },
+    .{ "git", .git },
+});
+
+const GitGlobalFlag = enum {
+    no_pager,
+    no_optional_locks,
+};
+
+const GIT_GLOBAL_FLAGS = std.StaticStringMap(GitGlobalFlag).initComptime(.{
+    .{ "-P", .no_pager },
+    .{ "--no-pager", .no_pager },
+    .{ "--no-optional-locks", .no_optional_locks },
+});
+
+const GitSubcmd = enum { status, diff, log, show };
+
+const GIT_SUBCMDS = std.StaticStringMap(GitSubcmd).initComptime(.{
+    .{ "status", .status },
+    .{ "diff", .diff },
+    .{ "log", .log },
+    .{ "show", .show },
+});
+
+const GitStatusFlag = enum { short };
+
+const GIT_STATUS_FLAGS = std.StaticStringMap(GitStatusFlag).initComptime(.{
+    .{ "-s", .short },
+    .{ "--short", .short },
+    .{ "--porcelain", .short },
+});
+
+const GitDiffFlag = enum { staged, end_opts };
+
+const GIT_DIFF_FLAGS = std.StaticStringMap(GitDiffFlag).initComptime(.{
+    .{ "--cached", .staged },
+    .{ "--staged", .staged },
+    .{ "--", .end_opts },
+});
+
+const GitLogFlag = enum { count_next, oneline };
+
+const GIT_LOG_FLAGS = std.StaticStringMap(GitLogFlag).initComptime(.{
+    .{ "-n", .count_next },
+    .{ "--max-count", .count_next },
+    .{ "--oneline", .oneline },
+});
+
+const HeadTailFlag = enum { lines_next, end_opts };
+
+const HEAD_TAIL_FLAGS = std.StaticStringMap(HeadTailFlag).initComptime(.{
+    .{ "-n", .lines_next },
+    .{ "--lines", .lines_next },
+    .{ "--", .end_opts },
+});
+
+const WcFlag = enum { lines, end_opts };
+
+const WC_FLAGS = std.StaticStringMap(WcFlag).initComptime(.{
+    .{ "-l", .lines },
+    .{ "--lines", .lines },
+    .{ "--", .end_opts },
+});
+
+const DfFlag = enum { human, end_opts };
+
+const DF_FLAGS = std.StaticStringMap(DfFlag).initComptime(.{
+    .{ "-h", .human },
+    .{ "--human-readable", .human },
+    .{ "--", .end_opts },
+});
+
+const FindFlag = enum { name, maxdepth, entry_type };
+
+const FIND_FLAGS = std.StaticStringMap(FindFlag).initComptime(.{
+    .{ "-name", .name },
+    .{ "-maxdepth", .maxdepth },
+    .{ "-type", .entry_type },
+});
+
+const FindTypeWord = enum { f, d };
+
+const RgLongFlag = enum {
+    fixed_strings,
+    ignore_case,
+    files_with_matches,
+    line_number,
+    glob_next,
+    regexp_next,
+    end_opts,
+};
+
+const RG_LONG_FLAGS = std.StaticStringMap(RgLongFlag).initComptime(.{
+    .{ "-F", .fixed_strings },
+    .{ "--fixed-strings", .fixed_strings },
+    .{ "-i", .ignore_case },
+    .{ "--ignore-case", .ignore_case },
+    .{ "-l", .files_with_matches },
+    .{ "--files-with-matches", .files_with_matches },
+    .{ "-n", .line_number },
+    .{ "--line-number", .line_number },
+    .{ "-g", .glob_next },
+    .{ "--glob", .glob_next },
+    .{ "-e", .regexp_next },
+    .{ "--regexp", .regexp_next },
+    .{ "--", .end_opts },
+});
+
+const GrepLongFlag = enum {
+    fixed_strings,
+    ignore_case,
+    files_with_matches,
+    line_number,
+    recursive,
+    extended_regexp,
+    regexp_next,
+    end_opts,
+};
+
+const GREP_LONG_FLAGS = std.StaticStringMap(GrepLongFlag).initComptime(.{
+    .{ "-F", .fixed_strings },
+    .{ "--fixed-strings", .fixed_strings },
+    .{ "-i", .ignore_case },
+    .{ "--ignore-case", .ignore_case },
+    .{ "-l", .files_with_matches },
+    .{ "--files-with-matches", .files_with_matches },
+    .{ "-n", .line_number },
+    .{ "--line-number", .line_number },
+    .{ "-r", .recursive },
+    .{ "-R", .recursive },
+    .{ "--recursive", .recursive },
+    .{ "-E", .extended_regexp },
+    .{ "--extended-regexp", .extended_regexp },
+    .{ "-e", .regexp_next },
+    .{ "--regexp", .regexp_next },
+    .{ "--", .end_opts },
+});
+
+const ParseResult = union(enum) {
+    words: []const []const u8,
+    fallback: FallbackReason,
+};
+
+const BinResult = union(enum) {
+    native: NativeFastPath,
+    fallback: FallbackReason,
+};
+
+/// Classifies `input` into either an unambiguous `NativeFastPath` or `.shell_fallback`.
+/// Any unescaped strings allocated during command tokenization live in `arena`.
+pub fn classify(arena: Allocator, input: RunInput) Allocator.Error!DispatchPlan {
+    const words: []const []const u8 = switch (input) {
+        .command => |cmd| switch (try parse_strict_words(arena, cmd)) {
+            .words => |w| w,
+            .fallback => |reason| return .{ .shell_fallback = .{
+                .input = input,
+                .reason = reason,
+            } },
+        },
+        .argv => |argv| blk: {
+            if (argv.len == 0) {
+                return .{ .shell_fallback = .{ .input = input, .reason = .empty } };
+            }
+            if (argv.len > ARGS_MAX) {
+                return .{ .shell_fallback = .{ .input = input, .reason = .too_many_args } };
+            }
+            for (argv) |arg| {
+                if (!is_safe_argv_word(arg)) {
+                    return .{ .shell_fallback = .{
+                        .input = input,
+                        .reason = .unsafe_argument,
+                    } };
+                }
+            }
+            break :blk argv;
+        },
+    };
+    assert(words.len > 0 and words.len <= ARGS_MAX);
+
+    if (is_env_assignment(words[0])) {
+        return .{ .shell_fallback = .{ .input = input, .reason = .env_assignment } };
+    }
+    const bin = FAST_BINS.get(command_basename(words[0])) orelse {
+        return .{ .shell_fallback = .{ .input = input, .reason = .unsupported_command } };
+    };
+    const result: BinResult = switch (bin) {
+        .cat => classify_cat(words),
+        .head => classify_head_tail(words, false),
+        .tail => classify_head_tail(words, true),
+        .wc => classify_wc(words),
+        .stat => classify_stat(words),
+        .df => classify_df(words),
+        .ls => classify_ls(words),
+        .rg => classify_rg(words),
+        .grep => classify_grep(words),
+        .find => classify_find(words),
+        .git => classify_git(words),
+    };
+    return switch (result) {
+        .native => |plan| .{ .native = plan },
+        .fallback => |reason| .{ .shell_fallback = .{ .input = input, .reason = reason } },
+    };
+}
+
+/// Formats a compact 1-line hint telling the model which native bare-global call to use next.
+pub fn format_native_hint(arena: Allocator, path: NativeFastPath) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_native_hint(&out.writer, path) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// Writes the compact 1-line native fast-path hint directly into `w`.
+pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.Error!void {
+    try w.writeAll("hint: ran natively; next time use ");
+    switch (path) {
+        .read_file => |r| try w.print("read{{path={f}}}", .{std.json.fmt(r.path, .{})}),
+        .read_head => |r| try w.print(
+            "read{{path={f}, offset=1, limit={d}}}",
+            .{ std.json.fmt(r.path, .{}), r.lines orelse 10 },
+        ),
+        .read_tail => |r| try w.print(
+            "read{{path={f}, tail={d}}}",
+            .{ std.json.fmt(r.path, .{}), r.lines orelse 10 },
+        ),
+        .line_count => |r| try w.print(
+            "read({{path={f}, limit=1}}, {{structured=true}}).total",
+            .{std.json.fmt(r.path, .{})},
+        ),
+        .stat => |s| try w.print("stat{{path={f}}}", .{std.json.fmt(s.path, .{})}),
+        .disk_free => |d| if (d.path) |p|
+            try w.print("disk_free{{path={f}}}", .{std.json.fmt(p, .{})})
+        else
+            try w.writeAll("disk_free{}"),
+        .list_dir => |f| try w.print("ls{{path={f}}}", .{std.json.fmt(f.path, .{})}),
+        .grep => |g| {
+            try w.print(
+                "grep{{pattern={f}, path={f}",
+                .{ std.json.fmt(g.pattern, .{}), std.json.fmt(g.path, .{}) },
+            );
+            if (g.glob) |glob| {
+                try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
+            }
+            if (g.fixed_strings) try w.writeAll(", fixed=true");
+            if (g.ignore_case) try w.writeAll(", ignore_case=true");
+            if (g.files_with_matches) try w.writeAll(", files=true");
+            try w.writeByte('}');
+        },
+        .find_files => |f| {
+            try w.print("find{{path={f}", .{std.json.fmt(f.path, .{})});
+            if (f.glob) |glob| {
+                try w.print(", pattern={f}", .{std.json.fmt(glob, .{})});
+            }
+            try w.writeByte('}');
+        },
+        .git_read => |g| switch (g.op) {
+            .status => try w.writeAll("git{}"),
+            .diff => {
+                try w.writeAll("git{");
+                if (g.staged) try w.writeAll("staged=true, ");
+                try w.writeAll("hunks=true");
+                if (g.path) |p| {
+                    try w.print(", paths={{{f}}}", .{std.json.fmt(p, .{})});
+                }
+                try w.writeByte('}');
+            },
+            .log => try w.print("git{{log={d}}}", .{g.limit orelse 10}),
+            .show => {
+                try w.writeAll("git{show=");
+                if (g.rev) |rev| {
+                    if (g.path) |p| {
+                        try w.writeByte('"');
+                        try write_json_escaped(w, rev);
+                        try w.writeByte(':');
+                        try write_json_escaped(w, p);
+                        try w.writeByte('"');
+                    } else {
+                        try w.print("{f}", .{std.json.fmt(rev, .{})});
+                    }
+                } else {
+                    try w.writeAll("\"HEAD\"");
+                }
+                try w.writeByte('}');
+            },
+        },
+    }
+}
+
+fn write_json_escaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    for (text) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => try w.writeByte(c),
+        }
+    }
+}
+
+/// Strictly tokenizes a single simple shell command string. Rejects any shell metacharacters,
+/// chains, pipes, redirects, variable/command substitutions, unquoted globs, or unclosed quotes.
+fn parse_strict_words(arena: Allocator, command: []const u8) Allocator.Error!ParseResult {
+    if (command.len > COMMAND_BYTES_MAX) return .{ .fallback = .too_long };
+    var words: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < command.len) {
+        while (i < command.len and (command[i] == ' ' or command[i] == '\t')) : (i += 1) {}
+        if (i >= command.len) break;
+        if (words.items.len >= ARGS_MAX) return .{ .fallback = .too_many_args };
+        var word: std.ArrayList(u8) = .empty;
+        while (i < command.len) {
+            const c = command[i];
+            if (c == ' ' or c == '\t') break;
+            if (c == '\'') {
+                i += 1;
+                while (i < command.len and command[i] != '\'') : (i += 1) {
+                    const q = command[i];
+                    if (q == 0 or q == '\n' or q == '\r') return .{ .fallback = .shell_syntax };
+                    try word.append(arena, q);
+                }
+                if (i >= command.len) return .{ .fallback = .unclosed_quote };
+                i += 1;
+                continue;
+            }
+            if (c == '"') {
+                i += 1;
+                while (i < command.len and command[i] != '"') : (i += 1) {
+                    const q = command[i];
+                    if (q == 0 or q == '\n' or q == '\r') return .{ .fallback = .shell_syntax };
+                    if (q == '$' or q == '`') return .{ .fallback = .shell_syntax };
+                    if (q == '\\' and i + 1 < command.len) {
+                        const next = command[i + 1];
+                        if (next == '"' or next == '\\' or next == '$' or next == '`') {
+                            try word.append(arena, next);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    try word.append(arena, q);
+                }
+                if (i >= command.len) return .{ .fallback = .unclosed_quote };
+                i += 1;
+                continue;
+            }
+            if (c == '\\') {
+                // Only accept `\ ` as an unambiguous space escape; other unquoted backslashes
+                // differ between POSIX escape semantics and Windows path separators.
+                if (i + 1 < command.len and command[i + 1] == ' ') {
+                    try word.append(arena, ' ');
+                    i += 2;
+                    continue;
+                }
+                return .{ .fallback = .shell_syntax };
+            }
+            if (is_shell_meta(c)) return .{ .fallback = .shell_syntax };
+            if (c < 0x20 or c == 0x7f) return .{ .fallback = .shell_syntax };
+            try word.append(arena, c);
+            i += 1;
+        }
+        try words.append(arena, word.items);
+    }
+    if (words.items.len == 0) return .{ .fallback = .empty };
+    return .{ .words = words.items };
+}
+
+fn is_shell_meta(c: u8) bool {
+    return switch (c) {
+        '|', '&', ';', '>', '<', '$', '`', '(', ')', '{', '}' => true,
+        '*', '?', '[', ']', '~', '#', '!', '\n', '\r', 0 => true,
+        else => false,
+    };
+}
+
+fn is_safe_argv_word(word: []const u8) bool {
+    for (word) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return false;
+    }
+    return true;
+}
+
+fn is_valid_path_operand(word: []const u8) bool {
+    if (word.len == 0) return false;
+    if (word.len == 1 and word[0] == '-') return false;
+    return is_safe_argv_word(word);
+}
+
+fn is_env_assignment(word: []const u8) bool {
+    const eq = std.mem.findScalar(u8, word, '=') orelse return false;
+    if (eq == 0) return false;
+    const first = word[0];
+    if (!(std.ascii.isAlphabetic(first) or first == '_')) return false;
+    for (word[1..eq]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+/// Extracts the command basename across POSIX `/` and Windows `\` paths, stripping `.exe`.
+fn command_basename(word: []const u8) []const u8 {
+    var base = word;
+    if (std.mem.findScalarLast(u8, base, '/')) |at| base = base[at + 1 ..];
+    if (std.mem.findScalarLast(u8, base, '\\')) |at| base = base[at + 1 ..];
+    if (base.len > 4 and std.ascii.eqlIgnoreCase(base[base.len - 4 ..], ".exe")) {
+        return base[0 .. base.len - 4];
+    }
+    return base;
+}
+
+fn parse_strict_positive_u32(text: []const u8, max: u32) ?u32 {
+    if (text.len == 0) return null;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+    }
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    if (n == 0 or n > max) return null;
+    return n;
+}
+
+fn classify_cat(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    for (words[1..]) |w| {
+        if (!after_sep) {
+            if (is_double_dash(w)) {
+                after_sep = true;
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+        path = w;
+    }
+    const target = path orelse return .{ .fallback = .missing_operand };
+    return .{ .native = .{ .read_file = .{ .path = target } } };
+}
+
+fn classify_head_tail(words: []const []const u8, is_tail: bool) BinResult {
+    assert(words.len >= 1);
+    var lines: u32 = 10;
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (!after_sep) {
+            if (HEAD_TAIL_FLAGS.get(w)) |flag| {
+                switch (flag) {
+                    .end_opts => {
+                        after_sep = true;
+                        continue;
+                    },
+                    .lines_next => {
+                        if (i + 1 >= words.len) return .{ .fallback = .missing_operand };
+                        i += 1;
+                        lines = parse_strict_positive_u32(words[i], LINE_LIMIT_MAX) orelse {
+                            return .{ .fallback = .unsupported_flag };
+                        };
+                        continue;
+                    },
+                }
+            }
+            if (std.mem.startsWith(u8, w, "--lines=")) {
+                lines = parse_strict_positive_u32(w["--lines=".len..], LINE_LIMIT_MAX) orelse {
+                    return .{ .fallback = .unsupported_flag };
+                };
+                continue;
+            }
+            if (std.mem.startsWith(u8, w, "-n") and w.len > 2) {
+                lines = parse_strict_positive_u32(w[2..], LINE_LIMIT_MAX) orelse {
+                    return .{ .fallback = .unsupported_flag };
+                };
+                continue;
+            }
+            if (is_flag(w)) {
+                lines = parse_strict_positive_u32(w[1..], LINE_LIMIT_MAX) orelse {
+                    return .{ .fallback = .unsupported_flag };
+                };
+                continue;
+            }
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+        path = w;
+    }
+    const target = path orelse return .{ .fallback = .missing_operand };
+    const read: FastRead = .{ .path = target, .lines = lines };
+    return .{ .native = if (is_tail) .{ .read_tail = read } else .{ .read_head = read } };
+}
+
+fn classify_wc(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var lines_flag = false;
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    for (words[1..]) |w| {
+        if (!after_sep) {
+            if (WC_FLAGS.get(w)) |flag| {
+                switch (flag) {
+                    .lines => lines_flag = true,
+                    .end_opts => after_sep = true,
+                }
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+        path = w;
+    }
+    if (!lines_flag) return .{ .fallback = .unsupported_flag };
+    const target = path orelse return .{ .fallback = .missing_operand };
+    return .{ .native = .{ .line_count = .{ .path = target } } };
+}
+
+fn classify_stat(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    for (words[1..]) |w| {
+        if (!after_sep) {
+            if (is_double_dash(w)) {
+                after_sep = true;
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+        path = w;
+    }
+    const target = path orelse return .{ .fallback = .missing_operand };
+    return .{ .native = .{ .stat = .{ .path = target } } };
+}
+
+fn classify_df(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var human = false;
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    for (words[1..]) |w| {
+        if (!after_sep) {
+            if (DF_FLAGS.get(w)) |flag| {
+                switch (flag) {
+                    .human => human = true,
+                    .end_opts => after_sep = true,
+                }
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+        path = w;
+    }
+    return .{ .native = .{ .disk_free = .{ .path = path, .human_readable = human } } };
+}
+
+fn classify_ls(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    for (words[1..]) |w| {
+        if (!after_sep) {
+            if (is_double_dash(w)) {
+                after_sep = true;
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+        path = w;
+    }
+    return .{ .native = .{ .list_dir = .{ .path = path orelse "." } } };
+}
+
+fn classify_rg(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var out: FastGrep = .{ .pattern = "" };
+    var has_pattern = false;
+    var has_path = false;
+    var after_sep = false;
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (!after_sep) {
+            if (RG_LONG_FLAGS.get(w)) |flag| {
+                switch (flag) {
+                    .fixed_strings => out.fixed_strings = true,
+                    .ignore_case => out.ignore_case = true,
+                    .files_with_matches => out.files_with_matches = true,
+                    .line_number => {},
+                    .glob_next => {
+                        if (out.glob != null) return .{ .fallback = .unsupported_flag };
+                        if (i + 1 >= words.len) return .{ .fallback = .missing_operand };
+                        i += 1;
+                        if (words[i].len == 0 or words[i][0] == '!') {
+                            return .{ .fallback = .unsupported_flag };
+                        }
+                        out.glob = words[i];
+                    },
+                    .regexp_next => {
+                        if (has_pattern) return .{ .fallback = .unsupported_flag };
+                        if (i + 1 >= words.len) return .{ .fallback = .missing_operand };
+                        i += 1;
+                        if (words[i].len == 0) return .{ .fallback = .missing_operand };
+                        out.pattern = words[i];
+                        has_pattern = true;
+                    },
+                    .end_opts => after_sep = true,
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, w, "--glob=")) {
+                if (out.glob != null) return .{ .fallback = .unsupported_flag };
+                const val = w["--glob=".len..];
+                if (val.len == 0 or val[0] == '!') return .{ .fallback = .unsupported_flag };
+                out.glob = val;
+                continue;
+            }
+            if (is_short_cluster(w)) {
+                for (w[1..]) |ch| {
+                    switch (ch) {
+                        'F' => out.fixed_strings = true,
+                        'i' => out.ignore_case = true,
+                        'l' => out.files_with_matches = true,
+                        'n' => {},
+                        else => return .{ .fallback = .unsupported_flag },
+                    }
+                }
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (!has_pattern) {
+            if (w.len == 0) return .{ .fallback = .missing_operand };
+            out.pattern = w;
+            has_pattern = true;
+        } else if (!has_path) {
+            if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+            out.path = w;
+            has_path = true;
+        } else {
+            return .{ .fallback = .multiple_operands };
+        }
+    }
+    if (!has_pattern) return .{ .fallback = .missing_operand };
+    return .{ .native = .{ .grep = out } };
+}
+
+fn classify_grep(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var out: FastGrep = .{ .pattern = "" };
+    var has_pattern = false;
+    var has_path = false;
+    var extended = false;
+    var after_sep = false;
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (!after_sep) {
+            if (GREP_LONG_FLAGS.get(w)) |flag| {
+                switch (flag) {
+                    .fixed_strings => out.fixed_strings = true,
+                    .ignore_case => out.ignore_case = true,
+                    .files_with_matches => out.files_with_matches = true,
+                    .line_number, .recursive => {},
+                    .extended_regexp => extended = true,
+                    .regexp_next => {
+                        if (has_pattern) return .{ .fallback = .unsupported_flag };
+                        if (i + 1 >= words.len) return .{ .fallback = .missing_operand };
+                        i += 1;
+                        if (words[i].len == 0) return .{ .fallback = .missing_operand };
+                        out.pattern = words[i];
+                        has_pattern = true;
+                    },
+                    .end_opts => after_sep = true,
+                }
+                continue;
+            }
+            if (is_short_cluster(w)) {
+                for (w[1..]) |ch| {
+                    switch (ch) {
+                        'F' => out.fixed_strings = true,
+                        'i' => out.ignore_case = true,
+                        'l' => out.files_with_matches = true,
+                        'n', 'r', 'R' => {},
+                        'E' => extended = true,
+                        else => return .{ .fallback = .unsupported_flag },
+                    }
+                }
+                continue;
+            }
+            if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        }
+        if (!has_pattern) {
+            if (w.len == 0) return .{ .fallback = .missing_operand };
+            out.pattern = w;
+            has_pattern = true;
+        } else if (!has_path) {
+            if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
+            out.path = w;
+            has_path = true;
+        } else {
+            return .{ .fallback = .multiple_operands };
+        }
+    }
+    // POSIX `grep` without a path reads stdin; never translate that to a workspace search.
+    if (!has_pattern or !has_path) return .{ .fallback = .missing_operand };
+    // Avoid BRE vs RE2 divergence on unescaped BRE metacharacters when neither -F nor -E is set.
+    if (!out.fixed_strings and !extended and has_bre_escape(out.pattern)) {
+        return .{ .fallback = .unsupported_flag };
+    }
+    return .{ .native = .{ .grep = out } };
+}
+
+fn has_bre_escape(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < pattern.len) : (i += 1) {
+        if (pattern[i] != '\\') continue;
+        switch (pattern[i + 1]) {
+            '(', ')', '{', '}', '+', '?', '|', '1'...'9' => return true,
+            else => i += 1,
+        }
+    }
+    return false;
+}
+
+fn classify_find(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    if (words.len < 2) return .{ .fallback = .missing_operand };
+    const target = words[1];
+    if (is_flag(target) or !is_valid_path_operand(target)) {
+        return .{ .fallback = .missing_operand };
+    }
+    var out: FastFind = .{ .path = target };
+    var i: usize = 2;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        const flag = FIND_FLAGS.get(w) orelse return .{ .fallback = .unsupported_flag };
+        if (i + 1 >= words.len) return .{ .fallback = .missing_operand };
+        i += 1;
+        const val = words[i];
+        switch (flag) {
+            .name => {
+                if (out.glob != null or val.len == 0) return .{ .fallback = .unsupported_flag };
+                out.glob = val;
+            },
+            .maxdepth => {
+                if (out.max_depth != null) return .{ .fallback = .unsupported_flag };
+                out.max_depth = parse_strict_positive_u32(val, FIND_DEPTH_MAX) orelse {
+                    return .{ .fallback = .unsupported_flag };
+                };
+            },
+            .entry_type => {
+                if (out.entry_type != .any) return .{ .fallback = .unsupported_flag };
+                const kind = std.meta.stringToEnum(FindTypeWord, val) orelse {
+                    return .{ .fallback = .unsupported_flag };
+                };
+                out.entry_type = switch (kind) {
+                    .f => .file,
+                    .d => .dir,
+                };
+            },
+        }
+    }
+    if (out.glob == null) return .{ .fallback = .missing_operand };
+    return .{ .native = .{ .find_files = out } };
+}
+
+fn classify_git(words: []const []const u8) BinResult {
+    assert(words.len >= 1);
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (GIT_GLOBAL_FLAGS.get(w) != null) continue;
+        if (is_flag(w)) return .{ .fallback = .unsupported_flag };
+        break;
+    }
+    if (i >= words.len) return .{ .fallback = .missing_operand };
+    const sub = GIT_SUBCMDS.get(words[i]) orelse return .{ .fallback = .unsupported_command };
+    const rest = words[i + 1 ..];
+    return switch (sub) {
+        .status => classify_git_status(rest),
+        .diff => classify_git_diff(rest),
+        .log => classify_git_log(rest),
+        .show => classify_git_show(rest),
+    };
+}
+
+fn classify_git_status(args: []const []const u8) BinResult {
+    var compact = false;
+    for (args) |arg| {
+        const flag = GIT_STATUS_FLAGS.get(arg) orelse return .{ .fallback = .unsupported_flag };
+        switch (flag) {
+            .short => compact = true,
+        }
+    }
+    return .{ .native = .{ .git_read = .{ .op = .status, .compact = compact } } };
+}
+
+fn classify_git_diff(args: []const []const u8) BinResult {
+    var staged = false;
+    var path: ?[]const u8 = null;
+    var after_sep = false;
+    for (args) |arg| {
+        if (!after_sep) {
+            if (GIT_DIFF_FLAGS.get(arg)) |flag| {
+                switch (flag) {
+                    .staged => staged = true,
+                    .end_opts => after_sep = true,
+                }
+                continue;
+            }
+            if (is_flag(arg)) return .{ .fallback = .unsupported_flag };
+            // Without `--`, a positional argument to `git diff` could be a rev or a path.
+            return .{ .fallback = .unsupported_flag };
+        }
+        if (path != null) return .{ .fallback = .multiple_operands };
+        if (!is_valid_path_operand(arg)) return .{ .fallback = .unsafe_argument };
+        path = arg;
+    }
+    return .{ .native = .{ .git_read = .{
+        .op = .diff,
+        .staged = staged,
+        .path = path,
+    } } };
+}
+
+fn classify_git_log(args: []const []const u8) BinResult {
+    var limit: ?u32 = null;
+    var compact = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (GIT_LOG_FLAGS.get(arg)) |flag| {
+            switch (flag) {
+                .count_next => {
+                    if (i + 1 >= args.len) return .{ .fallback = .missing_operand };
+                    i += 1;
+                    limit = parse_strict_positive_u32(args[i], LINE_LIMIT_MAX) orelse {
+                        return .{ .fallback = .unsupported_flag };
+                    };
+                },
+                .oneline => compact = true,
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--max-count=")) {
+            limit = parse_strict_positive_u32(arg["--max-count=".len..], LINE_LIMIT_MAX) orelse {
+                return .{ .fallback = .unsupported_flag };
+            };
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-n") and arg.len > 2) {
+            limit = parse_strict_positive_u32(arg[2..], LINE_LIMIT_MAX) orelse {
+                return .{ .fallback = .unsupported_flag };
+            };
+            continue;
+        }
+        if (is_flag(arg)) {
+            limit = parse_strict_positive_u32(arg[1..], LINE_LIMIT_MAX) orelse {
+                return .{ .fallback = .unsupported_flag };
+            };
+            continue;
+        }
+        return .{ .fallback = .unsupported_flag };
+    }
+    return .{ .native = .{ .git_read = .{
+        .op = .log,
+        .limit = limit,
+        .compact = compact,
+    } } };
+}
+
+fn classify_git_show(args: []const []const u8) BinResult {
+    if (args.len == 0) return .{ .fallback = .missing_operand };
+    if (args.len > 1) return .{ .fallback = .multiple_operands };
+    const spec = args[0];
+    if (spec.len == 0 or is_flag(spec)) return .{ .fallback = .unsupported_flag };
+    if (std.mem.cutScalar(u8, spec, ':')) |parts| {
+        const rev = parts[0];
+        const path = parts[1];
+        if (rev.len == 0 or path.len == 0) return .{ .fallback = .unsafe_argument };
+        return .{ .native = .{ .git_read = .{ .op = .show, .rev = rev, .path = path } } };
+    }
+    return .{ .native = .{ .git_read = .{ .op = .show, .rev = spec } } };
+}
+
+fn is_double_dash(w: []const u8) bool {
+    return w.len == 2 and w[0] == '-' and w[1] == '-';
+}
+
+fn is_flag(w: []const u8) bool {
+    return w.len > 1 and w[0] == '-';
+}
+
+fn is_short_cluster(w: []const u8) bool {
+    return w.len > 2 and w[0] == '-' and w[1] != '-';
+}
+
+const testing = std.testing;
+
+test "run_dispatch: file read fast paths (cat, head, tail, wc -l)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // cat <path>
+    const cat_plan = try classify(arena, .{ .command = "cat src/main.zig" });
+    try testing.expectEqual(std.meta.Tag(DispatchPlan).native, std.meta.activeTag(cat_plan));
+    try testing.expectEqualStrings("src/main.zig", cat_plan.native.read_file.path);
+    try testing.expectEqual(@as(?u32, null), cat_plan.native.read_file.lines);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use read{path=\"src/main.zig\"}",
+        try format_native_hint(arena, cat_plan.native),
+    );
+
+    // head default and explicit -n N / -N
+    const head_default = try classify(arena, .{ .command = "head README.md" });
+    try testing.expectEqualStrings("README.md", head_default.native.read_head.path);
+    try testing.expectEqual(@as(?u32, 10), head_default.native.read_head.lines);
+
+    const head_n = try classify(arena, .{ .command = "head -n 25 src/a.zig" });
+    try testing.expectEqualStrings("src/a.zig", head_n.native.read_head.path);
+    try testing.expectEqual(@as(?u32, 25), head_n.native.read_head.lines);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use read{path=\"src/a.zig\", offset=1, limit=25}",
+        try format_native_hint(arena, head_n.native),
+    );
+
+    // tail default and -n N
+    const tail_n = try classify(arena, .{ .command = "tail -n 40 logs/run.log" });
+    try testing.expectEqualStrings("logs/run.log", tail_n.native.read_tail.path);
+    try testing.expectEqual(@as(?u32, 40), tail_n.native.read_tail.lines);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use read{path=\"logs/run.log\", tail=40}",
+        try format_native_hint(arena, tail_n.native),
+    );
+
+    // wc -l <path>
+    const wc_plan = try classify(arena, .{ .command = "wc -l server/src/root.zig" });
+    try testing.expectEqualStrings("server/src/root.zig", wc_plan.native.line_count.path);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use " ++
+            "read({path=\"server/src/root.zig\", limit=1}, {structured=true}).total",
+        try format_native_hint(arena, wc_plan.native),
+    );
+}
+
+test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // stat
+    const stat_plan = try classify(arena, .{ .command = "stat build.zig" });
+    try testing.expectEqualStrings("build.zig", stat_plan.native.stat.path);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use stat{path=\"build.zig\"}",
+        try format_native_hint(arena, stat_plan.native),
+    );
+
+    // df [-h] [path]
+    const df_bare = try classify(arena, .{ .command = "df" });
+    try testing.expectEqual(@as(?[]const u8, null), df_bare.native.disk_free.path);
+    try testing.expect(!df_bare.native.disk_free.human_readable);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use disk_free{}",
+        try format_native_hint(arena, df_bare.native),
+    );
+
+    const df_h = try classify(arena, .{ .command = "df -h /tmp" });
+    try testing.expectEqualStrings("/tmp", df_h.native.disk_free.path.?);
+    try testing.expect(df_h.native.disk_free.human_readable);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use disk_free{path=\"/tmp\"}",
+        try format_native_hint(arena, df_h.native),
+    );
+
+    // ls [path]
+    const ls_root = try classify(arena, .{ .command = "ls" });
+    try testing.expectEqualStrings(".", ls_root.native.list_dir.path);
+    const ls_dir = try classify(arena, .{ .command = "ls server/src" });
+    try testing.expectEqualStrings("server/src", ls_dir.native.list_dir.path);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use ls{path=\"server/src\"}",
+        try format_native_hint(arena, ls_dir.native),
+    );
+
+    // rg and grep
+    const rg_plan = try classify(arena, .{ .command = "rg -i -g '*.zig' classify server/src" });
+    try testing.expectEqualStrings("classify", rg_plan.native.grep.pattern);
+    try testing.expectEqualStrings("server/src", rg_plan.native.grep.path);
+    try testing.expectEqualStrings("*.zig", rg_plan.native.grep.glob.?);
+    try testing.expect(rg_plan.native.grep.ignore_case);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use " ++
+            "grep{pattern=\"classify\", path=\"server/src\", glob=\"*.zig\", ignore_case=true}",
+        try format_native_hint(arena, rg_plan.native),
+    );
+
+    const grep_plan = try classify(arena, .{ .command = "grep -rnF TODO src" });
+    try testing.expectEqualStrings("TODO", grep_plan.native.grep.pattern);
+    try testing.expectEqualStrings("src", grep_plan.native.grep.path);
+    try testing.expect(grep_plan.native.grep.fixed_strings);
+
+    // find <path> -name <glob>
+    const find_plan = try classify(arena, .{ .command = "find server/src -name '*.zig'" });
+    try testing.expectEqualStrings("server/src", find_plan.native.find_files.path);
+    try testing.expectEqualStrings("*.zig", find_plan.native.find_files.glob.?);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use find{path=\"server/src\", pattern=\"*.zig\"}",
+        try format_native_hint(arena, find_plan.native),
+    );
+}
+
+test "run_dispatch: git read fast paths (status, diff, log, show)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const st = try classify(arena, .{ .command = "git status" });
+    try testing.expectEqual(FastGitRead.GitOp.status, st.native.git_read.op);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use git{}",
+        try format_native_hint(arena, st.native),
+    );
+
+    const diff_staged = try classify(arena, .{ .command = "git diff --cached -- src/a.zig" });
+    try testing.expectEqual(FastGitRead.GitOp.diff, diff_staged.native.git_read.op);
+    try testing.expect(diff_staged.native.git_read.staged);
+    try testing.expectEqualStrings("src/a.zig", diff_staged.native.git_read.path.?);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use git{staged=true, hunks=true, paths={\"src/a.zig\"}}",
+        try format_native_hint(arena, diff_staged.native),
+    );
+
+    const diff_staged_alt = try classify(arena, .{ .command = "git diff --staged" });
+    try testing.expect(diff_staged_alt.native.git_read.staged);
+    try testing.expectEqual(@as(?[]const u8, null), diff_staged_alt.native.git_read.path);
+
+    const log_plan = try classify(arena, .{ .command = "git --no-pager log -n 5 --oneline" });
+    try testing.expectEqual(FastGitRead.GitOp.log, log_plan.native.git_read.op);
+    try testing.expectEqual(@as(?u32, 5), log_plan.native.git_read.limit);
+    try testing.expect(log_plan.native.git_read.compact);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use git{log=5}",
+        try format_native_hint(arena, log_plan.native),
+    );
+
+    const show_file = try classify(arena, .{ .command = "git show HEAD:build.zig" });
+    try testing.expectEqual(FastGitRead.GitOp.show, show_file.native.git_read.op);
+    try testing.expectEqualStrings("HEAD", show_file.native.git_read.rev.?);
+    try testing.expectEqualStrings("build.zig", show_file.native.git_read.path.?);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use git{show=\"HEAD:build.zig\"}",
+        try format_native_hint(arena, show_file.native),
+    );
+
+    const show_rev = try classify(arena, .{ .command = "git show d0ce26e6a" });
+    try testing.expectEqualStrings("d0ce26e6a", show_rev.native.git_read.rev.?);
+    try testing.expectEqual(@as(?[]const u8, null), show_rev.native.git_read.path);
+}
+
+test "run_dispatch: argv mode and cross-platform Windows and Unix paths" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Explicit argv handles spaces, Windows backslashes, and .exe suffixes without shell quoting.
+    const win_cat = try classify(arena, .{ .argv = &.{
+        "C:\\Tools\\cat.exe",
+        "C:\\Users\\alice\\My Project\\app.zig",
+    } });
+    try testing.expectEqualStrings(
+        "C:\\Users\\alice\\My Project\\app.zig",
+        win_cat.native.read_file.path,
+    );
+
+    // Explicit argv allows literal shell metacharacters in grep patterns safely.
+    const argv_rg = try classify(arena, .{ .argv = &.{ "rg", "-F", "a | b > $c", "src" } });
+    try testing.expectEqualStrings("a | b > $c", argv_rg.native.grep.pattern);
+    try testing.expect(argv_rg.native.grep.fixed_strings);
+
+    // Quoted Windows paths in command strings also stay unambiguous.
+    const quoted_win = try classify(arena, .{
+        .command = "cat \"C:\\Users\\alice\\notes.txt\"",
+    });
+    try testing.expectEqualStrings(
+        "C:\\Users\\alice\\notes.txt",
+        quoted_win.native.read_file.path,
+    );
+
+    // Unquoted backslashes in command strings are OS-ambiguous and fall back to shell.
+    const unquoted_win = try classify(arena, .{ .command = "cat C:\\Users\\alice\\notes.txt" });
+    try testing.expectEqual(FallbackReason.shell_syntax, unquoted_win.shell_fallback.reason);
+
+    // Unix absolute binary paths work too.
+    const unix_git = try classify(arena, .{ .argv = &.{ "/usr/bin/git", "status", "-s" } });
+    try testing.expectEqual(FastGitRead.GitOp.status, unix_git.native.git_read.op);
+    try testing.expect(unix_git.native.git_read.compact);
+}
+
+test "run_dispatch: ambiguous, chained, redirected, mutating, and build commands fall back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Cases = struct { cmd: []const u8, reason: FallbackReason };
+    const cases = [_]Cases{
+        .{ .cmd = "", .reason = .empty },
+        .{ .cmd = "   \t  ", .reason = .empty },
+        .{ .cmd = "cat a.txt | grep foo", .reason = .shell_syntax },
+        .{ .cmd = "cat a.txt > out.txt", .reason = .shell_syntax },
+        .{ .cmd = "cat < a.txt", .reason = .shell_syntax },
+        .{ .cmd = "cat a.txt && ls", .reason = .shell_syntax },
+        .{ .cmd = "cat a.txt || echo nope", .reason = .shell_syntax },
+        .{ .cmd = "ls; pwd", .reason = .shell_syntax },
+        .{ .cmd = "cat $(echo a.txt)", .reason = .shell_syntax },
+        .{ .cmd = "cat `echo a.txt`", .reason = .shell_syntax },
+        .{ .cmd = "cat \"$FILE\"", .reason = .shell_syntax },
+        .{ .cmd = "cat src/*.zig", .reason = .shell_syntax },
+        .{ .cmd = "cat 'unclosed", .reason = .unclosed_quote },
+        .{ .cmd = "FOO=1 cat a.txt", .reason = .env_assignment },
+        .{ .cmd = "tail -f app.log", .reason = .unsupported_flag },
+        .{ .cmd = "tail --follow app.log", .reason = .unsupported_flag },
+        .{ .cmd = "tail -n +5 a.txt", .reason = .unsupported_flag },
+        .{ .cmd = "ls -la src", .reason = .unsupported_flag },
+        .{ .cmd = "wc a.txt", .reason = .unsupported_flag },
+        .{ .cmd = "wc -c a.txt", .reason = .unsupported_flag },
+        .{ .cmd = "stat -c %s a.txt", .reason = .unsupported_flag },
+        .{ .cmd = "df -i", .reason = .unsupported_flag },
+        .{ .cmd = "cat a.txt b.txt", .reason = .multiple_operands },
+        .{ .cmd = "grep foo", .reason = .missing_operand },
+        .{ .cmd = "grep -v foo a.txt", .reason = .unsupported_flag },
+        .{ .cmd = "rg -A 3 foo src", .reason = .unsupported_flag },
+        .{ .cmd = "find src -name '*.zig' -delete", .reason = .unsupported_flag },
+        .{ .cmd = "git commit -m 'msg'", .reason = .unsupported_command },
+        .{ .cmd = "git push origin main", .reason = .unsupported_command },
+        .{ .cmd = "git -C ../other status", .reason = .unsupported_flag },
+        .{ .cmd = "git diff --stat", .reason = .unsupported_flag },
+        .{ .cmd = "git log -p -n 3", .reason = .unsupported_flag },
+        .{ .cmd = "zig build check", .reason = .unsupported_command },
+        .{ .cmd = "make test", .reason = .unsupported_command },
+        .{ .cmd = "cargo test", .reason = .unsupported_command },
+        .{ .cmd = "npm test", .reason = .unsupported_command },
+        .{ .cmd = "python3 -c 'print(1)'", .reason = .unsupported_command },
+    };
+    for (cases) |c| {
+        const plan = try classify(arena, .{ .command = c.cmd });
+        try testing.expectEqual(
+            std.meta.Tag(DispatchPlan).shell_fallback,
+            std.meta.activeTag(plan),
+        );
+        try testing.expectEqual(c.reason, plan.shell_fallback.reason);
+    }
+
+    // Over-long command and over-sized argv hit explicit limits.
+    const huge = try arena.alloc(u8, COMMAND_BYTES_MAX + 1);
+    @memset(huge, 'a');
+    const long_plan = try classify(arena, .{ .command = huge });
+    try testing.expectEqual(FallbackReason.too_long, long_plan.shell_fallback.reason);
+
+    var many_args: [ARGS_MAX + 1][]const u8 = undefined;
+    for (&many_args) |*slot| slot.* = "a";
+    const many_plan = try classify(arena, .{ .argv = &many_args });
+    try testing.expectEqual(FallbackReason.too_many_args, many_plan.shell_fallback.reason);
+}

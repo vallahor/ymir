@@ -172,6 +172,42 @@ fn table_fields(
     return fields.items;
 }
 
+/// Native catalog tools also callable as bare top-level globals (`read{...}`, `run{...}`).
+const BareTool = enum {
+    read,
+    write,
+    edit,
+    bash,
+    run,
+    grep,
+    find,
+    ls,
+    scout,
+    lsp,
+    skill,
+    ask_user,
+
+    fn catalog_name(self: BareTool) []const u8 {
+        return switch (self) {
+            .run => "bash",
+            else => @tagName(self),
+        };
+    }
+};
+
+/// Extra argument keys accepted by `run{}` in addition to `bash`'s `command`.
+const RunField = enum {
+    cmd,
+    argv,
+
+    fn schema_kind(self: RunField) SchemaType {
+        return switch (self) {
+            .cmd => .string,
+            .argv => .array,
+        };
+    }
+};
+
 /// The problems of one call, each with its line prefix.
 fn call_problems(
     arena: Allocator,
@@ -195,44 +231,129 @@ fn call_problems(
         if (defined.has("tools")) return;
         const needle = try std.mem.concat(arena, u8, &.{ "tools.", name });
         if (defined.has(needle)) return;
-        const options = try options_problem(arena, tree, node, name);
-        if (tool_of(tools, name)) |tool| strict: {
-            if (!tool.strict) break :strict;
-            if (std.meta.stringToEnum(tool_fields.Intent, tool.name) != null) break :strict;
-            const fields = try literal_fields(arena, tree, node) orelse break :strict;
-            const prefix = try positions.prefix(arena, line, needle);
-            try tool_problems(arena, tree, tool, fields, prefix, problems);
-            if (options) |o| try problems.append(arena, try std.mem.concat(arena, u8, &.{
-                prefix, "tools.", o,
-            }));
-            return;
-        }
-        const o = options orelse return;
-        const prefix = try positions.prefix(arena, line, needle);
-        return problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, "tools.", o }));
+        const bare = std.meta.stringToEnum(BareTool, name_check.unprefixed(name) orelse name);
+        const lookup = if (bare) |b| b.catalog_name() else name;
+        const is_run = bare == .run;
+        return check_tool_call(
+            arena,
+            tree,
+            node,
+            line,
+            name,
+            lookup,
+            true,
+            is_run,
+            tools,
+            positions,
+            problems,
+        );
     }
     const callee = tree.full(node.a);
     if (callee.kind != .global) return;
     const name = tree.name_text(callee.name);
     if (defined.has(name)) return;
-    const helper = helpers.helper_of(name) orelse return;
-    const fields = try literal_fields(arena, tree, node) orelse return;
-    const prefix = try positions.prefix(arena, line, name);
-    if (try helper_problem(arena, helper, fields)) |problem| {
-        try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
+    if (helpers.helper_of(name)) |helper| {
+        if (try literal_fields(arena, tree, node)) |fields| {
+            const prefix = try positions.prefix(arena, line, name);
+            if (try helper_problem(arena, helper, fields)) |problem| {
+                try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
+                return;
+            }
+        }
+        if (std.meta.stringToEnum(BareTool, name)) |bare| {
+            return check_tool_call(
+                arena,
+                tree,
+                node,
+                line,
+                name,
+                bare.catalog_name(),
+                false,
+                bare == .run,
+                tools,
+                positions,
+                problems,
+            );
+        }
+        return;
     }
+    const bare = std.meta.stringToEnum(BareTool, name) orelse return;
+    return check_tool_call(
+        arena,
+        tree,
+        node,
+        line,
+        name,
+        bare.catalog_name(),
+        false,
+        bare == .run,
+        tools,
+        positions,
+        problems,
+    );
 }
 
-/// The options of tools.NAME(args, options, more), as the call refuses them: a literal
-/// structured that is no boolean, or another field with a literal value. A non-nil `more` adds
-/// the keys `options` lacks, and both must then be tables: a literal nil, boolean, number or
-/// string is refused. A value known only at run time may be nil, so it passes; a repeated key
-/// counts once, its last value. "NAME: options must be ...", or null.
+fn check_tool_call(
+    arena: Allocator,
+    tree: *const Ast,
+    node: ast_module.Full,
+    line: u32,
+    display_name: []const u8,
+    lookup_name: []const u8,
+    tools_prefix: bool,
+    is_run_alias: bool,
+    tools: []const Tool,
+    positions: *Positions,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const call_prefix: []const u8 = if (tools_prefix) "tools." else "";
+    const needle = if (tools_prefix)
+        try std.mem.concat(arena, u8, &.{ "tools.", display_name })
+    else
+        display_name;
+    const options = try options_problem(arena, tree, node, display_name, call_prefix);
+    const resolved = tool_of(tools, display_name) orelse tool_of(tools, lookup_name);
+    if (resolved) |tool| strict: {
+        if (!tool.strict) break :strict;
+        if (std.meta.stringToEnum(tool_fields.Intent, tool.name) != null) break :strict;
+        const fields = try literal_fields(arena, tree, node) orelse break :strict;
+        const prefix = try positions.prefix(arena, line, needle);
+        const label = if (is_run_alias and std.meta.stringToEnum(BareTool, tool.name) == .bash)
+            display_name
+        else
+            tool.name;
+        try tool_problems(
+            arena,
+            tree,
+            tool,
+            fields,
+            prefix,
+            call_prefix,
+            label,
+            is_run_alias,
+            problems,
+        );
+        if (options) |o| try problems.append(arena, try std.mem.concat(arena, u8, &.{
+            prefix, call_prefix, o,
+        }));
+        return;
+    }
+    const o = options orelse return;
+    const prefix = try positions.prefix(arena, line, needle);
+    return problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, call_prefix, o }));
+}
+
+/// The options of tools.NAME(args, options, more) or bare NAME(args, options, more), as the call
+/// refuses them: a literal structured that is no boolean, or another field with a literal value.
+/// A non-nil `more` adds the keys `options` lacks, and both must then be tables: a literal nil,
+/// boolean, number or string is refused. A value known only at run time may be nil, so it passes;
+/// a repeated key counts once, its last value. "NAME: options must be ...", or null.
 fn options_problem(
     arena: Allocator,
     tree: *const Ast,
     call: ast_module.Full,
     name: []const u8,
+    call_prefix: []const u8,
 ) Allocator.Error!?[]const u8 {
     const args = tree.span_ids(call.list);
     if (args.len != 2 and args.len != 3) return null;
@@ -266,14 +387,17 @@ fn options_problem(
     for (last.keys(), last.values()) |key, v| {
         const literal = literal_type(kinds[v]) orelse continue;
         switch (std.meta.stringToEnum(catalog.ResultOption, key) orelse {
-            return try arena.print("{s}; {s} is not a field of tools.{s}", .{ refused, key, name });
+            return try arena.print(
+                "{s}; {s} is not a field of {s}{s}",
+                .{ refused, key, call_prefix, name },
+            );
         }) {
             .structured => if (literal != .boolean) return refused,
             .expect => {
                 if (literal != .string) {
                     return try arena.print(
-                        "{s}; {s} is not a field of tools.{s}",
-                        .{ refused, key, name },
+                        "{s}; {s} is not a field of {s}{s}",
+                        .{ refused, key, call_prefix, name },
                     );
                 }
                 const text = tree.str_text(@intCast(tree.full(v).v));
@@ -387,6 +511,9 @@ fn tool_problems(
     tool: Tool,
     fields: []const Field,
     prefix: []const u8,
+    call_prefix: []const u8,
+    display_name: []const u8,
+    is_run_alias: bool,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return;
@@ -394,6 +521,11 @@ fn tool_problems(
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         if (tool_fields.is_option(field.key)) continue;
+        if (is_run_alias and std.meta.stringToEnum(RunField, field.key) != null) {
+            try have.put(arena, field.key, {});
+            try have.put(arena, "command", {});
+            continue;
+        }
         try have.put(arena, field.key, {});
         if (!contains(schema.names, field.key)) try unknown.append(arena, field.key);
     }
@@ -427,10 +559,11 @@ fn tool_problems(
         try problems.append(
             arena,
             try arena.print(
-                "{s}tools.{s}: {s}; fields: {s}",
+                "{s}{s}{s}: {s}; fields: {s}",
                 .{
                     prefix,
-                    tool.name,
+                    call_prefix,
+                    display_name,
                     try std.mem.join(arena, "; ", found.items),
                     try std.mem.join(arena, ", ", schema.names),
                 },
@@ -439,7 +572,12 @@ fn tool_problems(
     }
     var types: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
-        const want = schema_type(schema, field.key) orelse continue;
+        const want = schema_type(schema, field.key) orelse
+            (if (is_run_alias)
+                if (std.meta.stringToEnum(RunField, field.key)) |rf| rf.schema_kind() else null
+            else
+                null) orelse
+            continue;
         const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
         if (!wrong_type(want, got)) continue;
         const article = switch (want) {
@@ -447,8 +585,16 @@ fn tool_problems(
             .string, .number, .boolean => "a",
         };
         try types.append(arena, try arena.print(
-            "{s}tools.{s}: {s} must be {s} {s}, not a {s}",
-            .{ prefix, tool.name, field.key, article, @tagName(want), @tagName(got) },
+            "{s}{s}{s}: {s} must be {s} {s}, not a {s}",
+            .{
+                prefix,
+                call_prefix,
+                display_name,
+                field.key,
+                article,
+                @tagName(want),
+                @tagName(got),
+            },
         ));
     }
     std.mem.sort([]const u8, types.items, {}, text_less);
@@ -739,4 +885,134 @@ test "codemode static check: a missing required helper field" {
         @as(?[]const u8, null),
         try check_source(arena, &parser, "db{schema=true} git({}, {expect='any'})"),
     );
+}
+
+const BARE_TOOLS = [_]Tool{
+    .{
+        .name = "read",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+        .effect = .read,
+        .strict = true,
+    },
+    .{
+        .name = "write",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+        .effect = .write,
+        .strict = true,
+    },
+    .{
+        .name = "edit",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}," ++
+            "\"required\":[\"path\"]}",
+        .effect = .write,
+        .strict = true,
+    },
+    .{
+        .name = "bash",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}," ++
+            "\"timeout\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
+        .effect = .process,
+        .strict = true,
+    },
+    .{
+        .name = "grep",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}," ++
+            "\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}",
+        .effect = .read,
+        .strict = true,
+    },
+    .{
+        .name = "scout",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"queries\":{\"type\":\"array\"}},\"required\":[\"path\"]}",
+        .effect = .read,
+        .strict = true,
+    },
+};
+
+fn check_bare_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]const u8 {
+    try testing.expect(try parser.parse(source, .{}));
+    return check(arena, &parser.ast, &BARE_TOOLS);
+}
+
+test "codemode static check: bare globals validate required fields, types, and options" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Missing required fields on bare read, write, edit, bash, run, grep, scout.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: read: path is required; fields: limit, path",
+        (try check_bare_source(arena, &parser, "read{}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: write: content is required; fields: content, path",
+        (try check_bare_source(arena, &parser, "write{path='a.zig'}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: edit: path is required; fields: newText, oldText, path",
+        (try check_bare_source(arena, &parser, "edit{oldText='a', newText='b'}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: bash: command is required; fields: command, timeout",
+        (try check_bare_source(arena, &parser, "bash{}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: command is required; fields: command, timeout",
+        (try check_bare_source(arena, &parser, "run{}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: grep: pattern is required; fields: path, pattern",
+        (try check_bare_source(arena, &parser, "grep{path='src'}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: scout: path is required; fields: path, queries",
+        (try check_bare_source(arena, &parser, "scout{queries={}}")).?,
+    );
+
+    // Type checks on bare globals including run{cmd=..., argv=...} and options tables.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: read: limit must be an integer, not a boolean",
+        (try check_bare_source(arena, &parser, "read{path='a.zig', limit=true}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: cmd must be a string, not a boolean",
+        (try check_bare_source(arena, &parser, "run{cmd=true}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: argv must be an array, not a string",
+        (try check_bare_source(arena, &parser, "run{argv='ls'}")).?,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: options must be {structured=boolean}",
+        (try check_bare_source(arena, &parser, "run({cmd='ls'}, {structured='yes'})")).?,
+    );
+
+    // Valid run{cmd=...}, run{argv={...}}, run{command=...}, local shadowing, and pcall pass.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(
+            arena,
+            &parser,
+            "run{command='ls'} run{cmd='ls'} run{argv={'ls', 'src'}} " ++
+                "local read = function(t) return t end read{} " ++
+                "pcall(function() grep{} end)",
+        ),
+    );
+}
+
+test {
+    _ = @import("run_dispatch.zig");
 }

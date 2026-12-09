@@ -159,6 +159,7 @@ pub const RouteState = struct {
 };
 
 const STATUS_POLL_WINDOW_SECONDS: u64 = 30;
+const NESTED_CALLS_MAX: usize = 4096;
 
 const RouteCallKind = enum {
     subagent_native,
@@ -184,6 +185,17 @@ const RouteCallKind = enum {
     edit,
     write,
     edit_files,
+    replace_all,
+    read,
+    bash,
+    run,
+    grep,
+    find,
+    ls,
+    scout,
+    lsp,
+    skill,
+    ask_user,
 };
 
 const CALL_KIND_MAP = std.StaticStringMap(RouteCallKind).initComptime(.{
@@ -210,11 +222,23 @@ const CALL_KIND_MAP = std.StaticStringMap(RouteCallKind).initComptime(.{
     .{ "edit", .edit },
     .{ "write", .write },
     .{ "edit_files", .edit_files },
+    .{ "replace_all", .replace_all },
+    .{ "read", .read },
+    .{ "bash", .bash },
+    .{ "run", .run },
+    .{ "grep", .grep },
+    .{ "find", .find },
+    .{ "ls", .ls },
+    .{ "scout", .scout },
+    .{ "lsp", .lsp },
+    .{ "skill", .skill },
+    .{ "ask_user", .ask_user },
 });
 
 const NativeAction = enum { status, wait, list, cancel, handoff, cleanup };
 
-const ParsedCall = union(enum) {
+/// Route-level classification of a direct, `tools.*`, or bare-global call.
+pub const ParsedCall = union(enum) {
     other,
     start: Verb,
     status,
@@ -222,6 +246,8 @@ const ParsedCall = union(enum) {
     done,
     deliver,
     edit_call,
+    read_call,
+    exec_call,
 };
 
 /// Evaluates the 9 route guide kinds in priority order. Empty: none.
@@ -360,13 +386,19 @@ fn hint_inline(
     var checkout_edit = false;
     for (calls) |call| {
         if (call.refused) continue;
-        const args = parse_object(arena, call.args);
-        if (classify_call(call.name, args) != .edit_call) continue;
-        const path = text_of(args, "path");
-        if (is_checkout_path(path, context.cwd)) {
+        if (call_edits_checkout(arena, call, context.cwd)) {
             checkout_edit = true;
             break;
         }
+        const nested_count = @min(call.nested.len, NESTED_CALLS_MAX);
+        for (call.nested[0..nested_count]) |nested| {
+            if (nested.refused) continue;
+            if (call_edits_checkout(arena, nested, context.cwd)) {
+                checkout_edit = true;
+                break;
+            }
+        }
+        if (checkout_edit) break;
     }
     if (!checkout_edit) return null;
     if (!guide.pick(.route_inline)) return null;
@@ -499,8 +531,31 @@ fn hint_review(
     });
 }
 
-fn classify_call(name: []const u8, args: ?Value) ParsedCall {
-    const kind = CALL_KIND_MAP.get(name) orelse return .other;
+fn call_edits_checkout(arena: Allocator, call: Guide.Call, cwd: []const u8) bool {
+    const args = parse_object(arena, call.args);
+    if (classify_call(call.name, args) != .edit_call) return false;
+    const path = text_of(args, "path");
+    if (is_checkout_path(path, cwd)) return true;
+    if (field(args, "paths")) |paths_val| {
+        if (paths_val == .array) {
+            const count = @min(paths_val.array.items.len, NESTED_CALLS_MAX);
+            for (paths_val.array.items[0..count]) |item| {
+                if (item == .string and is_checkout_path(item.string, cwd)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Strips the `tools.` prefix so `tools.<name>` and bare `<name>` classify identically.
+pub fn bare_call_name(name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "tools.")) return name["tools.".len..];
+    return name;
+}
+
+/// Classifies a direct, `tools.*`, or bare-global call into its route category.
+pub fn classify_call(name: []const u8, args: ?Value) ParsedCall {
+    const kind = CALL_KIND_MAP.get(bare_call_name(name)) orelse return .other;
     return switch (kind) {
         .subagent_native => blk: {
             if (Verb.from_name(text_of(args, "verb"))) |verb| break :blk .{ .start = verb };
@@ -526,7 +581,10 @@ fn classify_call(name: []const u8, args: ?Value) ParsedCall {
         .subagent_wait, .wait => .wait,
         .done => .done,
         .deliver => .deliver,
-        .edit, .write, .edit_files => .edit_call,
+        .edit, .write, .edit_files, .replace_all => .edit_call,
+        .read, .grep, .find, .ls, .scout, .lsp => .read_call,
+        .bash, .run => .exec_call,
+        .skill, .ask_user => .other,
         .subagent_list, .subagent_cancel, .subagent_handoff, .subagent_cleanup => .other,
     };
 }

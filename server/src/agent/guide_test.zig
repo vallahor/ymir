@@ -2872,3 +2872,63 @@ test "guide: route bench replay produces no route guide line" {
         },
     }, &wait_and_done, false));
 }
+
+test "guide: route classifies bare globals identically to tools.* and detects nested edits" {
+    const route_mod = @import("guide_route.zig");
+    const Pair = struct { bare: []const u8, prefixed: []const u8, expected: route_mod.ParsedCall };
+    const pairs = [_]Pair{
+        .{ .bare = "read", .prefixed = "tools.read", .expected = .read_call },
+        .{ .bare = "write", .prefixed = "tools.write", .expected = .edit_call },
+        .{ .bare = "edit", .prefixed = "tools.edit", .expected = .edit_call },
+        .{ .bare = "bash", .prefixed = "tools.bash", .expected = .exec_call },
+        .{ .bare = "run", .prefixed = "tools.bash", .expected = .exec_call },
+        .{ .bare = "grep", .prefixed = "tools.grep", .expected = .read_call },
+        .{ .bare = "find", .prefixed = "tools.find", .expected = .read_call },
+        .{ .bare = "ls", .prefixed = "tools.ls", .expected = .read_call },
+        .{ .bare = "scout", .prefixed = "tools.scout", .expected = .read_call },
+        .{ .bare = "lsp", .prefixed = "tools.lsp", .expected = .read_call },
+        .{ .bare = "skill", .prefixed = "tools.skill", .expected = .other },
+        .{ .bare = "ask_user", .prefixed = "tools.ask_user", .expected = .other },
+    };
+    for (pairs) |pair| {
+        try testing.expectEqual(pair.expected, route_mod.classify_call(pair.bare, null));
+        try testing.expectEqual(pair.expected, route_mod.classify_call(pair.prefixed, null));
+    }
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const ctx: Context = .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .inline_verb = .code },
+    };
+
+    // tools.edit, bare edit, and nested codemode bare write all fire route_inline identically.
+    const tools_edit = [_]Call{.{
+        .name = "tools.edit",
+        .args = "{\"path\":\"/w/src/app.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+    }};
+    var g1: Guide = .init(testing.allocator);
+    defer g1.deinit();
+    const out_prefixed = try g1.hint(arena, ctx, &tools_edit, false);
+
+    const bare_nested = [_]Call{.{ .name = "write", .args = "{\"path\":\"/w/src/app.zig\"}" }};
+    const codemode_call = [_]Call{.{ .name = "codemode", .nested = &bare_nested }};
+    var g2: Guide = .init(testing.allocator);
+    defer g2.deinit();
+    const out_nested = try g2.hint(arena, ctx, &codemode_call, false);
+    try testing.expect(out_prefixed.len > 0);
+    try testing.expectEqualStrings(out_prefixed, out_nested);
+
+    // Bare read, grep, scout, and run never trigger route_inline.
+    const read_only = [_]Call{
+        .{ .name = "read", .args = "{\"path\":\"/w/src/app.zig\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"fn\",\"path\":\"/w/src\"}" },
+        .{ .name = "scout", .args = "{\"path\":\"/w/src\"}" },
+        .{ .name = "run", .args = "{\"cmd\":\"git status\"}" },
+    };
+    var g3: Guide = .init(testing.allocator);
+    defer g3.deinit();
+    try testing.expectEqualStrings("", try g3.hint(arena, ctx, &read_only, false));
+}

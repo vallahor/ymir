@@ -29,17 +29,24 @@ pub const CALLS_SHOWN: u32 = 5;
 pub const TABLE_DEPTH_MAX: u32 = 8;
 /// The most literal calls that are checked.
 pub const CALLS_MAX: u32 = 4096;
+/// The most elements joined from a literal `run{argv={...}}` array.
+pub const RUN_ARGV_MAX: usize = 256;
 
 pub const REFUSED = "Refused before the script ran (no call ran):";
 
 pub const LiteralCall = struct {
-    /// `write` for `tools.write{...}`; the helper name for a helper.
+    /// `write` for `tools.write{...}` or bare `write{...}`; `bash` for `run{...}`;
+    /// the helper name for a helper.
     name: []const u8,
-    /// `tools.NAME`: a tool; else a helper.
+    /// `tools.NAME` or a bare global alias of a native tool; else a helper.
     native: bool,
     /// The argument table as JSON.
     args: []const u8,
     line: i32,
+    /// True when invoked as a bare top-level global (`read{...}`, `run{...}`).
+    bare: bool = false,
+    /// Original callee name when it aliases another policy tool (e.g. `"run"` -> `"bash"`).
+    display_name: ?[]const u8 = null,
 };
 
 /// Every call of the parse whose single argument is a literal table.
@@ -106,11 +113,16 @@ pub fn literal_calls_from(
             try parsed.object.put(arena, "action", .{ .string = @tagName(verb) });
             args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
         }
+        if (callee.normalize_run_args) {
+            args_json = try normalize_run_args_json(arena, args_json);
+        }
         try out.append(arena, .{
             .name = callee.name,
             .native = callee.native,
             .args = args_json,
             .line = node.line,
+            .bare = callee.bare,
+            .display_name = callee.display_name,
         });
     }
     return out.items;
@@ -119,6 +131,9 @@ pub fn literal_calls_from(
 pub const Callee = struct {
     name: []const u8,
     native: bool,
+    bare: bool = false,
+    display_name: ?[]const u8 = null,
+    normalize_run_args: bool = false,
     injected_role: ?[]const u8 = null,
     /// `workflow.<verb>`: the action the helper sends in its arguments.
     injected_action: ?WorkflowVerb = null,
@@ -130,12 +145,47 @@ const TableKind = enum { tools, subagent, agent, workflow };
 const WorkflowVerb = @import("../workflow/root.zig").WorkflowAction;
 const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
-/// `tools.NAME`, `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, or a global helper
-/// `NAME`.
+/// Native catalog tools also callable as bare top-level globals (`read{...}`, `run{...}`).
+const BareTool = enum {
+    read,
+    write,
+    edit,
+    bash,
+    run,
+    grep,
+    find,
+    ls,
+    scout,
+    lsp,
+    skill,
+    ask_user,
+
+    fn policy_tool(self: BareTool) []const u8 {
+        return switch (self) {
+            .run => "bash",
+            else => @tagName(self),
+        };
+    }
+};
+
+/// `tools.NAME`, `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, a bare native tool
+/// (`read`, `run`, ...), or a global helper `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.full(id);
     switch (node.kind) {
-        .global => return .{ .name = ast.name_text(node.name), .native = false },
+        .global => {
+            const global_name = ast.name_text(node.name);
+            if (std.meta.stringToEnum(BareTool, global_name)) |bare_tool| {
+                return .{
+                    .name = bare_tool.policy_tool(),
+                    .native = true,
+                    .bare = true,
+                    .display_name = if (bare_tool == .run) "run" else null,
+                    .normalize_run_args = bare_tool == .run,
+                };
+            }
+            return .{ .name = global_name, .native = false };
+        },
         .index => {
             if (node.v == 0) return null;
             const table = ast.full(node.a);
@@ -146,7 +196,12 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
             ) orelse return null;
             const field = ast.str_text(@intCast(node.v));
             return switch (table_kind) {
-                .tools => .{ .name = field, .native = true },
+                .tools => if (std.meta.stringToEnum(BareTool, field) == .run) .{
+                    .name = "bash",
+                    .native = true,
+                    .display_name = "run",
+                    .normalize_run_args = true,
+                } else .{ .name = field, .native = true },
                 .subagent => blk: {
                     const verb = std.meta.stringToEnum(subagent_module.Verb, field) orelse
                         return null;
@@ -438,15 +493,93 @@ fn layer_denies(verdict: check_module.Verdict) bool {
     };
 }
 
-/// `tools.bash{...} (bash git push)`: the call, then its tool and its command or path.
-fn call_text(arena: std.mem.Allocator, literal: LiteralCall, tool: []const u8) Error![]const u8 {
-    const prefix = if (literal.native) "tools." else "";
-    const what = try argument_text(arena, literal.args);
-    if (what.len == 0) return arena.print("{s}{s}{{...}}", .{ prefix, literal.name });
-    return arena.print("{s}{s}{{...}} ({s} {s})", .{ prefix, literal.name, tool, what });
+/// Normalizes `run{cmd=...}` or `run{argv={...}}` into a `"command"` field so `check.zig`
+/// applies the exact same bash policy rules, hard locks, and inline-code checks.
+fn normalize_run_args_json(arena: std.mem.Allocator, args_json: []const u8) Error![]const u8 {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    if (parsed.object.get("command")) |cmd| {
+        if (cmd == .string) return args_json;
+    }
+    if (parsed.object.get("cmd")) |cmd| {
+        if (cmd == .string) {
+            try parsed.object.put(arena, "command", .{ .string = cmd.string });
+            return std.json.Stringify.valueAlloc(arena, parsed, .{});
+        }
+    }
+    if (parsed.object.get("argv")) |argv_val| {
+        if (argv_val == .array and argv_val.array.items.len > 0 and
+            argv_val.array.items.len <= RUN_ARGV_MAX)
+        {
+            const joined = try join_argv_command(arena, argv_val.array.items) orelse
+                return args_json;
+            try parsed.object.put(arena, "command", .{ .string = joined });
+            return std.json.Stringify.valueAlloc(arena, parsed, .{});
+        }
+    }
+    return args_json;
 }
 
-/// The `command` argument, else the `path` argument, else empty.
+/// Joins literal JSON string elements of `argv` into a POSIX-quoted command string for policy
+/// inspection. Returns null if any element is not a string.
+fn join_argv_command(
+    arena: std.mem.Allocator,
+    items: []const std.json.Value,
+) Error!?[]const u8 {
+    assert(items.len > 0 and items.len <= RUN_ARGV_MAX);
+    var out: std.ArrayList(u8) = .empty;
+    for (items, 0..) |item, i| {
+        if (item != .string) return null;
+        if (i > 0) try out.append(arena, ' ');
+        const word = item.string;
+        if (needs_posix_quote(word)) {
+            try out.append(arena, '\'');
+            for (word) |c| {
+                if (c == '\'') {
+                    try out.appendSlice(arena, "'\\''");
+                } else {
+                    try out.append(arena, c);
+                }
+            }
+            try out.append(arena, '\'');
+        } else {
+            try out.appendSlice(arena, word);
+        }
+    }
+    return out.items;
+}
+
+fn needs_posix_quote(word: []const u8) bool {
+    if (word.len == 0) return true;
+    for (word) |c| {
+        if (std.ascii.isAlphanumeric(c)) continue;
+        switch (c) {
+            '_', '.', '/', '-', ':', '+', '=', '@', '%' => {},
+            else => return true,
+        }
+    }
+    return false;
+}
+
+/// `tools.bash{...} (bash git push)` or `run{...} (bash git push)`: the call, then its tool and
+/// its command or path.
+fn call_text(arena: std.mem.Allocator, literal: LiteralCall, tool: []const u8) Error![]const u8 {
+    const prefix = if (literal.native and !literal.bare) "tools." else "";
+    const display = literal.display_name orelse literal.name;
+    const what = try argument_text(arena, literal.args);
+    if (what.len == 0) return arena.print("{s}{s}{{...}}", .{ prefix, display });
+    return arena.print("{s}{s}{{...}} ({s} {s})", .{ prefix, display, tool, what });
+}
+
+/// The `command` argument, else the `cmd` or `path` argument, else empty.
 fn argument_text(arena: std.mem.Allocator, args: []const u8) Error![]const u8 {
     var document = Document.parse(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -454,7 +587,7 @@ fn argument_text(arena: std.mem.Allocator, args: []const u8) Error![]const u8 {
     };
     const root: Document.Index = @fromBackingInt(0);
     if (document.tag(root) != .object) return "";
-    for ([_][]const u8{ "command", "path" }) |name| {
+    for ([_][]const u8{ "command", "cmd", "path" }) |name| {
         const value = document.find(root, name) orelse continue;
         if (document.tag(value) != .string) continue;
         const text = document.string(value);
@@ -1118,4 +1251,147 @@ test "policy_prerun: subagent.cleanup allows literal dry=true and fails closed o
         try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
         try testing.expect(std.mem.find(u8, result.text, "deny git worktree.remove") != null);
     }
+}
+
+test "policy_prerun: bare globals hit the same policy checks and hard locks as tools.*" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\read{path="/h/.ssh/k"}
+        \\grep{pattern="secret", path="/h/.ssh"}
+        \\find{path="/h/.ssh"}
+        \\ls{path="/h/.ssh"}
+        \\scout{path="/h/.ssh"}
+        \\lsp{path="/h/.ssh/a.zig"}
+        \\write{path="docs/a.md", content="x"}
+        \\edit{path="docs/b.md", oldText="a", newText="b"}
+        \\skill{load="zig-lang"}
+        \\ask_user{questions={}}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 10), calls.len);
+    for (calls) |c| {
+        try testing.expect(c.native);
+        try testing.expect(c.bare);
+    }
+
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    // 6 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
+    try testing.expectEqual(@as(usize, 8), result.refused.len);
+    try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
+    try testing.expect(std.mem.find(u8, result.text, "read{...} (read /h/.ssh/k)") != null);
+    try testing.expect(std.mem.find(u8, result.text, "docs are generated") != null);
+}
+
+test "policy_prerun: bare write and edit share locked_at_run and layer deny behavior" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\write{path=".git/approval-test", content="blocked"}
+        \\edit{path=".git/config", oldText="a", newText="b"}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+
+    // Without a policy-layer deny, hard-locked bare write/edit defer to runtime (like tools.*).
+    var open = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
+    defer open.deinit();
+    const deferred =
+        try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, .{}, "c1", null);
+    try testing.expectEqual(@as(usize, 0), deferred.refused.len);
+    try testing.expectEqualStrings("", deferred.text);
+
+    // With a policy-layer deny, bare write/edit refuse before the run.
+    var denied_pol = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write **\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer denied_pol.deinit();
+    const refused = try prerun(
+        arena.allocator(),
+        testing.io,
+        &denied_pol,
+        calls,
+        .main,
+        .{},
+        .{},
+        .{},
+        "c1",
+        null,
+    );
+    try testing.expectEqual(@as(usize, 2), refused.refused.len);
+    try testing.expectEqualStrings(
+        REFUSED ++ " its 2 refused calls: write{...} (write .git/approval-test), " ++
+            "edit{...} (edit .git/config). Blocked by the global policy rule " ++
+            "\"deny file.write **\".",
+        refused.text,
+    );
+}
+
+test "policy_prerun: bare bash and run hit inline-code refusal and bash policy rules" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\bash{command="python3 -c 'print(1)'"}
+        \\run{command="python3 -c 'print(2)'"}
+        \\run{cmd="python3 -c 'print(3)'"}
+        \\run{argv={"python3", "-c", "print(4)"}}
+        \\run{cmd="git push origin main"}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 5), calls.len);
+
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"exec git push *\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    try testing.expectEqual(@as(usize, 5), result.refused.len);
+    for (result.refused[0..4]) |item| {
+        try testing.expectEqualStrings("bash", item.call.tool);
+        try testing.expectEqual(action.Layer.inline_code, item.outcome.verdict.layer);
+    }
+    try testing.expectEqualStrings("bash", result.refused[4].call.tool);
+    try testing.expect(std.mem.find(u8, result.text, "run{...} (bash ") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny exec git push *") != null);
+}
+
+test "policy_prerun: Lua local shadowing skips bare globals" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\local read = function(t) return t end
+        \\local run = function(t) return t end
+        \\read{path="/h/.ssh/k"}
+        \\run{cmd="python3 -c 'print(1)'"}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 0), calls.len);
 }
