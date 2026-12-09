@@ -53,7 +53,7 @@ const JOBS_DEFAULT = 4;
 const JOBS_MAX = 64;
 /// The scripts that run with no other script at the same time, with the reason.
 const SERIAL = [_]struct { []const u8, []const u8 }{
-    .{ "modal_covers", "failed once next to other scripts (workers fixture timing)" },
+    .{ "modal_covers", "failed once next to other scripts (subagents fixture timing)" },
     .{ "themes_diff", "failed in gate 147f99b2 with 4 jobs (exit 1)" },
     .{ "sidebar_layout_followup", "timed out in gate 147f99b2 with 4 jobs" },
 };

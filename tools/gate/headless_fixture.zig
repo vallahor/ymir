@@ -31,7 +31,7 @@ pub const Error = error{ Failed, OutOfMemory };
 const Builder = enum {
     md_mermaid,
     sidebar_dots,
-    worker_menu,
+    subagent_menu,
     sidebar_menus,
     btw,
     btw_mode,
@@ -53,25 +53,25 @@ const Builder = enum {
     themes_diff,
     themes_matrix,
     files_tree,
-    ymir_workers,
-    worker_link,
-    worker_states,
-    worker_limits,
-    worker_role_icons,
-    workers_cleanup_resolve,
+    ymir_subagents,
+    subagent_link,
+    subagent_states,
+    subagent_limits,
+    subagent_role_icons,
+    subagents_cleanup_resolve,
     btw_tabs,
-    worker_reference_chips,
-    worker_waiting_status,
-    worker_review_nest,
-    worker_spawn_hierarchy,
+    subagent_reference_chips,
+    subagent_waiting_status,
+    subagent_review_nest,
+    subagent_spawn_hierarchy,
     tabs_order,
     tabs_scroll,
-    ymir_worker_model,
-    worker_diff_source,
-    worker_shared_diff_source,
-    worker_stats,
-    worker_plan_suite,
-    worker_workflow_activity,
+    ymir_subagent_model,
+    subagent_diff_source,
+    subagent_shared_diff_source,
+    subagent_stats,
+    subagent_plan_suite,
+    subagent_workflow_activity,
     settings_quota_migrate,
 };
 
@@ -81,13 +81,13 @@ const Uses = struct { builder: Builder, scripts: []const []const u8 };
 const USES = [_]Uses{
     .{ .builder = .md_mermaid, .scripts = &.{"md_mermaid"} },
     .{ .builder = .sidebar_dots, .scripts = &.{
-        "a11y_status",     "host_stale",         "qa2_bg_events",
-        "qa_agent_exit",   "vis2_worker_result", "vis3_new",
-        "vis3_sidebar",    "reopen_sessions",    "settings_leave",
-        "workers_cleanup",
+        "a11y_status",       "host_stale",           "qa2_bg_events",
+        "qa_agent_exit",     "vis2_subagent_result", "vis3_new",
+        "vis3_sidebar",      "reopen_sessions",      "settings_leave",
+        "subagents_cleanup",
     } },
-    .{ .builder = .worker_menu, .scripts = &.{
-        "menu_covers", "dismiss_workers", "sidebar_reason_arrow",
+    .{ .builder = .subagent_menu, .scripts = &.{
+        "menu_covers", "dismiss_subagents", "sidebar_reason_arrow",
     } },
     .{ .builder = .sidebar_menus, .scripts = &.{
         "sidebar_menus",    "a11y_keys_tips",      "a11y_keys_palette", "sidebar_hide",
@@ -100,7 +100,7 @@ const USES = [_]Uses{
     .{ .builder = .btw_mode, .scripts = &.{"btw_mode"} },
     .{ .builder = .view_keep, .scripts = &.{"draft_image_deleted"} },
     .{ .builder = .memory_release, .scripts = &.{"memory_release"} },
-    .{ .builder = .panel_keep, .scripts = &.{"panel_keep_worker"} },
+    .{ .builder = .panel_keep, .scripts = &.{"panel_keep_subagent"} },
     .{ .builder = .perf_resize, .scripts = &.{"perf_resize"} },
     .{ .builder = .rail_long, .scripts = &.{"rail_long"} },
     .{ .builder = .sidebar_fold_height, .scripts = &.{"sidebar_fold_height"} },
@@ -122,41 +122,41 @@ const USES = [_]Uses{
     .{ .builder = .files_tree, .scripts = &.{
         "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns",
     } },
-    .{ .builder = .ymir_workers, .scripts = &.{"ymir_workers"} },
-    .{ .builder = .worker_link, .scripts = &.{
-        "worker_link", "automatic_notices", "worker_newer_schema",
+    .{ .builder = .ymir_subagents, .scripts = &.{"ymir_subagents"} },
+    .{ .builder = .subagent_link, .scripts = &.{
+        "subagent_link", "automatic_notices", "subagent_newer_schema",
     } },
-    .{ .builder = .worker_states, .scripts = &.{"worker_states"} },
-    .{ .builder = .worker_limits, .scripts = &.{"worker_limits"} },
-    .{ .builder = .worker_role_icons, .scripts = &.{"worker_role_icons"} },
-    .{ .builder = .workers_cleanup_resolve, .scripts = &.{
-        "workers_cleanup_resolve", "modal_covers", "wave2_wcu",
+    .{ .builder = .subagent_states, .scripts = &.{"subagent_states"} },
+    .{ .builder = .subagent_limits, .scripts = &.{"subagent_limits"} },
+    .{ .builder = .subagent_role_icons, .scripts = &.{"subagent_role_icons"} },
+    .{ .builder = .subagents_cleanup_resolve, .scripts = &.{
+        "subagents_cleanup_resolve", "modal_covers", "wave2_wcu",
     } },
     .{ .builder = .btw_tabs, .scripts = &.{ "btw_tabs", "tab_stops", "wave2_quit" } },
-    .{ .builder = .worker_reference_chips, .scripts = &.{
-        "worker_reference_chips", "complete_reference_chip",
+    .{ .builder = .subagent_reference_chips, .scripts = &.{
+        "subagent_reference_chips", "complete_reference_chip",
     } },
-    .{ .builder = .worker_waiting_status, .scripts = &.{
-        "worker_role_metadata",  "themes_workers", "sidebar_layout_followup",
-        "worker_chrome_cleanup",
+    .{ .builder = .subagent_waiting_status, .scripts = &.{
+        "subagent_role_metadata",  "themes_subagents", "sidebar_layout_followup",
+        "subagent_chrome_cleanup",
     } },
-    .{ .builder = .worker_review_nest, .scripts = &.{"worker_review_nest"} },
-    .{ .builder = .worker_spawn_hierarchy, .scripts = &.{"worker_spawn_hierarchy"} },
+    .{ .builder = .subagent_review_nest, .scripts = &.{"subagent_review_nest"} },
+    .{ .builder = .subagent_spawn_hierarchy, .scripts = &.{"subagent_spawn_hierarchy"} },
     .{ .builder = .tabs_order, .scripts = &.{"tabs_order"} },
     .{ .builder = .tabs_scroll, .scripts = &.{ "tabs_scroll", "tabs_scroll_reverse" } },
-    .{ .builder = .ymir_worker_model, .scripts = &.{"ymir_worker_model"} },
-    .{ .builder = .worker_diff_source, .scripts = &.{
-        "worker_diff_source", "worker_diff_header",
+    .{ .builder = .ymir_subagent_model, .scripts = &.{"ymir_subagent_model"} },
+    .{ .builder = .subagent_diff_source, .scripts = &.{
+        "subagent_diff_source", "subagent_diff_header",
     } },
-    .{ .builder = .worker_shared_diff_source, .scripts = &.{"worker_shared_diff_source"} },
-    .{ .builder = .worker_stats, .scripts = &.{
-        "worker_stats", "worker_repo_counts", "human_agent_cards",
+    .{ .builder = .subagent_shared_diff_source, .scripts = &.{"subagent_shared_diff_source"} },
+    .{ .builder = .subagent_stats, .scripts = &.{
+        "subagent_stats", "subagent_repo_counts", "human_agent_cards",
     } },
-    .{ .builder = .worker_plan_suite, .scripts = &.{
-        "worker_plan_task_page", "worker_own_plan_button", "worker_detail",
-        "worker_missing_cards",
+    .{ .builder = .subagent_plan_suite, .scripts = &.{
+        "subagent_plan_task_page", "subagent_own_plan_button", "subagent_detail",
+        "subagent_missing_cards",
     } },
-    .{ .builder = .worker_workflow_activity, .scripts = &.{"worker_workflow_activity"} },
+    .{ .builder = .subagent_workflow_activity, .scripts = &.{"subagent_workflow_activity"} },
     .{ .builder = .settings_quota_migrate, .scripts = &.{"settings_quota_migrate"} },
 };
 
@@ -178,7 +178,7 @@ pub fn names(arena: Allocator) error{OutOfMemory}![]const []const u8 {
     return out.items;
 }
 
-/// The `created` times of the worker sessions in the fixtures.
+/// The `created` times of the subagent sessions in the fixtures.
 const AT_NOV_02 = "2026-11-02T10:00:00.000Z";
 const AT_NOV_04 = "2026-11-04T10:00:00.000Z";
 
@@ -211,8 +211,8 @@ const HostUsage = struct {
     cost: f64 = 0,
 };
 
-/// Wire `WorkerPlanSummary` (`server/src/wire/protocol.zig:517`).
-const HostWorkerPlanSummary = struct {
+/// Wire `SubagentPlanSummary` (`server/src/wire/protocol.zig:517`).
+const HostSubagentPlanSummary = struct {
     id: i64,
     title: []const u8 = "",
     state: []const u8 = "",
@@ -222,8 +222,8 @@ const HostWorkerPlanSummary = struct {
     steps_done: i64 = 0,
 };
 
-/// Wire `WorkerInfo` (`server/src/wire/protocol.zig:531`).
-const HostWorker = struct {
+/// Wire `SubagentInfo` (`server/src/wire/protocol.zig:531`).
+const HostSubagent = struct {
     session: []const u8,
     state: []const u8,
     plan: ?i64 = null,
@@ -254,17 +254,17 @@ const HostWorker = struct {
     base: []const u8 = "",
     result: []const u8 = "",
     @"error": []const u8 = "",
-    plan_summary: ?HostWorkerPlanSummary = null,
-    running_tool: ?HostWorkerRunningTool = null,
-    workflow: ?HostWorkerWorkflow = null,
+    plan_summary: ?HostSubagentPlanSummary = null,
+    running_tool: ?HostSubagentRunningTool = null,
+    workflow: ?HostSubagentWorkflow = null,
 };
 
-const HostWorkerRunningTool = struct {
+const HostSubagentRunningTool = struct {
     call: []const u8,
     since_ms: i64,
 };
 
-const HostWorkerWorkflow = struct {
+const HostSubagentWorkflow = struct {
     name: []const u8 = "",
     step: u32 = 0,
     verb: []const u8 = "",
@@ -272,16 +272,16 @@ const HostWorkerWorkflow = struct {
     reason: []const u8 = "",
 };
 
-const HostSessionWorkers = struct {
+const HostSessionSubagents = struct {
     session: []const u8,
-    workers: std.ArrayList(HostWorker) = .empty,
+    subagents: std.ArrayList(HostSubagent) = .empty,
 };
 
 const HostPlanStep = struct {
     step: i64,
     title: []const u8,
     state: []const u8 = "todo",
-    worker: ?[]const u8 = null,
+    subagent: ?[]const u8 = null,
 };
 
 const HostPlan = struct {
@@ -291,7 +291,7 @@ const HostPlan = struct {
     steps: []const HostPlanStep = &.{},
 };
 
-const HostWorkerSession = struct {
+const HostSubagentSession = struct {
     session: []const u8,
     title: []const u8 = "",
     display_title: []const u8 = "",
@@ -300,8 +300,8 @@ const HostWorkerSession = struct {
     missing: bool = false,
 };
 
-const HostWorkerDiff = struct {
-    worker: []const u8,
+const HostSubagentDiff = struct {
+    subagent: []const u8,
     diff: []const u8 = "",
     worktree: ?[]const u8 = null,
     base: ?[]const u8 = null,
@@ -330,10 +330,10 @@ pub const Fixture = struct {
     home: []const u8 = "",
     tmp: []const u8 = "",
     sessions: std.ArrayList(Session) = .empty,
-    workers_list: std.ArrayList(HostSessionWorkers) = .empty,
+    subagents_list: std.ArrayList(HostSessionSubagents) = .empty,
     plans: std.ArrayList(HostPlan) = .empty,
-    worker_sessions: std.ArrayList(HostWorkerSession) = .empty,
-    worker_diffs: std.ArrayList(HostWorkerDiff) = .empty,
+    subagent_sessions: std.ArrayList(HostSubagentSession) = .empty,
+    subagent_diffs: std.ArrayList(HostSubagentDiff) = .empty,
     cleanup_plan: std.ArrayList(HostCleanupItem) = .empty,
     args: std.ArrayList([]const u8) = .empty,
     message: []const u8 = "",
@@ -641,16 +641,16 @@ pub const Fixture = struct {
         return s;
     }
 
-    fn add_worker(fx: *Fixture, root_session: []const u8, worker: HostWorker) Error!void {
-        for (fx.workers_list.items) |*entry| {
+    fn add_subagent(fx: *Fixture, root_session: []const u8, subagent: HostSubagent) Error!void {
+        for (fx.subagents_list.items) |*entry| {
             if (std.mem.eql(u8, entry.session, root_session)) {
-                try entry.workers.append(fx.arena, worker);
+                try entry.subagents.append(fx.arena, subagent);
                 return;
             }
         }
-        var entry: HostSessionWorkers = .{ .session = root_session };
-        try entry.workers.append(fx.arena, worker);
-        try fx.workers_list.append(fx.arena, entry);
+        var entry: HostSessionSubagents = .{ .session = root_session };
+        try entry.subagents.append(fx.arena, subagent);
+        try fx.subagents_list.append(fx.arena, entry);
     }
 
     const HostRecordedPatch = struct {
@@ -659,7 +659,7 @@ pub const Fixture = struct {
         patch: []const u8,
     };
 
-    fn add_worker_session(
+    fn add_subagent_session(
         fx: *Fixture,
         id: []const u8,
         title: []const u8,
@@ -668,7 +668,7 @@ pub const Fixture = struct {
         created: []const u8,
         words: []const []const u8,
     ) Error!void {
-        try fx.add_worker_session_with_patches(
+        try fx.add_subagent_session_with_patches(
             id,
             title,
             display_title,
@@ -679,7 +679,7 @@ pub const Fixture = struct {
         );
     }
 
-    fn add_worker_session_with_patches(
+    fn add_subagent_session_with_patches(
         fx: *Fixture,
         id: []const u8,
         title: []const u8,
@@ -701,7 +701,7 @@ pub const Fixture = struct {
             try data.appendSlice(fx.arena, "}}");
             try fx.item(&s, "tool_call", "completed", data.items);
         }
-        try fx.worker_sessions.append(fx.arena, .{
+        try fx.subagent_sessions.append(fx.arena, .{
             .session = id,
             .title = title,
             .display_title = display_title,
@@ -710,14 +710,14 @@ pub const Fixture = struct {
         });
     }
 
-    fn add_worker_display(
+    fn add_subagent_display(
         fx: *Fixture,
         id: []const u8,
         title: []const u8,
         display_title: []const u8,
         display_description: []const u8,
     ) Error!void {
-        try fx.worker_sessions.append(fx.arena, .{
+        try fx.subagent_sessions.append(fx.arena, .{
             .session = id,
             .title = title,
             .display_title = display_title,
@@ -732,8 +732,8 @@ pub const Fixture = struct {
         try fx.plans.append(fx.arena, copy);
     }
 
-    fn add_worker_diff(fx: *Fixture, diff: HostWorkerDiff) Error!void {
-        try fx.worker_diffs.append(fx.arena, diff);
+    fn add_subagent_diff(fx: *Fixture, diff: HostSubagentDiff) Error!void {
+        try fx.subagent_diffs.append(fx.arena, diff);
     }
 
     fn add_cleanup_item(fx: *Fixture, item_spec: HostCleanupItem) Error!void {
@@ -741,23 +741,23 @@ pub const Fixture = struct {
     }
 
     fn write_host_json(fx: *Fixture) Error!void {
-        if (fx.workers_list.items.len == 0 and fx.plans.items.len == 0 and
-            fx.worker_sessions.items.len == 0 and fx.worker_diffs.items.len == 0 and
+        if (fx.subagents_list.items.len == 0 and fx.plans.items.len == 0 and
+            fx.subagent_sessions.items.len == 0 and fx.subagent_diffs.items.len == 0 and
             fx.cleanup_plan.items.len == 0) return;
         const a = fx.arena;
         var out: std.ArrayList(u8) = .empty;
         try out.append(a, '{');
         var first_top = true;
 
-        if (fx.workers_list.items.len > 0) {
+        if (fx.subagents_list.items.len > 0) {
             first_top = false;
-            try out.appendSlice(a, "\"workers_list\":[");
-            for (fx.workers_list.items, 0..) |sw, i| {
+            try out.appendSlice(a, "\"subagents_list\":[");
+            for (fx.subagents_list.items, 0..) |sw, i| {
                 if (i > 0) try out.append(a, ',');
                 try out.appendSlice(a, "{\"session\":");
                 try write_string(a, &out, sw.session);
-                try out.appendSlice(a, ",\"workers\":[");
-                for (sw.workers.items, 0..) |w, j| {
+                try out.appendSlice(a, ",\"subagents\":[");
+                for (sw.subagents.items, 0..) |w, j| {
                     if (j > 0) try out.append(a, ',');
                     try out.print(
                         a,
@@ -785,11 +785,11 @@ pub const Fixture = struct {
             try out.appendSlice(a, "]}");
         }
 
-        if (fx.worker_sessions.items.len > 0) {
+        if (fx.subagent_sessions.items.len > 0) {
             if (!first_top) try out.append(a, ',');
             first_top = false;
-            try out.appendSlice(a, "\"worker_sessions\":[");
-            for (fx.worker_sessions.items, 0..) |ws, i| {
+            try out.appendSlice(a, "\"subagent_sessions\":[");
+            for (fx.subagent_sessions.items, 0..) |ws, i| {
                 if (i > 0) try out.append(a, ',');
                 try out.appendSlice(a, "{\"session\":");
                 try write_string(a, &out, ws.session);
@@ -826,14 +826,14 @@ pub const Fixture = struct {
             try out.append(a, ']');
         }
 
-        if (fx.worker_diffs.items.len > 0) {
+        if (fx.subagent_diffs.items.len > 0) {
             if (!first_top) try out.append(a, ',');
             first_top = false;
-            try out.appendSlice(a, "\"worker_diffs\":[");
-            for (fx.worker_diffs.items, 0..) |wd, i| {
+            try out.appendSlice(a, "\"subagent_diffs\":[");
+            for (fx.subagent_diffs.items, 0..) |wd, i| {
                 if (i > 0) try out.append(a, ',');
-                try out.appendSlice(a, "{\"worker\":");
-                try write_string(a, &out, wd.worker);
+                try out.appendSlice(a, "{\"subagent\":");
+                try write_string(a, &out, wd.subagent);
                 try out.appendSlice(a, ",\"result\":{\"diff\":");
                 try write_string(a, &out, wd.diff);
                 if (wd.worktree) |wt| {
@@ -1071,7 +1071,7 @@ const builders = struct {
     }
 
     /// Keep the owner in the second sidebar row, where the menu scripts right-click it.
-    fn worker_menu(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_menu(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("aaa", "2026-01-01T10:00:00.000Z", &.{ "user", "alpha one" });
         try fx.session("aab", "2026-01-02T10:00:00.000Z", &.{ "user", "alpha two" });
         try fx.event(
@@ -1467,57 +1467,57 @@ const builders = struct {
         try fx.write("changes.patch", diff);
     }
 
-    fn ymir_workers(fx: *Fixture, _: []const u8) Error!void {
+    fn ymir_subagents(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("main", "2026-11-02T09:00:00.000Z", &.{});
         try fx.set_args(&.{ "--session", "main" });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_1",
             .state = "running",
             .agent = "researcher",
-            .role = "worker",
+            .role = "subagent",
             .parent_id = "sup:main",
             .depth = 0,
             .task = "Private execution instructions for yw_1",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_3",
             .state = "running",
-            .agent = "worker",
-            .role = "worker",
+            .agent = "subagent",
+            .role = "subagent",
             .parent_id = "yw_1",
             .depth = 1,
             .task = "Private execution instructions for yw_3",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_4",
             .state = "queued",
             .agent = "researcher",
-            .role = "worker",
+            .role = "subagent",
             .parent_id = "sup:main",
             .depth = 0,
             .task = "Private queued instructions",
         });
-        try fx.add_worker_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
+        try fx.add_subagent_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
             "user",  "Survey the harness of agent",
             "agent", "Found 22 features so far",
         });
-        try fx.add_worker_display("yw_3", "", "Child of the survey", "");
-        try fx.add_worker_display("yw_4", "", "Waiting in line", "");
+        try fx.add_subagent_display("yw_3", "", "Child of the survey", "");
+        try fx.add_subagent_display("yw_4", "", "Waiting in line", "");
     }
 
-    fn worker_link(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_link(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("main", "2026-11-02T09:00:00.000Z", &.{ "title", "Main work" });
         try fx.set_args(&.{ "--session", "main" });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_0123456789abcdef",
             .state = "running",
             .name = "lexer",
-            .agent = "worker",
-            .role = "worker",
+            .agent = "subagent",
+            .role = "subagent",
             .parent_id = "sup:main",
             .task = "Private execution instructions for yw_0123456789abcdef",
         });
-        try fx.add_worker_session(
+        try fx.add_subagent_session(
             "yw_0123456789abcdef",
             "lexer",
             "Write the lexer",
@@ -1530,107 +1530,107 @@ const builders = struct {
         );
     }
 
-    fn worker_states(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_states(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("main", "2026-11-02T09:00:00.000Z", &.{ "user", "Split the work" });
         try fx.set_args(&.{ "--session", "main" });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_7",
             .state = "done",
             .plan = 7,
             .step = 1,
-            .agent = "worker",
+            .agent = "subagent",
             .phase = "done",
             .reason = "no_report",
             .parent_id = "sup:main",
             .result = "Wrote the parser",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_8",
             .state = "failed",
-            .agent = "worker",
+            .agent = "subagent",
             .phase = "failed",
             .reason = "provider",
             .parent_id = "sup:main",
             .@"error" = "credential validation failed",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_9",
             .state = "done",
-            .agent = "worker",
+            .agent = "subagent",
             .phase = "done",
             .parent_id = "sup:main",
             .result = "Answered the question",
         });
-        try fx.add_worker_display("yw_7", "", "Step without report", "");
-        try fx.add_worker_display("yw_8", "", "Provider refused", "");
-        try fx.add_worker_display("yw_9", "", "Plain answer", "");
+        try fx.add_subagent_display("yw_7", "", "Step without report", "");
+        try fx.add_subagent_display("yw_8", "", "Provider refused", "");
+        try fx.add_subagent_display("yw_9", "", "Plain answer", "");
     }
 
-    fn worker_limits(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_limits(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("main", "2026-11-02T09:00:00.000Z", &.{});
         try fx.set_args(&.{ "--session", "main" });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_s",
             .state = "queued",
-            .agent = "worker",
+            .agent = "subagent",
             .held_by = "session",
-            .held_reason = "at most 2 workers of this session run at once",
+            .held_reason = "at most 2 subagents of this session run at once",
             .parent_id = "sup:main",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_g",
             .state = "queued",
-            .agent = "worker",
+            .agent = "subagent",
             .held_by = "global",
-            .held_reason = "at most 3 workers run at once",
+            .held_reason = "at most 3 subagents run at once",
             .parent_id = "sup:main",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_o",
             .state = "queued",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:main",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_p",
             .state = "queued",
-            .agent = "worker",
+            .agent = "subagent",
             .held_by = "session",
-            .held_reason = "at most 2 workers of this session run at once, and the 4 extra " ++
+            .held_reason = "at most 2 subagents of this session run at once, and the 4 extra " ++
                 "slots for priority work are taken too",
             .parent_id = "sup:main",
         });
-        try fx.add_worker_display("yw_s", "", "Held by the session", "");
-        try fx.add_worker_display("yw_g", "", "Held by everyone", "");
-        try fx.add_worker_display("yw_o", "", "Held long ago", "");
-        try fx.add_worker_display("yw_p", "", "Held with priority", "");
+        try fx.add_subagent_display("yw_s", "", "Held by the session", "");
+        try fx.add_subagent_display("yw_g", "", "Held by everyone", "");
+        try fx.add_subagent_display("yw_o", "", "Held long ago", "");
+        try fx.add_subagent_display("yw_p", "", "Held with priority", "");
     }
 
-    fn worker_role_icons(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_role_icons(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("icons", "2026-11-04T09:00:00.000Z", &.{ "user", "Compare role icons" });
         try fx.set_args(&.{ "--session", "icons" });
-        try fx.add_worker("icons", .{
-            .session = "icon-supervisor",
+        try fx.add_subagent("icons", .{
+            .session = "icon-orchestrator",
             .state = "running",
-            .agent = "supervisor",
-            .role = "supervisor",
+            .agent = "orchestrator",
+            .role = "orchestrator",
             .parent_id = "sup:icons",
         });
-        try fx.add_worker("icons", .{
-            .session = "icon-worker",
+        try fx.add_subagent("icons", .{
+            .session = "icon-subagent",
             .state = "running",
-            .agent = "worker",
-            .role = "worker",
+            .agent = "subagent",
+            .role = "subagent",
             .parent_id = "sup:icons",
         });
-        try fx.add_worker("icons", .{
+        try fx.add_subagent("icons", .{
             .session = "icon-reviewer",
             .state = "running",
             .agent = "reviewer",
             .role = "reviewer",
             .parent_id = "sup:icons",
         });
-        try fx.add_worker("icons", .{
+        try fx.add_subagent("icons", .{
             .session = "icon-oracle",
             .state = "running",
             .agent = "oracle",
@@ -1638,19 +1638,19 @@ const builders = struct {
             .parent_id = "sup:icons",
         });
         const roles = [_][2][]const u8{
-            .{ "icon-supervisor", "Role supervisor" },
-            .{ "icon-worker", "Role worker" },
+            .{ "icon-orchestrator", "Role orchestrator" },
+            .{ "icon-subagent", "Role subagent" },
             .{ "icon-reviewer", "Role reviewer" },
             .{ "icon-oracle", "Role oracle" },
         };
         for (roles) |role| {
-            try fx.add_worker_session(role[0], "", role[1], "", AT_NOV_04, &.{
+            try fx.add_subagent_session(role[0], "", role[1], "", AT_NOV_04, &.{
                 "user", "Compare role icons",
             });
         }
     }
 
-    fn workers_cleanup_resolve(fx: *Fixture, script: []const u8) Error!void {
+    fn subagents_cleanup_resolve(fx: *Fixture, script: []const u8) Error!void {
         const launch = try fx.join(&.{ fx.base, "launch" });
         const wt3 = try fx.join(&.{ fx.base, "launch-yr3" });
         try fx.session("lll", "2026-01-01T10:00:00.000Z", &.{ "user", "split the cleanup" });
@@ -1662,10 +1662,10 @@ const builders = struct {
             ),
         );
         const modal = std.mem.eql(u8, script, "modal_covers");
-        try fx.add_worker("lll", .{
+        try fx.add_subagent("lll", .{
             .session = "yr_3",
             .state = "done",
-            .agent = "worker",
+            .agent = "subagent",
             .phase = "cleanup_waiting",
             .needs_you = true,
             .held_by = "user",
@@ -1674,10 +1674,10 @@ const builders = struct {
             .worktree = wt3,
             .base = "main",
         });
-        try fx.add_worker("lll", .{
+        try fx.add_subagent("lll", .{
             .session = "yr_2",
             .state = "done",
-            .agent = "worker",
+            .agent = "subagent",
             .phase = "cleanup_waiting",
             .needs_you = true,
             .held_by = "user",
@@ -1685,10 +1685,10 @@ const builders = struct {
             .parent_id = "sup:lll",
             .base = "main",
         });
-        try fx.add_worker("lll", .{
+        try fx.add_subagent("lll", .{
             .session = "yr_1",
             .state = "done",
-            .agent = "worker",
+            .agent = "subagent",
             .phase = "cleanup_waiting",
             .needs_you = true,
             .held_by = "user",
@@ -1698,9 +1698,9 @@ const builders = struct {
             .base = "main",
         });
         if (!modal) {
-            try fx.add_worker_display("yr_1", "", "worker: Tune the parser", "");
-            try fx.add_worker_display("yr_2", "", "worker: Fuzz the lexer", "");
-            try fx.add_worker_display("yr_3", "", "worker: Drop the cache", "");
+            try fx.add_subagent_display("yr_1", "", "subagent: Tune the parser", "");
+            try fx.add_subagent_display("yr_2", "", "subagent: Fuzz the lexer", "");
+            try fx.add_subagent_display("yr_3", "", "subagent: Drop the cache", "");
         }
         try fx.add_cleanup_item(.{ .run_id = "yr_1", .path = "/nowhere/yr-1", .branch = "b1" });
         try fx.add_cleanup_item(.{ .run_id = "yr_2", .path = "/nowhere/yr-2", .branch = "" });
@@ -1709,63 +1709,63 @@ const builders = struct {
 
     fn btw_tabs(fx: *Fixture, _: []const u8) Error!void {
         try builders.btw(fx, "btw");
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_1",
             .state = "running",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:main",
             .task = "Private execution instructions for yw_1",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_2",
             .state = "running",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:main",
             .task = "Private execution instructions for yw_2",
         });
-        try fx.add_worker_display("yw_1", "", "Alpha task", "");
-        try fx.add_worker_display("yw_2", "", "Beta task", "");
+        try fx.add_subagent_display("yw_1", "", "Alpha task", "");
+        try fx.add_subagent_display("yw_2", "", "Beta task", "");
     }
 
-    fn worker_reference_chips(fx: *Fixture, _: []const u8) Error!void {
-        try builders.worker_link(fx, "worker_link");
-        try fx.add_worker("main", .{
+    fn subagent_reference_chips(fx: *Fixture, _: []const u8) Error!void {
+        try builders.subagent_link(fx, "subagent_link");
+        try fx.add_subagent("main", .{
             .session = "yw_da91e6f9c88e15b4",
             .state = "running",
             .name = "typed-runtime-implementation",
-            .agent = "worker",
-            .role = "supervisor",
+            .agent = "subagent",
+            .role = "orchestrator",
             .parent_id = "sup:main",
             .task = "Private execution instructions for yw_da91e6f9c88e15b4",
         });
-        try fx.add_worker_session(
+        try fx.add_subagent_session(
             "yw_da91e6f9c88e15b4",
             "typed-runtime-implementation",
-            "Worker reference target",
+            "Subagent reference target",
             "",
             "2026-11-02T10:00:00.000Z",
             &.{
-                "user",  "Worker reference target",
-                "agent", "Stable worker click reached the intended transcript",
+                "user",  "Subagent reference target",
+                "agent", "Stable subagent click reached the intended transcript",
             },
         );
     }
 
-    fn worker_waiting_status(fx: *Fixture, script: []const u8) Error!void {
+    fn subagent_waiting_status(fx: *Fixture, script: []const u8) Error!void {
         try fx.session("waiting_root", "2026-11-06T09:00:00.000Z", &.{
-            "user", "Check worker status presentation",
+            "user", "Check subagent status presentation",
         });
         try fx.set_args(&.{ "--session", "waiting_root" });
-        const is_role = std.mem.eql(u8, script, "worker_role_metadata") or
-            std.mem.eql(u8, script, "themes_workers");
+        const is_role = std.mem.eql(u8, script, "subagent_role_metadata") or
+            std.mem.eql(u8, script, "themes_subagents");
         const is_followup = std.mem.eql(u8, script, "sidebar_layout_followup") or
-            std.mem.eql(u8, script, "worker_chrome_cleanup");
-        try fx.add_worker("waiting_root", .{
+            std.mem.eql(u8, script, "subagent_chrome_cleanup");
+        try fx.add_subagent("waiting_root", .{
             .session = "waiting",
             .state = "done",
             .name = if (is_followup) "card-diff-finite" else "",
-            .agent = "worker",
-            .role = if (is_role) "supervisor" else "worker",
+            .agent = "subagent",
+            .role = if (is_role) "orchestrator" else "subagent",
             .phase = "cleanup_waiting",
             .plan = 1,
             .step = if (is_followup) 3 else null,
@@ -1776,19 +1776,19 @@ const builders = struct {
             .parent_id = "sup:waiting_root",
             .result = if (is_followup) "awaiting cleanup" else "",
         });
-        try fx.add_worker("waiting_root", .{
+        try fx.add_subagent("waiting_root", .{
             .session = "running",
             .state = "sleeping",
-            .agent = "worker",
-            .role = "worker",
+            .agent = "subagent",
+            .role = "subagent",
             .parent_id = "sup:waiting_root",
         });
         if (is_followup) {
-            try fx.add_worker("waiting_root", .{
+            try fx.add_subagent("waiting_root", .{
                 .session = "failed",
                 .state = "done",
-                .agent = "worker",
-                .role = "worker",
+                .agent = "subagent",
+                .role = "subagent",
                 .phase = "cleanup_waiting",
                 .plan = 1,
                 .diff_add = 12,
@@ -1797,12 +1797,12 @@ const builders = struct {
                 .diff_ready = true,
                 .parent_id = "sup:waiting_root",
             });
-            try fx.add_worker("waiting_root", .{
+            try fx.add_subagent("waiting_root", .{
                 .session = "legacy-own",
                 .state = "done",
                 .name = "automatic-lesson-retrieval",
-                .agent = "worker",
-                .role = "worker",
+                .agent = "subagent",
+                .role = "subagent",
                 .phase = "cleanup_waiting",
                 .plan = 1,
                 .diff_add = 12,
@@ -1811,23 +1811,33 @@ const builders = struct {
                 .diff_ready = true,
                 .parent_id = "sup:waiting_root",
             });
-            try fx.add_worker_display("waiting", "card-diff-finite", "worker: Waiting fixture", "");
-            try fx.add_worker_display("running", "", "worker: Running fixture", "");
-            try fx.add_worker_display("failed", "", "Preserve saved entries", "Keep entries safe.");
-            try fx.add_worker_display("legacy-own", "automatic-lesson-retrieval", "worker: " ++
+            try fx.add_subagent_display(
+                "waiting",
+                "card-diff-finite",
+                "subagent: Waiting fixture",
+                "",
+            );
+            try fx.add_subagent_display("running", "", "subagent: Running fixture", "");
+            try fx.add_subagent_display(
+                "failed",
+                "",
+                "Preserve saved entries",
+                "Keep entries safe.",
+            );
+            try fx.add_subagent_display("legacy-own", "automatic-lesson-retrieval", "subagent: " ++
                 "Waiting fixture", "");
         } else {
-            try fx.add_worker("waiting_root", .{
+            try fx.add_subagent("waiting_root", .{
                 .session = "failed",
                 .state = "failed",
-                .agent = "worker",
-                .role = "worker",
+                .agent = "subagent",
+                .role = "subagent",
                 .parent_id = "sup:waiting_root",
                 .@"error" = "Failed fixture",
             });
-            try fx.add_worker_display("waiting", "", "worker: Waiting fixture", "");
-            try fx.add_worker_display("running", "", "worker: Running fixture", "");
-            try fx.add_worker_display("failed", "", "worker: Failed fixture", "");
+            try fx.add_subagent_display("waiting", "", "subagent: Waiting fixture", "");
+            try fx.add_subagent_display("running", "", "subagent: Running fixture", "");
+            try fx.add_subagent_display("failed", "", "subagent: Failed fixture", "");
         }
         try fx.add_plan(.{
             .id = 1,
@@ -1841,83 +1851,83 @@ const builders = struct {
         });
     }
 
-    fn worker_review_nest(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_review_nest(fx: *Fixture, _: []const u8) Error!void {
         try builders.sidebar_dots(fx, "sidebar_dots");
         // Top-level rows newest-first (other, then doorbell), reviews oldest-first under doorbell.
         // The host resolves "doorbell-rereview" to target "yw_d".
-        try fx.add_worker("aaa", .{
+        try fx.add_subagent("aaa", .{
             .session = "yw_o",
             .state = "running",
             .name = "other",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:aaa",
             .started_ms = 2000,
         });
-        try fx.add_worker("aaa", .{
+        try fx.add_subagent("aaa", .{
             .session = "yw_d",
             .state = "running",
             .name = "doorbell",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:aaa",
             .started_ms = 1000,
         });
-        try fx.add_worker("aaa", .{
+        try fx.add_subagent("aaa", .{
             .session = "yw_r",
             .state = "running",
             .name = "doorbell-review",
             .of = "yw_d",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:aaa",
             .started_ms = 3000,
         });
-        try fx.add_worker("aaa", .{
+        try fx.add_subagent("aaa", .{
             .session = "yw_rr",
             .state = "running",
             .name = "doorbell-rereview",
             .of = "yw_d",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "sup:aaa",
             .started_ms = 4000,
         });
-        try fx.add_worker_display("yw_d", "doorbell", "Build the doorbell", "");
-        try fx.add_worker_display("yw_o", "other", "Another job", "");
-        try fx.add_worker_display("yw_r", "doorbell-review", "Review the doorbell", "");
-        try fx.add_worker_display("yw_rr", "doorbell-rereview", "Look again at the doorbell", "");
+        try fx.add_subagent_display("yw_d", "doorbell", "Build the doorbell", "");
+        try fx.add_subagent_display("yw_o", "other", "Another job", "");
+        try fx.add_subagent_display("yw_r", "doorbell-review", "Review the doorbell", "");
+        try fx.add_subagent_display("yw_rr", "doorbell-rereview", "Look again at the doorbell", "");
     }
 
-    fn worker_spawn_hierarchy(fx: *Fixture, _: []const u8) Error!void {
-        try builders.worker_review_nest(fx, "worker_review_nest");
-        try fx.add_worker("aaa", .{
+    fn subagent_spawn_hierarchy(fx: *Fixture, _: []const u8) Error!void {
+        try builders.subagent_review_nest(fx, "subagent_review_nest");
+        try fx.add_subagent("aaa", .{
             .session = "yw_child",
             .state = "running",
             .name = "child",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "yw_d",
             .depth = 1,
             .started_ms = 5000,
         });
-        try fx.add_worker("aaa", .{
+        try fx.add_subagent("aaa", .{
             .session = "yw_grand",
             .state = "running",
             .name = "leaf",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "yw_child",
             .depth = 2,
             .started_ms = 6000,
         });
-        try fx.add_worker("aaa", .{
+        try fx.add_subagent("aaa", .{
             .session = "yw_child_review",
             .state = "running",
             .name = "check",
             .of = "yw_child",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "yw_d",
             .depth = 2,
             .started_ms = 7000,
         });
-        try fx.add_worker_display("yw_child", "child", "Child job", "");
-        try fx.add_worker_display("yw_grand", "leaf", "Leaf job", "");
-        try fx.add_worker_display("yw_child_review", "check", "Check job", "");
+        try fx.add_subagent_display("yw_child", "child", "Child job", "");
+        try fx.add_subagent_display("yw_grand", "leaf", "Leaf job", "");
+        try fx.add_subagent_display("yw_child_review", "check", "Check job", "");
     }
 
     fn tabs_order(fx: *Fixture, _: []const u8) Error!void {
@@ -1930,7 +1940,7 @@ const builders = struct {
             .{ "ui_delta", "Delta task that runs long" },
         };
         for (specs, 1..) |spec, pos| {
-            try fx.add_worker("icons", .{
+            try fx.add_subagent("icons", .{
                 .session = spec[0],
                 .state = "running",
                 .name = spec[0],
@@ -1939,7 +1949,7 @@ const builders = struct {
                 .parent_id = "sup:icons",
                 .started_ms = @intCast(pos),
             });
-            try fx.add_worker_display(spec[0], spec[0], spec[1], "");
+            try fx.add_subagent_display(spec[0], spec[0], spec[1], "");
         }
     }
 
@@ -1949,7 +1959,7 @@ const builders = struct {
         for (1..8) |n| {
             const id = try fx.arena.print("del_{d}", .{n});
             const title = try fx.arena.print("Task number {d} for the strip", .{n});
-            try fx.add_worker("icons", .{
+            try fx.add_subagent("icons", .{
                 .session = id,
                 .state = "running",
                 .name = id,
@@ -1958,52 +1968,52 @@ const builders = struct {
                 .parent_id = "sup:icons",
                 .started_ms = @intCast(n),
             });
-            try fx.add_worker_display(id, id, title, "");
+            try fx.add_subagent_display(id, id, title, "");
         }
     }
 
-    fn ymir_worker_model(fx: *Fixture, _: []const u8) Error!void {
+    fn ymir_subagent_model(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("main", "2026-11-02T09:00:00.000Z", &.{});
         try fx.set_args(&.{ "--session", "main" });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_1",
             .state = "sleeping",
-            .agent = "worker",
+            .agent = "subagent",
             .model = "openai/gpt-5:xhigh",
             .paused = true,
             .parent_id = "sup:main",
         });
-        try fx.add_worker_display("yw_1", "", "Tune the model", "");
+        try fx.add_subagent_display("yw_1", "", "Tune the model", "");
     }
 
-    fn worker_diff_source(fx: *Fixture, script: []const u8) Error!void {
-        try builders.ymir_workers(fx, "ymir_workers");
-        const wt = if (std.mem.eql(u8, script, "worker_diff_header"))
+    fn subagent_diff_source(fx: *Fixture, script: []const u8) Error!void {
+        try builders.ymir_subagents(fx, "ymir_subagents");
+        const wt = if (std.mem.eql(u8, script, "subagent_diff_header"))
             "/Users/someuser/projects/odin/ymir-wt/yw_911f8c8d9163ce77"
         else
             try fx.join(&.{ fx.base, "tree" });
         const patch =
-            "diff --git a/worker-only.txt b/worker-only.txt\n" ++
-            "--- a/worker-only.txt\n" ++
-            "+++ b/worker-only.txt\n" ++
+            "diff --git a/subagent-only.txt b/subagent-only.txt\n" ++
+            "--- a/subagent-only.txt\n" ++
+            "+++ b/subagent-only.txt\n" ++
             "@@ -1 +1,2 @@\n" ++
             " base\n" ++
-            "+worker edit\n";
-        try fx.add_worker_diff(.{
-            .worker = "yw_1",
+            "+subagent edit\n";
+        try fx.add_subagent_diff(.{
+            .subagent = "yw_1",
             .diff = patch,
             .worktree = wt,
             .base = "main",
         });
     }
 
-    fn worker_shared_diff_source(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_shared_diff_source(fx: *Fixture, _: []const u8) Error!void {
         const wt = try fx.join(&.{ fx.base, "tree" });
         try fx.session("main", "2026-01-01T10:00:00.000Z", &.{
             "user",  "Shared fixture Main",
             "agent", "Shared fixture ready",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_1",
             .state = "running",
             .agent = "researcher",
@@ -2011,48 +2021,48 @@ const builders = struct {
             .worktree = wt,
             .base = "main",
         });
-        try fx.add_worker("main", .{
+        try fx.add_subagent("main", .{
             .session = "yw_3",
             .state = "running",
-            .agent = "worker",
+            .agent = "subagent",
             .parent_id = "yw_1",
             .depth = 1,
             .worktree = wt,
             .base = "main",
         });
-        try fx.add_worker_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
+        try fx.add_subagent_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
             "user",  "Survey the harness of agent",
             "agent", "Found 22 features so far",
         });
-        try fx.add_worker_session("yw_3", "", "Child of the survey", "", AT_NOV_02, &.{
+        try fx.add_subagent_session("yw_3", "", "Child of the survey", "", AT_NOV_02, &.{
             "user",  "Survey the harness of agent",
             "agent", "Found 22 features so far",
         });
         const patch =
-            "diff --git a/worker-only.txt b/worker-only.txt\n" ++
-            "--- a/worker-only.txt\n" ++
-            "+++ b/worker-only.txt\n" ++
+            "diff --git a/subagent-only.txt b/subagent-only.txt\n" ++
+            "--- a/subagent-only.txt\n" ++
+            "+++ b/subagent-only.txt\n" ++
             "@@ -1 +1,2 @@\n" ++
             " base\n" ++
-            "+worker edit\n";
-        try fx.add_worker_diff(
-            .{ .worker = "yw_1", .diff = patch, .worktree = wt, .base = "main" },
+            "+subagent edit\n";
+        try fx.add_subagent_diff(
+            .{ .subagent = "yw_1", .diff = patch, .worktree = wt, .base = "main" },
         );
-        try fx.add_worker_diff(
-            .{ .worker = "yw_3", .diff = patch, .worktree = wt, .base = "main", .shared = true },
+        try fx.add_subagent_diff(
+            .{ .subagent = "yw_3", .diff = patch, .worktree = wt, .base = "main", .shared = true },
         );
     }
 
-    fn worker_stats(fx: *Fixture, script: []const u8) Error!void {
+    fn subagent_stats(fx: *Fixture, script: []const u8) Error!void {
         try fx.session("ppp", "2026-11-04T09:00:00.000Z", &.{ "user", "Supervise the stats" });
         try fx.set_args(&.{ "--session", "ppp" });
-        const is_repo_counts = std.mem.eql(u8, script, "worker_repo_counts");
+        const is_repo_counts = std.mem.eql(u8, script, "subagent_repo_counts");
         const is_human = std.mem.eql(u8, script, "human_agent_cards");
-        try fx.add_worker("ppp", .{
+        try fx.add_subagent("ppp", .{
             .session = "yw_s",
             .state = "running",
             .name = if (is_human) "entry-store-slug" else "",
-            .agent = "worker",
+            .agent = "subagent",
             .model = "claude-subscription/claude-sonnet-4-6:high",
             .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
             .plan = 1,
@@ -2067,11 +2077,11 @@ const builders = struct {
             .task = if (is_human) "Protect saved entries during storage " ++
                 "changes." else "Count the stats",
         });
-        try fx.add_worker("ppp", .{
+        try fx.add_subagent("ppp", .{
             .session = "yw_t",
             .state = "running",
             .name = if (is_human) "legacy-review-slug" else "",
-            .agent = if (is_human) "supervisor" else "reviewer",
+            .agent = if (is_human) "orchestrator" else "reviewer",
             .model = "claude-subscription/claude-haiku-4-5",
             .usage = .{ .input = 50000, .output = 3000, .cost = 1.23 },
             .parent_id = "sup:ppp",
@@ -2086,8 +2096,8 @@ const builders = struct {
                 "@@ -0,0 +1,2 @@\n" ++
                 "+one\n" ++
                 "+two\n";
-            try fx.add_worker_diff(.{
-                .worker = "yw_s",
+            try fx.add_subagent_diff(.{
+                .subagent = "yw_s",
                 .diff = repo_patch,
                 .worktree = try fx.join(&.{ fx.base, "launch" }),
                 .base = "main",
@@ -2095,42 +2105,42 @@ const builders = struct {
             try fx.write("launch/new.txt", "one\ntwo\n");
         }
         if (is_human) {
-            try fx.add_worker_session("yw_s", "entry-store-slug", "Keep entry storage " ++
+            try fx.add_subagent_session("yw_s", "entry-store-slug", "Keep entry storage " ++
                 "reliable", "Preserve saved entries when storage changes.", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
             });
-            try fx.add_worker_session("yw_t", "legacy-review-slug", "", "", AT_NOV_04, &.{
+            try fx.add_subagent_session("yw_t", "legacy-review-slug", "", "", AT_NOV_04, &.{
                 "user",  "Tally the rest",
                 "agent", "Tallying now",
             });
         } else {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+            try fx.add_subagent_session("yw_s", "", "subagent: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
             });
-            try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
+            try fx.add_subagent_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
                 "user",  "Tally the rest",
                 "agent", "Tallying now",
             });
         }
     }
 
-    fn worker_plan_suite(fx: *Fixture, script: []const u8) Error!void {
-        const is_detail = std.mem.eql(u8, script, "worker_detail") or
-            std.mem.eql(u8, script, "worker_missing_cards");
-        const is_own = std.mem.eql(u8, script, "worker_own_plan_button");
-        const is_task_page = std.mem.eql(u8, script, "worker_plan_task_page");
+    fn subagent_plan_suite(fx: *Fixture, script: []const u8) Error!void {
+        const is_detail = std.mem.eql(u8, script, "subagent_detail") or
+            std.mem.eql(u8, script, "subagent_missing_cards");
+        const is_own = std.mem.eql(u8, script, "subagent_own_plan_button");
+        const is_task_page = std.mem.eql(u8, script, "subagent_plan_task_page");
 
         try fx.session("ppp", "2026-11-04T09:00:00.000Z", &.{ "user", "Supervise the stats" });
         try fx.set_args(&.{ "--session", "ppp" });
         const plan_id: ?i64 = if (is_own or is_task_page) null else 1;
         const step_n: ?i64 = if (is_own or is_task_page) null else 2;
-        try fx.add_worker("ppp", .{
+        try fx.add_subagent("ppp", .{
             .session = "yw_s",
             .state = "running",
-            .agent = "worker",
-            .role = "worker",
+            .agent = "subagent",
+            .role = "subagent",
             .model = "claude-subscription/claude-sonnet-4-6:high",
             .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
             .plan = plan_id,
@@ -2142,7 +2152,7 @@ const builders = struct {
             .parent_id = "sup:ppp",
             .task = "Count the stats",
         });
-        try fx.add_worker("ppp", .{
+        try fx.add_subagent("ppp", .{
             .session = "yw_t",
             .state = "running",
             .agent = "reviewer",
@@ -2153,7 +2163,7 @@ const builders = struct {
             .task = "Tally the rest",
         });
         if (is_task_page) {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+            try fx.add_subagent_session("yw_s", "", "subagent: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
                 "agent",
@@ -2188,10 +2198,10 @@ const builders = struct {
                 "@@ -1 +1 @@\n" ++
                 "-new\n" ++
                 "+old\n";
-            try fx.add_worker_session_with_patches(
+            try fx.add_subagent_session_with_patches(
                 "yw_s",
                 "",
-                "worker: Count",
+                "subagent: Count",
                 "",
                 "2026-11-04T10:00:00.000Z",
                 &.{
@@ -2205,24 +2215,24 @@ const builders = struct {
                 },
             );
         } else {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+            try fx.add_subagent_session("yw_s", "", "subagent: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
             });
         }
-        try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
+        try fx.add_subagent_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
             "user",  "Tally the rest",
             "agent", "Tallying now",
         });
 
         const p1_steps_basic = [_]HostPlanStep{
-            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
-            .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_s" },
+            .{ .step = 1, .title = "Read the old parser", .state = "done", .subagent = "main" },
+            .{ .step = 2, .title = "Write the new lexer", .state = "active", .subagent = "yw_s" },
             .{ .step = 3, .title = "Wire it in", .state = "todo" },
         };
         const p1_steps_popup = [_]HostPlanStep{
-            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
-            .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = null },
+            .{ .step = 1, .title = "Read the old parser", .state = "done", .subagent = "main" },
+            .{ .step = 2, .title = "Write the new lexer", .state = "active", .subagent = null },
             .{ .step = 3, .title = "Wire it in", .state = "todo" },
             .{ .step = 4, .title = "Review popup coverage over the transcript", .state = "todo" },
             .{ .step = 5, .title = "Check scroll handling", .state = "todo" },
@@ -2234,24 +2244,29 @@ const builders = struct {
             .title = "Current plan B",
             .state = "open",
             .steps = &.{
-                .{ .step = 1, .title = "Other current work", .state = "active", .worker = "other" },
+                .{
+                    .step = 1,
+                    .title = "Other current work",
+                    .state = "active",
+                    .subagent = "other",
+                },
                 .{ .step = 2, .title = "Other todo", .state = "todo" },
             },
         });
         try fx.add_plan(.{
             .id = 1,
-            .title = "Worker plan A",
+            .title = "Subagent plan A",
             .state = "open",
             .steps = if (is_task_page) &p1_steps_popup else &p1_steps_basic,
         });
     }
 
-    fn worker_workflow_activity(fx: *Fixture, _: []const u8) Error!void {
+    fn subagent_workflow_activity(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("wf_root", "2026-11-06T09:00:00.000Z", &.{
-            "user", "Check worker workflow activity",
+            "user", "Check subagent workflow activity",
         });
         try fx.set_args(&.{ "--session", "wf_root" });
-        try fx.add_worker("wf_root", .{
+        try fx.add_subagent("wf_root", .{
             .session = "w_wf",
             .state = "running",
             .agent = "workflow",
@@ -2267,14 +2282,14 @@ const builders = struct {
                 .reason = "the check failed",
             },
         });
-        try fx.add_worker_session("w_wf", "", "workflow: review", "", AT_NOV_04, &.{
+        try fx.add_subagent_session("w_wf", "", "workflow: review", "", AT_NOV_04, &.{
             "user",  "Run the review workflow",
             "agent", "Running review workflow now.",
         });
     }
 
     fn settings_quota_migrate(fx: *Fixture, _: []const u8) Error!void {
-        try fx.write("state.json", "{\"version\":1,\"settings\":{\"worker_quota_confirm\":0}}\n");
+        try fx.write("state.json", "{\"version\":1,\"settings\":{\"subagent_quota_confirm\":0}}\n");
     }
 };
 
