@@ -3983,8 +3983,8 @@ fn run_state(db: db_module.Db, id: []const u8) db_module.Error!RunState {
     };
 }
 
-/// Why a msg to `recipient` cannot be delivered now ("": it can): its run ended. A session
-/// never ends.
+/// Whether urgent mail from `caller` to `recipient` is a steer: `caller` is `recipient`'s
+/// direct parent, or `caller` is the main session that owns `recipient`.
 fn is_steer_target(db: db_module.Db, caller: Caller, recipient: []const u8) CallError!bool {
     if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return false;
     var statement = try db.prepare("SELECT parent, session FROM run WHERE id = ?1");
@@ -3992,10 +3992,13 @@ fn is_steer_target(db: db_module.Db, caller: Caller, recipient: []const u8) Call
     try statement.bind_text(1, recipient);
     if (!try statement.step()) return false;
     if (std.mem.eql(u8, caller.id, statement.column_text(0))) return true;
-    return caller.role == .main and caller.session.len > 0 and
+    return std.mem.startsWith(u8, caller.id, SESSION_PREFIX) and
+        caller.role == .main and caller.session.len > 0 and
         std.mem.eql(u8, caller.session, statement.column_text(1));
 }
 
+/// Why a msg to `recipient` cannot be delivered now ("": it can): its run ended. A session
+/// never ends.
 fn dead_end(db: db_module.Db, arena: Allocator, recipient: []const u8) CallError![]const u8 {
     if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return "";
     const run = try run_state(db, recipient);
