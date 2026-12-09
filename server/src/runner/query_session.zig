@@ -6,6 +6,7 @@
 const std = @import("std");
 const sqlite = @import("../store/sqlite.zig");
 const db_read = @import("db_read.zig");
+pub const obs_query = @import("obs_query.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -455,3 +456,7 @@ pub const Session = struct {
         session.schemas.deinit();
     }
 };
+
+test {
+    _ = @import("obs_query_test.zig");
+}

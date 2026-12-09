@@ -2353,4 +2353,5 @@ fn render_sql_toon(
 
 test {
     _ = @import("query_sql_test.zig");
+    _ = @import("query_session.zig");
 }
