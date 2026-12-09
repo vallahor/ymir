@@ -91,7 +91,19 @@ pub const VerbHandler = struct {
         input_json: []const u8,
     ) CallbackError!journal.Outcome,
     ctx: ?*anyopaque = null,
+    safe_to_repeat: bool = false,
+    side_effect_kind: journal.SideEffectKind = .none,
 };
+
+pub const RevisionCheck = enum {
+    ok,
+    changed,
+    missing_enqueued,
+    missing_current,
+};
+
+pub const RevisionError = journal.Error || CallbackError;
+pub const GitHeadError = Allocator.Error || error{GitFailed};
 
 pub const Callbacks = struct {
     ctx: *anyopaque,
@@ -127,6 +139,10 @@ pub const Callbacks = struct {
         ctx: *anyopaque,
         text: []const u8,
     ) CallbackError!?i64 = null,
+    current_revision: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) CallbackError![]const u8 = null,
 };
 
 pub const ExecMode = enum {
@@ -224,7 +240,112 @@ pub const Options = struct {
     mem_limit: usize = MEM_LIMIT,
     dry_run: bool = false,
     exec_mode: ExecMode = .subagents,
+    source_revision: journal.SourceRevision = .latest,
+    enqueued_commit: []const u8 = "",
+    current_commit: []const u8 = "",
 };
+
+/// Evaluates whether a workflow run may execute under its configured `source_revision` policy.
+/// Loads `workflow_run_meta` for `owner` when present and fills missing options defaults from it.
+pub fn check_source_revision(
+    db: Db,
+    arena: Allocator,
+    owner: []const u8,
+    opts_rev: journal.SourceRevision,
+    opts_enqueued: []const u8,
+    opts_current: []const u8,
+    cb_ctx: *anyopaque,
+    current_cb: ?*const fn (ctx: *anyopaque, arena: Allocator) CallbackError![]const u8,
+) RevisionError!RevisionCheck {
+    const meta = try journal.load_run_meta(db, arena, owner);
+    const effective_rev: journal.SourceRevision = if (opts_rev != .latest)
+        opts_rev
+    else if (meta) |m|
+        m.source_revision
+    else
+        .latest;
+    const effective_enqueued: []const u8 = if (opts_enqueued.len > 0)
+        opts_enqueued
+    else if (meta) |m|
+        m.enqueued_commit
+    else
+        "";
+
+    return switch (effective_rev) {
+        .latest => .ok,
+        .pinned => blk: {
+            if (effective_enqueued.len == 0) break :blk .missing_enqueued;
+            const resolved_current: []const u8 = if (opts_current.len > 0)
+                opts_current
+            else if (current_cb) |cb|
+                try cb(cb_ctx, arena)
+            else
+                "";
+            if (resolved_current.len == 0) break :blk .missing_current;
+            if (!std.mem.eql(u8, effective_enqueued, resolved_current)) break :blk .changed;
+            break :blk .ok;
+        },
+    };
+}
+
+/// Returns the user-visible refusal detail for a non-ok `RevisionCheck`.
+pub fn revision_refusal_message(check: RevisionCheck) []const u8 {
+    return switch (check) {
+        .ok => "",
+        .changed => "workflow: source_revision_changed: " ++
+            "current commit differs from enqueued_commit",
+        .missing_enqueued => "workflow: source_revision_changed: " ++
+            "pinned revision requires enqueued_commit",
+        .missing_current => "workflow: source_revision_changed: " ++
+            "pinned revision could not resolve current commit",
+    };
+}
+
+/// If the latest journal step is still `.pending` or `.running`, marks it `.failed` with
+/// `Cause.source_revision_changed`.
+pub fn fail_open_step_on_revision_change(
+    db: Db,
+    arena: Allocator,
+    steps: []const journal.Step,
+    detail: []const u8,
+    now_ms: i64,
+) journal.Error!void {
+    if (steps.len == 0) return;
+    const last = steps[steps.len - 1];
+    switch (last.state) {
+        .pending, .running => {
+            const fail_json = try std.json.Stringify.valueAlloc(arena, .{
+                .ok = false,
+                .cause = @tagName(journal.Cause.source_revision_changed),
+                .@"error" = detail,
+            }, .{});
+            try journal.journal_end(
+                db,
+                .{ .run = last.run, .n = last.n },
+                .{ .failed = .{ .cause = .source_revision_changed, .result = fail_json } },
+                now_ms,
+            );
+        },
+        .done, .failed => {},
+    }
+}
+
+/// Resolves the current HEAD commit hash in `cwd` using `git -C <cwd> rev-parse HEAD`.
+pub fn resolve_git_head(gpa: Allocator, io: std.Io, cwd: []const u8) GitHeadError![]u8 {
+    assert(cwd.len > 0);
+    const out = std.process.run(gpa, io, .{
+        .argv = &.{ "git", "-C", cwd, "rev-parse", "HEAD" },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.GitFailed,
+    };
+    defer gpa.free(out.stdout);
+    defer gpa.free(out.stderr);
+    if (out.term != .exited or out.term.exited != 0) return error.GitFailed;
+    const trimmed = std.mem.trim(u8, out.stdout, " \t\r\n");
+    if (trimmed.len == 0) return error.GitFailed;
+    return try gpa.dupe(u8, trimmed);
+}
 
 const Runtime = struct {
     gpa: Allocator,
@@ -394,6 +515,8 @@ const Runtime = struct {
         return lua_eval.throw(ev, div_msg);
     }
 
+    const StepChoice = union(enum) { existing: journal.Step, created: journal.StepRef };
+
     /// Checks or begins step `cursor + 1`. Returns the existing step if replaying, or the newly
     /// created `StepRef` if advancing past the journal.
     fn next_step(
@@ -401,7 +524,17 @@ const Runtime = struct {
         ev: *Eval,
         verb: journal.Verb,
         input_json: []const u8,
-    ) LuaError!union(enum) { existing: journal.Step, created: journal.StepRef } {
+    ) LuaError!StepChoice {
+        return rt.next_step_with_policy(ev, verb, input_json, false);
+    }
+
+    fn next_step_with_policy(
+        rt: *Runtime,
+        ev: *Eval,
+        verb: journal.Verb,
+        input_json: []const u8,
+        safe_to_repeat: bool,
+    ) LuaError!StepChoice {
         var hash_buf: [16]u8 = undefined;
         const args_hash = journal.hash_args(input_json, &hash_buf);
         const step_n: u32 = @intCast(rt.cursor + 1);
@@ -416,11 +549,12 @@ const Runtime = struct {
         }
         if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
 
-        const ref = journal.journal_begin(
+        const ref = journal.journal_begin_with_policy(
             rt.opts.db,
             rt.opts.owner,
             verb,
             input_json,
+            safe_to_repeat,
             rt.opts.now_ms,
         ) catch |err| {
             return lua_eval.throw(ev, try ev.arena.print("workflow journal error: {t}", .{err}));
@@ -496,6 +630,24 @@ fn field_bool(ev: *Eval, t: lua_value.TableId, key: []const u8) bool {
     return v.kind == .bool and v.u.b;
 }
 
+fn format_side_effect_fail_json(
+    arena: Allocator,
+    kind: journal.SideEffectKind,
+) Allocator.Error![]u8 {
+    const kind_sql = kind.to_sql();
+    const err_msg = try std.fmt.allocPrint(
+        arena,
+        "step failed after recorded side effect ({s}); set safe_to_repeat=true to allow retry",
+        .{kind_sql},
+    );
+    return std.json.Stringify.valueAlloc(arena, .{
+        .ok = false,
+        .cause = @tagName(journal.Cause.failed_after_side_effect),
+        .side_effect = kind_sql,
+        .@"error" = err_msg,
+    }, .{});
+}
+
 fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Value {
     const rt = get_rt(ev);
     const tbl = try lua_lib.check_table(ev, args, 0, "subagent.start");
@@ -511,8 +663,13 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
             return lua_eval.throw(ev, msg);
         };
 
+    const step_safe = field_bool(ev, tbl, "safe_to_repeat");
+    const inline_val = lua_value.raw_get_str(&ev.o, tbl, "inline");
+    const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
+    const is_inline = rt.is_inline_mode() and !force_subagent;
+
     const input_json = try encode_input(ev, args);
-    const step_choice = try rt.next_step(ev, .start, input_json);
+    const step_choice = try rt.next_step_with_policy(ev, .start, input_json, step_safe);
 
     const StartStep = struct { journal.StepRef, u32, []const u8, bool };
     const ref, const attempt, const existing_child, const was_pending = @as(
@@ -525,8 +682,45 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
                 },
                 .pending, .running => blk: {
                     if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                    const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
+                    if (!is_inline and step.has_side_effect() and !step.safe_to_repeat) {
+                        const retry_res = journal.journal_retry_guarded(
+                            rt.opts.db,
+                            r,
+                            MAX_ATTEMPTS,
+                            rt.opts.now_ms,
+                        ) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_retry_guarded error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        switch (retry_res) {
+                            .failed_after_side_effect => |se_kind| {
+                                const fail_json = try format_side_effect_fail_json(
+                                    ev.arena,
+                                    se_kind,
+                                );
+                                journal.journal_end(rt.opts.db, r, .{
+                                    .failed = .{
+                                        .cause = .failed_after_side_effect,
+                                        .result = fail_json,
+                                    },
+                                }, rt.opts.now_ms) catch |err| {
+                                    const msg = try ev.arena.print(
+                                        "workflow journal_end error: {t}",
+                                        .{err},
+                                    );
+                                    return lua_eval.throw(ev, msg);
+                                };
+                                return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                            },
+                            .exhausted, .retried => {},
+                        }
+                    }
                     break :blk .{
-                        .{ .run = rt.opts.owner, .n = step.n },
+                        r,
                         step.attempt,
                         step.child,
                         step.state == .pending,
@@ -540,9 +734,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
     var req_buf: [48]u8 = undefined;
     const req_id = std.fmt.bufPrint(&req_buf, "wf.{d}.{d}", .{ ref.n, attempt }) catch unreachable;
 
-    const inline_val = lua_value.raw_get_str(&ev.o, tbl, "inline");
-    const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
-    if (rt.is_inline_mode() and !force_subagent) {
+    if (is_inline) {
         if (was_pending) {
             journal.journal_mark_running(rt.opts.db, ref) catch |err| {
                 const msg = try ev.arena.print("workflow journal_mark_running error: {t}", .{err});
@@ -607,6 +799,16 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         },
     };
 
+    journal.journal_record_side_effect(
+        rt.opts.db,
+        ref,
+        .child_started,
+        started_id,
+        rt.opts.now_ms,
+    ) catch |err| {
+        const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
+        return lua_eval.throw(ev, msg);
+    };
     journal.journal_child(rt.opts.db, ref, started_id) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_child error: {t}", .{err}));
     };
@@ -797,8 +999,9 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
         }
     }
 
+    const step_safe = field_bool(ev, tbl, "safe_to_repeat");
     const input_json = try encode_input(ev, args);
-    const step_choice = try rt.next_step(ev, .decide, input_json);
+    const step_choice = try rt.next_step_with_policy(ev, .decide, input_json, step_safe);
 
     const DecideStep = struct { journal.StepRef, []const u8 };
     const ref, const existing_call = @as(DecideStep, switch (step_choice) {
@@ -809,7 +1012,41 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
             },
             .pending, .running => blk: {
                 if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
-                break :blk .{ .{ .run = rt.opts.owner, .n = step.n }, step.child };
+                const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
+                if (step.child.len == 0 and step.has_side_effect() and !step.safe_to_repeat) {
+                    const retry_res = journal.journal_retry_guarded(
+                        rt.opts.db,
+                        r,
+                        MAX_ATTEMPTS,
+                        rt.opts.now_ms,
+                    ) catch |err| {
+                        const msg = try ev.arena.print(
+                            "workflow journal_retry_guarded error: {t}",
+                            .{err},
+                        );
+                        return lua_eval.throw(ev, msg);
+                    };
+                    switch (retry_res) {
+                        .failed_after_side_effect => |se_kind| {
+                            const fail_json = try format_side_effect_fail_json(ev.arena, se_kind);
+                            journal.journal_end(rt.opts.db, r, .{
+                                .failed = .{
+                                    .cause = .failed_after_side_effect,
+                                    .result = fail_json,
+                                },
+                            }, rt.opts.now_ms) catch |err| {
+                                const msg = try ev.arena.print(
+                                    "workflow journal_end error: {t}",
+                                    .{err},
+                                );
+                                return lua_eval.throw(ev, msg);
+                            };
+                            return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                        },
+                        .exhausted, .retried => {},
+                    }
+                }
+                break :blk .{ r, step.child };
             },
         },
         .created => |r| .{ r, "" },
@@ -861,6 +1098,16 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
     };
     var id_buf: [32]u8 = undefined;
     const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{call_id}) catch unreachable;
+    journal.journal_record_side_effect(
+        rt.opts.db,
+        ref,
+        .mail_sent,
+        id_str,
+        rt.opts.now_ms,
+    ) catch |err| {
+        const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
+        return lua_eval.throw(ev, msg);
+    };
     journal.journal_child(rt.opts.db, ref, id_str) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_child error: {t}", .{err}));
     };
@@ -900,8 +1147,14 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     const handler_idx: usize = @intCast(vals[0].u.i);
     const handler = rt.opts.verbs[handler_idx];
 
+    const arg_safe_to_repeat = if (args.len > 0 and args[0].kind == .table)
+        field_bool(ev, args[0].u.t, "safe_to_repeat")
+    else
+        false;
+    const step_safe = handler.safe_to_repeat or arg_safe_to_repeat;
+
     const input_json = try encode_input(ev, args);
-    const step_choice = try rt.next_step(ev, handler.verb, input_json);
+    const step_choice = try rt.next_step_with_policy(ev, handler.verb, input_json, step_safe);
 
     const ref: journal.StepRef = switch (step_choice) {
         .existing => |step| switch (step.state) {
@@ -912,45 +1165,119 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
             .pending, .running => blk: {
                 if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
                 const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
-                if (step.attempt >= MAX_ATTEMPTS) {
-                    const fail_json =
-                        "{\"ok\":false,\"error\":" ++
-                        "\"step exceeded max attempts after host restart\"}";
-                    journal.journal_end(rt.opts.db, r, .{
-                        .failed = .{ .cause = .host_restart, .result = fail_json },
-                    }, rt.opts.now_ms) catch |err| {
-                        const msg = try ev.arena.print("workflow journal_end error: {t}", .{err});
-                        return lua_eval.throw(ev, msg);
-                    };
-                    return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
-                }
-                _ = journal.journal_retry(rt.opts.db, r, rt.opts.now_ms) catch |err| {
-                    const msg = try ev.arena.print("workflow journal_retry error: {t}", .{err});
+                const retry_res = journal.journal_retry_guarded(
+                    rt.opts.db,
+                    r,
+                    MAX_ATTEMPTS,
+                    rt.opts.now_ms,
+                ) catch |err| {
+                    const msg = try ev.arena.print(
+                        "workflow journal_retry_guarded error: {t}",
+                        .{err},
+                    );
                     return lua_eval.throw(ev, msg);
                 };
+                switch (retry_res) {
+                    .failed_after_side_effect => |se_kind| {
+                        const fail_json = try format_side_effect_fail_json(ev.arena, se_kind);
+                        journal.journal_end(rt.opts.db, r, .{
+                            .failed = .{
+                                .cause = .failed_after_side_effect,
+                                .result = fail_json,
+                            },
+                        }, rt.opts.now_ms) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_end error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                    },
+                    .exhausted => {
+                        const fail_json =
+                            "{\"ok\":false,\"error\":" ++
+                            "\"step exceeded max attempts after host restart\"}";
+                        journal.journal_end(rt.opts.db, r, .{
+                            .failed = .{ .cause = .host_restart, .result = fail_json },
+                        }, rt.opts.now_ms) catch |err| {
+                            const msg = try ev.arena.print(
+                                "workflow journal_end error: {t}",
+                                .{err},
+                            );
+                            return lua_eval.throw(ev, msg);
+                        };
+                        return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
+                    },
+                    .retried => {},
+                }
                 break :blk r;
             },
         },
         .created => |r| r,
     };
 
+    if (handler.side_effect_kind != .none) {
+        journal.journal_record_side_effect(
+            rt.opts.db,
+            ref,
+            handler.side_effect_kind,
+            handler.name,
+            rt.opts.now_ms,
+        ) catch |err| {
+            const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
+            return lua_eval.throw(ev, msg);
+        };
+    }
+
     const outcome = handler.call(handler.ctx, ev.arena, input_json) catch |err| {
-        const fail_json = try std.fmt.allocPrint(
-            ev.arena,
-            "{{\"ok\":false,\"error\":\"{s} failed: {t}\"}}",
-            .{ handler.name, err },
-        );
+        const guard = journal.journal_step_guard(rt.opts.db, ev.arena, ref) catch |gerr| blk: {
+            std.log.warn("workflow: journal_step_guard on verb error failed: {t}", .{gerr});
+            break :blk journal.StepGuard{};
+        };
+        const use_side_effect_cause =
+            guard.has_side_effect() and !(step_safe or guard.safe_to_repeat);
+        const fail_json = if (use_side_effect_cause)
+            try format_side_effect_fail_json(ev.arena, guard.side_effect)
+        else
+            try std.fmt.allocPrint(
+                ev.arena,
+                "{{\"ok\":false,\"error\":\"{s} failed: {t}\"}}",
+                .{ handler.name, err },
+            );
+        const fail_cause: journal.Cause = if (use_side_effect_cause)
+            .failed_after_side_effect
+        else
+            .@"error";
         journal.journal_end(rt.opts.db, ref, .{
-            .failed = .{ .cause = .@"error", .result = fail_json },
+            .failed = .{ .cause = fail_cause, .result = fail_json },
         }, rt.opts.now_ms) catch |end_err| {
             std.log.warn("workflow: journal_end on verb failure failed: {t}", .{end_err});
         };
         return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
     };
-    journal.journal_end(rt.opts.db, ref, outcome, rt.opts.now_ms) catch |err| {
+
+    const recorded_outcome: journal.Outcome = switch (outcome) {
+        .done => outcome,
+        .failed => |f_out| blk: {
+            const guard = journal.journal_step_guard(rt.opts.db, ev.arena, ref) catch |gerr| gblk: {
+                std.log.warn("workflow: journal_step_guard on verb fail failed: {t}", .{gerr});
+                break :gblk journal.StepGuard{};
+            };
+            if (guard.has_side_effect() and !(step_safe or guard.safe_to_repeat)) {
+                const res = if (f_out.result.len > 0)
+                    f_out.result
+                else
+                    try format_side_effect_fail_json(ev.arena, guard.side_effect);
+                break :blk .{ .failed = .{ .cause = .failed_after_side_effect, .result = res } };
+            }
+            break :blk outcome;
+        },
+    };
+    journal.journal_end(rt.opts.db, ref, recorded_outcome, rt.opts.now_ms) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
     };
-    const res_json = switch (outcome) {
+    const res_json = switch (recorded_outcome) {
         .done => |s| s,
         .failed => |f_out| f_out.result,
     };
@@ -1007,10 +1334,52 @@ fn setup_env(ev: *Eval) LuaError!void {
 pub fn replay(gpa: Allocator, opts: Options) error{OutOfMemory}!Result {
     var step_arena: std.heap.ArenaAllocator = .init(gpa);
     defer step_arena.deinit();
-    const steps = journal.journal_load(opts.db, step_arena.allocator(), opts.owner) catch |err| {
+    const arena = step_arena.allocator();
+    const steps = journal.journal_load(opts.db, arena, opts.owner) catch |err| {
         const msg = try std.fmt.allocPrint(gpa, "workflow journal load failed: {t}", .{err});
         return .{ .failed = msg };
     };
+
+    const rev_check = check_source_revision(
+        opts.db,
+        arena,
+        opts.owner,
+        opts.source_revision,
+        opts.enqueued_commit,
+        opts.current_commit,
+        opts.callbacks.ctx,
+        opts.callbacks.current_revision,
+    ) catch |err| {
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "workflow source revision check failed: {t}",
+            .{err},
+        );
+        return .{ .failed = msg };
+    };
+    switch (rev_check) {
+        .ok => {},
+        .changed, .missing_enqueued, .missing_current => {
+            const detail = revision_refusal_message(rev_check);
+            if (!opts.dry_run) {
+                fail_open_step_on_revision_change(
+                    opts.db,
+                    arena,
+                    steps,
+                    detail,
+                    opts.now_ms,
+                ) catch |err| {
+                    const msg = try std.fmt.allocPrint(
+                        gpa,
+                        "workflow journal_end failed: {t}",
+                        .{err},
+                    );
+                    return .{ .failed = msg };
+                };
+            }
+            return .{ .failed = try gpa.dupe(u8, detail) };
+        },
+    }
 
     var rt: Runtime = .{
         .gpa = gpa,

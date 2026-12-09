@@ -128,6 +128,8 @@ pub const BlockCause = enum {
     main_moved,
     publish_failed,
     gate_red,
+    failed_after_side_effect,
+    source_revision_changed,
 };
 
 /// Closed set of stages traversed by the `lane` workflow.
@@ -731,6 +733,10 @@ pub const NativeCallbacks = struct {
         arena: Allocator,
         sha: []const u8,
     ) runtime.CallbackError!TagResult = null,
+    current_revision: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) runtime.CallbackError![]const u8 = null,
 
     pub fn from_runtime(
         base: runtime.Callbacks,
@@ -753,6 +759,7 @@ pub const NativeCallbacks = struct {
             .tree_ctx = tree_ctx,
             .inspect_tree = inspect_tree,
             .run_check = run_check,
+            .current_revision = base.current_revision,
         };
     }
 
@@ -789,6 +796,9 @@ pub const Options = struct {
     /// Decision D1: main delegated the publish step. Without it `integrate` and `lane_merge`
     /// stop at `ready` and never update `main`.
     publish_delegated: bool = false,
+    source_revision: journal.SourceRevision = .latest,
+    enqueued_commit: []const u8 = "",
+    current_commit: []const u8 = "",
     now_ms: i64,
     callbacks: NativeCallbacks,
 };
@@ -856,6 +866,48 @@ pub fn step(gpa: Allocator, opts: Options) Allocator.Error!StepResult {
         const msg = try std.fmt.allocPrint(gpa, "workflow journal load failed: {t}", .{err});
         return .{ .failed = msg };
     };
+
+    const rev_check = runtime.check_source_revision(
+        opts.db,
+        arena,
+        opts.owner,
+        opts.source_revision,
+        opts.enqueued_commit,
+        opts.current_commit,
+        opts.callbacks.ctx,
+        opts.callbacks.current_revision,
+    ) catch |err| {
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "workflow source revision check failed: {t}",
+            .{err},
+        );
+        return .{ .failed = msg };
+    };
+    switch (rev_check) {
+        .ok => {},
+        .changed, .missing_enqueued, .missing_current => {
+            const detail = runtime.revision_refusal_message(rev_check);
+            runtime.fail_open_step_on_revision_change(
+                opts.db,
+                arena,
+                steps,
+                detail,
+                opts.now_ms,
+            ) catch |err| {
+                const msg = try std.fmt.allocPrint(
+                    gpa,
+                    "workflow journal_end failed: {t}",
+                    .{err},
+                );
+                return .{ .failed = msg };
+            };
+            return .{ .done = .{ .blocked = .{
+                .cause = .source_revision_changed,
+                .detail = try gpa.dupe(u8, detail),
+            } } };
+        },
+    }
 
     var runner: Runner = .{
         .gpa = gpa,
@@ -1242,6 +1294,89 @@ pub const Runner = struct {
         return .{ .created = ref };
     }
 
+    pub const GuardedRetry = union(enum) {
+        retried: u32,
+        failed: []u8,
+    };
+
+    /// Retries an open native step via `journal.journal_retry_guarded`. Refuses retry when a side
+    /// effect was recorded and `safe_to_repeat` is false, failing the step once with
+    /// `Cause.failed_after_side_effect`.
+    pub fn retry_guarded_step(
+        r: *Runner,
+        ref: journal.StepRef,
+        step_label: []const u8,
+    ) Allocator.Error!GuardedRetry {
+        const res = journal.journal_retry_guarded(
+            r.opts.db,
+            ref,
+            runtime.MAX_ATTEMPTS,
+            r.opts.now_ms,
+        ) catch |err| {
+            return .{ .failed = try std.fmt.allocPrint(
+                r.gpa,
+                "workflow journal_retry_guarded failed: {t}",
+                .{err},
+            ) };
+        };
+        return switch (res) {
+            .retried => |attempt| .{ .retried = attempt },
+            .failed_after_side_effect => |kind| blk: {
+                const detail = try std.fmt.allocPrint(
+                    r.arena,
+                    "{s} failed after recorded side effect ({s}); " ++
+                        "set safe_to_repeat=true to allow retry",
+                    .{ step_label, kind.to_sql() },
+                );
+                const fail_json = try std.json.Stringify.valueAlloc(r.arena, .{
+                    .ok = false,
+                    .cause = @tagName(journal.Cause.failed_after_side_effect),
+                    .side_effect = kind.to_sql(),
+                    .@"error" = detail,
+                }, .{});
+                journal.journal_end(r.opts.db, ref, .{
+                    .failed = .{ .cause = .failed_after_side_effect, .result = fail_json },
+                }, r.opts.now_ms) catch |err| {
+                    return .{ .failed = try std.fmt.allocPrint(
+                        r.gpa,
+                        "workflow journal_end failed: {t}",
+                        .{err},
+                    ) };
+                };
+                break :blk .{ .failed = try std.fmt.allocPrint(
+                    r.gpa,
+                    "workflow: {s}",
+                    .{detail},
+                ) };
+            },
+            .exhausted => blk: {
+                const detail = try std.fmt.allocPrint(
+                    r.arena,
+                    "{s} exceeded max attempts after host restart",
+                    .{step_label},
+                );
+                const fail_json = try std.json.Stringify.valueAlloc(r.arena, .{
+                    .ok = false,
+                    .@"error" = detail,
+                }, .{});
+                journal.journal_end(r.opts.db, ref, .{
+                    .failed = .{ .cause = .host_restart, .result = fail_json },
+                }, r.opts.now_ms) catch |err| {
+                    return .{ .failed = try std.fmt.allocPrint(
+                        r.gpa,
+                        "workflow journal_end failed: {t}",
+                        .{err},
+                    ) };
+                };
+                break :blk .{ .failed = try std.fmt.allocPrint(
+                    r.gpa,
+                    "workflow: {s}",
+                    .{detail},
+                ) };
+            },
+        };
+    }
+
     fn run_work_step(
         r: *Runner,
         route: ActiveRoute,
@@ -1556,33 +1691,10 @@ pub const Runner = struct {
                 .done, .failed => return r.outcome_from_wip_record(st.result orelse "{}"),
                 .pending, .running => blk: {
                     const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
-                    if (st.attempt >= runtime.MAX_ATTEMPTS) {
-                        const fail_json =
-                            "{\"status\":\"failed\",\"detail\":" ++
-                            "\"wip commit step exceeded max attempts after host restart\"}";
-                        journal.journal_end(r.opts.db, step_ref, .{
-                            .failed = .{ .cause = .host_restart, .result = fail_json },
-                        }, r.opts.now_ms) catch |err| {
-                            const msg = try std.fmt.allocPrint(
-                                r.gpa,
-                                "workflow journal_end failed: {t}",
-                                .{err},
-                            );
-                            return .{ .failed = msg };
-                        };
-                        return .{ .failed = try r.gpa.dupe(
-                            u8,
-                            "workflow: wip commit step exceeded max attempts after host restart",
-                        ) };
+                    switch (try r.retry_guarded_step(step_ref, "wip commit step")) {
+                        .retried => {},
+                        .failed => |msg| return .{ .failed = msg },
                     }
-                    _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
-                        const msg = try std.fmt.allocPrint(
-                            r.gpa,
-                            "workflow journal_retry failed: {t}",
-                            .{err},
-                        );
-                        return .{ .failed = msg };
-                    };
                     break :blk step_ref;
                 },
             },
@@ -1773,33 +1885,10 @@ pub const Runner = struct {
                 .done, .failed => return r.outcome_from_check_record(st.result orelse "{}"),
                 .pending, .running => blk: {
                     const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
-                    if (st.attempt >= runtime.MAX_ATTEMPTS) {
-                        const fail_json =
-                            "{\"status\":\"blocked\",\"cause\":\"check_failed\"," ++
-                            "\"detail\":\"check step exceeded max attempts after host restart\"}";
-                        journal.journal_end(r.opts.db, step_ref, .{
-                            .failed = .{ .cause = .host_restart, .result = fail_json },
-                        }, r.opts.now_ms) catch |err| {
-                            const msg = try std.fmt.allocPrint(
-                                r.gpa,
-                                "workflow journal_end failed: {t}",
-                                .{err},
-                            );
-                            return .{ .failed = msg };
-                        };
-                        return .{ .failed = try r.gpa.dupe(
-                            u8,
-                            "workflow: check step exceeded max attempts after host restart",
-                        ) };
+                    switch (try r.retry_guarded_step(step_ref, "check step")) {
+                        .retried => {},
+                        .failed => |msg| return .{ .failed = msg },
                     }
-                    _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
-                        const msg = try std.fmt.allocPrint(
-                            r.gpa,
-                            "workflow journal_retry failed: {t}",
-                            .{err},
-                        );
-                        return .{ .failed = msg };
-                    };
                     break :blk step_ref;
                 },
             },

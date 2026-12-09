@@ -2218,3 +2218,243 @@ test "native workflow: fallback crash recovery never double-commits or resumes" 
         try testing.expectEqual(@as(u32, 1), host.check_calls);
     }
 }
+
+test "native workflow guard: recorded side effect fails once unless safe_to_repeat" {
+    var tdb = try subagents_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // First run a clean solo pass to capture the exact canonical step inputs.
+    const seed_owner = "yw_natguard0000000";
+    var seed_host: MockHost = .{};
+    var seed_wait = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = seed_owner,
+        .workflow = .solo,
+        .task = "implement guard",
+        .kind = .code,
+        .worktree = true,
+        .now_ms = 91_000,
+        .callbacks = seed_host.callbacks(),
+    });
+    defer seed_wait.deinit(gpa);
+    seed_host.complete_child(.done, .pass, "done", "", "feat/guard", "head1");
+    var seed_done = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = seed_owner,
+        .workflow = .solo,
+        .task = "implement guard",
+        .kind = .code,
+        .worktree = true,
+        .now_ms = 91_010,
+        .callbacks = seed_host.callbacks(),
+    });
+    defer seed_done.deinit(gpa);
+    const seed_steps = try journal.journal_load(tdb.db, arena, seed_owner);
+    try testing.expectEqual(@as(usize, 2), seed_steps.len);
+
+    // Case 1: step 2 has a recorded side effect with safe_to_repeat = false -> fails once.
+    const blocked_owner = "yw_natguard0000001";
+    const b1 = try journal.journal_begin(
+        tdb.db,
+        blocked_owner,
+        seed_steps[0].verb,
+        seed_steps[0].input,
+        91_100,
+    );
+    try journal.journal_child(tdb.db, b1, seed_steps[0].child);
+    try journal.journal_end(tdb.db, b1, .{ .done = seed_steps[0].result.? }, 91_101);
+
+    const b2 = try journal.journal_begin(
+        tdb.db,
+        blocked_owner,
+        seed_steps[1].verb,
+        seed_steps[1].input,
+        91_102,
+    );
+    try journal.journal_record_side_effect(tdb.db, b2, .git_mutation, "check_mutation", 91_103);
+
+    var host1: MockHost = .{};
+    var res1 = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = blocked_owner,
+        .workflow = .solo,
+        .task = "implement guard",
+        .kind = .code,
+        .worktree = true,
+        .now_ms = 91_110,
+        .callbacks = host1.callbacks(),
+    });
+    defer res1.deinit(gpa);
+    switch (res1) {
+        .failed => |msg| try testing.expect(
+            std.mem.indexOf(u8, msg, "safe_to_repeat=true") != null,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 0), host1.inspect_calls);
+    try testing.expectEqual(@as(u32, 0), host1.check_calls);
+
+    const steps1 = try journal.journal_load(tdb.db, arena, blocked_owner);
+    try testing.expectEqual(journal.State.failed, steps1[1].state);
+    try testing.expectEqual(journal.Cause.failed_after_side_effect, steps1[1].cause);
+    try testing.expectEqual(@as(u32, 1), steps1[1].attempt);
+
+    // Case 2: step 2 created with safe_to_repeat = true retries and succeeds.
+    const repeat_owner = "yw_natguard0000002";
+    const r1 = try journal.journal_begin(
+        tdb.db,
+        repeat_owner,
+        seed_steps[0].verb,
+        seed_steps[0].input,
+        91_200,
+    );
+    try journal.journal_child(tdb.db, r1, seed_steps[0].child);
+    try journal.journal_end(tdb.db, r1, .{ .done = seed_steps[0].result.? }, 91_201);
+
+    const r2 = try journal.journal_begin_with_policy(
+        tdb.db,
+        repeat_owner,
+        seed_steps[1].verb,
+        seed_steps[1].input,
+        true,
+        91_202,
+    );
+    try journal.journal_record_side_effect(tdb.db, r2, .git_mutation, "repeatable_check", 91_203);
+
+    var host2: MockHost = .{};
+    var res2 = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = repeat_owner,
+        .workflow = .solo,
+        .task = "implement guard",
+        .kind = .code,
+        .worktree = true,
+        .now_ms = 91_210,
+        .callbacks = host2.callbacks(),
+    });
+    defer res2.deinit(gpa);
+    switch (res2) {
+        .done => |o| switch (o) {
+            .passed => {},
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 1), host2.inspect_calls);
+    try testing.expectEqual(@as(u32, 1), host2.check_calls);
+    const steps2 = try journal.journal_load(tdb.db, arena, repeat_owner);
+    try testing.expectEqual(journal.State.done, steps2[1].state);
+    try testing.expectEqual(@as(u32, 2), steps2[1].attempt);
+}
+
+test "native workflow revision: pinned blocks with source_revision_changed before steps" {
+    var tdb = try subagents_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Case 1: initial attempt with pinned revision mismatch blocks before any step runs.
+    var host1: MockHost = .{};
+    var res1 = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = "yw_natrev000000001",
+        .workflow = .plain,
+        .task = "should not start",
+        .source_revision = .pinned,
+        .enqueued_commit = "sha_111",
+        .current_commit = "sha_222",
+        .now_ms = 92_000,
+        .callbacks = host1.callbacks(),
+    });
+    defer res1.deinit(gpa);
+    switch (res1) {
+        .done => |o| switch (o) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.source_revision_changed, b.cause);
+                try testing.expect(
+                    std.mem.indexOf(u8, b.detail, "source_revision_changed") != null,
+                );
+            },
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 0), host1.start_calls);
+    const steps1 = try journal.journal_load(tdb.db, arena, "yw_natrev000000001");
+    try testing.expectEqual(@as(usize, 0), steps1.len);
+
+    // Case 2: resume with open running step and pinned meta mismatch marks step failed.
+    const owner2 = "yw_natrev000000002";
+    _ = try journal.register_run(tdb.db, arena, .{
+        .run = owner2,
+        .owner_session = "session:native",
+        .enqueued_commit = "sha_111",
+        .source_revision = .pinned,
+        .created = 92_010,
+    });
+    _ = try journal.journal_begin(tdb.db, owner2, .code, "{}", 92_011);
+
+    const RevHelper = struct {
+        fn current_rev(_: *anyopaque, _: std.mem.Allocator) runtime.CallbackError![]const u8 {
+            return "sha_333";
+        }
+    };
+    var host2: MockHost = .{};
+    var cb2 = host2.callbacks();
+    cb2.current_revision = RevHelper.current_rev;
+
+    var res2 = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = owner2,
+        .workflow = .plain,
+        .task = "should not resume",
+        .now_ms = 92_020,
+        .callbacks = cb2,
+    });
+    defer res2.deinit(gpa);
+    switch (res2) {
+        .done => |o| switch (o) {
+            .blocked => |b| try testing.expectEqual(
+                native.BlockCause.source_revision_changed,
+                b.cause,
+            ),
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 0), host2.start_calls);
+    try testing.expectEqual(@as(u32, 0), host2.lookup_calls);
+    const steps2 = try journal.journal_load(tdb.db, arena, owner2);
+    try testing.expectEqual(@as(usize, 1), steps2.len);
+    try testing.expectEqual(journal.State.failed, steps2[0].state);
+    try testing.expectEqual(journal.Cause.source_revision_changed, steps2[0].cause);
+    try testing.expectEqual(@as(u32, 1), steps2[0].attempt);
+
+    // Case 3: pinned matching commit runs normally.
+    var host3: MockHost = .{};
+    var res3 = try native.step(gpa, .{
+        .db = tdb.db,
+        .owner = "yw_natrev000000003",
+        .workflow = .plain,
+        .task = "pinned match",
+        .source_revision = .pinned,
+        .enqueued_commit = "sha_111",
+        .current_commit = "sha_111",
+        .now_ms = 92_030,
+        .callbacks = host3.callbacks(),
+    });
+    defer res3.deinit(gpa);
+    switch (res3) {
+        .wait => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 1), host3.start_calls);
+}

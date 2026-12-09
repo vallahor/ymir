@@ -3136,3 +3136,716 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         ) != null,
     );
 }
+
+test "workflow guard: failure after recorded side effect never retries" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_guard0000000001";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .check, "{}", 70_000);
+    try journal.journal_record_side_effect(
+        rig.t.db,
+        s1,
+        .external_verb,
+        "deploy_step",
+        70_001,
+    );
+
+    const State = struct {
+        calls: u32 = 0,
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn verb_call(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.calls += 1;
+            return .{ .done = "{\"ok\":true}" };
+        }
+    };
+
+    var st: State = .{};
+    const verbs = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "deploy",
+        .call = State.verb_call,
+        .ctx = &st,
+    }};
+
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = "local r = deploy{}\nreturn tostring(r.ok) .. ':' .. tostring(r.cause)",
+        .now_ms = 70_010,
+        .callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &verbs,
+    });
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), st.calls);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings("false:failed_after_side_effect", out),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 1), steps.len);
+    try testing.expectEqual(journal.State.failed, steps[0].state);
+    try testing.expectEqual(journal.Cause.failed_after_side_effect, steps[0].cause);
+    try testing.expectEqual(@as(u32, 1), steps[0].attempt);
+    try testing.expect(steps[0].has_side_effect());
+    try testing.expectEqual(journal.SideEffectKind.external_verb, steps[0].side_effect);
+    try testing.expectEqual(
+        journal.RetryDecision.fail_after_side_effect,
+        steps[0].retry_decision(runtime.MAX_ATTEMPTS),
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, steps[0].result orelse "", "safe_to_repeat=true") != null,
+    );
+
+    // Replaying again returns the recorded failure and still never invokes the handler.
+    var res2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = "local r = deploy{}\nreturn tostring(r.ok) .. ':' .. tostring(r.cause)",
+        .now_ms = 70_020,
+        .callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &verbs,
+    });
+    defer res2.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), st.calls);
+
+    // In-flight error after handler.side_effect_kind != .none records failed_after_side_effect.
+    const owner_live = "yw_guard0000000002";
+    const FailVerb = struct {
+        calls: u32 = 0,
+        fn call(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return error.Failed;
+        }
+    };
+    var fv: FailVerb = .{};
+    const fail_verbs = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "mutate",
+        .call = FailVerb.call,
+        .ctx = &fv,
+        .side_effect_kind = .git_mutation,
+    }};
+    var res_live = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner_live,
+        .code = "local r = mutate{}\nreturn tostring(r.cause)",
+        .now_ms = 70_030,
+        .callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &fail_verbs,
+    });
+    defer res_live.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), fv.calls);
+    switch (res_live) {
+        .done => |out| try testing.expectEqualStrings("failed_after_side_effect", out),
+        else => return error.TestUnexpectedResult,
+    }
+    const live_steps = try journal.journal_load(rig.t.db, arena.allocator(), owner_live);
+    try testing.expectEqual(@as(usize, 1), live_steps.len);
+    try testing.expectEqual(journal.Cause.failed_after_side_effect, live_steps[0].cause);
+    try testing.expectEqual(journal.SideEffectKind.git_mutation, live_steps[0].side_effect);
+    try testing.expectEqual(@as(u32, 1), live_steps[0].attempt);
+}
+
+test "workflow guard: safe_to_repeat allows retry after side effect" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_guard0000000003";
+    const s1 = try journal.journal_begin_with_policy(
+        rig.t.db,
+        owner,
+        .check,
+        "{\"safe_to_repeat\":true}",
+        true,
+        71_000,
+    );
+    try journal.journal_record_side_effect(
+        rig.t.db,
+        s1,
+        .external_verb,
+        "idempotent_sync",
+        71_001,
+    );
+
+    const State = struct {
+        calls: u32 = 0,
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn verb_call(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.calls += 1;
+            return .{ .done = "{\"ok\":true,\"synced\":true}" };
+        }
+    };
+
+    var st: State = .{};
+    const verbs = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "sync_op",
+        .call = State.verb_call,
+        .ctx = &st,
+    }};
+
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = "local r = sync_op{safe_to_repeat=true}\nreturn tostring(r.synced)",
+        .now_ms = 71_010,
+        .callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &verbs,
+    });
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 1), st.calls);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings("true", out),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 1), steps.len);
+    try testing.expectEqual(journal.State.done, steps[0].state);
+    try testing.expectEqual(@as(u32, 2), steps[0].attempt);
+    try testing.expect(steps[0].safe_to_repeat);
+    try testing.expectEqual(journal.SideEffectKind.external_verb, steps[0].side_effect);
+}
+
+test "workflow guard: transient cut before side effect retries up to max attempts" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_guard0000000004";
+    // Step 1 cut BEFORE any side effect was recorded.
+    _ = try journal.journal_begin(rig.t.db, owner, .check, "{}", 72_000);
+
+    const State = struct {
+        calls: u32 = 0,
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn verb_call(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.calls += 1;
+            return .{ .done = "{\"ok\":true}" };
+        }
+    };
+
+    var st: State = .{};
+    const verbs = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "probe",
+        .call = State.verb_call,
+        .ctx = &st,
+    }};
+
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = "local r = probe{}\nreturn tostring(r.ok)",
+        .now_ms = 72_010,
+        .callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &verbs,
+    });
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), st.calls);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings("true", out),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(u32, 2), steps[0].attempt);
+    try testing.expectEqual(journal.State.done, steps[0].state);
+
+    // Exhausted retries without side effect fail with host_restart.
+    const owner_exhausted = "yw_guard0000000005";
+    const se = try journal.journal_begin(rig.t.db, owner_exhausted, .check, "{}", 72_100);
+    _ = try journal.journal_retry(rig.t.db, se, 72_101);
+    _ = try journal.journal_retry(rig.t.db, se, 72_102);
+
+    var st2: State = .{};
+    const verbs2 = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "probe",
+        .call = State.verb_call,
+        .ctx = &st2,
+    }};
+    var res_ex = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner_exhausted,
+        .code = "local r = probe{}\nreturn tostring(r.ok)",
+        .now_ms = 72_110,
+        .callbacks = .{
+            .ctx = &st2,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &verbs2,
+    });
+    defer res_ex.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), st2.calls);
+    switch (res_ex) {
+        .done => |out| try testing.expectEqualStrings("false", out),
+        else => return error.TestUnexpectedResult,
+    }
+    const ex_steps = try journal.journal_load(rig.t.db, arena.allocator(), owner_exhausted);
+    try testing.expectEqual(journal.Cause.host_restart, ex_steps[0].cause);
+    try testing.expectEqual(runtime.MAX_ATTEMPTS, ex_steps[0].attempt);
+}
+
+test "workflow meta: idempotency_key deduplicates per session and parses source_revision" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    try testing.expectEqual(journal.SourceRevision.latest, try journal.SourceRevision.parse(""));
+    try testing.expectEqual(
+        journal.SourceRevision.latest,
+        try journal.SourceRevision.parse("latest"),
+    );
+    try testing.expectEqual(
+        journal.SourceRevision.pinned,
+        try journal.SourceRevision.parse("pinned"),
+    );
+    try testing.expectError(
+        error.InvalidSourceRevision,
+        journal.SourceRevision.parse("unknown"),
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // First registration creates the run.
+    const r1 = try journal.register_run(rig.t.db, a, .{
+        .run = "yw_idem0000000001",
+        .owner_session = "session:alpha",
+        .idempotency_key = "deploy-42",
+        .enqueued_commit = "abc123",
+        .source_revision = .pinned,
+        .created = 80_000,
+    });
+    switch (r1) {
+        .created => |m| {
+            try testing.expectEqualStrings("yw_idem0000000001", m.run);
+            try testing.expectEqualStrings("abc123", m.enqueued_commit);
+            try testing.expectEqual(journal.SourceRevision.pinned, m.source_revision);
+        },
+        .existing => return error.TestUnexpectedResult,
+    }
+
+    // Repeating same (owner_session, idempotency_key) returns existing original run id.
+    const r2 = try journal.register_run(rig.t.db, a, .{
+        .run = "yw_idem0000000002",
+        .owner_session = "session:alpha",
+        .idempotency_key = "deploy-42",
+        .enqueued_commit = "def456",
+        .source_revision = .latest,
+        .created = 80_005,
+    });
+    switch (r2) {
+        .existing => |m| {
+            try testing.expectEqualStrings("yw_idem0000000001", m.run);
+            try testing.expectEqualStrings("abc123", m.enqueued_commit);
+            try testing.expectEqual(journal.SourceRevision.pinned, m.source_revision);
+        },
+        .created => return error.TestUnexpectedResult,
+    }
+    try testing.expect((try journal.load_run_meta(rig.t.db, a, "yw_idem0000000002")) == null);
+
+    // Lookup finds the original run; unknown or empty keys return null.
+    const found = (try journal.lookup_idempotency_key(
+        rig.t.db,
+        a,
+        "session:alpha",
+        "deploy-42",
+    )) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("yw_idem0000000001", found.run);
+    try testing.expect((try journal.lookup_idempotency_key(
+        rig.t.db,
+        a,
+        "session:alpha",
+        "",
+    )) == null);
+
+    // Different session with the same idempotency_key creates a distinct run.
+    const r3 = try journal.register_run(rig.t.db, a, .{
+        .run = "yw_idem0000000003",
+        .owner_session = "session:beta",
+        .idempotency_key = "deploy-42",
+        .enqueued_commit = "abc123",
+        .source_revision = .latest,
+        .created = 80_010,
+    });
+    switch (r3) {
+        .created => |m| try testing.expectEqualStrings("yw_idem0000000003", m.run),
+        .existing => return error.TestUnexpectedResult,
+    }
+
+    // Empty idempotency_key allows multiple runs for the same session.
+    const e1 = try journal.register_run(rig.t.db, a, .{
+        .run = "yw_idem0000000004",
+        .owner_session = "session:alpha",
+        .idempotency_key = "",
+        .created = 80_020,
+    });
+    const e2 = try journal.register_run(rig.t.db, a, .{
+        .run = "yw_idem0000000005",
+        .owner_session = "session:alpha",
+        .idempotency_key = "",
+        .created = 80_021,
+    });
+    switch (e1) {
+        .created => |m| try testing.expectEqualStrings("yw_idem0000000004", m.run),
+        .existing => return error.TestUnexpectedResult,
+    }
+    switch (e2) {
+        .created => |m| try testing.expectEqualStrings("yw_idem0000000005", m.run),
+        .existing => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow revision: pinned refuses before Lua execution on mismatch and latest runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const State = struct {
+        calls: u32 = 0,
+        head: []const u8 = "commit_aaa",
+
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn current_rev(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const u8 {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            return st.head;
+        }
+        fn verb_call(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.calls += 1;
+            return .{ .done = "{\"ok\":true}" };
+        }
+    };
+
+    var st: State = .{};
+    const verbs = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "step_op",
+        .call = State.verb_call,
+        .ctx = &st,
+    }};
+    const cbs: runtime.Callbacks = .{
+        .ctx = &st,
+        .start_child = State.start_child,
+        .lookup_child = State.lookup_child,
+        .list_children = State.list_children,
+        .read_mail = State.read_mail,
+        .current_revision = State.current_rev,
+    };
+
+    // 1. latest runs even when current commit differs from enqueued_commit.
+    var res_latest = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_rev000000000001",
+        .code = "local r = step_op{}\nreturn tostring(r.ok)",
+        .now_ms = 90_000,
+        .callbacks = cbs,
+        .verbs = &verbs,
+        .source_revision = .latest,
+        .enqueued_commit = "commit_old",
+        .current_commit = "commit_new",
+    });
+    defer res_latest.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), st.calls);
+    switch (res_latest) {
+        .done => |out| try testing.expectEqualStrings("true", out),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. pinned runs when current_commit == enqueued_commit (resolved via callback + run meta).
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try journal.register_run(rig.t.db, arena.allocator(), .{
+        .run = "yw_rev000000000002",
+        .owner_session = "session:s1",
+        .enqueued_commit = "commit_aaa",
+        .source_revision = .pinned,
+        .created = 90_005,
+    });
+    st.calls = 0;
+    st.head = "commit_aaa";
+    var res_match = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_rev000000000002",
+        .code = "local r = step_op{}\nreturn tostring(r.ok)",
+        .now_ms = 90_010,
+        .callbacks = cbs,
+        .verbs = &verbs,
+    });
+    defer res_match.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), st.calls);
+    switch (res_match) {
+        .done => |out| try testing.expectEqualStrings("true", out),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. pinned refuses on initial attempt before executing any Lua step code.
+    st.calls = 0;
+    var res_init_mismatch = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_rev000000000003",
+        .code = "local r = step_op{}\nreturn tostring(r.ok)",
+        .now_ms = 90_020,
+        .callbacks = cbs,
+        .verbs = &verbs,
+        .source_revision = .pinned,
+        .enqueued_commit = "commit_aaa",
+        .current_commit = "commit_bbb",
+    });
+    defer res_init_mismatch.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), st.calls);
+    switch (res_init_mismatch) {
+        .failed => |msg| try testing.expect(
+            std.mem.indexOf(u8, msg, "source_revision_changed") != null,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+    const init_steps = try journal.journal_load(rig.t.db, arena.allocator(), "yw_rev000000000003");
+    try testing.expectEqual(@as(usize, 0), init_steps.len);
+
+    // 4. pinned refuses on resume and marks an open running step with source_revision_changed.
+    const resume_owner = "yw_rev000000000004";
+    _ = try journal.journal_begin(rig.t.db, resume_owner, .check, "{}", 90_030);
+    st.calls = 0;
+    var res_resume_mismatch = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = resume_owner,
+        .code = "local r = step_op{}\nreturn tostring(r.ok)",
+        .now_ms = 90_040,
+        .callbacks = cbs,
+        .verbs = &verbs,
+        .source_revision = .pinned,
+        .enqueued_commit = "commit_aaa",
+        .current_commit = "commit_ccc",
+    });
+    defer res_resume_mismatch.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), st.calls);
+    switch (res_resume_mismatch) {
+        .failed => |msg| try testing.expect(
+            std.mem.indexOf(u8, msg, "source_revision_changed") != null,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+    const resume_steps = try journal.journal_load(rig.t.db, arena.allocator(), resume_owner);
+    try testing.expectEqual(@as(usize, 1), resume_steps.len);
+    try testing.expectEqual(journal.State.failed, resume_steps[0].state);
+    try testing.expectEqual(journal.Cause.source_revision_changed, resume_steps[0].cause);
+    try testing.expectEqual(@as(u32, 1), resume_steps[0].attempt);
+
+    // 5. pinned missing enqueued_commit and missing current_commit both refuse before execution.
+    st.calls = 0;
+    var res_no_enq = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_rev000000000005",
+        .code = "local r = step_op{}\nreturn tostring(r.ok)",
+        .now_ms = 90_050,
+        .callbacks = cbs,
+        .verbs = &verbs,
+        .source_revision = .pinned,
+        .enqueued_commit = "",
+        .current_commit = "commit_aaa",
+    });
+    defer res_no_enq.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), st.calls);
+    switch (res_no_enq) {
+        .failed => |msg| try testing.expect(
+            std.mem.indexOf(u8, msg, "source_revision_changed") != null,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+
+    st.head = "";
+    var res_no_cur = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_rev000000000006",
+        .code = "local r = step_op{}\nreturn tostring(r.ok)",
+        .now_ms = 90_060,
+        .callbacks = cbs,
+        .verbs = &verbs,
+        .source_revision = .pinned,
+        .enqueued_commit = "commit_aaa",
+    });
+    defer res_no_cur.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), st.calls);
+    switch (res_no_cur) {
+        .failed => |msg| try testing.expect(
+            std.mem.indexOf(u8, msg, "source_revision_changed") != null,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+}

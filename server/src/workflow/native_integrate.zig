@@ -375,7 +375,7 @@ fn run_approve_stage(
                 if (st.child.len > 0) break :blk .{ step_ref, st.child };
                 // Crash between `journal_begin` and `journal_child`: send again with the same
                 // deterministic request id.
-                switch (try retry_stage(r, step_ref, st.attempt, .approve)) {
+                switch (try retry_stage(r, step_ref, .approve)) {
                     .run => {},
                     .recorded => unreachable,
                     .failed => |msg| return .{ .failed = msg },
@@ -634,49 +634,23 @@ fn begin_sync_stage(
             .pending, .running => retry_stage(
                 r,
                 .{ .run = r.opts.owner, .n = st.n },
-                st.attempt,
                 stage,
             ),
         },
     };
 }
 
-/// Retries a step cut by a host restart in place, or fails it after `runtime.MAX_ATTEMPTS`.
+/// Retries a step cut by a host restart in place using the side-effect retry guard.
 fn retry_stage(
     r: *Runner,
     ref: journal.StepRef,
-    attempt: u32,
     stage: IntegrateStage,
 ) Allocator.Error!SyncBegin {
-    if (attempt >= runtime.MAX_ATTEMPTS) {
-        const detail = try std.fmt.allocPrint(
-            r.arena,
-            "workflow: integrate {t} step exceeded max attempts after host restart",
-            .{stage},
-        );
-        const fail_json = try std.json.Stringify.valueAlloc(r.arena, .{
-            .ok = false,
-            .@"error" = detail,
-        }, .{});
-        journal.journal_end(r.opts.db, ref, .{
-            .failed = .{ .cause = .host_restart, .result = fail_json },
-        }, r.opts.now_ms) catch |err| {
-            return .{ .failed = try std.fmt.allocPrint(
-                r.gpa,
-                "workflow journal_end failed: {t}",
-                .{err},
-            ) };
-        };
-        return .{ .failed = try r.gpa.dupe(u8, detail) };
-    }
-    const next = journal.journal_retry(r.opts.db, ref, r.opts.now_ms) catch |err| {
-        return .{ .failed = try std.fmt.allocPrint(
-            r.gpa,
-            "workflow journal_retry failed: {t}",
-            .{err},
-        ) };
+    const label = try std.fmt.allocPrint(r.arena, "integrate {t} step", .{stage});
+    return switch (try r.retry_guarded_step(ref, label)) {
+        .retried => |next| .{ .run = .{ .ref = ref, .attempt = next } },
+        .failed => |msg| .{ .failed = msg },
     };
-    return .{ .run = .{ .ref = ref, .attempt = next } };
 }
 
 fn end_stage_ok(

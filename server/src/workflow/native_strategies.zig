@@ -1605,32 +1605,10 @@ fn persist_cancel_plan(
             },
             .pending, .running => blk: {
                 const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
-                if (st.attempt >= runtime.MAX_ATTEMPTS) {
-                    const fail_json =
-                        "{\"error\":\"cancel plan step exceeded max attempts after host restart\"}";
-                    journal.journal_end(r.opts.db, step_ref, .{
-                        .failed = .{ .cause = .host_restart, .result = fail_json },
-                    }, r.opts.now_ms) catch |err| {
-                        const msg = try std.fmt.allocPrint(
-                            r.gpa,
-                            "workflow journal_end failed: {t}",
-                            .{err},
-                        );
-                        return .{ .failed = msg };
-                    };
-                    return .{ .failed = try r.gpa.dupe(
-                        u8,
-                        "workflow: cancel plan step exceeded max attempts after host restart",
-                    ) };
+                switch (try r.retry_guarded_step(step_ref, "cancel plan step")) {
+                    .retried => {},
+                    .failed => |msg| return .{ .failed = msg },
                 }
-                _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
-                    const msg = try std.fmt.allocPrint(
-                        r.gpa,
-                        "workflow journal_retry failed: {t}",
-                        .{err},
-                    );
-                    return .{ .failed = msg };
-                };
                 break :blk step_ref;
             },
         },
@@ -1693,30 +1671,10 @@ fn cancel_one_member(
             },
             .pending, .running => blk: {
                 const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
-                if (st.attempt >= runtime.MAX_ATTEMPTS) {
-                    const fail_json =
-                        "{\"error\":\"cancel step exceeded max attempts after host restart\"}";
-                    journal.journal_end(r.opts.db, step_ref, .{
-                        .failed = .{ .cause = .host_restart, .result = fail_json },
-                    }, r.opts.now_ms) catch |err| {
-                        return try std.fmt.allocPrint(
-                            r.gpa,
-                            "workflow journal_end failed: {t}",
-                            .{err},
-                        );
-                    };
-                    return try r.gpa.dupe(
-                        u8,
-                        "workflow: cancel step exceeded max attempts after host restart",
-                    );
+                switch (try r.retry_guarded_step(step_ref, "cancel step")) {
+                    .retried => {},
+                    .failed => |msg| return msg,
                 }
-                _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
-                    return try std.fmt.allocPrint(
-                        r.gpa,
-                        "workflow journal_retry failed: {t}",
-                        .{err},
-                    );
-                };
                 break :blk step_ref;
             },
         },
@@ -1845,32 +1803,10 @@ fn run_verifier_step(
             .done, .failed => return decode_verifier_record(r, st.result orelse "{}"),
             .pending, .running => blk: {
                 const step_ref: journal.StepRef = .{ .run = r.opts.owner, .n = st.n };
-                if (st.attempt >= runtime.MAX_ATTEMPTS) {
-                    const fail_json =
-                        "{\"error\":\"verifier step exceeded max attempts after host restart\"}";
-                    journal.journal_end(r.opts.db, step_ref, .{
-                        .failed = .{ .cause = .host_restart, .result = fail_json },
-                    }, r.opts.now_ms) catch |err| {
-                        const msg = try std.fmt.allocPrint(
-                            r.gpa,
-                            "workflow journal_end failed: {t}",
-                            .{err},
-                        );
-                        return .{ .failed = msg };
-                    };
-                    return .{ .failed = try r.gpa.dupe(
-                        u8,
-                        "workflow: verifier step exceeded max attempts after host restart",
-                    ) };
+                switch (try r.retry_guarded_step(step_ref, "verifier step")) {
+                    .retried => {},
+                    .failed => |msg| return .{ .failed = msg },
                 }
-                _ = journal.journal_retry(r.opts.db, step_ref, r.opts.now_ms) catch |err| {
-                    const msg = try std.fmt.allocPrint(
-                        r.gpa,
-                        "workflow journal_retry failed: {t}",
-                        .{err},
-                    );
-                    return .{ .failed = msg };
-                };
                 break :blk step_ref;
             },
         },
