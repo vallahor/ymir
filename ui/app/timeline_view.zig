@@ -737,6 +737,7 @@ pub const View = struct {
     fold_targets_overflow: bool = false,
     output_wheel_remainder: f32 = 0,
     output_thumb_grab: f32 = 0,
+    vbar_grab: f32 = 0,
     grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
@@ -5484,7 +5485,45 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (measured_rows) first_ending_at(view, ctx, target_line, height / 3) else target_line
     else
         null;
-    const reveal = if (unseen_jump) |u_line|
+    // Own the outer scrollbar id in ctx.ids so capture survives across multi-frame drags.
+    const vbar_id = try ctx.make_id(@src(), .none);
+    var vbar_dragged = false;
+    if (!cells and last_first > 0 and view.last_list != .none) {
+        if (ctx.box_of(outer)) |area_box| {
+            if (ctx.box_of(view.last_list)) |list_box| {
+                var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
+                const view_rows_f: f32 = @floatFromInt(row_budget);
+                const content_rows_f: f32 = view_rows_f + @as(f32, @floatFromInt(last_first));
+                var vbar: ymui.scroll.VerticalBar = .{
+                    .offset = @floatFromInt(@min(bookmark.state.offset, last_first)),
+                    .view_height = view_rows_f,
+                    .content_height = content_rows_f,
+                };
+                const drag_box: ymui.metrics.Rect = .{
+                    .x = area_box.x,
+                    .y = list_box.y,
+                    .width = area_box.width,
+                    .height = list_box.height,
+                };
+                if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, drag_box, &vbar)) {
+                    bookmark.state.offset = @intCast(std.math.clamp(
+                        @as(i64, @intFromFloat(@round(vbar.offset))),
+                        0,
+                        last_first,
+                    ));
+                    bookmark.state.wheeled = true;
+                    bookmark.state.remainder = 0;
+                    try bookmark.restore(ctx, view.last_list);
+                    vbar_dragged = true;
+                    view.away = true;
+                    view.follow_requested = false;
+                }
+            }
+        }
+    }
+    const reveal = if (vbar_dragged)
+        null
+    else if (unseen_jump) |u_line|
         u_line
     else if (rail_tail)
         count - 1
@@ -6141,7 +6180,22 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.refresh(@src());
     }
     ymui.scroll.scroll_list_end(ctx);
-    try ymui.scroll.scroll_list_draw_vbar(ctx, window, outer);
+    if (!cells and window.vbar.needs_scrollbar()) {
+        view.selection.add_skip(vbar_id);
+        if (ctx.box_of(outer)) |area_box| {
+            if (ctx.box_of(window.id)) |list_box| {
+                try ymui.scroll.VerticalBar.draw_in(
+                    ctx,
+                    vbar_id,
+                    "",
+                    area_box,
+                    list_box.y - area_box.y,
+                    list_box.height,
+                    window.vbar,
+                );
+            } else ctx.refresh(@src());
+        } else ctx.refresh(@src());
+    }
     if (!cells) {
         const area = if (ctx.target_of(outer)) |target| target.box else null;
         const list = if (ctx.target_of(window.id)) |target| target.box else null;
@@ -6864,7 +6918,7 @@ fn draw_output_box(
         const prev = view.line_at(first - 1);
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
-    const card = try ctx.make_id(@src(), .{ .number = first });
+    const card = try ctx.make_id(@src(), .{ .number = row.index });
     const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
         .tag("tool_output").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
         .w(.{ .fixed = width }).overflow_x_hidden());
@@ -6939,17 +6993,28 @@ fn draw_output_box(
         lane_tree.end(ctx);
     }
     if (text_clip) |tree| tree.end(ctx);
-    try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
+    const bottom_gap = fence_bottom(view, ctx, i - 1);
+    try vertical_gap(ctx, @src(), i, bottom_gap);
     if (card_target) |target| {
+        const top_gap: f32 = if (first_out) @max(0, pad_y) else 0;
+        const card_height = top_gap +
+            @as(f32, @floatFromInt(i - first)) * rich.MONO_PITCH * scale +
+            @max(0, bottom_gap);
+        const bar_box: ymui.metrics.Rect = .{
+            .x = target.box.x,
+            .y = target.box.y,
+            .width = width,
+            .height = card_height,
+        };
         if (card_box != null or ctx.capture == thumb_id) {
             if (vertical) |scroll| {
-                try output_vertical_bar(ctx, thumb_id, target.box, scroll, scale);
+                try output_vertical_bar(ctx, thumb_id, bar_box, scroll, scale);
             }
         }
         if (sideways_scroll) |scroll| {
             const shown = card_box != null;
             const bar = overlay(scroll.*);
-            try kit.OverlayBar.draw(ctx, bar_id, "output_hbar", target.box, shown, bar);
+            try kit.OverlayBar.draw(ctx, bar_id, "output_hbar", bar_box, shown, bar);
         }
     }
     card_tree.end(ctx);
