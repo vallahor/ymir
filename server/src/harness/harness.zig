@@ -518,6 +518,7 @@ fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, fail
         command,
         harness.spill.dir,
     ) != null) return "";
+    if (!failed and (try harness.root_hint(arena, command)).len > 0) return "";
     return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
 }
 
