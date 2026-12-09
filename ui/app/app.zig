@@ -3467,8 +3467,9 @@ pub const App = struct {
         } else if (settings.closed == .outside_press) {
             app.palette.close();
         }
-        const usage_modal = ymui.components.Dialog.new().inset(margin).padding(.none)
-            .tag("usage_screen").close_on_escape(false);
+        const usage_modal = ymui.components.Dialog.new().inset(margin)
+            .max_size(@TypeOf(app.usage_page).modal_max_size(frame_metrics))
+            .padding(.none).tag("usage_screen").close_on_escape(false);
         const usage = try usage_modal.begin(ctx, @src(), &app.usage_page.shown);
         if (usage.card != null) {
             defer usage_modal.end(ctx);

@@ -192,32 +192,41 @@ test "usage page: hero, smooth area chart, totals, cost by type, breakdown and u
 
         try s.scroll_to("usage_kpi_cost");
         try testing.expect(s.shows("$1.25"));
-        try testing.expect(s.shows("Reported $0.25"));
+        try testing.expect(s.shows("3 sessions · API estimate"));
         try s.scroll_to("usage_providers");
         try testing.expect(s.shows("prov-a"));
-        try testing.expect(s.shows("60% of cost"));
+        try testing.expect(s.shows("2 sessions"));
+        try testing.expect(s.shows("60% of cost · 700K tokens"));
         try s.scroll_to("usage_daily_stats");
         try testing.expect(s.shows("Peak $0.75"));
         try s.scroll_to("usage_daily_chart");
+        try testing.expect(s.shows("DEC 1"));
+        try testing.expect(s.shows("DEC 2"));
+        try testing.expect(s.shows("$0.50"));
 
-        // On wide layout, left total/providers and right Daily cost chart sit side-by-side.
+        // On wide layout, modal is capped and left hero + right Daily cost sit side-by-side.
         if (metrics.size.width >= 1000) {
+            const modal = try s.rect("usage_screen");
+            try testing.expect(modal.width <= UsagePage.MODAL_MAX_W + 0.5);
+            try testing.expect(modal.height <= UsagePage.MODAL_MAX_H + 0.5);
             const left = try s.rect("usage_hero_left");
             const right = try s.rect("usage_hero_right");
             try testing.expect(right.x >= left.x + left.width);
         }
 
         try s.scroll_to("usage_totals_strip");
-        try testing.expect(s.shows("Input"));
-        try testing.expect(s.shows("Cache read"));
-        try testing.expect(s.shows("Cache write"));
+        try testing.expect(s.shows("Processed tokens"));
+        try testing.expect(s.shows("Cached input"));
+        try testing.expect(s.shows("Uncached input"));
         try testing.expect(s.shows("Output"));
+        try testing.expect(s.shows("Cache savings"));
+        try testing.expect(s.shows("350K"));
+        try testing.expect(s.shows("700K"));
+        try testing.expect(s.shows("150K"));
         try s.scroll_to("usage_kpi_tokens");
         try testing.expect(s.shows("1.2M"));
-        try testing.expect(s.shows("42 calls"));
         try s.scroll_to("usage_kpi_savings");
         try testing.expect(s.shows("$0.90"));
-        try testing.expect(s.shows("42% saved"));
 
         try s.scroll_to("usage_cost_type");
         try testing.expect(s.shows("Cost by type"));
@@ -233,9 +242,19 @@ test "usage page: hero, smooth area chart, totals, cost by type, breakdown and u
         try s.scroll_to("usage_row_0");
         try s.scroll_to("usage_row_bar_0");
         try testing.expect(s.shows("m-1"));
+        try testing.expect(s.shows("60%"));
+        if (metrics.size.width >= 1000) {
+            const row0 = try s.rect("usage_row_0");
+            const bar0 = try s.rect("usage_row_bar_0");
+            // Thin accent bar (~2 px high) sits under the model name on the left side of the row.
+            try testing.expect(bar0.height <= 4);
+            try testing.expect(bar0.x < row0.x + row0.width / 2);
+        }
         try s.scroll_to("usage_row_1");
         try s.scroll_to("usage_row_bar_1");
         try testing.expect(s.shows("m-3"));
+        try testing.expect(!s.app.usage_page.overrides_open);
+        try testing.expect(!s.has("usage_ov_save"));
 
         try s.scroll_to("usage_unlisted");
         try testing.expect(s.shows("m-2"));
@@ -452,4 +471,63 @@ test "usage page: Usage is removed from Settings and opens from Cmd+Shift+U" {
     try testing.expect(app.usage_page.shown);
     try testing.expect(!app.settings_window.shown);
     try testing.expect(app.usage_page.take_fetch() != null);
+}
+
+test "usage page: compact modal cap, single-day chart, zero segments and overrides reset" {
+    const DESKTOP: ymui.Metrics = .pixels(.{ .width = 1440, .height = 900 }, 1);
+    var s: Screen = undefined;
+    try s.init(DESKTOP);
+    defer s.deinit();
+    _ = try s.query();
+
+    const modal = try s.rect("usage_screen");
+    try testing.expectApproxEqAbs(UsagePage.MODAL_MAX_W, modal.width, 0.5);
+    try testing.expectApproxEqAbs(UsagePage.MODAL_MAX_H, modal.height, 0.5);
+    try testing.expect(modal.x > 0 and modal.y > 0);
+
+    const SINGLE_DAY =
+        \\{"totals":{"input_tokens":100000,"cache_read_tokens":50000,"cache_write_tokens":0,
+        \\"output_tokens":25000,"total_tokens":175000,"model_calls":5,"sessions_count":1},
+        \\"cost":{"total":0.75,"input":0.4,"cache_read":0.05,"cache_write":0,"output":0.3,
+        \\"other":0,"cache_savings":0.15},
+        \\"daily":[{"day_ymd":"2026-12-08","provider":"prov-a",
+        \\"total_tokens":175000,"cost_usd":0.75}],
+        \\"rows":[{"key":"m-1","label":"m-1","provider":"prov-a",
+        \\"totals":{"input_tokens":100000,"cache_read_tokens":50000,
+        \\"total_tokens":175000,"model_calls":5},
+        \\"cost":{"total":0.75},"sessions_count":1}],
+        \\"providers":["prov-a"]}
+    ;
+    try s.load(SINGLE_DAY);
+
+    try s.scroll_to("usage_kpi_cost");
+    try testing.expect(s.shows("1 session · API estimate"));
+    try s.scroll_to("usage_daily_chart");
+    try testing.expect(s.shows("DEC 8"));
+    try testing.expect(s.shows("$0.50"));
+    try testing.expect(s.shows("$1.00"));
+
+    // Zero segments are omitted from the Cost by type legend.
+    try s.scroll_to("usage_type_legend");
+    try testing.expect(s.shows("Input"));
+    try testing.expect(s.shows("Output"));
+    try testing.expect(!s.shows("Cache write"));
+    try testing.expect(!s.shows("Other"));
+
+    // Price overrides starts collapsed, can open, and resets to collapsed when reopened.
+    try testing.expect(!s.app.usage_page.overrides_open);
+    try testing.expect(!s.has("usage_ov_save"));
+    try s.press("usage_overrides");
+    try testing.expect(s.app.usage_page.overrides_open);
+    try testing.expect(s.has("usage_ov_save"));
+    _ = s.app.usage_page.take_override_call();
+
+    try s.renderer.press_key(.escape, .{});
+    try s.settle();
+    try testing.expect(!s.app.usage_page.shown);
+
+    try s.click("side_usage");
+    try testing.expect(s.app.usage_page.shown);
+    try testing.expect(!s.app.usage_page.overrides_open);
+    try testing.expect(!s.has("usage_ov_save"));
 }
