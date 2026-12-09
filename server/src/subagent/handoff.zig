@@ -55,8 +55,6 @@ pub const CHILDREN_MAX: u32 = 20;
 pub const RESIDUE_MAX: u32 = 20;
 /// Maximum transcript messages rendered.
 pub const MESSAGES_MAX: u32 = 12;
-/// Maximum cloned query evidence packets rendered in a handoff packet.
-pub const QUERY_EVIDENCE_MAX: u32 = 4;
 
 /// Closed set of transcript message roles rendered in the last messages section.
 pub const MessageRole = resume_note.MessageRole;
@@ -146,12 +144,6 @@ pub const MessageEntry = struct {
     text: []const u8,
 };
 
-pub const QueryEvidence = struct {
-    qid: []const u8,
-    scope: []const u8 = "",
-    text: []const u8,
-};
-
 /// Pure data packet rendered into a deterministic resume text with no db or io calls.
 pub const Packet = struct {
     run_id: []const u8 = "",
@@ -183,8 +175,6 @@ pub const Packet = struct {
     residue_more: u32 = 0,
     messages: []const MessageEntry = &.{},
     messages_more: u32 = 0,
-    query_evidence: []const QueryEvidence = &.{},
-    query_evidence_more: u32 = 0,
 };
 
 pub const RenderError = error{ OutOfMemory, WriteFailed };
@@ -878,7 +868,6 @@ pub fn write(w: *Writer, packet: *const Packet) Writer.Error!void {
     try write_children(w, &wrote, packet.children, packet.children_more);
     try write_residue(w, &wrote, packet.residue, packet.residue_more);
     try write_messages(w, &wrote, packet.messages, packet.messages_more);
-    try write_query_evidence(w, &wrote, packet.query_evidence, packet.query_evidence_more);
 }
 
 fn section_sep(w: *Writer, wrote: *bool) Writer.Error!void {
@@ -1307,8 +1296,12 @@ fn trim_packet_toon(
     var end = utf8_prefix(text, keep_max).len;
     if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
         end = nl + 1;
-    } else if (end > 0 and end + 1 <= keep_max) {
-        return std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
+    } else {
+        // Reserve 1 byte for '\n' so the note always starts on its own line.
+        end = utf8_prefix(text, keep_max -| 1).len;
+        if (end > 0) {
+            return std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
+        }
     }
     return std.mem.concat(arena, u8, &.{ text[0..end], note });
 }
@@ -1318,48 +1311,6 @@ fn utf8_prefix(s: []const u8, max_bytes: usize) []const u8 {
     var end = max_bytes;
     while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
     return s[0..end];
-}
-
-fn write_query_evidence(
-    w: *Writer,
-    wrote: *bool,
-    items: []const QueryEvidence,
-    more: u32,
-) Writer.Error!void {
-    if (items.len == 0 and more == 0) return;
-    try section_sep(w, wrote);
-    try w.writeAll("Query evidence:");
-    const win = head_window(items.len, QUERY_EVIDENCE_MAX);
-    const total_budget = active_handoff_bytes_max();
-    const per_item = if (win.shown > 0) @max(total_budget / win.shown, 256) else total_budget;
-    for (items[0..win.shown]) |item| {
-        try w.print("\n  [{s}", .{item.qid});
-        if (item.scope.len > 0) try w.print(" {s}", .{item.scope});
-        try w.writeAll("]\n");
-        const trimmed = std.mem.trim(u8, item.text, " \t\r\n");
-        const body = if (trimmed.len <= per_item) trimmed else blk: {
-            var end = utf8_prefix(trimmed, per_item).len;
-            if (std.mem.findScalarLast(u8, trimmed[0..end], '\n')) |nl| {
-                if (nl > 0) end = nl;
-            }
-            break :blk trimmed[0..end];
-        };
-        var line_it = std.mem.splitScalar(u8, body, '\n');
-        var first = true;
-        while (line_it.next()) |line| {
-            if (!first) try w.writeByte('\n');
-            first = false;
-            try w.writeAll("    ");
-            try w.writeAll(line);
-        }
-        if (body.len < trimmed.len) {
-            try w.print("\n    shown: trimmed to {d}B handoff budget (continue=\"{s}\")", .{
-                per_item,
-                item.qid,
-            });
-        }
-    }
-    try write_more(w, win.cut +| more);
 }
 
 const testing = std.testing;
@@ -1805,4 +1756,16 @@ test "subagents handoff: collector leaves git sections empty when directory has 
         .project = proj_db,
         .io = io,
     }, arena, "yw_missing"));
+}
+
+test "subagents handoff: trim_packet_toon separates note onto fresh line for single-line text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long_line: [160]u8 = @splat('a');
+    const trimmed = try trim_packet_toon(arena, &long_line, 90, "q1-hh");
+    try testing.expect(trimmed.len <= 90);
+    const want_note = "\nshown: trimmed to 90B handoff budget (continue=\"q1-hh\")\n";
+    try testing.expect(std.mem.find(u8, trimmed, want_note) != null);
 }

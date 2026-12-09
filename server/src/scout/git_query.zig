@@ -1610,6 +1610,8 @@ fn parse_line_range(part: []const u8) ?struct { start: i64, count: i64 } {
     return .{ .start = start, .count = 1 };
 }
 
+const SNIPPET_ELLIPSIS = "...";
+
 fn append_snippet_line(
     arena: Allocator,
     snippet: *std.ArrayList(u8),
@@ -1619,23 +1621,32 @@ fn append_snippet_line(
     max_bytes: usize,
 ) Allocator.Error!void {
     if (capped.*) return;
+    const content_cap = max_bytes -| SNIPPET_ELLIPSIS.len;
     if (lines_added.* >= HUNK_SNIPPET_LINES_MAX) {
         capped.* = true;
+        if (snippet.items.len > content_cap) {
+            snippet.items.len = file_query.cap_text(snippet.items, content_cap).len;
+        }
         return;
     }
     const sep_len: usize = if (snippet.items.len > 0) 1 else 0;
-    if (snippet.items.len + sep_len >= max_bytes) {
+    if (snippet.items.len + sep_len + line.len > max_bytes) {
         capped.* = true;
+        if (snippet.items.len > content_cap) {
+            snippet.items.len = file_query.cap_text(snippet.items, content_cap).len;
+            return;
+        }
+        if (snippet.items.len + sep_len >= content_cap) {
+            return;
+        }
+        if (sep_len > 0) try snippet.append(arena, '\n');
+        const avail = content_cap - snippet.items.len;
+        try snippet.appendSlice(arena, file_query.cap_text(line, avail));
+        lines_added.* += 1;
         return;
     }
     if (sep_len > 0) try snippet.append(arena, '\n');
-    const avail = max_bytes - snippet.items.len;
-    if (line.len > avail) {
-        try snippet.appendSlice(arena, file_query.cap_text(line, avail));
-        capped.* = true;
-    } else {
-        try snippet.appendSlice(arena, line);
-    }
+    try snippet.appendSlice(arena, line);
     lines_added.* += 1;
 }
 
@@ -1788,5 +1799,26 @@ test "git_query: TOON/fx2 rawtail, fuzzy unknown table Error/Next step, and Cont
         );
         try testing.expectEqual(@as(usize, 50), huge.rows.len);
         try testing.expect(std.mem.find(u8, huge.text, "shown: all") != null);
+    }
+
+    // append_snippet_line reserves 3 bytes for "..." so capped snippet stays within max_bytes.
+    {
+        var snip: std.ArrayList(u8) = .empty;
+        var lines_added: usize = 0;
+        var capped = false;
+        const max_bytes: usize = 20;
+        try append_snippet_line(
+            arena,
+            &snip,
+            &lines_added,
+            &capped,
+            "+1234567890123456789",
+            max_bytes,
+        );
+        try testing.expect(!capped);
+        try testing.expectEqual(@as(usize, 20), snip.items.len);
+        try append_snippet_line(arena, &snip, &lines_added, &capped, "+overflow", max_bytes);
+        try testing.expect(capped);
+        try testing.expect(snip.items.len + SNIPPET_ELLIPSIS.len <= max_bytes);
     }
 }

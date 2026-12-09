@@ -1900,23 +1900,27 @@ pub fn run_pipeline(
     var filtered: std.ArrayList(Row) = .empty;
     if (pipe.where) |w| {
         if (w != .object) {
+            const q_tbl = try quote_lua_string(arena, table_label);
             return fail_result(try std.fmt.allocPrint(
                 arena,
                 "Error: query: \"where\" must be an object.\n" ++
-                    "Next step: query{{from=\"{s}\", where={{...}}}}",
-                .{table_label},
+                    "Next step: query{{from={s}, where={{path={{contains=\"src\"}}}}}}",
+                .{q_tbl},
             ));
         }
         for (raw_rows) |row| {
             const matched = eval_where(row, w.object) catch |err| switch (err) {
-                error.UnknownOperator => return fail_result(try std.fmt.allocPrint(
-                    arena,
-                    "Error: query: unknown operator in \"where\" on '{s}'. " ++
-                        "Valid operators: eq, ne, in, one_of, any_of, not_in, contains, " ++
-                        "starts_with, ends_with, gt, gte, lt, lte.\n" ++
-                        "Next step: query{{from=\"{s}\", where={{...}}}}",
-                    .{ table_label, table_label },
-                )),
+                error.UnknownOperator => {
+                    const q_tbl = try quote_lua_string(arena, table_label);
+                    return fail_result(try std.fmt.allocPrint(
+                        arena,
+                        "Error: query: unknown operator in \"where\" on '{s}'. " ++
+                            "Valid operators: eq, ne, in, one_of, any_of, not_in, contains, " ++
+                            "starts_with, ends_with, gt, gte, lt, lte.\n" ++
+                            "Next step: query{{from={s}, where={{path={{contains=\"src\"}}}}}}",
+                        .{ table_label, q_tbl },
+                    ));
+                },
             };
             if (matched) try filtered.append(arena, row);
         }
@@ -1936,14 +1940,17 @@ pub fn run_pipeline(
             pipe.agg,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidAgg => return fail_result(try std.fmt.allocPrint(
-                arena,
-                "Error: query: invalid \"agg\" specification on '{s}'. " ++
-                    "Valid ops: count, sum, min, max.\n" ++
-                    "Next step: query{{from=\"{s}\", group={{\"...\"}}, " ++
-                    "agg={{n={{count=\"*\"}}}}}}",
-                .{ table_label, table_label },
-            )),
+            error.InvalidAgg => {
+                const q_tbl = try quote_lua_string(arena, table_label);
+                return fail_result(try std.fmt.allocPrint(
+                    arena,
+                    "Error: query: invalid \"agg\" specification on '{s}'. " ++
+                        "Valid ops: count, sum, min, max.\n" ++
+                        "Next step: query{{from={s}, group={{\"path\"}}, " ++
+                        "agg={{n={{count=\"*\"}}}}}}",
+                    .{ table_label, q_tbl },
+                ));
+            },
         };
         working = grouped.rows;
         active_cols = grouped.columns;
@@ -2547,13 +2554,35 @@ pub fn trim_toon_to_budget(
     var end = cap_text(text, keep_max).len;
     if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
         end = nl + 1;
-    } else if (end > 0 and end + 1 <= keep_max) {
-        // Ensure note begins on a new line when no prior newline fits.
-        const out = try std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
-        return .{ .text = out, .trimmed = true };
+    } else {
+        // Reserve 1 byte for '\n' so the note always starts on its own line.
+        end = cap_text(text, keep_max -| 1).len;
+        if (end > 0) {
+            const out = try std.mem.concat(arena, u8, &.{ text[0..end], "\n", note });
+            return .{ .text = out, .trimmed = true };
+        }
     }
     const out = try std.mem.concat(arena, u8, &.{ text[0..end], note });
     return .{ .text = out, .trimmed = true };
+}
+
+/// Formats `s` as a safely escaped double-quoted Lua string literal for `Next step:` examples.
+pub fn quote_lua_string(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            '\t' => try out.appendSlice(arena, "\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try out.print(arena, "\\x{x:0>2}", .{c}),
+            else => try out.append(arena, c),
+        }
+    }
+    try out.append(arena, '"');
+    return out.items;
 }
 
 fn reorder_raw_tail(cols: [][]const u8, raw_tail_col: ?[]const u8) ?[]const u8 {
@@ -2713,4 +2742,18 @@ pub fn parse_string_array(arena: Allocator, val: ?JsonValue) Allocator.Error![]c
         if (item == .string) try list.append(arena, item.string);
     }
     return list.items;
+}
+
+test "file_query: trim_toon_to_budget separates note onto fresh line for single-line text" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long_line: [160]u8 = @splat('x');
+    const res = try trim_toon_to_budget(arena, &long_line, 100, "q1-aa");
+    try std.testing.expect(res.trimmed);
+    try std.testing.expect(res.text.len <= 100);
+    try std.testing.expect(
+        std.mem.find(u8, res.text, "\nshown: trimmed to 100B inline budget") != null,
+    );
 }
