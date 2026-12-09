@@ -32,6 +32,7 @@ pub fn attach_snippets(
     items: []const Item,
 ) Allocator.Error![]const u8 {
     if (items.len == 0 or root.len == 0) return report;
+    if (std.mem.find(u8, report, "Source at the failures:\n") != null) return report;
     var locs: std.ArrayList(failure_lines.FileLine) = .empty;
     // Prioritize error-severity items before warnings and notes.
     for ([_]bool{ true, false }) |errors_only| {
@@ -205,4 +206,8 @@ test "check_items: attach_snippets appends bounded context for project failures"
     const enriched = try attach_snippets(arena, testing.io, root, report, items);
     try testing.expect(std.mem.find(u8, enriched, "--- src/bad.zig:2 (lines 1-3) ---") != null);
     try testing.expect(std.mem.find(u8, enriched, ">    2 | const b = broken_ident;") != null);
+
+    const with_ctx = report ++ "\n\nSource at the failures:\nsrc/bad.zig:1-3\n";
+    const unchanged = try attach_snippets(arena, testing.io, root, with_ctx, items);
+    try testing.expectEqualStrings(with_ctx, unchanged);
 }

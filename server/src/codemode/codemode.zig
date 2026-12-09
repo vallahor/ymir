@@ -475,6 +475,10 @@ const Miss = struct {
 const Runner = struct {
     /// The result's arena: every text the runner keeps lives here.
     arena: Allocator,
+    /// Backing allocator for run-scoped speculative read prefetch, when enabled.
+    gpa: ?Allocator = null,
+    prefetch_source: []const u8 = "",
+    local_prefetched: []Prefetched = &.{},
     catalog: Catalog,
     options: Options,
     tools: []const Tool,
@@ -907,6 +911,9 @@ fn start_run_prefetch(
 ) Allocator.Error![]Prefetched {
     if (source.len == 0 or source.len > prefetch_module.SOURCE_BYTES_MAX) return &.{};
     if (options.stop.load(.acquire)) return &.{};
+    if (options.steered) |s| if (s.load(.acquire)) return &.{};
+    const max_prefetch = @min(RUN_PREFETCH_MAX, options.calls_max);
+    if (max_prefetch < 2) return &.{};
     if (!may_have_prefetch_reads(source)) return &.{};
 
     var parser: Parser = undefined;
@@ -922,7 +929,7 @@ fn start_run_prefetch(
     var unique: [RUN_PREFETCH_MAX]prefetch_module.Site = undefined;
     var count: usize = 0;
     for (extracted) |site| {
-        if (count >= RUN_PREFETCH_MAX) break;
+        if (count >= max_prefetch) break;
         const eligible = switch (site.tool) {
             .read, .grep, .find, .ls => true,
             .git_state, .code_outline, .search_index => false,
@@ -945,6 +952,7 @@ fn start_run_prefetch(
     errdefer drain_prefetched(gpa, catalog, started.items);
     for (unique[0..count]) |site| {
         if (options.stop.load(.acquire)) break;
+        if (options.steered) |s| if (s.load(.acquire)) break;
         const name = @tagName(site.tool);
         const args = try arena.dupe(u8, site.args);
         const started_ms: ?i64 = if (options.io) |io|
@@ -1211,17 +1219,13 @@ fn run_parsed(
     if (run_opts.context_window == 0) {
         run_opts.context_window = context_budget.active_window();
     }
-    var local_prefetched: []Prefetched = &.{};
     const prefetch_allowed = run_opts.prefetched.len == 0 and
         (run_opts.gate == null or
             (run_opts.gate.?.bound_mode == .optional and run_opts.prerun != null));
-    if (prefetch_allowed) {
-        local_prefetched = try start_run_prefetch(gpa, arena, catalog, source, &run_opts);
-        if (local_prefetched.len > 0) run_opts.prefetched = local_prefetched;
-    }
-    defer drain_prefetched(gpa, catalog, local_prefetched);
     var runner: Runner = .{
         .arena = arena,
+        .gpa = gpa,
+        .prefetch_source = if (prefetch_allowed) source else "",
         .catalog = catalog,
         .options = run_opts,
         .tools = try run_tools(arena, catalog, options.bash_preferred),
@@ -1232,6 +1236,7 @@ fn run_parsed(
         .top_spans = parser.ast.top_spans.items,
         .revert = revert_of(gpa, options),
     };
+    defer drain_prefetched(gpa, catalog, runner.local_prefetched);
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const run_options: engine.Options = .{
         .mem_limit = options.mem_limit,
@@ -1498,14 +1503,29 @@ fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Erro
     const seen = seen_tools(runner.tools);
     const names = try ev.arena.alloc([]const u8, seen.len);
     for (seen, names) |tool, *name| name.* = tool.name;
-    const problem = try name_check.check(
+    if (try name_check.check(
         ev.arena,
         tree,
         &ev.o,
         ev.globals,
         names,
-    ) orelse return null;
-    return try ev.arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
+    )) |problem| {
+        return try ev.arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
+    }
+    if (runner.prefetch_source.len > 0 and runner.options.prefetched.len == 0) {
+        const started = try start_run_prefetch(
+            runner.gpa.?,
+            runner.arena,
+            runner.catalog,
+            runner.prefetch_source,
+            &runner.options,
+        );
+        if (started.len > 0) {
+            runner.local_prefetched = started;
+            runner.options.prefetched = started;
+        }
+    }
+    return null;
 }
 
 fn revert_of(gpa: Allocator, options: Options) ?Revert {
