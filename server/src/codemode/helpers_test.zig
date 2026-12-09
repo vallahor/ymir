@@ -7347,3 +7347,97 @@ test "codemode helpers: text results support concat, string.*, re.*, and utf8.*"
         },
     });
 }
+
+test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+
+    const cases = [_][]const u8{
+        "return select(2, pcall(query, {db='app.db', from='items', " ++
+            "agg={n={count='*'}}, having={n={gt=1}}, format='rows'}))",
+        "return select(2, pcall(query, {from='ast', path='src', lang='zig', " ++
+            "match='(identifier)', inside='fn', captures={'fn'}}))",
+        "return select(2, pcall(query, {continue='q1-ab', limit=10}))",
+        "return select(2, pcall(query, {recall='s1-ab'}))",
+        "return select(2, pcall(query, {queries={{id='a', from='symbols', path='src'}}}))",
+    };
+    for (cases) |source| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            source,
+            .{ .stop = &stop },
+        );
+        // Without a coordination binding, valid field tables reach the binding error,
+        // never a field-validation or missing-from error.
+        try testing.expect(std.mem.find(u8, result.text, "not available") != null);
+    }
+
+    // Unsupported/phantom fields such as clone fail field validation.
+    const bad_clone = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(query, {clone='s1-ab'}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, bad_clone.text, "clone") != null);
+    try testing.expect(std.mem.find(u8, bad_clone.text, "not available") == null);
+
+    // Missing from AND missing continue/recall/queries still fails field check.
+    const missing = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(query, {limit=5}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, missing.text, "from") != null);
+
+    // signature("query") and contract("query") document the unified surface.
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return signature('query')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, sig.text, "db?:string") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "code_blocks") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "continue?:qid") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Structured Files") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Dep & Call Graph") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Git & Arch") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Observability") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Combos:") != null);
+
+    const ctr = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return contract('query')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, ctr.text, "continue") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "recall") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "queries") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "callee") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "pipe") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "tail") != null);
+
+    // New virtual-table and pipeline fields pass Lua argument validation.
+    const virt_fields = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(query, {from='git_churn', rev='HEAD', range='HEAD~5..HEAD', " ++
+            "base='main', window=20, symbol='foo', from_line=1, to_line=10, callee='bar', " ++
+            "tail=50, to='imports', pipe='callers', files={'a.zig'}}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, virt_fields.text, "not available") != null);
+}

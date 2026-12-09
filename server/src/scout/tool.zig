@@ -91,7 +91,7 @@ pub const Scout = struct {
     watch_scope: ?tree_module.ReadScope = null,
     library_roots: ?*LibraryRoots = null,
 
-    fn access_tree(scout: *const Scout) tree_module.Tree {
+    pub fn access_tree(scout: *const Scout) tree_module.Tree {
         var tree = scout.tree;
         tree.checkout = if (scout.store) |store| store.root else tree.checkout;
         tree.read_scope = scout.read_scope orelse tree.read_scope;
@@ -105,7 +105,7 @@ pub const Scout = struct {
     /// Resolves effective bounds: when `scout.bounds` is at defaults and an active model
     /// `context_window` is scoped via `WindowGuard`, scales bounds dynamically from it.
     /// Explicit caller/test customizations to `scout.bounds` are preserved untouched.
-    fn effective_bounds(scout: *const Scout) query.Bounds {
+    pub fn effective_bounds(scout: *const Scout) query.Bounds {
         const default_bounds: query.Bounds = .{};
         if (std.meta.eql(scout.bounds, default_bounds)) {
             if (context_budget.active()) |budget| {
@@ -1325,4 +1325,24 @@ test "ledger scout: render bound and status" {
     const listing = try scout.finish(arena, &dispatch, &ready, false);
     try testing.expect(std.mem.find(u8, listing.text, "[stored; not executed]") != null);
     try testing.expect(std.mem.find(u8, listing.text, "SECRET") == null);
+}
+
+pub const repo_query = @import("repo_query.zig");
+pub const file_query = @import("file_query.zig");
+pub const dep_graph = @import("dep_graph.zig");
+pub const git_query = @import("git_query.zig");
+
+test {
+    _ = repo_query;
+    _ = file_query;
+    _ = dep_graph;
+    _ = git_query;
+    _ = @import("repo_query_test.zig");
+    _ = @import("repo_query_bench_test.zig");
+    _ = @import("file_query_test.zig");
+    _ = @import("dep_graph_test.zig");
+    _ = @import("git_query_test.zig");
+    _ = @import("../syntax/universal.zig");
+    _ = @import("../syntax/universal_test.zig");
+    _ = @import("../syntax/ast_query.zig");
 }

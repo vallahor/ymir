@@ -35,6 +35,8 @@ pub const Options = struct {
     /// When set, a missing scout/scout_skip with no named paths returns the typed
     /// `input_check.InputRefusal.no_scout` refusal for this verb.
     verb: ?input_check.StartVerb = null,
+    /// Optional `query={{clone="<qid>"}}` handoff packets composed with `scout`/`scout_skip`.
+    query: ?Value = null,
 };
 
 pub fn prepare(
@@ -55,49 +57,89 @@ pub fn prepare_with(
     task: []const u8,
     options: Options,
 ) Allocator.Error!Result {
+    var combined_items: std.ArrayList(Value) = .empty;
+    var has_query_clones = false;
+    if (options.query) |qv| {
+        switch (qv) {
+            .object => {
+                const clone_val = qv.object.get("clone") orelse
+                    return refusal("a query handoff takes query={{clone=\"<qid>\"}}");
+                if (clone_val != .string or clone_val.string.len == 0 or qv.object.count() != 1) {
+                    return refusal("a query handoff takes query={{clone=\"<qid>\"}}");
+                }
+                try combined_items.append(arena, qv);
+                has_query_clones = true;
+            },
+            .array => |arr| {
+                if (arr.items.len == 0 or arr.items.len > ITEMS_MAX) {
+                    return refusal("query must contain 1..4 clone objects");
+                }
+                const bad_q = "a query handoff takes query={{clone=\"<qid>\"}}";
+                for (arr.items) |it| {
+                    if (it != .object) return refusal(bad_q);
+                    const clone_val = it.object.get("clone") orelse return refusal(bad_q);
+                    const bad_clone = clone_val != .string or clone_val.string.len == 0;
+                    if (bad_clone or it.object.count() != 1) return refusal(bad_q);
+                    try combined_items.append(arena, it);
+                }
+                has_query_clones = true;
+            },
+            else => return refusal("a query handoff takes query={{clone=\"<qid>\"}}"),
+        }
+    }
+
     if (skip) |reason| {
         if (std.mem.trim(u8, reason, " \t\r\n").len == 0) {
             return refusal("scout_skip must be a nonempty reason");
         }
         if (reason.len > BYTES_MAX) return refusal("scout_skip reason is too large");
         if (scout != null) return refusal("choose scout or scout_skip, not both");
-        switch (options.skip_policy) {
-            .allow_named_source => return .{ .text = "" },
-            .refuse_named_source => {
-                const named = try named_paths(arena, context, task, options.root);
-                // The task names source the receiver can read: a reason does not replace it.
-                if (named.len != 0) return refusal(try arena.print(
-                    "scout_skip refused: the task names checkout source. " ++
-                        "Send scout={{{{{s}}}}} or scout={{{{clone=\"<scout id>\"}}}}; " ++
-                        "a start with neither field runs this recipe itself",
-                    .{try scope_field(arena, named)},
-                ));
-                return .{ .text = "" };
-            },
+        if (!has_query_clones) {
+            switch (options.skip_policy) {
+                .allow_named_source => return .{ .text = "" },
+                .refuse_named_source => {
+                    const named = try named_paths(arena, context, task, options.root);
+                    // The task names source the receiver can read: a reason does not replace it.
+                    if (named.len != 0) return refusal(try arena.print(
+                        "scout_skip refused: the task names checkout source. " ++
+                            "Send scout={{{{{s}}}}} or scout={{{{clone=\"<scout id>\"}}}}; " ++
+                            "a start with neither field runs this recipe itself",
+                        .{try scope_field(arena, named)},
+                    ));
+                    return .{ .text = "" };
+                },
+            }
         }
     }
-    const named: []const []const u8 = if (scout == null)
-        try named_paths(arena, context, task, options.root)
-    else
-        &.{};
-    const value = scout orelse if (named.len != 0)
-        try named_recipe(arena, named)
-    else if (options.verb) |verb|
-        return refusal(try input_check.refusal_text(arena, .{
-            .refusal = .no_scout,
-            .verb = verb,
-            .field = "scout",
-        }))
-    else
-        return refusal(
-            "start requires receiver-local scout recipes or a nonempty scout_skip reason",
-        );
-    if (value != .array or value.array.items.len == 0 or value.array.items.len > ITEMS_MAX) {
-        return refusal("scout must contain 1..4 scoped objects");
+
+    if (scout) |sv| {
+        if (sv != .array or sv.array.items.len == 0 or sv.array.items.len > ITEMS_MAX) {
+            return refusal("scout must contain 1..4 scoped objects");
+        }
+        try combined_items.appendSlice(arena, sv.array.items);
+    } else if (!has_query_clones) {
+        const named = try named_paths(arena, context, task, options.root);
+        if (named.len != 0) {
+            const nr = try named_recipe(arena, named);
+            try combined_items.appendSlice(arena, nr.array.items);
+        } else if (options.verb) |verb| {
+            return refusal(try input_check.refusal_text(arena, .{
+                .refusal = .no_scout,
+                .verb = verb,
+                .field = "scout",
+            }));
+        } else {
+            return refusal(
+                "start requires receiver-local scout recipes or a nonempty scout_skip reason",
+            );
+        }
+    }
+    if (combined_items.items.len == 0 or combined_items.items.len > ITEMS_MAX) {
+        return refusal("scout/query handoff must contain 1..4 items total");
     }
     var packets: [ITEMS_MAX]Packet = undefined;
     var cloned = false;
-    for (value.array.items, packets[0..value.array.items.len]) |item, *packet| {
+    for (combined_items.items, packets[0..combined_items.items.len]) |item, *packet| {
         if (item != .object) return refusal("each scout object needs a scoped path");
         if (item.object.get("clone")) |clone| {
             if (clone != .string or item.object.count() != 1) {
@@ -113,7 +155,7 @@ pub fn prepare_with(
             packet.* = .{ .recipe = parsed.ok };
         }
     }
-    const slice = packets[0..value.array.items.len];
+    const slice = packets[0..combined_items.items.len];
     var data = try std.json.Stringify.valueAlloc(arena, slice, .{});
     if (data.len + FRAME_BYTES > BYTES_MAX) {
         if (!cloned) return refusal("scout selection is too large; select fewer scopes");

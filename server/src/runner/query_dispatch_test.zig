@@ -1,0 +1,857 @@
+//! Contract tests for unified `query{}` dispatch in `Coordination`.
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Coordination = @import("coordination.zig");
+const clock_module = @import("../clock.zig");
+const sqlite = @import("../store/sqlite.zig");
+const tree_module = @import("../scout/tree.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
+const Store = @import("../scout/store.zig");
+const Scout = @import("../scout/tool.zig").Scout;
+const start_scout = @import("../subagent/start_scout.zig");
+const input_check = @import("../subagent/input_check.zig");
+
+const DispatchFixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    sys_clock: clock_module.SystemClock,
+    root: []const u8,
+    coord: Coordination,
+    disk: tree_module.DiskTree,
+    tf: TreeFinder,
+    store: Store,
+    scout: Scout,
+
+    fn init(self: *DispatchFixture) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.arena_state = .init(testing.allocator);
+        errdefer self.arena_state.deinit();
+        const arena = self.arena_state.allocator();
+
+        try self.tmp.dir.createDirPath(testing.io, ".ymir/local/sessions/s_disp");
+        self.root = try self.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+        // Create source files for repo/AST queries.
+        try write_file(self.tmp.dir, "src/app.zig",
+            \\const std = @import("std");
+            \\
+            \\pub fn send_packet(dst: []const u8) void {
+            \\    const tag = "packet-v1";
+            \\    log_event(dst, tag);
+            \\}
+            \\
+            \\fn log_event(a: []const u8, b: []const u8) void {
+            \\    _ = a;
+            \\    _ = b;
+            \\}
+        );
+        try write_file(self.tmp.dir, "docs/guide.md",
+            \\# Guide
+            \\```zig
+            \\const x = 1;
+            \\```
+        );
+        try write_file(self.tmp.dir, "config/settings.json",
+            \\{"server": {"port": 8080, "host": "localhost"}}
+        );
+
+        // Create generic SQLite DB inside the repo.
+        const app_db_path = try std.fs.path.join(arena, &.{ self.root, "app.db" });
+        const app_db_z = try arena.dupeSentinel(u8, app_db_path, 0);
+        var app_db = try sqlite.Db.open(app_db_z, .read_write_create);
+        defer app_db.close();
+        try app_db.exec(
+            \\CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            \\CREATE TABLE items (
+            \\  id INTEGER PRIMARY KEY,
+            \\  team_id INTEGER REFERENCES teams(id),
+            \\  title TEXT NOT NULL,
+            \\  score INTEGER NOT NULL
+            \\);
+            \\INSERT INTO teams(id, name) VALUES (1, 'core'), (2, 'ui');
+            \\INSERT INTO items(id, team_id, title, score) VALUES
+            \\  (10, 1, 'alpha', 90),
+            \\  (11, 1, 'beta', 70),
+            \\  (12, 2, 'gamma', 85);
+        );
+
+        const project_db_path = try std.fs.path.join(
+            arena,
+            &.{ self.root, ".ymir/local/project.db" },
+        );
+        const planner_db_path = try std.fs.path.join(
+            arena,
+            &.{ self.root, ".ymir/local/planner.db" },
+        );
+        const session_db_path = try std.fs.path.join(
+            arena,
+            &.{ self.root, ".ymir/local/sessions/s_disp/session.db" },
+        );
+
+        self.sys_clock = .init(testing.io);
+        try self.coord.open(testing.allocator, testing.io, self.sys_clock.clock(), .{
+            .project_db = try arena.dupeSentinel(u8, project_db_path, 0),
+            .planner_db = try arena.dupeSentinel(u8, planner_db_path, 0),
+            .caller = .{
+                .id = "sup:s_disp",
+                .session = "s_disp",
+                .cwd = self.root,
+                .role = .main,
+            },
+            .root = self.root,
+            .session_db = session_db_path,
+        });
+        errdefer self.coord.deinit();
+
+        // Seed Ymir run rows for backward-compatibility tests.
+        try self.coord.db.exec(
+            \\INSERT INTO run(id, name, state, parent, session, created, ended, plan, step,
+            \\  data, answer, cost_reported, cost_estimate) VALUES
+            \\  ('yw_d1', 'first_run', 'done', 'sup:s_disp', 's_disp', 100, 150, '1', 1,
+            \\   '{"task":"Alpha task","role":"subagent"}', 'ok', 0.5, 0.5),
+            \\  ('yw_d2', 'second_run', 'failed', 'sup:s_disp', 's_disp', 200, 260, '1', 2,
+            \\   '{"task":"Beta task","role":"subagent"}', 'boom', 1.2, 1.2);
+        );
+
+        self.disk = .{ .io = testing.io, .root = self.tmp.dir };
+        self.tf = .{ .io = testing.io };
+        self.store = Store.init(testing.allocator, "dq".*);
+        self.store.root = self.root;
+        errdefer self.store.deinit();
+
+        var t = self.disk.tree();
+        t.checkout = self.root;
+        self.scout = .{
+            .io = testing.io,
+            .tree = t,
+            .finder = self.tf.finder(),
+            .store = &self.store,
+            .session = "s_disp",
+        };
+        self.coord.scout = &self.scout;
+        self.coord.coordinator.scout = .{ .scout = &self.scout, .gate = .{} };
+    }
+
+    fn deinit(self: *DispatchFixture) void {
+        self.coord.deinit();
+        self.store.deinit();
+        self.tf.deinit();
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+};
+
+fn write_file(dir: std.Io.Dir, rel_path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(rel_path)) |parent| {
+        try dir.createDirPath(testing.io, parent);
+    }
+    var file = try dir.createFile(testing.io, rel_path, .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, data);
+}
+
+fn parse_json(arena: Allocator, raw: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{
+        .allocate = .alloc_always,
+    });
+}
+
+fn extract_qid(arena: Allocator, details_json: []const u8) ![]const u8 {
+    const val = try parse_json(arena, details_json);
+    const qv = val.object.get("qid") orelse return error.TestUnexpectedResult;
+    return qv.string;
+}
+
+test "query dispatch: Ymir entities, generic db=, and SQL qid continue/from refinement" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // 1. Ymir entity backward compatibility
+    const ymir_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"state\":\"failed\"},\"select\":[\"id\",\"state\"]}",
+    );
+    try testing.expect(!ymir_res.failed);
+    try testing.expect(std.mem.find(u8, ymir_res.text, "yw_d2") != null);
+    try testing.expect(std.mem.find(u8, ymir_res.text, "yw_d1") == null);
+
+    // 2. Generic db= with FK dot-path and limit=1 for pagination
+    const db_res = try fx.coord.query(
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"items\",\"select\":[\"title\",\"team.name\",\"score\"]," ++
+            "\"order\":[\"id\"],\"limit\":1}",
+    );
+    try testing.expect(!db_res.failed);
+    try testing.expect(std.mem.find(u8, db_res.text, "alpha") != null);
+    try testing.expect(std.mem.find(u8, db_res.text, "core") != null);
+    const sql_qid = try extract_qid(arena, db_res.details_json);
+    try testing.expect(sql_qid.len > 0);
+
+    // 3. SQL continue=<qid> advances to next page
+    const cont_args = try std.fmt.allocPrint(arena, "{{\"continue\":\"{s}\"}}", .{sql_qid});
+    const cont_res = try fx.coord.query(arena, cont_args);
+    try testing.expect(!cont_res.failed);
+    try testing.expect(std.mem.find(u8, cont_res.text, "beta") != null);
+
+    // 4. SQL from=<qid> refines stored query
+    const ref_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"where\":{{\"score\":{{\"ge\":85}}}},\"limit\":10}}",
+        .{sql_qid},
+    );
+    const ref_res = try fx.coord.query(arena, ref_args);
+    try testing.expect(!ref_res.failed);
+    try testing.expect(std.mem.find(u8, ref_res.text, "alpha") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "gamma") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "beta") == null);
+}
+
+test "query dispatch: repo universal entities, from=ast, continue/from/recall/clone, scout compat" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // 1. Universal entities: strings, calls, symbols, pairs, code_blocks
+    const strings_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"strings\",\"path\":\"src\"}",
+    );
+    try testing.expect(!strings_res.failed);
+    try testing.expect(std.mem.find(u8, strings_res.text, "packet-v1") != null);
+    // Ensure details_json carries "text" for codemode Lua text_result compatibility
+    const strings_json = try parse_json(arena, strings_res.details_json);
+    try testing.expect(strings_json.object.get("text") != null);
+
+    const calls_res = try fx.coord.query(arena, "{\"from\":\"calls\",\"path\":\"src\"}");
+    try testing.expect(!calls_res.failed);
+    try testing.expect(std.mem.find(u8, calls_res.text, "log_event") != null);
+
+    const syms_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\",\"limit\":1}",
+    );
+    try testing.expect(!syms_res.failed);
+    const repo_qid = try extract_qid(arena, syms_res.details_json);
+    try testing.expect(repo_qid.len > 0);
+
+    const pairs_res = try fx.coord.query(arena, "{\"from\":\"pairs\",\"path\":\"config\"}");
+    try testing.expect(!pairs_res.failed);
+    try testing.expect(std.mem.find(u8, pairs_res.text, "8080") != null);
+
+    const blocks_res = try fx.coord.query(arena, "{\"from\":\"code_blocks\",\"path\":\"docs\"}");
+    try testing.expect(!blocks_res.failed);
+    try testing.expect(std.mem.find(u8, blocks_res.text, "zig") != null);
+
+    // 2. Level 2 from="ast"
+    const ast_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"ast\",\"path\":\"src\",\"lang\":\"zig\"," ++
+            "\"match\":\"(function_declaration name: (identifier) @fn)\"}",
+    );
+    try testing.expect(!ast_res.failed);
+    try testing.expect(std.mem.find(u8, ast_res.text, "send_packet") != null);
+
+    // 3. Repo continue=<qid> and from=<qid> refinement
+    const cont_args = try std.fmt.allocPrint(arena, "{{\"continue\":\"{s}\"}}", .{repo_qid});
+    const cont_res = try fx.coord.query(arena, cont_args);
+    try testing.expect(!cont_res.failed);
+
+    const ref_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"where\":{{\"name\":\"send_packet\"}}}}",
+        .{repo_qid},
+    );
+    const ref_res = try fx.coord.query(arena, ref_args);
+    try testing.expect(!ref_res.failed);
+    try testing.expect(std.mem.find(u8, ref_res.text, "send_packet") != null);
+
+    // 4. Repo recall=<qid>
+    const rec_args = try std.fmt.allocPrint(arena, "{{\"recall\":\"{s}\"}}", .{repo_qid});
+    const rec_res = try fx.coord.query(arena, rec_args);
+    try testing.expect(!rec_res.failed);
+    try testing.expect(std.mem.find(u8, rec_res.text, "recalled") != null);
+
+    // 5. Subagent scout={{clone="<id>"}} handoff via start_scout.prepare
+    const clone_json_str = try std.fmt.allocPrint(arena, "[{{\"clone\":\"{s}\"}}]", .{repo_qid});
+    const clone_val = try parse_json(arena, clone_json_str);
+    const prep = try start_scout.prepare(
+        arena,
+        fx.coord.coordinator.scout,
+        clone_val,
+        null,
+        "inspect symbols",
+    );
+    try testing.expect(!prep.failed);
+    try testing.expect(std.mem.find(u8, prep.text, repo_qid) != null);
+
+    // 6. Existing tools.scout continues to work on the same session Scout/Store
+    const scout_res = try fx.scout.call(
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
+        false,
+    );
+    try testing.expect(!scout_res.failed);
+    try testing.expect(std.mem.find(u8, scout_res.text, "app.zig") != null);
+}
+
+test "query dispatch: unknown handle and mixed-backend batch errors" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Unknown handle in continue=
+    const bad_cont = try fx.coord.query(arena, "{\"continue\":\"q99-zz\"}");
+    try testing.expect(bad_cont.failed);
+    try testing.expect(std.mem.find(u8, bad_cont.text, "unknown query handle") != null);
+
+    // Unknown handle in from=
+    const bad_from = try fx.coord.query(arena, "{\"from\":\"s99-zz\"}");
+    try testing.expect(bad_from.failed);
+    try testing.expect(std.mem.find(u8, bad_from.text, "unknown query handle") != null);
+
+    // Mixed SQL + repo batch rejected with clear actionable error
+    const mixed = try fx.coord.query(
+        arena,
+        "{\"queries\":[{\"id\":\"a\",\"from\":\"runs\"}," ++
+            "{\"id\":\"b\",\"from\":\"symbols\",\"path\":\"src\"}]}",
+    );
+    try testing.expect(mixed.failed);
+    try testing.expect(std.mem.find(u8, mixed.text, "mixed SQL and repo") != null);
+
+    // Null-safe scout check when scout is detached
+    fx.coord.scout = null;
+    fx.coord.coordinator.scout = null;
+    const no_scout = try fx.coord.query(arena, "{\"from\":\"symbols\",\"path\":\"src\"}");
+    try testing.expect(no_scout.failed);
+    try testing.expect(std.mem.find(u8, no_scout.text, "active session scout") != null);
+}
+
+test "query dispatch: top-level db batch routes repo-named tables to SQL" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Add SQLite tables whose names collide with repo entities (`files`, `comments`).
+    const app_db_path = try std.fs.path.join(arena, &.{ fx.root, "app.db" });
+    const app_db_z = try arena.dupeSentinel(u8, app_db_path, 0);
+    {
+        var app_db = try sqlite.Db.open(app_db_z, .read_write);
+        defer app_db.close();
+        try app_db.exec(
+            \\CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            \\CREATE TABLE comments (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+            \\INSERT INTO files(id, name) VALUES (1, 'sql_file_row');
+            \\INSERT INTO comments(id, body) VALUES (1, 'sql_comment_row');
+        );
+    }
+
+    // (a) Top-level db= batch with table names `files` and `comments` dispatches to .sql.
+    const sql_batch = try fx.coord.query(
+        arena,
+        "{\"db\":\"app.db\",\"queries\":{\"a\":{\"from\":\"files\"}," ++
+            "\"b\":{\"from\":\"comments\"}}}",
+    );
+    try testing.expect(!sql_batch.failed);
+    try testing.expect(std.mem.find(u8, sql_batch.text, "sql_file_row") != null);
+    try testing.expect(std.mem.find(u8, sql_batch.text, "sql_comment_row") != null);
+
+    // (b) Genuinely mixed batch (top-level db= with explicit repo dispatch key path=) still fails.
+    const mixed = try fx.coord.query(
+        arena,
+        "{\"db\":\"app.db\",\"queries\":{\"a\":{\"from\":\"files\",\"path\":\"src\"}}}",
+    );
+    try testing.expect(mixed.failed);
+    try testing.expect(std.mem.find(u8, mixed.text, "mixed SQL and repo") != null);
+}
+
+test "query dispatch: pre-set stop and expired deadline abort repo query cleanly" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    var canceled: std.atomic.Value(bool) = .init(true);
+    const stopped = try fx.coord.query_with(
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\"}",
+        &canceled,
+        null,
+    );
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.find(u8, stopped.text, "interrupted") != null);
+
+    var open_stop: std.atomic.Value(bool) = .init(false);
+    const expired_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() - 1;
+    const timed_out = try fx.coord.query_with(
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\"}",
+        &open_stop,
+        expired_ms,
+    );
+    try testing.expect(timed_out.failed);
+    try testing.expect(std.mem.find(u8, timed_out.text, "deadline") != null);
+}
+
+test "query dispatch: deterministic qid handoff via subagent query={{clone=<qid>}}" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // 1. Run a repo query to obtain a stored qid packet in compact TOON/fx2 format.
+    const sym_res = try fx.coord.query(arena, "{\"from\":\"symbols\",\"path\":\"src\"}");
+    try testing.expect(!sym_res.failed);
+    try testing.expect(std.mem.startsWith(u8, sym_res.text, "summary: symbols ("));
+    const sym_json = try parse_json(arena, sym_res.details_json);
+    const repo_qid = sym_json.object.get("qid").?.string;
+    try testing.expect(repo_qid.len > 0);
+
+    // 2. input_check accepts `query={{clone="<qid>"}}` as a valid scope without scout/scout_skip.
+    const check_json = try std.fmt.allocPrint(
+        arena,
+        "{{\"task\":\"inspect packet\",\"accept\":[\"zig build check\"]," ++
+            "\"query\":[{{\"clone\":\"{s}\"}}]}}",
+        .{repo_qid},
+    );
+    const check_obj = (try parse_json(arena, check_json)).object;
+    const refusal = try input_check.validate_json(arena, .code, check_obj, .{});
+    try testing.expect(refusal == null);
+
+    // 3. start_scout.prepare_with clones the qid packet deterministically via `options.query`.
+    const clone_json_str = try std.fmt.allocPrint(arena, "[{{\"clone\":\"{s}\"}}]", .{repo_qid});
+    const clone_val = try parse_json(arena, clone_json_str);
+    const prep = try start_scout.prepare_with(
+        arena,
+        fx.coord.coordinator.scout,
+        null,
+        null,
+        "inspect symbols",
+        .{ .query = clone_val },
+    );
+    try testing.expect(!prep.failed);
+    try testing.expect(std.mem.find(u8, prep.text, repo_qid) != null);
+    try testing.expect(std.mem.find(u8, prep.text, "send_packet") != null);
+
+    // 4. Composes cleanly with `scout_skip` without failing.
+    const prep_with_skip = try start_scout.prepare_with(
+        arena,
+        fx.coord.coordinator.scout,
+        null,
+        "extra context already in query clone",
+        "inspect symbols",
+        .{ .query = clone_val },
+    );
+    try testing.expect(!prep_with_skip.failed);
+    try testing.expect(std.mem.find(u8, prep_with_skip.text, repo_qid) != null);
+}
+
+fn run_git_cmd(arena: Allocator, cwd: []const u8, argv: []const []const u8) !void {
+    const res = try std.process.run(arena, testing.io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+    });
+    switch (res.term) {
+        .exited => |code| if (code != 0) return error.GitCommandFailed,
+        else => return error.GitCommandFailed,
+    }
+}
+
+test "query dispatch: virtual backends file, graph (vs AST), and obs" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Seed extra files for file_query, dep_graph, and obs_query.
+    try write_file(fx.tmp.dir, ".env",
+        \\APP_ENV=staging
+        \\API_SECRET=super_secret_token_999
+    );
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+    try write_file(fx.tmp.dir, "logs/run.log",
+        \\2026-12-09T01:00:00Z INFO server started
+        \\2026-12-09T01:00:01Z ERROR timeout waiting for peer
+        \\2026-12-09T01:00:02Z WARN retrying connection
+    );
+
+    // 1. .file backend: json and env (with secret masking)
+    const json_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\"}",
+    );
+    try testing.expect(!json_res.failed);
+    try testing.expect(std.mem.find(u8, json_res.text, "8080") != null);
+    const json_qid = try extract_qid(arena, json_res.details_json);
+    try testing.expect(json_qid.len > 0);
+
+    const env_res = try fx.coord.query(arena, "{\"from\":\"env\",\"path\":\".env\"}");
+    try testing.expect(!env_res.failed);
+    try testing.expect(std.mem.find(u8, env_res.text, "staging") != null);
+    try testing.expect(std.mem.find(u8, env_res.text, "[REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, env_res.text, "super_secret_token_999") == null);
+
+    // 2. .graph backend: plain imports and callers
+    const imp_res = try fx.coord.query(arena, "{\"from\":\"imports\",\"path\":\"src\"}");
+    try testing.expect(!imp_res.failed);
+    try testing.expect(std.mem.find(u8, imp_res.text, "app.zig") != null);
+
+    const callers_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"callers\",\"path\":\"src\",\"callee\":\"send_packet\"}",
+    );
+    try testing.expect(!callers_res.failed);
+    try testing.expect(std.mem.find(u8, callers_res.text, "src/net.zig") != null);
+
+    // 3. imports with AST-specific `match` routes to .repo instead of .graph
+    const ast_imp_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src\",\"lang\":\"zig\"," ++
+            "\"match\":\"(builtin_call_expression) @imp\"}",
+    );
+    try testing.expect(!ast_imp_res.failed);
+    try testing.expect(std.mem.startsWith(u8, ast_imp_res.text, "summary: imports ("));
+
+    // 4. .obs backend: logs, procs, diagnostics
+    const logs_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"logs\",\"path\":\"logs/run.log\",\"where\":{\"level\":\"error\"}}",
+    );
+    try testing.expect(!logs_res.failed);
+    try testing.expect(std.mem.find(u8, logs_res.text, "timeout waiting for peer") != null);
+    try testing.expect(std.mem.find(u8, logs_res.text, "server started") == null);
+
+    const procs_res = try fx.coord.query(arena, "{\"from\":\"procs\"}");
+    try testing.expect(!procs_res.failed);
+
+    const diag_res = try fx.coord.query(arena, "{\"from\":\"diagnostics\"}");
+    try testing.expect(!diag_res.failed);
+}
+
+test "query dispatch: git backend, virtual qid ops, and cross-source pipelines" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Create a second file and initialize a real git repository in fx.root.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+    try write_file(fx.tmp.dir, "config/extra.json",
+        \\{"feature": {"enabled": true, "retries": 3}}
+    );
+
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{
+        "git",
+        "add",
+        "src/app.zig",
+        "src/net.zig",
+        "config/settings.json",
+        "config/extra.json",
+    });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Initial commit" });
+
+    // Second commit modifying src/net.zig so commits/git_churn have history.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.1");
+        \\}
+    );
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Update peer address" });
+
+    // Unstaged modification for status and diff.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.2");
+        \\}
+    );
+
+    // 1. .git backend: commits, status, diff, git_churn
+    const commits_res = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
+    try testing.expect(!commits_res.failed);
+    try testing.expect(std.mem.find(u8, commits_res.text, "Update peer address") != null);
+    const commits_qid = try extract_qid(arena, commits_res.details_json);
+    try testing.expect(commits_qid.len > 0);
+
+    // 2. Virtual handle continue=r.qid advances pagination
+    const cont_args = try std.fmt.allocPrint(arena, "{{\"continue\":\"{s}\"}}", .{commits_qid});
+    const cont_res = try fx.coord.query(arena, cont_args);
+    try testing.expect(!cont_res.failed);
+    try testing.expect(std.mem.find(u8, cont_res.text, "Initial commit") != null);
+
+    // 3. Virtual handle recall=r.qid returns cached output without re-executing
+    const rec_args = try std.fmt.allocPrint(arena, "{{\"recall\":\"{s}\"}}", .{commits_qid});
+    const rec_res = try fx.coord.query(arena, rec_args);
+    try testing.expect(!rec_res.failed);
+    try testing.expectEqualStrings(cont_res.text, rec_res.text);
+
+    // 4. Same-source refinement from=r.qid merges new where/limit onto stored spec
+    const ref_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"where\":{{\"subject\":{{\"contains\":\"Initial\"}}}},\"limit\":5}}",
+        .{commits_qid},
+    );
+    const ref_res = try fx.coord.query(arena, ref_args);
+    try testing.expect(!ref_res.failed);
+    try testing.expect(std.mem.find(u8, ref_res.text, "Initial commit") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "Update peer address") == null);
+
+    const status_res = try fx.coord.query(arena, "{\"from\":\"status\"}");
+    try testing.expect(!status_res.failed);
+    try testing.expect(std.mem.find(u8, status_res.text, "src/net.zig") != null);
+
+    const diff_res = try fx.coord.query(arena, "{\"from\":\"diff\"}");
+    try testing.expect(!diff_res.failed);
+    try testing.expect(std.mem.find(u8, diff_res.text, "src/net.zig") != null);
+    const diff_qid = try extract_qid(arena, diff_res.details_json);
+    try testing.expect(diff_qid.len > 0);
+
+    const churn_res = try fx.coord.query(arena, "{\"from\":\"git_churn\",\"window\":10}");
+    try testing.expect(!churn_res.failed);
+    try testing.expect(std.mem.find(u8, churn_res.text, "src/net.zig") != null);
+
+    // 5. Cross-source qid pipeline Syntax A: from=r.qid, to="callers" and pipe="imports"
+    const pipe_to_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"callers\",\"callee\":\"send_packet\"}}",
+        .{diff_qid},
+    );
+    const pipe_to_res = try fx.coord.query(arena, pipe_to_args);
+    try testing.expect(!pipe_to_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_to_res.text, "src/net.zig") != null);
+
+    const pipe_alias_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"pipe\":\"imports\"}}",
+        .{diff_qid},
+    );
+    const pipe_alias_res = try fx.coord.query(arena, pipe_alias_args);
+    try testing.expect(!pipe_alias_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_alias_res.text, "app.zig") != null);
+
+    // 6. Cross-source qid pipeline Syntax B: from="imports", paths=r.qid (and repo handle -> file)
+    const paths_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"imports\",\"paths\":\"{s}\"}}",
+        .{diff_qid},
+    );
+    const paths_pipe_res = try fx.coord.query(arena, paths_pipe_args);
+    try testing.expect(!paths_pipe_res.failed);
+    try testing.expect(std.mem.find(u8, paths_pipe_res.text, "app.zig") != null);
+
+    // Repo handle -> file query via Syntax B (path=repo_qid)
+    const repo_files = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"path\":\"config\",\"where\":{\"path\":{\"contains\":\"settings\"}}}",
+    );
+    try testing.expect(!repo_files.failed);
+    const repo_qid = try extract_qid(arena, repo_files.details_json);
+    const repo_to_json_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"json\",\"paths\":\"{s}\"}}",
+        .{repo_qid},
+    );
+    const repo_to_json = try fx.coord.query(arena, repo_to_json_args);
+    try testing.expect(!repo_to_json.failed);
+    try testing.expect(std.mem.find(u8, repo_to_json.text, "8080") != null);
+    try testing.expect(std.mem.find(u8, repo_to_json.text, "retries") == null);
+
+    // 7. Empty-paths source handle returns clean empty result with helpful note (no full repo scan)
+    const empty_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"imports\"}}",
+        .{commits_qid},
+    );
+    const empty_pipe = try fx.coord.query(arena, empty_pipe_args);
+    try testing.expect(!empty_pipe.failed);
+    try testing.expect(std.mem.find(u8, empty_pipe.text, "0 paths in source handle") != null);
+}
+
+test "query dispatch: error-as-prompt on missing from or unknown handle" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const missing = try fx.coord.query(arena, "{}");
+    try testing.expect(missing.failed);
+    try testing.expect(std.mem.find(u8, missing.text, "Next step:") != null);
+
+    const unknown = try fx.coord.query(arena, "{\"continue\":\"q99-zz\"}");
+    try testing.expect(unknown.failed);
+    try testing.expect(std.mem.find(u8, unknown.text, "Next step:") != null);
+}
+
+test "query dispatch: git_coupled and imports resolved_path cross-source pipelines" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Co-change 1" });
+
+    // Second co-change touching both src/app.zig and src/net.zig so git_coupled pairs them.
+    try write_file(fx.tmp.dir, "src/app.zig",
+        \\pub fn send_packet(addr: []const u8) void {
+        \\    log_event("packet-v2", addr);
+        \\}
+        \\
+        \\fn log_event(tag: []const u8, addr: []const u8) void {
+        \\    _ = tag;
+        \\    _ = addr;
+        \\}
+    );
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.1");
+        \\}
+    );
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Co-change 2" });
+
+    // 1. git_coupled emits file_a / file_b -> piping into symbols must extract both paths.
+    const coupled_res = try fx.coord.query(arena, "{\"from\":\"git_coupled\",\"window\":10}");
+    try testing.expect(!coupled_res.failed);
+    try testing.expect(std.mem.find(u8, coupled_res.text, "src/app.zig") != null);
+    try testing.expect(std.mem.find(u8, coupled_res.text, "src/net.zig") != null);
+    const coupled_qid = try extract_qid(arena, coupled_res.details_json);
+    try testing.expect(coupled_qid.len > 0);
+
+    const coupled_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"symbols\",\"path\":\"src\"}}",
+        .{coupled_qid},
+    );
+    const coupled_pipe = try fx.coord.query(arena, coupled_pipe_args);
+    try testing.expect(!coupled_pipe.failed);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "0 paths in source handle") == null);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "send_packet") != null);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "dispatch") != null);
+
+    // 2. imports on src/net.zig emits resolved_path="src/app.zig" -> piping into strings
+    // must reach "packet-v2" which exists only in src/app.zig, and ignore conflicting path=.
+    const imports_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src/net.zig\"}",
+    );
+    try testing.expect(!imports_res.failed);
+    try testing.expect(std.mem.find(u8, imports_res.text, "src/app.zig") != null);
+    const imports_qid = try extract_qid(arena, imports_res.details_json);
+    try testing.expect(imports_qid.len > 0);
+
+    const imports_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"strings\",\"paths\":\"{s}\",\"path\":\"src/net.zig\"}}",
+        .{imports_qid},
+    );
+    const imports_pipe = try fx.coord.query(arena, imports_pipe_args);
+    try testing.expect(!imports_pipe.failed);
+    try testing.expect(std.mem.find(u8, imports_pipe.text, "packet-v2") != null);
+
+    // 3. Virtual handle continue accepts explicit offset override.
+    const commits_res = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
+    try testing.expect(!commits_res.failed);
+    const commits_qid = try extract_qid(arena, commits_res.details_json);
+    const jump_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"continue\":\"{s}\",\"offset\":0,\"limit\":1}}",
+        .{commits_qid},
+    );
+    const jump_res = try fx.coord.query(arena, jump_args);
+    try testing.expect(!jump_res.failed);
+    try testing.expect(std.mem.find(u8, jump_res.text, "Co-change 2") != null);
+}
+
+test "query dispatch: handle path confinement drops traversal, NUL, and root-only entries" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Save a virtual handle containing unsafe paths alongside one valid path.
+    const qid = try fx.coord.query_state.virtual_handles.save_with_id(
+        "q77-aa",
+        .file,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        1,
+        false,
+        &.{
+            "../secret",
+            "a/../../etc/passwd",
+            "src/app\x00.zig",
+            ".",
+            "./",
+            "/etc/passwd",
+            "src/app.zig",
+        },
+    );
+    const vh = fx.coord.query_state.virtual_handles.get(qid) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), vh.paths.len);
+    try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
+
+    // Handle containing only unsafe paths yields 0 stored paths and skips downstream scan.
+    const unsafe_qid = try fx.coord.query_state.virtual_handles.save_with_id(
+        "q78-bb",
+        .file,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        0,
+        false,
+        &.{ "../secret", "a/../../etc/passwd", "a\x00b", ".", "./" },
+    );
+    const pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"symbols\"}}",
+        .{unsafe_qid},
+    );
+    const pipe_res = try fx.coord.query(arena, pipe_args);
+    try testing.expect(!pipe_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_res.text, "0 paths in source handle") != null);
+}

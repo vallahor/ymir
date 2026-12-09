@@ -387,6 +387,16 @@ pub fn live_handle(store: *Store, session: []const u8, id: []const u8, now_ms: i
     return store.owned(&slot.record, session);
 }
 
+pub fn has_short(store: *Store, session: []const u8, short: []const u8, now_ms: i64) bool {
+    store.expire(now_ms);
+    for (&store.slots) |*slot| {
+        if (!slot.used or slot.record.text.len == 0) continue;
+        if (!std.mem.eql(u8, slot.record.short, short)) continue;
+        return store.owned(&slot.record, session);
+    }
+    return false;
+}
+
 /// Attach the rendered evidence to its target record rather than taking another slot.
 pub fn put_evidence(
     store: *Store,

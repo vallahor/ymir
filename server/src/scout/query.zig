@@ -595,7 +595,7 @@ pub fn option(v: ?JsonValue, default: u32, min: u32) ?u32 {
     return @intCast(n);
 }
 
-const Source = struct {
+pub const Source = struct {
     path: []const u8,
     kind: tree_module.Kind,
     language: ?line_finder.Language,
@@ -1173,6 +1173,48 @@ fn load_tier_parallel(
 
 /// Every file and folder under the roots, once, in tier order; the files a query reads are
 /// loaded, source code first, so the source bound stops in prose and data before code.
+pub const Collected = struct {
+    sources: []Source,
+    partial: bool = false,
+    entries_out: bool = false,
+    blocked: bool = false,
+};
+
+/// Reuses scout's walk, ignore rules, admission checks, parallel file loading, and bounds
+/// for repository queries (`repo_query.zig`) without duplicating discovery logic.
+pub fn collect_sources(
+    io: std.Io,
+    arena: Allocator,
+    tree: Tree,
+    finder: Finder,
+    bounds: Bounds,
+    roots: []const []const u8,
+    load_content: bool,
+) Allocator.Error!Collected {
+    var scan: Scan = .{
+        .io = io,
+        .started = std.Io.Timestamp.now(io, .awake),
+        .arena = arena,
+        .tree = tree,
+        .finder = finder,
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+        .scan_left = bounds.scan_bytes_max,
+    };
+    const dummy = [_]Query{.{
+        .id = "q",
+        .op = if (load_content) .occurrences else .files,
+    }};
+    const sources = try collect(&scan, roots, &dummy);
+    return .{
+        .sources = sources,
+        .partial = scan.partial,
+        .entries_out = scan.entries_out,
+        .blocked = scan.blocked,
+    };
+}
+
 fn collect(
     scan: *Scan,
     roots: []const []const u8,

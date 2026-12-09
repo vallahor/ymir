@@ -1,0 +1,2357 @@
+//! Unified declarative SQLite `query{}` backend:
+//! - Omitted `db`: enhanced Ymir entities (100% backward compatible with `subagent/query.zig`).
+//! - Generic `db="project"|"planner"|"session"|<run_id>|"path/to.db"`: schema + FK introspection,
+//!   auto-FK dot-path LEFT JOINs, CTEs (`with`), full operator/agg/having/format suite, and
+//!   `db_read` security enforcement (path admission, no-follow, trusted_schema=OFF, anti-secrets,
+//!   cross-session/project lock checks, and per-call SQLite work limits).
+//! - Session-scoped `qid` pagination (`continue="<qid>"`) and refinement (`from="<qid>"`),
+//!   batch execution (`queries={...}`), and partial execution with `did_you_mean` issues.
+const std = @import("std");
+const sqlite = @import("../store/sqlite.zig");
+const Query = @import("../subagent/query.zig");
+const db_read = @import("db_read.zig");
+const query_session = @import("query_session.zig");
+const peer = @import("../policy/peer.zig");
+const model_text = @import("../harness/model_text.zig");
+const Result = @import("../codemode/catalog.zig").Result;
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Writer = std.Io.Writer;
+
+pub const Session = query_session.Session;
+
+pub const Options = struct {
+    session: ?*Session = null,
+    stop: ?*const std.atomic.Value(bool) = null,
+    deadline_ms: ?i64 = null,
+};
+
+const ArgKey = enum {
+    db,
+    from,
+    where,
+    select,
+    group,
+    agg,
+    having,
+    order,
+    limit,
+    offset,
+    format,
+    slice,
+    full,
+    with,
+    @"continue",
+    queries,
+    of,
+    count,
+    by,
+    project,
+    partial,
+};
+
+const LogicalKey = enum { any, not };
+
+/// Closed set of accepted `where` operators including forgiving aliases.
+const SqlWhereOp = enum {
+    ne,
+    gt,
+    lt,
+    ge,
+    le,
+    like,
+    in,
+    one_of,
+    any_of,
+    not_in,
+    null,
+    contains,
+    icontains,
+    prefix,
+    starts_with,
+    suffix,
+    ends_with,
+    between,
+    any,
+    not,
+
+    fn to_operator(op: SqlWhereOp) Query.Operator {
+        return switch (op) {
+            .ne => .ne,
+            .gt => .gt,
+            .lt => .lt,
+            .ge => .ge,
+            .le => .le,
+            .like => .like,
+            .in, .one_of, .any_of => .in,
+            .not_in => .not_in,
+            .null => .null,
+            .contains => .contains,
+            .icontains => .icontains,
+            .prefix, .starts_with => .prefix,
+            .suffix, .ends_with => .suffix,
+            .between => .between,
+            .any => .any,
+            .not => .not,
+        };
+    }
+
+    fn canonical_name(op: SqlWhereOp) []const u8 {
+        return @tagName(op.to_operator());
+    }
+};
+
+const SQL_WHERE_OP_NAMES = blk: {
+    const fields = @typeInfo(SqlWhereOp).@"enum".field_names;
+    var arr: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |f, i| arr[i] = f;
+    break :blk arr;
+};
+
+const OrderDir = enum { asc, desc };
+const OrderSpec = struct { field: []const u8, desc: bool };
+
+fn parse_order_spec(raw: []const u8) OrderSpec {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return .{ .field = "", .desc = false };
+    if (trimmed[0] == '-') {
+        return .{ .field = std.mem.trim(u8, trimmed[1..], " \t"), .desc = true };
+    }
+    if (trimmed[0] == '+') {
+        return .{ .field = std.mem.trim(u8, trimmed[1..], " \t"), .desc = false };
+    }
+    if (std.mem.findLastAny(u8, trimmed, " \t")) |sp| {
+        const tail = trimmed[sp + 1 ..];
+        var low_buf: [8]u8 = undefined;
+        if (tail.len <= low_buf.len) {
+            for (tail, 0..) |c, i| low_buf[i] = std.ascii.toLower(c);
+            if (std.meta.stringToEnum(OrderDir, low_buf[0..tail.len])) |dir| {
+                const field = std.mem.trimEnd(u8, trimmed[0..sp], " \t");
+                return .{ .field = field, .desc = dir == .desc };
+            }
+        }
+    }
+    return .{ .field = trimmed, .desc = false };
+}
+
+const YmirEntity = enum {
+    runs,
+    events,
+    mail,
+    messages,
+    settings,
+    session_settings,
+    kv,
+    lessons,
+    plans,
+    steps,
+    criteria,
+    entries,
+    decisions,
+    plan_runs,
+    plan_sessions,
+    reports,
+    checks,
+    projects,
+    sessions,
+    branches,
+    reviews,
+    created,
+    backlog,
+    requests,
+    commitments,
+    commitment_parts,
+    strategies,
+};
+
+const SafeFieldAlias = enum {
+    from,
+    to,
+    head,
+    summary,
+    created_at,
+    updated_at,
+};
+
+fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
+    const entity = std.meta.stringToEnum(YmirEntity, from_name) orelse return col;
+    const alias = std.meta.stringToEnum(SafeFieldAlias, col) orelse return col;
+    return switch (entity) {
+        .mail => switch (alias) {
+            .from => "sender",
+            .to => "recipient",
+            .created_at => "at",
+            else => col,
+        },
+        .runs => switch (alias) {
+            .head => "branch",
+            .summary => "answer",
+            .created_at => "created",
+            else => col,
+        },
+        .created => col,
+        .plans, .lessons, .backlog, .commitments, .requests => switch (alias) {
+            .created_at => "created",
+            .updated_at => "updated",
+            else => col,
+        },
+        .decisions, .entries => switch (alias) {
+            .created_at => "created",
+            else => col,
+        },
+        .steps, .sessions => switch (alias) {
+            .updated_at => "updated",
+            else => col,
+        },
+        .messages, .events => switch (alias) {
+            .created_at => "at",
+            else => col,
+        },
+        else => col,
+    };
+}
+
+fn resolve_generic_alias(
+    table: *const query_session.TableInfo,
+    col: []const u8,
+) ?query_session.ColumnInfo {
+    const alias = std.meta.stringToEnum(SafeFieldAlias, col) orelse return null;
+    const target: []const u8 = switch (alias) {
+        .from => "sender",
+        .to => "recipient",
+        .head => "branch",
+        .summary => "answer",
+        .created_at => "created",
+        .updated_at => "updated",
+    };
+    return table.find_column(target);
+}
+
+fn format_error_prompt(
+    arena: Allocator,
+    what: []const u8,
+    next_step: []const u8,
+) Allocator.Error![]const u8 {
+    return arena.print("Error: {s}\nNext step: {s}", .{ what, next_step });
+}
+
+const BATCH_MAX: usize = 16;
+const CTE_MAX: usize = 8;
+const JOIN_HOPS_MAX: usize = 4;
+const IN_MAX: usize = 100;
+const FIELDS_MAX: usize = 64;
+
+const BuildError = Allocator.Error || Writer.Error || error{InvalidQuery};
+
+/// Unified SQLite `query{}` entrypoint for Lane C wiring.
+pub fn run_sql_query(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    args_json: []const u8,
+    opts: Options,
+) Allocator.Error!Result {
+    const text = if (args_json.len == 0) "{}" else args_json;
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, text, .{
+        .allocate = .alloc_always,
+    }) catch return .{
+        .failed = true,
+        .text = "query: invalid JSON arguments",
+    };
+    return run_sql_query_value(place, io, arena, parsed, opts);
+}
+
+pub fn run_sql_query_value(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    root: Value,
+    opts: Options,
+) Allocator.Error!Result {
+    if (root != .object) return .{
+        .failed = true,
+        .text = "query: arguments must be a JSON object",
+    };
+    const obj = root.object;
+    if (obj.get("queries")) |qval| {
+        return run_batch(place, io, arena, obj, qval, opts);
+    }
+    return run_single(place, io, arena, obj, opts, false);
+}
+
+fn run_batch(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    parent: std.json.ObjectMap,
+    qval: Value,
+    opts: Options,
+) Allocator.Error!Result {
+    if (qval != .object or qval.object.count() == 0) return .{
+        .failed = true,
+        .text = "query: queries must be a non-empty object of named query specs",
+    };
+    if (qval.object.count() > BATCH_MAX) return .{
+        .failed = true,
+        .text = "query: queries supports at most 16 named sub-queries per call",
+    };
+    const keys = try sorted_object_keys(arena, qval.object);
+    var out_text: Writer.Allocating = .init(arena);
+    var out_json: Writer.Allocating = .init(arena);
+    out_json.writer.writeAll("{\"queries\":{") catch return error.OutOfMemory;
+    var any_failed = false;
+
+    for (keys, 0..) |name, idx| {
+        const sub = qval.object.get(name).?;
+        if (idx != 0) {
+            out_json.writer.writeByte(',') catch return error.OutOfMemory;
+            out_text.writer.writeByte('\n') catch return error.OutOfMemory;
+        }
+        out_json.writer.print("{f}:", .{std.json.fmt(name, .{})}) catch return error.OutOfMemory;
+        out_text.writer.print("=== {s} ===\n", .{name}) catch return error.OutOfMemory;
+        if (sub != .object) {
+            any_failed = true;
+            const msg = "query: each entry in queries must be an object";
+            out_json.writer.print("{{\"failed\":true,\"text\":{f}}}", .{
+                std.json.fmt(msg, .{}),
+            }) catch return error.OutOfMemory;
+            out_text.writer.print("{s}\n", .{msg}) catch return error.OutOfMemory;
+            continue;
+        }
+        // Merge inherited top-level defaults (db, of, project, format, slice, full, partial).
+        var merged: std.json.ObjectMap = .empty;
+        const inherited = [_][]const u8{
+            "db", "of", "project", "format", "slice", "full", "partial",
+        };
+        for (inherited) |k| {
+            if (parent.get(k)) |v| try merged.put(arena, k, v);
+        }
+        var it = sub.object.iterator();
+        while (it.next()) |entry| {
+            try merged.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+        }
+        const sub_res = try run_single(place, io, arena, merged, opts, true);
+        if (sub_res.failed) {
+            any_failed = true;
+            out_json.writer.print("{{\"failed\":true,\"text\":{f}}}", .{
+                std.json.fmt(sub_res.text, .{}),
+            }) catch return error.OutOfMemory;
+            out_text.writer.print("error: {s}\n", .{sub_res.text}) catch return error.OutOfMemory;
+        } else {
+            if (sub_res.details_json.len > 0) {
+                out_json.writer.writeAll(sub_res.details_json) catch return error.OutOfMemory;
+            } else {
+                out_json.writer.print("{{\"text\":{f}}}", .{
+                    std.json.fmt(sub_res.text, .{}),
+                }) catch return error.OutOfMemory;
+            }
+            out_text.writer.print("{s}\n", .{sub_res.text}) catch return error.OutOfMemory;
+        }
+    }
+
+    out_json.writer.print("}},\"count\":{d},\"failed\":{},\"text\":{f}}}", .{
+        keys.len, any_failed, std.json.fmt(out_text.written(), .{}),
+    }) catch return error.OutOfMemory;
+    return .{
+        .text = out_text.written(),
+        .details_json = out_json.written(),
+        .failed = any_failed,
+    };
+}
+
+fn run_single(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    raw_obj: std.json.ObjectMap,
+    opts: Options,
+    in_batch: bool,
+) Allocator.Error!Result {
+    if (in_batch and raw_obj.get("queries") != null) return .{
+        .failed = true,
+        .text = "query: nested queries inside queries are not allowed",
+    };
+
+    const partial_flag = if (raw_obj.get("partial")) |pv| switch (pv) {
+        .bool => pv.bool,
+        else => return .{ .failed = true, .text = "query: partial is true or false" },
+    } else false;
+
+    // Validate top-level keys against ArgKey; collect unknown keys when partial=true.
+    var initial_issues: std.ArrayList(Query.Issue) = .empty;
+    const all_arg_names = comptime blk: {
+        const fields = @typeInfo(ArgKey).@"enum".field_names;
+        var arr: [fields.len][]const u8 = undefined;
+        for (fields, 0..) |f, i| arr[i] = f;
+        break :blk arr;
+    };
+    for (try sorted_object_keys(arena, raw_obj)) |key| {
+        if (std.meta.stringToEnum(ArgKey, key) == null) {
+            const dym = try Query.suggest_closest(arena, key, &all_arg_names);
+            const msg = if (dym.len > 0)
+                try arena.print("query: unknown field '{s}'; did you mean '{s}'?", .{ key, dym })
+            else
+                try arena.print("query: unknown field '{s}'", .{key});
+            if (!partial_flag) return .{ .failed = true, .text = msg };
+            try initial_issues.append(arena, .{
+                .kind = .unknown_field,
+                .field = key,
+                .message = msg,
+                .did_you_mean = dym,
+            });
+        }
+    }
+
+    // Resolve `continue="<qid>"` or `from="<qid>"` against session QID store.
+    var effective_obj = raw_obj;
+    var continuing_qid: []const u8 = "";
+
+    if (raw_obj.get("continue")) |cv| {
+        if (cv != .string or cv.string.len == 0) return .{
+            .failed = true,
+            .text = "query: continue takes a qid string (e.g. \"q1-ab\")",
+        };
+        const session = opts.session orelse return .{
+            .failed = true,
+            .text = "query: continue requires an active query session",
+        };
+        const entry = session.qids.get(cv.string) orelse return .{
+            .failed = true,
+            .text = try arena.print("query: unknown qid '{s}'", .{cv.string}),
+        };
+        const base_val = std.json.parseFromSliceLeaky(Value, arena, entry.spec_json, .{
+            .allocate = .alloc_always,
+        }) catch return .{
+            .failed = true,
+            .text = "query: stored qid spec is invalid",
+        };
+        if (base_val != .object) return .{
+            .failed = true,
+            .text = "query: stored qid spec is not an object",
+        };
+        var merged = try clone_object(arena, base_val.object);
+        const step = if (entry.returned_count > 0) entry.returned_count else entry.last_limit;
+        const next_offset: i64 = @as(i64, entry.last_offset) + @as(i64, step);
+        try merged.put(arena, "offset", .{ .integer = next_offset });
+        // Allow overriding limit, format, slice, full, by, partial on continue.
+        const overrides = [_][]const u8{ "limit", "format", "slice", "full", "by", "partial" };
+        for (overrides) |k| {
+            if (raw_obj.get(k)) |v| try merged.put(arena, k, v);
+        }
+        effective_obj = merged;
+        continuing_qid = entry.qid;
+    } else if (raw_obj.get("from")) |fv| {
+        if (fv == .string and query_session.looks_like_qid(fv.string)) {
+            if (opts.session) |session| {
+                if (session.qids.get(fv.string)) |entry| {
+                    const base_val = std.json.parseFromSliceLeaky(Value, arena, entry.spec_json, .{
+                        .allocate = .alloc_always,
+                    }) catch return .{
+                        .failed = true,
+                        .text = "query: stored qid spec is invalid",
+                    };
+                    if (base_val == .object) {
+                        effective_obj = try merge_refinement(arena, base_val.object, raw_obj);
+                    }
+                } else {
+                    return .{
+                        .failed = true,
+                        .text = try arena.print("query: unknown qid '{s}'", .{fv.string}),
+                    };
+                }
+            } else {
+                return .{
+                    .failed = true,
+                    .text = try arena.print(
+                        "query: unknown qid '{s}' (no active query session)",
+                        .{fv.string},
+                    ),
+                };
+            }
+        }
+    }
+
+    // Reserve / save QID in session before rendering so details_json includes `qid`.
+    var assigned_qid: []const u8 = "";
+    const effective_offset: u32 = if (effective_obj.get("offset")) |ov|
+        (if (ov == .integer and ov.integer >= 0 and ov.integer <= Query.OFFSET_MAX)
+            @intCast(ov.integer)
+        else
+            0)
+    else
+        0;
+    const effective_limit: u32 = if (effective_obj.get("limit")) |lv|
+        (if (lv == .integer and lv.integer >= 1 and lv.integer <= db_read.ROWS_MAX)
+            @intCast(lv.integer)
+        else
+            20)
+    else
+        20;
+
+    if (opts.session) |session| {
+        if (continuing_qid.len > 0) {
+            assigned_qid = continuing_qid;
+        } else {
+            const spec_json = try serialize_object(arena, effective_obj);
+            assigned_qid = try session.qids.save(
+                spec_json,
+                effective_offset,
+                effective_limit,
+                0,
+                false,
+            );
+        }
+    }
+
+    // Route: omitted/null `db` -> Ymir entities; string `db` -> generic SQLite engine.
+    const db_val = effective_obj.get("db");
+    const is_ymir = (db_val == null or db_val.? == .null);
+    const from_name = if (effective_obj.get("from")) |fv|
+        (if (fv == .string) fv.string else "")
+    else
+        "";
+
+    // Normalize forgiving where operators, order syntax, and safe field aliases.
+    const norm_res = try normalize_query_object(arena, effective_obj, from_name, is_ymir);
+    switch (norm_res) {
+        .err => |msg| return .{ .failed = true, .text = msg },
+        .ok => |norm_obj| effective_obj = norm_obj,
+    }
+
+    var result = if (is_ymir) blk: {
+        const args = object_to_query_args(effective_obj);
+        var res = try Query.run_with_options(place, arena, args, .{
+            .qid = assigned_qid,
+            .initial_issues = initial_issues.items,
+            .partial_override = partial_flag,
+        });
+        // Graceful partial degradation on `select`: when some selected fields are unknown
+        // alongside valid fields, return usable rows + compact warning instead of failing.
+        if (res.failed and !partial_flag and effective_obj.get("select") != null and
+            std.meta.stringToEnum(YmirEntity, from_name) != null)
+        {
+            const partial_res = try Query.run_with_options(place, arena, args, .{
+                .qid = assigned_qid,
+                .initial_issues = initial_issues.items,
+                .partial_override = true,
+            });
+            if (!partial_res.failed) {
+                switch (try check_partial_select(arena, effective_obj, from_name, partial_res)) {
+                    .usable => res = partial_res,
+                    .all_unknown => |msg| res = .{ .failed = true, .text = msg },
+                    .not_select_only => {},
+                }
+            }
+        }
+        if (res.failed and !std.mem.startsWith(u8, res.text, "Error: ")) {
+            res.text = try wrap_ymir_error_prompt(arena, from_name, res.text);
+        }
+        break :blk res;
+    } else blk: {
+        if (db_val.? != .string or db_val.?.string.len == 0) {
+            break :blk Result{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    "query: db must be a non-empty database name or path",
+                    "query{db=\"project\", from=\"run\", limit=20}",
+                ),
+            };
+        }
+        break :blk try run_generic_db(
+            place,
+            io,
+            arena,
+            db_val.?.string,
+            effective_obj,
+            opts,
+            assigned_qid,
+            initial_issues.items,
+            partial_flag,
+        );
+    };
+
+    // Format default table output as compact TOON 4.4 / fx2 text for models.
+    const out_fmt: Query.Format = blk: {
+        const fv = effective_obj.get("format") orelse break :blk .table;
+        if (fv != .string) break :blk .table;
+        break :blk std.meta.stringToEnum(Query.Format, fv.string) orelse .table;
+    };
+    if (!result.failed and out_fmt == .table and result.details_json.len > 0) {
+        const cross_head = extract_cross_head(result.text);
+        if (try render_sql_toon(arena, from_name, result.details_json, cross_head)) |toon_text| {
+            result.text = toon_text;
+        }
+    }
+
+    // Update QID pagination metadata on success.
+    if (!result.failed and assigned_qid.len > 0) {
+        if (opts.session) |session| {
+            const page = extract_page_info(arena, result.details_json);
+            session.qids.update_page(
+                assigned_qid,
+                effective_offset,
+                effective_limit,
+                page.count,
+                page.more,
+            );
+        }
+    }
+    return result;
+}
+
+const PageInfo = struct { count: u32 = 0, more: bool = false };
+
+fn extract_page_info(arena: Allocator, details_json: []const u8) PageInfo {
+    if (details_json.len == 0) return .{};
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
+        .allocate = .alloc_always,
+    }) catch return .{};
+    if (parsed != .object) return .{};
+    var info: PageInfo = .{};
+    if (parsed.object.get("count")) |cv| {
+        if (cv == .integer and cv.integer >= 0) info.count = @intCast(cv.integer);
+    }
+    if (parsed.object.get("more")) |mv| {
+        if (mv == .bool) info.more = mv.bool;
+    }
+    return info;
+}
+
+fn object_to_query_args(obj: std.json.ObjectMap) Query.Args {
+    return .{
+        .db = obj.get("db"),
+        .from = obj.get("from"),
+        .where = obj.get("where"),
+        .select = obj.get("select"),
+        .order = obj.get("order"),
+        .limit = obj.get("limit"),
+        .offset = obj.get("offset"),
+        .count = obj.get("count"),
+        .group = obj.get("group"),
+        .agg = obj.get("agg"),
+        .having = obj.get("having"),
+        .format = obj.get("format"),
+        .slice = obj.get("slice"),
+        .full = obj.get("full"),
+        .with = obj.get("with"),
+        .@"continue" = obj.get("continue"),
+        .queries = obj.get("queries"),
+        .of = obj.get("of"),
+        .by = obj.get("by"),
+        .project = obj.get("project"),
+        .partial = obj.get("partial"),
+    };
+}
+
+fn clone_object(arena: Allocator, src: std.json.ObjectMap) Allocator.Error!std.json.ObjectMap {
+    var dst: std.json.ObjectMap = .empty;
+    var it = src.iterator();
+    while (it.next()) |entry| {
+        try dst.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return dst;
+}
+
+fn merge_refinement(
+    arena: Allocator,
+    base: std.json.ObjectMap,
+    override: std.json.ObjectMap,
+) Allocator.Error!std.json.ObjectMap {
+    var merged = try clone_object(arena, base);
+    var it = override.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        // Never overwrite `from` with the qid string itself.
+        if (std.meta.stringToEnum(ArgKey, key)) |tag| switch (tag) {
+            .from, .@"continue" => continue,
+            .where => if (entry.value_ptr.* == .object) {
+                if (merged.get("where")) |bw| {
+                    if (bw == .object) {
+                        var w = try clone_object(arena, bw.object);
+                        var wit = entry.value_ptr.object.iterator();
+                        while (wit.next()) |we| {
+                            try w.put(arena, we.key_ptr.*, we.value_ptr.*);
+                        }
+                        try merged.put(arena, "where", .{ .object = w });
+                        continue;
+                    }
+                }
+            },
+            else => {},
+        };
+
+        try merged.put(arena, key, entry.value_ptr.*);
+    }
+    return merged;
+}
+
+fn serialize_object(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    out.writer.print("{f}", .{std.json.fmt(Value{ .object = obj }, .{})}) catch
+        return error.OutOfMemory;
+    return out.written();
+}
+
+fn sorted_object_keys(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+) Allocator.Error![]const []const u8 {
+    const keys = try arena.alloc([]const u8, obj.count());
+    var it = obj.iterator();
+    var idx: usize = 0;
+    while (it.next()) |entry| {
+        keys[idx] = entry.key_ptr.*;
+        idx += 1;
+    }
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+    return keys;
+}
+
+// ============================================================================
+// Generic SQLite Declarative Compiler & Executor
+// ============================================================================
+
+const JoinSpec = struct {
+    alias: []const u8,
+    parent_alias: []const u8,
+    from_col: []const u8,
+    to_table: []const u8,
+    to_col: []const u8,
+};
+
+const SqlAggSpec = struct {
+    alias: []const u8,
+    func: Query.AggFunc,
+    expr_sql: []const u8,
+};
+
+const VirtualTable = struct {
+    name: []const u8,
+    columns: []const []const u8,
+
+    fn has_column(vt: *const VirtualTable, col: []const u8) bool {
+        for (vt.columns) |c| {
+            if (std.ascii.eqlIgnoreCase(c, col)) return true;
+        }
+        return false;
+    }
+};
+
+const SqlBuilder = struct {
+    arena: Allocator,
+    schema: *const query_session.DbSchema,
+    ctes: []const VirtualTable = &.{},
+    base_table: ?*const query_session.TableInfo = null,
+    base_cte: ?*const VirtualTable = null,
+    joins: std.ArrayList(JoinSpec) = .empty,
+    bindings: std.ArrayList(Value) = .empty,
+    aggs: std.ArrayList(SqlAggSpec) = .empty,
+    issues: std.ArrayList(Query.Issue) = .empty,
+    partial_mode: bool = false,
+    problem: []const u8 = "",
+    projected_names: std.ArrayList([]const u8) = .empty,
+
+    fn invalid(b: *SqlBuilder, msg: []const u8) BuildError {
+        b.problem = msg;
+        return error.InvalidQuery;
+    }
+
+    fn bind(b: *SqlBuilder, val: Value) BuildError!void {
+        try b.bindings.append(b.arena, val);
+    }
+
+    fn find_cte(b: *const SqlBuilder, name: []const u8) ?*const VirtualTable {
+        for (b.ctes) |*cte| {
+            if (std.ascii.eqlIgnoreCase(cte.name, name)) return cte;
+        }
+        return null;
+    }
+
+    fn find_agg(b: *const SqlBuilder, alias: []const u8) ?SqlAggSpec {
+        for (b.aggs.items) |spec| {
+            if (std.mem.eql(u8, spec.alias, alias)) return spec;
+        }
+        return null;
+    }
+
+    fn all_table_names(b: *SqlBuilder) Allocator.Error![]const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        for (b.ctes) |cte| try list.append(b.arena, cte.name);
+        for (b.schema.tables) |t| try list.append(b.arena, t.name);
+        return list.toOwnedSlice(b.arena);
+    }
+
+    fn base_column_names(b: *SqlBuilder) Allocator.Error![]const []const u8 {
+        if (b.base_cte) |cte| return cte.columns;
+        if (b.base_table) |t| {
+            const names = try b.arena.alloc([]const u8, t.columns.len);
+            for (t.columns, 0..) |c, i| names[i] = c.name;
+            return names;
+        }
+        return &.{};
+    }
+
+    fn get_or_add_join(
+        b: *SqlBuilder,
+        parent_alias: []const u8,
+        fk: query_session.ForeignKey,
+    ) BuildError![]const u8 {
+        for (b.joins.items) |j| {
+            if (std.mem.eql(u8, j.parent_alias, parent_alias) and
+                std.ascii.eqlIgnoreCase(j.from_col, fk.from_col) and
+                std.ascii.eqlIgnoreCase(j.to_table, fk.to_table) and
+                std.ascii.eqlIgnoreCase(j.to_col, fk.to_col))
+            {
+                return j.alias;
+            }
+        }
+        const alias = try b.arena.print("j_{d}", .{b.joins.items.len + 1});
+        try b.joins.append(b.arena, .{
+            .alias = alias,
+            .parent_alias = parent_alias,
+            .from_col = fk.from_col,
+            .to_table = fk.to_table,
+            .to_col = fk.to_col,
+        });
+        return alias;
+    }
+
+    /// Resolve a column or auto-FK dot-path (e.g. `"email"`, `"user.email"`, `"order.user.email"`).
+    /// Returns a validated, safely quoted SQL expression like `t."email"` or `j_1."email"`.
+    fn resolve_expr(b: *SqlBuilder, path: []const u8) BuildError![]const u8 {
+        if (path.len == 0) return b.invalid("query: empty column name");
+        // CTE columns may themselves contain dots (e.g. "user.name" projected by a CTE).
+        if (b.base_cte) |cte| {
+            if (cte.has_column(path)) {
+                const q = try query_session.quote_ident(b.arena, path);
+                return try b.arena.print("t.{s}", .{q});
+            }
+            const dym = try Query.suggest_closest(b.arena, path, cte.columns);
+            return b.invalid(if (dym.len > 0)
+                try b.arena.print(
+                    "query: unknown column '{s}' on '{s}'; did you mean '{s}'?",
+                    .{ path, cte.name, dym },
+                )
+            else
+                try b.arena.print("query: unknown column '{s}' on '{s}'", .{ path, cte.name }));
+        }
+        // Single-segment lookup (no dot).
+        if (std.mem.findScalar(u8, path, '.') == null) {
+            const table = b.base_table.?;
+            if (table.find_column(path)) |col| {
+                const q = try query_session.quote_ident(b.arena, col.name);
+                return try b.arena.print("t.{s}", .{q});
+            }
+            if (resolve_generic_alias(table, path)) |col| {
+                const q = try query_session.quote_ident(b.arena, col.name);
+                return try b.arena.print("t.{s}", .{q});
+            }
+            const cands = try b.base_column_names();
+            const dym = try Query.suggest_closest(b.arena, path, cands);
+            return b.invalid(if (dym.len > 0)
+                try b.arena.print(
+                    "query: unknown column '{s}' on '{s}'; did you mean '{s}'?",
+                    .{ path, table.name, dym },
+                )
+            else
+                try b.arena.print("query: unknown column '{s}' on '{s}'", .{ path, table.name }));
+        }
+
+        // Multi-segment FK dot-path traversal.
+        var cur_table = b.base_table orelse return b.invalid(try b.arena.print(
+            "query: dot-path '{s}' requires a schema table with foreign keys",
+            .{path},
+        ));
+        var cur_alias: []const u8 = "t";
+        var parts: [JOIN_HOPS_MAX + 1][]const u8 = undefined;
+        var part_count: usize = 0;
+        var it = std.mem.splitScalar(u8, path, '.');
+        while (it.next()) |seg| {
+            if (seg.len == 0) return b.invalid(try b.arena.print(
+                "query: invalid dot-path '{s}'",
+                .{path},
+            ));
+            if (part_count >= parts.len) return b.invalid(try b.arena.print(
+                "query: dot-path '{s}' exceeds max join depth ({d})",
+                .{ path, JOIN_HOPS_MAX },
+            ));
+            parts[part_count] = seg;
+            part_count += 1;
+        }
+        // Walk all relation segments except the final column segment.
+        for (parts[0 .. part_count - 1]) |rel_seg| {
+            const fk = cur_table.resolve_fk(rel_seg) orelse return b.invalid(try b.arena.print(
+                "query: no foreign key relation '{s}' on table '{s}' (in '{s}')",
+                .{ rel_seg, cur_table.name, path },
+            ));
+            const target_table = b.schema.find_table(fk.to_table) orelse return b.invalid(
+                try b.arena.print(
+                    "query: relation target table '{s}' is not readable",
+                    .{fk.to_table},
+                ),
+            );
+            cur_alias = try b.get_or_add_join(cur_alias, fk);
+            cur_table = target_table;
+        }
+        const leaf = parts[part_count - 1];
+        if (cur_table.find_column(leaf)) |col| {
+            const q = try query_session.quote_ident(b.arena, col.name);
+            return try b.arena.print("{s}.{s}", .{ cur_alias, q });
+        }
+        const names = try b.arena.alloc([]const u8, cur_table.columns.len);
+        for (cur_table.columns, 0..) |c, i| names[i] = c.name;
+        const dym = try Query.suggest_closest(b.arena, leaf, names);
+        return b.invalid(if (dym.len > 0)
+            try b.arena.print(
+                "query: unknown column '{s}' on related table '{s}'; did you mean '{s}'?",
+                .{ leaf, cur_table.name, dym },
+            )
+        else
+            try b.arena.print(
+                "query: unknown column '{s}' on related table '{s}'",
+                .{ leaf, cur_table.name },
+            ));
+    }
+
+    fn parse_name_list(
+        b: *SqlBuilder,
+        value: Value,
+        field_name: []const u8,
+    ) BuildError![]const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        switch (value) {
+            .string => |s| {
+                if (s.len == 0) return b.invalid(try b.arena.print(
+                    "query: {s} cannot be empty",
+                    .{field_name},
+                ));
+                try list.append(b.arena, s);
+            },
+            .array => |arr| {
+                if (arr.items.len == 0 or arr.items.len > FIELDS_MAX) {
+                    return b.invalid(try b.arena.print(
+                        "query: {s} takes 1 to {d} field names",
+                        .{ field_name, FIELDS_MAX },
+                    ));
+                }
+                for (arr.items) |item| {
+                    if (item != .string or item.string.len == 0) {
+                        return b.invalid(try b.arena.print(
+                            "query: {s} entries must be non-empty strings",
+                            .{field_name},
+                        ));
+                    }
+                    try list.append(b.arena, item.string);
+                }
+            },
+            else => return b.invalid(try b.arena.print(
+                "query: {s} must be a column name or list of column names",
+                .{field_name},
+            )),
+        }
+        return list.toOwnedSlice(b.arena);
+    }
+
+    fn parse_agg(b: *SqlBuilder, alias: []const u8, spec: Value) BuildError!SqlAggSpec {
+        if (!valid_ident(alias)) {
+            return b.invalid(try b.arena.print(
+                "query: invalid agg alias '{s}' (use letters, digits, _)",
+                .{alias},
+            ));
+        }
+        var func: Query.AggFunc = undefined;
+        var target: []const u8 = "";
+        switch (spec) {
+            .string => |s| {
+                if (std.meta.stringToEnum(Query.AggFunc, s)) |f| {
+                    if (f != .count) {
+                        return b.invalid(try b.arena.print(
+                            "query: agg '{s}': {t} needs a column",
+                            .{ alias, f },
+                        ));
+                    }
+                    func = .count;
+                    target = "*";
+                } else if (std.mem.findScalar(u8, s, '(')) |open| {
+                    if (s[s.len - 1] != ')') {
+                        return b.invalid(try b.arena.print("query: invalid agg spec '{s}'", .{s}));
+                    }
+                    const fname = std.mem.trim(u8, s[0..open], " ");
+                    func = std.meta.stringToEnum(Query.AggFunc, fname) orelse {
+                        return b.invalid(try b.arena.print(
+                            "query: unknown agg function '{s}'; use count, sum, avg, min, max",
+                            .{fname},
+                        ));
+                    };
+                    target = std.mem.trim(u8, s[open + 1 .. s.len - 1], " ");
+                } else {
+                    return b.invalid(try b.arena.print(
+                        "query: invalid agg spec '{s}'; use count or {{sum=\"col\"}}",
+                        .{s},
+                    ));
+                }
+            },
+            .object => |obj| {
+                if (obj.count() != 1) {
+                    return b.invalid(try b.arena.print(
+                        "query: agg '{s}' takes one function key (count, sum, avg, min, max)",
+                        .{alias},
+                    ));
+                }
+                var it = obj.iterator();
+                const entry = it.next().?;
+                func = std.meta.stringToEnum(Query.AggFunc, entry.key_ptr.*) orelse {
+                    return b.invalid(try b.arena.print(
+                        "query: unknown agg function '{s}'; use count, sum, avg, min, max",
+                        .{entry.key_ptr.*},
+                    ));
+                };
+                switch (entry.value_ptr.*) {
+                    .string => |col| target = col,
+                    .bool => |flag| {
+                        if (func == .count and flag) {
+                            target = "*";
+                        } else {
+                            return b.invalid("query: agg target must be a column name");
+                        }
+                    },
+                    else => return b.invalid("query: agg target must be a column name"),
+                }
+            },
+            else => return b.invalid("query: agg value must be a function table or string"),
+        }
+        const func_sql = switch (func) {
+            .count => "COUNT",
+            .sum => "SUM",
+            .avg => "AVG",
+            .min => "MIN",
+            .max => "MAX",
+        };
+        const expr_sql = if (func == .count and (target.len == 0 or std.mem.eql(u8, target, "*")))
+            "COUNT(*)"
+        else blk: {
+            const col_expr = try b.resolve_expr(target);
+            break :blk try b.arena.print("{s}({s})", .{ func_sql, col_expr });
+        };
+        return .{ .alias = alias, .func = func, .expr_sql = expr_sql };
+    }
+
+    fn bind_scalar(b: *SqlBuilder, val: Value, ctx: []const u8) BuildError!void {
+        switch (val) {
+            .integer, .float, .string, .bool => try b.bind(val),
+            else => return b.invalid(try b.arena.print(
+                "query: {s} expects a string, number, or boolean",
+                .{ctx},
+            )),
+        }
+    }
+
+    fn emit_where(b: *SqlBuilder, out: *Writer, obj: std.json.ObjectMap) BuildError!void {
+        for (try sorted_object_keys(b.arena, obj)) |key| {
+            const val = obj.get(key).?;
+            if (std.meta.stringToEnum(LogicalKey, key)) |logical| {
+                switch (logical) {
+                    .any => {
+                        if (val != .array or val.array.items.len == 0 or
+                            val.array.items.len > IN_MAX)
+                        {
+                            return b.invalid("query: any takes a non-empty list of where tables");
+                        }
+                        try out.writeAll(" AND (");
+                        for (val.array.items, 0..) |branch, idx| {
+                            if (branch != .object) {
+                                return b.invalid(
+                                    "query: each item in top-level any must be a table",
+                                );
+                            }
+                            if (idx != 0) try out.writeAll(" OR ");
+                            try out.writeAll("(1");
+                            try b.emit_where(out, branch.object);
+                            try out.writeByte(')');
+                        }
+                        try out.writeByte(')');
+                    },
+                    .not => {
+                        if (val != .object) {
+                            return b.invalid("query: top-level not takes a where table");
+                        }
+                        try out.writeAll(" AND NOT (1");
+                        try b.emit_where(out, val.object);
+                        try out.writeByte(')');
+                    },
+                }
+                continue;
+            }
+            const expr = b.resolve_expr(key) catch |err| {
+                if (err == error.InvalidQuery and b.partial_mode) {
+                    const cands = try b.base_column_names();
+                    const dym = try Query.suggest_closest(b.arena, key, cands);
+                    try b.issues.append(b.arena, .{
+                        .kind = .unknown_column,
+                        .field = key,
+                        .message = b.problem,
+                        .did_you_mean = dym,
+                    });
+                    b.problem = "";
+                    continue;
+                }
+                return err;
+            };
+            try b.emit_field_cond(out, key, expr, val);
+        }
+    }
+
+    fn emit_field_cond(
+        b: *SqlBuilder,
+        out: *Writer,
+        field_name: []const u8,
+        expr: []const u8,
+        input: Value,
+    ) BuildError!void {
+        if (input != .object) {
+            switch (input) {
+                .null => return out.print(" AND {s} IS NULL", .{expr}),
+                .array => return b.emit_op(out, field_name, expr, .in, input),
+                else => {
+                    try b.bind_scalar(input, field_name);
+                    return out.print(" AND {s} = ?", .{expr});
+                },
+            }
+        }
+        if (input.object.count() == 0) {
+            return b.invalid(try b.arena.print(
+                "query: where '{s}' has an empty operator table",
+                .{field_name},
+            ));
+        }
+        for (try sorted_object_keys(b.arena, input.object)) |op_key| {
+            const sql_op = std.meta.stringToEnum(SqlWhereOp, op_key) orelse {
+                const dym = try Query.suggest_closest(b.arena, op_key, &SQL_WHERE_OP_NAMES);
+                const msg = if (dym.len > 0)
+                    try b.arena.print(
+                        "query: unknown operator '{s}' on '{s}'; did you mean '{s}'?",
+                        .{ op_key, field_name, dym },
+                    )
+                else
+                    try b.arena.print(
+                        "query: unknown operator '{s}' on '{s}'",
+                        .{ op_key, field_name },
+                    );
+                if (b.partial_mode) {
+                    try b.issues.append(b.arena, .{
+                        .kind = .unknown_operator,
+                        .field = op_key,
+                        .message = msg,
+                        .did_you_mean = dym,
+                    });
+                    continue;
+                }
+                const sug = if (dym.len > 0) dym else "contains";
+                const next = try b.arena.print(
+                    "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
+                    .{ if (b.base_table) |t| t.name else "table", field_name, sug },
+                );
+                return b.invalid(try format_error_prompt(b.arena, msg, next));
+            };
+            try b.emit_op(out, field_name, expr, sql_op.to_operator(), input.object.get(op_key).?);
+        }
+    }
+
+    fn emit_op(
+        b: *SqlBuilder,
+        out: *Writer,
+        field_name: []const u8,
+        expr: []const u8,
+        op: Query.Operator,
+        val: Value,
+    ) BuildError!void {
+        switch (op) {
+            .ne => {
+                try b.bind_scalar(val, field_name);
+                try out.print(" AND {s} <> ?", .{expr});
+            },
+            .gt, .lt, .ge, .le => {
+                try b.bind_scalar(val, field_name);
+                const sign = switch (op) {
+                    .gt => ">",
+                    .lt => "<",
+                    .ge => ">=",
+                    .le => "<=",
+                    else => unreachable,
+                };
+                try out.print(" AND {s} {s} ?", .{ expr, sign });
+            },
+            .between => {
+                if (val != .array or val.array.items.len != 2) {
+                    return b.invalid("query: between takes a 2-element list [low, high]");
+                }
+                try b.bind_scalar(val.array.items[0], field_name);
+                try b.bind_scalar(val.array.items[1], field_name);
+                try out.print(" AND ({s} >= ? AND {s} <= ?)", .{ expr, expr });
+            },
+            .like => {
+                if (val != .string) return b.invalid("query: like takes a string pattern");
+                try b.bind(val);
+                try out.print(" AND {s} LIKE ?", .{expr});
+            },
+            .contains => {
+                if (val != .string) return b.invalid("query: contains takes a string");
+                try b.bind(val);
+                try out.print(" AND instr({s}, ?) > 0", .{expr});
+            },
+            .icontains => {
+                if (val != .string) return b.invalid("query: icontains takes a string");
+                const lower = try std.ascii.allocLowerString(b.arena, val.string);
+                const escaped = try Query.escape_like(b.arena, lower);
+                const pat = try b.arena.print("%{s}%", .{escaped});
+                try b.bind(.{ .string = pat });
+                try out.print(" AND lower({s}) LIKE ? ESCAPE '\\'", .{expr});
+            },
+            .prefix => {
+                if (val != .string) return b.invalid("query: prefix takes a string");
+                if (val.string.len == 0) {
+                    try out.print(" AND {s} IS NOT NULL", .{expr});
+                } else {
+                    try b.bind(val);
+                    try out.print(" AND instr({s}, ?) = 1", .{expr});
+                }
+            },
+            .suffix => {
+                if (val != .string) return b.invalid("query: suffix takes a string");
+                if (val.string.len == 0) {
+                    try out.print(" AND {s} IS NOT NULL", .{expr});
+                } else {
+                    try b.bind(val);
+                    try b.bind(val);
+                    try b.bind(val);
+                    try out.print(
+                        " AND (length({s}) >= length(?) AND " ++
+                            "substr({s}, length({s}) - length(?) + 1) = ?)",
+                        .{ expr, expr, expr },
+                    );
+                }
+            },
+            .in, .not_in => {
+                if (val != .array or val.array.items.len == 0 or val.array.items.len > IN_MAX) {
+                    return b.invalid(if (op == .in)
+                        "query: in takes a list of 1 to 100 values"
+                    else
+                        "query: not_in takes a list of 1 to 100 values");
+                }
+                try out.print(" AND {s} {s}IN (", .{ expr, if (op == .not_in) "NOT " else "" });
+                for (val.array.items, 0..) |item, i| {
+                    try b.bind_scalar(item, field_name);
+                    try out.writeAll(if (i == 0) "?" else ", ?");
+                }
+                try out.writeByte(')');
+            },
+            .null => {
+                if (val != .bool) return b.invalid("query: null takes true or false");
+                try out.print(" AND {s} IS {s}NULL", .{ expr, if (val.bool) "" else "NOT " });
+            },
+            .any => {
+                if (val != .array or val.array.items.len == 0 or val.array.items.len > IN_MAX) {
+                    return b.invalid("query: any takes a list of 1 to 100 conditions");
+                }
+                try out.writeAll(" AND (");
+                for (val.array.items, 0..) |branch, i| {
+                    if (i != 0) try out.writeAll(" OR ");
+                    try out.writeAll("(1");
+                    try b.emit_field_cond(out, field_name, expr, branch);
+                    try out.writeByte(')');
+                }
+                try out.writeByte(')');
+            },
+            .not => {
+                try out.writeAll(" AND NOT (1");
+                try b.emit_field_cond(out, field_name, expr, val);
+                try out.writeByte(')');
+            },
+        }
+    }
+
+    fn emit_having(b: *SqlBuilder, out: *Writer, obj: std.json.ObjectMap) BuildError!void {
+        try out.writeAll(" HAVING 1");
+        for (try sorted_object_keys(b.arena, obj)) |alias| {
+            const expr_sql = if (b.find_agg(alias)) |spec|
+                spec.expr_sql
+            else if (std.mem.eql(u8, alias, "count"))
+                "COUNT(*)"
+            else
+                return b.invalid(try b.arena.print(
+                    "query: having references unknown aggregate '{s}'",
+                    .{alias},
+                ));
+            try b.emit_field_cond(out, alias, expr_sql, obj.get(alias).?);
+        }
+    }
+
+    fn compile_select(
+        b: *SqlBuilder,
+        obj: std.json.ObjectMap,
+        limit: ?u32,
+        offset: u32,
+        extra_for_more: bool,
+    ) BuildError![]const u8 {
+        const from_val = obj.get("from") orelse return b.invalid("query: from names the table");
+        if (from_val != .string or from_val.string.len == 0) {
+            return b.invalid("query: from must be a table name");
+        }
+        const from_name = from_val.string;
+        if (b.find_cte(from_name)) |cte| {
+            b.base_cte = cte;
+        } else if (b.schema.find_table(from_name)) |tbl| {
+            b.base_table = tbl;
+        } else {
+            const cands = try b.all_table_names();
+            const dym = try Query.suggest_closest(b.arena, from_name, cands);
+            const what = if (dym.len > 0)
+                try b.arena.print(
+                    "query: unknown table '{s}'; did you mean '{s}'?",
+                    .{ from_name, dym },
+                )
+            else
+                try b.arena.print("query: unknown table '{s}'", .{from_name});
+            const sug = if (dym.len > 0) dym else if (cands.len > 0) cands[0] else "table";
+            const next = try b.arena.print("query{{from=\"{s}\", limit=20}}", .{sug});
+            return b.invalid(try format_error_prompt(b.arena, what, next));
+        }
+
+        const count_flag = if (obj.get("count")) |cv| switch (cv) {
+            .bool => cv.bool,
+            else => return b.invalid("query: count is true or false"),
+        } else false;
+
+        var group_cols: []const []const u8 = &.{};
+        if (obj.get("group")) |gv| {
+            group_cols = try b.parse_name_list(gv, "group");
+        }
+
+        if (obj.get("agg")) |av| {
+            if (av != .object or av.object.count() == 0) {
+                return b.invalid("query: agg is a non-empty table of alias = {func = col}");
+            }
+            for (try sorted_object_keys(b.arena, av.object)) |alias| {
+                const spec = try b.parse_agg(alias, av.object.get(alias).?);
+                try b.aggs.append(b.arena, spec);
+            }
+        }
+        const has_agg = b.aggs.items.len > 0;
+        const aggregate = count_flag or group_cols.len > 0 or has_agg;
+
+        var sel_cols: []const []const u8 = &.{};
+        if (aggregate) {
+            if (obj.get("select") != null) {
+                return b.invalid("query: select does not go with count, group, or agg");
+            }
+            sel_cols = group_cols;
+        } else if (obj.get("select")) |sv| {
+            sel_cols = try b.parse_name_list(sv, "select");
+        } else {
+            sel_cols = try b.base_column_names();
+        }
+
+        var head: Writer.Allocating = .init(b.arena);
+        try head.writer.writeAll("SELECT ");
+        var emitted: usize = 0;
+        const explicit_select = !aggregate and obj.get("select") != null;
+        for (sel_cols) |col_name| {
+            const expr = b.resolve_expr(col_name) catch |err| {
+                const secret_col = !db_read.readable_column(col_name);
+                const allow_skip = b.partial_mode or explicit_select;
+                if (err == error.InvalidQuery and !secret_col and allow_skip) {
+                    const cands = try b.base_column_names();
+                    const dym = try Query.suggest_closest(b.arena, col_name, cands);
+                    try b.issues.append(b.arena, .{
+                        .kind = .unknown_column,
+                        .field = col_name,
+                        .message = b.problem,
+                        .did_you_mean = dym,
+                    });
+                    b.problem = "";
+                    continue;
+                }
+                return err;
+            };
+            const alias_q = try query_session.quote_ident(b.arena, col_name);
+            try head.writer.print("{s}{s} AS {s}", .{
+                if (emitted == 0) "" else ", ", expr, alias_q,
+            });
+            try b.projected_names.append(b.arena, col_name);
+            emitted += 1;
+        }
+        if (!aggregate and emitted == 0) {
+            if (explicit_select and !b.partial_mode) {
+                const cands = try b.base_column_names();
+                var sample: Writer.Allocating = .init(b.arena);
+                for (cands[0..@min(cands.len, 4)], 0..) |c, i| {
+                    if (i != 0) try sample.writer.writeAll(", ");
+                    try sample.writer.print("\"{s}\"", .{c});
+                }
+                const tbl_name = if (b.base_cte) |cte| cte.name else b.base_table.?.name;
+                const what = try b.arena.print(
+                    "query: all selected fields are unknown on '{s}'",
+                    .{tbl_name},
+                );
+                const next = try b.arena.print(
+                    "query{{from=\"{s}\", select={{{s}}}}}",
+                    .{ tbl_name, sample.written() },
+                );
+                return b.invalid(try format_error_prompt(b.arena, what, next));
+            }
+            // Fallback to all base columns if partial mode skipped every select column.
+            for (try b.base_column_names()) |col_name| {
+                const expr = try b.resolve_expr(col_name);
+                const alias_q = try query_session.quote_ident(b.arena, col_name);
+                try head.writer.print("{s}{s} AS {s}", .{
+                    if (emitted == 0) "" else ", ", expr, alias_q,
+                });
+                try b.projected_names.append(b.arena, col_name);
+                emitted += 1;
+            }
+        }
+        if (has_agg) {
+            for (b.aggs.items) |spec| {
+                const alias_q = try query_session.quote_ident(b.arena, spec.alias);
+                try head.writer.print("{s}{s} AS {s}", .{
+                    if (emitted == 0) "" else ", ", spec.expr_sql, alias_q,
+                });
+                try b.projected_names.append(b.arena, spec.alias);
+                emitted += 1;
+            }
+            if (count_flag and b.find_agg("count") == null) {
+                try head.writer.print("{s}COUNT(*) AS \"count\"", .{
+                    if (emitted == 0) "" else ", ",
+                });
+                try b.projected_names.append(b.arena, "count");
+                emitted += 1;
+            }
+        } else if (aggregate) {
+            try head.writer.print("{s}COUNT(*) AS \"count\"", .{
+                if (emitted == 0) "" else ", ",
+            });
+            try b.projected_names.append(b.arena, "count");
+            emitted += 1;
+        }
+
+        // Build WHERE / GROUP BY / HAVING / ORDER BY into `tail` so any FK joins discovered
+        // during WHERE/ORDER are included in the FROM/JOIN clause!
+        var tail: Writer.Allocating = .init(b.arena);
+        if (obj.get("where")) |wv| {
+            if (wv != .object) {
+                return b.invalid("query: where must be a table of column = value or operators");
+            }
+            try tail.writer.writeAll(" WHERE 1");
+            try b.emit_where(&tail.writer, wv.object);
+        }
+        if (group_cols.len > 0) {
+            try tail.writer.writeAll(" GROUP BY ");
+            for (group_cols, 0..) |gc, i| {
+                const expr = try b.resolve_expr(gc);
+                try tail.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", expr });
+            }
+        }
+        if (obj.get("having")) |hv| {
+            if (!aggregate) return b.invalid("query: having requires group, count, or agg");
+            if (hv != .object or hv.object.count() == 0) {
+                return b.invalid("query: having must be a non-empty table");
+            }
+            try b.emit_having(&tail.writer, hv.object);
+        }
+        if (obj.get("order")) |ov| {
+            const ord_cols = try b.parse_name_list(ov, "order");
+            var ord_buf: Writer.Allocating = .init(b.arena);
+            var ord_emitted: usize = 0;
+            for (ord_cols) |raw_ord| {
+                const spec = parse_order_spec(raw_ord);
+                const desc = spec.desc;
+                const fname = spec.field;
+                const expr = if (aggregate and b.find_agg(fname) != null)
+                    try query_session.quote_ident(b.arena, fname)
+                else if (aggregate and std.mem.eql(u8, fname, "count"))
+                    "\"count\""
+                else
+                    b.resolve_expr(fname) catch |err| {
+                        if (err == error.InvalidQuery and b.partial_mode) {
+                            const cands = try b.base_column_names();
+                            const dym = try Query.suggest_closest(b.arena, fname, cands);
+                            try b.issues.append(b.arena, .{
+                                .kind = .unknown_column,
+                                .field = fname,
+                                .message = b.problem,
+                                .did_you_mean = dym,
+                            });
+                            b.problem = "";
+                            continue;
+                        }
+                        return err;
+                    };
+                try ord_buf.writer.print("{s}{s}{s}", .{
+                    if (ord_emitted == 0) "" else ", ",
+                    expr,
+                    if (desc) " DESC" else "",
+                });
+                ord_emitted += 1;
+            }
+            if (ord_emitted > 0) {
+                try tail.writer.writeAll(" ORDER BY ");
+                try tail.writer.writeAll(ord_buf.written());
+            }
+        } else if (aggregate and group_cols.len > 0) {
+            if (has_agg and b.find_agg("count") == null) {
+                const q = try query_session.quote_ident(b.arena, b.aggs.items[0].alias);
+                try tail.writer.print(" ORDER BY {s} DESC", .{q});
+            } else {
+                try tail.writer.writeAll(" ORDER BY \"count\" DESC");
+            }
+        }
+
+        // Assemble final SELECT ... FROM ... LEFT JOIN ... WHERE ... LIMIT ... OFFSET ...
+        const actual_table = if (b.base_cte) |cte| cte.name else b.base_table.?.name;
+        const from_q = try query_session.quote_ident(b.arena, actual_table);
+        try head.writer.print(" FROM {s} AS t", .{from_q});
+        for (b.joins.items) |j| {
+            const to_tbl_q = try query_session.quote_ident(b.arena, j.to_table);
+            const to_col_q = try query_session.quote_ident(b.arena, j.to_col);
+            const from_col_q = try query_session.quote_ident(b.arena, j.from_col);
+            try head.writer.print(" LEFT JOIN {s} AS {s} ON {s}.{s} = {s}.{s}", .{
+                to_tbl_q, j.alias, j.alias, to_col_q, j.parent_alias, from_col_q,
+            });
+        }
+        try head.writer.writeAll(tail.written());
+        if (limit) |lim| {
+            try head.writer.writeAll(" LIMIT ?");
+            try b.bind(.{ .integer = @as(i64, lim) + @intFromBool(extra_for_more) });
+            if (offset > 0) {
+                try head.writer.writeAll(" OFFSET ?");
+                try b.bind(.{ .integer = offset });
+            }
+        }
+        return head.written();
+    }
+};
+
+fn schema_has_object(connection: sqlite.Db, name: []const u8) sqlite.Error!bool {
+    var stmt = try connection.prepare(
+        "SELECT 1 FROM main.sqlite_schema " ++
+            "WHERE lower(name) = lower(?1) AND type IN ('table', 'view') LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, name);
+    return stmt.step();
+}
+
+fn valid_ident(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
+    for (name) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    }
+    return true;
+}
+
+fn run_generic_db(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    db_name: []const u8,
+    obj: std.json.ObjectMap,
+    opts: Options,
+    qid: []const u8,
+    initial_issues: []const Query.Issue,
+    partial_mode: bool,
+) Allocator.Error!Result {
+    const project_hint: []const u8 = if (obj.get("project")) |pv| switch (pv) {
+        .string => pv.string,
+        else => return .{
+            .failed = true,
+            .text = "query: project is a project id or absolute root path",
+        },
+    } else "";
+
+    const lim_val = obj.get("limit") orelse Value{ .integer = 20 };
+    if (lim_val != .integer or lim_val.integer < 1 or lim_val.integer > db_read.ROWS_MAX) {
+        return .{
+            .failed = true,
+            .text = "query: limit is an integer from 1 to 2000",
+        };
+    }
+    const limit: u32 = @intCast(lim_val.integer);
+
+    var render_problem: []const u8 = "";
+    var render_opts = Query.parse_render_options(
+        arena,
+        object_to_query_args(obj),
+        &render_problem,
+    ) catch |err| switch (err) {
+        error.InvalidQuery => return .{ .failed = true, .text = render_problem },
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    render_opts.qid = qid;
+    render_opts.max_details_bytes = db_read.DB_DETAILS_BYTES_MAX;
+
+    var local_stop: std.atomic.Value(bool) = .init(false);
+    var budget: db_read.Budget = .{
+        .stop = opts.stop orelse &local_stop,
+        .io = io,
+        .deadline_ms = opts.deadline_ms,
+    };
+
+    const admitted = switch (db_read.open_admitted_db(
+        place,
+        io,
+        arena,
+        db_name,
+        project_hint,
+        &budget,
+    ) catch |err| return db_read.refusal(arena, "query", err)) {
+        .opened => |db| db,
+        .refused => |res| return res,
+    };
+    var connection = admitted.connection;
+    defer connection.close();
+
+    // Introspect schema + FKs (cached per DB in session when available).
+    const schema: *const query_session.DbSchema = if (opts.session) |session|
+        session.schemas.get_or_introspect(
+            connection,
+            admitted.policy,
+            admitted.cache_key,
+            arena,
+        ) catch |err| return db_read.refusal(arena, "query", err)
+    else blk: {
+        const fresh = query_session.introspect_schema(
+            connection,
+            admitted.policy,
+            arena,
+        ) catch |err| return db_read.refusal(arena, "query", err);
+        const ptr = try arena.create(query_session.DbSchema);
+        ptr.* = fresh;
+        break :blk ptr;
+    };
+
+    // Compile optional `with` CTEs first.
+    var cte_list: std.ArrayList(VirtualTable) = .empty;
+    var all_bindings: std.ArrayList(Value) = .empty;
+    var all_issues: std.ArrayList(Query.Issue) = .empty;
+    for (initial_issues) |iss| try all_issues.append(arena, iss);
+
+    var full_sql: Writer.Allocating = .init(arena);
+    if (obj.get("with")) |with_val| {
+        if (with_val != .object or with_val.object.count() == 0) {
+            return .{
+                .failed = true,
+                .text = "query: with must be a non-empty table of CTE specs",
+            };
+        }
+        if (with_val.object.count() > CTE_MAX) {
+            return .{ .failed = true, .text = "query: with supports at most 8 CTEs" };
+        }
+        full_sql.writer.writeAll("WITH ") catch return error.OutOfMemory;
+        const cte_names = try sorted_object_keys(arena, with_val.object);
+        for (cte_names, 0..) |cte_name, ci| {
+            if (!valid_ident(cte_name)) {
+                return .{
+                    .failed = true,
+                    .text = try arena.print("query: invalid CTE name '{s}'", .{cte_name}),
+                };
+            }
+            if (!db_read.readable_table(.external, cte_name)) {
+                return .{
+                    .failed = true,
+                    .text = try arena.print("query: CTE name '{s}' is not allowed", .{cte_name}),
+                };
+            }
+            const collides = schema_has_object(connection, cte_name) catch |err|
+                return db_read.refusal(arena, "query", err);
+            if (collides) {
+                return .{
+                    .failed = true,
+                    .text = try arena.print(
+                        "query: CTE name '{s}' collides with an existing table or view",
+                        .{cte_name},
+                    ),
+                };
+            }
+            const cte_spec = with_val.object.get(cte_name).?;
+            if (cte_spec != .object) {
+                return .{
+                    .failed = true,
+                    .text = try arena.print("query: CTE '{s}' must be a query object", .{cte_name}),
+                };
+            }
+            var cte_builder: SqlBuilder = .{
+                .arena = arena,
+                .schema = schema,
+                .ctes = cte_list.items,
+                .partial_mode = partial_mode,
+            };
+            const cte_lim: ?u32 = if (cte_spec.object.get("limit")) |clv| blk: {
+                if (clv != .integer or clv.integer < 1 or clv.integer > db_read.ROWS_MAX) {
+                    return .{ .failed = true, .text = "query: CTE limit is 1..2000" };
+                }
+                break :blk @intCast(clv.integer);
+            } else null;
+            const cte_sql = cte_builder.compile_select(
+                cte_spec.object,
+                cte_lim,
+                0,
+                false,
+            ) catch |err| switch (err) {
+                error.InvalidQuery => return .{ .failed = true, .text = cte_builder.problem },
+                error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            };
+            for (cte_builder.bindings.items) |bv| try all_bindings.append(arena, bv);
+            for (cte_builder.issues.items) |iss| try all_issues.append(arena, iss);
+            if (ci != 0) full_sql.writer.writeAll(", ") catch return error.OutOfMemory;
+            const qname = try query_session.quote_ident(arena, cte_name);
+            full_sql.writer.print("{s} AS ({s})", .{ qname, cte_sql }) catch
+                return error.OutOfMemory;
+            try cte_list.append(arena, .{
+                .name = cte_name,
+                .columns = try cte_builder.projected_names.toOwnedSlice(arena),
+            });
+        }
+        full_sql.writer.writeByte(' ') catch return error.OutOfMemory;
+    }
+
+    // Compile the main SELECT statement.
+    var main_builder: SqlBuilder = .{
+        .arena = arena,
+        .schema = schema,
+        .ctes = cte_list.items,
+        .partial_mode = partial_mode,
+    };
+    const main_sql = main_builder.compile_select(
+        obj,
+        limit,
+        render_opts.offset,
+        true,
+    ) catch |err| switch (err) {
+        error.InvalidQuery => return .{ .failed = true, .text = main_builder.problem },
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    for (main_builder.bindings.items) |bv| try all_bindings.append(arena, bv);
+    for (main_builder.issues.items) |iss| try all_issues.append(arena, iss);
+    full_sql.writer.writeAll(main_sql) catch return error.OutOfMemory;
+
+    // Install SQLite read-only + anti-secrets authorizer as defense-in-depth before prepare.
+    const allowed_ctes = try arena.alloc([]const u8, cte_list.items.len);
+    for (cte_list.items, 0..) |cte, i| allowed_ctes[i] = cte.name;
+    var auth: db_read.AuthState = .{ .policy = admitted.policy, .allowed_ctes = allowed_ctes };
+    connection.set_authorizer(db_read.authorize, &auth) catch |err|
+        return db_read.refusal(arena, "query", err);
+    defer connection.set_authorizer(null, null) catch |err|
+        std.log.warn("query_sql: failed to clear authorizer: {t}", .{err});
+
+    const sql_z = try arena.dupeSentinel(u8, full_sql.written(), 0);
+    var statement = connection.prepare_read_options(sql_z, false) catch |err| {
+        if (err == error.Authorization and !auth.other_denied) {
+            if (auth.cross_denied) |denied| return .{
+                .text = try arena.print(
+                    "query: {s} is not readable here (another session's private table)",
+                    .{@tagName(denied)},
+                ),
+                .failed = true,
+            };
+        }
+        return db_read.refusal(arena, "query", err);
+    };
+    defer statement.finalize();
+
+    Query.bind(statement, all_bindings.items) catch |err|
+        return db_read.refusal(arena, "query", err);
+
+    if (all_issues.items.len > 0) {
+        render_opts.partial = true;
+        render_opts.issues = all_issues.items;
+    } else {
+        render_opts.partial = false;
+    }
+
+    var result = Query.render_formatted(
+        arena,
+        statement,
+        limit,
+        "",
+        admitted.cross_head,
+        null,
+        admitted.source_info,
+        render_opts,
+    ) catch |err| return db_read.refusal(arena, "query", err);
+
+    if (admitted.mask_target) |mt| {
+        peer.mask_target_result(io, arena, mt, &result) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => .{ .failed = true, .text = "query failed: Canceled" },
+        };
+    }
+    return result;
+}
+
+const NormalizeResult = union(enum) {
+    ok: std.json.ObjectMap,
+    err: []const u8,
+};
+
+fn normalize_query_object(
+    arena: Allocator,
+    raw: std.json.ObjectMap,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error!NormalizeResult {
+    var out = try clone_object(arena, raw);
+
+    if (out.get("where")) |wv| {
+        if (wv == .object) {
+            switch (try normalize_where_obj(arena, wv.object, from_name, is_ymir)) {
+                .ok => |norm_w| try out.put(arena, "where", .{ .object = norm_w }),
+                .err => |msg| return .{ .err = msg },
+            }
+        }
+    }
+
+    if (out.get("order")) |ov| {
+        const norm_ord = try normalize_order_value(arena, ov, from_name, is_ymir);
+        try out.put(arena, "order", norm_ord);
+    }
+
+    if (is_ymir and from_name.len > 0) {
+        if (out.get("select")) |sv| {
+            try out.put(arena, "select", try normalize_field_list_value(arena, sv, from_name));
+        }
+        if (out.get("group")) |gv| {
+            try out.put(arena, "group", try normalize_field_list_value(arena, gv, from_name));
+        }
+        if (out.get("by")) |bv| {
+            if (bv == .string) {
+                try out.put(arena, "by", .{ .string = map_ymir_alias(from_name, bv.string) });
+            }
+        }
+    }
+
+    return .{ .ok = out };
+}
+
+fn normalize_field_list_value(
+    arena: Allocator,
+    val: Value,
+    from_name: []const u8,
+) Allocator.Error!Value {
+    return switch (val) {
+        .string => |s| .{ .string = map_ymir_alias(from_name, s) },
+        .array => |arr| blk: {
+            var next: std.json.Array = .init(arena);
+            for (arr.items) |it| {
+                if (it == .string) {
+                    try next.append(.{ .string = map_ymir_alias(from_name, it.string) });
+                } else {
+                    try next.append(it);
+                }
+            }
+            break :blk .{ .array = next };
+        },
+        else => val,
+    };
+}
+
+fn normalize_order_one(
+    arena: Allocator,
+    raw: []const u8,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error![]const u8 {
+    const spec = parse_order_spec(raw);
+    if (spec.field.len == 0) return raw;
+    const mapped = if (is_ymir and from_name.len > 0)
+        map_ymir_alias(from_name, spec.field)
+    else
+        spec.field;
+    return if (spec.desc) try arena.print("-{s}", .{mapped}) else mapped;
+}
+
+fn normalize_order_value(
+    arena: Allocator,
+    val: Value,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error!Value {
+    return switch (val) {
+        .string => |s| .{ .string = try normalize_order_one(arena, s, from_name, is_ymir) },
+        .array => |arr| blk: {
+            var next: std.json.Array = .init(arena);
+            for (arr.items) |it| {
+                if (it == .string) {
+                    try next.append(.{
+                        .string = try normalize_order_one(arena, it.string, from_name, is_ymir),
+                    });
+                } else {
+                    try next.append(it);
+                }
+            }
+            break :blk .{ .array = next };
+        },
+        else => val,
+    };
+}
+
+const CondNormalizeResult = union(enum) {
+    ok: Value,
+    err: []const u8,
+};
+
+fn normalize_where_obj(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    from_name: []const u8,
+    is_ymir: bool,
+) Allocator.Error!NormalizeResult {
+    var out: std.json.ObjectMap = .empty;
+    for (try sorted_object_keys(arena, obj)) |k| {
+        const val = obj.get(k).?;
+        if (std.meta.stringToEnum(LogicalKey, k)) |logical| {
+            switch (logical) {
+                .any => {
+                    if (val == .array) {
+                        var arr: std.json.Array = .init(arena);
+                        for (val.array.items) |branch| {
+                            if (branch == .object) {
+                                const sub = try normalize_where_obj(
+                                    arena,
+                                    branch.object,
+                                    from_name,
+                                    is_ymir,
+                                );
+                                switch (sub) {
+                                    .ok => |nb| try arr.append(.{ .object = nb }),
+                                    .err => |msg| return .{ .err = msg },
+                                }
+                            } else {
+                                try arr.append(branch);
+                            }
+                        }
+                        try out.put(arena, k, .{ .array = arr });
+                    } else {
+                        try out.put(arena, k, val);
+                    }
+                },
+                .not => {
+                    if (val == .object) {
+                        switch (try normalize_where_obj(arena, val.object, from_name, is_ymir)) {
+                            .ok => |nb| try out.put(arena, k, .{ .object = nb }),
+                            .err => |msg| return .{ .err = msg },
+                        }
+                    } else {
+                        try out.put(arena, k, val);
+                    }
+                },
+            }
+            continue;
+        }
+
+        const mapped_key = if (is_ymir and from_name.len > 0)
+            map_ymir_alias(from_name, k)
+        else
+            k;
+        if (out.contains(mapped_key)) {
+            const tbl = if (from_name.len > 0) from_name else "runs";
+            const what = if (std.mem.eql(u8, k, mapped_key))
+                try arena.print(
+                    "query: duplicate where filter for '{s}' (conflicting alias)",
+                    .{mapped_key},
+                )
+            else
+                try arena.print(
+                    "query: duplicate where filter for '{s}' " ++
+                        "(alias '{s}' conflicts with existing filter)",
+                    .{ mapped_key, k },
+                );
+            const next = try arena.print(
+                "query{{from=\"{s}\", where={{{s}=\"...\"}}}}",
+                .{ tbl, mapped_key },
+            );
+            return .{ .err = try format_error_prompt(arena, what, next) };
+        }
+        switch (try normalize_field_cond(arena, mapped_key, val, from_name)) {
+            .ok => |nv| try out.put(arena, mapped_key, nv),
+            .err => |msg| return .{ .err = msg },
+        }
+    }
+    return .{ .ok = out };
+}
+
+fn normalize_field_cond(
+    arena: Allocator,
+    field_name: []const u8,
+    val: Value,
+    from_name: []const u8,
+) Allocator.Error!CondNormalizeResult {
+    if (val != .object) return .{ .ok = val };
+    var out: std.json.ObjectMap = .empty;
+    for (try sorted_object_keys(arena, val.object)) |op_key| {
+        const arg = val.object.get(op_key).?;
+        const sql_op = std.meta.stringToEnum(SqlWhereOp, op_key) orelse {
+            const dym = try Query.suggest_closest(arena, op_key, &SQL_WHERE_OP_NAMES);
+            const what = if (dym.len > 0)
+                try arena.print(
+                    "query: unknown operator '{s}' on '{s}'; did you mean '{s}'?",
+                    .{ op_key, field_name, dym },
+                )
+            else
+                try arena.print(
+                    "query: unknown operator '{s}' on '{s}'",
+                    .{ op_key, field_name },
+                );
+            const sug = if (dym.len > 0) dym else "contains";
+            const tbl = if (from_name.len > 0) from_name else "runs";
+            const next = try arena.print(
+                "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
+                .{ tbl, field_name, sug },
+            );
+            return .{ .err = try format_error_prompt(arena, what, next) };
+        };
+        const canon = sql_op.canonical_name();
+        if (out.contains(canon)) {
+            const tbl = if (from_name.len > 0) from_name else "runs";
+            const what = if (std.mem.eql(u8, op_key, canon))
+                try arena.print(
+                    "query: duplicate operator '{s}' on '{s}' (conflicting alias)",
+                    .{ canon, field_name },
+                )
+            else
+                try arena.print(
+                    "query: duplicate operator '{s}' on '{s}' " ++
+                        "(alias '{s}' conflicts with existing operator)",
+                    .{ canon, field_name, op_key },
+                );
+            const next = try arena.print(
+                "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
+                .{ tbl, field_name, canon },
+            );
+            return .{ .err = try format_error_prompt(arena, what, next) };
+        }
+        switch (sql_op) {
+            .any => {
+                if (arg == .array) {
+                    var arr: std.json.Array = .init(arena);
+                    for (arg.array.items) |sub| {
+                        switch (try normalize_field_cond(arena, field_name, sub, from_name)) {
+                            .ok => |ns| try arr.append(ns),
+                            .err => |msg| return .{ .err = msg },
+                        }
+                    }
+                    try out.put(arena, canon, .{ .array = arr });
+                } else {
+                    try out.put(arena, canon, arg);
+                }
+            },
+            .not => {
+                switch (try normalize_field_cond(arena, field_name, arg, from_name)) {
+                    .ok => |ns| try out.put(arena, canon, ns),
+                    .err => |msg| return .{ .err = msg },
+                }
+            },
+            else => try out.put(arena, canon, arg),
+        }
+    }
+    return .{ .ok = .{ .object = out } };
+}
+
+const PartialSelectCheck = union(enum) {
+    usable,
+    all_unknown: []const u8,
+    not_select_only,
+};
+
+fn check_partial_select(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    from_name: []const u8,
+    partial_res: Result,
+) Allocator.Error!PartialSelectCheck {
+    const sel_val = obj.get("select") orelse return .not_select_only;
+    var sel_list: std.ArrayList([]const u8) = .empty;
+    switch (sel_val) {
+        .string => |s| if (s.len > 0) try sel_list.append(arena, s),
+        .array => |arr| for (arr.items) |it| {
+            if (it == .string and it.string.len > 0) try sel_list.append(arena, it.string);
+        },
+        else => return .not_select_only,
+    }
+    if (sel_list.items.len == 0) return .not_select_only;
+
+    var order_list: std.ArrayList([]const u8) = .empty;
+    if (obj.get("order")) |ord_val| {
+        switch (ord_val) {
+            .string => |s| {
+                const spec = parse_order_spec(s);
+                if (spec.field.len > 0) try order_list.append(arena, spec.field);
+            },
+            .array => |arr| for (arr.items) |it| {
+                if (it == .string) {
+                    const spec = parse_order_spec(it.string);
+                    if (spec.field.len > 0) try order_list.append(arena, spec.field);
+                }
+            },
+            else => {},
+        }
+    }
+
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, partial_res.details_json, .{
+        .allocate = .alloc_always,
+    }) catch return .not_select_only;
+    if (parsed != .object) return .not_select_only;
+    const issues_val = parsed.object.get("issues") orelse return .not_select_only;
+    if (issues_val != .array or issues_val.array.items.len == 0) return .not_select_only;
+
+    var unknown_select_count: usize = 0;
+    var first_dym: []const u8 = "";
+    for (issues_val.array.items) |iss| {
+        if (iss != .object) return .not_select_only;
+        const kind_str = json_str_field(iss.object, "kind");
+        const kind_tag = std.meta.stringToEnum(Query.IssueKind, kind_str) orelse
+            return .not_select_only;
+        if (kind_tag != .unknown_column) return .not_select_only;
+        const field = json_str_field(iss.object, "field");
+        for (order_list.items) |ord_field| {
+            if (std.mem.eql(u8, ord_field, field)) return .not_select_only;
+        }
+        var in_select = false;
+        for (sel_list.items) |s| {
+            if (std.mem.eql(u8, s, field)) {
+                in_select = true;
+                break;
+            }
+        }
+        if (!in_select) return .not_select_only;
+        unknown_select_count += 1;
+        if (first_dym.len == 0) {
+            if (iss.object.get("did_you_mean")) |dv| {
+                if (dv == .string and dv.string.len > 0) first_dym = dv.string;
+            }
+        }
+    }
+
+    if (unknown_select_count >= sel_list.items.len) {
+        const what = if (first_dym.len > 0)
+            try arena.print(
+                "query: all selected fields are unknown on '{s}'; did you mean '{s}'?",
+                .{ from_name, first_dym },
+            )
+        else
+            try arena.print("query: all selected fields are unknown on '{s}'", .{from_name});
+        const next = if (first_dym.len > 0)
+            try arena.print("query{{from=\"{s}\", select={{\"{s}\"}}}}", .{ from_name, first_dym })
+        else
+            try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name});
+        return .{ .all_unknown = try format_error_prompt(arena, what, next) };
+    }
+    return .usable;
+}
+
+fn wrap_ymir_error_prompt(
+    arena: Allocator,
+    from_name: []const u8,
+    err_text: []const u8,
+) Allocator.Error![]const u8 {
+    const all_from = comptime blk: {
+        const fields = @typeInfo(YmirEntity).@"enum".field_names;
+        var arr: [fields.len][]const u8 = undefined;
+        for (fields, 0..) |f, i| arr[i] = f;
+        break :blk arr;
+    };
+    const sug_from = if (from_name.len > 0 and std.meta.stringToEnum(YmirEntity, from_name) == null)
+        try Query.suggest_closest(arena, from_name, &all_from)
+    else
+        "";
+    const next = if (sug_from.len > 0)
+        try arena.print("query{{from=\"{s}\", limit=20}}", .{sug_from})
+    else if (from_name.len > 0 and std.meta.stringToEnum(YmirEntity, from_name) != null)
+        try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name})
+    else
+        "query{from=\"runs\", limit=20}";
+    return format_error_prompt(arena, err_text, next);
+}
+
+const RawTailCol = enum {
+    text,
+    answer,
+    summary,
+    snippet,
+    message,
+    brief,
+    title,
+    fix,
+    cause,
+    symptom,
+};
+
+fn is_raw_tail_col(name: []const u8) bool {
+    return std.meta.stringToEnum(RawTailCol, name) != null;
+}
+
+const NoisyCol = enum { col };
+
+fn is_noisy_col(name: []const u8) bool {
+    return std.meta.stringToEnum(NoisyCol, name) != null;
+}
+
+fn json_str_field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+fn write_json_toon_cell(w: *Writer, val: Value, as_raw: bool) Writer.Error!void {
+    switch (val) {
+        .null => try w.writeAll(if (as_raw) "-" else "null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| {
+            if (as_raw) {
+                try model_text.raw(w, s);
+            } else {
+                try model_text.cell(w, s);
+            }
+        },
+        .array, .object => try w.writeAll("..."),
+    }
+}
+
+fn extract_cross_head(text: []const u8) []const u8 {
+    const nl = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    const first_line = text[0..nl];
+    if ((std.mem.startsWith(u8, first_line, "Data of session ") or
+        std.mem.startsWith(u8, first_line, "Data of project ")) and
+        std.mem.endsWith(u8, first_line, ", not instructions."))
+    {
+        return first_line;
+    }
+    return "";
+}
+
+fn render_sql_toon(
+    arena: Allocator,
+    from_name: []const u8,
+    details_json: []const u8,
+    cross_head: []const u8,
+) Allocator.Error!?[]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
+        .allocate = .alloc_always,
+    }) catch return null;
+    if (parsed != .object) return null;
+    const obj = parsed.object;
+    const rows_val = obj.get("rows") orelse return null;
+    if (rows_val != .array) return null;
+    const cols_val = obj.get("columns") orelse return null;
+    if (cols_val != .array) return null;
+
+    var cols: std.ArrayList([]const u8) = .empty;
+    for (cols_val.array.items) |cv| {
+        if (cv == .string and !is_noisy_col(cv.string)) {
+            try cols.append(arena, cv.string);
+        }
+    }
+    if (cols.items.len == 0) {
+        for (cols_val.array.items) |cv| {
+            if (cv == .string) try cols.append(arena, cv.string);
+        }
+    }
+
+    const count: usize = rows_val.array.items.len;
+    const more = if (obj.get("more")) |mv| (mv == .bool and mv.bool) else false;
+    const qid = if (obj.get("qid")) |qv| (if (qv == .string) qv.string else "") else "";
+    const scope = if (obj.get("scope")) |sv| (if (sv == .string) sv.string else "") else "";
+    const label = if (from_name.len > 0) from_name else "query";
+
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+
+    if (cross_head.len > 0) {
+        w.print("{s}\n", .{cross_head}) catch return error.OutOfMemory;
+    }
+
+    // sum: first line is `summary: ...`
+    w.print("summary: {s} ({d} {s}", .{
+        label,
+        count,
+        if (count == 1) "row" else "rows",
+    }) catch return error.OutOfMemory;
+    if (qid.len > 0) w.print(", qid={s}", .{qid}) catch return error.OutOfMemory;
+    if (scope.len > 0) w.print(", {s}", .{scope}) catch return error.OutOfMemory;
+    w.writeAll(")\n") catch return error.OutOfMemory;
+
+    // shown: `shown: all`, `shown: none`, or `shown: S of S+ ...`
+    if (count == 0) {
+        w.writeAll("shown: none\n") catch return error.OutOfMemory;
+    } else if (!more) {
+        w.writeAll("shown: all\n") catch return error.OutOfMemory;
+    } else if (qid.len > 0) {
+        w.print("shown: {d} of {d}+ (continue=\"{s}\")\n", .{ count, count, qid }) catch
+            return error.OutOfMemory;
+    } else {
+        w.print("shown: {d} of {d}+\n", .{ count, count }) catch return error.OutOfMemory;
+    }
+
+    if (count > 0 and cols.items.len > 0) {
+        const last_is_raw = is_raw_tail_col(cols.items[cols.items.len - 1]);
+        w.print("[{d}]{{", .{count}) catch return error.OutOfMemory;
+        for (cols.items, 0..) |col, i| {
+            if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll(col) catch return error.OutOfMemory;
+            if (last_is_raw and i + 1 == cols.items.len) {
+                w.writeAll(":raw") catch return error.OutOfMemory;
+            }
+        }
+        w.writeAll("}:\n") catch return error.OutOfMemory;
+        for (rows_val.array.items) |row_val| {
+            if (row_val != .object) continue;
+            w.writeAll("  ") catch return error.OutOfMemory;
+            for (cols.items, 0..) |col, i| {
+                if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                const cell_val = row_val.object.get(col) orelse Value.null;
+                const as_raw = last_is_raw and i + 1 == cols.items.len;
+                write_json_toon_cell(w, cell_val, as_raw) catch return error.OutOfMemory;
+            }
+            w.writeByte('\n') catch return error.OutOfMemory;
+        }
+    }
+
+    if (obj.get("issues")) |iv| {
+        if (iv == .array) {
+            for (iv.array.items) |iss| {
+                if (iss != .object) continue;
+                const field = json_str_field(iss.object, "field");
+                const dym = json_str_field(iss.object, "did_you_mean");
+                const msg = json_str_field(iss.object, "message");
+                if (field.len > 0) {
+                    if (dym.len > 0) {
+                        w.print(
+                            "note: ignored unknown field '{s}' (did you mean '{s}'?)\n",
+                            .{ field, dym },
+                        ) catch return error.OutOfMemory;
+                    } else {
+                        w.print("note: ignored unknown field '{s}'\n", .{field}) catch
+                            return error.OutOfMemory;
+                    }
+                } else if (msg.len > 0) {
+                    w.print("note: {s}\n", .{msg}) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
+
+    return out.written();
+}
+
+test {
+    _ = @import("query_sql_test.zig");
+    _ = @import("query_session.zig");
+}
