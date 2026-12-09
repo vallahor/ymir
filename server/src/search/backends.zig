@@ -165,7 +165,6 @@ pub fn init(gpa: Allocator, io: Io, root: []const u8) Searcher {
 }
 
 pub fn deinit(searcher: *Searcher) void {
-    unregister_active(searcher);
     switch (searcher.fff_state) {
         .open => |*open| {
             open.index.close(&open.library.api);
@@ -176,57 +175,6 @@ pub fn deinit(searcher: *Searcher) void {
     for (searcher.covers) |cover| searcher.gpa.free(cover.start);
     searcher.setup_arena.deinit();
     searcher.* = undefined;
-}
-
-const ACTIVE_MAX: usize = 16;
-var active_lock: std.atomic.Value(bool) = .init(false);
-var active_slots: [ACTIVE_MAX]?*Searcher = @splat(null);
-
-fn lock_active() void {
-    while (active_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn unlock_active() void {
-    active_lock.store(false, .release);
-}
-
-/// Registers a pinned `Searcher` so in-process callers (such as `repo_query`) can reuse its warm
-/// `fff` index for the same root without opening a duplicate index. Automatically unregistered by
-/// `deinit()`.
-pub fn register_active(searcher: *Searcher) void {
-    lock_active();
-    defer unlock_active();
-    for (active_slots) |slot| {
-        if (slot == searcher) return;
-    }
-    for (&active_slots) |*slot| {
-        if (slot.* == null) {
-            slot.* = searcher;
-            return;
-        }
-    }
-}
-
-fn unregister_active(searcher: *Searcher) void {
-    lock_active();
-    defer unlock_active();
-    for (&active_slots) |*slot| {
-        if (slot.* == searcher) slot.* = null;
-    }
-}
-
-/// Returns a registered `Searcher` whose root covers `path`, or `null` when none is registered.
-pub fn find_active(path: []const u8) ?*Searcher {
-    if (path.len == 0) return null;
-    lock_active();
-    defer unlock_active();
-    for (active_slots) |slot| {
-        const s = slot orelse continue;
-        if (scope_of(s.root, path) != null) return s;
-    }
-    return null;
 }
 
 /// Once, before the first search: finds rg and keeps where fff is looked for.
@@ -385,11 +333,13 @@ pub fn search_files(
     if (!fff_scope(scope)) return null;
     const open = try searcher.fff_open(arena, stop) orelse return null;
     const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+    // A single-token "<scope>/" query is demoted to fuzzy text by FileSearchConfig; use a glob
+    // constraint "<scope>/**" when `query` is empty.
     const effective_query = if (scope.len > 0)
         if (query.len > 0)
             try std.mem.concat(arena, u8, &.{ prefix, " ", query })
         else
-            prefix
+            try std.mem.concat(arena, u8, &.{ prefix, "**" })
     else
         query;
     const raw = blk: {
@@ -408,14 +358,20 @@ pub fn search_files(
     var out: std.ArrayList(fff.FileHit) = try .initCapacity(arena, raw.files.len);
     for (raw.files) |item| {
         const norm = try normal_separators(arena, item.relative_path);
-        if (!std.mem.startsWith(u8, norm, prefix)) continue;
+        if (!is_safe_relative_path(norm)) continue;
+        if (!std.mem.startsWith(u8, norm, prefix) or norm.len <= prefix.len) continue;
         var hit = item;
         hit.relative_path = norm[prefix.len..];
         out.appendAssumeCapacity(hit);
     }
+    const truncated = raw.total_matched > raw.files.len;
+    const total_matched = if (scope.len > 0 and !truncated)
+        out.items.len
+    else
+        @max(raw.total_matched, out.items.len);
     return .{
         .files = out.items,
-        .total_matched = if (scope.len > 0) out.items.len else raw.total_matched,
+        .total_matched = total_matched,
         .total_files = raw.total_files,
     };
 }
@@ -439,15 +395,37 @@ pub fn grep_ex(
     }
     const scope = scope_of(searcher.root, start) orelse return null;
     if (!fff_scope(scope)) return null;
+    if (options.mode == .plain and !fff_multi_literal(query)) return null;
     const open = try searcher.fff_open(arena, stop) orelse return null;
     const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
-    const text = if (scope.len > 0)
-        try std.mem.concat(arena, u8, &.{ prefix, " ", query })
-    else
-        query;
-    const raw = blk: {
+    const raw: fff.Grep = blk: {
         try searcher.mutex.lock(searcher.io);
         defer searcher.mutex.unlock(searcher.io);
+        if (options.mode == .plain) {
+            // Route plain-literal searches through `fff_multi_grep_ex` so `AiGrepConfig` does not
+            // misparse dotted, hyphenated, or braced literals as path constraints.
+            const constraints: ?[]const u8 = if (scope.len > 0) prefix else null;
+            if (open.index.multi_grep(
+                &open.library.api,
+                arena,
+                &.{query},
+                constraints,
+                options,
+                stop,
+            )) |mres| {
+                break :blk mres;
+            } else |err| switch (err) {
+                error.Unsupported => {
+                    if (!fff_word(query, true)) return null;
+                },
+                error.Failed => return null,
+                else => |rest| return rest,
+            }
+        }
+        const text = if (scope.len > 0)
+            try std.mem.concat(arena, u8, &.{ prefix, " ", query })
+        else
+            query;
         break :blk open.index.grep_ex(
             &open.library.api,
             arena,
@@ -538,14 +516,19 @@ fn scope_grep_hits(
     var out: std.ArrayList(fff.Hit) = try .initCapacity(arena, raw.hits.len);
     for (raw.hits) |hit| {
         const norm = try normal_separators(arena, hit.path);
-        if (!std.mem.startsWith(u8, norm, prefix)) continue;
+        if (!is_safe_relative_path(norm)) continue;
+        if (!std.mem.startsWith(u8, norm, prefix) or norm.len <= prefix.len) continue;
         var scoped = hit;
         scoped.path = norm[prefix.len..];
         out.appendAssumeCapacity(scoped);
     }
+    const total = if (prefix.len > 0 and raw.complete)
+        out.items.len
+    else
+        @max(raw.total, out.items.len);
     return .{
         .hits = out.items,
-        .total = if (prefix.len > 0) out.items.len else raw.total,
+        .total = total,
         .complete = raw.complete,
         .regex_error = raw.regex_error,
     };
@@ -673,7 +656,14 @@ pub fn by_fff(
     const scope = scope_of(searcher.root, start) orelse return null;
     if (!fff_scope(scope)) return null;
     switch (query) {
-        .grep => |grep| if (grep.ignore_case or !fff_word(grep.pattern, grep.literal)) return null,
+        .grep => |grep| {
+            if (grep.ignore_case) return null;
+            if (grep.literal) {
+                if (!fff_multi_literal(grep.pattern)) return null;
+            } else {
+                if (!fff_word(grep.pattern, false)) return null;
+            }
+        },
         .list, .finder => {},
     }
     const open = try searcher.fff_open(arena, stop) orelse return null;
@@ -684,15 +674,34 @@ pub fn by_fff(
     var truncated = false;
     switch (query) {
         .grep => |grep| {
-            const text = if (scope.len > 0) try std.mem.concat(
-                arena,
-                u8,
-                &.{ prefix, " ", grep.pattern },
-            ) else grep.pattern;
             // One hit a file: the files that hold a match.
             const result = blk: {
                 try searcher.mutex.lock(searcher.io);
                 defer searcher.mutex.unlock(searcher.io);
+                if (grep.literal) {
+                    const constraints: ?[]const u8 = if (scope.len > 0) prefix else null;
+                    if (open.index.multi_grep(
+                        api,
+                        arena,
+                        &.{grep.pattern},
+                        constraints,
+                        .{ .mode = .plain, .limit = files_max, .per_file = 1, .smart_case = false },
+                        stop,
+                    )) |mres| {
+                        break :blk mres;
+                    } else |err| switch (err) {
+                        error.Unsupported => {
+                            if (!fff_word(grep.pattern, true)) return null;
+                        },
+                        error.Failed => return null,
+                        else => |rest| return rest,
+                    }
+                }
+                const text = if (scope.len > 0) try std.mem.concat(
+                    arena,
+                    u8,
+                    &.{ prefix, " ", grep.pattern },
+                ) else grep.pattern;
                 break :blk open.index.grep(
                     api,
                     arena,
@@ -710,9 +719,11 @@ pub fn by_fff(
             truncated = !result.complete;
             try paths.ensureTotalCapacity(arena, result.hits.len);
             for (result.hits) |hit| {
+                const norm = try normal_separators(arena, hit.path);
+                if (!is_safe_relative_path(norm)) return null;
                 // A library that reads the scope another way must not widen the search.
-                if (!std.mem.startsWith(u8, hit.path, prefix)) return null;
-                paths.appendAssumeCapacity(hit.path[prefix.len..]);
+                if (!std.mem.startsWith(u8, norm, prefix) or norm.len <= prefix.len) return null;
+                paths.appendAssumeCapacity(norm[prefix.len..]);
             }
         },
         .list, .finder => {
@@ -733,8 +744,10 @@ pub fn by_fff(
             truncated = result.total > result.files.len;
             try paths.ensureTotalCapacity(arena, result.files.len);
             for (result.files) |file| {
-                if (!std.mem.startsWith(u8, file.path, prefix)) return null;
-                paths.appendAssumeCapacity(file.path[prefix.len..]);
+                const norm = try normal_separators(arena, file.path);
+                if (!is_safe_relative_path(norm)) return null;
+                if (!std.mem.startsWith(u8, norm, prefix) or norm.len <= prefix.len) return null;
+                paths.appendAssumeCapacity(norm[prefix.len..]);
             }
         },
     }
@@ -778,7 +791,6 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
         // The index starts with every file: the changes before it need no rescan.
         searcher.changed.store(false, .release);
         searcher.fff_state = .{ .open = .{ .library = library, .index = index, .scanned = false } };
-        register_active(searcher);
         break :blk .{ &searcher.fff_state.open, false };
     };
     const api = &open.library.api;
@@ -1282,14 +1294,38 @@ fn fff_scope(scope: []const u8) bool {
     return true;
 }
 
-/// A pattern fff searches as the same text as the line matcher: letters, digits and `_`, and
-/// `.` when literal. Other bytes can be fff's query grammar.
+/// A pattern safe for raw `fff_live_grep_ex` under `ai_mode = true`: ASCII letters, digits, and
+/// `_` only. Dots, braces, hyphens, and other punctuation can be parsed by `AiGrepConfig`.
 pub fn fff_word(pattern: []const u8, literal: bool) bool {
+    _ = literal;
     if (pattern.len == 0) return false;
     for (pattern) |byte| {
         if (std.ascii.isAlphanumeric(byte) or byte == '_') continue;
-        if (literal and byte == '.') continue;
         return false;
+    }
+    return true;
+}
+
+/// A plain literal safe for `fff_multi_grep_ex` (bypasses `AiGrepConfig` query grammar):
+/// non-empty, with no embedded NUL or newline delimiters.
+pub fn fff_multi_literal(pattern: []const u8) bool {
+    if (pattern.len == 0) return false;
+    for (pattern) |byte| {
+        if (byte == 0 or byte == '\n' or byte == '\r') return false;
+    }
+    return true;
+}
+
+/// True when `path` is a non-empty relative path without leading `/`, drive prefix, NUL, or `..`
+/// traversal components.
+fn is_safe_relative_path(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\' or std.fs.path.isAbsolute(path)) return false;
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return false;
+    if (std.mem.findScalar(u8, path, 0) != null) return false;
+    var parts = std.mem.splitAny(u8, path, "/\\");
+    while (parts.next()) |part| {
+        if (part.len == 2 and part[0] == '.' and part[1] == '.') return false;
     }
     return true;
 }
@@ -1335,10 +1371,16 @@ test "search backends: the order, the scope and what fff takes" {
     try testing.expectEqual(null, scope_of("/a/b", "/a/bc"));
     try testing.expectEqual(null, scope_of("/a/b", "/a"));
     try testing.expect(fff_word("main_1", false));
-    try testing.expect(fff_word("a.b", true));
+    try testing.expect(!fff_word("a.b", true));
     try testing.expect(!fff_word("a.b", false));
     try testing.expect(!fff_word("a b", true));
     try testing.expect(!fff_word("", true));
+    try testing.expect(fff_multi_literal("a.b"));
+    try testing.expect(fff_multi_literal("--flag"));
+    try testing.expect(fff_multi_literal("{a,b}"));
+    try testing.expect(!fff_multi_literal(""));
+    try testing.expect(!fff_multi_literal("a\nb"));
+    try testing.expect(!fff_multi_literal("a\x00b"));
     try testing.expect(fff_scope("src/sub_1"));
     try testing.expect(!fff_scope("src/a-b"));
 }
@@ -1367,7 +1409,7 @@ test "reference test_fff_scope_capability: scope and pattern bytes" {
         .{ .text = "_AZaz09", .literal = true, .supported = true },
         .{ .text = "" },
         .{ .text = "", .literal = true },
-        .{ .text = "literal.dot", .literal = true, .supported = true },
+        .{ .text = "literal.dot", .literal = true, .supported = false },
         .{ .text = "\\D+" },
         .{ .text = "\\S+" },
         .{ .text = "\\W+" },
@@ -1385,7 +1427,20 @@ test "reference test_fff_scope_capability: scope and pattern bytes" {
     for ([_][]const u8{
         "name:value",
         "-lower",
+        "--flag",
         "lower+",
+        "std.mem",
+        "{a,b}",
+        "a,b",
+        "~tilde",
+        "(paren)",
+        "[bracket]",
+        "\"quote\"",
+        "'single'",
+        "#hash",
+        "wild*card",
+        "ask?mark",
+        "!negate",
         "lower\\missing",
         "café",
         "検索",
@@ -1644,7 +1699,6 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
         Stop.after_ms(testing.io, null, 20_000),
     )).?;
     try testing.expectEqual(@as(usize, 2), multi.hits.len);
-    try testing.expectEqual(&searcher, find_active(root).?);
 
     searcher.set_order(.rg);
     try testing.expectEqual(null, try searcher.ranked(arena, "b.txt", 5, .{ .io = testing.io }));
@@ -1689,5 +1743,110 @@ test "search backends: AI helpers fall back cleanly when fff is missing or fake_
         null,
         try broken.multi_grep(arena, root, &.{ "a", "b" }, null, .{}, open_stop),
     );
-    try testing.expectEqual(@as(?*Searcher, null), find_active(root));
+}
+
+test "search backends: path safety and incomplete scope_grep_hits total" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(is_safe_relative_path("src/main.zig"));
+    try testing.expect(is_safe_relative_path("src/foo..bar.zig"));
+    try testing.expect(!is_safe_relative_path(""));
+    try testing.expect(!is_safe_relative_path("/etc/passwd"));
+    try testing.expect(!is_safe_relative_path("../escape.zig"));
+    try testing.expect(!is_safe_relative_path("src/../../escape.zig"));
+    try testing.expect(!is_safe_relative_path("src/.."));
+    try testing.expect(!is_safe_relative_path("C:/Windows/win.ini"));
+    try testing.expect(!is_safe_relative_path("src/bad\x00file.zig"));
+
+    const raw_hits = [_]fff.Hit{
+        .{ .path = "/etc/passwd", .line = 1, .column = 0, .text = "root" },
+        .{ .path = "../secret.txt", .line = 2, .column = 0, .text = "secret" },
+        .{ .path = "src/../escape.txt", .line = 3, .column = 0, .text = "escape" },
+        .{ .path = "src/ok.zig", .line = 4, .column = 0, .text = "ok" },
+    };
+    const unscoped = try scope_grep_hits(arena, .{
+        .hits = &raw_hits,
+        .total = 4,
+        .complete = true,
+        .regex_error = null,
+    }, "");
+    try testing.expectEqual(@as(usize, 1), unscoped.hits.len);
+    try testing.expectEqualStrings("src/ok.zig", unscoped.hits[0].path);
+
+    const partial_scoped = try scope_grep_hits(arena, .{
+        .hits = &raw_hits,
+        .total = 25,
+        .complete = false,
+        .regex_error = null,
+    }, "src/");
+    try testing.expectEqual(@as(usize, 1), partial_scoped.hits.len);
+    try testing.expectEqualStrings("ok.zig", partial_scoped.hits[0].path);
+    try testing.expectEqual(@as(u64, 25), partial_scoped.total);
+    try testing.expect(!partial_scoped.complete);
+}
+
+test "search backends: scoped dotted/hyphen/brace literals with ai_mode (YMIR_FFF_LIB)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.createDirPath(testing.io, "other");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "sub/sample.zig",
+        .data = "const x = std.mem.eql;\nconst d = \"literal.dot\";\n" ++
+            "const f = \"--flag\";\nconst b = \"{a,b}\";\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "other/ignore.zig",
+        .data = "const x = std.mem.eql;\nconst d = \"literal.dot\";\n" ++
+            "const f = \"--flag\";\nconst b = \"{a,b}\";\n",
+    });
+
+    var searcher = try test_searcher(root, .{
+        .rg = "",
+        .fff = .{ .override = library },
+    });
+    defer searcher.deinit();
+    const sub_abs = try std.fs.path.join(arena, &.{ root, "sub" });
+    const stop = Stop.after_ms(testing.io, null, 20_000);
+
+    for ([_][]const u8{ "literal.dot", "std.mem", "--flag", "{a,b}" }) |lit| {
+        const found = (try searcher.by_fff(
+            arena,
+            sub_abs,
+            .{ .grep = .{ .pattern = lit, .literal = true, .ignore_case = false } },
+            10,
+            stop,
+        )).?;
+        try testing.expectEqual(@as(usize, 1), found.paths.len);
+        try testing.expectEqualStrings("sample.zig", found.paths[0]);
+
+        const g = (try searcher.grep_ex(
+            arena,
+            sub_abs,
+            lit,
+            .{ .mode = .plain, .limit = 10, .smart_case = false },
+            stop,
+        )).?;
+        try testing.expect(g.complete);
+        try testing.expectEqual(@as(usize, 1), g.hits.len);
+        try testing.expectEqualStrings("sample.zig", g.hits[0].path);
+    }
+
+    // Scoped search_files with empty query must use glob constraint "<scope>/**" and return files.
+    const listed = (try searcher.search_files(arena, sub_abs, "", 10, stop)).?;
+    try testing.expectEqual(@as(usize, 1), listed.files.len);
+    try testing.expectEqualStrings("sample.zig", listed.files[0].relative_path);
 }

@@ -220,10 +220,7 @@ pub const RunOptions = struct {
 };
 
 fn resolve_searcher(scout: *Scout, opts: RunOptions) ?*Searcher {
-    if (opts.searcher) |s| return s;
-    const checkout = scout.access_tree().checkout;
-    if (checkout.len == 0) return null;
-    return Searcher.find_active(checkout);
+    return opts.searcher orelse scout.searcher;
 }
 
 fn check_run_options(io: std.Io, opts: RunOptions) ?Result {
@@ -482,6 +479,8 @@ fn same_roots(a: []const []const u8, b: []const []const u8) bool {
 // Recall & Continue
 // ---------------------------------------------------------------------------
 
+const DEFAULT_NEXT_STEP = "query{from=\"symbols\", path=\".\", limit=20}";
+
 fn run_recall(
     scout: *Scout,
     arena: Allocator,
@@ -489,22 +488,37 @@ fn run_recall(
     structured: bool,
 ) Allocator.Error!Result {
     const store = scout.store orelse return .{
-        .text = "query recall unavailable: no session store",
+        .text = try format_error_prompt(
+            arena,
+            "query recall unavailable: no session store",
+            DEFAULT_NEXT_STEP,
+        ),
         .failed = true,
     };
     const got = try store.get(arena, scout.session, handle_id, scout.now_ms());
     if (got.why != .found) {
-        return .{ .text = got.why.text(), .failed = true };
+        return .{
+            .text = try format_error_prompt(arena, got.why.text(), DEFAULT_NEXT_STEP),
+            .failed = true,
+        };
     }
     if (try check_record_access(scout, arena, got.record, null)) |why| {
         return .{
-            .text = try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+            .text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+                DEFAULT_NEXT_STEP,
+            ),
             .failed = true,
         };
     }
     if (try check_payload_row_paths(scout, arena, got.record.request_json)) |why| {
         return .{
-            .text = try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+            .text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "recall blocked: {s}", .{why}),
+                DEFAULT_NEXT_STEP,
+            ),
             .failed = true,
         };
     }
@@ -521,7 +535,14 @@ fn run_recall(
     w.writeAll(got.record.text) catch return error.OutOfMemory;
     const text = out.written();
     if (text.len > scout.effective_bounds().packet_bytes_max) {
-        return .{ .text = "recalled query exceeds output bound", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "recalled query exceeds output bound",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     }
     return .{
         .text = text,
@@ -538,16 +559,27 @@ fn run_continue(
     opts: RunOptions,
 ) Allocator.Error!Result {
     const store = scout.store orelse return .{
-        .text = "query continue unavailable: no session store",
+        .text = try format_error_prompt(
+            arena,
+            "query continue unavailable: no session store",
+            DEFAULT_NEXT_STEP,
+        ),
         .failed = true,
     };
     const got = try store.get(arena, scout.session, handle_id, scout.now_ms());
     if (got.why != .found) {
-        return .{ .text = got.why.text(), .failed = true };
+        return .{
+            .text = try format_error_prompt(arena, got.why.text(), DEFAULT_NEXT_STEP),
+            .failed = true,
+        };
     }
     if (try check_record_access(scout, arena, got.record, null)) |why| {
         return .{
-            .text = try std.fmt.allocPrint(arena, "continue blocked: {s}", .{why}),
+            .text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "continue blocked: {s}", .{why}),
+                DEFAULT_NEXT_STEP,
+            ),
             .failed = true,
         };
     }
@@ -557,14 +589,44 @@ fn run_continue(
         got.record.request_json,
         .{},
     ) catch {
-        return .{ .text = "stored query handle cannot be resumed", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle cannot be resumed",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     };
-    if (saved != .object) return .{ .text = "stored query handle is invalid", .failed = true };
+    if (saved != .object) {
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle is invalid",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
+    }
     const orig_req = saved.object.get("request") orelse {
-        return .{ .text = "stored query handle has no request", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle has no request",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     };
     if (orig_req != .object) {
-        return .{ .text = "stored query handle request is invalid", .failed = true };
+        return .{
+            .text = try format_error_prompt(
+                arena,
+                "stored query handle request is invalid",
+                DEFAULT_NEXT_STEP,
+            ),
+            .failed = true,
+        };
     }
 
     var saved_start_file: usize = 0;
@@ -733,6 +795,7 @@ const QueryOutcome = struct {
     all_rows: []Row = &.{},
     page_rows: []Row = &.{},
     columns: []const []const u8 = &.{},
+    explicit_select: bool = false,
     format: Format = .table,
     map_by: []const u8 = "",
     map_value: []const u8 = "",
@@ -830,7 +893,11 @@ fn execute_single(
                     .request = request,
                     .issues = issues.items,
                     .failed = true,
-                    .error_text = try format_issue_error(arena, issues.items[issues.items.len - 1]),
+                    .error_text = try format_issue_error(
+                        arena,
+                        issues.items[issues.items.len - 1],
+                        from_name,
+                    ),
                 };
             }
         }
@@ -959,10 +1026,10 @@ fn execute_single(
                 }
             }
 
-            // Fast fff `live_grep_ex` / `multi_grep` prefilter when literals are present.
+            // Fast fff `multi_grep` / `live_grep_ex` prefilter when literals are present.
             if (entity != .files and start_file_index == 0 and literals.items.len > 0) {
                 if (searcher) |s| {
-                    if (try try_fff_prefilter_sources(
+                    switch (try try_fff_prefilter_sources(
                         scout,
                         arena,
                         s,
@@ -972,20 +1039,36 @@ fn execute_single(
                         lang_filter,
                         literals.items,
                         opts,
-                    )) |prefiltered| {
-                        break :blk try scan_entity(
-                            scout,
-                            arena,
-                            entity,
-                            prefiltered,
-                            obj,
-                            glob_pat,
-                            lang_filter,
-                            literals.items,
-                            0,
-                            &issues,
-                            opts,
-                        );
+                    )) {
+                        .aborted => |fatal| break :blk ScanResult{ .fatal_error = fatal },
+                        .fallback => {},
+                        .sources => |prefiltered| {
+                            var prefilter_issues: std.ArrayList(Issue) = .empty;
+                            const pf_res = try scan_entity(
+                                scout,
+                                arena,
+                                entity,
+                                prefiltered,
+                                obj,
+                                glob_pat,
+                                lang_filter,
+                                literals.items,
+                                0,
+                                &prefilter_issues,
+                                opts,
+                            );
+                            if (pf_res.fatal_error.len > 0) {
+                                try issues.appendSlice(arena, prefilter_issues.items);
+                                break :blk pf_res;
+                            }
+                            // Only accept prefiltered results when the scan finished completely;
+                            // otherwise fall back to paginated native walk so `continue=qid`
+                            // never skips or duplicates files.
+                            if (!pf_res.partial and pf_res.next_file_index == null) {
+                                try issues.appendSlice(arena, prefilter_issues.items);
+                                break :blk pf_res;
+                            }
+                        },
                     }
                 }
             }
@@ -1033,7 +1116,11 @@ fn execute_single(
             .request = request,
             .issues = issues.items,
             .failed = true,
-            .error_text = try std.fmt.allocPrint(arena, "query blocked: {s}", .{reason}),
+            .error_text = try format_error_prompt(
+                arena,
+                try std.fmt.allocPrint(arena, "query blocked: {s}", .{reason}),
+                DEFAULT_NEXT_STEP,
+            ),
         },
         .not_found => {
             const sugg = try ast_query.did_you_mean(arena, from_name, RepoEntity.ALL_NAMES, 5);
@@ -1052,7 +1139,11 @@ fn execute_single(
                 .request = request,
                 .issues = issues.items,
                 .failed = true,
-                .error_text = try format_issue_error(arena, issues.items[issues.items.len - 1]),
+                .error_text = try format_issue_error(
+                    arena,
+                    issues.items[issues.items.len - 1],
+                    from_name,
+                ),
             };
         },
     }
@@ -1101,9 +1192,9 @@ fn execute_single(
                 var used_fff_fallback = false;
                 if (searcher) |s| {
                     var terms: std.ArrayList([]const u8) = .empty;
-                    try collect_search_terms(arena, obj, &terms);
+                    try collect_fff_fallback_terms(arena, obj, entity, &terms);
                     if (terms.items.len > 0 and roots.len == 1) {
-                        if (try try_fff_zero_hit_fallback(
+                        switch (try try_fff_zero_hit_fallback(
                             scout,
                             arena,
                             s,
@@ -1113,15 +1204,26 @@ fn execute_single(
                             lang_filter,
                             terms.items,
                             opts,
-                        )) |fff_fb| {
-                            if (fff_fb.rows.len > 0) {
-                                raw_fallback_rows = fff_fb.rows;
-                                var notes: std.ArrayList([]const u8) = .empty;
-                                try notes.appendSlice(arena, fallback_notes);
-                                try notes.append(arena, fff_fb.note);
-                                fallback_notes = notes.items;
-                                used_fff_fallback = true;
-                            }
+                        )) {
+                            .aborted => |fatal| return .{
+                                .entity_name = from_name,
+                                .request = request,
+                                .roots = roots,
+                                .issues = issues.items,
+                                .failed = true,
+                                .error_text = fatal,
+                            },
+                            .none => {},
+                            .found => |fff_fb| {
+                                if (fff_fb.rows.len > 0) {
+                                    raw_fallback_rows = fff_fb.rows;
+                                    var notes: std.ArrayList([]const u8) = .empty;
+                                    try notes.appendSlice(arena, fallback_notes);
+                                    try notes.append(arena, fff_fb.note);
+                                    fallback_notes = notes.items;
+                                    used_fff_fallback = true;
+                                }
+                            },
                         }
                     }
                 }
@@ -1202,7 +1304,7 @@ fn execute_single(
                 .roots = roots,
                 .issues = issues.items,
                 .failed = true,
-                .error_text = try format_issue_error(arena, iss),
+                .error_text = try format_issue_error(arena, iss, from_name),
             };
         }
     }
@@ -1301,6 +1403,7 @@ fn execute_single(
         .all_rows = projected.items,
         .page_rows = page,
         .columns = columns,
+        .explicit_select = select_cols.len > 0,
         .format = format,
         .map_by = map_by,
         .map_value = map_value,
@@ -1843,10 +1946,10 @@ fn scan_entity(
     if (entity == .ast and rows.items.len == 0 and
         compile_failed_langs.count() > 0 and compiled_ast.count() == 0)
     {
-        const msg = if (issues.items.len > 0)
-            issues.items[issues.items.len - 1].message
+        const iss: Issue = if (issues.items.len > 0)
+            issues.items[issues.items.len - 1]
         else
-            "AST query compile failed";
+            .{ .kind = .ast_query_error, .message = "AST query compile failed" };
         return .{
             .rows = &.{},
             .files_scanned = files_scanned,
@@ -1855,7 +1958,7 @@ fn scan_entity(
             .fallback_files = fallback_files,
             .coverage = compute_coverage(syntax_files, fallback_files),
             .fallback_notes = fallback_notes.items,
-            .fatal_error = msg,
+            .fatal_error = try format_issue_error(arena, iss, "ast"),
         };
     }
 
@@ -2531,13 +2634,23 @@ fn project_row(
     return out;
 }
 
+/// Largest byte index `<= @min(limit, s.len)` that sits on a UTF-8 codepoint boundary.
+fn utf8_floor(s: []const u8, limit: usize) usize {
+    if (limit >= s.len) return s.len;
+    var end = limit;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) {
+        end -= 1;
+    }
+    return end;
+}
+
 fn maybe_slice(val: CellValue, full_text: bool, limits: QueryLimits) CellValue {
     const cap: usize = if (full_text)
         limits.body_bytes_max orelse return val
     else
         limits.slice_bytes;
     return switch (val) {
-        .string => |s| if (s.len > cap) .{ .string = s[0..cap] } else val,
+        .string => |s| if (s.len > cap) .{ .string = s[0..utf8_floor(s, cap)] } else val,
         else => val,
     };
 }
@@ -2545,6 +2658,30 @@ fn maybe_slice(val: CellValue, full_text: bool, limits: QueryLimits) CellValue {
 // ---------------------------------------------------------------------------
 // Rendering & Store persistence (qid / recall / continue / clone)
 // ---------------------------------------------------------------------------
+
+fn render_outcome_issues(bw: *std.Io.Writer, issues: []const Issue) Allocator.Error!void {
+    for (issues) |iss| {
+        bw.print("note: ignored {s}", .{iss.message}) catch return error.OutOfMemory;
+        if (iss.did_you_mean.len > 0) {
+            bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
+            for (iss.did_you_mean, 0..) |s, idx| {
+                if (idx > 0) bw.writeAll(", ") catch return error.OutOfMemory;
+                bw.writeAll(s) catch return error.OutOfMemory;
+            }
+            bw.writeAll("?)") catch return error.OutOfMemory;
+        }
+        bw.writeAll("\n") catch return error.OutOfMemory;
+    }
+}
+
+fn render_outcome_body(arena: Allocator, outcome: QueryOutcome) Allocator.Error![]const u8 {
+    var body_buf: std.Io.Writer.Allocating = .init(arena);
+    const bw = &body_buf.writer;
+    try render_format(bw, arena, outcome);
+    try render_outcome_issues(bw, outcome.issues);
+    try render_outcome_footer(bw, arena, outcome);
+    return body_buf.written();
+}
 
 fn render_outcome(
     scout: *Scout,
@@ -2561,95 +2698,94 @@ fn render_outcome(
         };
     }
 
-    var body_buf: std.Io.Writer.Allocating = .init(arena);
-    const bw = &body_buf.writer;
-    try render_format(bw, arena, outcome);
-
-    if (outcome.issues.len > 0) {
-        for (outcome.issues) |iss| {
-            bw.print("note: ignored {s}", .{iss.message}) catch return error.OutOfMemory;
-            if (iss.did_you_mean.len > 0) {
-                bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
-                for (iss.did_you_mean, 0..) |s, idx| {
-                    if (idx > 0) bw.writeAll(", ") catch return error.OutOfMemory;
-                    bw.writeAll(s) catch return error.OutOfMemory;
-                }
-                bw.writeAll("?)") catch return error.OutOfMemory;
-            }
-            bw.writeAll("\n") catch return error.OutOfMemory;
-        }
-    }
-
-    try render_outcome_footer(bw, arena, outcome);
-    const full_body_text = body_buf.written();
-
-    // Persist in Scout.store so caller gets a `qid` handle for recall/refinement/continue/clone.
-    var qid: []const u8 = "";
-    const payload_json = try encode_store_payload(arena, outcome);
-    if (scout.store) |store| {
-        const scope = if (outcome.roots.len > 0)
-            try std.mem.join(arena, ", ", outcome.roots)
-        else
-            outcome.entity_name;
-        const files = try collect_record_files(arena, outcome.all_rows);
-        if (try store.put(arena, .{
-            .session = scout.session,
-            .scope = scope,
-            .text = full_body_text,
-            .request_json = payload_json,
-            .roots = outcome.roots,
-            .files = files,
-        }, scout.now_ms())) |short| {
-            qid = short;
-        }
-    }
-
+    const full_body_text = try render_outcome_body(arena, outcome);
     const limits = active_limits();
-    var rendered_text = try format_rendered_text(arena, outcome, qid, full_body_text, null);
+
+    // Compute any inline-cap row shrink BEFORE persisting in Scout.store so stored `next_offset`
+    // matches the `next=` cursor printed in `.text` and `continue=qid` never skips or restarts.
+    var effective = outcome;
+    var body_text = full_body_text;
+    var shrunk_cap: ?usize = null;
     if (limits.inline_bytes) |inline_cap| {
-        if (rendered_text.len > inline_cap and outcome.page_rows.len > 1) {
-            // Shrink inline rows cleanly to fit the active ContextBudget inline cap.
+        const probe_qid = if (scout.store != null) "s0000-00" else "";
+        const probe_text = try format_rendered_text(
+            arena,
+            effective,
+            probe_qid,
+            body_text,
+            null,
+        );
+        if (probe_text.len > inline_cap and outcome.page_rows.len > 1) {
             var lo: usize = 1;
             var hi: usize = outcome.page_rows.len - 1;
-            var best_count: usize = 1;
+            var best_outcome = outcome;
+            best_outcome.page_rows = outcome.page_rows[0..1];
+            best_outcome.more = true;
+            best_outcome.next_offset = outcome.offset + 1;
+            var best_body = try render_outcome_body(arena, best_outcome);
             while (lo <= hi) {
                 const mid = lo + (hi - lo) / 2;
                 var candidate = outcome;
                 candidate.page_rows = outcome.page_rows[0..mid];
                 candidate.more = true;
                 candidate.next_offset = outcome.offset + mid;
-                var cand_body: std.Io.Writer.Allocating = .init(arena);
-                try render_format(&cand_body.writer, arena, candidate);
-                try render_outcome_footer(&cand_body.writer, arena, candidate);
+                const cand_body = try render_outcome_body(arena, candidate);
                 const cand_text = try format_rendered_text(
                     arena,
                     candidate,
-                    qid,
-                    cand_body.written(),
+                    probe_qid,
+                    cand_body,
                     inline_cap,
                 );
                 if (cand_text.len <= inline_cap) {
-                    best_count = mid;
-                    rendered_text = cand_text;
+                    best_outcome = candidate;
+                    best_body = cand_body;
                     lo = mid + 1;
                 } else {
                     if (mid == 1) {
-                        rendered_text = cand_text;
+                        best_outcome = candidate;
+                        best_body = cand_body;
                         break;
                     }
                     hi = mid - 1;
                 }
             }
-            if (best_count == 1 and rendered_text.len > inline_cap) {
-                rendered_text = try trim_to_inline_cap(arena, rendered_text, inline_cap);
-            }
-        } else if (rendered_text.len > inline_cap) {
+            effective = best_outcome;
+            body_text = best_body;
+            shrunk_cap = inline_cap;
+        }
+    }
+
+    // Persist in Scout.store so caller gets a `qid` handle for recall/refinement/continue/clone.
+    var qid: []const u8 = "";
+    const payload_json = try encode_store_payload(arena, effective);
+    if (scout.store) |store| {
+        const scope = if (effective.roots.len > 0)
+            try std.mem.join(arena, ", ", effective.roots)
+        else
+            effective.entity_name;
+        const files = try collect_record_files(arena, effective.all_rows);
+        if (try store.put(arena, .{
+            .session = scout.session,
+            .scope = scope,
+            .text = full_body_text,
+            .request_json = payload_json,
+            .roots = effective.roots,
+            .files = files,
+        }, scout.now_ms())) |short| {
+            qid = short;
+        }
+    }
+
+    var rendered_text = try format_rendered_text(arena, effective, qid, body_text, shrunk_cap);
+    if (limits.inline_bytes) |inline_cap| {
+        if (rendered_text.len > inline_cap) {
             rendered_text = try trim_to_inline_cap(arena, rendered_text, inline_cap);
         }
     }
 
     const details_json = if (structured)
-        try encode_outcome_json(arena, outcome, qid)
+        try encode_outcome_json(arena, effective, qid)
     else
         "";
 
@@ -2751,8 +2887,8 @@ fn trim_to_inline_cap(
 ) Allocator.Error![]const u8 {
     if (text.len <= inline_cap) return text;
     const suffix = "\n... (inline budget cap reached; narrow select or paginate)\n";
-    if (inline_cap <= suffix.len) return text[0..inline_cap];
-    const keep = inline_cap - suffix.len;
+    if (inline_cap <= suffix.len) return text[0..utf8_floor(text, inline_cap)];
+    const keep = utf8_floor(text, inline_cap - suffix.len);
     const cut = std.mem.findScalarLast(u8, text[0..keep], '\n') orelse keep;
     return std.mem.concat(arena, u8, &.{ text[0..cut], suffix });
 }
@@ -3122,7 +3258,11 @@ fn append_unique_issue(
     try issues.append(arena, .{ .kind = kind, .message = msg, .did_you_mean = sugg });
 }
 
-fn format_issue_error(arena: Allocator, iss: Issue) Allocator.Error![]const u8 {
+fn format_issue_error(
+    arena: Allocator,
+    iss: Issue,
+    entity_name: []const u8,
+) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.writeAll("Error: ") catch return error.OutOfMemory;
@@ -3137,27 +3277,30 @@ fn format_issue_error(arena: Allocator, iss: Issue) Allocator.Error![]const u8 {
     }
     w.writeAll("\nNext step: ") catch return error.OutOfMemory;
     const sug = if (iss.did_you_mean.len > 0) iss.did_you_mean[0] else "";
+    const target = if (entity_name.len > 0) entity_name else "symbols";
     switch (iss.kind) {
         .unknown_entity => w.print("query{{from=\"{s}\", path=\".\", limit=20}}", .{
             if (sug.len > 0) sug else "symbols",
         }) catch return error.OutOfMemory,
-        .unknown_operator => w.print("query{{from=\"symbols\", where={{name={{{s}=\"...\"}}}}}}", .{
-            if (sug.len > 0) sug else "contains",
-        }) catch return error.OutOfMemory,
-        .unknown_format => w.print("query{{from=\"symbols\", format=\"{s}\"}}", .{
+        .unknown_operator => w.print(
+            "query{{from=\"{s}\", where={{name={{{s}=\"...\"}}}}}}",
+            .{ target, if (sug.len > 0) sug else "contains" },
+        ) catch return error.OutOfMemory,
+        .unknown_format => w.print("query{{from=\"{s}\", format=\"{s}\"}}", .{
+            target,
             if (sug.len > 0) sug else "table",
         }) catch return error.OutOfMemory,
         .unknown_agg => w.print(
-            "query{{from=\"symbols\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
-            .{if (sug.len > 0) sug else "count"},
+            "query{{from=\"{s}\", group=\"kind\", agg={{n={{{s}=\"*\"}}}}}}",
+            .{ target, if (sug.len > 0) sug else "count" },
         ) catch return error.OutOfMemory,
         .unknown_field => w.print(
-            "query{{from=\"symbols\", {s}=\"...\", limit=20}}",
-            .{if (sug.len > 0) sug else "path"},
+            "query{{from=\"{s}\", {s}=\"...\", limit=20}}",
+            .{ target, if (sug.len > 0) sug else "path" },
         ) catch return error.OutOfMemory,
         .unknown_column => w.print(
-            "query{{from=\"symbols\", select={{\"{s}\"}}, limit=20}}",
-            .{if (sug.len > 0) sug else "name"},
+            "query{{from=\"{s}\", select={{\"{s}\"}}, limit=20}}",
+            .{ target, if (sug.len > 0) sug else "name" },
         ) catch return error.OutOfMemory,
         .ast_query_error => w.writeAll(
             "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}",
@@ -3216,7 +3359,7 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     if (group_by_path) {
         var display_cols: std.ArrayList([]const u8) = .empty;
         for (o.columns) |c| {
-            if (is_path_col(c) or is_noisy_text_column(c)) continue;
+            if (is_path_col(c) or (!o.explicit_select and is_noisy_text_column(c))) continue;
             try display_cols.append(arena, c);
         }
         if (display_cols.items.len > 0) {
@@ -3264,7 +3407,7 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
     // Flat tabular TOON: `[N]{col1,col2}:`
     var cols: std.ArrayList([]const u8) = .empty;
     for (o.columns) |c| {
-        if (!is_noisy_text_column(c)) try cols.append(arena, c);
+        if (o.explicit_select or !is_noisy_text_column(c)) try cols.append(arena, c);
     }
     if (cols.items.len == 0) try cols.appendSlice(arena, o.columns);
     const last_is_raw = is_raw_tail_column(cols.items[cols.items.len - 1]);
@@ -3567,8 +3710,27 @@ fn json_mentions_lines(val: JsonValue) bool {
     };
 }
 
+fn select_has_columns(val: JsonValue) bool {
+    return switch (val) {
+        .string => |s| s.len > 0,
+        .array => |arr| blk: {
+            for (arr.items) |it| {
+                if (it == .string and it.string.len > 0) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// True unless `select` is explicitly present and excludes `"lines"`, AND every clause that can
+/// inspect or project `"lines"` (`where`, `order`, `group`, `having`, `agg`, `by`, `value`) also
+/// excludes `"lines"`. Ensures `from="files"` never returns `"lines": null` when requested/default.
 fn query_needs_lines(obj: std.json.ObjectMap) bool {
-    const keys = [_][]const u8{ "where", "order", "group", "having", "agg", "select" };
+    const sel = obj.get("select") orelse return true;
+    if (!select_has_columns(sel)) return true;
+    if (json_mentions_lines(sel)) return true;
+    const keys = [_][]const u8{ "where", "order", "group", "having", "agg", "by", "value" };
     for (keys) |k| {
         if (obj.get(k)) |v| {
             if (json_mentions_lines(v)) return true;
@@ -3577,12 +3739,12 @@ fn query_needs_lines(obj: std.json.ObjectMap) bool {
     return false;
 }
 
-fn is_fff_plain_literal(lit: []const u8) bool {
-    if (lit.len < 2) return false;
-    for (lit) |c| {
-        if (c <= 0x20 or c >= 0x7f) return false;
+fn is_fff_path_hint(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
         switch (c) {
-            '/', '\\', '*', '?', '!', ':', '<', '>' => return false,
+            '-', '!', ':', '*', '?', '{', '}' => return false,
             else => {},
         }
     }
@@ -3639,7 +3801,7 @@ fn extract_path_query_hint(obj: std.json.ObjectMap) []const u8 {
     const wv = obj.get("where") orelse return "";
     if (wv != .object) return "";
     const pv = wv.object.get("path") orelse return "";
-    return switch (pv) {
+    const raw = switch (pv) {
         .string => |s| s,
         .object => |ops| blk: {
             const keys = [_][]const u8{
@@ -3654,6 +3816,7 @@ fn extract_path_query_hint(obj: std.json.ObjectMap) []const u8 {
         },
         else => "",
     };
+    return if (is_fff_path_hint(raw)) raw else "";
 }
 
 fn try_fff_files_scan(
@@ -3682,7 +3845,9 @@ fn try_fff_files_scan(
         error.Timeout => return .{ .fatal_error = "query: deadline exceeded" },
     } orelse return null;
 
-    if (found.files.len == 0 and fff_query.len == 0) return null;
+    if (found.total_matched > found.files.len) return null;
+    if (found.files.len >= FFF_FILES_FETCH_MAX) return null;
+    if (found.files.len == 0) return null;
 
     const tree = scout.access_tree();
     var rows: std.ArrayList(Row) = .empty;
@@ -3717,6 +3882,18 @@ const FffCandidateMeta = struct {
     frecency: i64,
 };
 
+const FffPrefilterResult = union(enum) {
+    fallback,
+    sources: []const scout_query.Source,
+    aborted: []const u8,
+};
+
+const FffFallbackResult = union(enum) {
+    none,
+    found: ZeroHitFallback,
+    aborted: []const u8,
+};
+
 fn try_fff_prefilter_sources(
     scout: *Scout,
     arena: Allocator,
@@ -3727,15 +3904,15 @@ fn try_fff_prefilter_sources(
     lang_filter: []const u8,
     literals: []const []const u8,
     opts: RunOptions,
-) Allocator.Error!?[]const scout_query.Source {
-    if (roots.len != 1 or literals.len == 0) return null;
-    const start_abs = try resolve_fff_start_abs(scout, arena, roots[0]) orelse return null;
+) Allocator.Error!FffPrefilterResult {
+    if (roots.len != 1 or literals.len == 0) return .fallback;
+    const start_abs = try resolve_fff_start_abs(scout, arena, roots[0]) orelse return .fallback;
 
     var clean_lits: std.ArrayList([]const u8) = .empty;
     for (literals) |lit| {
-        if (is_fff_plain_literal(lit)) try clean_lits.append(arena, lit);
+        if (lit.len >= 2 and Searcher.fff_multi_literal(lit)) try clean_lits.append(arena, lit);
     }
-    if (clean_lits.items.len == 0) return null;
+    if (clean_lits.items.len == 0) return .fallback;
 
     const stop = make_fff_stop(scout, opts);
     const classify: fff.ClassifyMode = switch (entity) {
@@ -3751,34 +3928,40 @@ fn try_fff_prefilter_sources(
     };
 
     const grep_res: fff.Grep = blk: {
-        if (clean_lits.items.len > 1) {
-            if (searcher.multi_grep(
-                arena,
-                start_abs,
-                clean_lits.items,
-                null,
-                grep_opts,
-                stop,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled, error.Timeout => return null,
-            }) |mres| {
-                break :blk mres;
-            }
-        }
-        break :blk searcher.grep_ex(
+        // Always try `multi_grep` first (even for a single literal) so dotted, hyphenated, and
+        // braced literals bypass `AiGrepConfig` query parsing.
+        if (searcher.multi_grep(
             arena,
             start_abs,
-            clean_lits.items[0],
+            clean_lits.items,
+            null,
             grep_opts,
             stop,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => return null,
-        } orelse return null;
+            error.Canceled => return .{ .aborted = "query: interrupted" },
+            error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+        }) |mres| {
+            break :blk mres;
+        }
+        // Fallback when `fff_multi_grep_ex` is unavailable: only safe raw `fff_word` literals.
+        const safe_word: []const u8 = for (clean_lits.items) |lit| {
+            if (Searcher.fff_word(lit, true)) break lit;
+        } else return .fallback;
+        break :blk searcher.grep_ex(
+            arena,
+            start_abs,
+            safe_word,
+            grep_opts,
+            stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return .{ .aborted = "query: interrupted" },
+            error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+        } orelse return .fallback;
     };
 
-    if (!grep_res.complete or grep_res.regex_error != null) return null;
+    if (!grep_res.complete or grep_res.regex_error != null) return .fallback;
 
     var by_path: std.StringArrayHashMapUnmanaged(FffCandidateMeta) = .empty;
     for (grep_res.hits) |hit| {
@@ -3828,9 +4011,12 @@ fn try_fff_prefilter_sources(
             !lang_matches(universal.language_for_path(cand.rel_path), lang_filter)) continue;
         if ((try tree.denied(arena, cand.rel_path)).len > 0) continue;
         if (tree.kind(cand.rel_path) != .file) continue;
+        if (sources.items.len >= bounds.entries_max) return .fallback;
         const read = try tree.read(arena, cand.rel_path, bounds.file_bytes_max);
         if (read.missing or read.refused or read.too_big) continue;
-        if (total_bytes + read.data.len > bounds.source_bytes_max) break;
+        // Never silently truncate prefiltered sources with `partial = false`; fall back to the
+        // paginated native walk when `source_bytes_max` would be exceeded.
+        if (total_bytes + read.data.len > bounds.source_bytes_max) return .fallback;
         total_bytes += read.data.len;
         try sources.append(arena, .{
             .path = cand.rel_path,
@@ -3841,7 +4027,111 @@ fn try_fff_prefilter_sources(
             .data = read.data,
         });
     }
-    return sources.items;
+    return .{ .sources = sources.items };
+}
+
+const FallbackColRole = enum {
+    path,
+    name,
+    callee,
+    target,
+    key,
+    value,
+    text,
+    signature,
+    enclosing,
+    kind,
+    lang,
+    ext,
+};
+
+fn append_where_value_terms(
+    arena: Allocator,
+    v: JsonValue,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    switch (v) {
+        .string => |s| if (s.len > 0) try out.append(arena, s),
+        .array => |arr| for (arr.items) |it_val| {
+            if (it_val == .string and it_val.string.len > 0) try out.append(arena, it_val.string);
+        },
+        .object => |ops| {
+            var oit = ops.iterator();
+            while (oit.next()) |oentry| {
+                if (std.meta.stringToEnum(WhereOp, oentry.key_ptr.*)) |op_tag| {
+                    switch (op_tag) {
+                        .ne, .not_in, .not => continue,
+                        else => {},
+                    }
+                }
+                switch (oentry.value_ptr.*) {
+                    .string => |s| if (s.len > 0) try out.append(arena, s),
+                    .array => |arr| for (arr.items) |it_val| {
+                        if (it_val == .string and it_val.string.len > 0) {
+                            try out.append(arena, it_val.string);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+/// Collects zero-hit fallback terms prioritized by semantic importance:
+/// - for `.files`: `path` first, then top-level search text, then non-metadata columns.
+/// - for code entities: `name`/`callee`/`target`/`key`/`value`/`text` and top-level search text
+///   before other columns, with metadata columns (`kind`/`lang`/`ext`) last.
+fn collect_fff_fallback_terms(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    entity: RepoEntity,
+    terms: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var primary: std.ArrayList([]const u8) = .empty;
+    var secondary: std.ArrayList([]const u8) = .empty;
+    var metadata: std.ArrayList([]const u8) = .empty;
+
+    if (obj.get("where")) |wv| {
+        if (wv == .object) {
+            var it = wv.object.iterator();
+            while (it.next()) |entry| {
+                const col = entry.key_ptr.*;
+                if (std.meta.stringToEnum(WhereOp, col) == .not) continue;
+                const role = std.meta.stringToEnum(FallbackColRole, col);
+                const bucket: *std.ArrayList([]const u8) = if (entity == .files) blk: {
+                    if (role) |r| switch (r) {
+                        .path => break :blk &primary,
+                        .kind, .lang, .ext => break :blk &metadata,
+                        else => break :blk &secondary,
+                    };
+                    break :blk &secondary;
+                } else blk: {
+                    if (role) |r| switch (r) {
+                        .name, .callee, .target, .key, .value, .text => break :blk &primary,
+                        .kind, .lang, .ext => break :blk &metadata,
+                        .path, .signature, .enclosing => break :blk &secondary,
+                    };
+                    break :blk &secondary;
+                };
+                try append_where_value_terms(arena, entry.value_ptr.*, bucket);
+            }
+        }
+    }
+
+    const top_keys = [_][]const u8{ "contains", "literal", "match" };
+    for (top_keys) |k| {
+        if (obj.get(k)) |v| {
+            if (v == .string and v.string.len > 0) try primary.append(arena, v.string);
+        }
+    }
+
+    try terms.appendSlice(arena, primary.items);
+    try terms.appendSlice(arena, secondary.items);
+    if (entity != .files) {
+        try terms.appendSlice(arena, metadata.items);
+    }
 }
 
 fn try_fff_zero_hit_fallback(
@@ -3854,23 +4144,27 @@ fn try_fff_zero_hit_fallback(
     lang_filter: []const u8,
     terms: []const []const u8,
     opts: RunOptions,
-) Allocator.Error!?ZeroHitFallback {
-    if (terms.len == 0) return null;
-    const start_abs = try resolve_fff_start_abs(scout, arena, root) orelse return null;
+) Allocator.Error!FffFallbackResult {
+    if (terms.len == 0) return .none;
+    const start_abs = try resolve_fff_start_abs(scout, arena, root) orelse return .none;
     const stop = make_fff_stop(scout, opts);
     const tree = scout.access_tree();
 
     if (entity == .files) {
+        const path_term: []const u8 = for (terms) |t| {
+            if (is_fff_path_hint(t)) break t;
+        } else return .none;
         const found = searcher.search_files(
             arena,
             start_abs,
-            terms[0],
+            path_term,
             FALLBACK_HITS_MAX * 2,
             stop,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => return null,
-        } orelse return null;
+            error.Canceled => return .{ .aborted = "query: interrupted" },
+            error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+        } orelse return .none;
 
         var rows: std.ArrayList(Row) = .empty;
         for (found.files) |hit| {
@@ -3890,22 +4184,23 @@ fn try_fff_zero_hit_fallback(
             try r.put(arena, "frecency", .{ .int = hit.total_frecency });
             try rows.append(arena, r);
         }
-        if (rows.items.len == 0) return null;
+        if (rows.items.len == 0) return .none;
         const note = try std.fmt.allocPrint(
             arena,
             "0 exact hits; showing {d} fuzzy/frecency {s} via fff",
             .{ rows.items.len, if (rows.items.len == 1) "match" else "matches" },
         );
-        return .{ .rows = rows.items, .note = note };
+        return .{ .found = .{ .rows = rows.items, .note = note } };
     }
 
     switch (entity) {
         .symbols, .refs, .calls, .strings, .comments, .imports => {},
-        else => return null,
+        else => return .none,
     }
 
-    const term = terms[0];
-    if (!is_fff_plain_literal(term)) return null;
+    const term: []const u8 = for (terms) |t| {
+        if (t.len >= 2 and Searcher.fff_word(t, true)) break t;
+    } else return .none;
     const classify: fff.ClassifyMode = switch (entity) {
         .symbols, .refs => .classify,
         else => .none,
@@ -3919,10 +4214,11 @@ fn try_fff_zero_hit_fallback(
         stop,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled, error.Timeout => return null,
-    } orelse return null;
+        error.Canceled => return .{ .aborted = "query: interrupted" },
+        error.Timeout => return .{ .aborted = "query: deadline exceeded" },
+    } orelse return .none;
 
-    if (fuzzy.hits.len == 0) return null;
+    if (fuzzy.hits.len == 0) return .none;
 
     const sorted = try arena.dupe(fff.Hit, fuzzy.hits);
     const HitSort = struct {
@@ -3951,13 +4247,121 @@ fn try_fff_zero_hit_fallback(
         if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
         try rows.append(arena, try fff_hit_to_row(arena, entity, rel, term, hit));
     }
-    if (rows.items.len == 0) return null;
+    if (rows.items.len == 0) return .none;
     const note = try std.fmt.allocPrint(
         arena,
         "0 exact hits; showing {d} fuzzy/frecency {s} via fff",
         .{ rows.items.len, if (rows.items.len == 1) "match" else "matches" },
     );
-    return .{ .rows = rows.items, .note = note };
+    return .{ .found = .{ .rows = rows.items, .note = note } };
+}
+
+fn is_ident_start(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_';
+}
+
+fn is_ident_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+const FallbackKeyword = enum {
+    @"pub",
+    @"fn",
+    @"const",
+    @"var",
+    @"struct",
+    @"enum",
+    @"union",
+    @"return",
+    def,
+    func,
+    function,
+    class,
+    let,
+    import,
+    from,
+    @"export",
+    async,
+    static,
+    type,
+    interface,
+};
+
+fn is_fallback_keyword(tok: []const u8) bool {
+    return std.meta.stringToEnum(FallbackKeyword, tok) != null;
+}
+
+fn ident_match_score(tok: []const u8, term: []const u8) usize {
+    if (tok.len == 0 or term.len == 0) return 0;
+    if (std.ascii.eqlIgnoreCase(tok, term)) return term.len * 4 + 100;
+    var ti: usize = 0;
+    var score: usize = 0;
+    var prefix: usize = 0;
+    var in_prefix = true;
+    for (tok, 0..) |b, i| {
+        if (ti < term.len and std.ascii.toLower(b) == std.ascii.toLower(term[ti])) {
+            ti += 1;
+            score += 3;
+            if (in_prefix and i == prefix) prefix += 1;
+        } else {
+            in_prefix = false;
+        }
+    }
+    if (ti == 0) return 0;
+    const diff = if (tok.len > term.len) tok.len - term.len else term.len - tok.len;
+    const bonus = prefix * 2 + if (ti == term.len) @as(usize, 20) else 0;
+    return (score + bonus) -| diff;
+}
+
+/// Extracts the identifier actually present in `line` closest to `term` (or at `col`), returning
+/// `""` when none is found so a misspelled query term is never echoed into row fields.
+fn extract_matched_ident(line: []const u8, col: u32, term: []const u8) []const u8 {
+    var best: []const u8 = "";
+    var best_score: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (!is_ident_start(line[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        i += 1;
+        while (i < line.len and is_ident_byte(line[i])) : (i += 1) {}
+        const tok = line[start..i];
+        if (is_fallback_keyword(tok)) continue;
+        const score = ident_match_score(tok, term);
+        if (score > best_score) {
+            best = tok;
+            best_score = score;
+        }
+    }
+    if (best_score > 0) return best;
+    if (col < line.len) {
+        var pos: usize = col;
+        if (!is_ident_byte(line[pos]) and pos > 0 and is_ident_byte(line[pos - 1])) pos -= 1;
+        if (is_ident_byte(line[pos])) {
+            var s = pos;
+            while (s > 0 and is_ident_byte(line[s - 1])) : (s -= 1) {}
+            var e = pos + 1;
+            while (e < line.len and is_ident_byte(line[e])) : (e += 1) {}
+            if (is_ident_start(line[s])) {
+                const tok = line[s..e];
+                if (!is_fallback_keyword(tok)) return tok;
+            }
+        }
+    }
+    return "";
+}
+
+fn extract_import_target(line: []const u8, col: u32, term: []const u8) []const u8 {
+    for ([_]u8{ '"', '\'' }) |quote| {
+        if (std.mem.findScalar(u8, line, quote)) |first| {
+            if (std.mem.findScalarPos(u8, line, first + 1, quote)) |second| {
+                if (second > first + 1) return line[first + 1 .. second];
+            }
+        }
+    }
+    return extract_matched_ident(line, col, term);
 }
 
 fn fff_hit_to_row(
@@ -3968,13 +4372,14 @@ fn fff_hit_to_row(
     hit: fff.Hit,
 ) Allocator.Error!Row {
     const trimmed = std.mem.trim(u8, hit.text, " \t\r\n");
+    const matched_ident = extract_matched_ident(hit.text, hit.column, term);
     var r: Row = .empty;
     try r.put(arena, "path", .{ .string = rel_path });
     try r.put(arena, "line", .{ .int = hit.line });
     switch (entity) {
         .symbols => {
             try r.put(arena, "end_line", .{ .int = hit.line });
-            try r.put(arena, "name", .{ .string = term });
+            try r.put(arena, "name", .{ .string = matched_ident });
             try r.put(arena, "kind", .{
                 .string = if (hit.is_definition) "definition" else "fuzzy_match",
             });
@@ -3983,7 +4388,7 @@ fn fff_hit_to_row(
             try r.put(arena, "text", .{ .string = trimmed });
         },
         .refs => {
-            try r.put(arena, "name", .{ .string = term });
+            try r.put(arena, "name", .{ .string = matched_ident });
             try r.put(arena, "enclosing", .{ .string = "" });
             try r.put(arena, "kind", .{
                 .string = if (hit.is_definition) "definition" else "ref",
@@ -3991,7 +4396,7 @@ fn fff_hit_to_row(
             try r.put(arena, "text", .{ .string = trimmed });
         },
         .calls => {
-            try r.put(arena, "callee", .{ .string = term });
+            try r.put(arena, "callee", .{ .string = matched_ident });
             try r.put(arena, "enclosing", .{ .string = "" });
             try r.put(arena, "text", .{ .string = trimmed });
         },
@@ -4006,7 +4411,8 @@ fn fff_hit_to_row(
             try r.put(arena, "kind", .{ .string = "line" });
         },
         .imports => {
-            try r.put(arena, "target", .{ .string = term });
+            const target = extract_import_target(hit.text, hit.column, term);
+            try r.put(arena, "target", .{ .string = target });
             try r.put(arena, "alias", .{ .string = "" });
             try r.put(arena, "text", .{ .string = trimmed });
         },

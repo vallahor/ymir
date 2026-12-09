@@ -484,6 +484,7 @@ pub const Index = struct {
         options: IndexOptions,
     ) CallError!Index {
         assert(root.len > 0);
+        if (has_nul(root)) return error.Failed;
         const base = try scratch.dupeSentinel(u8, root, 0);
         const create: CreateOptions = .{
             .base_path = base.ptr,
@@ -572,6 +573,7 @@ pub const Index = struct {
     ) (CallError || Stop.Error)!Grep {
         const limit = options.limit;
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(query)) return error.Failed;
         const text = try arena.dupeSentinel(u8, query, 0);
         var hits: std.ArrayList(Hit) = .empty;
         var total: u64 = 0;
@@ -646,16 +648,16 @@ pub const Index = struct {
         const multi_fn = api.multi_grep_ex orelse return error.Unsupported;
         const limit = options.limit;
         assert(limit >= 1 and limit <= RESULTS_MAX);
-        const joined = try join_patterns_sentinel(arena, patterns) orelse return .{
+        const joined = (try join_patterns_sentinel(arena, patterns)) orelse return .{
             .hits = &.{},
             .total = 0,
             .complete = true,
             .regex_error = null,
         };
-        const constraint_c: ?[:0]const u8 = if (constraints) |c|
-            if (c.len > 0) try arena.dupeSentinel(u8, c, 0) else null
-        else
-            null;
+        const constraint_c: ?[:0]const u8 = if (constraints) |c| blk: {
+            if (has_nul(c)) return error.Failed;
+            break :blk if (c.len > 0) try arena.dupeSentinel(u8, c, 0) else null;
+        } else null;
         var hits: std.ArrayList(Hit) = .empty;
         var total: u64 = 0;
         var complete = false;
@@ -724,6 +726,7 @@ pub const Index = struct {
     ) AiCallError!FileSearch {
         const search_fn = api.search orelse return error.Unsupported;
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(query)) return error.Failed;
         const text = try arena.dupeSentinel(u8, query, 0);
         const result = search_fn(
             index.handle,
@@ -772,6 +775,7 @@ pub const Index = struct {
         limit: u32,
     ) CallError!Glob {
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(pattern)) return error.Failed;
         const text = try arena.dupeSentinel(u8, pattern, 0);
         const result = api.glob(
             index.handle,
@@ -808,6 +812,7 @@ pub const Index = struct {
         limit: u32,
     ) CallError![]const Entry {
         assert(limit >= 1 and limit <= RESULTS_MAX);
+        if (has_nul(query)) return error.Failed;
         const text = try arena.dupeSentinel(u8, query, 0);
         const result = api.search_mixed(
             index.handle,
@@ -847,14 +852,19 @@ fn owned(arena: Allocator, text: ?[*:0]const u8) error{OutOfMemory}![]const u8 {
     return arena.dupe(u8, std.mem.span(text orelse return ""));
 }
 
+fn has_nul(text: []const u8) bool {
+    return std.mem.findScalar(u8, text, 0) != null;
+}
+
 fn join_patterns_sentinel(
     arena: Allocator,
     patterns: []const []const u8,
-) error{OutOfMemory}!?[:0]const u8 {
+) CallError!?[:0]const u8 {
     var total_len: usize = 0;
     var count: usize = 0;
     for (patterns) |pat| {
         if (pat.len == 0) continue;
+        if (has_nul(pat) or std.mem.findScalar(u8, pat, '\n') != null) return error.Failed;
         if (count > 0) total_len += 1;
         total_len += pat.len;
         count += 1;
@@ -1520,4 +1530,43 @@ test "fff: the real library indexes a folder, greps a word, globs and ranks path
         if (std.mem.eql(u8, entry.path, "src/trigger.zig") and !entry.folder) seen = true;
     }
     try testing.expect(seen);
+}
+
+test "fff: rejects embedded NUL bytes and embedded newlines in multi_grep patterns" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const open_stop: Stop = .{ .io = testing.io };
+
+    var fake: Fake = .{ .pages = 1, .per_page = 1 };
+    const idx: Index = .{ .handle = &fake };
+
+    try testing.expectError(
+        error.Failed,
+        idx.grep_ex(&Fake.API_WITH_AI, arena, "bad\x00query", .{}, open_stop),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.search_files(&Fake.API_WITH_AI, arena, "bad\x00query", 10),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.glob(&Fake.API_WITH_AI, arena, "bad\x00glob", 10),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.search(&Fake.API_WITH_AI, arena, "bad\x00search", 10),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.multi_grep(&Fake.API_WITH_AI, arena, &.{ "ok", "bad\x00pat" }, null, .{}, open_stop),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.multi_grep(&Fake.API_WITH_AI, arena, &.{"line1\nline2"}, null, .{}, open_stop),
+    );
+    try testing.expectError(
+        error.Failed,
+        idx.multi_grep(&Fake.API_WITH_AI, arena, &.{"ok"}, "src/\x00extra", .{}, open_stop),
+    );
 }
