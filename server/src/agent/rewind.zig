@@ -46,7 +46,9 @@ pub const SCHEMAS = [_]types.ToolSchema{
             "\"also end the active plan step\"}," ++
             "\"files\":{\"type\":\"boolean\",\"description\":\"also put back the files " ++
             "changed since the checkpoint\"},\"force\":{\"type\":\"boolean\"," ++
-            "\"description\":\"files: even over changes made outside ymir\"}}}",
+            "\"description\":\"files: even over changes made outside ymir\"}," ++
+            "\"stop_background_jobs\":{\"type\":\"boolean\"," ++
+            "\"description\":\"also stop running background jobs (default: false)\"}}}",
     },
 };
 
@@ -59,9 +61,90 @@ comptime {
 pub const REPORT_BYTES_MAX: u32 = 32 * 1024;
 /// The longest goal the checkpoint's result repeats.
 pub const GOAL_BYTES_MAX: u32 = 1024;
+/// The maximum combined deletes and restores in one file rewind batch.
+pub const FILE_BATCH_MAX: usize = 65_536;
+const TEMP_RENAME_ATTEMPTS_MAX: u32 = 64;
 
 /// The files line of a rewind with files when the session takes no snapshots.
 pub const FILES_OFF = "Files: file snapshots are off in this session; nothing was restored.";
+
+/// What a rewind does with live background and detached processes.
+pub const BackgroundJobAction = enum {
+    preserve,
+    stop,
+};
+
+/// Lifecycle state of a tracked background job or dev server.
+pub const BackgroundJobState = enum {
+    running,
+    stopped,
+};
+
+/// Policy options for rewind/edit-from-here operations.
+/// Defaults restore only tracked workspace files and turn history while
+/// preserving live user/agent background processes and dev servers.
+pub const RewindOptions = struct {
+    /// Restore tracked workspace files changed since the checkpoint.
+    restore_files: bool = false,
+    /// Overwrite changes made outside ymir when restoring files.
+    force_files: bool = false,
+    /// Stop live background/detached jobs on rewind. Defaults to false so dev
+    /// servers and detached watchers survive edit/rewind.
+    stop_background_jobs: bool = false,
+
+    pub fn background_job_action(opts: RewindOptions) BackgroundJobAction {
+        return if (opts.stop_background_jobs) .stop else .preserve;
+    }
+};
+
+/// Applies `opts` to live background job states, returning how many were stopped.
+/// Default `RewindOptions` preserves all running jobs and returns 0.
+pub fn apply_background_job_policy(
+    opts: RewindOptions,
+    jobs: []BackgroundJobState,
+) usize {
+    switch (opts.background_job_action()) {
+        .preserve => return 0,
+        .stop => {
+            var stopped: usize = 0;
+            for (jobs) |*job| {
+                if (job.* == .running) {
+                    job.* = .stopped;
+                    stopped += 1;
+                }
+            }
+            return stopped;
+        },
+    }
+}
+
+pub const FileRestoreError = error{
+    OutOfMemory,
+    InvalidPath,
+    BatchTooLarge,
+    TempNameExhausted,
+    FileSystem,
+};
+
+/// One workspace-relative file and its exact pre-checkpoint bytes to restore.
+pub const FileRestore = struct {
+    path: []const u8,
+    content: []const u8,
+};
+
+/// A file rewind batch: created paths to delete and tracked files to restore.
+pub const FileBatch = struct {
+    deletes: []const []const u8 = &.{},
+    restores: []const FileRestore = &.{},
+};
+
+/// Outcome counts from `apply_file_batch`.
+pub const FileBatchReport = struct {
+    case_only_renames: usize = 0,
+    deleted: usize = 0,
+    restored: usize = 0,
+    background_jobs: BackgroundJobAction = .preserve,
+};
 
 pub const Result = struct {
     text: []const u8,
@@ -91,6 +174,16 @@ pub const State = struct {
     /// This batch's rewind puts the files back too; `force`: also over changes outside ymir.
     files: bool = false,
     force: bool = false,
+    /// Whether this rewind explicitly opted into stopping live background jobs.
+    stop_background_jobs: bool = false,
+
+    pub fn options(state: *const State) RewindOptions {
+        return .{
+            .restore_files = state.files,
+            .force_files = state.force,
+            .stop_background_jobs = state.stop_background_jobs,
+        };
+    }
 
     pub fn deinit(state: *State, gpa: std.mem.Allocator) void {
         state.report.deinit(gpa);
@@ -161,6 +254,7 @@ pub const State = struct {
                 state.step_note.clearRetainingCapacity();
                 state.files = bool_of(args.get("files"));
                 state.force = bool_of(args.get("force"));
+                state.stop_background_jobs = bool_of(args.get("stop_background_jobs"));
                 const done = bool_of(args.get("done"));
                 const text: []const u8 = if (state.files) "Rewound to the checkpoint: the " ++
                     "report replaces the exploration; the files go back after this batch (the " ++
@@ -503,6 +597,292 @@ fn bool_of(value: ?std.json.Value) bool {
     return got == .bool and got.bool;
 }
 
+fn is_path_sep(ch: u8) bool {
+    return ch == '/' or ch == '\\';
+}
+
+/// Validates that `path` is a safe workspace-relative path with no NUL,
+/// absolute prefix, Windows drive letter, or `..` traversal component.
+pub fn is_valid_rel_path(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (is_path_sep(path[0])) return false;
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return false;
+    if (std.mem.findScalar(u8, path, 0) != null) return false;
+    var i: usize = 0;
+    while (i < path.len) {
+        while (i < path.len and is_path_sep(path[i])) : (i += 1) {}
+        const start = i;
+        while (i < path.len and !is_path_sep(path[i])) : (i += 1) {}
+        const seg = path[start..i];
+        if (seg.len == 2 and seg[0] == '.' and seg[1] == '.') return false;
+    }
+    return true;
+}
+
+const PathCursor = struct {
+    path: []const u8,
+    pos: usize = 0,
+    emit_sep: bool = false,
+
+    fn next_byte(self: *PathCursor) ?u8 {
+        if (self.emit_sep) {
+            self.emit_sep = false;
+            return '/';
+        }
+        while (self.pos < self.path.len) {
+            // Skip redundant separators and `./` prefixes.
+            while (self.pos < self.path.len and is_path_sep(self.path[self.pos])) {
+                self.pos += 1;
+            }
+            if (self.pos >= self.path.len) return null;
+            if (self.path[self.pos] == '.' and
+                (self.pos + 1 == self.path.len or is_path_sep(self.path[self.pos + 1])))
+            {
+                self.pos += 1;
+                continue;
+            }
+            const b = self.path[self.pos];
+            self.pos += 1;
+            if (self.pos < self.path.len and is_path_sep(self.path[self.pos])) {
+                // Only emit a separator if a real segment follows.
+                var look = self.pos;
+                while (look < self.path.len) {
+                    while (look < self.path.len and is_path_sep(self.path[look])) : (look += 1) {}
+                    if (look >= self.path.len) break;
+                    if (self.path[look] == '.' and
+                        (look + 1 == self.path.len or is_path_sep(self.path[look + 1])))
+                    {
+                        look += 1;
+                        continue;
+                    }
+                    self.emit_sep = true;
+                    break;
+                }
+            }
+            return b;
+        }
+        return null;
+    }
+};
+
+fn paths_eql_normalized(a: []const u8, b: []const u8, ignore_case: bool) bool {
+    var ca: PathCursor = .{ .path = a };
+    var cb: PathCursor = .{ .path = b };
+    while (true) {
+        const ba = ca.next_byte();
+        const bb = cb.next_byte();
+        if (ba == null and bb == null) return true;
+        if (ba == null or bb == null) return false;
+        const left = if (ignore_case) std.ascii.toLower(ba.?) else ba.?;
+        const right = if (ignore_case) std.ascii.toLower(bb.?) else bb.?;
+        if (left != right) return false;
+    }
+}
+
+/// True when two workspace-relative paths normalize to the same path ignoring
+/// ASCII letter case and `/` vs `\` separators.
+pub fn paths_eql_ignore_case(a: []const u8, b: []const u8) bool {
+    return paths_eql_normalized(a, b, true);
+}
+
+/// True when two workspace-relative paths normalize to the exact same bytes.
+pub fn paths_eql_exact(a: []const u8, b: []const u8) bool {
+    return paths_eql_normalized(a, b, false);
+}
+
+/// True when deleting `delete_path` and restoring `restore_path` represents a
+/// case-only rename collision (`Foo.zig` vs `foo.zig`) that would destroy the
+/// restored file on case-insensitive filesystems (macOS APFS, Windows NTFS).
+pub fn is_case_only_collision(delete_path: []const u8, restore_path: []const u8) bool {
+    return paths_eql_ignore_case(delete_path, restore_path) and
+        !paths_eql_exact(delete_path, restore_path);
+}
+
+fn dir_name_rel(path: []const u8) []const u8 {
+    var idx = path.len;
+    while (idx > 0) : (idx -= 1) {
+        if (is_path_sep(path[idx - 1])) return path[0 .. idx - 1];
+    }
+    return "";
+}
+
+fn make_sibling_temp_path(
+    io: std.Io,
+    arena: Allocator,
+    root: std.Io.Dir,
+    delete_path: []const u8,
+    restore_path: []const u8,
+    seq: *u64,
+) FileRestoreError![]const u8 {
+    const parent = dir_name_rel(delete_path);
+    var rand_bytes: [6]u8 = undefined;
+    for (0..TEMP_RENAME_ATTEMPTS_MAX) |_| {
+        io.random(&rand_bytes);
+        seq.* += 1;
+        const leaf = try arena.print(
+            ".ymir-rewind-{d}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}.tmp",
+            .{
+                seq.*,
+                rand_bytes[0],
+                rand_bytes[1],
+                rand_bytes[2],
+                rand_bytes[3],
+                rand_bytes[4],
+                rand_bytes[5],
+            },
+        );
+        const candidate = if (parent.len == 0)
+            leaf
+        else
+            try arena.print("{s}/{s}", .{ parent, leaf });
+        if (paths_eql_ignore_case(candidate, delete_path) or
+            paths_eql_ignore_case(candidate, restore_path)) continue;
+        _ = root.statFile(io, candidate, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return candidate,
+            else => continue,
+        };
+    }
+    return error.TempNameExhausted;
+}
+
+fn write_restored_file(
+    io: std.Io,
+    root: std.Io.Dir,
+    rel_path: []const u8,
+    content: []const u8,
+) FileRestoreError!void {
+    const parent = dir_name_rel(rel_path);
+    if (parent.len > 0) {
+        root.createDirPath(io, parent) catch return error.FileSystem;
+    }
+    var file = root.createFile(io, rel_path, .{ .truncate = true }) catch return error.FileSystem;
+    defer file.close(io);
+    file.writeStreamingAll(io, content) catch return error.FileSystem;
+}
+
+/// Applies a file rewind batch safely on both case-sensitive and
+/// case-insensitive (macOS APFS / Windows NTFS) filesystems:
+/// 1. Case-only rename pairs (`foo.zig` -> `Foo.zig`) execute via a unique
+///    sibling temporary rename before creating the target with exact casing.
+/// 2. Plain deletes run only for paths that do not collide case-insensitively
+///    with any restore target.
+/// 3. Remaining restores run after plain deletes; no delete ever runs after
+///    restores complete.
+pub fn apply_file_batch(
+    io: std.Io,
+    gpa: Allocator,
+    root: std.Io.Dir,
+    batch: FileBatch,
+    opts: RewindOptions,
+) FileRestoreError!FileBatchReport {
+    const total = std.math.add(usize, batch.deletes.len, batch.restores.len) catch
+        return error.BatchTooLarge;
+    if (total > FILE_BATCH_MAX) return error.BatchTooLarge;
+    for (batch.deletes) |path| {
+        if (!is_valid_rel_path(path)) return error.InvalidPath;
+    }
+    for (batch.restores) |item| {
+        if (!is_valid_rel_path(item.path)) return error.InvalidPath;
+    }
+
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    const delete_handled = try arena.alloc(bool, batch.deletes.len);
+    @memset(delete_handled, false);
+    const restore_handled = try arena.alloc(bool, batch.restores.len);
+    @memset(restore_handled, false);
+
+    var report: FileBatchReport = .{
+        .background_jobs = opts.background_job_action(),
+    };
+    var temp_seq: u64 = 0;
+
+    const MovedTemp = struct {
+        orig: []const u8,
+        temp: []const u8,
+    };
+
+    // Phase 1: handle case-only rename pairs cleanly via sibling temp rename
+    // BEFORE and SEPARATE from plain deletes so target casing + content survive.
+    for (batch.restores, 0..) |restore, r_idx| {
+        var moved: std.ArrayList(MovedTemp) = .empty;
+        var has_case_collision = false;
+        for (batch.deletes, 0..) |del_path, d_idx| {
+            if (delete_handled[d_idx]) continue;
+            if (paths_eql_exact(del_path, restore.path)) {
+                delete_handled[d_idx] = true;
+                continue;
+            }
+            if (!is_case_only_collision(del_path, restore.path)) continue;
+            has_case_collision = true;
+            delete_handled[d_idx] = true;
+            const tmp_path = try make_sibling_temp_path(
+                io,
+                arena,
+                root,
+                del_path,
+                restore.path,
+                &temp_seq,
+            );
+            root.rename(del_path, root, tmp_path, io) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => {
+                    for (moved.items) |m| {
+                        root.rename(m.temp, root, m.orig, io) catch |rb_err| {
+                            std.log.warn("rewind: temp rollback failed: {t}", .{rb_err});
+                        };
+                    }
+                    return error.FileSystem;
+                },
+            };
+            try moved.append(arena, .{ .orig = del_path, .temp = tmp_path });
+        }
+        if (!has_case_collision) continue;
+
+        write_restored_file(io, root, restore.path, restore.content) catch |err| {
+            for (moved.items) |m| {
+                root.rename(m.temp, root, m.orig, io) catch |rb_err| {
+                    std.log.warn("rewind: temp rollback failed: {t}", .{rb_err});
+                };
+            }
+            return err;
+        };
+        for (moved.items) |m| {
+            root.deleteFile(io, m.temp) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return error.FileSystem,
+            };
+        }
+        restore_handled[r_idx] = true;
+        report.case_only_renames += 1;
+        report.restored += 1;
+    }
+
+    // Phase 2: plain deletes only for paths that never collide with a restore.
+    for (batch.deletes, 0..) |del_path, d_idx| {
+        if (delete_handled[d_idx]) continue;
+        for (batch.restores) |restore| {
+            assert(!paths_eql_ignore_case(del_path, restore.path));
+        }
+        root.deleteFile(io, del_path) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return error.FileSystem,
+        };
+        report.deleted += 1;
+    }
+
+    // Phase 3: remaining restores (no case-only delete collision).
+    for (batch.restores, 0..) |restore, r_idx| {
+        if (restore_handled[r_idx]) continue;
+        try write_restored_file(io, root, restore.path, restore.content);
+        report.restored += 1;
+    }
+
+    return report;
+}
+
 const testing = std.testing;
 
 test "rewind: no checkpoint, a checkpoint, an empty report and a report over the limit" {
@@ -753,4 +1133,184 @@ test "rewind: the own plan's step is named at the checkpoint and written at the 
     const saved = (try planner.load(db, arena, id)).?;
     try testing.expectEqualStrings("short", saved.steps[0].brief);
     try testing.expectEqual(planner.StepState.done, saved.steps[0].state);
+}
+
+fn expect_exact_entry_name(
+    io: std.Io,
+    dir: std.Io.Dir,
+    expected_name: []const u8,
+) !void {
+    var iter = dir.iterate();
+    var found_exact = false;
+    while (try iter.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, expected_name)) {
+            found_exact = true;
+            continue;
+        }
+        try testing.expect(!paths_eql_ignore_case(entry.name, expected_name));
+    }
+    try testing.expect(found_exact);
+}
+
+test "rewind: case-only collision detection normalizes separators and case" {
+    try testing.expect(is_case_only_collision("foo.zig", "Foo.zig"));
+    try testing.expect(is_case_only_collision("dir/bar.txt", "dir/Bar.txt"));
+    try testing.expect(is_case_only_collision("./dir\\bar.txt", "dir/Bar.txt"));
+    try testing.expect(!is_case_only_collision("Foo.zig", "Foo.zig"));
+    try testing.expect(!is_case_only_collision("./Foo.zig", "Foo.zig"));
+    try testing.expect(!is_case_only_collision("foo.zig", "bar.zig"));
+
+    try testing.expect(is_valid_rel_path("Foo.zig"));
+    try testing.expect(is_valid_rel_path("dir/Bar.txt"));
+    try testing.expect(!is_valid_rel_path(""));
+    try testing.expect(!is_valid_rel_path("/abs/path"));
+    try testing.expect(!is_valid_rel_path("C:\\win\\path"));
+    try testing.expect(!is_valid_rel_path("../escape.txt"));
+    try testing.expect(!is_valid_rel_path("dir/../escape.txt"));
+}
+
+test "rewind: case-only rename restores exact casing and content on disk" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Simulate a turn that renamed Foo.zig -> foo.zig and dir/Bar.txt -> dir/bar.txt,
+    // modified their bytes, created extra.txt, and edited keep.txt.
+    try tmp.dir.createDirPath(io, "dir");
+    {
+        var f1 = try tmp.dir.createFile(io, "foo.zig", .{ .truncate = true });
+        defer f1.close(io);
+        try f1.writeStreamingAll(io, "modified lowercase foo\n");
+
+        var f2 = try tmp.dir.createFile(io, "dir/bar.txt", .{ .truncate = true });
+        defer f2.close(io);
+        try f2.writeStreamingAll(io, "modified lowercase bar\n");
+
+        var f3 = try tmp.dir.createFile(io, "extra.txt", .{ .truncate = true });
+        defer f3.close(io);
+        try f3.writeStreamingAll(io, "delete me\n");
+
+        var f4 = try tmp.dir.createFile(io, "keep.txt", .{ .truncate = true });
+        defer f4.close(io);
+        try f4.writeStreamingAll(io, "edited keep\n");
+    }
+
+    const report = try apply_file_batch(io, gpa, tmp.dir, .{
+        .deletes = &.{ "foo.zig", "dir/bar.txt", "extra.txt" },
+        .restores = &.{
+            .{ .path = "Foo.zig", .content = "original Foo.zig content\n" },
+            .{ .path = "dir/Bar.txt", .content = "original Bar.txt content\n" },
+            .{ .path = "keep.txt", .content = "original keep\n" },
+        },
+    }, .{});
+
+    try testing.expectEqual(@as(usize, 2), report.case_only_renames);
+    try testing.expectEqual(@as(usize, 1), report.deleted);
+    try testing.expectEqual(@as(usize, 3), report.restored);
+    try testing.expectEqual(BackgroundJobAction.preserve, report.background_jobs);
+
+    // Exact directory entry casing must survive even on case-insensitive macOS APFS / NTFS.
+    try expect_exact_entry_name(io, tmp.dir, "Foo.zig");
+    var sub = try tmp.dir.openDir(io, "dir", .{ .iterate = true });
+    defer sub.close(io);
+    try expect_exact_entry_name(io, sub, "Bar.txt");
+
+    // Exact original content must survive and plain deletes must be removed.
+    const foo_bytes = try tmp.dir.readFileAlloc(io, "Foo.zig", gpa, .limited(4096));
+    defer gpa.free(foo_bytes);
+    try testing.expectEqualStrings("original Foo.zig content\n", foo_bytes);
+
+    const bar_bytes = try tmp.dir.readFileAlloc(io, "dir/Bar.txt", gpa, .limited(4096));
+    defer gpa.free(bar_bytes);
+    try testing.expectEqualStrings("original Bar.txt content\n", bar_bytes);
+
+    const keep_bytes = try tmp.dir.readFileAlloc(io, "keep.txt", gpa, .limited(4096));
+    defer gpa.free(keep_bytes);
+    try testing.expectEqualStrings("original keep\n", keep_bytes);
+
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "extra.txt", .{ .follow_symlinks = false }),
+    );
+
+    // Verify no sibling temporary files remain in root or subdir.
+    var root_iter = tmp.dir.iterate();
+    while (try root_iter.next(io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, ".ymir-rewind-"));
+    }
+    var sub_iter = sub.iterate();
+    while (try sub_iter.next(io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, ".ymir-rewind-"));
+    }
+
+    // Invalid paths are rejected before modifying disk state.
+    try testing.expectError(
+        error.InvalidPath,
+        apply_file_batch(io, gpa, tmp.dir, .{
+            .deletes = &.{"../outside.txt"},
+        }, .{}),
+    );
+}
+
+test "rewind: default RewindOptions preserves background jobs and opt-in stops them" {
+    const default_opts: RewindOptions = .{};
+    try testing.expect(!default_opts.stop_background_jobs);
+    try testing.expectEqual(BackgroundJobAction.preserve, default_opts.background_job_action());
+
+    var jobs = [_]BackgroundJobState{ .running, .running, .stopped };
+    try testing.expectEqual(@as(usize, 0), apply_background_job_policy(default_opts, &jobs));
+    try testing.expectEqual(BackgroundJobState.running, jobs[0]);
+    try testing.expectEqual(BackgroundJobState.running, jobs[1]);
+    try testing.expectEqual(BackgroundJobState.stopped, jobs[2]);
+
+    const opt_in: RewindOptions = .{ .stop_background_jobs = true };
+    try testing.expectEqual(BackgroundJobAction.stop, opt_in.background_job_action());
+    try testing.expectEqual(@as(usize, 2), apply_background_job_policy(opt_in, &jobs));
+    try testing.expectEqual(BackgroundJobState.stopped, jobs[0]);
+    try testing.expectEqual(BackgroundJobState.stopped, jobs[1]);
+
+    // State.call defaults to preserving background jobs and supports explicit opt-in.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .{ .mark = .{ .at = 2 } };
+    defer state.deinit(testing.allocator);
+
+    const preserved = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"report\":\"checked\",\"files\":true}",
+        null,
+        0,
+    );
+    try testing.expect(!preserved.is_error);
+    try testing.expect(!state.options().stop_background_jobs);
+    try testing.expectEqual(BackgroundJobAction.preserve, state.options().background_job_action());
+
+    const stopped = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"report\":\"reset\",\"files\":true,\"stop_background_jobs\":true}",
+        null,
+        0,
+    );
+    try testing.expect(!stopped.is_error);
+    try testing.expect(state.options().stop_background_jobs);
+    try testing.expectEqual(BackgroundJobAction.stop, state.options().background_job_action());
+
+    // A later rewind without the flag resets back to preserving background jobs.
+    const reset_default = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"report\":\"again\"}",
+        null,
+        0,
+    );
+    try testing.expect(!reset_default.is_error);
+    try testing.expect(!state.options().stop_background_jobs);
 }

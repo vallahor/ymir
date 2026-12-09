@@ -61,8 +61,39 @@ pub const Method = enum {
 };
 
 /// Closed set of tools exposed over this MCP server.
-const ToolName = enum {
+pub const ToolName = enum {
     codemode,
+    force_stop,
+};
+
+pub const FORCE_STOP_NAME = "force_stop";
+pub const FORCE_STOP_DESCRIPTION =
+    "Force-stop a stuck active run or turn for an authorized session so " ++
+    "subsequent prompts can proceed cleanly.";
+pub const FORCE_STOP_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"session_id\"]," ++
+    "\"properties\":{" ++
+    "\"session_id\":{\"type\":\"string\",\"description\":\"Target session or run id\"}," ++
+    "\"token\":{\"type\":\"string\",\"description\":\"Session authorization token\"}," ++
+    "\"reason\":{\"type\":\"string\",\"description\":\"Optional reason for force-stopping\"}" ++
+    "}}";
+pub const FORCE_STOP_REASON_MAX: usize = 512;
+
+/// Closed outcome set for an external MCP `force_stop` action.
+pub const ForceStopOutcome = enum {
+    stopped,
+    already_idle,
+    unauthorized,
+    unknown_session,
+    missing_session,
+    unavailable,
+};
+
+/// Structured result returned by a `force_stop` session control callback.
+pub const ForceStopResult = struct {
+    outcome: ForceStopOutcome,
+    /// Optional non-secret detail appended to status or diagnostic text.
+    detail: []const u8 = "",
 };
 
 /// Result returned by the runner's codemode callback.
@@ -121,6 +152,17 @@ pub const Config = struct {
     ) u32 = null,
     /// Directory for spilled oversized responses when capping is active.
     spill_dir: []const u8 = "",
+    /// Owning session id enforced on control actions such as `force_stop`.
+    session_id: []const u8 = "",
+    /// Optional shared authorization token enforced on `force_stop`.
+    auth_token: []const u8 = "",
+    /// Optional external control callback for `force_stop` on a stuck run.
+    force_stop: ?*const fn (
+        ctx: ?*anyopaque,
+        session_id: []const u8,
+        token: []const u8,
+        reason: []const u8,
+    ) ForceStopResult = null,
 };
 
 pub const StartError = unix_socket.ListenError || error{
@@ -146,6 +188,7 @@ spill_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 wake_pipe: [2]Fd = .{ fd_module.FD_NONE, fd_module.FD_NONE },
 stop_flag: std.atomic.Value(bool) = .init(false),
 abort_flag: std.atomic.Value(bool) = .init(false),
+active_calls: std.atomic.Value(u32) = .init(0),
 accept_thread: ?std.Thread = null,
 call_mu: std.Io.Mutex = .init,
 call_cond: std.Io.Condition = .init,
@@ -618,7 +661,29 @@ fn handle_initialize(
     );
 }
 
+fn force_stop_enabled(self: *const McpServer) bool {
+    return self.config.force_stop != null or self.config.session_id.len > 0;
+}
+
 fn handle_tools_list(self: *McpServer, id_json: []const u8) Allocator.Error![]u8 {
+    if (self.force_stop_enabled()) {
+        return std.fmt.allocPrint(
+            self.gpa,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[" ++
+                "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}}}," ++
+                "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}}}" ++
+                "]}}}}",
+            .{
+                id_json,
+                std.json.fmt(AgentTool.NAME, .{}),
+                std.json.fmt(self.config.codemode_description, .{}),
+                self.config.codemode_schema,
+                std.json.fmt(FORCE_STOP_NAME, .{}),
+                std.json.fmt(FORCE_STOP_DESCRIPTION, .{}),
+                FORCE_STOP_SCHEMA,
+            },
+        );
+    }
     return std.fmt.allocPrint(
         self.gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[{{\"name\":{f}," ++
@@ -648,10 +713,172 @@ fn handle_tools_call(
             .{ id_json, std.json.fmt(msg, .{}) },
         );
     };
-    switch (tool_kind) {
-        .codemode => {},
-    }
+    return switch (tool_kind) {
+        .codemode => self.handle_codemode_call(arena, id_json, params),
+        .force_stop => self.handle_force_stop_call(arena, id_json, params),
+    };
+}
 
+fn constant_time_eql(a: []const u8, b: []const u8) bool {
+    const len = @min(a.len, b.len);
+    var diff: u8 = if (a.len == b.len) 0 else 1;
+    for (0..len) |i| {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+fn format_force_stop_error(
+    arena: Allocator,
+    err_msg: []const u8,
+    detail: []const u8,
+    next_step: []const u8,
+) Allocator.Error![]const u8 {
+    if (detail.len > 0) {
+        return std.fmt.allocPrint(
+            arena,
+            "Error: {s} ({s})\nNext step: {s}",
+            .{ err_msg, detail, next_step },
+        );
+    }
+    return std.fmt.allocPrint(
+        arena,
+        "Error: {s}\nNext step: {s}",
+        .{ err_msg, next_step },
+    );
+}
+
+fn format_force_stop_status(
+    arena: Allocator,
+    status: []const u8,
+    session_id: []const u8,
+    detail: []const u8,
+) Allocator.Error![]const u8 {
+    if (detail.len > 0) {
+        return std.fmt.allocPrint(
+            arena,
+            "{{\"status\":{f},\"session_id\":{f},\"detail\":{f}}}",
+            .{
+                std.json.fmt(status, .{}),
+                std.json.fmt(session_id, .{}),
+                std.json.fmt(detail, .{}),
+            },
+        );
+    }
+    return std.fmt.allocPrint(
+        arena,
+        "{{\"status\":{f},\"session_id\":{f}}}",
+        .{
+            std.json.fmt(status, .{}),
+            std.json.fmt(session_id, .{}),
+        },
+    );
+}
+
+/// Handles `force_stop` without waiting on the FIFO `codemode` call queue so
+/// an authorized external client can stop a stuck active run without deadlock.
+fn handle_force_stop_call(
+    self: *McpServer,
+    arena: Allocator,
+    id_json: []const u8,
+    params: ?std.json.Value,
+) Allocator.Error![]u8 {
+    const args_val = json_field(params, "arguments");
+    const session_id = std.mem.trim(u8, json_string_field(args_val, "session_id"), " \t\r\n");
+    const token = std.mem.trim(u8, json_string_field(args_val, "token"), " \t\r\n");
+    const raw_reason = std.mem.trim(u8, json_string_field(args_val, "reason"), " \t\r\n");
+    const reason = utf8_prefix(raw_reason, FORCE_STOP_REASON_MAX);
+
+    const result: ForceStopResult = blk: {
+        if (session_id.len == 0) {
+            break :blk .{ .outcome = .missing_session };
+        }
+        // Check authorization before session ownership to avoid probing sessions.
+        if (self.config.auth_token.len > 0 and
+            !constant_time_eql(token, self.config.auth_token))
+        {
+            break :blk .{ .outcome = .unauthorized };
+        }
+        if (self.config.session_id.len > 0 and
+            !std.mem.eql(u8, session_id, self.config.session_id))
+        {
+            break :blk .{ .outcome = .unknown_session };
+        }
+        if (self.config.force_stop) |cb| {
+            break :blk cb(self.config.ctx, session_id, token, reason);
+        }
+        if (self.config.session_id.len == 0) {
+            break :blk .{ .outcome = .unavailable };
+        }
+        const active = self.active_calls.load(.acquire) > 0;
+        break :blk .{ .outcome = if (active) .stopped else .already_idle };
+    };
+
+    switch (result.outcome) {
+        .stopped => {
+            self.abort_flag.store(true, .release);
+            const body = try format_force_stop_status(
+                arena,
+                @tagName(ForceStopOutcome.stopped),
+                session_id,
+                result.detail,
+            );
+            return format_tool_result(self.gpa, id_json, body, false);
+        },
+        .already_idle => {
+            const body = try format_force_stop_status(
+                arena,
+                @tagName(ForceStopOutcome.already_idle),
+                session_id,
+                result.detail,
+            );
+            return format_tool_result(self.gpa, id_json, body, false);
+        },
+        .unauthorized => {
+            const text = try format_force_stop_error(
+                arena,
+                "unauthorized force_stop request for session control",
+                result.detail,
+                "provide a valid authorization token for the owning session.",
+            );
+            return format_tool_result(self.gpa, id_json, text, true);
+        },
+        .unknown_session => {
+            const text = try format_force_stop_error(
+                arena,
+                "unknown or non-owned session_id for force_stop",
+                result.detail,
+                "verify the target session_id and call the owning session MCP server.",
+            );
+            return format_tool_result(self.gpa, id_json, text, true);
+        },
+        .missing_session => {
+            const text = try format_force_stop_error(
+                arena,
+                "force_stop requires a non-empty session_id",
+                result.detail,
+                "pass {\"session_id\":\"<id>\"} in force_stop arguments.",
+            );
+            return format_tool_result(self.gpa, id_json, text, true);
+        },
+        .unavailable => {
+            const text = try format_force_stop_error(
+                arena,
+                "force_stop is not enabled on this MCP server",
+                result.detail,
+                "connect to a session MCP endpoint configured with force_stop support.",
+            );
+            return format_tool_result(self.gpa, id_json, text, true);
+        },
+    }
+}
+
+fn handle_codemode_call(
+    self: *McpServer,
+    arena: Allocator,
+    id_json: []const u8,
+    params: ?std.json.Value,
+) Allocator.Error![]u8 {
     const args_val = json_field(params, "arguments");
     const code = json_string_field(args_val, "code");
     const args_json = if (args_val) |av|
@@ -689,14 +916,17 @@ fn handle_tools_call(
             .text = try self.gpa.dupe(u8, "codemode: cancelled"),
             .is_error = true,
         }
-    else
-        try self.config.run_codemode(
+    else blk: {
+        _ = self.active_calls.fetchAdd(1, .acq_rel);
+        defer _ = self.active_calls.fetchSub(1, .acq_rel);
+        break :blk try self.config.run_codemode(
             self.config.ctx,
             self.gpa,
             parent_call_id,
             args_json,
             &self.abort_flag,
         );
+    };
     defer result.deinit(self.gpa);
 
     if (self.abort_flag.load(.acquire)) {
@@ -1996,4 +2226,241 @@ test "backend_mcp: explicit max_response_bytes override takes precedence over dy
     try std.testing.expect(capped.len <= 512);
     try std.testing.expect(std.mem.find(u8, capped, "truncated for ACP") != null);
     try std.testing.expect(std.mem.find(u8, capped, "remaining)") != null);
+}
+
+test "backend_mcp: mcp_server force_stop stops active run, handles idle, and enforces auth" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ControlCtx = struct {
+        runner: TestRunnerCtx,
+        active_run: std.atomic.Value(bool) = .init(false),
+        stop_calls: std.atomic.Value(u32) = .init(0),
+        release_on_stop: ?*std.Io.Event = null,
+
+        fn run_cb(
+            raw: ?*anyopaque,
+            alloc: Allocator,
+            parent_call_id: []const u8,
+            args_json: []const u8,
+            abort: *const std.atomic.Value(bool),
+        ) Allocator.Error!CallResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return TestRunnerCtx.run_codemode_cb(
+                &self.runner,
+                alloc,
+                parent_call_id,
+                args_json,
+                abort,
+            );
+        }
+
+        fn force_stop_cb(
+            raw: ?*anyopaque,
+            session_id: []const u8,
+            _: []const u8,
+            _: []const u8,
+        ) ForceStopResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = session_id;
+            if (!self.active_run.swap(false, .acq_rel)) {
+                return .{ .outcome = .already_idle };
+            }
+            _ = self.stop_calls.fetchAdd(1, .acq_rel);
+            if (self.release_on_stop) |ev| ev.set(self.runner.io);
+            return .{ .outcome = .stopped };
+        }
+    };
+
+    var release: std.Io.Event = .unset;
+    defer release.set(io);
+    var ctrl: ControlCtx = .{
+        .runner = .{
+            .gpa = gpa,
+            .io = io,
+            .release = &release,
+        },
+        .release_on_stop = &release,
+    };
+    defer ctrl.runner.deinit();
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .ctx = &ctrl,
+        .run_codemode = ControlCtx.run_cb,
+        .session_id = "sess-owner-1",
+        .auth_token = "tok-secret-42",
+        .force_stop = ControlCtx.force_stop_cb,
+    });
+    defer server.deinit();
+
+    const fd1 = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd1);
+    const fd2 = try connect_blocking(server.socket_path());
+    defer fd_module.close(fd2);
+
+    // 1. tools/list advertises both codemode and force_stop when enabled.
+    try send_line(fd2, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+    {
+        const resp = try recv_line(gpa, fd2);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const tools_arr = parsed.value.object.get("result").?.object.get("tools").?.array;
+        try std.testing.expectEqual(@as(usize, 2), tools_arr.items.len);
+        try std.testing.expectEqualStrings(
+            "codemode",
+            tools_arr.items[0].object.get("name").?.string,
+        );
+        try std.testing.expectEqualStrings(
+            FORCE_STOP_NAME,
+            tools_arr.items[1].object.get("name").?.string,
+        );
+    }
+
+    // 2. Idle session returns already_idle without poisoning abort_flag.
+    try send_line(
+        fd2,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"force_stop\"," ++
+            "\"arguments\":{\"session_id\":\"sess-owner-1\",\"token\":\"tok-secret-42\"}}}",
+    );
+    {
+        const resp = try recv_line(gpa, fd2);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+        const body_text = res.get("content").?.array.items[0].object.get("text").?.string;
+        const body = try std.json.parseFromSlice(std.json.Value, gpa, body_text, .{});
+        defer body.deinit();
+        try std.testing.expectEqualStrings(
+            "already_idle",
+            body.value.object.get("status").?.string,
+        );
+        try std.testing.expectEqualStrings(
+            "sess-owner-1",
+            body.value.object.get("session_id").?.string,
+        );
+        try std.testing.expect(!server.abort_flag.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), ctrl.stop_calls.load(.acquire));
+    }
+
+    // 3. Start a stuck active run on fd1; unauthorized / missing / unknown requests
+    //    on fd2 are refused with Error: + Next step: and do NOT stop the active run.
+    ctrl.active_run.store(true, .release);
+    try send_line(
+        fd1,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"stuck\"}}}",
+    );
+    try ctrl.runner.entered.waitTimeout(io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
+
+    const bad_requests = [_][]const u8{
+        // Missing session_id
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"force_stop\",\"arguments\":{\"token\":\"tok-secret-42\"}}}",
+        // Unauthorized wrong token
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"force_stop\"," ++
+            "\"arguments\":{\"session_id\":\"sess-owner-1\",\"token\":\"wrong-tok\"}}}",
+        // Unknown / non-owned session_id
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"force_stop\"," ++
+            "\"arguments\":{\"session_id\":\"other-session\",\"token\":\"tok-secret-42\"}}}",
+    };
+    for (bad_requests) |req| {
+        try send_line(fd2, req);
+        const resp = try recv_line(gpa, fd2);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(res.get("isError").?.bool);
+        const err_text = res.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, err_text, "Error: ") != null);
+        try std.testing.expect(std.mem.find(u8, err_text, "\nNext step: ") != null);
+        try std.testing.expect(!server.abort_flag.load(.acquire));
+        try std.testing.expect(ctrl.active_run.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), ctrl.stop_calls.load(.acquire));
+    }
+
+    // 4. Authorized force_stop stops the stuck run without deadlocking behind fd1.
+    try send_line(
+        fd2,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"force_stop\"," ++
+            "\"arguments\":{\"session_id\":\"sess-owner-1\"," ++
+            "\"token\":\"tok-secret-42\",\"reason\":\"stuck turn\"}}}",
+    );
+    {
+        const resp = try recv_line(gpa, fd2);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+        const body_text = res.get("content").?.array.items[0].object.get("text").?.string;
+        const body = try std.json.parseFromSlice(std.json.Value, gpa, body_text, .{});
+        defer body.deinit();
+        try std.testing.expectEqualStrings("stopped", body.value.object.get("status").?.string);
+        try std.testing.expectEqualStrings(
+            "sess-owner-1",
+            body.value.object.get("session_id").?.string,
+        );
+    }
+    try std.testing.expectEqual(@as(u32, 1), ctrl.stop_calls.load(.acquire));
+    try std.testing.expect(server.abort_flag.load(.acquire));
+
+    // Stuck codemode call on fd1 unblocks cleanly with isError: true.
+    {
+        const resp = try recv_line(gpa, fd1);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("result").?.object.get("isError").?.bool);
+    }
+
+    // 5. After clearing abort for the next turn, subsequent prompts proceed cleanly.
+    server.set_abort(false);
+    ctrl.runner.release = null;
+    try send_line(
+        fd1,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 2\"}}}",
+    );
+    {
+        const resp = try recv_line(gpa, fd1);
+        defer gpa.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+        const text = res.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expectEqualStrings("ran:{\"code\":\"return 2\"}", text);
+    }
+
+    // 6. Server without force_stop or session_id refuses force_stop with Error: + Next step:.
+    var unconfigured: McpServer = .{};
+    try unconfigured.start(gpa, io, .{
+        .ctx = &ctrl,
+        .run_codemode = ControlCtx.run_cb,
+    });
+    defer unconfigured.deinit();
+    const unconf_reply = (try unconfigured.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"force_stop\",\"arguments\":{\"session_id\":\"s1\"}}}",
+    )) orelse return error.TestUnexpectedResult;
+    defer gpa.free(unconf_reply);
+    const parsed_unconf = try std.json.parseFromSlice(std.json.Value, gpa, unconf_reply, .{});
+    defer parsed_unconf.deinit();
+    const unconf_res = parsed_unconf.value.object.get("result").?.object;
+    try std.testing.expect(unconf_res.get("isError").?.bool);
+    const unconf_txt = unconf_res.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.find(u8, unconf_txt, "Error: ") != null);
+    try std.testing.expect(std.mem.find(u8, unconf_txt, "\nNext step: ") != null);
 }
