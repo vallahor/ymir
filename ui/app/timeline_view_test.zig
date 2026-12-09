@@ -5,6 +5,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const timeline_view = @import("timeline_view.zig");
+const timeline_selection = @import("timeline_selection.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
 
 const wire = ymir_client.wire;
@@ -6053,6 +6054,242 @@ test "selection: spans blocks and code blocks in reading order with no gaps or h
             f.renderer.clipboard_text(),
         );
     }
+}
+
+test "timeline selection: markdown table last row selects table cells, not heading below" {
+    const md =
+        "| Item | Decisao | Motivo |\n" ++
+        "| --- | --- | --- |\n" ++
+        "| Card hover | Fazer | Util |\n" ++
+        "| Prompt search | Fazer | Rapido |\n" ++
+        "| Pop-out threads em janela separada | Pular | Complexo |\n\n" ++
+        "---\n\n" ++
+        "### Estado atual (5 lanes em paralelo, `30,2 GiB` livres)";
+    var f = try MarkdownFrame.init(md);
+    defer f.deinit();
+    f.select = true;
+    const drawn = try f.frame();
+
+    const head_dec = try label_box(&drawn, "Decisao");
+    const mid_cell = try label_box(&drawn, "Prompt search");
+    const last_col0 = try prefix_box(&drawn, "Pop-out");
+    const last_col1 = try label_box(&drawn, "Pular");
+    const last_col2 = try label_box(&drawn, "Complexo");
+    const heading_box = try prefix_box(&drawn, "Estado atual");
+    const sel_rgba = f.ctx.options.theme.rgba(.text_selection);
+    const heading_offset: u32 = @intCast(std.mem.find(u8, md, "Estado atual").?);
+
+    // 1) Drag across the last table row's first cell: stays strictly inside the table row.
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = last_col0.x + 1, .y = last_col0.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = last_col0.x + last_col0.width, .y = last_col0.center().y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = last_col0.x + last_col0.width, .y = last_col0.center().y },
+    } });
+    const after_last_cell = try f.frame();
+    const sources: timeline_selection.Sources = .{ .timeline = &f.timeline, .view = &f.view };
+    const first_pos, const last_pos = f.view.selection.ordered(sources) orelse
+        return error.MissingTableSelection;
+    try testing.expect(first_pos.byte < heading_offset);
+    try testing.expect(last_pos.byte < heading_offset);
+
+    var table_highlighted = false;
+    var heading_highlighted = false;
+    for (after_last_cell.commands) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        if (!std.meta.eql(cmd.kind.rectangle.color, sel_rgba)) continue;
+        if (cmd.box.contains(last_col0.center())) table_highlighted = true;
+        if (cmd.box.contains(heading_box.center())) heading_highlighted = true;
+    }
+    try testing.expect(table_highlighted);
+    try testing.expect(!heading_highlighted);
+
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expect(std.mem.startsWith(u8, f.renderer.clipboard_text(), "Pop-out"));
+    try testing.expect(std.mem.find(u8, f.renderer.clipboard_text(), "Estado atual") == null);
+
+    // 1b) Press in the bottom padding of the last row and drag right: still inside the table.
+    const pad_y = last_col0.y + last_col0.height + 2;
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = last_col0.x + 1, .y = pad_y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = last_col0.x + last_col0.width, .y = pad_y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = last_col0.x + last_col0.width, .y = pad_y },
+    } });
+    _ = try f.frame();
+    const pad_first, const pad_last = f.view.selection.ordered(sources) orelse
+        return error.MissingTablePadSelection;
+    try testing.expect(pad_first.byte < heading_offset);
+    try testing.expect(pad_last.byte < heading_offset);
+
+    // 2) Drag across all columns of the last row.
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = last_col0.x, .y = last_col0.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = last_col2.x + last_col2.width, .y = last_col2.center().y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = last_col2.x + last_col2.width, .y = last_col2.center().y },
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings(
+        "Pop-out threads em janela separada\tPular\tComplexo",
+        f.renderer.clipboard_text(),
+    );
+
+    // 3) Drag inside a header cell.
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = head_dec.x, .y = head_dec.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = head_dec.x + head_dec.width, .y = head_dec.center().y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = head_dec.x + head_dec.width, .y = head_dec.center().y },
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings("Decisao", f.renderer.clipboard_text());
+
+    // 4) Drag across multiple body rows (middle row col 0 -> last row col 1).
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = mid_cell.x, .y = mid_cell.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = last_col1.x + last_col1.width, .y = last_col1.center().y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = last_col1.x + last_col1.width, .y = last_col1.center().y },
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings(
+        "Prompt search\tFazer\tRapido\nPop-out threads em janela separada\tPular",
+        f.renderer.clipboard_text(),
+    );
+
+    // 5) Drag from last table cell across rule into the heading below.
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = last_col2.x, .y = last_col2.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = heading_box.x + heading_box.width, .y = heading_box.center().y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = heading_box.x + heading_box.width, .y = heading_box.center().y },
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expect(std.mem.startsWith(
+        u8,
+        f.renderer.clipboard_text(),
+        "Complexo\n\nEstado atual",
+    ));
+}
+
+test "markdown heading inline code: renders code chip and stays selectable" {
+    const md = "### Estado atual (5 lanes em paralelo, `30,2 GiB` livres)";
+    var f = try MarkdownFrame.init(md);
+    defer f.deinit();
+    f.select = true;
+    const drawn = try f.frame();
+
+    const recorded = f.renderer.recorded();
+    try testing.expect(std.mem.find(u8, recorded, "role=h3 color=strong \"Estado atual") != null);
+    try testing.expect(std.mem.find(u8, recorded, "radius=chip") != null);
+    try testing.expect(std.mem.find(u8, recorded, "role=mono color=strong \"30,2 GiB\"") != null);
+    try testing.expect(std.mem.findScalar(u8, recorded, '`') == null);
+
+    const start_box = try prefix_box(&drawn, "Estado atual");
+    const end_box = try prefix_box(&drawn, " livres)");
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = start_box.x, .y = start_box.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = end_box.x + end_box.width, .y = end_box.center().y },
+        .button = .left,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = end_box.x + end_box.width, .y = end_box.center().y },
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings(
+        "Estado atual (5 lanes em paralelo, 30,2 GiB livres)",
+        f.renderer.clipboard_text(),
+    );
 }
 
 fn prefix_box(res: *const ymui.Frame, prefix: []const u8) !ymui.metrics.Rect {
