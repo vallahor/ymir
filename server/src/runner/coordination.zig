@@ -51,6 +51,10 @@ const subagent_query = @import("../subagent/query.zig");
 const query_session = @import("query_session.zig");
 const query_sql = @import("query_sql.zig");
 const repo_query = @import("../scout/repo_query.zig");
+const file_query = @import("../scout/file_query.zig");
+const dep_graph = @import("../scout/dep_graph.zig");
+const git_query = @import("../scout/git_query.zig");
+const obs_query = @import("obs_query.zig");
 const scout_tool = @import("../scout/tool.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
@@ -2314,7 +2318,7 @@ fn wait_subagents(
     return coordination.wait_helper(arena, args_json, stop);
 }
 
-const QueryBackend = enum { sql, repo };
+const QueryBackend = query_session.VirtualBackend;
 
 const RepoDispatchKey = enum {
     path,
@@ -2330,6 +2334,38 @@ const RepoDispatchKey = enum {
     recall,
     cursor,
     value,
+};
+
+const AstDispatchKey = enum {
+    match,
+    inside,
+    not_inside,
+    captures,
+};
+
+const PathColumn = enum {
+    path,
+    old_path,
+    resolved_path,
+    file_a,
+    file_b,
+};
+
+const VirtualMergeKey = enum {
+    from,
+    @"continue",
+    to,
+    pipe,
+    where,
+};
+
+const VirtualContinueOverrideKey = enum {
+    limit,
+    offset,
+    format,
+    select,
+    order,
+    where,
 };
 
 const QueryRoute = union(enum) {
@@ -2370,16 +2406,64 @@ fn has_repo_dispatch_key(obj: std.json.ObjectMap) bool {
     return false;
 }
 
+fn has_ast_dispatch_key(obj: std.json.ObjectMap) bool {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (std.meta.stringToEnum(AstDispatchKey, entry.key_ptr.*) != null) return true;
+    }
+    return false;
+}
+
+fn classify_entity(entity: []const u8, obj: std.json.ObjectMap) ?QueryBackend {
+    if (file_query.is_file_table(entity)) return .file;
+    if (std.meta.stringToEnum(dep_graph.GraphTable, entity)) |gt| {
+        return switch (gt) {
+            .imports => if (has_ast_dispatch_key(obj)) .repo else .graph,
+            .callers => .graph,
+        };
+    }
+    if (git_query.is_git_table(entity)) return .git;
+    if (obs_query.is_obs_table(entity)) return .obs;
+    if (repo_query.is_repo_entity(entity)) return .repo;
+    return null;
+}
+
+fn is_known_handle(coordination: *Coordination, id: []const u8) bool {
+    if (coordination.query_state.virtual_handles.get(id) != null) return true;
+    if (coordination.query_state.qids.get(id) != null) return true;
+    if (coordination.has_repo_handle(id)) return true;
+    return false;
+}
+
+fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    return arena.print(
+        "Error: query: unknown table '{s}'.\n" ++
+            "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
+            "entries, lessons, settings), Repo/AST (files, symbols, calls, strings, " ++
+            "comments, imports, refs, headings, code_blocks, links, pairs, ast), " ++
+            "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
+            "callers), Git (commits, diff, hunks, blame, status, branches, " ++
+            "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
+            "Next step: call contract(\"query\") or pass a valid table in " ++
+            "query{{from=\"...\"}}.",
+        .{name},
+    );
+}
+
 fn route_handle(
     coordination: *Coordination,
     arena: Allocator,
     id: []const u8,
 ) Allocator.Error!QueryRoute {
+    if (coordination.query_state.virtual_handles.get(id)) |vh| {
+        return .{ .backend = vh.backend };
+    }
     if (coordination.query_state.qids.get(id) != null) return .{ .backend = .sql };
     if (coordination.has_repo_handle(id)) return .{ .backend = .repo };
     return .{
         .err = try arena.print(
-            "query: unknown query handle '{s}' (not found in SQL or repo query session)",
+            "Error: query: unknown query handle '{s}' (not found in session).\n" ++
+                "Next step: run a query{{from=\"...\"}} call first and reuse its returned r.qid.",
             .{id},
         ),
     };
@@ -2392,9 +2476,17 @@ fn classify_batch_item(
     has_root_db: bool,
 ) ?QueryBackend {
     if (obj.get("db") != null) return .sql;
+    if (!has_root_db) {
+        if (obj.get("from")) |fv| {
+            if (fv == .string and fv.string.len > 0) {
+                if (classify_entity(fv.string, obj)) |b| return b;
+            }
+        }
+    }
     if (has_repo_dispatch_key(obj)) return .repo;
     if (obj.get("continue")) |cv| {
         if (cv == .string and cv.string.len > 0) {
+            if (coordination.query_state.virtual_handles.get(cv.string)) |vh| return vh.backend;
             if (coordination.query_state.qids.get(cv.string) != null) return .sql;
             if (coordination.has_repo_handle(cv.string)) return .repo;
         }
@@ -2403,6 +2495,7 @@ fn classify_batch_item(
         if (fv == .string and fv.string.len > 0) {
             if (!has_root_db and repo_query.is_repo_entity(fv.string)) return .repo;
             if (batch_ids.contains(fv.string)) return .repo;
+            if (coordination.query_state.virtual_handles.get(fv.string)) |vh| return vh.backend;
             if (coordination.query_state.qids.get(fv.string) != null) return .sql;
             if (coordination.has_repo_handle(fv.string)) return .repo;
             return .sql;
@@ -2420,6 +2513,7 @@ fn classify_batch(
     const has_root_db = root.get("db") != null;
     var saw_sql = has_root_db;
     var saw_repo = has_repo_dispatch_key(root);
+    var saw_virtual = false;
     var batch_ids: std.StringHashMapUnmanaged(void) = .empty;
 
     switch (qval) {
@@ -2430,6 +2524,7 @@ fn classify_batch(
                     switch (b) {
                         .sql => saw_sql = true,
                         .repo => saw_repo = true,
+                        .file, .graph, .git, .obs => saw_virtual = true,
                     }
                 }
                 if (item.object.get("id")) |idv| {
@@ -2452,6 +2547,7 @@ fn classify_batch(
                     switch (b) {
                         .sql => saw_sql = true,
                         .repo => saw_repo = true,
+                        .file, .graph, .git, .obs => saw_virtual = true,
                     }
                 }
             }
@@ -2459,6 +2555,13 @@ fn classify_batch(
         else => {},
     }
 
+    if (saw_virtual) {
+        return .{
+            .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
+                "queries={} batching.\nNext step: run each virtual table query separately " ++
+                "and pipe results with from=r.qid, to=\"...\".",
+        };
+    }
     if (saw_sql and saw_repo) {
         return .{
             .err = "query: mixed SQL and repo items in queries batch are not supported; " ++
@@ -2478,8 +2581,14 @@ fn classify_query(
     if (obj.get("queries")) |qval| {
         return classify_batch(coordination, arena, obj, qval);
     }
-    if (obj.get("db") != null) return .{ .backend = .sql };
-    if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
+    if (obj.get("db")) |dbv| {
+        if (dbv != .null) return .{ .backend = .sql };
+    }
+    if (obj.get("recall")) |rv| {
+        if (rv == .string and rv.string.len > 0) {
+            return route_handle(coordination, arena, rv.string);
+        }
+    }
     if (obj.get("continue")) |cv| {
         if (cv == .string and cv.string.len > 0) {
             return route_handle(coordination, arena, cv.string);
@@ -2487,15 +2596,25 @@ fn classify_query(
     }
     if (obj.get("from")) |fv| {
         if (fv == .string and fv.string.len > 0) {
-            if (repo_query.is_repo_entity(fv.string)) return .{ .backend = .repo };
+            if (classify_entity(fv.string, obj)) |b| return .{ .backend = b };
+            if (coordination.query_state.virtual_handles.get(fv.string)) |vh| {
+                return .{ .backend = vh.backend };
+            }
             if (coordination.query_state.qids.get(fv.string) != null) return .{ .backend = .sql };
             if (coordination.has_repo_handle(fv.string)) return .{ .backend = .repo };
             if (query_session.looks_like_qid(fv.string) or looks_like_scout_handle(fv.string)) {
                 return route_handle(coordination, arena, fv.string);
             }
+            if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
+            return .{ .backend = .sql };
         }
     }
-    return .{ .backend = .sql };
+    if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
+    return .{
+        .err = "Error: query: missing \"from\" table (or \"continue\" / \"recall\" / " ++
+            "\"queries\").\nNext step: query{from=\"files\", path=\".\"} or call " ++
+            "contract(\"query\") to list valid tables.",
+    };
 }
 
 fn inject_text_field(
@@ -2528,6 +2647,610 @@ pub fn query(
     return coordination.query_with(arena, args_json, null, null);
 }
 
+fn clone_json_object(
+    arena: Allocator,
+    src: std.json.ObjectMap,
+) Allocator.Error!std.json.ObjectMap {
+    var dst: std.json.ObjectMap = .empty;
+    var it = src.iterator();
+    while (it.next()) |entry| {
+        try dst.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return dst;
+}
+
+fn serialize_json_object(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    out.writer.print("{f}", .{std.json.fmt(std.json.Value{ .object = obj }, .{})}) catch
+        return error.OutOfMemory;
+    return out.written();
+}
+
+fn merge_virtual_refinement(
+    arena: Allocator,
+    base: std.json.ObjectMap,
+    override: std.json.ObjectMap,
+) Allocator.Error!std.json.ObjectMap {
+    var merged = try clone_json_object(arena, base);
+    var it = override.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.meta.stringToEnum(VirtualMergeKey, key)) |tag| switch (tag) {
+            .from, .@"continue", .to, .pipe => continue,
+            .where => if (entry.value_ptr.* == .object) {
+                if (merged.get("where")) |bw| {
+                    if (bw == .object) {
+                        var w = try clone_json_object(arena, bw.object);
+                        var wit = entry.value_ptr.object.iterator();
+                        while (wit.next()) |we| {
+                            try w.put(arena, we.key_ptr.*, we.value_ptr.*);
+                        }
+                        try merged.put(arena, "where", .{ .object = w });
+                        continue;
+                    }
+                }
+            },
+        };
+        try merged.put(arena, key, entry.value_ptr.*);
+    }
+    if (override.get("offset") == null) {
+        _ = merged.swapRemove("offset");
+    }
+    return merged;
+}
+
+fn write_cell_value_json(w: *std.Io.Writer, cell: file_query.CellValue) Allocator.Error!void {
+    switch (cell) {
+        .null => w.writeAll("null") catch return error.OutOfMemory,
+        .string => |s| w.print("{f}", .{std.json.fmt(s, .{})}) catch return error.OutOfMemory,
+        .int => |i| w.print("{d}", .{i}) catch return error.OutOfMemory,
+        .float => |f| {
+            if (std.math.isFinite(f)) {
+                w.print("{d}", .{f}) catch return error.OutOfMemory;
+            } else {
+                w.writeAll("null") catch return error.OutOfMemory;
+            }
+        },
+        .boolean => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
+    }
+}
+
+fn build_virtual_details_json(
+    arena: Allocator,
+    text: []const u8,
+    rows: []const file_query.Row,
+    total: usize,
+    more: bool,
+    qid: []const u8,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("{{\"text\":{f},\"rows\":[", .{std.json.fmt(text, .{})}) catch
+        return error.OutOfMemory;
+    for (rows, 0..) |row, row_idx| {
+        if (row_idx > 0) w.writeByte(',') catch return error.OutOfMemory;
+        w.writeByte('{') catch return error.OutOfMemory;
+        var it = row.iterator();
+        var col_idx: usize = 0;
+        while (it.next()) |entry| {
+            if (col_idx > 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.print("{f}:", .{std.json.fmt(entry.key_ptr.*, .{})}) catch return error.OutOfMemory;
+            try write_cell_value_json(w, entry.value_ptr.*);
+            col_idx += 1;
+        }
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.print("],\"count\":{d},\"total\":{d},\"more\":{s},\"qid\":{f}}}", .{
+        rows.len,
+        total,
+        if (more) "true" else "false",
+        std.json.fmt(qid, .{}),
+    }) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn extract_paths_from_rows(
+    arena: Allocator,
+    rows: []const file_query.Row,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (rows) |row| {
+        var it = row.iterator();
+        while (it.next()) |entry| {
+            if (out.items.len >= query_session.HANDLE_PATHS_MAX) return out.items;
+            if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
+            if (entry.value_ptr.* != .string) continue;
+            const trimmed = query_session.confined_handle_path(entry.value_ptr.string) orelse continue;
+            if (seen.contains(trimmed)) continue;
+            try seen.put(arena, trimmed, {});
+            try out.append(arena, trimmed);
+        }
+    }
+    return out.items;
+}
+
+fn record_repo_handle_paths(
+    coordination: *Coordination,
+    arena: Allocator,
+    details_json: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
+    if (details_json.len == 0) return;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, details_json, .{
+        .allocate = .alloc_always,
+    }) catch return;
+    if (parsed != .object) return;
+    const qid_val = parsed.object.get("qid") orelse return;
+    if (qid_val != .string or qid_val.string.len == 0) return;
+    const qid = qid_val.string;
+
+    var paths_out: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    if (parsed.object.get("rows")) |rows_val| {
+        if (rows_val == .array) {
+            for (rows_val.array.items) |item| {
+                if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
+                if (item != .object) continue;
+                var it = item.object.iterator();
+                while (it.next()) |entry| {
+                    if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
+                    if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
+                    if (entry.value_ptr.* != .string) continue;
+                    const trimmed = query_session.confined_handle_path(entry.value_ptr.string) orelse continue;
+                    if (seen.contains(trimmed)) continue;
+                    try seen.put(arena, trimmed, {});
+                    try paths_out.append(arena, trimmed);
+                }
+            }
+        }
+    }
+
+    if (coordination.query_state.virtual_handles.get(qid) != null and paths_out.items.len == 0) {
+        return;
+    }
+    _ = try coordination.query_state.virtual_handles.save_with_id(
+        qid,
+        .repo,
+        "{}",
+        text,
+        details_json,
+        0,
+        0,
+        0,
+        false,
+        paths_out.items,
+    );
+}
+
+fn make_string_array_value(
+    arena: Allocator,
+    items: []const []const u8,
+) Allocator.Error!std.json.Value {
+    var arr = std.json.Array.init(arena);
+    try arr.ensureTotalCapacity(items.len);
+    for (items) |s| {
+        arr.appendAssumeCapacity(.{ .string = try arena.dupe(u8, s) });
+    }
+    return .{ .array = arr };
+}
+
+fn empty_pipeline_result(
+    arena: Allocator,
+    source_qid: []const u8,
+    target_entity: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const note = if (target_entity.len > 0)
+        try arena.print(
+            "0 paths in source handle {s} (skipped '{s}' query).\n",
+            .{ source_qid, target_entity },
+        )
+    else
+        try arena.print("0 paths in source handle {s}.\n", .{source_qid});
+    const details = try build_virtual_details_json(arena, note, &.{}, 0, false, "");
+    return .{
+        .text = note,
+        .details_json = details,
+        .failed = false,
+    };
+}
+
+const HandlePathsLookup = union(enum) {
+    found: []const []const u8,
+    unknown,
+};
+
+fn lookup_handle_paths(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+) Allocator.Error!HandlePathsLookup {
+    if (coordination.query_state.virtual_handles.get(id)) |vh| {
+        const list = try arena.alloc([]const u8, vh.paths.len);
+        for (vh.paths, 0..) |p, i| list[i] = p;
+        return .{ .found = list };
+    }
+    if (coordination.query_state.qids.get(id) != null or coordination.has_repo_handle(id)) {
+        return .{ .found = &.{} };
+    }
+    return .unknown;
+}
+
+fn inject_paths_for_backend(
+    arena: Allocator,
+    obj: *std.json.ObjectMap,
+    backend: QueryBackend,
+    resolved_paths: []const []const u8,
+) Allocator.Error!void {
+    const arr_val = try make_string_array_value(arena, resolved_paths);
+    _ = obj.swapRemove("path");
+    switch (backend) {
+        .file, .graph => {
+            _ = obj.swapRemove("paths");
+            try obj.put(arena, "files", arr_val);
+        },
+        .git, .obs, .repo, .sql => {
+            _ = obj.swapRemove("files");
+            try obj.put(arena, "paths", arr_val);
+        },
+    }
+}
+
+const PipelineResolution = union(enum) {
+    none,
+    rewritten: std.json.ObjectMap,
+    empty_result: catalog_module.Result,
+    err: []const u8,
+};
+
+fn resolve_pipeline(
+    coordination: *Coordination,
+    arena: Allocator,
+    raw_obj: std.json.ObjectMap,
+) Allocator.Error!PipelineResolution {
+    // Syntax A: query{from="<qid>", to="<target_entity>", ...} or pipe="<target_entity>"
+    const target_val = raw_obj.get("to") orelse raw_obj.get("pipe");
+    if (target_val) |tv| {
+        if (tv != .string or tv.string.len == 0) {
+            return .{
+                .err = "Error: query: \"to\"/\"pipe\" must be a non-empty table name string.\n" ++
+                    "Next step: query{from=r.qid, to=\"imports\"} or " ++
+                    "query{from=r.qid, pipe=\"commits\"}.",
+            };
+        }
+        const from_val = raw_obj.get("from") orelse return .{
+            .err = "Error: query: \"to\"/\"pipe\" requires \"from\" set to a source " ++
+                "query handle.\nNext step: query{from=r.qid, to=\"imports\"}.",
+        };
+        if (from_val != .string or from_val.string.len == 0) {
+            return .{
+                .err = "Error: query: \"from\" must be a source handle string when using " ++
+                    "\"to\"/\"pipe\".\nNext step: query{from=r.qid, to=\"imports\"}.",
+            };
+        }
+        const source_id = from_val.string;
+        const target = tv.string;
+        const lookup = try lookup_handle_paths(coordination, arena, source_id);
+        const resolved_paths = switch (lookup) {
+            .found => |p| p,
+            .unknown => return .{
+                .err = try arena.print(
+                    "Error: query: unknown source handle '{s}' for pipeline to '{s}'.\n" ++
+                        "Next step: run a query first and pass its r.qid into " ++
+                        "from=r.qid, to=\"{s}\".",
+                    .{ source_id, target, target },
+                ),
+            },
+        };
+        if (resolved_paths.len == 0) {
+            return .{ .empty_result = try empty_pipeline_result(arena, source_id, target) };
+        }
+        var rewritten = try clone_json_object(arena, raw_obj);
+        _ = rewritten.swapRemove("to");
+        _ = rewritten.swapRemove("pipe");
+        try rewritten.put(arena, "from", .{ .string = target });
+        const target_backend = classify_entity(target, rewritten) orelse {
+            return .{ .err = try unknown_table_error(arena, target) };
+        };
+        try inject_paths_for_backend(arena, &rewritten, target_backend, resolved_paths);
+        return .{ .rewritten = rewritten };
+    }
+
+    // Syntax B: query{from="<target_entity>", path="<qid>" | paths="<qid>", ...}
+    const handle_key: ?[]const u8 = blk: {
+        if (raw_obj.get("paths")) |pv| {
+            if (pv == .string and pv.string.len > 0 and
+                (is_known_handle(coordination, pv.string) or
+                    query_session.looks_like_qid(pv.string) or
+                    looks_like_scout_handle(pv.string)))
+            {
+                break :blk "paths";
+            }
+        }
+        if (raw_obj.get("path")) |pv| {
+            if (pv == .string and pv.string.len > 0 and
+                (is_known_handle(coordination, pv.string) or
+                    query_session.looks_like_qid(pv.string) or
+                    looks_like_scout_handle(pv.string)))
+            {
+                break :blk "path";
+            }
+        }
+        break :blk null;
+    };
+    if (handle_key) |hk| {
+        const source_id = raw_obj.get(hk).?.string;
+        const target = if (raw_obj.get("from")) |fv|
+            (if (fv == .string) fv.string else "")
+        else
+            "";
+        const lookup = try lookup_handle_paths(coordination, arena, source_id);
+        const resolved_paths = switch (lookup) {
+            .found => |p| p,
+            .unknown => return .{
+                .err = try arena.print(
+                    "Error: query: unknown source handle '{s}' in \"{s}\".\n" ++
+                        "Next step: run a query first and pass its r.qid into {s}=r.qid.",
+                    .{ source_id, hk, hk },
+                ),
+            },
+        };
+        if (resolved_paths.len == 0) {
+            return .{ .empty_result = try empty_pipeline_result(arena, source_id, target) };
+        }
+        var rewritten = try clone_json_object(arena, raw_obj);
+        _ = rewritten.swapRemove(hk);
+        const target_backend = if (target.len > 0)
+            (classify_entity(target, rewritten) orelse .repo)
+        else
+            .repo;
+        try inject_paths_for_backend(arena, &rewritten, target_backend, resolved_paths);
+        return .{ .rewritten = rewritten };
+    }
+
+    return .none;
+}
+
+fn check_stop_and_deadline(
+    io: std.Io,
+    stop: ?*const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) ?[]const u8 {
+    if (stop) |flag| {
+        if (flag.load(.acquire)) return "query: interrupted";
+    }
+    if (deadline_ms) |limit_ms| {
+        if (std.Io.Timestamp.now(io, .awake).toMilliseconds() > limit_ms) {
+            return "query: deadline exceeded";
+        }
+    }
+    return null;
+}
+
+fn run_virtual_query(
+    coordination: *Coordination,
+    arena: Allocator,
+    initial_backend: QueryBackend,
+    raw_obj: std.json.ObjectMap,
+    stop: ?*const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) Allocator.Error!catalog_module.Result {
+    if (check_stop_and_deadline(coordination.io, stop, deadline_ms)) |stop_err| {
+        return .{ .failed = true, .text = stop_err };
+    }
+
+    var backend = initial_backend;
+    var effective_obj = try clone_json_object(arena, raw_obj);
+    var continuing_qid: []const u8 = "";
+
+    if (raw_obj.get("continue")) |cv| {
+        if (cv != .string or cv.string.len == 0) {
+            return .{
+                .failed = true,
+                .text = "Error: query: \"continue\" must be a qid string.\n" ++
+                    "Next step: pass continue=r.qid from a prior query{} result.",
+            };
+        }
+        const vh = coordination.query_state.virtual_handles.get(cv.string) orelse {
+            return .{
+                .failed = true,
+                .text = try arena.print(
+                    "Error: query: unknown qid '{s}'.\n" ++
+                        "Next step: run a query{{from=\"...\"}} call first and pass its r.qid.",
+                    .{cv.string},
+                ),
+            };
+        };
+        const base_val = std.json.parseFromSliceLeaky(std.json.Value, arena, vh.spec_json, .{
+            .allocate = .alloc_always,
+        }) catch return .{ .failed = true, .text = "query: stored qid spec is invalid" };
+        if (base_val != .object) {
+            return .{ .failed = true, .text = "query: stored qid spec is not an object" };
+        }
+        var merged = try clone_json_object(arena, base_val.object);
+        const step = if (vh.returned_count > 0) vh.returned_count else vh.last_limit;
+        const next_offset: i64 = @as(i64, vh.last_offset) + @as(i64, step);
+        try merged.put(arena, "offset", .{ .integer = next_offset });
+        var oit = raw_obj.iterator();
+        while (oit.next()) |entry| {
+            if (std.meta.stringToEnum(VirtualContinueOverrideKey, entry.key_ptr.*) != null) {
+                try merged.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
+        effective_obj = merged;
+        backend = vh.backend;
+        continuing_qid = vh.qid;
+    } else if (raw_obj.get("from")) |fv| {
+        if (fv == .string and fv.string.len > 0) {
+            if (coordination.query_state.virtual_handles.get(fv.string)) |vh| {
+                const base_val = std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    arena,
+                    vh.spec_json,
+                    .{ .allocate = .alloc_always },
+                ) catch return .{ .failed = true, .text = "query: stored qid spec is invalid" };
+                if (base_val != .object) {
+                    return .{ .failed = true, .text = "query: stored qid spec is not an object" };
+                }
+                effective_obj = try merge_virtual_refinement(arena, base_val.object, raw_obj);
+                backend = vh.backend;
+            }
+        }
+    }
+
+    // Normalize `paths` <-> `files` so callers can use either field on virtual backends.
+    switch (backend) {
+        .file, .graph => {
+            if (effective_obj.get("files") == null) {
+                if (effective_obj.get("paths")) |pv| {
+                    if (pv == .array) try effective_obj.put(arena, "files", pv);
+                }
+            }
+        },
+        .git => {
+            if (effective_obj.get("paths") == null) {
+                if (effective_obj.get("files")) |fv| {
+                    if (fv == .array) try effective_obj.put(arena, "paths", fv);
+                }
+            }
+        },
+        .obs, .sql, .repo => {},
+    }
+
+    const root_path = if (coordination.root.len > 0) coordination.root else ".";
+    const effective_val: std.json.Value = .{ .object = effective_obj };
+
+    const qres: file_query.QueryResult = switch (backend) {
+        .file => blk: {
+            var root_dir = std.Io.Dir.cwd().openDir(coordination.io, root_path, .{
+                .iterate = true,
+            }) catch {
+                return .{
+                    .failed = true,
+                    .text = "Error: query: failed to open workspace root for file query.\n" ++
+                        "Next step: check that the workspace root exists and retry.",
+                };
+            };
+            defer root_dir.close(coordination.io);
+            break :blk try file_query.execute_json(
+                coordination.io,
+                arena,
+                root_dir,
+                effective_val,
+                .{},
+            );
+        },
+        .graph => blk: {
+            var root_dir = std.Io.Dir.cwd().openDir(coordination.io, root_path, .{
+                .iterate = true,
+            }) catch {
+                return .{
+                    .failed = true,
+                    .text = "Error: query: failed to open workspace root for graph query.\n" ++
+                        "Next step: check that the workspace root exists and retry.",
+                };
+            };
+            defer root_dir.close(coordination.io);
+            break :blk try dep_graph.execute_json(
+                coordination.io,
+                arena,
+                root_dir,
+                effective_val,
+                .{},
+            );
+        },
+        .git => try git_query.execute_json(
+            coordination.io,
+            arena,
+            null,
+            root_path,
+            effective_val,
+            .{},
+        ),
+        .obs => blk: {
+            var opened_dir: ?std.Io.Dir = std.Io.Dir.cwd().openDir(coordination.io, root_path, .{
+                .iterate = true,
+            }) catch null;
+            defer if (opened_dir) |*d| d.close(coordination.io);
+            const obs_ctx: obs_query.ObsContext = .{
+                .root_dir = opened_dir,
+                .harness_procs = coordination.shells,
+            };
+            break :blk try obs_query.execute_json(
+                coordination.io,
+                arena,
+                obs_ctx,
+                effective_val,
+                obs_query.DEFAULT_BOUNDS,
+            );
+        },
+        .sql, .repo => unreachable,
+    };
+
+    if (qres.failed) {
+        return .{
+            .failed = true,
+            .text = if (qres.error_text.len > 0) qres.error_text else "query: virtual query failed",
+        };
+    }
+
+    const spec_json = if (continuing_qid.len > 0) blk: {
+        if (coordination.query_state.virtual_handles.get(continuing_qid)) |vh| {
+            break :blk try arena.dupe(u8, vh.spec_json);
+        }
+        break :blk try serialize_json_object(arena, effective_obj);
+    } else try serialize_json_object(arena, effective_obj);
+    const qid = if (continuing_qid.len > 0)
+        continuing_qid
+    else
+        try coordination.query_state.next_qid(arena, spec_json);
+
+    const effective_offset: u32 = if (effective_obj.get("offset")) |ov|
+        (if (ov == .integer and ov.integer >= 0)
+            @intCast(@min(ov.integer, std.math.maxInt(u32)))
+        else
+            0)
+    else
+        0;
+    const effective_limit: u32 = if (effective_obj.get("limit")) |lv|
+        (if (lv == .integer and lv.integer > 0)
+            @intCast(@min(lv.integer, std.math.maxInt(u32)))
+        else
+            64)
+    else
+        64;
+    const returned_count: u32 = @intCast(@min(qres.shown, std.math.maxInt(u32)));
+    const has_more = qres.truncated or (effective_offset + qres.shown < qres.total);
+
+    const details_json = try build_virtual_details_json(
+        arena,
+        qres.text,
+        qres.rows,
+        qres.total,
+        has_more,
+        qid,
+    );
+    const extracted_paths = try extract_paths_from_rows(arena, qres.rows);
+    _ = try coordination.query_state.virtual_handles.save_with_id(
+        qid,
+        backend,
+        spec_json,
+        qres.text,
+        details_json,
+        effective_offset,
+        effective_limit,
+        returned_count,
+        has_more,
+        extracted_paths,
+    );
+
+    return .{
+        .text = qres.text,
+        .details_json = details_json,
+        .failed = false,
+    };
+}
+
 pub fn query_with(
     coordination: *Coordination,
     arena: Allocator,
@@ -2540,14 +3263,40 @@ pub fn query_with(
         .allocate = .alloc_always,
     }) catch return .{
         .failed = true,
-        .text = "query: invalid JSON arguments",
+        .text = "Error: query: invalid JSON arguments.\n" ++
+            "Next step: pass a valid Lua table to query{...}.",
     };
     if (parsed != .object) return .{
         .failed = true,
-        .text = "query: arguments must be a JSON object",
+        .text = "Error: query: arguments must be a JSON object.\n" ++
+            "Next step: call query{from=\"...\"}.",
     };
 
-    const routed = try classify_query(coordination, arena, parsed.object);
+    // Fast path: recall=<qid> for cached virtual backend handles without re-executing.
+    if (parsed.object.get("recall")) |rv| {
+        if (rv == .string and rv.string.len > 0) {
+            if (coordination.query_state.virtual_handles.get(rv.string)) |vh| {
+                if (vh.backend != .repo) {
+                    return .{
+                        .text = try arena.dupe(u8, vh.text),
+                        .details_json = try arena.dupe(u8, vh.details_json),
+                        .failed = false,
+                    };
+                }
+            }
+        }
+    }
+
+    // Resolve cross-source qid pipelines (Syntax A: to/pipe; Syntax B: path/paths).
+    var effective_val = parsed;
+    switch (try resolve_pipeline(coordination, arena, parsed.object)) {
+        .none => {},
+        .rewritten => |obj| effective_val = .{ .object = obj },
+        .empty_result => |empty_res| return empty_res,
+        .err => |err_text| return .{ .failed = true, .text = err_text },
+    }
+
+    const routed = try classify_query(coordination, arena, effective_val.object);
     const backend = switch (routed) {
         .backend => |b| b,
         .err => |err_text| return .{ .failed = true, .text = err_text },
@@ -2560,7 +3309,7 @@ pub fn query_with(
                 coordination.coordinator.query_place(),
                 coordination.io,
                 arena,
-                parsed,
+                effective_val,
                 .{
                     .session = &coordination.query_state,
                     .stop = stop,
@@ -2569,19 +3318,14 @@ pub fn query_with(
             );
         },
         .repo => {
-            if (stop) |flag| {
-                if (flag.load(.acquire)) return .{ .failed = true, .text = "query: interrupted" };
-            }
-            if (deadline_ms) |limit_ms| {
-                if (std.Io.Timestamp.now(coordination.io, .awake).toMilliseconds() > limit_ms) {
-                    return .{ .failed = true, .text = "query: deadline exceeded" };
-                }
+            if (check_stop_and_deadline(coordination.io, stop, deadline_ms)) |stop_err| {
+                return .{ .failed = true, .text = stop_err };
             }
             const scout = coordination.active_scout() orelse return .{
                 .failed = true,
                 .text = "query: repository/AST queries require an active session scout",
             };
-            const res = try repo_query.run_repo_query_value(scout, arena, parsed, true, .{
+            const res = try repo_query.run_repo_query_value(scout, arena, effective_val, true, .{
                 .stop = stop,
                 .deadline_ms = deadline_ms,
             });
@@ -2589,11 +3333,24 @@ pub fn query_with(
                 try inject_text_field(arena, res.details_json, res.text)
             else
                 res.details_json;
+            if (!res.failed and details.len > 0) {
+                try record_repo_handle_paths(coordination, arena, details, res.text);
+            }
             return .{
                 .text = res.text,
                 .details_json = details,
                 .failed = res.failed,
             };
+        },
+        .file, .graph, .git, .obs => {
+            return run_virtual_query(
+                coordination,
+                arena,
+                backend,
+                effective_val.object,
+                stop,
+                deadline_ms,
+            );
         },
     }
 }

@@ -7409,6 +7409,11 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
     try testing.expect(std.mem.find(u8, sig.text, "db?:string") != null);
     try testing.expect(std.mem.find(u8, sig.text, "code_blocks") != null);
     try testing.expect(std.mem.find(u8, sig.text, "continue?:qid") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Structured Files") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Dep & Call Graph") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Git & Arch") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Observability") != null);
+    try testing.expect(std.mem.find(u8, sig.text, "Combos:") != null);
 
     const ctr = try codemode.run(
         testing.allocator,
@@ -7420,4 +7425,19 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
     try testing.expect(std.mem.find(u8, ctr.text, "continue") != null);
     try testing.expect(std.mem.find(u8, ctr.text, "recall") != null);
     try testing.expect(std.mem.find(u8, ctr.text, "queries") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "callee") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "pipe") != null);
+    try testing.expect(std.mem.find(u8, ctr.text, "tail") != null);
+
+    // New virtual-table and pipeline fields pass Lua argument validation.
+    const virt_fields = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(query, {from='git_churn', rev='HEAD', range='HEAD~5..HEAD', " ++
+            "base='main', window=20, symbol='foo', from_line=1, to_line=10, callee='bar', " ++
+            "tail=50, to='imports', pipe='callers', files={'a.zig'}}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, virt_fields.text, "not available") != null);
 }

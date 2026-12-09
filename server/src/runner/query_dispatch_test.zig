@@ -451,3 +451,406 @@ test "query dispatch: deterministic qid handoff via subagent query={{clone=<qid>
     try testing.expect(!prep_with_skip.failed);
     try testing.expect(std.mem.find(u8, prep_with_skip.text, repo_qid) != null);
 }
+
+fn run_git_cmd(arena: Allocator, cwd: []const u8, argv: []const []const u8) !void {
+    const res = try std.process.run(arena, testing.io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+    });
+    switch (res.term) {
+        .exited => |code| if (code != 0) return error.GitCommandFailed,
+        else => return error.GitCommandFailed,
+    }
+}
+
+test "query dispatch: virtual backends file, graph (vs AST), and obs" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Seed extra files for file_query, dep_graph, and obs_query.
+    try write_file(fx.tmp.dir, ".env",
+        \\APP_ENV=staging
+        \\API_SECRET=super_secret_token_999
+    );
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+    try write_file(fx.tmp.dir, "logs/run.log",
+        \\2026-12-09T01:00:00Z INFO server started
+        \\2026-12-09T01:00:01Z ERROR timeout waiting for peer
+        \\2026-12-09T01:00:02Z WARN retrying connection
+    );
+
+    // 1. .file backend: json and env (with secret masking)
+    const json_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\"}",
+    );
+    try testing.expect(!json_res.failed);
+    try testing.expect(std.mem.find(u8, json_res.text, "8080") != null);
+    const json_qid = try extract_qid(arena, json_res.details_json);
+    try testing.expect(json_qid.len > 0);
+
+    const env_res = try fx.coord.query(arena, "{\"from\":\"env\",\"path\":\".env\"}");
+    try testing.expect(!env_res.failed);
+    try testing.expect(std.mem.find(u8, env_res.text, "staging") != null);
+    try testing.expect(std.mem.find(u8, env_res.text, "[REDACTED]") != null);
+    try testing.expect(std.mem.find(u8, env_res.text, "super_secret_token_999") == null);
+
+    // 2. .graph backend: plain imports and callers
+    const imp_res = try fx.coord.query(arena, "{\"from\":\"imports\",\"path\":\"src\"}");
+    try testing.expect(!imp_res.failed);
+    try testing.expect(std.mem.find(u8, imp_res.text, "app.zig") != null);
+
+    const callers_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"callers\",\"path\":\"src\",\"callee\":\"send_packet\"}",
+    );
+    try testing.expect(!callers_res.failed);
+    try testing.expect(std.mem.find(u8, callers_res.text, "src/net.zig") != null);
+
+    // 3. imports with AST-specific `match` routes to .repo instead of .graph
+    const ast_imp_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src\",\"lang\":\"zig\"," ++
+            "\"match\":\"(builtin_call_expression) @imp\"}",
+    );
+    try testing.expect(!ast_imp_res.failed);
+    try testing.expect(std.mem.startsWith(u8, ast_imp_res.text, "summary: imports ("));
+
+    // 4. .obs backend: logs, procs, diagnostics
+    const logs_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"logs\",\"path\":\"logs/run.log\",\"where\":{\"level\":\"error\"}}",
+    );
+    try testing.expect(!logs_res.failed);
+    try testing.expect(std.mem.find(u8, logs_res.text, "timeout waiting for peer") != null);
+    try testing.expect(std.mem.find(u8, logs_res.text, "server started") == null);
+
+    const procs_res = try fx.coord.query(arena, "{\"from\":\"procs\"}");
+    try testing.expect(!procs_res.failed);
+
+    const diag_res = try fx.coord.query(arena, "{\"from\":\"diagnostics\"}");
+    try testing.expect(!diag_res.failed);
+}
+
+test "query dispatch: git backend, virtual qid ops, and cross-source pipelines" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Create a second file and initialize a real git repository in fx.root.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+    try write_file(fx.tmp.dir, "config/extra.json",
+        \\{"feature": {"enabled": true, "retries": 3}}
+    );
+
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{
+        "git",
+        "add",
+        "src/app.zig",
+        "src/net.zig",
+        "config/settings.json",
+        "config/extra.json",
+    });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Initial commit" });
+
+    // Second commit modifying src/net.zig so commits/git_churn have history.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.1");
+        \\}
+    );
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Update peer address" });
+
+    // Unstaged modification for status and diff.
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.2");
+        \\}
+    );
+
+    // 1. .git backend: commits, status, diff, git_churn
+    const commits_res = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
+    try testing.expect(!commits_res.failed);
+    try testing.expect(std.mem.find(u8, commits_res.text, "Update peer address") != null);
+    const commits_qid = try extract_qid(arena, commits_res.details_json);
+    try testing.expect(commits_qid.len > 0);
+
+    // 2. Virtual handle continue=r.qid advances pagination
+    const cont_args = try std.fmt.allocPrint(arena, "{{\"continue\":\"{s}\"}}", .{commits_qid});
+    const cont_res = try fx.coord.query(arena, cont_args);
+    try testing.expect(!cont_res.failed);
+    try testing.expect(std.mem.find(u8, cont_res.text, "Initial commit") != null);
+
+    // 3. Virtual handle recall=r.qid returns cached output without re-executing
+    const rec_args = try std.fmt.allocPrint(arena, "{{\"recall\":\"{s}\"}}", .{commits_qid});
+    const rec_res = try fx.coord.query(arena, rec_args);
+    try testing.expect(!rec_res.failed);
+    try testing.expectEqualStrings(cont_res.text, rec_res.text);
+
+    // 4. Same-source refinement from=r.qid merges new where/limit onto stored spec
+    const ref_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"where\":{{\"subject\":{{\"contains\":\"Initial\"}}}},\"limit\":5}}",
+        .{commits_qid},
+    );
+    const ref_res = try fx.coord.query(arena, ref_args);
+    try testing.expect(!ref_res.failed);
+    try testing.expect(std.mem.find(u8, ref_res.text, "Initial commit") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "Update peer address") == null);
+
+    const status_res = try fx.coord.query(arena, "{\"from\":\"status\"}");
+    try testing.expect(!status_res.failed);
+    try testing.expect(std.mem.find(u8, status_res.text, "src/net.zig") != null);
+
+    const diff_res = try fx.coord.query(arena, "{\"from\":\"diff\"}");
+    try testing.expect(!diff_res.failed);
+    try testing.expect(std.mem.find(u8, diff_res.text, "src/net.zig") != null);
+    const diff_qid = try extract_qid(arena, diff_res.details_json);
+    try testing.expect(diff_qid.len > 0);
+
+    const churn_res = try fx.coord.query(arena, "{\"from\":\"git_churn\",\"window\":10}");
+    try testing.expect(!churn_res.failed);
+    try testing.expect(std.mem.find(u8, churn_res.text, "src/net.zig") != null);
+
+    // 5. Cross-source qid pipeline Syntax A: from=r.qid, to="callers" and pipe="imports"
+    const pipe_to_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"callers\",\"callee\":\"send_packet\"}}",
+        .{diff_qid},
+    );
+    const pipe_to_res = try fx.coord.query(arena, pipe_to_args);
+    try testing.expect(!pipe_to_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_to_res.text, "src/net.zig") != null);
+
+    const pipe_alias_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"pipe\":\"imports\"}}",
+        .{diff_qid},
+    );
+    const pipe_alias_res = try fx.coord.query(arena, pipe_alias_args);
+    try testing.expect(!pipe_alias_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_alias_res.text, "app.zig") != null);
+
+    // 6. Cross-source qid pipeline Syntax B: from="imports", paths=r.qid (and repo handle -> file)
+    const paths_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"imports\",\"paths\":\"{s}\"}}",
+        .{diff_qid},
+    );
+    const paths_pipe_res = try fx.coord.query(arena, paths_pipe_args);
+    try testing.expect(!paths_pipe_res.failed);
+    try testing.expect(std.mem.find(u8, paths_pipe_res.text, "app.zig") != null);
+
+    // Repo handle -> file query via Syntax B (path=repo_qid)
+    const repo_files = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"path\":\"config\",\"where\":{\"path\":{\"contains\":\"settings\"}}}",
+    );
+    try testing.expect(!repo_files.failed);
+    const repo_qid = try extract_qid(arena, repo_files.details_json);
+    const repo_to_json_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"json\",\"paths\":\"{s}\"}}",
+        .{repo_qid},
+    );
+    const repo_to_json = try fx.coord.query(arena, repo_to_json_args);
+    try testing.expect(!repo_to_json.failed);
+    try testing.expect(std.mem.find(u8, repo_to_json.text, "8080") != null);
+    try testing.expect(std.mem.find(u8, repo_to_json.text, "retries") == null);
+
+    // 7. Empty-paths source handle returns clean empty result with helpful note (no full repo scan)
+    const empty_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"imports\"}}",
+        .{commits_qid},
+    );
+    const empty_pipe = try fx.coord.query(arena, empty_pipe_args);
+    try testing.expect(!empty_pipe.failed);
+    try testing.expect(std.mem.find(u8, empty_pipe.text, "0 paths in source handle") != null);
+}
+
+test "query dispatch: error-as-prompt on missing from or unknown handle" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const missing = try fx.coord.query(arena, "{}");
+    try testing.expect(missing.failed);
+    try testing.expect(std.mem.find(u8, missing.text, "Next step:") != null);
+
+    const unknown = try fx.coord.query(arena, "{\"continue\":\"q99-zz\"}");
+    try testing.expect(unknown.failed);
+    try testing.expect(std.mem.find(u8, unknown.text, "Next step:") != null);
+}
+
+test "query dispatch: git_coupled and imports resolved_path cross-source pipelines" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Co-change 1" });
+
+    // Second co-change touching both src/app.zig and src/net.zig so git_coupled pairs them.
+    try write_file(fx.tmp.dir, "src/app.zig",
+        \\pub fn send_packet(addr: []const u8) void {
+        \\    log_event("packet-v2", addr);
+        \\}
+        \\
+        \\fn log_event(tag: []const u8, addr: []const u8) void {
+        \\    _ = tag;
+        \\    _ = addr;
+        \\}
+    );
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.1");
+        \\}
+    );
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Co-change 2" });
+
+    // 1. git_coupled emits file_a / file_b -> piping into symbols must extract both paths.
+    const coupled_res = try fx.coord.query(arena, "{\"from\":\"git_coupled\",\"window\":10}");
+    try testing.expect(!coupled_res.failed);
+    try testing.expect(std.mem.find(u8, coupled_res.text, "src/app.zig") != null);
+    try testing.expect(std.mem.find(u8, coupled_res.text, "src/net.zig") != null);
+    const coupled_qid = try extract_qid(arena, coupled_res.details_json);
+    try testing.expect(coupled_qid.len > 0);
+
+    const coupled_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"symbols\",\"path\":\"src\"}}",
+        .{coupled_qid},
+    );
+    const coupled_pipe = try fx.coord.query(arena, coupled_pipe_args);
+    try testing.expect(!coupled_pipe.failed);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "0 paths in source handle") == null);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "send_packet") != null);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "dispatch") != null);
+
+    // 2. imports on src/net.zig emits resolved_path="src/app.zig" -> piping into strings
+    // must reach "packet-v2" which exists only in src/app.zig, and ignore conflicting path=.
+    const imports_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src/net.zig\"}",
+    );
+    try testing.expect(!imports_res.failed);
+    try testing.expect(std.mem.find(u8, imports_res.text, "src/app.zig") != null);
+    const imports_qid = try extract_qid(arena, imports_res.details_json);
+    try testing.expect(imports_qid.len > 0);
+
+    const imports_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"strings\",\"paths\":\"{s}\",\"path\":\"src/net.zig\"}}",
+        .{imports_qid},
+    );
+    const imports_pipe = try fx.coord.query(arena, imports_pipe_args);
+    try testing.expect(!imports_pipe.failed);
+    try testing.expect(std.mem.find(u8, imports_pipe.text, "packet-v2") != null);
+
+    // 3. Virtual handle continue accepts explicit offset override.
+    const commits_res = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
+    try testing.expect(!commits_res.failed);
+    const commits_qid = try extract_qid(arena, commits_res.details_json);
+    const jump_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"continue\":\"{s}\",\"offset\":0,\"limit\":1}}",
+        .{commits_qid},
+    );
+    const jump_res = try fx.coord.query(arena, jump_args);
+    try testing.expect(!jump_res.failed);
+    try testing.expect(std.mem.find(u8, jump_res.text, "Co-change 2") != null);
+}
+
+test "query dispatch: handle path confinement drops traversal, NUL, and root-only entries" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Save a virtual handle containing unsafe paths alongside one valid path.
+    const qid = try fx.coord.query_state.virtual_handles.save_with_id(
+        "q77-aa",
+        .file,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        1,
+        false,
+        &.{
+            "../secret",
+            "a/../../etc/passwd",
+            "src/app\x00.zig",
+            ".",
+            "./",
+            "/etc/passwd",
+            "src/app.zig",
+        },
+    );
+    const vh = fx.coord.query_state.virtual_handles.get(qid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), vh.paths.len);
+    try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
+
+    // Handle containing only unsafe paths yields 0 stored paths and skips downstream scan.
+    const unsafe_qid = try fx.coord.query_state.virtual_handles.save_with_id(
+        "q78-bb",
+        .file,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        0,
+        false,
+        &.{ "../secret", "a/../../etc/passwd", "a\x00b", ".", "./" },
+    );
+    const pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"symbols\"}}",
+        .{unsafe_qid},
+    );
+    const pipe_res = try fx.coord.query(arena, pipe_args);
+    try testing.expect(!pipe_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_res.text, "0 paths in source handle") != null);
+}

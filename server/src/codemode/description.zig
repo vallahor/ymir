@@ -86,7 +86,11 @@ const HEAD_SEARCH =
     "Repo/AST (files, symbols, calls, strings, comments, imports, refs, headings, " ++
     "code_blocks, links, pairs, ast): query{from=\"calls\", path=\"src\", " ++
     "where={callee=\"send\"}} or from=\"ast\", lang=\"zig\", match=\"(...)\". " ++
-    "Page/refine via continue=r.qid or from=r.qid; contract(\"query\"): full spec.\n\n" ++
+    "Virtual tables: Files (json, jsonl, sections, zon, toml, csv, env), Graph " ++
+    "(imports, callers), Git (commits, diff, hunks, blame, status, branches, " ++
+    "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics). " ++
+    "Page/refine/pipe via continue=r.qid, from=r.qid, recall=r.qid, or " ++
+    "from=r.qid, to=\"...\" / paths=r.qid; contract(\"query\"): full spec.\n\n" ++
     \\Examples:
     \\Edit and check: local p="src/a.c"; claim{paths={p}}; tools.edit{path=p,edits={{oldText="a = 1",newText="a = 2"},{oldText="a = 2",newText="a = 3"}}}; local ok,report=check{paths={p}}; text(report); if not ok then return end; text(tools.bash{command="<test>"})
     \\Small projection: local r=tools.grep({pattern="main",path="src"},{structured=true}); text(pick(r,{"path","line"}))

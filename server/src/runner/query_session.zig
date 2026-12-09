@@ -4,6 +4,7 @@
 //! - Per-database cached schema and foreign-key introspection (`PRAGMA table_list`,
 //!   `PRAGMA table_xinfo`, `PRAGMA foreign_key_list`) filtered by `db_read` anti-secrets rules.
 const std = @import("std");
+const confine = @import("../search/confine.zig");
 const sqlite = @import("../store/sqlite.zig");
 const db_read = @import("db_read.zig");
 pub const obs_query = @import("obs_query.zig");
@@ -11,7 +12,19 @@ pub const obs_query = @import("obs_query.zig");
 const Allocator = std.mem.Allocator;
 
 pub const QID_CAPACITY: usize = 64;
+pub const VIRTUAL_HANDLE_CAPACITY: usize = 64;
+pub const HANDLE_PATHS_MAX: usize = 256;
 pub const SCHEMA_CACHE_CAPACITY: usize = 16;
+
+/// Closed set of unified `query{}` dispatch backends.
+pub const VirtualBackend = enum {
+    sql,
+    repo,
+    file,
+    graph,
+    git,
+    obs,
+};
 
 pub const ColumnInfo = struct {
     name: []const u8,
@@ -317,11 +330,7 @@ pub const QidStore = struct {
         }
         const seq = store.next_seq;
         store.next_seq += 1;
-        const hash = std.hash.Fnv1a_32.hash(spec_json);
-        const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
-        const c0 = alphabet[hash % alphabet.len];
-        const c1 = alphabet[(hash / alphabet.len) % alphabet.len];
-        const qid = try std.fmt.allocPrint(store.allocator, "q{d}-{c}{c}", .{ seq, c0, c1 });
+        const qid = try format_qid(store.allocator, seq, spec_json);
         errdefer store.allocator.free(qid);
         const spec_copy = try store.allocator.dupe(u8, spec_json);
         errdefer store.allocator.free(spec_copy);
@@ -360,6 +369,167 @@ pub const QidStore = struct {
                 return;
             }
         }
+    }
+};
+
+/// Formats a deterministic session handle id (`q<seq>-<2 alnum>`).
+pub fn format_qid(allocator: Allocator, seq: u32, spec_json: []const u8) Allocator.Error![]u8 {
+    const hash = std.hash.Fnv1a_32.hash(spec_json);
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const c0 = alphabet[hash % alphabet.len];
+    const c1 = alphabet[(hash / alphabet.len) % alphabet.len];
+    return std.fmt.allocPrint(allocator, "q{d}-{c}{c}", .{ seq, c0, c1 });
+}
+
+/// Trims `raw` and validates it as a non-empty relative path confined to the project root.
+/// Returns the trimmed path, or `null` for empty, root-only (`.` / `./`), absolute, or escaping
+/// paths (`..`, NUL bytes, drive letters, or disallowed separators).
+pub fn confined_handle_path(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    var buf: [confine.PARTS_MAX][]const u8 = undefined;
+    const parts = confine.parts_of(trimmed, confine.NATIVE, &buf) catch return null;
+    if (parts.len == 0) return null;
+    return trimmed;
+}
+
+pub const VirtualHandle = struct {
+    qid: []u8,
+    backend: VirtualBackend,
+    spec_json: []u8,
+    text: []u8,
+    details_json: []u8,
+    last_offset: u32,
+    last_limit: u32,
+    returned_count: u32,
+    has_more: bool,
+    paths: [][]u8,
+};
+
+pub const VirtualHandleStore = struct {
+    allocator: Allocator,
+    entries: std.ArrayList(VirtualHandle) = .empty,
+
+    pub fn init(allocator: Allocator) VirtualHandleStore {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(store: *VirtualHandleStore) void {
+        for (store.entries.items) |entry| {
+            free_entry(store.allocator, entry);
+        }
+        store.entries.deinit(store.allocator);
+    }
+
+    fn free_entry(allocator: Allocator, entry: VirtualHandle) void {
+        allocator.free(entry.qid);
+        allocator.free(entry.spec_json);
+        allocator.free(entry.text);
+        allocator.free(entry.details_json);
+        for (entry.paths) |p| allocator.free(p);
+        allocator.free(entry.paths);
+    }
+
+    fn dupe_unique_paths(
+        allocator: Allocator,
+        raw_paths: []const []const u8,
+    ) Allocator.Error![][]u8 {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |p| allocator.free(p);
+            out.deinit(allocator);
+        }
+        for (raw_paths) |raw| {
+            if (out.items.len >= HANDLE_PATHS_MAX) break;
+            const trimmed = confined_handle_path(raw) orelse continue;
+            var dup = false;
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing, trimmed)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const owned = try allocator.dupe(u8, trimmed);
+            errdefer allocator.free(owned);
+            try out.append(allocator, owned);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Saves a new virtual handle or updates an existing handle with the same `qid`.
+    pub fn save_with_id(
+        store: *VirtualHandleStore,
+        qid: []const u8,
+        backend: VirtualBackend,
+        spec_json: []const u8,
+        text: []const u8,
+        details_json: []const u8,
+        offset: u32,
+        limit: u32,
+        returned_count: u32,
+        has_more: bool,
+        raw_paths: []const []const u8,
+    ) Allocator.Error![]const u8 {
+        const spec_copy = try store.allocator.dupe(u8, spec_json);
+        errdefer store.allocator.free(spec_copy);
+        const text_copy = try store.allocator.dupe(u8, text);
+        errdefer store.allocator.free(text_copy);
+        const details_copy = try store.allocator.dupe(u8, details_json);
+        errdefer store.allocator.free(details_copy);
+        const paths_copy = try dupe_unique_paths(store.allocator, raw_paths);
+        errdefer {
+            for (paths_copy) |p| store.allocator.free(p);
+            store.allocator.free(paths_copy);
+        }
+
+        for (store.entries.items) |*existing| {
+            if (std.mem.eql(u8, existing.qid, qid)) {
+                store.allocator.free(existing.spec_json);
+                store.allocator.free(existing.text);
+                store.allocator.free(existing.details_json);
+                for (existing.paths) |p| store.allocator.free(p);
+                store.allocator.free(existing.paths);
+                existing.backend = backend;
+                existing.spec_json = spec_copy;
+                existing.text = text_copy;
+                existing.details_json = details_copy;
+                existing.last_offset = offset;
+                existing.last_limit = limit;
+                existing.returned_count = returned_count;
+                existing.has_more = has_more;
+                existing.paths = paths_copy;
+                return existing.qid;
+            }
+        }
+
+        const qid_copy = try store.allocator.dupe(u8, qid);
+        errdefer store.allocator.free(qid_copy);
+
+        if (store.entries.items.len >= VIRTUAL_HANDLE_CAPACITY) {
+            const oldest = store.entries.orderedRemove(0);
+            free_entry(store.allocator, oldest);
+        }
+        try store.entries.append(store.allocator, .{
+            .qid = qid_copy,
+            .backend = backend,
+            .spec_json = spec_copy,
+            .text = text_copy,
+            .details_json = details_copy,
+            .last_offset = offset,
+            .last_limit = limit,
+            .returned_count = returned_count,
+            .has_more = has_more,
+            .paths = paths_copy,
+        });
+        return qid_copy;
+    }
+
+    pub fn get(store: *const VirtualHandleStore, qid: []const u8) ?*const VirtualHandle {
+        for (store.entries.items) |*entry| {
+            if (std.mem.eql(u8, entry.qid, qid)) return entry;
+        }
+        return null;
     }
 };
 
@@ -442,20 +612,101 @@ pub const SchemaCache = struct {
 
 pub const Session = struct {
     qids: QidStore,
+    virtual_handles: VirtualHandleStore,
     schemas: SchemaCache,
 
     pub fn init(allocator: Allocator) Session {
         return .{
             .qids = .init(allocator),
+            .virtual_handles = .init(allocator),
             .schemas = .init(allocator),
         };
     }
 
     pub fn deinit(session: *Session) void {
         session.qids.deinit();
+        session.virtual_handles.deinit();
         session.schemas.deinit();
     }
+
+    /// Allocates a unique session handle id (`q<N>-<xx>`) sharing sequence numbers with `qids`.
+    pub fn next_qid(
+        session: *Session,
+        arena: Allocator,
+        spec_json: []const u8,
+    ) Allocator.Error![]u8 {
+        const seq = session.qids.next_seq;
+        session.qids.next_seq += 1;
+        return format_qid(arena, seq, spec_json);
+    }
 };
+
+test "query_session: VirtualHandleStore confines handle paths" {
+    const testing = std.testing;
+    var store = VirtualHandleStore.init(testing.allocator);
+    defer store.deinit();
+
+    const raw_paths = [_][]const u8{
+        "../secret",
+        "a/../../etc/passwd",
+        "a\x00b",
+        ".",
+        "./",
+        "/etc/passwd",
+        "   ",
+        "src/app.zig",
+        "  src/net.zig\n",
+        "src/app.zig",
+    };
+    const qid = try store.save_with_id(
+        "q1-aa",
+        .git,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        2,
+        false,
+        &raw_paths,
+    );
+    const vh = store.get(qid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), vh.paths.len);
+    try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
+    try testing.expectEqualStrings("src/net.zig", vh.paths[1]);
+}
+
+test "query_session: VirtualHandleStore cap 64 FIFO eviction and paths cap 256" {
+    const testing = std.testing;
+    var store = VirtualHandleStore.init(testing.allocator);
+    defer store.deinit();
+
+    // 1. Insert 65 handles -> oldest ("q0-aa") is evicted FIFO; cap stays 64.
+    var id_buf: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < VIRTUAL_HANDLE_CAPACITY + 1) : (i += 1) {
+        const id = try std.fmt.bufPrint(&id_buf, "q{d}-aa", .{i});
+        _ = try store.save_with_id(id, .file, "{}", "", "{}", 0, 10, 1, false, &.{"src/a.zig"});
+    }
+    try testing.expectEqual(VIRTUAL_HANDLE_CAPACITY, store.entries.items.len);
+    try testing.expect(store.get("q0-aa") == null);
+    try testing.expect(store.get("q1-aa") != null);
+    try testing.expect(store.get("q64-aa") != null);
+
+    // 2. Passing more than HANDLE_PATHS_MAX (256) distinct valid paths caps stored paths at 256.
+    const total_paths = HANDLE_PATHS_MAX + 10;
+    var path_storage: [total_paths][24]u8 = undefined;
+    var path_slices: [total_paths][]const u8 = undefined;
+    var j: usize = 0;
+    while (j < total_paths) : (j += 1) {
+        path_slices[j] = try std.fmt.bufPrint(&path_storage[j], "src/file_{d}.zig", .{j});
+    }
+    _ = try store.save_with_id("q99-bb", .graph, "{}", "", "{}", 0, 10, 1, false, &path_slices);
+    const vh = store.get("q99-bb") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(HANDLE_PATHS_MAX, vh.paths.len);
+    try testing.expectEqualStrings("src/file_0.zig", vh.paths[0]);
+    try testing.expectEqualStrings("src/file_255.zig", vh.paths[HANDLE_PATHS_MAX - 1]);
+}
 
 test {
     _ = @import("obs_query_test.zig");
