@@ -181,3 +181,8 @@ test "ledger harness reference: subagent git state bounds and escapes dirty name
     try testing.expect(argv.len > 2);
     try testing.expectEqualStrings("--no-optional-locks", argv[1]);
 }
+
+test {
+    _ = @import("forge_github.zig");
+    _ = @import("forge_ref.zig");
+}
