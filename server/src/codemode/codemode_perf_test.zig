@@ -1242,7 +1242,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         testing.allocator,
         arena,
         BashCatalog.catalog(),
-        "text(tools.bash{command='zig build check && git diff --cached'})",
+        "text(tools.bash{command='zig build check && make test'})",
         opts,
     );
     try testing.expect(std.mem.find(u8, build_res.text, "hint: avoid") == null);

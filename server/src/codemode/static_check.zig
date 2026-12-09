@@ -30,9 +30,8 @@ const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "diff", .fix = "hunks=true" },
     .{ .helper = .git, .field = "patch", .fix = "hunks=true" },
     .{ .helper = .git, .field = "stat", .fix = "names=true" },
-    .{ .helper = .git, .field = "staged", .fix = "tools.bash{command=\"git diff --cached\"}" },
-    .{ .helper = .git, .field = "cached", .fix = "tools.bash{command=\"git diff --cached\"}" },
-    .{ .helper = .git, .field = "command", .fix = "tools.bash{command=\"git ...\"}" },
+    .{ .helper = .git, .field = "cached", .fix = "staged=true" },
+    .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
     .{ .helper = .tests, .field = "test", .fix = "names" },
     .{ .helper = .tests, .field = "tests", .fix = "names" },
 };
@@ -832,14 +831,14 @@ test "codemode static check: an unknown helper field meant for another field nam
                 "unknown field zz; fields: base, rev,",
         ),
     );
-    const staged = (try check_source(arena, &parser, "git{staged=true}")).?;
-    try testing.expect(
-        std.mem.find(
-            u8,
-            staged,
-            "unknown field staged (did you mean tools.bash{command=\"git diff --cached\"}?)",
-        ) != null,
-    );
+    try testing.expectEqual(null, try check_source(arena, &parser, "git{staged=true}"));
+    const cached = (try check_source(arena, &parser, "git{cached=true}")).?;
+    errdefer std.debug.print("cached: {s}\n", .{cached});
+    try testing.expect(std.mem.find(
+        u8,
+        cached,
+        "unknown field cached (did you mean staged=true?)",
+    ) != null);
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: tests: unknown field test (did you mean names?); fields: " ++
             "packages, names, seconds",

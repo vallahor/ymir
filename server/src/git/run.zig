@@ -9,8 +9,10 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// The time one git may take from its `wait`.
+/// The time one local git may take from its `wait`.
 pub const TIMEOUT_MS = 10_000;
+/// The time a network git operation (fetch, pull, push) may take.
+pub const NETWORK_TIMEOUT_MS = 60_000;
 
 /// The words before the caller's arguments.
 const HEAD_WORDS = 7;
@@ -29,6 +31,17 @@ pub const Result = struct {
     }
 };
 
+/// Result of a single git invocation with separated stdout and stderr.
+pub const Captured = struct {
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    success: bool = false,
+    /// git's exit code; -1: git did not start, did not exit by itself, or timed out.
+    code: i32 = -1,
+    /// Combined stdout+stderr passed the cap.
+    truncated: bool = false,
+};
+
 /// A git that `start` launched; `wait` reads it. Null: git did not start.
 pub const Started = struct {
     child: ?std.process.Child = null,
@@ -41,13 +54,28 @@ pub fn environment(
     gpa: Allocator,
     parent: *const std.process.Environ.Map,
 ) error{OutOfMemory}!std.process.Environ.Map {
+    return environment_op(gpa, parent, true);
+}
+
+/// Environment for direct git operations. When `read_only` is true, sets `GIT_OPTIONAL_LOCKS=0`.
+/// Always strips `GIT_*` and `LC_ALL`, sets `LC_ALL=C`, disables interactive credential prompts
+/// and editors so mutating or network verbs never hang.
+pub fn environment_op(
+    gpa: Allocator,
+    parent: *const std.process.Environ.Map,
+    read_only: bool,
+) error{OutOfMemory}!std.process.Environ.Map {
     var env: std.process.Environ.Map = .init(gpa);
     errdefer env.deinit();
     for (parent.keys(), parent.values()) |name, value| {
         if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
         try env.put(name, value);
     }
-    try env.put("GIT_OPTIONAL_LOCKS", "0");
+    if (read_only) try env.put("GIT_OPTIONAL_LOCKS", "0");
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("GIT_EDITOR", "true");
+    try env.put("GIT_SEQUENCE_EDITOR", "true");
+    try env.put("GIT_MERGE_AUTOEDIT", "no");
     try env.put("LC_ALL", "C");
     return env;
 }
@@ -179,4 +207,81 @@ pub fn run(
 ) error{OutOfMemory}!Result {
     var started = try start(arena, io, env, dir, args);
     return wait(arena, io, &started, cap);
+}
+
+/// Runs git once, capturing stdout and stderr separately up to `cap` combined bytes.
+pub fn run_captured(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+    args: []const []const u8,
+    cap: usize,
+    timeout_ms: i64,
+) error{OutOfMemory}!Captured {
+    var child = std.process.spawn(io, .{
+        .argv = try argv_of(arena, dir, args),
+        .environ_map = env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .stderr = "git: failed to start git process" },
+    };
+    defer child.kill(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
+        timeout_ms,
+    ), .clock = .awake } };
+    var storage: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi: Io.File.MultiReader = undefined;
+    multi.init(arena, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi.deinit();
+    const deadline = timeout.toDeadline(io);
+    var truncated = false;
+    while (multi.fill(1, deadline)) |_| {
+        if (multi.reader(0).buffered().len + multi.reader(1).buffered().len > cap) {
+            truncated = true;
+            break;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Timeout => return .{
+            .stdout = try arena.dupe(u8, multi.reader(0).buffered()),
+            .stderr = "git: command timed out",
+            .code = -1,
+        },
+        error.Canceled, error.ConcurrencyUnavailable => return .{
+            .stdout = try arena.dupe(u8, multi.reader(0).buffered()),
+            .stderr = "git: command interrupted",
+            .code = -1,
+        },
+    }
+    if (truncated) {
+        const out = multi.reader(0).buffered();
+        const err_buf = multi.reader(1).buffered();
+        const out_keep = @min(out.len, cap);
+        const err_keep = @min(err_buf.len, cap - out_keep);
+        return .{
+            .stdout = try arena.dupe(u8, out[0..out_keep]),
+            .stderr = try arena.dupe(u8, err_buf[0..err_keep]),
+            .truncated = true,
+            .code = -1,
+        };
+    }
+    multi.checkAnyError() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .stderr = "git: pipe read error" },
+    };
+    const term = child.wait(io) catch return .{ .stderr = "git: wait failed" };
+    const code: i32 = switch (term) {
+        .exited => |exit| exit,
+        else => -1,
+    };
+    return .{
+        .stdout = try multi.toOwnedSlice(0),
+        .stderr = try multi.toOwnedSlice(1),
+        .success = term.success(),
+        .code = code,
+    };
 }

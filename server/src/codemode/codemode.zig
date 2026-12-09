@@ -2144,6 +2144,52 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return gate_check(ev, "git_state", args_json);
 }
 
+/// git.<verb>{}: one gate check of tool git_op with the call's fields; the refusal text, or
+/// null when the call may go on.
+pub fn git_op_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
+    return gate_check(ev, "git_op", args_json);
+}
+
+/// Enforces effect ordering before a mutating git.<verb> executes: drains pending parallel read
+/// handles, refuses after an earlier read error, checks stop/calls_max, and marks state_changed.
+/// Returns the index into `runner.calls` for `finish_git_effect`.
+pub fn before_git_effect(ev: *Eval, action_name: []const u8) LuaFailure!u32 {
+    const runner = runner_of(ev);
+    try drain_handles(runner, runner.handles.len);
+    try refuse_after_read_error(ev, runner);
+    try check_call_stop(ev, runner);
+    if (runner.observed >= runner.options.calls_max) {
+        runner.limit_err = try runner.arena.print(
+            "tool call limit ({d})",
+            .{runner.options.calls_max},
+        );
+        runner.stop = .run_limit;
+        runner.stop_at = try stop_position(runner, action_name, "{}");
+    }
+    try eval.check_stop(ev, 0);
+    runner.observed += 1;
+    runner.effect_ran = true;
+    runner.state_changed = true;
+    const idx: u32 = @intCast(runner.calls.items.len);
+    try runner.calls.append(runner.arena, .{
+        .name = try runner.arena.dupe(u8, action_name),
+        .what = "",
+        .failed = false,
+        .read = false,
+        .stmt = ev.stmt_index,
+        .run = 0,
+    });
+    return idx;
+}
+
+/// Records the final success/failure status of a mutating git.<verb> call.
+pub fn finish_git_effect(ev: *Eval, call_idx: u32, failed: bool) void {
+    const runner = runner_of(ev);
+    if (call_idx < runner.calls.items.len) {
+        runner.calls.items[call_idx].failed = failed;
+    }
+}
+
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
 /// coordination verbs as tools.coord{verb, fields}; decision as the plan tool call it makes
 /// (tools.plan{action, fields}); the other helpers that act as the tool of their name. The
@@ -2204,6 +2250,11 @@ pub const GitPlace = union(enum) { git: git_report.DirectGit, refused: []const u
 /// Direct git launches in the session's folder, or in `dir` (absolute, or under the session's
 /// folder), with the run's environment cleaned for git.
 pub fn git_direct(ev: *Eval, dir: []const u8) LuaFailure!GitPlace {
+    return git_direct_op(ev, dir, true);
+}
+
+/// Direct git launches for read-only or mutating typed git verbs.
+pub fn git_direct_op(ev: *Eval, dir: []const u8, read_only: bool) LuaFailure!GitPlace {
     const runner = runner_of(ev);
     const io = runner.options.io orelse return .{ .refused = "git: not available in this run" };
     const parent = if (runner.options.env) |*env| env else {
@@ -2220,7 +2271,7 @@ pub fn git_direct(ev: *Eval, dir: []const u8) LuaFailure!GitPlace {
     else
         try std.mem.concat(ev.arena, u8, &.{ cwd, "/", dir });
     const env = try ev.arena.create(std.process.Environ.Map);
-    env.* = try git_run.environment(ev.arena, parent);
+    env.* = try git_run.environment_op(ev.arena, parent, read_only);
     return .{ .git = .{ .io = io, .env = env, .dir = folder } };
 }
 
@@ -2837,14 +2888,44 @@ fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
     }
 }
 
-fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
-    const global = value.raw_get_str(&ev.o, ev.globals, name);
-    if (global.kind != .function) return;
+fn wrap_entry(ev: *Eval, name: []const u8, target: Value) LuaFailure!Value {
     const f = try lib.builtin(ev, name, lua_entry);
     const vals = try ev.arena.alloc(Value, 2);
     vals[0] = try value.str_copy(&ev.o, ev.arena, name);
-    vals[1] = global;
+    vals[1] = target;
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    return f;
+}
+
+fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
+    const global = value.raw_get_str(&ev.o, ev.globals, name);
+    if (global.kind == .table and std.mem.eql(u8, name, "git")) {
+        // Wrap the callable git table's underlying __call target AND every git.<verb> method.
+        const mt = ev.o.tables.items(.mt)[@backingInt(global.u.t)];
+        if (mt != .none) {
+            const call_fn = value.raw_get_str(&ev.o, mt, "__call");
+            if (call_fn.kind == .function) {
+                const idx = ev.o.native_index(@backingInt(call_fn.u.func));
+                const call_vals = ev.o.natives.items(.vals)[idx];
+                if (call_vals.len > 0 and call_vals[0].kind == .function) {
+                    call_vals[0] = try wrap_entry(ev, name, call_vals[0]);
+                }
+            }
+        }
+        var key = NIL;
+        while (value.table_next(&ev.o, global.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            if (next.k.kind != .string or next.v.kind != .function) continue;
+            const verb_name = value.as_str(&ev.o, next.k);
+            const full = try ev.arena.print("git.{s}", .{verb_name});
+            const wrapped = try wrap_entry(ev, full, next.v);
+            try value.raw_set(&ev.o, ev.arena, global.u.t, next.k, wrapped);
+        }
+        return;
+    }
+    if (global.kind != .function) return;
+    const f = try wrap_entry(ev, name, global);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
     const listed = value.raw_get_str(&ev.o, table, name);
     if (listed.kind != .function or listed.u.func != global.u.func) return;

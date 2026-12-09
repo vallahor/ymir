@@ -219,23 +219,39 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "order), run as one background job: it waits up to wait s; while the job runs, " ++
         "state=\"running\", ok=nil, the steps so far (the running one has running=true) and " ++
         "text naming gate{job=ID} to wait again. None configured raises with the format." },
-    .{ "git", "git{base?:ref, rev?:ref, range?:\"A..B\", dir?:string, paths?:string[], " ++
-        "names?:string[], hunks?:boolean, log?:integer (5), files?:boolean, context?:integer " ++
-        "(3), audit?:boolean} -> text: branch, status, log, diff stat, diff --check, hunks; " ++
-        "audit=true: only \"path:line kind\" lines (whitespace-only, comment-only, " ++
-        "outside-claim), \"\" when fine. No base/rev: uncommitted vs HEAD; base: worktree vs " ++
-        "the fork point; rev: one commit; range: log and diff of A..B (A...B: from the fork " ++
-        "point). names: only the hunks that hold one. symbols=true: per file the changed " ++
-        "definitions \"+|-|~ kind name first-last\" (tree-sitter; no grammar: hunk heads), not " ++
-        "the patch. Read-only and bounded. No stat/diff/patch/staged fields: git{} includes " ++
-        "a diff stat; hunks=true adds a patch; paths={\"src/a.c\"} scopes it. For index-only " ++
-        "changes use tools.bash{command=\"git diff --cached --stat\"} (or --patch). " ++
-        "show=\"REV:PATH\" (from?:integer): a file at a commit, 400 numbered lines " ++
-        "(symbols=true: its outline). dir: another repo or worktree. blame={path, from?, " ++
-        "to?} or {path, symbol}: git blame of at most 400 lines, one line per run of one " ++
-        "commit (\"uncommitted\" when not in HEAD). history={path, symbol, n?}: " ++
-        "trace a definition at HEAD (5 commits by default, at most 50). " ++
-        "The tree supplies the definition range for history and blame when available." },
+    .{ "git", "git{base?:ref, rev?:ref, range?:\"A..B\", staged?:boolean, dir?:string, " ++
+        "paths?:string[], names?:string[], hunks?:boolean, log?:integer (5), files?:boolean, " ++
+        "context?:integer (3), audit?:boolean} -> text: branch, status, log, diff stat, " ++
+        "diff --check, hunks (staged=true: index-only git diff --cached; hunks=true: patches; " ++
+        "paths={\"src/a.c\"} scopes it). show=\"REV:PATH\" (from?:integer, symbols?:boolean); " ++
+        "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}.\n" ++
+        "Typed native verbs (all return {ok, exit, action, sha?, branch?, changed?, conflicts?, " ++
+        "items?, stdout, stderr, text}; policy-gated, no shell):\n" ++
+        "  Read: git.status{}, git.diff{staged?, hunks?, base?, rev?, range?, paths?}, " ++
+        "git.log{limit?, files?, paths?}, git.show{spec?|rev?, path?, from?}, " ++
+        "git.blame{path, from?, to?}, " ++
+        "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?}, " ++
+        "git.branches{all?, remotes?}, git.tags{pattern?, limit?}, git.stashes{limit?}.\n" ++
+        "  Write: git.add{paths?|all?|update?}, " ++
+        "git.commit{message, all?, amend?, allow_empty?, paths?}, " ++
+        "git.cherry_pick{rev?|revs?, mode?=\"pick\"|\"abort\"|\"continue\"|\"skip\", " ++
+        "no_commit?}, git.merge{ref?, mode?=\"default\"|\"ff_only\"|\"no_ff\"|\"squash\"|" ++
+        "\"abort\"|\"continue\", message?}, " ++
+        "git.rebase{onto?, mode?=\"start\"|\"abort\"|\"continue\"|\"skip\", autostash?}, " ++
+        "git.switch{branch, create?, start_point?, detach?, force?}, " ++
+        "git.branch{action?=\"list\"|\"create\"|\"delete\"|\"rename\", " ++
+        "name?, new_name?, force?}, " ++
+        "git.tag{action?=\"list\"|\"create\"|\"delete\", name?, target?, message?, force?}, " ++
+        "git.stash{action?=\"list\"|\"push\"|\"pop\"|\"apply\"|\"drop\"|\"show\", " ++
+        "message?, index?, paths?}, " ++
+        "git.restore{paths, staged?, worktree?, source?}, " ++
+        "git.reset{mode?=\"mixed\"|\"soft\"|\"hard\"|\"merge\"|\"keep\", ref?, paths?}, " ++
+        "git.fetch{remote?, refspec?, prune?, tags?, all?}, " ++
+        "git.pull{remote?, branch?, rebase?, ff_only?}, " ++
+        "git.push{remote?, refspec?, mode?=\"normal\"|\"force_with_lease\"|\"tags\"|" ++
+        "\"delete\", set_upstream?}, " ++
+        "git.rm{paths, cached?, recursive?, force?}, git.mv{source, destination, force?}. " ++
+        "Use signature(\"git.<verb>\") for full verb fields." },
     .{ "search", "search{query:string (q=, text=), in?:\"lessons\"|\"plans\"|\"reports\" or a list (all), " ++
         "limit?:integer (8; k=, n=)} -> {items={{source, path, line, title, snippet, " ++
         "score}}, fts, text}: BM25 ranked, title hits first; text is one line per hit plus " ++
@@ -363,7 +379,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "queries?:{...}|[{...}], match?:string, inside?:string, not_inside?:string, " ++
         "contains?:string, literal?:string, captures?:string[], count?:true, " ++
         "of?:session|run, project?:string, partial?:bool, rev?:string, range?:string, " ++
-        "base?:string, window?:integer, symbol?:string, from_line?:integer, " ++
+        "base?:string, staged?:boolean, window?:integer, symbol?:string, from_line?:integer, " ++
         "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table} -> " ++
         "{rows, count, more, qid, text}: unified declarative query across Repo/AST, " ++
         "structured files, dep/call graph, Git, observability, Ymir data, and SQLite DBs.\n" ++
@@ -593,14 +609,22 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "git", Arguments{ .variants = &.{
         .{ .fields = &.{ "history", "dir" }, .required = &.{"history"} },
         .{
-            .fields = &.{ "base", "rev", "range", "show", "from", "dir", "paths", "names", "hunks", "log", "files", "context", "blame", "audit", "symbols" },
+            .fields = &.{
+                "base",    "rev",   "range", "staged",  "show", "from",
+                "dir",     "paths", "names", "hunks",   "log",  "files",
+                "context", "blame", "audit", "symbols",
+            },
             .required = &.{},
         },
     } } },
     .{ "git_data", Arguments{ .variants = &.{
         .{ .fields = &.{ "history", "dir" }, .required = &.{"history"} },
         .{
-            .fields = &.{ "base", "rev", "range", "show", "from", "dir", "paths", "names", "hunks", "log", "files", "context", "blame", "audit", "symbols" },
+            .fields = &.{
+                "base",    "rev",   "range", "staged",  "show", "from",
+                "dir",     "paths", "names", "hunks",   "log",  "files",
+                "context", "blame", "audit", "symbols",
+            },
             .required = &.{},
         },
     } } },
@@ -651,16 +675,16 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "query", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "from",       "db",       "path",      "paths",    "files",
-                "glob",       "lang",     "where",     "select",   "group",
-                "agg",        "having",   "order",     "limit",    "offset",
-                "count",      "format",   "by",        "value",    "slice",
-                "full",       "with",     "continue",  "cursor",   "recall",
-                "queries",    "id",       "match",     "pattern",  "inside",
-                "not_inside", "contains", "literal",   "captures", "of",
-                "project",    "partial",  "rev",       "range",    "base",
-                "window",     "symbol",   "from_line", "to_line",  "callee",
-                "tail",       "to",       "pipe",
+                "from",       "db",       "path",     "paths",     "files",
+                "glob",       "lang",     "where",    "select",    "group",
+                "agg",        "having",   "order",    "limit",     "offset",
+                "count",      "format",   "by",       "value",     "slice",
+                "full",       "with",     "continue", "cursor",    "recall",
+                "queries",    "id",       "match",    "pattern",   "inside",
+                "not_inside", "contains", "literal",  "captures",  "of",
+                "project",    "partial",  "rev",      "range",     "base",
+                "staged",     "window",   "symbol",   "from_line", "to_line",
+                "callee",     "tail",     "to",       "pipe",
             },
             .required = &.{"from"},
         },

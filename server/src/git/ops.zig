@@ -1,0 +1,2648 @@
+//! Typed native Git operations for codemode (`git.<verb>{...}`).
+//!
+//! Single source of truth for:
+//! - closed enum sets (`Verb`, `ResetMode`, `MergeMode`, `CherryPickMode`, `RebaseMode`,
+//!   `StashAction`, `BranchAction`, `TagAction`, `PushMode`),
+//! - flag-injection and `.git/` path validation,
+//! - policy classification (matching `policy/bash.zig` actions and hard locks 1-to-1),
+//! - direct shell-free git execution via `git/run.zig` with structured results.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const git_run = @import("run.zig");
+
+/// Output byte cap for a single typed git operation (1 MiB).
+pub const OUTPUT_BYTES_MAX: usize = 1 << 20;
+const LIST_LIMIT_DEFAULT: usize = 50;
+const LIST_LIMIT_MAX: usize = 500;
+const SHOW_LINES_MAX: usize = 400;
+const BLAME_LINES_MAX: usize = 400;
+
+/// Closed set of native typed `git.<verb>` operations.
+/// Never includes `worktree` (managed worktrees belong exclusively to `subagent.*`) or `clean`.
+pub const Verb = enum {
+    // Read-only structured verbs
+    status,
+    diff,
+    log,
+    show,
+    blame,
+    rev_parse,
+    branches,
+    tags,
+    stashes,
+    // Mutating / hybrid verbs
+    add,
+    commit,
+    cherry_pick,
+    merge,
+    rebase,
+    @"switch",
+    branch,
+    tag,
+    stash,
+    restore,
+    reset,
+    fetch,
+    pull,
+    push,
+    rm,
+    mv,
+
+    pub fn name(v: Verb) []const u8 {
+        return @tagName(v);
+    }
+
+    /// True if this verb can mutate repository state or contact a remote.
+    /// Hybrid verbs (`branch`, `tag`, `stash`) return true here so static/prerun analysis fails
+    /// closed; runtime checks inspect their `action` field.
+    pub fn might_mutate(v: Verb) bool {
+        return switch (v) {
+            .status,
+            .diff,
+            .log,
+            .show,
+            .blame,
+            .rev_parse,
+            .branches,
+            .tags,
+            .stashes,
+            => false,
+            .add,
+            .commit,
+            .cherry_pick,
+            .merge,
+            .rebase,
+            .@"switch",
+            .branch,
+            .tag,
+            .stash,
+            .restore,
+            .reset,
+            .fetch,
+            .pull,
+            .push,
+            .rm,
+            .mv,
+            => true,
+        };
+    }
+
+    /// True if this verb talks to a remote network endpoint (uses `NETWORK_TIMEOUT_MS`).
+    pub fn is_network(v: Verb) bool {
+        return switch (v) {
+            .fetch, .pull, .push => true,
+            else => false,
+        };
+    }
+
+    pub fn allowed_fields(v: Verb) []const []const u8 {
+        return switch (v) {
+            .status => &.{ "dir", "paths" },
+            .diff => &.{
+                "dir",
+                "base",
+                "rev",
+                "range",
+                "staged",
+                "paths",
+                "names",
+                "hunks",
+                "context",
+            },
+            .log => &.{ "dir", "base", "rev", "range", "paths", "limit", "files" },
+            .show => &.{ "dir", "spec", "rev", "path", "from" },
+            .blame => &.{ "dir", "path", "from", "to", "rev" },
+            .rev_parse => &.{ "dir", "ref", "short", "verify", "abbrev_ref", "top_level" },
+            .branches => &.{ "dir", "all", "remotes", "limit" },
+            .tags => &.{ "dir", "pattern", "limit" },
+            .stashes => &.{ "dir", "limit" },
+            .add => &.{ "dir", "paths", "all", "update", "intent_to_add" },
+            .commit => &.{ "dir", "message", "all", "amend", "allow_empty", "paths" },
+            .cherry_pick => &.{ "dir", "rev", "revs", "mode", "no_commit" },
+            .merge => &.{ "dir", "ref", "mode", "message" },
+            .rebase => &.{ "dir", "onto", "mode", "autostash" },
+            .@"switch" => &.{ "dir", "branch", "create", "detach", "force", "start_point" },
+            .branch => &.{
+                "dir",
+                "action",
+                "name",
+                "new_name",
+                "start_point",
+                "force",
+                "all",
+                "remotes",
+                "limit",
+            },
+            .tag => &.{ "dir", "action", "name", "target", "message", "pattern", "limit", "force" },
+            .stash => &.{
+                "dir",
+                "action",
+                "message",
+                "index",
+                "paths",
+                "include_untracked",
+                "limit",
+            },
+            .restore => &.{ "dir", "paths", "staged", "worktree", "source" },
+            .reset => &.{ "dir", "mode", "ref", "paths" },
+            .fetch => &.{ "dir", "remote", "refspec", "prune", "tags", "all" },
+            .pull => &.{ "dir", "remote", "branch", "rebase", "ff_only" },
+            .push => &.{ "dir", "remote", "refspec", "mode", "set_upstream" },
+            .rm => &.{ "dir", "paths", "cached", "recursive", "force" },
+            .mv => &.{ "dir", "source", "destination", "force" },
+        };
+    }
+
+    pub fn signature_line(v: Verb) []const u8 {
+        return switch (v) {
+            .status => "git.status{dir?, paths?} -> {ok, exit, action," ++
+                " branch, head, upstream, ahead, behind, clean," ++
+                " items={{code, path}}, stdout, stderr, text}",
+            .diff => "git.diff{dir?, base?, rev?, range?, staged?, paths?," ++
+                " names?, hunks?, context?} -> {ok, exit, action," ++
+                " files, add, del, items, hunks?, stdout, stderr," ++
+                " text}",
+            .log => "git.log{dir?, base?, rev?, range?, paths?, limit?," ++
+                " files?} -> {ok, exit, action, commits={{hash," ++
+                " subject, files?}}, more, stdout, stderr, text}",
+            .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?," ++
+                " from?} -> {ok, exit, action, rev?, path?, stdout," ++
+                " stderr, text}",
+            .blame => "git.blame{dir?, path, from?, to?, rev?} -> {ok," ++
+                " exit, action, path, items={{line, last, commit," ++
+                " author, date, text}}, stdout, stderr, text}",
+            .rev_parse => "git.rev_parse{dir?, ref?=\"HEAD\", short?, verify?," ++
+                " abbrev_ref?, top_level?} -> {ok, exit, action," ++
+                " sha, ref, stdout, stderr, text}",
+            .branches => "git.branches{dir?, all?, remotes?, limit?} -> " ++
+                "{ok, exit, action, current, items={{name, sha," ++
+                " current, upstream, remote}}, stdout, stderr, " ++
+                "text}",
+            .tags => "git.tags{dir?, pattern?, limit?} -> {ok, exit," ++
+                " action, items={{name, sha, subject}}, stdout," ++
+                " stderr, text}",
+            .stashes => "git.stashes{dir?, limit?} -> {ok, exit, action," ++
+                " items={{ref, index, subject}}, stdout, stderr," ++
+                " text}",
+            .add => "git.add{dir?, paths?, all?, update?, intent_to_add?} " ++
+                "-> {ok, exit, action, changed, stdout, stderr," ++
+                " text}",
+            .commit => "git.commit{dir?, message, all?, amend?, allow_empty?," ++
+                " paths?} -> {ok, exit, action, sha, branch, changed," ++
+                " stdout, stderr, text}",
+            .cherry_pick => "git.cherry_pick{dir?, rev?|revs?, mode?=\"pick\"|" ++
+                "\"abort\"|\"continue\"|\"skip\", no_commit?} -> " ++
+                "{ok, exit, action, sha?, branch?, conflicts?, " ++
+                "stdout, stderr, text}",
+            .merge => "git.merge{dir?, ref?, mode?=\"default\"|\"ff_only\"|" ++
+                "\"no_ff\"|\"squash\"|\"abort\"|\"continue\", message?} " ++
+                "-> {ok, exit, action, sha?, branch?, conflicts?," ++
+                " stdout, stderr, text}",
+            .rebase => "git.rebase{dir?, onto?, mode?=\"start\"|\"abort\"|" ++
+                "\"continue\"|\"skip\", autostash?} -> {ok, exit," ++
+                " action, sha?, branch?, conflicts?, stdout, stderr," ++
+                " text}",
+            .@"switch" => "git.switch{dir?, branch?, create?, start_point?," ++
+                " detach?, force?} -> {ok, exit, action, branch?," ++
+                " sha?, stdout, stderr, text}",
+            .branch => "git.branch{dir?, action?=\"list\"|\"create\"|\"delete\"|" ++
+                "\"rename\", name?, new_name?, start_point?, force?," ++
+                " all?, remotes?, limit?} -> {ok, exit, action," ++
+                " branch?, items?, stdout, stderr, text}",
+            .tag => "git.tag{dir?, action?=\"list\"|\"create\"|\"delete\"," ++
+                " name?, target?, message?, pattern?, limit?, force?} " ++
+                "-> {ok, exit, action, items?, stdout, stderr, " ++
+                "text}",
+            .stash => "git.stash{dir?, action?=\"list\"|\"push\"|\"pop\"|" ++
+                "\"apply\"|\"drop\"|\"show\", message?, index?," ++
+                " paths?, include_untracked?, limit?} -> {ok, exit," ++
+                " action, items?, conflicts?, stdout, stderr, text}",
+            .restore => "git.restore{dir?, paths, staged?, worktree?, source?} " ++
+                "-> {ok, exit, action, changed, stdout, stderr," ++
+                " text}",
+            .reset => "git.reset{dir?, mode?=\"mixed\"|\"soft\"|\"hard\"|" ++
+                "\"merge\"|\"keep\", ref?, paths?} -> {ok, exit," ++
+                " action, sha?, branch?, changed?, stdout, stderr," ++
+                " text}",
+            .fetch => "git.fetch{dir?, remote?, refspec?, prune?, tags?," ++
+                " all?} -> {ok, exit, action, stdout, stderr, text}",
+            .pull => "git.pull{dir?, remote?, branch?, rebase?, ff_only?} " ++
+                "-> {ok, exit, action, sha?, branch?, conflicts?," ++
+                " stdout, stderr, text}",
+            .push => "git.push{dir?, remote?, refspec?, mode?=\"normal\"|" ++
+                "\"force_with_lease\"|\"tags\"|\"delete\", set_upstream?} " ++
+                "-> {ok, exit, action, stdout, stderr, text}",
+            .rm => "git.rm{dir?, paths, cached?, recursive?, force?} " ++
+                "-> {ok, exit, action, changed, stdout, stderr," ++
+                " text}",
+            .mv => "git.mv{dir?, source, destination, force?} -> {ok," ++
+                " exit, action, changed, stdout, stderr, text}",
+        };
+    }
+
+    pub fn example_call(v: Verb) []const u8 {
+        return switch (v) {
+            .status => "text(git.status{})",
+            .diff => "text(git.diff{staged=true, hunks=true})",
+            .log => "text(git.log{limit=10})",
+            .show => "text(git.show{spec=\"HEAD:src/main.zig\"})",
+            .blame => "text(git.blame{path=\"src/main.zig\", from=1, to=40})",
+            .rev_parse => "text(git.rev_parse{ref=\"HEAD\", short=true})",
+            .branches => "text(git.branches{})",
+            .tags => "text(git.tags{limit=20})",
+            .stashes => "text(git.stashes{})",
+            .add => "text(git.add{paths={\"src/main.zig\"}})",
+            .commit => "text(git.commit{message=\"Fix parser edge case\"})",
+            .cherry_pick => "text(git.cherry_pick{rev=\"abc1234\"})",
+            .merge => "text(git.merge{ref=\"main\", mode=\"ff_only\"})",
+            .rebase => "text(git.rebase{onto=\"main\"})",
+            .@"switch" => "text(git.switch{branch=\"feature\", create=true})",
+            .branch => "text(git.branch{action=\"create\", name=\"feature\"})",
+            .tag => "text(git.tag{action=\"create\", name=\"v1.0.0\"})",
+            .stash => "text(git.stash{action=\"push\", message=\"wip\"})",
+            .restore => "text(git.restore{paths={\"src/main.zig\"}})",
+            .reset => "text(git.reset{mode=\"mixed\", ref=\"HEAD~1\"})",
+            .fetch => "text(git.fetch{remote=\"origin\", prune=true})",
+            .pull => "text(git.pull{remote=\"origin\", ff_only=true})",
+            .push => "text(git.push{remote=\"origin\"})",
+            .rm => "text(git.rm{paths={\"old.txt\"}})",
+            .mv => "text(git.mv{source=\"old.txt\", destination=\"new.txt\"})",
+        };
+    }
+};
+
+pub const ResetMode = enum { soft, mixed, hard, merge, keep };
+pub const MergeMode = enum { default, ff_only, no_ff, squash, abort, @"continue" };
+pub const CherryPickMode = enum { pick, abort, @"continue", skip };
+pub const RebaseMode = enum { start, abort, @"continue", skip };
+pub const StashAction = enum { list, push, pop, apply, drop, show };
+pub const BranchAction = enum { list, create, delete, rename };
+pub const TagAction = enum { list, create, delete };
+pub const PushMode = enum { normal, force_with_lease, tags, delete };
+
+/// Fields extracted from a `git_op` policy payload for PolicyGate classification.
+pub const PolicyFields = struct {
+    verb: Verb,
+    mode: []const u8 = "",
+    action: []const u8 = "",
+    name: []const u8 = "",
+    paths: []const []const u8 = &.{},
+    source: []const u8 = "",
+    destination: []const u8 = "",
+    staged: bool = false,
+    worktree: bool = false,
+    refspec: []const u8 = "",
+};
+
+/// Policy actions and optional hard lock for one `git_op` call.
+/// Matches `policy/bash.zig`'s `git_action` and `git_lock` semantics 1-to-1.
+pub const PolicySpec = struct {
+    /// Action with `.kind = .exec` (e.g. `"git commit"`, `"git push --force-with-lease"`).
+    exec_target: []const u8,
+    /// Action with `.kind = .git` (e.g. `"push.force"`, `"reset.hard"`, `"branch.delete"`).
+    /// Null for pure read-only operations.
+    git_target: ?[]const u8 = null,
+    /// Hard-lock reason matching `policy/bash.zig` / `policy/check.zig`, or null.
+    hard_lock: ?[]const u8 = null,
+    /// True if this specific invocation mutates repository or remote state.
+    mutating: bool = false,
+};
+
+/// True if `path` touches `.git` directly (e.g. `.git`, `.git/config`, `foo/.git/HEAD`).
+pub fn is_dot_git_path(path: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |seg| {
+        if (std.ascii.eqlIgnoreCase(seg, ".git")) return true;
+    }
+    return false;
+}
+
+fn any_dot_git_path(fields: PolicyFields) bool {
+    for (fields.paths) |p| if (is_dot_git_path(p)) return true;
+    if (fields.source.len > 0 and is_dot_git_path(fields.source)) return true;
+    if (fields.destination.len > 0 and is_dot_git_path(fields.destination)) return true;
+    return false;
+}
+
+fn restores_whole_worktree(paths: []const []const u8) bool {
+    for (paths) |p| {
+        const cleaned = std.mem.trim(u8, p, " \t");
+        if (std.mem.eql(u8, cleaned, ".") or std.mem.eql(u8, cleaned, "./")) return true;
+    }
+    return false;
+}
+
+/// Classifies a `git_op` call into the exact PolicyGate actions and hard locks equivalent to
+/// running the corresponding `git` CLI command in bash.
+pub fn classify_policy(fields: PolicyFields) PolicySpec {
+    switch (fields.verb) {
+        .status => return .{ .exec_target = "git status" },
+        .diff => return .{ .exec_target = "git diff" },
+        .log => return .{ .exec_target = "git log" },
+        .show => return .{ .exec_target = "git show" },
+        .blame => return .{ .exec_target = "git blame" },
+        .rev_parse => return .{ .exec_target = "git rev-parse" },
+        .branches => return .{ .exec_target = "git for-each-ref" },
+        .tags => return .{ .exec_target = "git tag.list" },
+        .stashes => return .{ .exec_target = "git stash.list" },
+
+        .branch => {
+            const act: ?BranchAction = if (fields.action.len == 0)
+                (if (fields.name.len > 0) .create else .list)
+            else
+                std.meta.stringToEnum(BranchAction, fields.action);
+            return switch (act orelse .create) {
+                .list => .{ .exec_target = "git for-each-ref" },
+                .delete => .{
+                    .exec_target = "git branch -d",
+                    .git_target = "branch.delete",
+                    .mutating = true,
+                },
+                .create, .rename => .{
+                    .exec_target = "git branch",
+                    .git_target = "branch",
+                    .mutating = true,
+                },
+            };
+        },
+        .tag => {
+            const act: ?TagAction = if (fields.action.len == 0)
+                (if (fields.name.len > 0) .create else .list)
+            else
+                std.meta.stringToEnum(TagAction, fields.action);
+            return switch (act orelse .create) {
+                .list => .{ .exec_target = "git tag.list" },
+                .create, .delete => .{
+                    .exec_target = "git tag",
+                    .git_target = "tag",
+                    .mutating = true,
+                },
+            };
+        },
+        .stash => {
+            const act: ?StashAction = if (fields.action.len == 0)
+                .list
+            else
+                std.meta.stringToEnum(StashAction, fields.action);
+            return switch (act orelse .push) {
+                .list => .{ .exec_target = "git stash.list" },
+                .show => .{ .exec_target = "git stash.show" },
+                .drop => .{
+                    .exec_target = "git stash drop",
+                    .git_target = "stash.drop",
+                    .mutating = true,
+                },
+                .push => .{
+                    .exec_target = "git stash push",
+                    .git_target = "stash.push",
+                    .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+                    .mutating = true,
+                },
+                .pop => .{
+                    .exec_target = "git stash pop",
+                    .git_target = "stash.pop",
+                    .mutating = true,
+                },
+                .apply => .{
+                    .exec_target = "git stash apply",
+                    .git_target = "stash.apply",
+                    .mutating = true,
+                },
+            };
+        },
+        .push => {
+            const mode = std.meta.stringToEnum(PushMode, fields.mode) orelse .normal;
+            const force_ref = fields.refspec.len > 0 and fields.refspec[0] == '+';
+            const del_ref = fields.refspec.len > 0 and fields.refspec[0] == ':';
+            if (mode == .force_with_lease or force_ref) {
+                return .{
+                    .exec_target = "git push --force-with-lease",
+                    .git_target = "push.force",
+                    .hard_lock = "git push --force / --delete / +refspec",
+                    .mutating = true,
+                };
+            }
+            if (mode == .delete or del_ref) {
+                return .{
+                    .exec_target = "git push --delete",
+                    .git_target = "push.delete",
+                    .hard_lock = "git push --force / --delete / +refspec",
+                    .mutating = true,
+                };
+            }
+            return .{ .exec_target = "git push", .git_target = "push", .mutating = true };
+        },
+        .reset => {
+            const mode = std.meta.stringToEnum(ResetMode, fields.mode) orelse .mixed;
+            if (mode == .hard) {
+                return .{
+                    .exec_target = "git reset --hard",
+                    .git_target = "reset.hard",
+                    .hard_lock = "git reset --hard",
+                    .mutating = true,
+                };
+            }
+            return .{
+                .exec_target = "git reset",
+                .git_target = "reset",
+                .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+                .mutating = true,
+            };
+        },
+        .restore => {
+            const touches_worktree = fields.worktree or !fields.staged;
+            const lock: ?[]const u8 = if (any_dot_git_path(fields))
+                "writes to .git/"
+            else if (touches_worktree and restores_whole_worktree(fields.paths))
+                "git restore . (discards every change)"
+            else
+                null;
+            return .{
+                .exec_target = "git restore",
+                .git_target = "restore",
+                .hard_lock = lock,
+                .mutating = true,
+            };
+        },
+        .add => return .{
+            .exec_target = "git add",
+            .git_target = "add",
+            .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+            .mutating = true,
+        },
+        .commit => return .{
+            .exec_target = "git commit",
+            .git_target = "commit",
+            .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+            .mutating = true,
+        },
+        .cherry_pick => return .{
+            .exec_target = "git cherry-pick",
+            .git_target = "cherry-pick",
+            .mutating = true,
+        },
+        .merge => return .{
+            .exec_target = "git merge",
+            .git_target = "merge",
+            .mutating = true,
+        },
+        .rebase => return .{
+            .exec_target = "git rebase",
+            .git_target = "rebase",
+            .mutating = true,
+        },
+        .@"switch" => return .{
+            .exec_target = "git switch",
+            .git_target = "switch",
+            .mutating = true,
+        },
+        .fetch => return .{
+            .exec_target = "git fetch",
+            .git_target = "fetch",
+            .mutating = true,
+        },
+        .pull => return .{
+            .exec_target = "git pull",
+            .git_target = "pull",
+            .mutating = true,
+        },
+        .rm => return .{
+            .exec_target = "git rm",
+            .git_target = "rm",
+            .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+            .mutating = true,
+        },
+        .mv => return .{
+            .exec_target = "git mv",
+            .git_target = "mv",
+            .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+            .mutating = true,
+        },
+    }
+}
+
+/// Validates a closed enum field value, returning an actionable Error + Next step on mismatch.
+pub fn parse_enum(
+    comptime E: type,
+    arena: Allocator,
+    verb: Verb,
+    field: []const u8,
+    raw: []const u8,
+) Allocator.Error!union(enum) { ok: E, err: []const u8 } {
+    if (std.meta.stringToEnum(E, raw)) |v| return .{ .ok = v };
+    const names = @typeInfo(E).@"enum".field_names;
+    var valid: std.ArrayList(u8) = .empty;
+    for (names, 0..) |n, i| {
+        if (i > 0) try valid.appendSlice(arena, ", ");
+        try valid.appendSlice(arena, n);
+    }
+    const first = if (names.len > 0) names[0] else "";
+    return .{ .err = try std.fmt.allocPrint(
+        arena,
+        "Error: git.{s}: unknown {s} \"{s}\" (valid: {s}).\nNext step: git.{s}{{{s}=\"{s}\"}}",
+        .{ verb.name(), field, raw, valid.items, verb.name(), field, first },
+    ) };
+}
+
+fn has_control_byte(s: []const u8) bool {
+    for (s) |b| {
+        if (b < 0x20 or b == 0x7f) return true;
+    }
+    return false;
+}
+
+fn has_whitespace(s: []const u8) bool {
+    for (s) |b| {
+        if (b == ' ' or b == '\t' or b == '\r' or b == '\n') return true;
+    }
+    return false;
+}
+
+pub fn validate_ref(
+    arena: Allocator,
+    verb: Verb,
+    field: []const u8,
+    ref: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (ref.len == 0) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: {s} cannot be empty.\nNext step: {s}",
+            .{ verb.name(), field, verb.example_call() },
+        );
+    }
+    if (ref[0] == '-') {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: invalid {s} \"{s}\" (cannot start " ++
+                "with '-').\nNext step: pass a ref or branch name " ++
+                "without a leading '-'.",
+            .{ verb.name(), field, ref },
+        );
+    }
+    if (has_control_byte(ref)) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: invalid {s} (contains control " ++
+                "characters).\nNext step: pass a clean git ref.",
+            .{ verb.name(), field },
+        );
+    }
+    return null;
+}
+
+pub fn validate_name(
+    arena: Allocator,
+    verb: Verb,
+    field: []const u8,
+    s: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (try validate_ref(arena, verb, field, s)) |why| return why;
+    if (has_whitespace(s)) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: invalid {s} \"{s}\" (cannot contain " ++
+                "whitespace).\nNext step: pass a clean name without " ++
+                "spaces.",
+            .{ verb.name(), field, s },
+        );
+    }
+    return null;
+}
+
+pub fn validate_refspec(
+    arena: Allocator,
+    verb: Verb,
+    refspec: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (try validate_name(arena, verb, "refspec", refspec)) |why| return why;
+    if (verb == .push) {
+        if (refspec[0] == '+') {
+            return try std.fmt.allocPrint(
+                arena,
+                "Error: git.push: refspec \"{s}\" cannot start " ++
+                    "with '+'.\nNext step: use mode=\"force_with_lease\" " ++
+                    "instead of a '+' refspec.",
+                .{refspec},
+            );
+        }
+        if (refspec[0] == ':') {
+            return try std.fmt.allocPrint(
+                arena,
+                "Error: git.push: refspec \"{s}\" cannot start " ++
+                    "with ':'.\nNext step: use mode=\"delete\" with " ++
+                    "refspec=\"{s}\" instead.",
+                .{ refspec, refspec[1..] },
+            );
+        }
+    }
+    return null;
+}
+
+pub fn validate_path(
+    arena: Allocator,
+    verb: Verb,
+    path: []const u8,
+    check_dot_git: bool,
+) Allocator.Error!?[]const u8 {
+    if (path.len == 0) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: path cannot be empty.\nNext step: {s}",
+            .{ verb.name(), verb.example_call() },
+        );
+    }
+    if (has_control_byte(path)) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: invalid path (contains control " ++
+                "characters).\nNext step: pass clean repository " ++
+                "paths.",
+            .{verb.name()},
+        );
+    }
+    if (check_dot_git and is_dot_git_path(path)) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: direct access to .git/ path \"{s}\" " ++
+                "is blocked.\nNext step: operate on tracked repository " ++
+                "files instead.",
+            .{ verb.name(), path },
+        );
+    }
+    return null;
+}
+
+/// Typed input options for all `git.<verb>` operations.
+pub const Input = struct {
+    verb: Verb,
+    // Common
+    dir: []const u8 = "",
+    paths: []const []const u8 = &.{},
+    names: []const []const u8 = &.{},
+    // Refs & specs
+    base: []const u8 = "",
+    rev: []const u8 = "",
+    revs: []const []const u8 = &.{},
+    range: []const u8 = "",
+    ref: []const u8 = "",
+    spec: []const u8 = "",
+    path: []const u8 = "",
+    source: []const u8 = "",
+    destination: []const u8 = "",
+    onto: []const u8 = "",
+    branch: []const u8 = "",
+    name: []const u8 = "",
+    new_name: []const u8 = "",
+    start_point: []const u8 = "",
+    target: []const u8 = "",
+    remote: []const u8 = "",
+    refspec: []const u8 = "",
+    pattern: []const u8 = "",
+    message: []const u8 = "",
+    // Enums (raw strings validated by parse_enum)
+    mode: []const u8 = "",
+    action: []const u8 = "",
+    // Flags
+    staged: bool = false,
+    worktree: bool = false,
+    hunks: bool = false,
+    files: bool = false,
+    short: bool = false,
+    verify: bool = false,
+    abbrev_ref: bool = false,
+    top_level: bool = false,
+    all: bool = false,
+    remotes: bool = false,
+    update: bool = false,
+    intent_to_add: bool = false,
+    amend: bool = false,
+    allow_empty: bool = false,
+    no_commit: bool = false,
+    autostash: bool = false,
+    create: bool = false,
+    detach: bool = false,
+    force: bool = false,
+    include_untracked: bool = false,
+    prune: bool = false,
+    tags_flag: bool = false,
+    rebase_flag: bool = false,
+    ff_only: bool = false,
+    set_upstream: bool = false,
+    cached: bool = false,
+    recursive: bool = false,
+    // Integers
+    limit: ?i64 = null,
+    context: ?i64 = null,
+    from: ?i64 = null,
+    to: ?i64 = null,
+    index: ?i64 = null,
+};
+
+pub const StatusItem = struct {
+    code: []const u8,
+    path: []const u8,
+};
+
+pub const DiffItem = struct {
+    path: []const u8,
+    add: i64 = 0,
+    del: i64 = 0,
+    binary: bool = false,
+};
+
+pub const CommitItem = struct {
+    hash: []const u8,
+    subject: []const u8,
+    files: []const []const u8 = &.{},
+};
+
+pub const BranchItem = struct {
+    name: []const u8,
+    sha: []const u8,
+    current: bool = false,
+    upstream: []const u8 = "",
+    remote: bool = false,
+};
+
+pub const TagItem = struct {
+    name: []const u8,
+    sha: []const u8,
+    subject: []const u8 = "",
+};
+
+pub const StashItem = struct {
+    ref: []const u8,
+    index: i64,
+    subject: []const u8,
+};
+
+pub const BlameItem = struct {
+    line: i64,
+    last: i64,
+    commit: []const u8,
+    author: []const u8,
+    date: []const u8,
+    text: []const u8,
+};
+
+pub const Items = union(enum) {
+    none,
+    status: []const StatusItem,
+    diff: []const DiffItem,
+    commits: []const CommitItem,
+    branches: []const BranchItem,
+    tags: []const TagItem,
+    stashes: []const StashItem,
+    blame: []const BlameItem,
+};
+
+/// Structured output returned by every `git.<verb>` call.
+pub const OpResult = struct {
+    ok: bool = false,
+    exit: i32 = -1,
+    action: []const u8 = "",
+    sha: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+    upstream: ?[]const u8 = null,
+    ahead: ?i64 = null,
+    behind: ?i64 = null,
+    clean: ?bool = null,
+    current: ?[]const u8 = null,
+    ref: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    rev: ?[]const u8 = null,
+    more: ?bool = null,
+    files_count: ?i64 = null,
+    add_lines: ?i64 = null,
+    del_lines: ?i64 = null,
+    changed: []const []const u8 = &.{},
+    conflicts: []const []const u8 = &.{},
+    items: Items = .none,
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    text: []const u8 = "",
+};
+
+/// Either a validated command plan or an actionable validation error (before policy/execution).
+pub const Validation = union(enum) {
+    ok: Plan,
+    err: []const u8,
+};
+
+/// A validated, ready-to-run git invocation plan.
+pub const Plan = struct {
+    verb: Verb,
+    action: []const u8,
+    argv: []const []const u8,
+    mutating: bool,
+    policy: PolicySpec,
+    /// Query HEAD sha + branch after success (commit, merge, cherry-pick, rebase, switch,
+    /// reset, pull).
+    query_head: bool = false,
+    /// Query unmerged conflicts on failure (merge, cherry-pick, rebase, pull, stash pop/apply).
+    query_conflicts: bool = false,
+    /// Limit used by list/log verbs.
+    limit: usize = LIST_LIMIT_DEFAULT,
+    /// Paths echoed into `changed` when relevant.
+    hint_paths: []const []const u8 = &.{},
+    /// For `show` line pagination.
+    from_line: i64 = 1,
+    /// Structured parser mode for hybrid verbs (`branch`, `tag`, `stash`).
+    parse_mode: ParseMode = .default,
+};
+
+pub const ParseMode = enum { default, branches, tags, stashes, stash_show };
+
+/// Validates all inputs for `in.verb` and builds the exact shell-free `argv` and policy spec.
+/// Does not spawn any subprocess.
+pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
+    var argv: std.ArrayList([]const u8) = .empty;
+    const pol = classify_policy(.{
+        .verb = in.verb,
+        .mode = in.mode,
+        .action = in.action,
+        .name = in.name,
+        .paths = in.paths,
+        .source = in.source,
+        .destination = in.destination,
+        .staged = in.staged,
+        .worktree = in.worktree,
+        .refspec = in.refspec,
+    });
+
+    switch (in.verb) {
+        .status => {
+            try argv.appendSlice(arena, &.{
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=normal",
+            });
+            if (in.paths.len > 0) {
+                try argv.append(arena, "--");
+                for (in.paths) |p| {
+                    if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
+                    try argv.append(arena, p);
+                }
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "status",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                },
+            };
+        },
+
+        .diff => {
+            const count = @as(u8, @intFromBool(in.base.len > 0)) +
+                @as(u8, @intFromBool(in.rev.len > 0)) +
+                @as(u8, @intFromBool(in.range.len > 0));
+            if (count > 1) {
+                return .{ .err = "Error: git.diff: give at most one of base, rev," ++
+                    " or range.\nNext step: git.diff{base=\"main\"} " ++
+                    "or git.diff{staged=true}" };
+            }
+            if (in.staged and count > 0) {
+                return .{ .err = "Error: git.diff: staged=true cannot be combined " ++
+                    "with base, rev, or range.\nNext step: git.diff{staged=true," ++
+                    " hunks=true}" };
+            }
+            if (in.base.len > 0) if (try validate_ref(arena, in.verb, "base", in.base)) |w|
+                return .{ .err = w };
+            if (in.rev.len > 0) if (try validate_ref(arena, in.verb, "rev", in.rev)) |w|
+                return .{ .err = w };
+            if (in.range.len > 0) {
+                if (std.mem.find(u8, in.range, "..") == null) {
+                    return .{ .err = "Error: git.diff: range must contain '..' (A..B " ++
+                        "or A...B).\nNext step: git.diff{range=\"main..HEAD\"}" };
+                }
+                if (try validate_ref(arena, in.verb, "range", in.range)) |w| return .{ .err = w };
+                const i = std.mem.find(u8, in.range, "..").?;
+                var rhs = in.range[i + 2 ..];
+                if (std.mem.startsWith(u8, rhs, ".")) rhs = rhs[1..];
+                if (rhs.len > 0) if (try validate_ref(arena, in.verb, "range", rhs)) |w|
+                    return .{ .err = w };
+            }
+            const ctx: i64 = std.math.clamp(in.context orelse 3, 0, 20);
+            if (in.rev.len > 0) {
+                try argv.appendSlice(arena, &.{
+                    "show",
+                    "--format=",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--numstat",
+                });
+                if (in.hunks) try argv.appendSlice(arena, &.{
+                    "-p",
+                    try arena.print("-U{d}", .{ctx}),
+                });
+                try argv.append(arena, in.rev);
+            } else {
+                try argv.appendSlice(arena, &.{
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                });
+                if (in.staged) try argv.append(arena, "--cached");
+                try argv.append(arena, "--numstat");
+                if (in.hunks) try argv.appendSlice(arena, &.{
+                    "-p",
+                    try arena.print("-U{d}", .{ctx}),
+                });
+                if (in.range.len > 0) {
+                    try argv.append(arena, in.range);
+                } else if (in.base.len > 0) {
+                    try argv.append(arena, in.base);
+                } else if (!in.staged) {
+                    try argv.append(arena, "HEAD");
+                }
+            }
+            try argv.append(arena, "--");
+            for (in.paths) |p| {
+                if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
+                try argv.append(arena, p);
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = if (in.staged) "diff.staged" else "diff",
+                .argv = argv.items,
+                .mutating = false,
+                .policy = pol,
+            } };
+        },
+
+        .log => {
+            const limit: usize = @intCast(std.math.clamp(in.limit orelse 20, 1, 200));
+            try argv.appendSlice(arena, &.{
+                "log",
+                "--no-color",
+                "--no-show-signature",
+                try arena.print("-n{d}", .{limit + 1}),
+                "--format=%x01%h%x09%s",
+            });
+            if (in.files) try argv.append(arena, "--name-only");
+            if (in.range.len > 0) {
+                if (try validate_ref(arena, in.verb, "range", in.range)) |w| return .{ .err = w };
+                try argv.append(arena, in.range);
+            } else if (in.rev.len > 0) {
+                if (try validate_ref(arena, in.verb, "rev", in.rev)) |w| return .{ .err = w };
+                try argv.append(arena, in.rev);
+            } else if (in.base.len > 0) {
+                if (try validate_ref(arena, in.verb, "base", in.base)) |w| return .{ .err = w };
+                try argv.append(arena, try arena.print("{s}..HEAD", .{in.base}));
+            }
+            try argv.append(arena, "--");
+            for (in.paths) |p| {
+                if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
+                try argv.append(arena, p);
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "log",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                    .limit = limit,
+                },
+            };
+        },
+
+        .show => {
+            const target_spec: []const u8 = blk: {
+                if (in.spec.len > 0) break :blk in.spec;
+                if (in.rev.len > 0 and in.path.len > 0) {
+                    if (try validate_ref(arena, in.verb, "rev", in.rev)) |w| return .{ .err = w };
+                    if (try validate_path(arena, in.verb, in.path, false)) |w| return .{ .err = w };
+                    break :blk try arena.print("{s}:{s}", .{ in.rev, in.path });
+                }
+                if (in.rev.len > 0) {
+                    if (try validate_ref(arena, in.verb, "rev", in.rev)) |w| return .{ .err = w };
+                    break :blk in.rev;
+                }
+                return .{ .err = "Error: git.show: give spec=\"REV:PATH\" or rev=\"SHA\" " ++
+                    "(with optional path).\nNext step: git.show{spec=\"HEAD:src/main.zig\"}" };
+            };
+            if (try validate_ref(arena, in.verb, "spec", target_spec)) |w| return .{ .err = w };
+            try argv.appendSlice(arena, &.{
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                target_spec,
+                "--",
+            });
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = "show",
+                .argv = argv.items,
+                .mutating = false,
+                .policy = pol,
+                .from_line = @max(1, in.from orelse 1),
+            } };
+        },
+
+        .blame => {
+            if (in.path.len == 0) {
+                return .{ .err = "Error: git.blame: path is required.\nNext step: " ++
+                    "git.blame{path=\"src/main.zig\", from=1, to=40}" };
+            }
+            if (try validate_path(arena, in.verb, in.path, false)) |w| return .{ .err = w };
+            if (in.rev.len > 0) if (try validate_ref(arena, in.verb, "rev", in.rev)) |w|
+                return .{ .err = w };
+            try argv.appendSlice(arena, &.{ "blame", "--porcelain" });
+            const from_l = @max(1, in.from orelse 1);
+            const max_to = from_l + @as(i64, BLAME_LINES_MAX) - 1;
+            const to_l = if (in.to) |t| @min(t, max_to) else max_to;
+            if (to_l < from_l) {
+                return .{ .err = "Error: git.blame: to must be >= from.\nNext step: " ++
+                    "git.blame{path=\"src/main.zig\", from=1, to=40}" };
+            }
+            try argv.appendSlice(arena, &.{ "-L", try arena.print("{d},{d}", .{ from_l, to_l }) });
+            if (in.rev.len > 0) try argv.append(arena, in.rev);
+            try argv.appendSlice(arena, &.{ "--", in.path });
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "blame",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                },
+            };
+        },
+
+        .rev_parse => {
+            try argv.append(arena, "rev-parse");
+            if (in.top_level) {
+                try argv.append(arena, "--show-toplevel");
+                return .{
+                    .ok = .{
+                        .verb = in.verb,
+                        .action = "rev_parse",
+                        .argv = argv.items,
+                        .mutating = false,
+                        .policy = pol,
+                    },
+                };
+            }
+            const target_ref = if (in.ref.len > 0) in.ref else "HEAD";
+            if (try validate_ref(arena, in.verb, "ref", target_ref)) |w| return .{ .err = w };
+            if (in.verify) try argv.append(arena, "--verify");
+            if (in.short) try argv.append(arena, "--short");
+            if (in.abbrev_ref) try argv.append(arena, "--abbrev-ref");
+            try argv.append(arena, target_ref);
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "rev_parse",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                },
+            };
+        },
+
+        .branches => {
+            const limit: usize = @intCast(
+                std.math.clamp(in.limit orelse LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX),
+            );
+            try argv.appendSlice(arena, &.{
+                "for-each-ref",
+                "--format=%(HEAD)%09%(refname:short)%09%(objectname:short)" ++
+                    "%09%(upstream:short)%09%(refname)",
+            });
+            if (in.all) {
+                try argv.appendSlice(arena, &.{ "refs/heads", "refs/remotes" });
+            } else if (in.remotes) {
+                try argv.append(arena, "refs/remotes");
+            } else {
+                try argv.append(arena, "refs/heads");
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "branches",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                    .limit = limit,
+                },
+            };
+        },
+
+        .tags => {
+            const limit: usize = @intCast(
+                std.math.clamp(in.limit orelse LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX),
+            );
+            try argv.appendSlice(arena, &.{
+                "tag",
+                "--list",
+                "--sort=-creatordate",
+                "--format=%(refname:short)%09%(objectname:short)%09%(contents:subject)",
+            });
+            if (in.pattern.len > 0) {
+                if (try validate_ref(arena, in.verb, "pattern", in.pattern)) |w|
+                    return .{ .err = w };
+                try argv.appendSlice(arena, &.{ "--", in.pattern });
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "tags",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                    .limit = limit,
+                },
+            };
+        },
+
+        .stashes => {
+            const limit: usize = @intCast(
+                std.math.clamp(in.limit orelse LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX),
+            );
+            try argv.appendSlice(arena, &.{ "stash", "list", "--format=%gd%x09%gs" });
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "stashes",
+                    .argv = argv.items,
+                    .mutating = false,
+                    .policy = pol,
+                    .limit = limit,
+                },
+            };
+        },
+
+        .add => {
+            if (in.paths.len == 0 and !in.all and !in.update) {
+                return .{ .err = "Error: git.add: give paths={...}, all=true, or " ++
+                    "update=true.\nNext step: git.add{paths={\"src/main.zig\"}}" };
+            }
+            try argv.append(arena, "add");
+            if (in.all) try argv.append(arena, "--all");
+            if (in.update) try argv.append(arena, "--update");
+            if (in.intent_to_add) try argv.append(arena, "--intent-to-add");
+            if (in.paths.len > 0) {
+                try argv.append(arena, "--");
+                for (in.paths) |p| {
+                    if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
+                    try argv.append(arena, p);
+                }
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "add",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                    .hint_paths = in.paths,
+                },
+            };
+        },
+
+        .commit => {
+            if (in.message.len == 0 and !in.amend) {
+                return .{ .err = "Error: git.commit: message is required (unless " ++
+                    "amend=true).\nNext step: git.commit{message=\"Add " ++
+                    "feature\"}" };
+            }
+            if (std.mem.findScalar(u8, in.message, 0) != null) {
+                return .{ .err = "Error: git.commit: message cannot contain NUL " ++
+                    "bytes.\nNext step: pass a valid commit message." };
+            }
+            try argv.append(arena, "commit");
+            if (in.all) try argv.append(arena, "--all");
+            if (in.amend) try argv.append(arena, "--amend");
+            if (in.allow_empty) try argv.append(arena, "--allow-empty");
+            if (in.message.len > 0) {
+                try argv.appendSlice(arena, &.{ "-m", in.message });
+            } else if (in.amend) {
+                try argv.append(arena, "--no-edit");
+            }
+            if (in.paths.len > 0) {
+                try argv.append(arena, "--");
+                for (in.paths) |p| {
+                    if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
+                    try argv.append(arena, p);
+                }
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "commit",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                    .query_head = true,
+                    .hint_paths = in.paths,
+                },
+            };
+        },
+
+        .cherry_pick => {
+            const mode: CherryPickMode = if (in.mode.len == 0) .pick else switch (try parse_enum(
+                CherryPickMode,
+                arena,
+                in.verb,
+                "mode",
+                in.mode,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            try argv.append(arena, "cherry-pick");
+            switch (mode) {
+                .pick => {
+                    if (in.no_commit) try argv.append(arena, "--no-commit");
+                    if (in.rev.len == 0 and in.revs.len == 0) {
+                        return .{ .err = "Error: git.cherry_pick: rev or revs is required " ++
+                            "when mode=\"pick\".\nNext step: git.cherry_pick{rev=\"abc1234\"}" };
+                    }
+                    if (in.rev.len > 0) {
+                        if (try validate_ref(arena, in.verb, "rev", in.rev)) |w|
+                            return .{ .err = w };
+                        try argv.append(arena, in.rev);
+                    }
+                    for (in.revs) |r| {
+                        if (try validate_ref(arena, in.verb, "revs", r)) |w| return .{ .err = w };
+                        try argv.append(arena, r);
+                    }
+                },
+                .abort => try argv.append(arena, "--abort"),
+                .@"continue" => try argv.append(arena, "--continue"),
+                .skip => try argv.append(arena, "--skip"),
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = try arena.print("cherry_pick.{s}", .{@tagName(mode)}),
+                .argv = argv.items,
+                .mutating = true,
+                .policy = pol,
+                .query_head = true,
+                .query_conflicts = mode == .pick or mode == .@"continue",
+            } };
+        },
+
+        .merge => {
+            const mode: MergeMode = if (in.mode.len == 0) .default else switch (try parse_enum(
+                MergeMode,
+                arena,
+                in.verb,
+                "mode",
+                in.mode,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            try argv.append(arena, "merge");
+            switch (mode) {
+                .abort => try argv.append(arena, "--abort"),
+                .@"continue" => try argv.append(arena, "--continue"),
+                .default, .ff_only, .no_ff, .squash => {
+                    if (in.ref.len == 0) {
+                        return .{ .err = "Error: git.merge: ref is required.\nNext step: " ++
+                            "git.merge{ref=\"main\"}" };
+                    }
+                    if (try validate_ref(arena, in.verb, "ref", in.ref)) |w| return .{ .err = w };
+                    switch (mode) {
+                        .ff_only => try argv.append(arena, "--ff-only"),
+                        .no_ff => try argv.append(arena, "--no-ff"),
+                        .squash => try argv.append(arena, "--squash"),
+                        else => {},
+                    }
+                    if (in.message.len > 0) {
+                        if (std.mem.findScalar(u8, in.message, 0) != null) {
+                            return .{
+                                .err = "Error: git.merge: message cannot contain NUL bytes.\n" ++
+                                    "Next step: pass a valid merge message.",
+                            };
+                        }
+                        try argv.appendSlice(arena, &.{ "-m", in.message });
+                    }
+                    try argv.append(arena, in.ref);
+                },
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = try arena.print("merge.{s}", .{@tagName(mode)}),
+                .argv = argv.items,
+                .mutating = true,
+                .policy = pol,
+                .query_head = true,
+                .query_conflicts = mode != .abort,
+            } };
+        },
+
+        .rebase => {
+            const mode: RebaseMode = if (in.mode.len == 0) .start else switch (try parse_enum(
+                RebaseMode,
+                arena,
+                in.verb,
+                "mode",
+                in.mode,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            try argv.append(arena, "rebase");
+            switch (mode) {
+                .start => {
+                    if (in.onto.len == 0) {
+                        return .{
+                            .err = "Error: git.rebase: onto is required when mode=\"start\".\n" ++
+                                "Next step: git.rebase{onto=\"main\"}",
+                        };
+                    }
+                    if (try validate_ref(arena, in.verb, "onto", in.onto)) |w| return .{ .err = w };
+                    if (in.autostash) try argv.append(arena, "--autostash");
+                    try argv.append(arena, in.onto);
+                },
+                .abort => try argv.append(arena, "--abort"),
+                .@"continue" => try argv.append(arena, "--continue"),
+                .skip => try argv.append(arena, "--skip"),
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = try arena.print("rebase.{s}", .{@tagName(mode)}),
+                .argv = argv.items,
+                .mutating = true,
+                .policy = pol,
+                .query_head = true,
+                .query_conflicts = mode == .start or mode == .@"continue",
+            } };
+        },
+
+        .@"switch" => {
+            if (in.branch.len == 0) {
+                return .{ .err = "Error: git.switch: branch is required.\nNext step: " ++
+                    "git.switch{branch=\"main\"}" };
+            }
+            if (try validate_ref(arena, in.verb, "branch", in.branch)) |w| return .{ .err = w };
+            try argv.append(arena, "switch");
+            if (in.force) try argv.append(arena, "--force");
+            if (in.detach) {
+                try argv.appendSlice(arena, &.{ "--detach", in.branch });
+            } else if (in.create) {
+                try argv.appendSlice(arena, &.{ "-c", in.branch });
+                if (in.start_point.len > 0) {
+                    if (try validate_ref(arena, in.verb, "start_point", in.start_point)) |w|
+                        return .{ .err = w };
+                    try argv.append(arena, in.start_point);
+                }
+            } else {
+                try argv.append(arena, in.branch);
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "switch",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                    .query_head = true,
+                },
+            };
+        },
+
+        .branch => {
+            const act: BranchAction = if (in.action.len == 0)
+                (if (in.name.len > 0) .create else .list)
+            else switch (try parse_enum(BranchAction, arena, in.verb, "action", in.action)) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            const limit: usize = @intCast(
+                std.math.clamp(in.limit orelse LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX),
+            );
+            switch (act) {
+                .list => {
+                    try argv.appendSlice(arena, &.{
+                        "for-each-ref",
+                        "--format=%(HEAD)%09%(refname:short)%09%(objectname:short)" ++
+                            "%09%(upstream:short)%09%(refname)",
+                    });
+                    if (in.all) {
+                        try argv.appendSlice(arena, &.{ "refs/heads", "refs/remotes" });
+                    } else if (in.remotes) {
+                        try argv.append(arena, "refs/remotes");
+                    } else {
+                        try argv.append(arena, "refs/heads");
+                    }
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "branch.list",
+                            .argv = argv.items,
+                            .mutating = false,
+                            .policy = pol,
+                            .limit = limit,
+                            .parse_mode = .branches,
+                        },
+                    };
+                },
+                .create => {
+                    if (in.name.len == 0)
+                        return .{
+                            .err = "Error: git.branch: name is required for action=\"create\".\n" ++
+                                "Next step: git.branch{action=\"create\", name=\"feature\"}",
+                        };
+                    if (try validate_name(arena, in.verb, "name", in.name)) |w|
+                        return .{ .err = w };
+                    try argv.append(arena, "branch");
+                    if (in.force) try argv.append(arena, "-f");
+                    try argv.append(arena, in.name);
+                    if (in.start_point.len > 0) {
+                        if (try validate_ref(arena, in.verb, "start_point", in.start_point)) |w|
+                            return .{ .err = w };
+                        try argv.append(arena, in.start_point);
+                    }
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "branch.create",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+                .delete => {
+                    if (in.name.len == 0)
+                        return .{
+                            .err = "Error: git.branch: name is required for action=\"delete\".\n" ++
+                                "Next step: git.branch{action=\"delete\", name=\"old-branch\"}",
+                        };
+                    if (try validate_name(arena, in.verb, "name", in.name)) |w|
+                        return .{ .err = w };
+                    try argv.appendSlice(arena, &.{
+                        "branch",
+                        if (in.force) "-D" else "-d",
+                        "--",
+                        in.name,
+                    });
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "branch.delete",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+                .rename => {
+                    if (in.new_name.len == 0)
+                        return .{
+                            .err = "Error: git.branch: new_name is required " ++
+                                "for action=\"rename\".\n" ++
+                                "Next step: git.branch{action=\"rename\", name=\"old\", " ++
+                                "new_name=\"new\"}",
+                        };
+                    if (try validate_name(arena, in.verb, "new_name", in.new_name)) |w|
+                        return .{ .err = w };
+                    try argv.appendSlice(arena, &.{ "branch", if (in.force) "-M" else "-m" });
+                    if (in.name.len > 0) {
+                        if (try validate_name(arena, in.verb, "name", in.name)) |w|
+                            return .{ .err = w };
+                        try argv.append(arena, in.name);
+                    }
+                    try argv.append(arena, in.new_name);
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "branch.rename",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+            }
+        },
+
+        .tag => {
+            const act: TagAction = if (in.action.len == 0)
+                (if (in.name.len > 0) .create else .list)
+            else switch (try parse_enum(TagAction, arena, in.verb, "action", in.action)) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            const limit: usize = @intCast(
+                std.math.clamp(in.limit orelse LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX),
+            );
+            switch (act) {
+                .list => {
+                    try argv.appendSlice(arena, &.{
+                        "tag",
+                        "--list",
+                        "--sort=-creatordate",
+                        "--format=%(refname:short)%09%(objectname:short)%09%(contents:subject)",
+                    });
+                    if (in.pattern.len > 0) {
+                        if (try validate_ref(arena, in.verb, "pattern", in.pattern)) |w|
+                            return .{ .err = w };
+                        try argv.appendSlice(arena, &.{ "--", in.pattern });
+                    }
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "tag.list",
+                            .argv = argv.items,
+                            .mutating = false,
+                            .policy = pol,
+                            .limit = limit,
+                            .parse_mode = .tags,
+                        },
+                    };
+                },
+                .create => {
+                    if (in.name.len == 0)
+                        return .{
+                            .err = "Error: git.tag: name is required for action=\"create\".\n" ++
+                                "Next step: git.tag{action=\"create\", name=\"v1.0.0\"}",
+                        };
+                    if (try validate_name(arena, in.verb, "name", in.name)) |w|
+                        return .{ .err = w };
+                    try argv.append(arena, "tag");
+                    if (in.force) try argv.append(arena, "-f");
+                    if (in.message.len > 0) {
+                        if (std.mem.findScalar(u8, in.message, 0) != null) {
+                            return .{
+                                .err = "Error: git.tag: message cannot contain NUL bytes.\n" ++
+                                    "Next step: pass a valid tag message.",
+                            };
+                        }
+                        try argv.appendSlice(arena, &.{ "-a", in.name, "-m", in.message });
+                    } else {
+                        try argv.append(arena, in.name);
+                    }
+                    if (in.target.len > 0) {
+                        if (try validate_ref(arena, in.verb, "target", in.target)) |w|
+                            return .{ .err = w };
+                        try argv.append(arena, in.target);
+                    }
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "tag.create",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+                .delete => {
+                    if (in.name.len == 0)
+                        return .{
+                            .err = "Error: git.tag: name is required for action=\"delete\".\n" ++
+                                "Next step: git.tag{action=\"delete\", name=\"v1.0.0\"}",
+                        };
+                    if (try validate_name(arena, in.verb, "name", in.name)) |w|
+                        return .{ .err = w };
+                    try argv.appendSlice(arena, &.{ "tag", "-d", "--", in.name });
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "tag.delete",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+            }
+        },
+
+        .stash => {
+            const act: StashAction = if (in.action.len == 0) .list else switch (try parse_enum(
+                StashAction,
+                arena,
+                in.verb,
+                "action",
+                in.action,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            const limit: usize = @intCast(
+                std.math.clamp(in.limit orelse LIST_LIMIT_DEFAULT, 1, LIST_LIMIT_MAX),
+            );
+            if (in.index) |idx| {
+                if (idx < 0)
+                    return .{ .err = "Error: git.stash: index must be >= 0.\nNext step: " ++
+                        "git.stash{action=\"pop\", index=0}" };
+            }
+            const stash_ref: ?[]const u8 = if (in.index) |idx|
+                try arena.print("stash@{{{d}}}", .{idx})
+            else
+                null;
+            switch (act) {
+                .list => {
+                    try argv.appendSlice(arena, &.{ "stash", "list", "--format=%gd%x09%gs" });
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "stash.list",
+                            .argv = argv.items,
+                            .mutating = false,
+                            .policy = pol,
+                            .limit = limit,
+                            .parse_mode = .stashes,
+                        },
+                    };
+                },
+                .show => {
+                    try argv.appendSlice(arena, &.{ "stash", "show", "-p", "--no-color" });
+                    if (stash_ref) |r| try argv.append(arena, r);
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "stash.show",
+                            .argv = argv.items,
+                            .mutating = false,
+                            .policy = pol,
+                            .parse_mode = .stash_show,
+                        },
+                    };
+                },
+                .push => {
+                    try argv.appendSlice(arena, &.{ "stash", "push" });
+                    if (in.include_untracked) try argv.append(arena, "--include-untracked");
+                    if (in.message.len > 0) {
+                        if (std.mem.findScalar(u8, in.message, 0) != null) {
+                            return .{
+                                .err = "Error: git.stash: message cannot contain NUL bytes.\n" ++
+                                    "Next step: pass a valid stash message.",
+                            };
+                        }
+                        try argv.appendSlice(arena, &.{ "-m", in.message });
+                    }
+                    if (in.paths.len > 0) {
+                        try argv.append(arena, "--");
+                        for (in.paths) |p| {
+                            if (try validate_path(arena, in.verb, p, true)) |why|
+                                return .{ .err = why };
+                            try argv.append(arena, p);
+                        }
+                    }
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "stash.push",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+                .pop => {
+                    try argv.appendSlice(arena, &.{ "stash", "pop" });
+                    if (stash_ref) |r| try argv.append(arena, r);
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "stash.pop",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                            .query_conflicts = true,
+                        },
+                    };
+                },
+                .apply => {
+                    try argv.appendSlice(arena, &.{ "stash", "apply" });
+                    if (stash_ref) |r| try argv.append(arena, r);
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "stash.apply",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                            .query_conflicts = true,
+                        },
+                    };
+                },
+                .drop => {
+                    try argv.appendSlice(arena, &.{ "stash", "drop" });
+                    if (stash_ref) |r| try argv.append(arena, r);
+                    return .{
+                        .ok = .{
+                            .verb = in.verb,
+                            .action = "stash.drop",
+                            .argv = argv.items,
+                            .mutating = true,
+                            .policy = pol,
+                        },
+                    };
+                },
+            }
+        },
+
+        .restore => {
+            if (in.paths.len == 0) {
+                return .{ .err = "Error: git.restore: paths is required.\nNext step: " ++
+                    "git.restore{paths={\"src/main.zig\"}}" };
+            }
+            try argv.append(arena, "restore");
+            if (in.staged) try argv.append(arena, "--staged");
+            if (in.worktree) try argv.append(arena, "--worktree");
+            if (in.source.len > 0) {
+                if (try validate_ref(arena, in.verb, "source", in.source)) |w| return .{ .err = w };
+                try argv.appendSlice(arena, &.{ "--source", in.source });
+            }
+            try argv.append(arena, "--");
+            for (in.paths) |p| {
+                if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
+                try argv.append(arena, p);
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "restore",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                    .hint_paths = in.paths,
+                },
+            };
+        },
+
+        .reset => {
+            const mode: ResetMode = if (in.mode.len == 0) .mixed else switch (try parse_enum(
+                ResetMode,
+                arena,
+                in.verb,
+                "mode",
+                in.mode,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            if (in.paths.len > 0 and in.mode.len > 0 and mode != .mixed) {
+                return .{ .err = "Error: git.reset: paths cannot be combined with " ++
+                    "mode (only mixed path reset is valid).\nNext step: " ++
+                    "git.reset{paths={\"src/main.zig\"}} or git.restore{staged=true," ++
+                    " paths={\"src/main.zig\"}}" };
+            }
+            try argv.append(arena, "reset");
+            if (in.paths.len == 0) {
+                try argv.append(arena, switch (mode) {
+                    .soft => "--soft",
+                    .mixed => "--mixed",
+                    .hard => "--hard",
+                    .merge => "--merge",
+                    .keep => "--keep",
+                });
+            }
+            if (in.ref.len > 0) {
+                if (try validate_ref(arena, in.verb, "ref", in.ref)) |w| return .{ .err = w };
+                try argv.append(arena, in.ref);
+            }
+            if (in.paths.len > 0) {
+                try argv.append(arena, "--");
+                for (in.paths) |p| {
+                    if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
+                    try argv.append(arena, p);
+                }
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = try arena.print("reset.{s}", .{@tagName(mode)}),
+                .argv = argv.items,
+                .mutating = true,
+                .policy = pol,
+                .query_head = in.paths.len == 0,
+                .hint_paths = in.paths,
+            } };
+        },
+
+        .fetch => {
+            try argv.append(arena, "fetch");
+            if (in.prune) try argv.append(arena, "--prune");
+            if (in.tags_flag) try argv.append(arena, "--tags");
+            if (in.all) {
+                try argv.append(arena, "--all");
+            } else if (in.remote.len > 0) {
+                if (try validate_name(arena, in.verb, "remote", in.remote)) |w|
+                    return .{ .err = w };
+                try argv.append(arena, in.remote);
+                if (in.refspec.len > 0) {
+                    if (try validate_refspec(arena, in.verb, in.refspec)) |w| return .{ .err = w };
+                    try argv.append(arena, in.refspec);
+                }
+            } else if (in.refspec.len > 0) {
+                return .{ .err = "Error: git.fetch: refspec requires remote.\nNext " ++
+                    "step: git.fetch{remote=\"origin\", refspec=\"main\"}" };
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "fetch",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                },
+            };
+        },
+
+        .pull => {
+            try argv.append(arena, "pull");
+            if (in.rebase_flag) try argv.append(arena, "--rebase");
+            if (in.ff_only) try argv.append(arena, "--ff-only");
+            if (in.remote.len > 0) {
+                if (try validate_name(arena, in.verb, "remote", in.remote)) |w|
+                    return .{ .err = w };
+                try argv.append(arena, in.remote);
+                if (in.branch.len > 0) {
+                    if (try validate_name(arena, in.verb, "branch", in.branch)) |w|
+                        return .{ .err = w };
+                    try argv.append(arena, in.branch);
+                }
+            } else if (in.branch.len > 0) {
+                return .{ .err = "Error: git.pull: branch requires remote.\nNext " ++
+                    "step: git.pull{remote=\"origin\", branch=\"main\"}" };
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = "pull",
+                .argv = argv.items,
+                .mutating = true,
+                .policy = pol,
+                .query_head = true,
+                .query_conflicts = true,
+            } };
+        },
+
+        .push => {
+            const mode: PushMode = if (in.mode.len == 0) .normal else switch (try parse_enum(
+                PushMode,
+                arena,
+                in.verb,
+                "mode",
+                in.mode,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            try argv.append(arena, "push");
+            switch (mode) {
+                .normal => {},
+                .force_with_lease => try argv.append(arena, "--force-with-lease"),
+                .tags => try argv.append(arena, "--tags"),
+                .delete => try argv.append(arena, "--delete"),
+            }
+            if (in.set_upstream) try argv.append(arena, "--set-upstream");
+            if (in.remote.len > 0) {
+                if (try validate_name(arena, in.verb, "remote", in.remote)) |w|
+                    return .{ .err = w };
+                try argv.append(arena, in.remote);
+                if (in.refspec.len > 0) {
+                    if (try validate_refspec(arena, in.verb, in.refspec)) |w| return .{ .err = w };
+                    try argv.append(arena, in.refspec);
+                } else if (mode == .delete) {
+                    return .{ .err = "Error: git.push: mode=\"delete\" requires refspec.\n" ++
+                        "Next step: git.push{remote=\"origin\", mode=\"delete\"," ++
+                        " refspec=\"old-branch\"}" };
+                }
+            } else if (in.refspec.len > 0 or mode == .delete) {
+                return .{ .err = "Error: git.push: remote is required when refspec " ++
+                    "or mode=\"delete\" is set.\nNext step: git.push{remote=\"origin\"," ++
+                    " refspec=\"main\"}" };
+            }
+            return .{ .ok = .{
+                .verb = in.verb,
+                .action = try arena.print("push.{s}", .{@tagName(mode)}),
+                .argv = argv.items,
+                .mutating = true,
+                .policy = pol,
+            } };
+        },
+
+        .rm => {
+            if (in.paths.len == 0) {
+                return .{ .err = "Error: git.rm: paths is required.\nNext step: " ++
+                    "git.rm{paths={\"old.txt\"}}" };
+            }
+            try argv.append(arena, "rm");
+            if (in.cached) try argv.append(arena, "--cached");
+            if (in.recursive) try argv.append(arena, "-r");
+            if (in.force) try argv.append(arena, "-f");
+            try argv.append(arena, "--");
+            for (in.paths) |p| {
+                if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
+                try argv.append(arena, p);
+            }
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "rm",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                    .hint_paths = in.paths,
+                },
+            };
+        },
+
+        .mv => {
+            if (in.source.len == 0 or in.destination.len == 0) {
+                return .{ .err = "Error: git.mv: source and destination are required.\n" ++
+                    "Next step: git.mv{source=\"old.txt\", destination=\"new.txt\"}" };
+            }
+            if (try validate_path(arena, in.verb, in.source, true)) |why| return .{ .err = why };
+            if (try validate_path(arena, in.verb, in.destination, true)) |why|
+                return .{ .err = why };
+            try argv.append(arena, "mv");
+            if (in.force) try argv.append(arena, "-f");
+            try argv.appendSlice(arena, &.{ "--", in.source, in.destination });
+            const pair = try arena.dupe([]const u8, &.{ in.source, in.destination });
+            return .{
+                .ok = .{
+                    .verb = in.verb,
+                    .action = "mv",
+                    .argv = argv.items,
+                    .mutating = true,
+                    .policy = pol,
+                    .hint_paths = pair,
+                },
+            };
+        },
+    }
+}
+
+/// Executes a validated `Plan` directly via `git/run.zig` (no shell) and parses its structured
+/// result.
+pub fn execute(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+    plan: Plan,
+    in: Input,
+) Allocator.Error!OpResult {
+    const timeout_ms: i64 = if (plan.verb.is_network())
+        git_run.NETWORK_TIMEOUT_MS
+    else
+        git_run.TIMEOUT_MS;
+    const cap = try git_run.run_captured(
+        arena,
+        io,
+        env,
+        dir,
+        plan.argv,
+        OUTPUT_BYTES_MAX,
+        timeout_ms,
+    );
+    var res: OpResult = .{
+        .ok = cap.success,
+        .exit = cap.code,
+        .action = plan.action,
+        .stdout = cap.stdout,
+        .stderr = cap.stderr,
+        .changed = plan.hint_paths,
+    };
+
+    if (cap.truncated) {
+        res.ok = false;
+        res.text = try arena.print(
+            "git.{s}: output exceeded {d} KiB limit",
+            .{ plan.verb.name(), OUTPUT_BYTES_MAX >> 10 },
+        );
+        return res;
+    }
+
+    if (cap.success) {
+        try populate_success(arena, io, env, dir, plan, in, &res);
+    } else {
+        if (plan.query_conflicts) {
+            res.conflicts = try query_conflicts(arena, io, env, dir);
+        }
+        res.text = try format_failure_text(arena, plan, &res);
+    }
+    return res;
+}
+
+fn populate_success(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+    plan: Plan,
+    in: Input,
+    res: *OpResult,
+) Allocator.Error!void {
+    switch (plan.verb) {
+        .status => try parse_status(arena, res),
+        .diff => try parse_diff(arena, in.hunks, res),
+        .log => try parse_log(arena, plan.limit, res),
+        .show => try parse_show(arena, plan.from_line, in, res),
+        .blame => try parse_blame(arena, in.path, res),
+        .rev_parse => {
+            const val = trimmed(res.stdout);
+            res.sha = val;
+            res.ref = if (in.ref.len > 0) in.ref else if (in.top_level) "top_level" else "HEAD";
+            res.text = val;
+        },
+        .branches => try parse_branches(arena, plan.limit, res),
+        .tags => try parse_tags(arena, plan.limit, res),
+        .stashes => try parse_stashes(arena, plan.limit, res),
+        .branch => switch (plan.parse_mode) {
+            .branches => try parse_branches(arena, plan.limit, res),
+            else => {
+                res.branch = if (in.new_name.len > 0) in.new_name else in.name;
+                res.text = try format_mutation_text(arena, plan, res);
+            },
+        },
+        .tag => switch (plan.parse_mode) {
+            .tags => try parse_tags(arena, plan.limit, res),
+            else => {
+                res.ref = in.name;
+                res.text = try format_mutation_text(arena, plan, res);
+            },
+        },
+        .stash => switch (plan.parse_mode) {
+            .stashes => try parse_stashes(arena, plan.limit, res),
+            .stash_show => res.text = trimmed(res.stdout),
+            else => res.text = try format_mutation_text(arena, plan, res),
+        },
+        else => {
+            if (plan.query_head) {
+                const head = try query_head_info(arena, io, env, dir);
+                res.sha = head.sha;
+                res.branch = head.branch;
+            }
+            if (plan.verb == .commit and res.changed.len == 0) {
+                res.changed = try query_commit_files(arena, io, env, dir);
+            }
+            res.text = try format_mutation_text(arena, plan, res);
+        },
+    }
+}
+
+fn query_head_info(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+) Allocator.Error!struct { sha: ?[]const u8 = null, branch: ?[]const u8 = null } {
+    const sha_r = try git_run.run(arena, io, env, dir, &.{ "rev-parse", "--short", "HEAD" }, 128);
+    const br_r = try git_run.run(arena, io, env, dir, &.{
+        "rev-parse",
+        "--abbrev-ref",
+        "HEAD",
+    }, 256);
+    return .{
+        .sha = if (sha_r.success) trimmed(sha_r.output) else null,
+        .branch = if (br_r.success) trimmed(br_r.output) else null,
+    };
+}
+
+fn query_commit_files(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+) Allocator.Error![]const []const u8 {
+    const r = try git_run.run(arena, io, env, dir, &.{
+        "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "HEAD",
+    }, 64 * 1024);
+    if (!r.success) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, r.output, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trimEnd(u8, line, "\r");
+        if (t.len > 0) try out.append(arena, t);
+    }
+    return out.items;
+}
+
+fn query_conflicts(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+) Allocator.Error![]const []const u8 {
+    const r = try git_run.run(arena, io, env, dir, &.{
+        "diff",
+        "--name-only",
+        "--diff-filter=U",
+    }, 64 * 1024);
+    if (!r.success) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, r.output, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trimEnd(u8, line, "\r");
+        if (t.len > 0) try out.append(arena, t);
+    }
+    return out.items;
+}
+
+fn parse_status(arena: Allocator, res: *OpResult) Allocator.Error!void {
+    var branch: []const u8 = "";
+    var head: []const u8 = "";
+    var upstream: []const u8 = "";
+    var ahead: ?i64 = null;
+    var behind: ?i64 = null;
+    var items: std.ArrayList(StatusItem) = .empty;
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len < 2) continue;
+        switch (line[0]) {
+            '#' => {
+                const key, const val = std.mem.cutScalar(u8, line[2..], ' ') orelse
+                    .{ line[2..], "" };
+                const Key = enum {
+                    @"branch.oid",
+                    @"branch.head",
+                    @"branch.upstream",
+                    @"branch.ab",
+                };
+                const k = std.meta.stringToEnum(Key, key) orelse continue;
+                switch (k) {
+                    .@"branch.oid" => if (!std.mem.eql(u8, val, "(initial)")) {
+                        head = val[0..@min(val.len, 7)];
+                    },
+                    .@"branch.head" => branch = val,
+                    .@"branch.upstream" => upstream = val,
+                    .@"branch.ab" => {
+                        const a, const b = std.mem.cutScalar(u8, val, ' ') orelse .{ val, "" };
+                        ahead = parse_int(if (std.mem.startsWith(u8, a, "+")) a[1..] else a);
+                        behind = parse_int(if (std.mem.startsWith(u8, b, "-")) b[1..] else b);
+                    },
+                }
+            },
+            '?' => try items.append(arena, .{ .code = "??", .path = line[2..] }),
+            '1', '2', 'u' => {
+                const n: usize = if (line[0] == '1') 9 else if (line[0] == '2') 10 else 11;
+                var fields: [11][]const u8 = undefined;
+                var count: usize = 0;
+                var rest = line;
+                while (count < n - 1) : (count += 1) {
+                    const f, rest = std.mem.cutScalar(u8, rest, ' ') orelse break;
+                    fields[count] = f;
+                }
+                if (count < n - 1) continue;
+                fields[n - 1] = rest;
+                const xy = try arena.dupe(u8, fields[1]);
+                for (xy) |*c| if (c.* == '.') {
+                    c.* = ' ';
+                };
+                const path = if (line[0] == '2') blk: {
+                    const a, const b = std.mem.cutScalar(u8, fields[9], '\t') orelse
+                        break :blk fields[9];
+                    break :blk try arena.print("{s} -> {s}", .{ b, a });
+                } else fields[n - 1];
+                try items.append(arena, .{ .code = xy, .path = path });
+            },
+            else => {},
+        }
+    }
+    res.branch = if (branch.len > 0) branch else null;
+    res.sha = if (head.len > 0) head else null;
+    res.upstream = if (upstream.len > 0) upstream else null;
+    res.ahead = ahead;
+    res.behind = behind;
+    res.clean = items.items.len == 0;
+    res.items = .{ .status = items.items };
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(arena, "{s} @ {s}", .{
+        if (branch.len > 0) branch else "(detached)",
+        if (head.len > 0) head else "(no commits)",
+    });
+    if (upstream.len > 0 and ahead != null and behind != null) {
+        try buf.print(
+            arena,
+            ", upstream {s}: {d} ahead, {d} behind",
+            .{ upstream, ahead.?, behind.? },
+        );
+    }
+    try buf.print(arena, "\nstatus: {d}", .{items.items.len});
+    for (items.items, 0..) |it, i| {
+        if (i >= 40) {
+            try buf.print(arena, " ... {d} more", .{items.items.len - i});
+            break;
+        }
+        try buf.print(arena, "{s}{s} {s}", .{ if (i == 0) ": " else ", ", it.code, it.path });
+    }
+    res.text = buf.items;
+}
+
+fn parse_diff(arena: Allocator, with_hunks: bool, res: *OpResult) Allocator.Error!void {
+    var ns = res.stdout;
+    var patch: []const u8 = "";
+    if (with_hunks) {
+        if (std.mem.find(u8, ns, "\ndiff --git ")) |idx| {
+            patch = ns[idx + 1 ..];
+            ns = ns[0..idx];
+        } else if (std.mem.startsWith(u8, ns, "diff --git ")) {
+            patch = ns;
+            ns = "";
+        }
+    }
+    var items: std.ArrayList(DiffItem) = .empty;
+    var adds: i64 = 0;
+    var dels: i64 = 0;
+    var lines = std.mem.splitScalar(u8, ns, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const a, const rest = std.mem.cutScalar(u8, line, '\t') orelse continue;
+        const d, const path = std.mem.cutScalar(u8, rest, '\t') orelse continue;
+        const binary = std.mem.eql(u8, a, "-");
+        const add = parse_int(a);
+        const del = parse_int(d);
+        adds += add;
+        dels += del;
+        try items.append(arena, .{ .path = path, .add = add, .del = del, .binary = binary });
+    }
+    res.files_count = @intCast(items.items.len);
+    res.add_lines = adds;
+    res.del_lines = dels;
+    res.items = .{ .diff = items.items };
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(arena, "{s}: {d} file{s}, +{d} -{d}", .{
+        res.action,
+        items.items.len,
+        if (items.items.len == 1) "" else "s",
+        adds,
+        dels,
+    });
+    for (items.items, 0..) |it, i| {
+        if (i >= 40) {
+            try buf.print(arena, " ... {d} more", .{items.items.len - i});
+            break;
+        }
+        const sep = if (i == 0) ": " else ", ";
+        if (it.binary) {
+            try buf.print(arena, "{s}{s} (binary)", .{ sep, it.path });
+        } else {
+            try buf.print(arena, "{s}{s} +{d} -{d}", .{ sep, it.path, it.add, it.del });
+        }
+    }
+    if (with_hunks and patch.len > 0) {
+        try buf.append(arena, '\n');
+        const cap = @min(patch.len, 64 * 1024);
+        try buf.appendSlice(arena, std.mem.trimEnd(u8, patch[0..cap], "\n"));
+    }
+    res.text = buf.items;
+}
+
+fn parse_log(arena: Allocator, limit: usize, res: *OpResult) Allocator.Error!void {
+    var commits: std.ArrayList(CommitItem) = .empty;
+    var more = false;
+    var records = std.mem.splitScalar(u8, res.stdout, 1);
+    while (records.next()) |rec| {
+        if (rec.len == 0) continue;
+        var lines = std.mem.splitScalar(u8, trimmed(rec), '\n');
+        const first = std.mem.trimEnd(u8, lines.next() orelse "", "\r");
+        if (first.len == 0) continue;
+        const hash, const subject = std.mem.cutScalar(u8, first, '\t') orelse .{ first, "" };
+        var files: std.ArrayList([]const u8) = .empty;
+        while (lines.next()) |l| {
+            const t = std.mem.trimEnd(u8, l, "\r");
+            if (t.len > 0) try files.append(arena, t);
+        }
+        if (commits.items.len == limit) {
+            more = true;
+            break;
+        }
+        try commits.append(arena, .{ .hash = hash, .subject = subject, .files = files.items });
+    }
+    res.more = more;
+    res.items = .{ .commits = commits.items };
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (commits.items, 0..) |c, i| {
+        if (i > 0) try buf.append(arena, '\n');
+        try buf.print(arena, "{s} {s}", .{ c.hash, c.subject });
+    }
+    if (more) try buf.print(arena, "\n(showing {d}, more available)", .{commits.items.len});
+    res.text = buf.items;
+}
+
+fn parse_show(arena: Allocator, from_line: i64, in: Input, res: *OpResult) Allocator.Error!void {
+    if (in.rev.len > 0) res.rev = in.rev;
+    if (in.path.len > 0) res.path = in.path;
+    const start: usize = @intCast(@max(1, from_line) - 1);
+    var buf: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    var idx: usize = 0;
+    var shown: usize = 0;
+    while (lines.next()) |raw| : (idx += 1) {
+        if (idx < start) continue;
+        if (shown >= SHOW_LINES_MAX) break;
+        if (shown > 0) try buf.append(arena, '\n');
+        try buf.appendSlice(arena, std.mem.trimEnd(u8, raw, "\r"));
+        shown += 1;
+    }
+    res.text = buf.items;
+}
+
+fn parse_blame(arena: Allocator, path: []const u8, res: *OpResult) Allocator.Error!void {
+    res.path = path;
+    var items: std.ArrayList(BlameItem) = .empty;
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    var cur_sha: []const u8 = "";
+    var cur_line: i64 = 0;
+    var cur_author: []const u8 = "";
+    var cur_date: []const u8 = "";
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (line[0] == '\t') {
+            try items.append(arena, .{
+                .line = cur_line,
+                .last = cur_line,
+                .commit = cur_sha,
+                .author = cur_author,
+                .date = cur_date,
+                .text = line[1..],
+            });
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "author ")) {
+            cur_author = line["author ".len..];
+        } else if (std.mem.startsWith(u8, line, "author-time ")) {
+            cur_date = line["author-time ".len..];
+        } else if (line.len >= 40 and is_hex_prefix(line[0..40])) {
+            cur_sha = line[0..7];
+            var parts = std.mem.tokenizeScalar(u8, line, ' ');
+            _ = parts.next(); // sha
+            _ = parts.next(); // orig line
+            if (parts.next()) |final_line| cur_line = parse_int(final_line);
+        }
+    }
+    res.items = .{ .blame = items.items };
+    var buf: std.ArrayList(u8) = .empty;
+    for (items.items, 0..) |it, i| {
+        if (i > 0) try buf.append(arena, '\n');
+        try buf.print(arena, "{d} {s} {s}: {s}", .{ it.line, it.commit, it.author, it.text });
+    }
+    res.text = buf.items;
+}
+
+fn parse_branches(arena: Allocator, limit: usize, res: *OpResult) Allocator.Error!void {
+    var items: std.ArrayList(BranchItem) = .empty;
+    var current: ?[]const u8 = null;
+    var lines = std.mem.tokenizeScalar(u8, res.stdout, '\n');
+    while (lines.next()) |raw| {
+        if (items.items.len >= limit) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        var parts = std.mem.splitScalar(u8, line, '\t');
+        const head_mark = parts.next() orelse continue;
+        const name = parts.next() orelse continue;
+        const sha = parts.next() orelse "";
+        const upstream = parts.next() orelse "";
+        const full_ref = parts.next() orelse "";
+        const is_cur = std.mem.eql(u8, head_mark, "*");
+        if (is_cur) current = name;
+        try items.append(arena, .{
+            .name = name,
+            .sha = sha,
+            .current = is_cur,
+            .upstream = upstream,
+            .remote = std.mem.startsWith(u8, full_ref, "refs/remotes/"),
+        });
+    }
+    res.current = current;
+    res.branch = current;
+    res.items = .{ .branches = items.items };
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (items.items, 0..) |b, i| {
+        if (i > 0) try buf.append(arena, '\n');
+        try buf.print(arena, "{s} {s} {s}", .{ if (b.current) "*" else " ", b.name, b.sha });
+        if (b.upstream.len > 0) try buf.print(arena, " [{s}]", .{b.upstream});
+    }
+    res.text = buf.items;
+}
+
+fn parse_tags(arena: Allocator, limit: usize, res: *OpResult) Allocator.Error!void {
+    var items: std.ArrayList(TagItem) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, res.stdout, '\n');
+    while (lines.next()) |raw| {
+        if (items.items.len >= limit) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        var parts = std.mem.splitScalar(u8, line, '\t');
+        const name = parts.next() orelse continue;
+        const sha = parts.next() orelse "";
+        const subject = parts.next() orelse "";
+        try items.append(arena, .{ .name = name, .sha = sha, .subject = subject });
+    }
+    res.items = .{ .tags = items.items };
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (items.items, 0..) |t, i| {
+        if (i > 0) try buf.append(arena, '\n');
+        if (t.subject.len > 0) {
+            try buf.print(arena, "{s} {s} {s}", .{ t.name, t.sha, t.subject });
+        } else {
+            try buf.print(arena, "{s} {s}", .{ t.name, t.sha });
+        }
+    }
+    res.text = buf.items;
+}
+
+fn parse_stashes(arena: Allocator, limit: usize, res: *OpResult) Allocator.Error!void {
+    var items: std.ArrayList(StashItem) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, res.stdout, '\n');
+    var idx: i64 = 0;
+    while (lines.next()) |raw| : (idx += 1) {
+        if (items.items.len >= limit) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const ref, const subject = std.mem.cutScalar(u8, line, '\t') orelse .{ line, "" };
+        try items.append(arena, .{ .ref = ref, .index = idx, .subject = subject });
+    }
+    res.items = .{ .stashes = items.items };
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (items.items, 0..) |s, i| {
+        if (i > 0) try buf.append(arena, '\n');
+        try buf.print(arena, "{s}: {s}", .{ s.ref, s.subject });
+    }
+    res.text = buf.items;
+}
+
+fn format_mutation_text(
+    arena: Allocator,
+    plan: Plan,
+    res: *const OpResult,
+) Allocator.Error![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(arena, "git.{s}: ok", .{plan.action});
+    if (res.branch) |b| try buf.print(arena, " ({s}", .{b});
+    if (res.sha) |s| {
+        if (res.branch != null) {
+            try buf.print(arena, " @ {s})", .{s});
+        } else {
+            try buf.print(arena, " @ {s}", .{s});
+        }
+    } else if (res.branch != null) {
+        try buf.append(arena, ')');
+    }
+    if (res.changed.len > 0) {
+        try buf.print(
+            arena,
+            " [{d} file{s}]",
+            .{ res.changed.len, if (res.changed.len == 1) "" else "s" },
+        );
+    }
+    const detail = if (trimmed(res.stdout).len > 0) trimmed(res.stdout) else trimmed(res.stderr);
+    if (detail.len > 0) {
+        const cap = @min(detail.len, 2048);
+        try buf.print(arena, "\n{s}", .{detail[0..cap]});
+    }
+    return buf.items;
+}
+
+fn format_failure_text(
+    arena: Allocator,
+    plan: Plan,
+    res: *const OpResult,
+) Allocator.Error![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(arena, "git.{s} failed (exit {d})", .{ plan.action, res.exit });
+    if (res.conflicts.len > 0) {
+        try buf.print(
+            arena,
+            ": {d} conflict{s} (",
+            .{ res.conflicts.len, if (res.conflicts.len == 1) "" else "s" },
+        );
+        for (res.conflicts, 0..) |c, i| {
+            if (i > 0) try buf.appendSlice(arena, ", ");
+            try buf.appendSlice(arena, c);
+        }
+        try buf.append(arena, ')');
+    }
+    const detail = if (trimmed(res.stderr).len > 0) trimmed(res.stderr) else trimmed(res.stdout);
+    if (detail.len > 0) {
+        const cap = @min(detail.len, 2048);
+        try buf.print(arena, "\n{s}", .{detail[0..cap]});
+    }
+    return buf.items;
+}
+
+fn trimmed(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
+fn parse_int(s: []const u8) i64 {
+    return std.fmt.parseInt(i64, s, 10) catch 0;
+}
+
+fn is_hex_prefix(s: []const u8) bool {
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+const testing = std.testing;
+
+test "git ops: closed enum validation and flag-injection rejection" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Unknown enum values give actionable Error + Next step naming valid options.
+    const bad_reset = try validate(arena, .{ .verb = .reset, .mode = "nuke" });
+    try testing.expect(bad_reset == .err);
+    try testing.expect(
+        std.mem.find(u8, bad_reset.err, "Error: git.reset: unknown mode \"nuke\"") != null,
+    );
+    try testing.expect(std.mem.find(u8, bad_reset.err, "soft, mixed, hard, merge, keep") != null);
+    try testing.expect(std.mem.find(u8, bad_reset.err, "Next step:") != null);
+
+    const bad_merge = try validate(arena, .{ .verb = .merge, .ref = "main", .mode = "octopus" });
+    try testing.expect(bad_merge == .err);
+    try testing.expect(
+        std.mem.find(u8, bad_merge.err, "default, ff_only, no_ff, squash, abort, continue") != null,
+    );
+
+    const bad_push = try validate(arena, .{ .verb = .push, .remote = "origin", .mode = "force" });
+    try testing.expect(bad_push == .err);
+    try testing.expect(
+        std.mem.find(u8, bad_push.err, "normal, force_with_lease, tags, delete") != null,
+    );
+
+    // Flag injection rejected on refs, branches, tags, remotes, refspecs.
+    for ([_]Input{
+        .{ .verb = .@"switch", .branch = "--orphan" },
+        .{ .verb = .branch, .action = "delete", .name = "-D" },
+        .{ .verb = .tag, .action = "create", .name = "--delete" },
+        .{ .verb = .merge, .ref = "--allow-unrelated-histories" },
+        .{ .verb = .cherry_pick, .rev = "--exec=sh" },
+        .{ .verb = .rebase, .onto = "--exec=sh" },
+        .{ .verb = .fetch, .remote = "--upload-pack=sh" },
+        .{ .verb = .push, .remote = "origin", .refspec = "+main" },
+        .{ .verb = .push, .remote = "origin", .refspec = ":main" },
+        .{ .verb = .rev_parse, .ref = "--git-dir" },
+    }) |bad| {
+        const v = try validate(arena, bad);
+        try testing.expect(v == .err);
+    }
+
+    // Direct .git/ path writes are rejected.
+    const bad_add = try validate(arena, .{ .verb = .add, .paths = &.{".git/config"} });
+    try testing.expect(bad_add == .err);
+    try testing.expect(std.mem.find(u8, bad_add.err, ".git/") != null);
+}
+
+test "git ops: policy classification matches bash git actions and hard locks" {
+    const push_force = classify_policy(.{ .verb = .push, .mode = "force_with_lease" });
+    try testing.expectEqualStrings("push.force", push_force.git_target.?);
+    try testing.expectEqualStrings(
+        "git push --force / --delete / +refspec",
+        push_force.hard_lock.?,
+    );
+
+    const push_del = classify_policy(.{ .verb = .push, .mode = "delete" });
+    try testing.expectEqualStrings("push.delete", push_del.git_target.?);
+    try testing.expectEqualStrings("git push --force / --delete / +refspec", push_del.hard_lock.?);
+
+    const push_norm = classify_policy(.{ .verb = .push, .mode = "normal" });
+    try testing.expectEqualStrings("push", push_norm.git_target.?);
+    try testing.expect(push_norm.hard_lock == null);
+
+    const reset_hard = classify_policy(.{ .verb = .reset, .mode = "hard" });
+    try testing.expectEqualStrings("reset.hard", reset_hard.git_target.?);
+    try testing.expectEqualStrings("git reset --hard", reset_hard.hard_lock.?);
+
+    const branch_del = classify_policy(.{ .verb = .branch, .action = "delete", .name = "x" });
+    try testing.expectEqualStrings("branch.delete", branch_del.git_target.?);
+    try testing.expect(branch_del.mutating);
+
+    const branch_list = classify_policy(.{ .verb = .branch, .action = "list" });
+    try testing.expect(branch_list.git_target == null);
+    try testing.expect(!branch_list.mutating);
+
+    const stash_drop = classify_policy(.{ .verb = .stash, .action = "drop" });
+    try testing.expectEqualStrings("stash.drop", stash_drop.git_target.?);
+    try testing.expect(stash_drop.mutating);
+
+    const restore_dot = classify_policy(.{ .verb = .restore, .paths = &.{"."} });
+    try testing.expectEqualStrings(
+        "git restore . (discards every change)",
+        restore_dot.hard_lock.?,
+    );
+
+    const restore_staged_dot = classify_policy(.{
+        .verb = .restore,
+        .staged = true,
+        .paths = &.{"."},
+    });
+    try testing.expect(restore_staged_dot.hard_lock == null);
+}

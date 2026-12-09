@@ -328,6 +328,7 @@ const GitField = enum {
     paths,
     names,
     hunks,
+    staged,
     log,
     files,
     context,

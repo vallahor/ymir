@@ -1062,6 +1062,24 @@ pub const BashWrapper = enum {
     git_log,
     git_show,
     git_blame,
+    git_rev_parse,
+    git_branch,
+    git_tag,
+    git_stash,
+    git_add,
+    git_commit,
+    git_merge,
+    git_cherry_pick,
+    git_rebase,
+    git_switch,
+    git_restore,
+    git_reset,
+    git_fetch,
+    git_pull,
+    git_push,
+    git_rm,
+    git_mv,
+    git_worktree,
 };
 
 pub const BashNudge = struct {
@@ -1118,7 +1136,32 @@ const SHELL_PREFIXES = std.StaticStringMap(ShellPrefix).initComptime(.{
     .{ "time", .time },
 });
 
-const GitSubcmd = enum { status, diff, log, show, blame };
+const GitSubcmd = enum {
+    status,
+    diff,
+    log,
+    show,
+    blame,
+    rev_parse,
+    branch,
+    tag,
+    stash,
+    add,
+    commit,
+    merge,
+    cherry_pick,
+    rebase,
+    @"switch",
+    checkout,
+    restore,
+    reset,
+    fetch,
+    pull,
+    push,
+    rm,
+    mv,
+    worktree,
+};
 
 const GIT_SUBCMDS = std.StaticStringMap(GitSubcmd).initComptime(.{
     .{ "status", .status },
@@ -1126,6 +1169,25 @@ const GIT_SUBCMDS = std.StaticStringMap(GitSubcmd).initComptime(.{
     .{ "log", .log },
     .{ "show", .show },
     .{ "blame", .blame },
+    .{ "rev-parse", .rev_parse },
+    .{ "branch", .branch },
+    .{ "tag", .tag },
+    .{ "stash", .stash },
+    .{ "add", .add },
+    .{ "commit", .commit },
+    .{ "merge", .merge },
+    .{ "cherry-pick", .cherry_pick },
+    .{ "rebase", .rebase },
+    .{ "switch", .@"switch" },
+    .{ "checkout", .checkout },
+    .{ "restore", .restore },
+    .{ "reset", .reset },
+    .{ "fetch", .fetch },
+    .{ "pull", .pull },
+    .{ "push", .push },
+    .{ "rm", .rm },
+    .{ "mv", .mv },
+    .{ "worktree", .worktree },
 });
 
 const GitGlobalOpt = enum { value, flag };
@@ -1668,11 +1730,21 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
             .text = "hint: avoid git status in bash. Next step: text(query{from=\"status\"})",
         },
         .diff => blk: {
+            var is_staged = false;
             for (rest) |arg| {
                 if (std.mem.eql(u8, arg, "--")) break;
                 if (std.mem.eql(u8, arg, "--cached") or std.mem.eql(u8, arg, "--staged")) {
-                    break :blk null;
+                    is_staged = true;
+                    break;
                 }
+            }
+            if (is_staged) {
+                break :blk .{
+                    .kind = .git_diff,
+                    .text = "hint: avoid git diff --cached in bash. Next step: " ++
+                        "text(git{staged=true, hunks=true}) or " ++
+                        "text(query{from=\"diff\", staged=true})",
+                };
             }
             break :blk .{
                 .kind = .git_diff,
@@ -1733,6 +1805,91 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
                     .{std.json.fmt(target, .{})},
                 ),
             };
+        },
+        .rev_parse => .{
+            .kind = .git_rev_parse,
+            .text = "hint: avoid git rev-parse in bash. Next step: " ++
+                "text(git.rev_parse{ref=\"HEAD\", short=true})",
+        },
+        .branch => .{
+            .kind = .git_branch,
+            .text = "hint: avoid git branch in bash. Next step: " ++
+                "text(git.branches{}) or text(git.branch{action=\"create\", name=\"...\"})",
+        },
+        .tag => .{
+            .kind = .git_tag,
+            .text = "hint: avoid git tag in bash. Next step: " ++
+                "text(git.tags{}) or text(git.tag{action=\"create\", name=\"v1.0.0\"})",
+        },
+        .stash => .{
+            .kind = .git_stash,
+            .text = "hint: avoid git stash in bash. Next step: " ++
+                "text(git.stashes{}) or text(git.stash{action=\"push\", message=\"wip\"})",
+        },
+        .add => .{
+            .kind = .git_add,
+            .text = "hint: avoid git add in bash. Next step: " ++
+                "text(git.add{paths={\"...\"}}) or text(git.add{all=true})",
+        },
+        .commit => .{
+            .kind = .git_commit,
+            .text = "hint: avoid git commit in bash. Next step: " ++
+                "text(git.commit{message=\"...\"})",
+        },
+        .merge => .{
+            .kind = .git_merge,
+            .text = "hint: avoid git merge in bash. Next step: text(git.merge{ref=\"main\"})",
+        },
+        .cherry_pick => .{
+            .kind = .git_cherry_pick,
+            .text = "hint: avoid git cherry-pick in bash. Next step: " ++
+                "text(git.cherry_pick{rev=\"SHA\"})",
+        },
+        .rebase => .{
+            .kind = .git_rebase,
+            .text = "hint: avoid git rebase in bash. Next step: text(git.rebase{onto=\"main\"})",
+        },
+        .@"switch", .checkout => .{
+            .kind = .git_switch,
+            .text = "hint: avoid git switch/checkout in bash. Next step: " ++
+                "text(git.switch{branch=\"...\"}) or text(git.restore{paths={\"...\"}})",
+        },
+        .restore => .{
+            .kind = .git_restore,
+            .text = "hint: avoid git restore in bash. Next step: " ++
+                "text(git.restore{paths={\"...\"}})",
+        },
+        .reset => .{
+            .kind = .git_reset,
+            .text = "hint: avoid git reset in bash. Next step: " ++
+                "text(git.reset{mode=\"mixed\", ref=\"HEAD\"})",
+        },
+        .fetch => .{
+            .kind = .git_fetch,
+            .text = "hint: avoid git fetch in bash. Next step: text(git.fetch{remote=\"origin\"})",
+        },
+        .pull => .{
+            .kind = .git_pull,
+            .text = "hint: avoid git pull in bash. Next step: " ++
+                "text(git.pull{remote=\"origin\", ff_only=true})",
+        },
+        .push => .{
+            .kind = .git_push,
+            .text = "hint: avoid git push in bash. Next step: text(git.push{remote=\"origin\"})",
+        },
+        .rm => .{
+            .kind = .git_rm,
+            .text = "hint: avoid git rm in bash. Next step: text(git.rm{paths={\"...\"}})",
+        },
+        .mv => .{
+            .kind = .git_mv,
+            .text = "hint: avoid git mv in bash. Next step: " ++
+                "text(git.mv{source=\"a\", destination=\"b\"})",
+        },
+        .worktree => .{
+            .kind = .git_worktree,
+            .text = "hint: avoid manual git worktree in bash. Next step: " ++
+                "subagent.code{task=..., accept={\"<check>\"}}",
         },
     };
 }
@@ -2446,6 +2603,7 @@ const QueryField = enum {
     rev,
     range,
     base,
+    staged,
     window,
     symbol,
     from_line,
@@ -3434,6 +3592,43 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
         },
         .{ .cmd = "FOO=1 env ls -la src", .kind = .ls, .expect_sub = "tools.ls{path=\"src\"}" },
         .{ .cmd = "echo ok && du -sh docs", .kind = .du, .expect_sub = "stat{path=\"docs\"}.text" },
+        .{
+            .cmd = "git diff --cached",
+            .kind = .git_diff,
+            .expect_sub = "git{staged=true, hunks=true}",
+        },
+        .{
+            .cmd = "git diff --staged --stat",
+            .kind = .git_diff,
+            .expect_sub = "query{from=\"diff\", staged=true}",
+        },
+        .{ .cmd = "git add src/a.zig", .kind = .git_add, .expect_sub = "git.add{" },
+        .{ .cmd = "git commit -m 'msg'", .kind = .git_commit, .expect_sub = "git.commit{" },
+        .{ .cmd = "git merge main", .kind = .git_merge, .expect_sub = "git.merge{" },
+        .{
+            .cmd = "git cherry-pick abc123",
+            .kind = .git_cherry_pick,
+            .expect_sub = "git.cherry_pick{",
+        },
+        .{ .cmd = "git rebase main", .kind = .git_rebase, .expect_sub = "git.rebase{" },
+        .{
+            .cmd = "git rev-parse --short HEAD",
+            .kind = .git_rev_parse,
+            .expect_sub = "git.rev_parse{",
+        },
+        .{ .cmd = "git tag v1.0", .kind = .git_tag, .expect_sub = "git.tag{" },
+        .{ .cmd = "git stash push -m wip", .kind = .git_stash, .expect_sub = "git.stash{" },
+        .{ .cmd = "git switch -c feat", .kind = .git_switch, .expect_sub = "git.switch{" },
+        .{ .cmd = "git checkout main", .kind = .git_switch, .expect_sub = "git.switch{" },
+        .{ .cmd = "git branch -d old", .kind = .git_branch, .expect_sub = "git.branch{" },
+        .{ .cmd = "git reset --hard HEAD", .kind = .git_reset, .expect_sub = "git.reset{" },
+        .{ .cmd = "git restore src/a.zig", .kind = .git_restore, .expect_sub = "git.restore{" },
+        .{ .cmd = "git fetch origin", .kind = .git_fetch, .expect_sub = "git.fetch{" },
+        .{ .cmd = "git pull origin main", .kind = .git_pull, .expect_sub = "git.pull{" },
+        .{ .cmd = "git push origin main", .kind = .git_push, .expect_sub = "git.push{" },
+        .{ .cmd = "git rm old.txt", .kind = .git_rm, .expect_sub = "git.rm{" },
+        .{ .cmd = "git mv a.txt b.txt", .kind = .git_mv, .expect_sub = "git.mv{" },
+        .{ .cmd = "git worktree add ../wt", .kind = .git_worktree, .expect_sub = "subagent.code{" },
     };
     for (positive) |case| {
         const got = (try bash_wrapper_nudge(arena, case.cmd)) orelse {
@@ -3448,10 +3643,6 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
     const negative = [_][]const u8{
         "zig build check",
         "zig build test_server -Dfilter=codemode",
-        "git commit -m 'msg'",
-        "git merge main",
-        "git diff --cached",
-        "git diff --staged --stat",
         "cat > out.txt",
         "cat <<EOF\nhello\nEOF",
         "tail -f run.log",

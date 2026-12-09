@@ -25,7 +25,8 @@ pub const SCHEMA = "{\"type\":\"object\",\"properties\":{\"base\":{\"type\":\"st
     "\"string\",\"description\":\"another repo or worktree folder\"},\"paths\":{\"type\":" ++
     "\"array\",\"items\":{\"type\":\"string\"}},\"names\":{\"type\":\"array\",\"items\":" ++
     "{\"type\":\"string\"},\"description\":\"hunks that hold one of these\"},\"hunks\":" ++
-    "{\"type\":\"boolean\",\"description\":\"every hunk\"},\"log\":{\"type\":\"integer\"}," ++
+    "{\"type\":\"boolean\",\"description\":\"every hunk\"},\"staged\":{\"type\":\"boolean\"," ++
+    "\"description\":\"index-only diff (git diff --cached)\"},\"log\":{\"type\":\"integer\"}," ++
     "\"files\":{\"type\":\"boolean\",\"description\":\"changed files per commit\"}," ++
     "\"context\":{\"type\":\"integer\"},\"symbols\":{\"type\":\"boolean\",\"description\":" ++
     "\"the changed definitions per file, not the patch; with show: the file's outline\"}," ++
@@ -98,6 +99,7 @@ pub fn call(
         .paths = try list_of(arena, fields, "paths"),
         .names = try list_of(arena, fields, "names"),
         .hunks = flag_of(fields, "hunks"),
+        .staged = flag_of(fields, "staged"),
         .log = int_of(fields, "log"),
         .files = flag_of(fields, "files"),
         .context = int_of(fields, "context"),

@@ -274,6 +274,8 @@ pub const StateOptions = struct {
     log: i64 = 0,
     /// The changed files of each listed commit.
     files: bool = false,
+    /// Index-only diff (`git diff --cached`), scoped by paths/names/context.
+    staged: bool = false,
     /// Context lines of a hunk (0: 3; at most 20).
     context: i64 = 0,
     finder: ?Finder = null,
@@ -347,6 +349,7 @@ fn diff_args(
     arena: Allocator,
     with_patch: bool,
     check: bool,
+    staged: bool,
     context: i64,
     from: []const u8,
     to: []const u8,
@@ -354,6 +357,7 @@ fn diff_args(
 ) Allocator.Error![]const []const u8 {
     var a: std.ArrayList([]const u8) = .empty;
     try a.appendSlice(arena, &.{ "diff", "--no-color", "--no-ext-diff", "--no-textconv" });
+    if (staged) try a.append(arena, "--cached");
     if (check) {
         try a.append(arena, "--check");
     } else if (with_patch) {
@@ -401,6 +405,7 @@ pub fn refusal(arena: Allocator, o: StateOptions) Allocator.Error!?[]const u8 {
     const given = @as(u8, @intFromBool(o.base.len > 0)) + @intFromBool(o.rev.len > 0) +
         @intFromBool(o.range.len > 0);
     if (given > 1) return "give one of base, rev or range";
+    if (o.staged and given > 0) return "staged cannot be combined with base, rev or range";
     return null;
 }
 
@@ -450,11 +455,11 @@ pub fn state(
         log_h = try git.start(arena, log_args.items);
         ns_h = try git.start(
             arena,
-            try diff_args(arena, with_patch, false, context, "HEAD", "", spec),
+            try diff_args(arena, with_patch, false, o.staged, context, "HEAD", "", spec),
         );
         ck_h = try git.start(
             arena,
-            try diff_args(arena, with_patch, true, context, "HEAD", "", spec),
+            try diff_args(arena, with_patch, true, o.staged, context, "HEAD", "", spec),
         );
     }
     var st_args: std.ArrayList([]const u8) = .empty;
@@ -647,11 +652,11 @@ pub fn state(
         _ = try wait_git(Git, git, arena, &ck_h);
         ns_h = try git.start(
             arena,
-            try diff_args(arena, with_patch, false, context, from, to, spec),
+            try diff_args(arena, with_patch, false, o.staged, context, from, to, spec),
         );
         ck_h = try git.start(
             arena,
-            try diff_args(arena, with_patch, true, context, from, to, spec),
+            try diff_args(arena, with_patch, true, o.staged, context, from, to, spec),
         );
     } else if (!plain) {
         if (nlog > 0 and oid.len > 0) {
@@ -660,11 +665,11 @@ pub fn state(
         }
         ns_h = try git.start(
             arena,
-            try diff_args(arena, with_patch, false, context, from, to, spec),
+            try diff_args(arena, with_patch, false, false, context, from, to, spec),
         );
         ck_h = try git.start(
             arena,
-            try diff_args(arena, with_patch, true, context, from, to, spec),
+            try diff_args(arena, with_patch, true, false, context, from, to, spec),
         );
     }
     if (rev_msg_h != null) {
@@ -817,7 +822,11 @@ pub fn state(
         try t.append(arena, '\n');
     }
     try state_log(arena, &t, commits.items, if (log_more) @min(nlog * 2, STATE_LOG_MAX) else 0);
-    const what = if (plain) "uncommitted" else if (o.rev.len > 0) "commit" else if (o.base.len > 0)
+    const what = if (plain)
+        (if (o.staged) "staged" else "uncommitted")
+    else if (o.rev.len > 0)
+        "commit"
+    else if (o.base.len > 0)
         "vs fork point"
     else
         try arena.print("{s} to {s}", .{ if (three) from[0..@min(from.len, 12)] else from, to });
@@ -896,7 +905,11 @@ pub fn state(
         }
         try b.appendSlice(arena, "]}");
     }
-    try b.print(arena, "],\"more\":{}}},\"diff\":{{\"from\":{f}", .{ log_more, q(from, .{}) });
+    try b.print(
+        arena,
+        "],\"more\":{}}},\"diff\":{{\"from\":{f},\"staged\":{}",
+        .{ log_more, q(from, .{}), o.staged },
+    );
     try b.print(arena, ",\"files\":{d},\"add\":{d},\"del\":{d},\"items\":[", .{
         stat.items.len, adds, dels,
     });

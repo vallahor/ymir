@@ -15,6 +15,7 @@ const catalog_module = @import("catalog.zig");
 const Helper = @import("helpers.zig").Helper;
 const trace_module = @import("trace.zig");
 const hint_module = @import("hint.zig");
+const git_ops = @import("../git/ops.zig");
 
 /// The calls the summary lists before it counts the rest.
 pub const CALLS_SHOWN: u32 = 16;
@@ -396,6 +397,11 @@ const Walk = struct {
                     const key = ast.str_text(@intCast(callee.v));
                     const tool = walk.catalog.find(key) orelse return .write;
                     return if (tool.effect == .read) .read else .write;
+                }
+                if (std.mem.eql(u8, library, "git")) {
+                    const key = ast.str_text(@intCast(callee.v));
+                    const verb = std.meta.stringToEnum(git_ops.Verb, key) orelse return .write;
+                    return if (verb.might_mutate()) .write else .read;
                 }
                 if (walk.global_fn[table.name] != 0) return .write;
                 return if (PURE_LIBRARIES.has(library)) .none else .write;

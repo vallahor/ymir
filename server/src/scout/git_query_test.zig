@@ -694,3 +694,56 @@ test "git_query: empty paths still pass -- separator to disambiguate refs from w
     try testing.expect(!coupled.failed);
     try testing.expect(coupled.total >= 1);
 }
+
+test "git_query: staged diff and hunks return index-only changes and reject invalid combinations" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fx = try build_fixture(arena, io);
+    defer fx.deinit();
+
+    // Fixture already has src/staged.zig (staged), src/solo.zig (unstaged), and src/untracked.zig.
+    const diff_json = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"from\":\"diff\",\"staged\":true}",
+        .{},
+    );
+    const staged_diff = try git_query.execute_json(io, arena, &fx.env, fx.root, diff_json, .{});
+    try testing.expect(!staged_diff.failed);
+    try testing.expectEqual(@as(usize, 1), staged_diff.total);
+    try testing.expectEqualStrings("src/staged.zig", row_str(staged_diff.rows[0], "path"));
+    try testing.expectEqualStrings("A", row_str(staged_diff.rows[0], "status"));
+
+    const hunks_json = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"from\":\"hunks\",\"staged\":true,\"paths\":[\"src/staged.zig\"]}",
+        .{},
+    );
+    const staged_hunks = try git_query.execute_json(io, arena, &fx.env, fx.root, hunks_json, .{});
+    try testing.expect(!staged_hunks.failed);
+    try testing.expectEqual(@as(usize, 1), staged_hunks.total);
+    try testing.expectEqualStrings("src/staged.zig", row_str(staged_hunks.rows[0], "path"));
+    const snippet = row_str(staged_hunks.rows[0], "snippet");
+    try testing.expect(std.mem.find(u8, snippet, "+pub const STAGED = true;") != null);
+
+    // Negative: staged on unsupported table and staged combined with rev.
+    const bad_tbl = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .commits,
+        .staged = true,
+    }, .{});
+    try testing.expect(bad_tbl.failed);
+    try testing.expect(std.mem.find(u8, bad_tbl.text, "Error:") != null);
+    try testing.expect(std.mem.find(u8, bad_tbl.text, "Next step:") != null);
+
+    const bad_combo = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .diff,
+        .staged = true,
+        .rev = "HEAD",
+    }, .{});
+    try testing.expect(bad_combo.failed);
+    try testing.expect(std.mem.find(u8, bad_combo.text, "Error:") != null);
+}

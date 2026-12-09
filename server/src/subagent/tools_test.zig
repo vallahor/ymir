@@ -2762,8 +2762,8 @@ test "coordination tools: a script sees the reference names and flags; helpers k
             "having, order, limit, offset, count, format, by, value, slice, full, with, " ++
             "continue, cursor, recall, queries, id, match, pattern, inside, not_inside, " ++
             "contains, " ++
-            "literal, captures, of, project, partial, rev, range, base, window, symbol, " ++
-            "from_line, to_line, callee, tail, to, pipe\n" ++
+            "literal, captures, of, project, partial, rev, range, base, staged, window, " ++
+            "symbol, from_line, to_line, callee, tail, to, pipe\n" ++
             "start_subagent: [string \"codemode\"]:1: attempt to call a nil value (field '?')",
         calls.text,
     );

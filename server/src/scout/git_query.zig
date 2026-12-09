@@ -65,6 +65,8 @@ pub const QueryRequest = struct {
     range: []const u8 = "",
     /// Optional base ref (e.g. "main").
     base: []const u8 = "",
+    /// Index-only diff (`git diff --cached`) for `diff` and `hunks`.
+    staged: bool = false,
     /// Optional repo-relative path (required for `blame` and `symbol_history`).
     path: []const u8 = "",
     /// Optional list of repo-relative paths.
@@ -211,6 +213,7 @@ pub fn execute_json(
         .rev = json_string(obj.get("rev")),
         .range = json_string(obj.get("range")),
         .base = json_string(obj.get("base")),
+        .staged = if (obj.get("staged")) |v| (v == .bool and v.bool) else false,
         .path = json_string(obj.get("path")),
         .paths = try file_query.parse_string_array(arena, obj.get("paths")),
         .symbol = json_string(obj.get("symbol")),
@@ -256,6 +259,22 @@ pub fn execute(
     }
     if (try validate_ref(arena, "base", req.base)) |err_msg| {
         return file_query.fail_result(err_msg);
+    }
+    if (req.staged) {
+        if (req.table != .diff and req.table != .hunks) {
+            return file_query.fail_result(
+                "Error: git_query: \"staged\" is supported only for \"diff\" and \"hunks\".\n" ++
+                    "Next step: query{from=\"diff\", staged=true} or " ++
+                    "query{from=\"hunks\", staged=true}",
+            );
+        }
+        if (req.rev.len > 0 or req.range.len > 0 or req.base.len > 0) {
+            return file_query.fail_result(
+                "Error: git_query: \"staged\" cannot be combined with " ++
+                    "\"rev\", \"range\", or \"base\".\n" ++
+                    "Next step: query{from=\"diff\", staged=true}",
+            );
+        }
     }
 
     const validated_paths = try validate_path_filters(arena, req.path, req.paths);
@@ -525,7 +544,9 @@ fn exec_hunks(
             "--dst-prefix=b/",
             "-U3",
         });
-        if (req.range.len > 0) {
+        if (req.staged) {
+            try args.append(arena, "--cached");
+        } else if (req.range.len > 0) {
             try args.append(arena, req.range);
         } else if (req.base.len > 0) {
             try args.append(arena, req.base);
@@ -1445,7 +1466,9 @@ fn build_diff_args(
             mode_flag,
             "-z",
         });
-        if (req.range.len > 0) {
+        if (req.staged) {
+            try args.append(arena, "--cached");
+        } else if (req.range.len > 0) {
             try args.append(arena, req.range);
         } else if (req.base.len > 0) {
             try args.append(arena, req.base);

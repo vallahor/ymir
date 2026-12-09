@@ -80,8 +80,9 @@ pub const READ_ONLY_PROGRAMS = [_][]const u8{
 
 /// Git sub-commands that only read.
 pub const READ_ONLY_GIT = [_][]const u8{
-    "status",    "diff",     "log",  "show",     "blame",
-    "rev-parse", "ls-files", "grep", "describe", "shortlog",
+    "status",       "diff",        "log",      "show",       "blame",
+    "rev-parse",    "ls-files",    "grep",     "describe",   "shortlog",
+    "for-each-ref", "branch.list", "tag.list", "stash.list", "stash.show",
 };
 
 /// The verdict on one action. The strings are views into the policy or static text.

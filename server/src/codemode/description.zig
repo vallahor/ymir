@@ -100,9 +100,11 @@ const HEAD_SEARCH =
     "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; structured items have " ++
     "path,line,col,text,symbol,kind; tools.ls{path=\"src\"}; " ++
     "tools.find{path=\"src\",pattern=\"*.c\"}.\n" ++
-    "  Repo: git{base?,rev?,range?,paths?,names?,log?,show=\"REV:PATH\"," ++
-    "blame={path,from?,to?}} (hunks=true: patches; no stat/diff/patch/staged fields; index: " ++
-    "tools.bash{command=\"git diff --cached\"}). lessons{about?, file?, symbol?, topic?, " ++
+    "  Repo: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
+    "blame={path,from?,to?}} (e.g. git{staged=true,hunks=true}); typed verbs " ++
+    "git.add|commit|switch|branch|tag|stash|merge|rebase|cherry_pick|restore|reset|" ++
+    "fetch|pull|push|rev_parse|rm|mv (signature(\"git\")). " ++
+    "lessons{about?, file?, symbol?, topic?, " ++
     "limit?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; " ++
     "tools.skill{load|select|drop|deselect=\"name\"}.\n\n" ++
     "Combos:\n" ++
@@ -121,7 +123,7 @@ const HEAD_SEARCH =
     "after=\"^[#]include \",last=true}}})\n" ++
     \\Repo state: text(git{})
     \\
-    ++ "\nShell to codemode (bash stays for builds, git commit/merge and project scripts; " ++
+    ++ "\nShell to codemode (bash stays for builds and project scripts; " ++
     "inline interpreter one-liners are blocked in bash, use Lua):\n" ++
     \\  cat/sed/head -> tools.read{path="src/a.c",offset=10,limit=31}; wc -l -> tools.read({path="src/a.c",limit=1},{structured=true}).total
     ++ "\n  rg/grep/find/jq/git -> query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|" ++
@@ -459,7 +461,9 @@ test "reference: codemode payload failure contract" {
         "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
             "lesson{topic, title?, symptom, cause, fix, cites?}",
         "long brackets, as in [=[a\\.b]=]",
-        "no stat/diff/patch/staged fields",
+        "git{staged=true,hunks=true}",
+        "git.add|commit|switch|branch|tag|stash|merge|rebase|cherry_pick|" ++
+            "restore|reset|fetch|pull|push|rev_parse|rm|mv",
         "text containing ]=] needs [==[...]==]",
         "signature(name), contract(name): the full form",
         "text(pick(r,{\"path\",\"line\"}))",
@@ -481,6 +485,8 @@ test "reference: codemode payload failure contract" {
     try testing.expect(std.mem.find(u8, head, "a failure raises (a bash exit other than 0 too)") ==
         null);
     try testing.expect(std.mem.find(u8, head, "tools.bash{command=\"ls src\"}") == null);
+    try testing.expect(std.mem.find(u8, head, "git diff --cached") == null);
+    try testing.expect(std.mem.find(u8, head, "git commit/merge") == null);
 }
 
 /// The fixed project of the form tests: two project lines, a tree-sitter grammar, no LSP server.

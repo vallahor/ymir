@@ -2540,3 +2540,113 @@ test "orch-role b3: native subagent tools pass through policy gate" {
         spec_out.actions[0].target,
     );
 }
+
+test "policy: git_op enforces exact git actions, role boundaries, and hard locks" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var main_policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer main_policy.deinit();
+    var fixed: FixedRuns = .{ .model = "main-model" };
+
+    // Destructive operations trigger exact hard locks matching bash git_lock.
+    for ([_]struct { args: []const u8, lock: []const u8 }{
+        .{
+            .args = "{\"verb\":\"push\",\"remote\":\"origin\",\"mode\":\"force_with_lease\"}",
+            .lock = "git push --force / --delete / +refspec",
+        },
+        .{
+            .args = "{\"verb\":\"push\",\"remote\":\"origin\"," ++
+                "\"mode\":\"delete\",\"refspec\":\"x\"}",
+            .lock = "git push --force / --delete / +refspec",
+        },
+        .{
+            .args = "{\"verb\":\"reset\",\"mode\":\"hard\",\"ref\":\"HEAD\"}",
+            .lock = "git reset --hard",
+        },
+        .{
+            .args = "{\"verb\":\"restore\",\"paths\":[\".\"]}",
+            .lock = "git restore . (discards every change)",
+        },
+        .{ .args = "{\"verb\":\"add\",\"paths\":[\".git/config\"]}", .lock = "writes to .git/" },
+    }) |case| {
+        const res = try actions_of(arena, &main_policy, .{
+            .tool = "git_op",
+            .args = case.args,
+            .runs = fixed.runs(),
+        }, .{});
+        try testing.expect(res.refusal != null);
+        try testing.expect(res.refusal.?.lock);
+        try testing.expectEqualStrings(case.lock, res.refusal.?.why);
+    }
+
+    // restore --staged . does NOT hit the worktree discard hard lock.
+    const staged_restore = try actions_of(arena, &main_policy, .{
+        .tool = "git_op",
+        .args = "{\"verb\":\"restore\",\"staged\":true,\"paths\":[\".\"]}",
+        .runs = fixed.runs(),
+    }, .{});
+    try testing.expect(staged_restore.refusal == null);
+
+    // Subagent role asks before push and branch.delete (matching bash rules).
+    var sub_policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .workspace = "/p",
+    });
+    defer sub_policy.deinit();
+    sub_policy.role = .subagent;
+    for ([_][]const u8{
+        "{\"verb\":\"push\",\"remote\":\"origin\"}",
+        "{\"verb\":\"branch\",\"action\":\"delete\",\"name\":\"feat\"}",
+    }) |args| {
+        const out = try check(arena, &sub_policy, .{
+            .tool = "git_op",
+            .args = args,
+            .runs = fixed.runs(),
+        }, .subagent, .{}, .{});
+        try testing.expectEqual(Decision.ask, out.verdict.decision);
+        try testing.expectEqual(Decision.deny, out.decision);
+    }
+
+    // Reviewer role denies mutating git_op verbs and allows read-only git_op verbs.
+    var rev_policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .workspace = "/p",
+    });
+    defer rev_policy.deinit();
+    rev_policy.role = .reviewer;
+    for ([_][]const u8{
+        "{\"verb\":\"commit\",\"message\":\"x\"}",
+        "{\"verb\":\"add\",\"paths\":[\"a.zig\"]}",
+        "{\"verb\":\"rebase\",\"onto\":\"main\"}",
+        "{\"verb\":\"stash\",\"action\":\"drop\"}",
+    }) |args| {
+        const out = try check(arena, &rev_policy, .{
+            .tool = "git_op",
+            .args = args,
+            .runs = fixed.runs(),
+        }, .subagent, .{}, .{});
+        try testing.expectEqual(Decision.deny, out.decision);
+    }
+    for ([_][]const u8{
+        "{\"verb\":\"status\"}",
+        "{\"verb\":\"rev_parse\",\"ref\":\"HEAD\"}",
+        "{\"verb\":\"branches\"}",
+        "{\"verb\":\"tags\"}",
+        "{\"verb\":\"stashes\"}",
+        "{\"verb\":\"branch\",\"action\":\"list\"}",
+        "{\"verb\":\"stash\",\"action\":\"list\"}",
+    }) |args| {
+        const out = try check(arena, &rev_policy, .{
+            .tool = "git_op",
+            .args = args,
+            .runs = fixed.runs(),
+        }, .subagent, .{}, .{});
+        try testing.expectEqual(Decision.allow, out.decision);
+    }
+}

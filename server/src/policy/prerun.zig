@@ -19,6 +19,7 @@ const action = @import("action.zig");
 const section = @import("section.zig");
 const Document = @import("../wire/document.zig");
 const subagent_module = @import("../subagent/subagent.zig");
+const git_ops = @import("../git/ops.zig");
 const Policy = check_module.Policy;
 
 pub const Error = std.mem.Allocator.Error;
@@ -116,6 +117,20 @@ pub fn literal_calls_from(
         if (callee.normalize_run_args) {
             args_json = try normalize_run_args_json(arena, args_json);
         }
+        if (callee.injected_git_verb) |verb| {
+            var parsed = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                args_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (parsed != .object) continue;
+            try parsed.object.put(arena, "verb", .{ .string = verb.name() });
+            args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+        }
         try out.append(arena, .{
             .name = callee.name,
             .native = callee.native,
@@ -137,11 +152,13 @@ pub const Callee = struct {
     injected_role: ?[]const u8 = null,
     /// `workflow.<verb>`: the action the helper sends in its arguments.
     injected_action: ?WorkflowVerb = null,
+    /// `git.<verb>`: the typed git verb sent to `git_op` policy check.
+    injected_git_verb: ?git_ops.Verb = null,
     /// Emit `{}` when arguments are non-literal so destructive defaults fail closed.
     fail_closed_args: bool = false,
 };
 
-const TableKind = enum { tools, subagent, agent, workflow };
+const TableKind = enum { tools, subagent, agent, workflow, git };
 const WorkflowVerb = @import("../workflow/root.zig").WorkflowAction;
 const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
@@ -248,6 +265,15 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     .native = false,
                     .injected_action = std.meta.stringToEnum(WorkflowVerb, field) orelse
                         return null,
+                },
+                .git => blk: {
+                    const verb = std.meta.stringToEnum(git_ops.Verb, field) orelse return null;
+                    break :blk .{
+                        .name = "git_op",
+                        .native = false,
+                        .injected_git_verb = verb,
+                        .fail_closed_args = verb.might_mutate(),
+                    };
                 },
             };
         },
@@ -370,6 +396,7 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "decide", "decide" },
     .{ "git", "git_state" },
     .{ "git_data", "git_state" },
+    .{ "git_op", "git_op" },
     .{ "replace_all", "replace_all" },
     .{ "lsp", "lsp" },
     .{ "workflow", "workflow" },
@@ -1394,4 +1421,41 @@ test "policy_prerun: Lua local shadowing skips bare globals" {
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     try testing.expectEqual(@as(usize, 0), calls.len);
+}
+
+test "policy_prerun: git.<verb> denies blocked mutations before the script runs" {
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"git commit\"},{\"deny\":\"git push.*\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\git.commit{message="blocked"}
+        \\git.push{remote="origin", mode="force_with_lease"}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    const result = try prerun(
+        arena.allocator(),
+        testing.io,
+        &policy,
+        calls,
+        .main,
+        .{},
+        .{},
+        .{},
+        "c1",
+        null,
+    );
+    try testing.expectEqual(@as(usize, 2), result.refused.len);
+    try testing.expectEqualStrings("git_op", result.refused[0].call.tool);
+    try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
+    try testing.expect(std.mem.find(u8, result.text, "deny git commit") != null);
 }

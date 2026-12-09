@@ -20,6 +20,7 @@ const plugin_registry = @import("../plugin/registry.zig");
 const run_module = @import("../subagent/run.zig");
 const secrets_module = @import("../platform/secrets.zig");
 const write_target = @import("../platform/write_target.zig");
+const git_ops = @import("../git/ops.zig");
 
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -184,6 +185,8 @@ const ToolClass = enum {
     bash,
     powershell,
     git,
+    /// `git_op`: typed native `git.<verb>{...}` call (verb in `verb` field).
+    git_op,
     /// `msg`: the verb is the `action` argument; without one, the codemode helper
     /// `msg{to?, text, call?, reply?}`.
     msg,
@@ -288,6 +291,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "git", .git },
     .{ "git_data", .git },
     .{ "git_state", .git },
+    .{ "git_op", .git_op },
     .{ "msg", .msg },
     .{ "plan", .plan },
     .{ "decide", .plan_verb },
@@ -384,6 +388,59 @@ fn true_in(document: *const Document, object: Index, name: []const u8) bool {
 fn given(text: ?[]const u8) ?[]const u8 {
     const value = text orelse return null;
     return if (value.len == 0) null else value;
+}
+
+/// Policy actions and hard locks for a typed `git_op` (`git.<verb>{...}`) call.
+/// Matches `policy/bash.zig`'s `git_action` and `git_lock` semantics 1-to-1.
+fn git_op_actions(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    document: *const Document,
+    out: *std.ArrayList(Action),
+) Error!Actions {
+    const raw_verb = given(string_member(document, "verb")) orelse return .{ .refusal = .{
+        .rule = "arguments",
+        .why = "git_op requires a known verb",
+    } };
+    const verb = std.meta.stringToEnum(git_ops.Verb, raw_verb) orelse return .{ .refusal = .{
+        .rule = "arguments",
+        .why = try arena.print("git_op: unknown verb \"{s}\"", .{raw_verb}),
+    } };
+    var path_list: std.ArrayList([]const u8) = .empty;
+    if (document.find(ROOT, "paths")) |paths_node| switch (document.tag(paths_node)) {
+        .string => try path_list.append(arena, document.string(paths_node)),
+        .array => {
+            const count = @min(document.len(paths_node), CALL_ACTIONS_MAX);
+            for (0..count) |i| {
+                const elem = document.element(paths_node, @intCast(i));
+                if (document.tag(elem) == .string) {
+                    try path_list.append(arena, document.string(elem));
+                }
+            }
+        },
+        else => {},
+    };
+    const spec = git_ops.classify_policy(.{
+        .verb = verb,
+        .mode = string_member(document, "mode") orelse "",
+        .action = string_member(document, "action") orelse "",
+        .name = string_member(document, "name") orelse "",
+        .paths = path_list.items,
+        .source = string_member(document, "source") orelse "",
+        .destination = string_member(document, "destination") orelse "",
+        .staged = true_in(document, ROOT, "staged"),
+        .worktree = true_in(document, ROOT, "worktree"),
+        .refspec = string_member(document, "refspec") orelse "",
+    });
+    try out.append(arena, .{ .kind = .exec, .target = spec.exec_target });
+    if (spec.git_target) |target| {
+        try out.append(arena, .{ .kind = .git, .target = target });
+    }
+    const refusal: ?Refusal = if (spec.hard_lock) |why|
+        refusal_at(.{ .rule = "hard lock", .why = why, .lock = true }, policy.floor_locks)
+    else
+        null;
+    return .{ .actions = out.items, .refusal = refusal };
 }
 
 /// The git sub-command of a git_state call, as the tool runs it: `show`, `blame`, `status`
@@ -497,7 +554,7 @@ fn coordination_actions(
             _ = std.meta.stringToEnum(WorkflowVerb, word) orelse return;
             try append_spawn(arena, out, .workflow, try runs.caller_model(arena), false, false);
         },
-        .free, .read, .write, .bash, .powershell, .git => unreachable,
+        .free, .read, .write, .bash, .powershell, .git, .git_op => unreachable,
     }
 }
 
@@ -795,6 +852,9 @@ pub fn actions_of_bound(
             }
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
+        },
+        .git_op => {
+            return git_op_actions(arena, policy, &document, &out);
         },
         .msg,
         .plan,
