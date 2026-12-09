@@ -975,7 +975,8 @@ const ZonParser = struct {
                 continue;
             }
             if (self.source[self.pos] == '.') {
-                const key_line = self.line;
+                const saved_pos = self.pos;
+                const saved_line = self.line;
                 self.pos += 1;
                 self.skip_ws();
                 const key = try self.parse_key(arena);
@@ -987,7 +988,7 @@ const ZonParser = struct {
                     const val = try self.parse_value(arena, rows, key_path, depth + 1);
                     try rows.append(arena, .{
                         .path = self.path,
-                        .line = key_line,
+                        .line = saved_line,
                         .key = key,
                         .key_path = key_path,
                         .value = val.text,
@@ -995,6 +996,8 @@ const ZonParser = struct {
                     });
                     continue;
                 }
+                self.pos = saved_pos;
+                self.line = saved_line;
             }
             // Positional element (tuple/array item) — skip value
             _ = try self.parse_value(arena, rows, prefix, depth + 1);
