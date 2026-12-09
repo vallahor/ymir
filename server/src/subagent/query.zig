@@ -2,6 +2,7 @@
 const std = @import("std");
 const sqlite = @import("../store/sqlite.zig");
 const Result = @import("../codemode/catalog.zig").Result;
+const hint_module = @import("../codemode/hint.zig");
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
 const run_module = @import("run.zig");
@@ -796,16 +797,91 @@ const entities = std.EnumArray(From, Entity).init(.{
         .order = .{ .field = .kind },
     },
 });
+pub const Operator = enum {
+    ne,
+    gt,
+    lt,
+    ge,
+    le,
+    like,
+    in,
+    not_in,
+    null,
+    contains,
+    icontains,
+    prefix,
+    suffix,
+    between,
+    any,
+    not,
+};
+
+pub const AggFunc = enum {
+    count,
+    sum,
+    avg,
+    min,
+    max,
+};
+
+pub const Format = enum {
+    table,
+    rows,
+    map,
+    values,
+    grouped,
+    summary,
+};
+
+pub const IssueKind = enum {
+    unknown_field,
+    unknown_column,
+    unknown_operator,
+    invalid_value,
+    unknown_table,
+    unknown_relation,
+};
+
+pub const Issue = struct {
+    kind: IssueKind,
+    field: []const u8,
+    message: []const u8,
+    did_you_mean: []const u8 = "",
+};
+
+pub const RenderOptions = struct {
+    format: Format = .table,
+    by: []const u8 = "",
+    cell_bytes_max: usize = CELL_BYTES_MAX,
+    max_details_bytes: ?usize = null,
+    qid: []const u8 = "",
+    partial: bool = false,
+    issues: []const Issue = &.{},
+    offset: u32 = 0,
+};
+
 pub const Args = struct {
+    db: ?Value = null,
     from: ?Value = null,
     where: ?Value = null,
     select: ?Value = null,
     order: ?Value = null,
     limit: ?Value = null,
+    offset: ?Value = null,
     count: ?Value = null,
     group: ?Value = null,
+    agg: ?Value = null,
+    having: ?Value = null,
+    format: ?Value = null,
+    slice: ?Value = null,
+    full: ?Value = null,
+    with: ?Value = null,
+    @"continue": ?Value = null,
+    queries: ?Value = null,
     of: ?Value = null,
+    by: ?Value = null,
     project: ?Value = null,
+    partial: ?Value = null,
 };
 
 pub const Place = struct {
@@ -831,6 +907,7 @@ pub const Place = struct {
 const ROWS_MAX = 200;
 const FIELDS_MAX = 64;
 const IN_MAX = 100;
+pub const OFFSET_MAX: u32 = 1_000_000;
 const OPERATORS = "gt, lt, ge, le, like, in, null";
 const WriteError = Allocator.Error || Writer.Error;
 const BuildError = WriteError || error{InvalidQuery};
@@ -973,6 +1050,12 @@ const Reference = struct {
     }
 };
 
+const AggSpec = struct {
+    alias: []const u8,
+    func: AggFunc,
+    expr_sql: []const u8,
+};
+
 const Builder = struct {
     arena: Allocator,
     from: From,
@@ -987,6 +1070,11 @@ const Builder = struct {
     source: ?peer.Source = null,
     project_unlocked: bool = false,
     backlog_project: []const u8 = "",
+    render_opts: RenderOptions = .{},
+    partial_mode: bool = false,
+    issues: std.ArrayList(Issue) = .empty,
+    aggs: std.ArrayList(AggSpec) = .empty,
+    offset: u32 = 0,
 
     fn invalid(builder: *Builder, message: []const u8) BuildError {
         builder.problem = message;
@@ -1169,11 +1257,105 @@ fn describe_value(arena: Allocator, value: Value) Allocator.Error![]const u8 {
     };
 }
 
-const Operator = enum { gt, lt, ge, le, like, in, null };
+pub fn escape_like(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    for (raw) |ch| {
+        if (ch == '\\' or ch == '%' or ch == '_') {
+            out.writer.writeByte('\\') catch return error.OutOfMemory;
+        }
+        out.writer.writeByte(ch) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+pub fn suggest_closest(
+    arena: Allocator,
+    guess: []const u8,
+    candidates: []const []const u8,
+) Allocator.Error![]const u8 {
+    const wanted = try std.ascii.allocLowerString(arena, guess);
+    const limit = @max(2, wanted.len / 3);
+    var best: []const u8 = "";
+    var best_distance = limit + 1;
+    for (candidates) |name| {
+        const lower = try std.ascii.allocLowerString(arena, name);
+        if (std.mem.eql(u8, lower, wanted)) return "";
+        var distance = hint_module.edit_distance(wanted, lower);
+        const long = lower.len >= 3 and wanted.len >= 3;
+        const prefix = std.mem.startsWith(u8, wanted, lower) or
+            std.mem.startsWith(u8, lower, wanted);
+        if (long and prefix) distance = @min(distance, limit);
+        if (distance < best_distance) {
+            best = name;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+fn entity_field_names(builder: *Builder) Allocator.Error![]const []const u8 {
+    const entity = entities.get(builder.from);
+    const names = try builder.arena.alloc([]const u8, entity.fields.len);
+    for (entity.fields, 0..) |col, idx| names[idx] = @tagName(col.name);
+    return names;
+}
+
+const LogicalKey = enum { any, not };
+
+fn where_clauses(builder: *Builder, out: *Writer, obj: std.json.ObjectMap) BuildError!void {
+    for (try sorted_keys(builder, obj)) |name| {
+        const val = obj.get(name).?;
+        if (std.meta.stringToEnum(LogicalKey, name)) |logical| {
+            switch (logical) {
+                .any => {
+                    if (val != .array or val.array.items.len == 0 or val.array.items.len > IN_MAX) {
+                        return builder.invalid("query: any takes a non-empty list of where tables");
+                    }
+                    try out.writeAll(" AND (");
+                    for (val.array.items, 0..) |branch, idx| {
+                        if (branch != .object) {
+                            return builder.invalid(
+                                "query: each item in top-level any must be a table",
+                            );
+                        }
+                        if (idx != 0) try out.writeAll(" OR ");
+                        try out.writeAll("(1");
+                        try where_clauses(builder, out, branch.object);
+                        try out.writeByte(')');
+                    }
+                    try out.writeByte(')');
+                },
+                .not => {
+                    if (val != .object) {
+                        return builder.invalid("query: top-level not takes a where table");
+                    }
+                    try out.writeAll(" AND NOT (1");
+                    try where_clauses(builder, out, val.object);
+                    try out.writeByte(')');
+                },
+            }
+            continue;
+        }
+        try condition(builder, out, name, val);
+    }
+}
+
 fn condition(builder: *Builder, out: *Writer, name: []const u8, input: Value) BuildError!void {
     const ref = try builder.resolve(name);
     const arena = builder.arena;
     const raw = try ref.expression(arena, true);
+    try field_condition(builder, out, ref, name, raw, input);
+}
+
+fn field_condition(
+    builder: *Builder,
+    out: *Writer,
+    ref: Reference,
+    name: []const u8,
+    raw: []const u8,
+    input: Value,
+) BuildError!void {
+    const arena = builder.arena;
     if (input != .object) {
         const value = try caller_value(builder, ref, name, input);
         switch (value) {
@@ -1181,7 +1363,7 @@ fn condition(builder: *Builder, out: *Writer, name: []const u8, input: Value) Bu
                 "query: where {s}: use {{null=true}} for no value",
                 .{name},
             )),
-            .array => return operator(builder, out, ref, raw, .in, value),
+            .array => return operator(builder, out, ref, name, raw, .in, value),
             else => {},
         }
         try builder.where_value(ref, value, false);
@@ -1196,7 +1378,7 @@ fn condition(builder: *Builder, out: *Writer, name: []const u8, input: Value) Bu
             try arena.print("query: unknown operator {s} on {t}.{t}; operators: " ++
                 OPERATORS ++ " (or a value for equality)", .{ key, ref.owner, ref.column.name }),
         );
-        try operator(builder, out, ref, raw, op, input.object.get(key).?);
+        try operator(builder, out, ref, name, raw, op, input.object.get(key).?);
     }
 }
 
@@ -1204,6 +1386,7 @@ fn operator(
     builder: *Builder,
     out: *Writer,
     ref: Reference,
+    name: []const u8,
     raw: []const u8,
     op: Operator,
     value: Value,
@@ -1211,6 +1394,11 @@ fn operator(
     const arena = builder.arena;
     const column = ref.column;
     switch (op) {
+        .ne => {
+            const v = try caller_value(builder, ref, name, value);
+            try builder.where_value(ref, v, false);
+            try out.print(" AND {s} <> ?", .{raw});
+        },
         .gt, .lt, .ge, .le => {
             if (column.kind == .boolean or column.coded != null) return builder.invalid(
                 try arena.print(
@@ -1224,9 +1412,23 @@ fn operator(
                 .lt => "<",
                 .ge => ">=",
                 .le => "<=",
-                .like, .in, .null => unreachable,
+                else => unreachable,
             };
             try out.print(" AND {s} {s} ?", .{ raw, sign });
+        },
+        .between => {
+            if (column.kind == .boolean or column.coded != null) return builder.invalid(
+                try arena.print(
+                    "query: {t}.{t} does not compare with between; use a value or in",
+                    .{ ref.owner, column.name },
+                ),
+            );
+            if (value != .array or value.array.items.len != 2) {
+                return builder.invalid("query: between takes a 2-element list [low, high]");
+            }
+            try builder.where_value(ref, value.array.items[0], false);
+            try builder.where_value(ref, value.array.items[1], false);
+            try out.print(" AND ({s} >= ? AND {s} <= ?)", .{ raw, raw });
         },
         .like => {
             if (column.kind != .text) return builder.invalid(try arena.print(
@@ -1238,14 +1440,73 @@ fn operator(
             try builder.where_value(ref, value, true);
             try out.print(" AND {s} LIKE ?", .{try ref.expression(arena, false)});
         },
-        .in => {
-            if (value != .array or value.array.items.len == 0 or value.array.items.len > IN_MAX) {
-                return builder.invalid("query: in takes a list of 1 to 100 values, " ++
-                    "as {[\"in\"]={...}}");
+        .contains => {
+            if (column.kind != .text) return builder.invalid(try arena.print(
+                "query: contains is for text; {t}.{t} is {s}",
+                .{ ref.owner, column.name, kind_text(column.kind) },
+            ));
+            if (value != .string) return builder.invalid("query: contains takes a string");
+            try builder.bind(value);
+            try out.print(" AND instr({s}, ?) > 0", .{try ref.expression(arena, false)});
+        },
+        .icontains => {
+            if (column.kind != .text) return builder.invalid(try arena.print(
+                "query: icontains is for text; {t}.{t} is {s}",
+                .{ ref.owner, column.name, kind_text(column.kind) },
+            ));
+            if (value != .string) return builder.invalid("query: icontains takes a string");
+            const lower = try std.ascii.allocLowerString(arena, value.string);
+            const escaped = try escape_like(arena, lower);
+            const pattern = try arena.print("%{s}%", .{escaped});
+            try builder.bind(.{ .string = pattern });
+            try out.print(" AND lower({s}) LIKE ? ESCAPE '\\'", .{
+                try ref.expression(arena, false),
+            });
+        },
+        .prefix => {
+            if (column.kind != .text) return builder.invalid(try arena.print(
+                "query: prefix is for text; {t}.{t} is {s}",
+                .{ ref.owner, column.name, kind_text(column.kind) },
+            ));
+            if (value != .string) return builder.invalid("query: prefix takes a string");
+            if (value.string.len == 0) {
+                try out.print(" AND {s} IS NOT NULL", .{try ref.expression(arena, false)});
+            } else {
+                try builder.bind(value);
+                try out.print(" AND instr({s}, ?) = 1", .{try ref.expression(arena, false)});
             }
-            try out.print(" AND {s} IN (", .{raw});
+        },
+        .suffix => {
+            if (column.kind != .text) return builder.invalid(try arena.print(
+                "query: suffix is for text; {t}.{t} is {s}",
+                .{ ref.owner, column.name, kind_text(column.kind) },
+            ));
+            if (value != .string) return builder.invalid("query: suffix takes a string");
+            if (value.string.len == 0) {
+                try out.print(" AND {s} IS NOT NULL", .{try ref.expression(arena, false)});
+            } else {
+                const expr = try ref.expression(arena, false);
+                try builder.bind(value);
+                try builder.bind(value);
+                try builder.bind(value);
+                try out.print(
+                    " AND (length({s}) >= length(?) AND " ++
+                        "substr({s}, length({s}) - length(?) + 1) = ?)",
+                    .{ expr, expr, expr },
+                );
+            }
+        },
+        .in, .not_in => {
+            if (value != .array or value.array.items.len == 0 or value.array.items.len > IN_MAX) {
+                return builder.invalid(if (op == .in)
+                    "query: in takes a list of 1 to 100 values, as {[\"in\"]={...}}"
+                else
+                    "query: not_in takes a list of 1 to 100 values");
+            }
+            try out.print(" AND {s} {s}IN (", .{ raw, if (op == .not_in) "NOT " else "" });
             for (value.array.items, 0..) |item, index| {
-                try builder.where_value(ref, item, false);
+                const v = try caller_value(builder, ref, name, item);
+                try builder.where_value(ref, v, false);
                 try out.writeAll(if (index == 0) "?" else ", ?");
             }
             try out.writeByte(')');
@@ -1255,6 +1516,24 @@ fn operator(
                 "query: null takes true (no value) or false (a value)",
             );
             try out.print(" AND {s} IS {s}NULL", .{ raw, if (value.bool) "" else "NOT " });
+        },
+        .any => {
+            if (value != .array or value.array.items.len == 0 or value.array.items.len > IN_MAX) {
+                return builder.invalid("query: any takes a list of 1 to 100 conditions");
+            }
+            try out.writeAll(" AND (");
+            for (value.array.items, 0..) |branch, idx| {
+                if (idx != 0) try out.writeAll(" OR ");
+                try out.writeAll("(1");
+                try field_condition(builder, out, ref, name, raw, branch);
+                try out.writeByte(')');
+            }
+            try out.writeByte(')');
+        },
+        .not => {
+            try out.writeAll(" AND NOT (1");
+            try field_condition(builder, out, ref, name, raw, value);
+            try out.writeByte(')');
         },
     }
 }
@@ -1407,14 +1686,203 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
     }
 }
 
-fn projections(builder: *Builder, out: *Writer, list: []const []const u8) BuildError!void {
-    for (list, 0..) |name, index| {
-        const ref = try builder.resolve(name);
+fn valid_alias(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    }
+    return true;
+}
+
+fn parse_agg_spec(
+    builder: *Builder,
+    alias: []const u8,
+    spec: Value,
+) BuildError!AggSpec {
+    const arena = builder.arena;
+    if (!valid_alias(alias)) {
+        return builder.invalid(try arena.print(
+            "query: invalid agg alias '{s}' (use letters, digits, _)",
+            .{alias},
+        ));
+    }
+    var func: AggFunc = undefined;
+    var target: []const u8 = "";
+    switch (spec) {
+        .string => |s| {
+            if (std.meta.stringToEnum(AggFunc, s)) |f| {
+                if (f != .count) {
+                    return builder.invalid(try arena.print(
+                        "query: agg '{s}': {t} needs a column, as {{{t}=\"col\"}}",
+                        .{ alias, f, f },
+                    ));
+                }
+                func = .count;
+                target = "*";
+            } else if (std.mem.findScalar(u8, s, '(')) |open| {
+                if (s[s.len - 1] != ')') {
+                    return builder.invalid(try arena.print("query: invalid agg spec '{s}'", .{s}));
+                }
+                const fname = std.mem.trim(u8, s[0..open], " ");
+                func = std.meta.stringToEnum(AggFunc, fname) orelse {
+                    return builder.invalid(try arena.print(
+                        "query: unknown agg function '{s}'; use count, sum, avg, min, max",
+                        .{fname},
+                    ));
+                };
+                target = std.mem.trim(u8, s[open + 1 .. s.len - 1], " ");
+            } else {
+                return builder.invalid(try arena.print(
+                    "query: invalid agg spec '{s}'; use count or {{sum=\"col\"}}",
+                    .{s},
+                ));
+            }
+        },
+        .object => |obj| {
+            if (obj.count() != 1) {
+                return builder.invalid(try arena.print(
+                    "query: agg '{s}' takes one function key (count, sum, avg, min, max)",
+                    .{alias},
+                ));
+            }
+            var it = obj.iterator();
+            const entry = it.next().?;
+            func = std.meta.stringToEnum(AggFunc, entry.key_ptr.*) orelse {
+                return builder.invalid(try arena.print(
+                    "query: unknown agg function '{s}'; use count, sum, avg, min, max",
+                    .{entry.key_ptr.*},
+                ));
+            };
+            switch (entry.value_ptr.*) {
+                .string => |col| target = col,
+                .bool => |b| {
+                    if (func == .count and b) {
+                        target = "*";
+                    } else {
+                        return builder.invalid("query: agg target must be a column name");
+                    }
+                },
+                else => return builder.invalid("query: agg target must be a column name"),
+            }
+        },
+        else => return builder.invalid("query: agg value must be a function table or string"),
+    }
+    const func_sql = switch (func) {
+        .count => "COUNT",
+        .sum => "SUM",
+        .avg => "AVG",
+        .min => "MIN",
+        .max => "MAX",
+    };
+    const expr_sql = if (func == .count and (target.len == 0 or std.mem.eql(u8, target, "*")))
+        "COUNT(*)"
+    else blk: {
+        const ref = try builder.resolve(target);
+        const col_expr = try ref.expression(arena, true);
+        break :blk try arena.print("{s}({s})", .{ func_sql, col_expr });
+    };
+    return .{ .alias = alias, .func = func, .expr_sql = expr_sql };
+}
+
+fn find_agg(builder: *const Builder, name: []const u8) ?AggSpec {
+    for (builder.aggs.items) |item| {
+        if (std.mem.eql(u8, item.alias, name)) return item;
+    }
+    return null;
+}
+
+fn having_condition(
+    builder: *Builder,
+    out: *Writer,
+    expr_sql: []const u8,
+    input: Value,
+) BuildError!void {
+    const arena = builder.arena;
+    if (input != .object) {
+        switch (input) {
+            .integer, .float => {
+                try builder.bind(input);
+                return out.print(" AND {s} = ?", .{expr_sql});
+            },
+            else => return builder.invalid("query: having compares numeric aggregate values"),
+        }
+    }
+    if (input.object.count() == 0) {
+        return builder.invalid("query: having operator table cannot be empty");
+    }
+    for (try sorted_keys(builder, input.object)) |key| {
+        const op = std.meta.stringToEnum(Operator, key) orelse {
+            return builder.invalid(try arena.print(
+                "query: unknown having operator '{s}'",
+                .{key},
+            ));
+        };
+        const val = input.object.get(key).?;
+        switch (op) {
+            .ne, .gt, .lt, .ge, .le => {
+                if (val != .integer and val != .float) {
+                    return builder.invalid("query: having comparison takes a number");
+                }
+                const sign = switch (op) {
+                    .ne => "<>",
+                    .gt => ">",
+                    .lt => "<",
+                    .ge => ">=",
+                    .le => "<=",
+                    else => unreachable,
+                };
+                try builder.bind(val);
+                try out.print(" AND {s} {s} ?", .{ expr_sql, sign });
+            },
+            .between => {
+                if (val != .array or val.array.items.len != 2) {
+                    return builder.invalid("query: having between takes [low, high]");
+                }
+                for (val.array.items) |item| {
+                    if (item != .integer and item != .float) {
+                        return builder.invalid("query: having between values must be numbers");
+                    }
+                    try builder.bind(item);
+                }
+                try out.print(" AND ({s} >= ? AND {s} <= ?)", .{ expr_sql, expr_sql });
+            },
+            .null => {
+                if (val != .bool) return builder.invalid("query: having null takes true or false");
+                try out.print(" AND {s} IS {s}NULL", .{ expr_sql, if (val.bool) "" else "NOT " });
+            },
+            else => return builder.invalid(try arena.print(
+                "query: having does not support operator {t}",
+                .{op},
+            )),
+        }
+    }
+}
+
+fn projections(builder: *Builder, out: *Writer, list: []const []const u8) BuildError!usize {
+    var emitted: usize = 0;
+    for (list) |name| {
+        const ref = builder.resolve(name) catch |err| {
+            if (err == error.InvalidQuery and builder.partial_mode) {
+                const candidates = try entity_field_names(builder);
+                const dym = try suggest_closest(builder.arena, name, candidates);
+                try builder.issues.append(builder.arena, .{
+                    .kind = .unknown_column,
+                    .field = name,
+                    .message = builder.problem,
+                    .did_you_mean = dym,
+                });
+                builder.problem = "";
+                continue;
+            }
+            return err;
+        };
         // resolve permits only enum names and one dot, so this alias needs no escaping.
         try out.print("{s}{s} AS \"{s}\"", .{
-            if (index == 0) "" else ", ", try ref.expression(builder.arena, false), name,
+            if (emitted == 0) "" else ", ", try ref.expression(builder.arena, false), name,
         });
+        emitted += 1;
     }
+    return emitted;
 }
 
 fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
@@ -1426,7 +1894,17 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .bool => value.bool,
         else => return builder.invalid("query: count is true or false"),
     } else false;
-    const aggregate = count or group.len != 0;
+    if (args.agg) |agg_val| {
+        if (agg_val != .object or agg_val.object.count() == 0) {
+            return builder.invalid("query: agg is a non-empty table of alias = {func = col}");
+        }
+        for (try sorted_keys(builder, agg_val.object)) |alias| {
+            const spec = try parse_agg_spec(builder, alias, agg_val.object.get(alias).?);
+            try builder.aggs.append(arena, spec);
+        }
+    }
+    const has_agg = builder.aggs.items.len > 0;
+    const aggregate = count or group.len != 0 or has_agg;
     var selection: NameList = .{};
     if (aggregate) {
         if (args.select != null) return builder.invalid(
@@ -1456,10 +1934,32 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         try builder.bind(.{ .string = builder.caller.id });
         try builder.bind(.{ .string = builder.caller.session });
     }
-    try projections(builder, &sql.writer, selection.names[0..selection.len]);
-    if (aggregate) try sql.writer.print("{s}count(*) AS \"count\"", .{
-        if (selection.len == 0) "" else ", ",
-    });
+    var emitted = try projections(builder, &sql.writer, selection.names[0..selection.len]);
+    if (!aggregate and emitted == 0) {
+        // Fallback to default shown fields when partial mode skipped all requested select columns.
+        var fallback: NameList = .{};
+        for (entity.shown, 0..) |field, index| fallback.names[index] = @tagName(field);
+        fallback.len = @intCast(entity.shown.len);
+        emitted = try projections(builder, &sql.writer, fallback.names[0..fallback.len]);
+    }
+    if (has_agg) {
+        for (builder.aggs.items) |spec| {
+            try sql.writer.print("{s}{s} AS \"{s}\"", .{
+                if (emitted == 0) "" else ", ", spec.expr_sql, spec.alias,
+            });
+            emitted += 1;
+        }
+        if (count and find_agg(builder, "count") == null) {
+            try sql.writer.print("{s}count(*) AS \"count\"", .{
+                if (emitted == 0) "" else ", ",
+            });
+            emitted += 1;
+        }
+    } else if (aggregate) {
+        try sql.writer.print("{s}count(*) AS \"count\"", .{
+            if (emitted == 0) "" else ", ",
+        });
+    }
     switch (builder.from) {
         .plan_runs => try sql.writer.writeAll(" FROM (" ++ SCOPED_PLAN_RUNS ++ ") AS t"),
         .plan_sessions => try sql.writer.writeAll(" FROM (" ++ PLAN_SESSIONS ++ ") AS t"),
@@ -1510,14 +2010,33 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         else => return builder.invalid("query: where is a table of field = value or " ++
             "operators, as where={state=\"done\", created={gt=0}}"),
     } else std.json.ObjectMap.empty;
-    for (try sorted_keys(builder, where)) |name| {
-        try condition(builder, &tail.writer, name, where.get(name).?);
-    }
+    try where_clauses(builder, &tail.writer, where);
     if (!builder.cross_read) try defaults(builder, &tail.writer, where);
     if (group.len != 0) {
         try tail.writer.writeAll(" GROUP BY ");
         for (group.names[0..group.len], 0..) |name, index| {
             try tail.writer.print("{s}\"{s}\"", .{ if (index == 0) "" else ", ", name });
+        }
+    }
+    if (args.having) |having_val| {
+        if (!aggregate) {
+            return builder.invalid("query: having requires group, count, or agg");
+        }
+        if (having_val != .object or having_val.object.count() == 0) {
+            return builder.invalid("query: having is a table of aggregate alias = condition");
+        }
+        try tail.writer.writeAll(" HAVING 1");
+        for (try sorted_keys(builder, having_val.object)) |alias| {
+            const expr_sql = if (find_agg(builder, alias)) |spec|
+                spec.expr_sql
+            else if (std.mem.eql(u8, alias, "count"))
+                "count(*)"
+            else
+                return builder.invalid(try arena.print(
+                    "query: having references unknown aggregate '{s}'",
+                    .{alias},
+                ));
+            try having_condition(builder, &tail.writer, expr_sql, having_val.object.get(alias).?);
         }
     }
     try ordering(builder, &tail.writer, args.order, &group, aggregate);
@@ -1541,6 +2060,10 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     try sql.writer.writeAll(tail.written());
     try sql.writer.writeAll(" LIMIT ?");
     try builder.bind(.{ .integer = limit + 1 });
+    if (builder.offset > 0) {
+        try sql.writer.writeAll(" OFFSET ?");
+        try builder.bind(.{ .integer = builder.offset });
+    }
     return sql.written();
 }
 
@@ -1556,8 +2079,13 @@ fn ordering(
         try names.parse(builder, value, "order");
     } else if (aggregate) {
         if (group.len == 0) return;
-        names.names[0] = "-count";
-        names.len = 1;
+        if (builder.aggs.items.len > 0 and find_agg(builder, "count") == null) {
+            names.names[0] = try builder.arena.print("-{s}", .{builder.aggs.items[0].alias});
+            names.len = 1;
+        } else {
+            names.names[0] = "-count";
+            names.len = 1;
+        }
     } else {
         if (builder.from == .requests or builder.from == .backlog) {
             try out.writeAll(
@@ -1573,11 +2101,16 @@ fn ordering(
         });
         names.len = 1;
     }
-    try out.writeAll(" ORDER BY ");
-    for (names.names[0..names.len], 0..) |name, index| {
+    var emitted: usize = 0;
+    var order_buf: Writer.Allocating = .init(builder.arena);
+    for (names.names[0..names.len]) |name| {
         const descending = std.mem.startsWith(u8, name, "-");
         const field = name[@intFromBool(descending)..];
-        const expr = if (aggregate and std.mem.eql(u8, field, "count")) "\"count\"" else expr: {
+        const expr = if (aggregate and find_agg(builder, field) != null)
+            try builder.arena.print("\"{s}\"", .{field})
+        else if (aggregate and std.mem.eql(u8, field, "count"))
+            "\"count\""
+        else expr: {
             if (aggregate) {
                 const groups = group.names[0..group.len];
                 for (groups) |item| {
@@ -1587,12 +2120,31 @@ fn ordering(
                     .{try std.mem.join(builder.arena, ", ", groups)},
                 ));
             }
-            const ref = try builder.resolve(field);
+            const ref = builder.resolve(field) catch |err| {
+                if (err == error.InvalidQuery and builder.partial_mode) {
+                    const candidates = try entity_field_names(builder);
+                    const dym = try suggest_closest(builder.arena, field, candidates);
+                    try builder.issues.append(builder.arena, .{
+                        .kind = .unknown_column,
+                        .field = field,
+                        .message = builder.problem,
+                        .did_you_mean = dym,
+                    });
+                    builder.problem = "";
+                    continue;
+                }
+                return err;
+            };
             break :expr try ref.expression(builder.arena, false);
         };
-        try out.print("{s}{s}{s}", .{
-            if (index == 0) "" else ", ", expr, if (descending) " DESC" else "",
+        try order_buf.writer.print("{s}{s}{s}", .{
+            if (emitted == 0) "" else ", ", expr, if (descending) " DESC" else "",
         });
+        emitted += 1;
+    }
+    if (emitted > 0) {
+        try out.writeAll(" ORDER BY ");
+        try out.writeAll(order_buf.written());
     }
 }
 
@@ -1961,7 +2513,12 @@ fn read(
     };
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render_rows(
+    var opts = builder.render_opts;
+    if (builder.issues.items.len > 0) {
+        opts.partial = true;
+        opts.issues = builder.issues.items;
+    }
+    return render_formatted(
         arena,
         statement,
         limit,
@@ -1969,7 +2526,7 @@ fn read(
         builder.cross_head,
         builder.from,
         builder.source,
-        null,
+        opts,
     );
 }
 
@@ -1977,7 +2534,12 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
     var statement = try db.prepare(sql);
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render_rows(
+    var opts = builder.render_opts;
+    if (builder.issues.items.len > 0) {
+        opts.partial = true;
+        opts.issues = builder.issues.items;
+    }
+    return render_formatted(
         builder.arena,
         statement,
         limit,
@@ -1985,7 +2547,7 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
         builder.cross_head,
         builder.from,
         builder.source,
-        null,
+        opts,
     );
 }
 
@@ -2482,7 +3044,109 @@ fn owner_refusal(arena: Allocator, id: []const u8) Allocator.Error!Result {
     ) };
 }
 
+pub const ExtraOptions = struct {
+    qid: []const u8 = "",
+    initial_issues: []const Issue = &.{},
+    partial_override: bool = false,
+};
+
+pub fn parse_render_options(
+    arena: Allocator,
+    args: Args,
+    problem: *[]const u8,
+) BuildError!RenderOptions {
+    var opts: RenderOptions = .{};
+    if (args.format) |fv| {
+        if (fv != .string) {
+            problem.* = "query: format is one of table, rows, map, values, grouped, summary";
+            return error.InvalidQuery;
+        }
+        opts.format = std.meta.stringToEnum(Format, fv.string) orelse {
+            const fmts = comptime @typeInfo(Format).@"enum".field_names;
+            var cand: [fmts.len][]const u8 = undefined;
+            for (fmts, 0..) |f, i| cand[i] = f;
+            const dym = try suggest_closest(arena, fv.string, &cand);
+            problem.* = if (dym.len > 0)
+                try arena.print(
+                    "query: unknown format '{s}'; did you mean '{s}'? " ++
+                        "(table, rows, map, values, grouped, summary)",
+                    .{ fv.string, dym },
+                )
+            else
+                try arena.print(
+                    "query: unknown format '{s}'; use table, rows, map, values, grouped, summary",
+                    .{fv.string},
+                );
+            return error.InvalidQuery;
+        };
+    }
+    if (args.by) |bv| {
+        if (bv != .string or bv.string.len == 0) {
+            problem.* = "query: by is a non-empty column name";
+            return error.InvalidQuery;
+        }
+        opts.by = bv.string;
+    }
+    const want_full = if (args.full) |fv| switch (fv) {
+        .bool => fv.bool,
+        else => {
+            problem.* = "query: full is true or false";
+            return error.InvalidQuery;
+        },
+    } else false;
+    if (want_full) opts.cell_bytes_max = FULL_CELL_BYTES_MAX;
+    if (args.slice) |sv| {
+        const cap_val: i64 = switch (sv) {
+            .integer => |n| n,
+            .object => |obj| blk: {
+                const len_v = obj.get("len") orelse obj.get("limit") orelse {
+                    problem.* = "query: slice is an integer (1..4000) or {len=N}";
+                    return error.InvalidQuery;
+                };
+                if (len_v != .integer) {
+                    problem.* = "query: slice.len must be an integer";
+                    return error.InvalidQuery;
+                }
+                break :blk len_v.integer;
+            },
+            else => {
+                problem.* = "query: slice is an integer (1..4000)";
+                return error.InvalidQuery;
+            },
+        };
+        if (cap_val < 1 or cap_val > CELL_BYTES_MAX) {
+            problem.* = "query: slice must be between 1 and 4000 bytes";
+            return error.InvalidQuery;
+        }
+        opts.cell_bytes_max = @intCast(cap_val);
+    }
+    if (args.offset) |ov| {
+        if (ov != .integer or ov.integer < 0 or ov.integer > OFFSET_MAX) {
+            problem.* = "query: offset is an integer from 0 to 1000000";
+            return error.InvalidQuery;
+        }
+        opts.offset = @intCast(ov.integer);
+    }
+    if (args.partial) |pv| {
+        if (pv != .bool) {
+            problem.* = "query: partial is true or false";
+            return error.InvalidQuery;
+        }
+        opts.partial = pv.bool;
+    }
+    return opts;
+}
+
 pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
+    return run_with_options(place, arena, args, .{});
+}
+
+pub fn run_with_options(
+    place: Place,
+    arena: Allocator,
+    args: Args,
+    extra: ExtraOptions,
+) Allocator.Error!Result {
     const names = comptime blk: {
         var list: []const u8 = "";
         for (@typeInfo(From).@"enum".field_names, 0..) |name, index| {
@@ -2504,12 +3168,26 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         place.backlog_project
     else
         peer_root(place);
+    var problem: []const u8 = "";
+    var render_opts = parse_render_options(arena, args, &problem) catch |err| switch (err) {
+        error.InvalidQuery => return .{ .failed = true, .text = problem },
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    render_opts.qid = extra.qid;
+    const partial_mode = render_opts.partial or extra.partial_override;
+    render_opts.partial = extra.partial_override or extra.initial_issues.len > 0;
     var builder: Builder = .{
         .arena = arena,
         .from = from,
         .caller = place.caller,
         .backlog_project = if (from == .backlog or from == .requests) backlog_project else "",
+        .render_opts = render_opts,
+        .partial_mode = partial_mode,
+        .offset = render_opts.offset,
     };
+    for (extra.initial_issues) |iss| {
+        try builder.issues.append(arena, iss);
+    }
     const cap = args.limit orelse Value{ .integer = 20 };
     if (cap != .integer or cap.integer < 1 or cap.integer > ROWS_MAX) return .{
         .failed = true,
@@ -3002,7 +3680,8 @@ fn read_failure(arena: Allocator, err: ReadError) Allocator.Error!Result {
     return .{ .failed = true, .text = try arena.print("query failed: {t}", .{err}) };
 }
 
-const CELL_BYTES_MAX = 4_000;
+pub const CELL_BYTES_MAX: usize = 4_000;
+pub const FULL_CELL_BYTES_MAX: usize = 32 * 1024;
 const ROW_BYTES_MAX = 1 << 20;
 const COLUMNS_MAX = 256;
 
@@ -3079,6 +3758,57 @@ fn render_rows(
     source_info: ?peer.Source,
     max_details_bytes: ?usize,
 ) ReadError!Result {
+    return render_formatted(
+        arena,
+        statement,
+        limit,
+        scope_text,
+        cross_head,
+        source,
+        source_info,
+        .{ .max_details_bytes = max_details_bytes },
+    );
+}
+
+fn write_issues_json(out: *Writer, issues: []const Issue) WriteError!void {
+    try out.writeByte('[');
+    for (issues, 0..) |iss, i| {
+        if (i != 0) try out.writeByte(',');
+        try out.print(
+            "{{\"kind\":{f},\"field\":{f},\"message\":{f},\"did_you_mean\":{f}}}",
+            .{
+                std.json.fmt(@tagName(iss.kind), .{}),
+                std.json.fmt(iss.field, .{}),
+                std.json.fmt(iss.message, .{}),
+                std.json.fmt(iss.did_you_mean, .{}),
+            },
+        );
+    }
+    try out.writeByte(']');
+}
+
+fn key_column_text(arena: Allocator, statement: sqlite.Statement, idx: u32) WriteError![]const u8 {
+    return switch (statement.column_type(idx)) {
+        .integer => try arena.print("{d}", .{statement.column_int(idx)}),
+        .float => try arena.print("{d}", .{statement.column_float(idx)}),
+        .null => "null",
+        .blob => try arena.print("(blob {d} bytes)", .{statement.column_blob(idx).len}),
+        .text => try arena.dupe(u8, statement.column_text(idx)),
+    };
+}
+
+pub fn render_formatted(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+    cross_head: []const u8,
+    source: ?From,
+    source_info: ?peer.Source,
+    opts: RenderOptions,
+) ReadError!Result {
+    const max_details_bytes = opts.max_details_bytes;
+    const cell_max = opts.cell_bytes_max;
     const columns = statement.column_count();
     if (columns > COLUMNS_MAX) return error.TooBig;
     var header: [COLUMNS_MAX][]const u8 = undefined;
@@ -3124,6 +3854,42 @@ fn render_rows(
         }
         try meta_extra.writer.print(",\"project\":{f}}},", .{std.json.fmt(src.project, .{})});
     }
+    if (opts.qid.len != 0) {
+        try meta_extra.writer.print("\"qid\":{f},", .{std.json.fmt(opts.qid, .{})});
+    }
+    if (opts.offset > 0) {
+        try meta_extra.writer.print("\"offset\":{d},", .{opts.offset});
+    }
+    if (opts.format != .table) {
+        try meta_extra.writer.print("\"format\":{f},", .{std.json.fmt(@tagName(opts.format), .{})});
+    }
+    if (opts.partial or opts.issues.len > 0) {
+        try meta_extra.writer.writeAll("\"partial\":true,\"issues\":");
+        try write_issues_json(&meta_extra.writer, opts.issues);
+        try meta_extra.writer.writeByte(',');
+    }
+
+    // Locate `by` column for map/values/grouped formats (defaults to column 0).
+    var by_index: usize = 0;
+    if (opts.by.len > 0) {
+        for (header[0..columns], 0..) |col_name, idx| {
+            if (std.ascii.eqlIgnoreCase(col_name, opts.by)) {
+                by_index = idx;
+                break;
+            }
+        }
+    }
+
+    // Collect format-specific projections while streaming rows.
+    const RowEntry = struct {
+        key: []const u8,
+        json: []const u8,
+        val_json: []const u8,
+        val_text: []const u8,
+    };
+    var collected: std.ArrayList(RowEntry) = .empty;
+    const need_collected = opts.format != .table;
+
     // Fixed JSON framing + count/more/truncated + closing footer reserve.
     const DETAILS_FRAME_RESERVE: usize = 256;
     const base_overhead = columns_buf.written().len + meta_extra.written().len +
@@ -3148,8 +3914,25 @@ fn render_rows(
             ops_column,
             locked_column,
             full_verdict_column,
-            CELL_BYTES_MAX,
+            cell_max,
         );
+        if (need_collected) {
+            const key_str = if (columns > 0)
+                try key_column_text(arena, statement, @intCast(by_index))
+            else
+                "";
+            var vj: Writer.Allocating = .init(arena);
+            var vt: Writer.Allocating = .init(arena);
+            if (columns > 0) {
+                try cell(arena, &vj.writer, &vt.writer, statement, @intCast(by_index), cell_max);
+            }
+            try collected.append(arena, .{
+                .key = key_str,
+                .json = try arena.dupe(u8, row_json.written()),
+                .val_json = vj.written(),
+                .val_text = vt.written(),
+            });
+        }
         if (max_details_bytes) |cap_bytes| {
             const comma_len: usize = if (count != 0) 1 else 0;
             const projected = base_overhead + rows.written().len + comma_len +
@@ -3199,6 +3982,111 @@ fn render_rows(
     } else {
         try text.writer.print("({d} row{s})", .{ count, if (count == 1) "" else "s" });
     }
+    // Format-specific extra JSON field & text representation.
+    var format_extra: Writer.Allocating = .init(arena);
+    var final_text: []const u8 = text.written();
+    switch (opts.format) {
+        .table => {},
+        .rows => {
+            final_text = rows.written();
+        },
+        .values => {
+            var vals_json: Writer.Allocating = .init(arena);
+            var vals_text: Writer.Allocating = .init(arena);
+            try vals_json.writer.writeByte('[');
+            for (collected.items, 0..) |entry, i| {
+                if (i != 0) {
+                    try vals_json.writer.writeByte(',');
+                    try vals_text.writer.writeByte('\n');
+                }
+                try vals_json.writer.writeAll(entry.val_json);
+                try vals_text.writer.writeAll(entry.val_text);
+            }
+            try vals_json.writer.writeByte(']');
+            try format_extra.writer.print("\"values\":{s},", .{vals_json.written()});
+            final_text = vals_text.written();
+        },
+        .map => {
+            var map_json: Writer.Allocating = .init(arena);
+            var map_text: Writer.Allocating = .init(arena);
+            try map_json.writer.writeByte('{');
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var emitted_keys: usize = 0;
+            for (collected.items) |entry| {
+                if (seen.contains(entry.key)) continue;
+                try seen.put(arena, entry.key, {});
+                if (emitted_keys != 0) {
+                    try map_json.writer.writeByte(',');
+                    try map_text.writer.writeByte('\n');
+                }
+                try map_json.writer.print("{f}:{s}", .{ std.json.fmt(entry.key, .{}), entry.json });
+                try map_text.writer.print("{s}: {s}", .{ entry.key, entry.json });
+                emitted_keys += 1;
+            }
+            try map_json.writer.writeByte('}');
+            try format_extra.writer.print("\"map\":{s},", .{map_json.written()});
+            final_text = map_text.written();
+        },
+        .grouped => {
+            var group_order: std.ArrayList([]const u8) = .empty;
+            var groups: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+            for (collected.items) |entry| {
+                const gop = try groups.getOrPut(arena, entry.key);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .empty;
+                    try group_order.append(arena, entry.key);
+                }
+                try gop.value_ptr.append(arena, entry.json);
+            }
+            var grp_json: Writer.Allocating = .init(arena);
+            var grp_text: Writer.Allocating = .init(arena);
+            try grp_json.writer.writeByte('{');
+            for (group_order.items, 0..) |gkey, gi| {
+                if (gi != 0) {
+                    try grp_json.writer.writeByte(',');
+                    try grp_text.writer.writeByte('\n');
+                }
+                const list = groups.get(gkey).?;
+                try grp_json.writer.print("{f}:[", .{std.json.fmt(gkey, .{})});
+                try grp_text.writer.print("{s} ({d}):", .{ gkey, list.items.len });
+                for (list.items, 0..) |rj, ri| {
+                    if (ri != 0) try grp_json.writer.writeByte(',');
+                    try grp_json.writer.writeAll(rj);
+                    try grp_text.writer.print("\n  {s}", .{rj});
+                }
+                try grp_json.writer.writeByte(']');
+            }
+            try grp_json.writer.writeByte('}');
+            try format_extra.writer.print("\"grouped\":{s},", .{grp_json.written()});
+            final_text = grp_text.written();
+        },
+        .summary => {
+            var sum_text: Writer.Allocating = .init(arena);
+            const sample_n = @min(collected.items.len, 3);
+            try sum_text.writer.print("count: {d} (more: {}) columns: ", .{ count, more });
+            for (header[0..columns], 0..) |col_name, ci| {
+                if (ci != 0) try sum_text.writer.writeAll(", ");
+                try sum_text.writer.writeAll(col_name);
+            }
+            if (sample_n > 0) {
+                try sum_text.writer.writeAll("\nsample:");
+                for (collected.items[0..sample_n]) |entry| {
+                    try sum_text.writer.print("\n  {s}", .{entry.json});
+                }
+            }
+            try format_extra.writer.print(
+                "\"summary\":{{\"count\":{d},\"more\":{},\"columns\":{s},\"sample\":[",
+                .{ count, more, columns_buf.written() },
+            );
+            for (collected.items[0..sample_n], 0..) |entry, si| {
+                if (si != 0) try format_extra.writer.writeByte(',');
+                try format_extra.writer.writeAll(entry.json);
+            }
+            try format_extra.writer.writeAll("]},");
+            final_text = sum_text.written();
+        },
+    }
+
     var details: Writer.Allocating = .init(arena);
     try details.writer.writeAll("{\"columns\":");
     try details.writer.print("{s},\"rows\":{s},\"count\":{d},\"more\":{},", .{
@@ -3207,10 +4095,11 @@ fn render_rows(
     if (truncated) {
         try details.writer.writeAll("\"truncated\":true,");
     }
+    try details.writer.writeAll(format_extra.written());
     try details.writer.writeAll(meta_extra.written());
-    try details.writer.print("\"text\":{f}", .{std.json.fmt(text.written(), .{})});
+    try details.writer.print("\"text\":{f}", .{std.json.fmt(final_text, .{})});
     try details.writer.writeByte('}');
-    return .{ .text = text.written(), .details_json = details.written() };
+    return .{ .text = final_text, .details_json = details.written() };
 }
 
 fn write_row(

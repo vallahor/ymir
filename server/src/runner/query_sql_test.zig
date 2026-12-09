@@ -1,0 +1,699 @@
+//! Unit and contract tests for Slice 1 unified declarative SQLite `query{}` backend.
+const std = @import("std");
+const testing = std.testing;
+const sqlite = @import("../store/sqlite.zig");
+const Query = @import("../subagent/query.zig");
+const query_sql = @import("query_sql.zig");
+const query_session = @import("query_session.zig");
+const Value = std.json.Value;
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    root: []const u8,
+    project_path: []const u8,
+    planner_path: []const u8,
+    session_path: []const u8,
+    app_db_path: []const u8,
+    project: sqlite.Db,
+    planner: sqlite.Db,
+
+    fn init(f: *Fixture) !void {
+        f.tmp = testing.tmpDir(.{});
+        errdefer f.tmp.cleanup();
+        f.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        errdefer f.arena_state.deinit();
+        const arena = f.arena_state.allocator();
+
+        try f.tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s_one");
+        try f.tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s_locked");
+        f.root = try f.tmp.dir.realPathFileAlloc(testing.io, "repo", arena);
+        f.project_path = try std.fs.path.join(arena, &.{ f.root, ".ymir/local/project.db" });
+        f.planner_path = try std.fs.path.join(arena, &.{ f.root, ".ymir/local/planner.db" });
+        f.session_path = try std.fs.path.join(
+            arena,
+            &.{ f.root, ".ymir/local/sessions/s_one/session.db" },
+        );
+        f.app_db_path = try std.fs.path.join(arena, &.{ f.root, "app.db" });
+
+        // Initialize project.db and planner.db with Ymir tables.
+        f.project = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, f.project_path, 0),
+            .read_write_create,
+        );
+        errdefer f.project.close();
+        try f.project.exec(
+            \\CREATE TABLE run (
+            \\  id TEXT PRIMARY KEY, name TEXT, state TEXT, parent TEXT, supervisor TEXT,
+            \\  created INTEGER, ended INTEGER, plan TEXT, step INTEGER, data TEXT,
+            \\  answer TEXT, cost_reported REAL, cost_estimate REAL
+            \\);
+            \\INSERT INTO run(id, name, state, parent, supervisor, created, ended, plan, step,
+            \\  data, answer, cost_reported, cost_estimate) VALUES
+            \\  ('yw_a1', 'alpha_build', 'done', 'sup:s_one', 's_one', 100, 150, '1', 1,
+            \\   '{"task":"Build Alpha","cost":1.5,"input":100,"output":50,"role":"worker"}',
+            \\   'ok alpha', 1.5, 1.5),
+            \\  ('yw_a2', 'beta_test', 'failed', 'sup:s_one', 's_one', 200, 260, '1', 2,
+            \\   '{"task":"Test Beta_100%","cost":3.0,"input":200,"output":80,"role":"worker"}',
+            \\   'fail beta', 3.0, 3.0),
+            \\  ('yw_a3', 'gamma_lint', 'done', 'sup:s_one', 's_one', 300, 310, '1', 3,
+            \\   '{"task":"Lint Gamma","cost":0.5,"input":50,"output":20,"role":"reviewer"}',
+            \\   'ok gamma', 0.5, 0.5),
+            \\  ('yw_a4', 'delta_fix', 'running', 'sup:s_one', 's_one', 400, 0, '2', 1,
+            \\   '{"task":"Fix Delta","cost":2.0,"input":150,"output":60,"role":"worker"}',
+            \\   NULL, 2.0, 2.0);
+        );
+
+        f.planner = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, f.planner_path, 0),
+            .read_write_create,
+        );
+        errdefer f.planner.close();
+        try f.planner.exec(
+            \\CREATE TABLE plan (id INTEGER PRIMARY KEY, cwd TEXT, session TEXT,
+            \\  state INTEGER, updated INTEGER);
+            \\CREATE TABLE step (plan INTEGER, n INTEGER, who TEXT, state INTEGER, updated INTEGER);
+            \\CREATE TABLE entry (plan INTEGER, n INTEGER, author TEXT,
+            \\  kind INTEGER, created INTEGER);
+            \\CREATE TABLE decision (plan INTEGER, n INTEGER, author TEXT, created INTEGER);
+        );
+
+        // Create own session.db and a locked peer session.db.
+        {
+            var s1 = try sqlite.Db.open(
+                try arena.dupeSentinel(u8, f.session_path, 0),
+                .read_write_create,
+            );
+            defer s1.close();
+            try s1.exec(
+                \\CREATE TABLE meta (k INTEGER PRIMARY KEY, id TEXT);
+                \\INSERT INTO meta(k, id) VALUES (0, 's_one');
+                \\CREATE TABLE agent_message (n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+                \\INSERT INTO agent_message(n, at, data)
+                \\  VALUES (1, 100, '{"role":"user","content":"hello"}');
+            );
+        }
+        {
+            const locked_db = try std.fs.path.join(
+                arena,
+                &.{ f.root, ".ymir/local/sessions/s_locked/session.db" },
+            );
+            var s2 = try sqlite.Db.open(
+                try arena.dupeSentinel(u8, locked_db, 0),
+                .read_write_create,
+            );
+            defer s2.close();
+            try s2.exec(
+                \\CREATE TABLE meta (k INTEGER PRIMARY KEY, id TEXT);
+                \\INSERT INTO meta(k, id) VALUES (0, 's_locked');
+                \\CREATE TABLE agent_message (n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+                \\INSERT INTO agent_message(n, at, data)
+                \\  VALUES (1, 100, '{"role":"user","content":"private msg"}');
+            );
+            try f.tmp.dir.writeFile(testing.io, .{
+                .sub_path = "repo/.ymir/local/sessions/s_locked/settings.json",
+                .data = "{\"cross_read\":\"locked\"}",
+            });
+        }
+
+        // Create generic application SQLite database with FKs and sensitive tables/columns.
+        {
+            var app = try sqlite.Db.open(
+                try arena.dupeSentinel(u8, f.app_db_path, 0),
+                .read_write_create,
+            );
+            defer app.close();
+            try app.exec(
+                \\PRAGMA foreign_keys = ON;
+                \\CREATE TABLE orgs (
+                \\  id INTEGER PRIMARY KEY,
+                \\  name TEXT NOT NULL,
+                \\  tier TEXT NOT NULL
+                \\);
+                \\CREATE TABLE users (
+                \\  id INTEGER PRIMARY KEY,
+                \\  org_id INTEGER NOT NULL REFERENCES orgs(id),
+                \\  name TEXT NOT NULL,
+                \\  email TEXT NOT NULL,
+                \\  bio TEXT,
+                \\  password_hash TEXT,
+                \\  api_key TEXT
+                \\);
+                \\CREATE TABLE orders (
+                \\  id INTEGER PRIMARY KEY,
+                \\  user_id INTEGER NOT NULL REFERENCES users(id),
+                \\  status TEXT NOT NULL,
+                \\  amount REAL NOT NULL,
+                \\  note TEXT
+                \\);
+                \\CREATE TABLE credentials (
+                \\  id INTEGER PRIMARY KEY,
+                \\  secret TEXT NOT NULL
+                \\);
+                \\INSERT INTO orgs(id, name, tier) VALUES
+                \\  (1, 'Acme Corp', 'enterprise'),
+                \\  (2, 'Beta Labs', 'starter');
+                \\INSERT INTO users(id, org_id, name, email, bio, password_hash, api_key) VALUES
+                \\  (10, 1, 'Alice', 'alice@acme.io', 'Lead engineer', 'hash1', 'key_secret_1'),
+                \\  (11, 1, 'Bob', 'bob@acme.io', NULL, 'hash2', 'key_secret_2'),
+                \\  (12, 2, 'Carol', 'carol@beta.dev', '100% dedicated_dev',
+                \\   'hash3', 'key_secret_3');
+                \\INSERT INTO orders(id, user_id, status, amount, note) VALUES
+                \\  (101, 10, 'paid', 120.0, 'First order'),
+                \\  (102, 10, 'paid', 80.0, 'Second order'),
+                \\  (103, 11, 'pending', 50.0, 'Awaiting wire'),
+                \\  (104, 12, 'refunded', 200.0, '100% refund_note'),
+                \\  (105, 12, 'paid', 40.0, NULL);
+                \\INSERT INTO credentials(id, secret) VALUES (1, 'super_secret_val');
+            );
+        }
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.planner.close();
+        f.project.close();
+        f.arena_state.deinit();
+        f.tmp.cleanup();
+    }
+
+    fn place(f: *const Fixture) Query.Place {
+        return .{
+            .project = f.project,
+            .planner = f.planner,
+            .session = f.session_path,
+            .caller = .{
+                .id = "sup:s_one",
+                .session = "s_one",
+                .cwd = f.root,
+                .role = .main,
+            },
+            .io = testing.io,
+            .root = f.root,
+        };
+    }
+};
+
+fn parse_details(arena: std.mem.Allocator, res: @import("../codemode/catalog.zig").Result) !Value {
+    try testing.expect(!res.failed);
+    return try std.json.parseFromSliceLeaky(Value, arena, res.details_json, .{
+        .allocate = .alloc_always,
+    });
+}
+
+fn json_num(v: Value) f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => unreachable,
+    };
+}
+
+test "query_sql: Ymir entity backward compatibility, new operators, agg/having, offset, format" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    var session = query_sql.Session.init(testing.allocator);
+    defer session.deinit();
+
+    // 1. Classic Ymir entity query (omitted db) with new operators.
+    const r1 = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"name\",\"state\"]," ++
+            "\"where\":{\"state\":{\"ne\":\"running\"},\"name\":{\"icontains\":\"ALPHA\"}}," ++
+            "\"order\":\"id\"}",
+        .{ .session = &session },
+    );
+    const d1 = try parse_details(arena, r1);
+    try testing.expectEqual(@as(i64, 1), d1.object.get("count").?.integer);
+    try testing.expectEqualStrings(
+        "yw_a1",
+        d1.object.get("rows").?.array.items[0].object.get("id").?.string,
+    );
+    // QID must be assigned.
+    const qid1 = d1.object.get("qid").?.string;
+    try testing.expect(query_session.looks_like_qid(qid1));
+
+    // 2. Ymir entity agg + group + having.
+    const r2 = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\"," ++
+            "\"agg\":{\"total_cost\":{\"sum\":\"cost\"},\"n\":{\"count\":\"*\"}}," ++
+            "\"having\":{\"n\":{\"ge\":2}}}",
+        .{ .session = &session },
+    );
+    const d2 = try parse_details(arena, r2);
+    try testing.expectEqual(@as(i64, 1), d2.object.get("count").?.integer);
+    const row2 = d2.object.get("rows").?.array.items[0].object;
+    try testing.expectEqualStrings("done", row2.get("state").?.string);
+    try testing.expectEqual(@as(i64, 2), row2.get("n").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 2.0), json_num(row2.get("total_cost").?), 0.001);
+
+    // 3. Ymir entity pagination with offset & continue="<qid>".
+    const p1 = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"runs\",\"select\":\"id\",\"order\":\"id\",\"limit\":2}",
+        .{ .session = &session },
+    );
+    const dp1 = try parse_details(arena, p1);
+    try testing.expectEqual(@as(i64, 2), dp1.object.get("count").?.integer);
+    try testing.expect(dp1.object.get("more").?.bool);
+    const pqid = dp1.object.get("qid").?.string;
+
+    const cont_json = try arena.print("{{\"continue\":\"{s}\"}}", .{pqid});
+    const p2 = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        cont_json,
+        .{ .session = &session },
+    );
+    const dp2 = try parse_details(arena, p2);
+    try testing.expectEqual(@as(i64, 2), dp2.object.get("count").?.integer);
+    try testing.expectEqualStrings(
+        "yw_a3",
+        dp2.object.get("rows").?.array.items[0].object.get("id").?.string,
+    );
+}
+
+test "query_sql: generic db schema+FK introspection, caching, and auto-FK dot-path joins" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    var session = query_sql.Session.init(testing.allocator);
+    defer session.deinit();
+
+    // Multi-hop auto-FK dot-path: orders -> user (user_id -> users.id) -> org (org_id -> orgs.id).
+    const r = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\"," ++
+            "\"select\":[\"id\",\"user.email\",\"user.org.name\",\"amount\"]," ++
+            "\"where\":{\"user.org.tier\":\"enterprise\",\"status\":\"paid\"}," ++
+            "\"order\":\"id\"}",
+        .{ .session = &session },
+    );
+    const d = try parse_details(arena, r);
+    try testing.expectEqual(@as(i64, 2), d.object.get("count").?.integer);
+    const row0 = d.object.get("rows").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 101), row0.get("id").?.integer);
+    try testing.expectEqualStrings("alice@acme.io", row0.get("user.email").?.string);
+    try testing.expectEqualStrings("Acme Corp", row0.get("user.org.name").?.string);
+
+    // Schema cache should now contain 1 cached entry for app.db.
+    try testing.expectEqual(@as(usize, 1), session.schemas.entries.items.len);
+}
+
+test "query_sql: all filter operators on generic db" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // ne, gt, lt, ge, le, between
+    const r_num = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"select\":\"id\"," ++
+            "\"where\":{\"amount\":{\"between\":[50,150],\"ne\":80}," ++
+            "\"id\":{\"ge\":101,\"le\":105}}}",
+        .{},
+    );
+    const d_num = try parse_details(arena, r_num);
+    try testing.expectEqual(@as(i64, 2), d_num.object.get("count").?.integer);
+
+    // in, not_in, null
+    const r_set = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"select\":\"id\"," ++
+            "\"where\":{\"status\":{\"in\":[\"paid\",\"pending\"]}," ++
+            "\"id\":{\"not_in\":[102]},\"note\":{\"null\":false}}}",
+        .{},
+    );
+    const d_set = try parse_details(arena, r_set);
+    try testing.expectEqual(@as(i64, 2), d_set.object.get("count").?.integer);
+
+    // contains (case-sensitive), icontains (escaped % and _), prefix, suffix, like
+    const r_str = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"select\":\"name\"," ++
+            "\"where\":{\"bio\":{\"icontains\":\"100% DEDICATED_DEV\"}," ++
+            "\"email\":{\"prefix\":\"carol\",\"suffix\":\".dev\"}}}",
+        .{},
+    );
+    const d_str = try parse_details(arena, r_str);
+    try testing.expectEqual(@as(i64, 1), d_str.object.get("count").?.integer);
+    try testing.expectEqualStrings(
+        "Carol",
+        d_str.object.get("rows").?.array.items[0].object.get("name").?.string,
+    );
+
+    // contains is case-sensitive: "DEDICATED" should not match "dedicated_dev".
+    const r_cs = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"select\":\"name\"," ++
+            "\"where\":{\"bio\":{\"contains\":\"DEDICATED\"}}}",
+        .{},
+    );
+    const d_cs = try parse_details(arena, r_cs);
+    try testing.expectEqual(@as(i64, 0), d_cs.object.get("count").?.integer);
+
+    // any (top-level and field-level) + not (top-level and field-level)
+    const r_logic = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"select\":\"id\",\"order\":\"id\"," ++
+            "\"where\":{\"any\":[{\"status\":\"pending\"},{\"amount\":{\"gt\":150}}]," ++
+            "\"not\":{\"id\":103}}}",
+        .{},
+    );
+    const d_logic = try parse_details(arena, r_logic);
+    try testing.expectEqual(@as(i64, 1), d_logic.object.get("count").?.integer);
+    try testing.expectEqual(
+        @as(i64, 104),
+        d_logic.object.get("rows").?.array.items[0].object.get("id").?.integer,
+    );
+}
+
+test "query_sql: agg (count/sum/avg/min/max) + having + all format modes + slice/full" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // Aggregations + having
+    const r_agg = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"group\":\"status\"," ++
+            "\"agg\":{\"n\":{\"count\":\"*\"},\"total\":{\"sum\":\"amount\"}," ++
+            "\"mean\":{\"avg\":\"amount\"},\"lo\":{\"min\":\"amount\"}," ++
+            "\"hi\":{\"max\":\"amount\"}}," ++
+            "\"having\":{\"total\":{\"ge\":100}},\"order\":\"-total\"}",
+        .{},
+    );
+    const d_agg = try parse_details(arena, r_agg);
+    try testing.expectEqual(@as(i64, 2), d_agg.object.get("count").?.integer);
+    const first = d_agg.object.get("rows").?.array.items[0].object;
+    try testing.expectEqualStrings("paid", first.get("status").?.string);
+    try testing.expectEqual(@as(i64, 3), first.get("n").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 240.0), json_num(first.get("total").?), 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 80.0), json_num(first.get("mean").?), 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 40.0), json_num(first.get("lo").?), 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 120.0), json_num(first.get("hi").?), 0.001);
+
+    // Format: map keyed by `by`
+    const r_map = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"select\":[\"id\",\"name\"]," ++
+            "\"format\":\"map\",\"by\":\"name\"}",
+        .{},
+    );
+    const d_map = try parse_details(arena, r_map);
+    try testing.expect(d_map.object.get("map").?.object.get("Alice") != null);
+
+    // Format: values
+    const r_vals = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"select\":\"name\"," ++
+            "\"order\":\"id\",\"format\":\"values\"}",
+        .{},
+    );
+    const d_vals = try parse_details(arena, r_vals);
+    try testing.expectEqual(@as(usize, 3), d_vals.object.get("values").?.array.items.len);
+    try testing.expectEqualStrings("Alice", d_vals.object.get("values").?.array.items[0].string);
+
+    // Format: grouped
+    const r_grp = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"select\":[\"status\",\"id\"]," ++
+            "\"format\":\"grouped\",\"by\":\"status\"}",
+        .{},
+    );
+    const d_grp = try parse_details(arena, r_grp);
+    try testing.expectEqual(
+        @as(usize, 3),
+        d_grp.object.get("grouped").?.object.get("paid").?.array.items.len,
+    );
+
+    // Format: summary & rows
+    const r_sum = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"format\":\"summary\"}",
+        .{},
+    );
+    const d_sum = try parse_details(arena, r_sum);
+    try testing.expectEqual(
+        @as(i64, 5),
+        d_sum.object.get("summary").?.object.get("count").?.integer,
+    );
+
+    const r_rows = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orgs\",\"format\":\"rows\"}",
+        .{},
+    );
+    try testing.expect(!r_rows.failed);
+    try testing.expect(std.mem.startsWith(u8, r_rows.text, "["));
+
+    // slice truncation & 4000B safety cap
+    const r_slice_bad = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orgs\",\"slice\":5000}",
+        .{},
+    );
+    try testing.expect(r_slice_bad.failed);
+
+    const r_slice = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"select\":\"email\"," ++
+            "\"where\":{\"id\":10},\"slice\":5}",
+        .{},
+    );
+    const d_slice = try parse_details(arena, r_slice);
+    const sliced_email = d_slice.object.get("rows").?.array.items[0].object.get("email").?.string;
+    try testing.expect(std.mem.startsWith(u8, sliced_email, "alice"));
+    try testing.expect(std.mem.find(u8, sliced_email, "bytes;") != null);
+}
+
+test "query_sql: with CTEs and queries batching" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // `with` CTE
+    const r_cte = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\"," ++
+            "\"with\":{\"paid_orders\":{\"from\":\"orders\"," ++
+            "\"select\":[\"id\",\"amount\",\"user.name\"]," ++
+            "\"where\":{\"status\":\"paid\"}}}," ++
+            "\"from\":\"paid_orders\",\"where\":{\"amount\":{\"ge\":80}},\"order\":\"-amount\"}",
+        .{},
+    );
+    const d_cte = try parse_details(arena, r_cte);
+    try testing.expectEqual(@as(i64, 2), d_cte.object.get("count").?.integer);
+    try testing.expectEqual(
+        @as(i64, 101),
+        d_cte.object.get("rows").?.array.items[0].object.get("id").?.integer,
+    );
+
+    // `queries` batching (inherits db="app.db")
+    const r_batch = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"queries\":{" ++
+            "\"org_count\":{\"from\":\"orgs\",\"count\":true}," ++
+            "\"top_order\":{\"from\":\"orders\",\"select\":[\"id\",\"amount\"]," ++
+            "\"order\":\"-amount\",\"limit\":1}" ++
+            "}}",
+        .{},
+    );
+    const d_batch = try parse_details(arena, r_batch);
+    const qs = d_batch.object.get("queries").?.object;
+    try testing.expectEqual(
+        @as(i64, 2),
+        qs.get("org_count").?.object.get("rows").?.array.items[0].object.get("count").?.integer,
+    );
+    try testing.expectEqual(
+        @as(i64, 104),
+        qs.get("top_order").?.object.get("rows").?.array.items[0].object.get("id").?.integer,
+    );
+}
+
+test "query_sql: security guards (anti-secrets, locked session, path escape, work limit)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // 1. Anti-secrets: sensitive table `credentials` is hidden/refused.
+    const r_cred = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"credentials\"}",
+        .{},
+    );
+    try testing.expect(r_cred.failed);
+
+    // 2. Anti-secrets: sensitive columns are omitted from default select and refused.
+    const r_users = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\"}",
+        .{},
+    );
+    try testing.expect(!r_users.failed);
+    try testing.expect(std.mem.find(u8, r_users.text, "key_secret_1") == null);
+    try testing.expect(std.mem.find(u8, r_users.text, "hash1") == null);
+
+    const r_pw = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"select\":[\"name\",\"api_key\"]}",
+        .{},
+    );
+    try testing.expect(r_pw.failed);
+
+    // 3. Locked peer session refused with lock text.
+    const r_locked = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"s_locked\",\"from\":\"agent_message\"}",
+        .{},
+    );
+    try testing.expect(r_locked.failed);
+    try testing.expect(std.mem.find(u8, r_locked.text, "locked") != null);
+
+    // 4. Path escape refused.
+    const r_escape = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"../outside.db\",\"from\":\"t\"}",
+        .{},
+    );
+    try testing.expect(r_escape.failed);
+
+    // 5. Work limit / stop flag interrupts cleanly.
+    var stop: std.atomic.Value(bool) = .init(true);
+    const r_stop = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\"}",
+        .{ .stop = &stop },
+    );
+    try testing.expect(r_stop.failed);
+}
+
+test "query_sql: partial execution + did_you_mean + qid continue and from refinement" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    var session = query_sql.Session.init(testing.allocator);
+    defer session.deinit();
+
+    // 1. Strict mode rejects typo with did_you_mean.
+    const r_strict = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"limt\":5}",
+        .{ .session = &session },
+    );
+    try testing.expect(r_strict.failed);
+    try testing.expect(std.mem.find(u8, r_strict.text, "limit") != null);
+
+    // 2. Partial mode recovers from minor typos, returning issues + did_you_mean + qid.
+    const r_partial = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"users\",\"partial\":true," ++
+            "\"limt\":5,\"select\":[\"name\",\"emial\"],\"order\":\"id\"}",
+        .{ .session = &session },
+    );
+    const d_partial = try parse_details(arena, r_partial);
+    try testing.expect(d_partial.object.get("partial").?.bool);
+    try testing.expectEqual(@as(i64, 3), d_partial.object.get("count").?.integer);
+    const issues = d_partial.object.get("issues").?.array.items;
+    try testing.expectEqual(@as(usize, 2), issues.len);
+    // Issue 0: unknown_field "limt" -> did_you_mean "limit"
+    try testing.expectEqualStrings("unknown_field", issues[0].object.get("kind").?.string);
+    try testing.expectEqualStrings("limit", issues[0].object.get("did_you_mean").?.string);
+    // Issue 1: unknown_column "emial" -> did_you_mean "email"
+    try testing.expectEqualStrings("unknown_column", issues[1].object.get("kind").?.string);
+    try testing.expectEqualStrings("email", issues[1].object.get("did_you_mean").?.string);
+
+    // 3. `from="<qid>"` refinement: refine a base query with extra filter & format.
+    const r_base = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"orders\",\"select\":[\"id\",\"status\",\"amount\"]," ++
+            "\"where\":{\"status\":\"paid\"},\"order\":\"id\"}",
+        .{ .session = &session },
+    );
+    const d_base = try parse_details(arena, r_base);
+    try testing.expectEqual(@as(i64, 3), d_base.object.get("count").?.integer);
+    const base_qid = d_base.object.get("qid").?.string;
+
+    const refine_json = try arena.print(
+        "{{\"from\":\"{s}\",\"where\":{{\"amount\":{{\"ge\":80}}}}," ++
+            "\"format\":\"values\",\"by\":\"id\"}}",
+        .{base_qid},
+    );
+    const r_ref = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        refine_json,
+        .{ .session = &session },
+    );
+    const d_ref = try parse_details(arena, r_ref);
+    try testing.expectEqual(@as(i64, 2), d_ref.object.get("count").?.integer);
+    const vals = d_ref.object.get("values").?.array.items;
+    try testing.expectEqual(@as(i64, 101), vals[0].integer);
+    try testing.expectEqual(@as(i64, 102), vals[1].integer);
+}
