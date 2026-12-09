@@ -593,7 +593,13 @@ fn load_dir_ignore(
                     else => continue,
                 }
             };
-            const lvl = ignore.enter_text(arena, text, rel_base, levels.get(kind), null) catch |err| {
+            const lvl = ignore.enter_text(
+                arena,
+                text,
+                rel_base,
+                levels.get(kind),
+                null,
+            ) catch |err| {
                 ignore.release();
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -768,7 +774,12 @@ fn parse_json_file(
 ) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, content, " \t\r\n");
     if (trimmed.len == 0) return;
-    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, trimmed, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        trimmed,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -907,7 +918,12 @@ fn parse_jsonl_file(
         pos = if (nl < content.len) nl + 1 else content.len;
         if (raw_line.len == 0) continue;
 
-        const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, raw_line, .{}) catch |err| switch (err) {
+        const parsed = std.json.parseFromSliceLeaky(
+            JsonValue,
+            arena,
+            raw_line,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -1679,7 +1695,8 @@ pub fn is_sensitive_env(key: []const u8, value: []const u8) bool {
     var search_pos: usize = 0;
     while (std.mem.findPos(u8, value, search_pos, "://")) |scheme_end| {
         const after_scheme = value[scheme_end + 3 ..];
-        const authority_end = std.mem.findAny(u8, after_scheme, "/?# \t\r\n") orelse after_scheme.len;
+        const authority_end = std.mem.findAny(u8, after_scheme, "/?# \t\r\n") orelse
+            after_scheme.len;
         const authority = after_scheme[0..authority_end];
         if (std.mem.findScalar(u8, authority, '@')) |at_idx| {
             if (at_idx > 0) return true;

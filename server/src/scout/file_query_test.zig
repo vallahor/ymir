@@ -442,7 +442,7 @@ test "file_query: path containment, bounds truncation, and execute_json" {
     try testing.expect(tiny_total.truncated);
 }
 
-test "file_query: env masks quoted+comment, multiline quoted, key/url patterns, and blocks non-env bypass" {
+test "file_query: env masks quoted/multiline/url secrets and blocks non-env bypass" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
