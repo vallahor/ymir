@@ -503,7 +503,7 @@ fn run_composition(comptime Process: type, route: Case.Route) !void {
     defer database.deinit();
     var launches: Launches = .{};
     var scheduler = Scheduler.init(gpa, database.db, clock.clock(), .{
-        .config = .{ .nudge_report = false },
+        .config = .{ .nudge_report = false, .enforce_done = false },
         .runners = .{
             .context = &launches,
             .vtable = &.{ .spawn = Launches.spawn, .kill = Launches.kill },

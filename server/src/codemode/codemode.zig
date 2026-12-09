@@ -5132,7 +5132,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
         wait_left_ms = cap_ms - runner.waited_ms;
         if (mcp_left) |left| wait_left_ms = @min(wait_left_ms, left);
-        if (!native_wait) call_json = try wait_within(ev.arena, args_json, wait_left_ms);
+        if (!native_wait) {
+            if (link != null and (helper == .subagent_wait or wait_for_runs(ev, fields))) {
+                call_json = try wait_with_active_cap(ev.arena, args_json, wait_left_ms);
+            } else {
+                call_json = try wait_within(ev.arena, args_json, wait_left_ms);
+            }
+        }
     }
     // The pre-run check reads only literal arguments: a computed one meets the gate here.
     if (runner.options.coordination != null) {
@@ -5631,6 +5637,28 @@ fn bash_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
 /// the default) becomes `left_ms`.
+/// Preserves the caller's requested wait duration (for re-parking on interrupt) while passing
+/// `active_ms` to cap how long the current script slice may actively poll.
+fn wait_with_active_cap(
+    arena: Allocator,
+    args_json: []const u8,
+    left_ms: i64,
+) Allocator.Error![]const u8 {
+    assert(left_ms > 0);
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    try parsed.object.put(arena, "active_ms", .{ .integer = left_ms });
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
+}
+
 fn wait_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.Error![]const u8 {
     assert(left_ms > 0);
     var parsed = std.json.parseFromSliceLeaky(

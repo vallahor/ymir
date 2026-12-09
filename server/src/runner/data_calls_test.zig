@@ -203,23 +203,27 @@ test "quote refusal: report quotes the status and the check command" {
         .{
             .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ ", exit=1}}}))",
-            .text = "report{}: check \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" exited 1, " ++
-                "so this is not a pass: fix it and run it again, or report status=\"issues\" " ++
-                "with the failure in issues.",
+            .text = "[string \"codemode\"]:1: done{}: pass needs at least one passing check: " ++
+                "check \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" exited 1; fix it and " ++
+                "run it again, or report status=\"issues\" with the failure in issues. Form: " ++
+                comptime @import("../subagent/result.zig").deliver_hint(.code),
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ ", exit=1.5}}}))",
-            .text = "[string \"codemode\"]:1: report{}: check \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
-                "\u{1f600}\u{fffd}\": exit 1.5 is not a whole number. " ++ REPORT_FORM_TEXT,
+            .text = "[string \"codemode\"]:1: done{}: invalid result value: report{}: check " ++
+                "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\": exit 1.5 is not a whole " ++
+                "number.. Form: " ++
+                comptime @import("../subagent/result.zig").deliver_hint(.code),
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ "}}}))",
-            .text = "[string \"codemode\"]:1: report{}: check \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
-                "\u{1f600}\u{fffd}\" has no exit: give the exit status you read, as " ++
-                "{cmd=\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\", exit=0}. " ++
-                REPORT_FORM_TEXT,
+            .text = "[string \"codemode\"]:1: done{}: invalid result value: report{}: check " ++
+                "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" has no exit: give the exit " ++
+                "status you read, as {cmd=\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\", " ++
+                "exit=0}.. Form: " ++
+                comptime @import("../subagent/result.zig").deliver_hint(.code),
         },
     });
 }

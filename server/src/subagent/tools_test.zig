@@ -1725,7 +1725,8 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
         .{ id, id },
     )) != null);
     try testing.expect(std.mem.startsWith(u8, sent.text, "Sent to "));
-    // Its turn ends (its task asks for no report{}, so no nudge): done.
+    // It reports pass and its turn ends: done.
+    rig.scheduler.actor.get(0).report = .pass;
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "a" } } });
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
     // The msg{} helper resumes it; the msg tool does not.
@@ -1745,6 +1746,7 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     try testing.expectEqualStrings("one more line", rig.scheduler.actor.get(0).resume_text);
     // Another caller's ended run is not resumed: the message is undeliverable, kept with
     // the reason.
+    rig.scheduler.actor.get(0).report = .pass;
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "c" } } });
     rig.coordinator.caller.id = "sup:s2";
     const other = try rig.go(try rig.arena.allocator().print(

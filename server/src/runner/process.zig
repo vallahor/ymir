@@ -1867,6 +1867,7 @@ pub fn run(
     }
     try backend_agent.refresh();
     session_catalog.set_table(&runner.languages);
+    defer session_catalog.stop_tooling_census();
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
@@ -9256,10 +9257,12 @@ test "runner process: the next provider request gets the crash resume text" {
 }
 
 test "runner process: the next provider request gets the report nudge" {
-    try expect_worker_resume_request(.report, "[ymir report] Your turn ended without report{}. " ++
-        "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
-        "\"blocked\"; a pass needs its checks with their exits, unless the run changed no " ++
-        "files). Do not redo the work. Then end your turn with a short final answer.");
+    const Actor = @import("../subagent/actor.zig");
+    const result = @import("../subagent/result.zig");
+    try expect_worker_resume_request(
+        .report,
+        Actor.NO_DONE_NUDGE_PREFIX ++ comptime result.deliver_hint(.code) ++ ".",
+    );
 }
 
 fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const u8) !void {
@@ -10171,7 +10174,8 @@ test "typed worker wait: a named end has typed data and keeps two nested calls" 
     );
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    try testing.expectEqual(2, output.worker_calls);
+    // wait{ids=...} runs directly through coordination after the legacy worker tool removal.
+    try testing.expectEqual(0, output.worker_calls);
     const expected = "typed end" ++ comptime trace_tail(1, "  1,wait,ok,-");
     try testing.expectEqualStrings(expected, output.text);
 }
@@ -10689,7 +10693,7 @@ test "reference: typed worker wait respects inbox priority" {
             .call = case.kind == .call,
         }, 2);
         const output = try rig.run(
-            \\local w=wait_workers{ids={'kid','kid2'},seconds=1}
+            \\local w=subagent.wait{ids={'kid','kid2'},seconds=1}
             \\return json.encode({notice=w.notice,state=w.kid.state})
         );
         errdefer std.debug.print("Worker wait case {s}: {s}\n", .{ case.text, output.text });
@@ -10702,7 +10706,7 @@ test "reference: typed worker wait respects inbox priority" {
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "sup1", .role = .worker });
     defer rig.deinit();
-    const unknown = try rig.run("wait_workers{ids={'missing'},seconds=1}");
+    const unknown = try rig.run("subagent.wait{ids={'missing'},seconds=1}");
     try testing.expect(unknown.failed);
     try testing.expect(std.mem.find(u8, unknown.text, "no worker missing") != null);
     try testing.expect(std.mem.find(u8, unknown.text, "came for you") == null);
@@ -10992,7 +10996,7 @@ test "runner process: done{} in a worker's codemode call checks the result as re
         "is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
 }
 
-test "runner process: the runner reads and writes the client ymir.db at version 4" {
+test "runner process: the runner reads and writes the client ymir.db at version 5" {
     try test_client_turn(false);
 }
 
@@ -11164,7 +11168,7 @@ fn test_client_turn(refuse_pin: bool) !void {
     try testing.expect(completed);
     var client = try sqlite.Db.open(path, .read_only);
     defer client.close();
-    try testing.expectEqual(4, try client.user_version());
+    try testing.expectEqual(5, try client.user_version());
     const log_text = try fixture_dir.readFileAlloc(io, "runner.stderr", arena, .limited(64 << 10));
     var clock: SystemClock = .init(io);
     var kv: PinKv = .{ .db = client, .clock = clock.clock() };
@@ -11277,8 +11281,8 @@ test "runner process: a helper call with computed arguments meets the policy whe
         "\"deny spawn * model=p/denied *\".";
     const cases = [_]struct { script: []const u8, text: []const u8 }{
         .{
-            .script = call ++ "local s = {task='x', name='a test run', model='p/denied', " ++
-                "scout_skip='a test'}\nreturn call(subagent.code, s)",
+            .script = call ++ "local s = {task='x', accept={'ok'}, name='a test run', " ++
+                "model='p/denied', scout_skip='a test'}\nreturn call(subagent.code, s)",
             .text = spawn_denied,
         },
         .{

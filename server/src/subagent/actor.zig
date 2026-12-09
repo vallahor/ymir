@@ -950,8 +950,12 @@ fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Er
     try out.add(.{ .usage = .{ .run = index, .point = .call } });
 }
 
-fn requires_done(role: run_module.Role) bool {
-    return switch (role) {
+fn requires_done(run: *const Run) bool {
+    // Host-spawned risk reviewers (parent == of) answer with a plain-text verdict, not done{}.
+    if (run.role == .reviewer and run.of.len != 0 and std.mem.eql(u8, run.of, run.parent)) {
+        return false;
+    }
+    return switch (run.role) {
         .worker, .reviewer, .specialist, .orchestrator => true,
         .main, .oracle, .consultant, .workflow => false,
     };
@@ -994,7 +998,7 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             }
             // C11: runs that must end with done{} get one host nudge, then fail no_report.
             if (actor.config.enforce_done and run.report == .none and
-                run.cleanup == .none and requires_done(run.role))
+                run.cleanup == .none and requires_done(run))
             {
                 if (!run.no_done_nudged) {
                     run.no_done_nudged = true;

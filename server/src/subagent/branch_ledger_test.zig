@@ -110,7 +110,7 @@ test "branch ledger: run ending 2 commits ahead records merge_pending in project
     });
     defer scheduler.deinit();
 
-    var run: run_module.Run = .{};
+    var run: run_module.Run = .{ .report = .pass };
     try run.set(gpa, "id", "yw_ahead2");
     try run.set(gpa, "parent", "sup:s1");
     try run.set(gpa, "wt_branch", facts.branch);
@@ -177,7 +177,7 @@ test "branch ledger: merge sets merged through cleanup and skips bundle when mer
     });
     defer scheduler.deinit();
 
-    var run: run_module.Run = .{};
+    var run: run_module.Run = .{ .report = .pass };
     try run.set(gpa, "id", "yw_m1");
     try run.set(gpa, "parent", "sup:s1");
     try run.set(gpa, "wt_path", wt_dir);
@@ -247,7 +247,7 @@ test "branch ledger: purge removes run row, keeps branch row and run folder unti
     const sess_file = try std.fs.path.join(arena, &.{ run_dir, "session.db" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sess_file, .data = "session" });
 
-    var run: run_module.Run = .{};
+    var run: run_module.Run = .{ .report = .pass };
     try run.set(gpa, "id", "yw_p1");
     try run.set(gpa, "parent", "sup:s1");
     try run.set(gpa, "wt_branch", "ymir/yw_p1");

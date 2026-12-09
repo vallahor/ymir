@@ -3825,12 +3825,21 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         if (lines.written().len > 0) try lines.writer.writeByte('\n');
         // An ended recipient: undeliverable at once, kept with the reason.
         const dead = try dead_end(coordinator.db, arena, recipient);
+        const steer = args.urgent and !args.call and args.reply == 0 and dead.len == 0 and
+            try is_steer_target(coordinator.db, coordinator.caller, recipient);
+        const mail_text = if (steer)
+            try arena.print(
+                db_module.STEER_PREFIX ++ "{s}]\n{s}",
+                .{ coordinator.caller.id, args.text },
+            )
+        else
+            args.text;
         const mail: db_module.Mail = .{
-            .event_kind = kind,
+            .event_kind = if (steer) .steer else kind,
             .priority = priority,
             .sender = coordinator.caller.id,
             .recipient = recipient,
-            .text = args.text,
+            .text = mail_text,
             .call = args.call,
             .urgent = args.urgent,
             .read = dead.len > 0,
@@ -3976,6 +3985,17 @@ fn run_state(db: db_module.Db, id: []const u8) db_module.Error!RunState {
 
 /// Why a msg to `recipient` cannot be delivered now ("": it can): its run ended. A session
 /// never ends.
+fn is_steer_target(db: db_module.Db, caller: Caller, recipient: []const u8) CallError!bool {
+    if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return false;
+    var statement = try db.prepare("SELECT parent, session FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    if (!try statement.step()) return false;
+    if (std.mem.eql(u8, caller.id, statement.column_text(0))) return true;
+    return caller.role == .main and caller.session.len > 0 and
+        std.mem.eql(u8, caller.session, statement.column_text(1));
+}
+
 fn dead_end(db: db_module.Db, arena: Allocator, recipient: []const u8) CallError![]const u8 {
     if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return "";
     const run = try run_state(db, recipient);

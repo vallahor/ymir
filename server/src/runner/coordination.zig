@@ -2049,9 +2049,14 @@ const WAIT_SLICE_MS: i64 = 500;
 
 const WaitWake = enum { run, mail, timeout };
 
-const WaitArgs = struct { ids: ?std.json.Value = null, mail: bool = false, seconds: ?f64 =
-    null,
-    timeout: ?f64 = null, call: i64 = 0 };
+const WaitArgs = struct {
+    ids: ?std.json.Value = null,
+    mail: bool = false,
+    seconds: ?f64 = null,
+    timeout: ?f64 = null,
+    call: i64 = 0,
+    active_ms: ?i64 = null,
+};
 
 /// wait{ids, seconds?}: waits for each run (id or name) to end, `seconds` each (30 by
 /// default), and gives {[id]={id, state, status, text}}. Mail that comes while it waits
@@ -2143,6 +2148,7 @@ fn wait_helper(
     }, .{});
     const admitted_ms = coordination.clock.wall_ms();
     const deadline = if (scope) |native| native.deadline_ms else null;
+    const active_wait_ms = if (args.active_ms) |cap| @min(wait_ms, @max(0, cap)) else wait_ms;
     const active_until = if (scope) |native| native.active_until_ms else null;
     var entries: std.array_hash_map.String([]const u8) = .empty;
     for (ids) |item| {
@@ -2162,7 +2168,7 @@ fn wait_helper(
                 .name = id,
                 .targets_json = targets_json,
                 .deadline_ms = deadline orelse admitted_ms +| wait_ms,
-                .active_until_ms = active_until orelse admitted_ms +| wait_ms,
+                .active_until_ms = active_until orelse admitted_ms +| active_wait_ms,
                 .any_mail = args.mail,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
