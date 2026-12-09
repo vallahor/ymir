@@ -460,10 +460,18 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .query = .{
         .fields = &.{
-            "from", "where", "select", "order", "limit", "count", "group", "of", "project",
+            "from",       "db",       "path",      "paths",     "glob",
+            "ext",        "lang",     "where",     "select",    "group",
+            "agg",        "having",   "order",     "limit",     "offset",
+            "count",      "format",   "by",        "value",     "slice",
+            "full",       "with",     "continue",  "cursor",    "recall",
+            "clone",      "queries",  "id",        "match",     "inside",
+            "not_inside", "contains", "literal",   "captures",  "of",
+            "project",    "partial",  "max_files", "max_bytes",
         },
-        .usage = "query{from, where?, select?, limit?}",
-        .returns = "{rows, count, more, text}",
+        .usage = "query{from|continue|recall|queries, db?, path?, where?, " ++
+            "select?, agg?, group?, limit?}",
+        .returns = "{rows, count, more, qid, text}",
     },
     .changes = .{
         .fields = &.{ "since", "limit" },
@@ -649,7 +657,7 @@ const HEADLESS_TIMEOUT_S: i64 = 900;
 const EXCERPT_BYTES_MAX: usize = 1200;
 
 /// The most named fields of one helper.
-const FIELDS_MAX = 32;
+const FIELDS_MAX = 48;
 
 comptime {
     for (std.enums.values(Helper)) |helper| {
@@ -1355,7 +1363,13 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
     return switch (helper) {
         .read_lines => &.{ .{ .field = "path" }, .{ .field = "lines" } },
         .msg => &.{.{ .field = "text" }},
-        .query => &.{.{ .field = "from" }},
+        .query => if (get(ev, t, "continue").kind != .nil or
+            get(ev, t, "recall").kind != .nil or
+            get(ev, t, "clone").kind != .nil or
+            get(ev, t, "queries").kind != .nil)
+            &.{}
+        else
+            &.{.{ .field = "from", .choice = "entity/table/qid, or continue=/recall=/queries=" }},
         .done => &.{.{ .field = "status" }},
         .deliver => &.{.{ .field = "verb" }},
         // schema=true lists the tables and needs no query.

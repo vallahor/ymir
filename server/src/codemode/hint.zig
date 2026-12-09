@@ -60,6 +60,22 @@ pub fn hint_for(
             "rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; log=N is its own call " ++
             "(git{log=3}); show=\"REV:PATH\" reads a file at a commit.";
     }
+    if (has(msg, "query: unknown query handle") or has(msg, "query: unknown qid")) {
+        return "query handles (qid) are session-local and bounded; run the base query again, " ++
+            "then pass continue=r.qid to page or from=r.qid to refine.";
+    }
+    if (has(msg, "mixed SQL and repo items in queries batch")) {
+        return "split SQL/Ymir queries (queries={a={...}}) and repo/AST queries " ++
+            "(queries={{id=\"a\",...}}) into separate query{} calls.";
+    }
+    if (has(msg, "query: unknown field") or has(msg, "unknown query field") or
+        has(msg, "query: unknown entity") or has(msg, "unknown entity") or
+        has(msg, "unknown node kind") or has(msg, "invalid AST query"))
+    {
+        return "contract(\"query\") lists all fields and entities (Ymir, db=, repo universal " ++
+            "entities: files/symbols/calls/strings/comments/imports/refs/headings/code_blocks/" ++
+            "links/pairs, or from=\"ast\" with lang= and match=).";
+    }
     const plan_error = has(msg, "plan: ") or has(msg, "plan.steps") or has(msg, "plan.checks");
     if (plan_error and (has(msg, "is not a supported field") or has(msg, "does not accept"))) {
         return "signature(\"plan\") lists action-specific fields. A create step is " ++
@@ -1625,4 +1641,34 @@ test "reference contract: codemode audit hints" {
     );
     const collect = "for v in jsonl(p) do t[#t + 1] = v end";
     try testing.expect(std.mem.find(u8, iterator, collect) != null);
+}
+
+test "codemode hint: unified query recovery hints" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const qid_hint = try hint_for(
+        arena,
+        "query{continue='q9-zz'}",
+        "query: unknown query handle 'q9-zz' (not found in SQL or repo query session)",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, qid_hint, "continue=r.qid") != null);
+
+    const mixed_hint = try hint_for(
+        arena,
+        "query{queries={}}",
+        "query: mixed SQL and repo items in queries batch are not supported",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, mixed_hint, "separate query{}") != null);
+
+    const entity_hint = try hint_for(
+        arena,
+        "query{from='bogus'}",
+        "query: unknown entity 'bogus'",
+        &.{},
+    );
+    try testing.expect(std.mem.find(u8, entity_hint, "contract(\"query\")") != null);
 }
