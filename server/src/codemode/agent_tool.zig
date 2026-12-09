@@ -31,6 +31,7 @@ const resume_module = @import("resume.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const query_session = @import("../runner/query_session.zig");
 
 gpa: Allocator,
 io: std.Io,
@@ -43,6 +44,8 @@ mode: Stream.Mode = .on,
 probe: ?Stream.Probe = null,
 /// The coordination helpers of the run's caller; null: they raise "not available".
 coordination: ?helpers.Coordination = null,
+/// Shared session query/grep handle store for cross-call qid composition (`read{paths=r.qid}`).
+virtual_handles: ?*query_session.VirtualHandleStore = null,
 /// This runner started without a host or project store. Claim still checks current state.
 standalone_claims: ?codemode.StandaloneClaimant = null,
 /// The test runners and the gate of checks.json; the strings outlive the tool.
@@ -439,6 +442,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .prerun = codemode.Prerun.bind(tool.prerun, pick.id[0..id.len]),
         .probe = tool.probe,
         .coordination = tool.coordination,
+        .virtual_handles = tool.virtual_handles,
         .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
@@ -763,6 +767,7 @@ fn run_script(
         .prerun = codemode.Prerun.bind(tool.prerun, call.id),
         .gate = policy.evaluator_gate(),
         .coordination = tool.coordination,
+        .virtual_handles = tool.virtual_handles,
         .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
         .log_dir = tool.log_dir,

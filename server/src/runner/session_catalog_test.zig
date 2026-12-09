@@ -362,7 +362,7 @@ test "reference receivers: git and git_data on a real repository" {
         try expect_receiver_text(try project.run("cm-git", case[0], true), false, case[1]);
     }
     for ([_][]const u8{ "git", "git_data" }) |helper| {
-        for ([_][]const u8{ "stat", "diff", "patch", "staged" }) |field| {
+        for ([_][]const u8{ "stat", "diff", "patch" }) |field| {
             const codes = [_][]const u8{
                 try arena.print("{s}{{{s}=true}}", .{ helper, field }),
                 try arena.print("local args={{}}; args[\"{s}\"]=true; {s}(args)", .{
@@ -378,7 +378,7 @@ test "reference receivers: git and git_data on a real repository" {
                     try arena.print("unknown field {s}", .{field}),
                 );
                 try expect_receiver_text(result, true, "git{} includes a diff stat");
-                try expect_receiver_text(result, true, "git diff --cached");
+                try expect_receiver_text(result, true, "git{staged=true, hunks=true}");
             }
         }
     }
@@ -2779,7 +2779,7 @@ const SCOUT_CONTRACT_SCRIPT =
     "fields:',1,true),help)\n" ++
     "assert(help:find('search aliases occurrences',1,true) and help:find('tex" ++
     "t aliases pattern',1,true),help)\n" ++
-    "local first=assert(help:find(\"text(tools.scout{path='.'})\",1,true))\n" ++
+    "local first=assert(help:find(\"text(query{from='files', path='.'})\",1,true))\n" ++
     "local last=assert(help:find('Query fields:',first,true))\n" ++
     "text(help:sub(first,last-1))\n";
 
@@ -2814,7 +2814,22 @@ test "reference contracts: Scout modes and recipes" {
     try write_scout_fixture(&project);
     try project.write("src/codemode/fixture.odin", "package fixture\nymir_lua_run :: proc() {}\n" ++
         "prefetch_start :: proc() { /* PREFETCH_BODY */ }\n");
-    try project.start_with_session("scout-contract");
+    const arena = project.memory.allocator();
+    try project.fixture.dir.createDirPath(testing.io, "repo/.ymir");
+    const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
+    var coordination: Coordination = undefined;
+    try coordination.open(testing.allocator, testing.io, project.clock.clock(), .{
+        .project_db = try arena.printSentinel("{s}/.ymir/project.db", .{root}, 0),
+        .planner_db = try arena.printSentinel("{s}/planner.db", .{root}, 0),
+        .caller = .{
+            .id = "sup:scout-contract",
+            .session = "scout-contract",
+            .cwd = root,
+            .role = .main,
+        },
+    });
+    defer coordination.deinit();
+    try project.start_with(.{ .session = "scout-contract" }, null, &coordination);
     defer project.session.deinit();
     const alias_reply = try project.run("alias", "text(tools.scout{path='src/codemode'," ++
         "queries={{id='c',op='search',text='ymir_lua_run'},{id='pref',op='symbols'," ++
@@ -2823,7 +2838,6 @@ test "reference contracts: Scout modes and recipes" {
     const result = try project.run("contract", CONTRACT_ASSERTIONS ++ SCOUT_CONTRACT_SCRIPT, false);
     errdefer std.debug.print("Scout contract: {s}\n", .{result.text});
     try testing.expect(!result.is_error);
-    const arena = project.memory.allocator();
     var published: std.ArrayList(u8) = .empty;
     const recipe_lines_max = 120;
     var lines = std.mem.splitScalar(u8, std.mem.trim(u8, result.text, " \r\n\t"), '\n');
@@ -3238,7 +3252,7 @@ fn ledger_tooling_case(
     try testing.expectEqual(has_lsp, std.mem.find(u8, system, lsp_line) != null);
     try testing.expectEqual(has_tree_sitter, std.mem.find(u8, desc, description.TS_LINE) != null);
     try testing.expectEqual(has_lsp, std.mem.find(u8, desc, description.LSP_LINE) != null);
-    try reference_contains(desc, "Scout: text(tools.scout{");
+    try reference_contains(desc, "Query: query{from=...");
 }
 
 // reference: src/agent_core/tooling_test.odin:38
@@ -6591,7 +6605,7 @@ test "reference: project notes describe only their project and give hints once" 
         "{s}\nShell to codemode in this project:\n  ./run_tests.sh -> tests{{}}",
         .{base},
     ), (try ledger_schema(with.session.tools().schemas(), "codemode")).description);
-    try testing.expect(std.mem.find(u8, base, "Shell to codemode (bash stays") != null);
+    try testing.expect(std.mem.find(u8, base, "Shell to codemode (run{} stays") != null);
     try testing.expect(std.mem.find(u8, base, "docs/codemode.md") == null);
     const project_notes = @import("../harness/project_notes.zig");
     const cases = [_]struct {

@@ -108,10 +108,12 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "edit",
         .kind = .builtin,
         .summary = "Replace exact text or regex patterns safely inside project files.",
-        .signature = "edit{path, oldText, newText} | edit_files{glob, steps}",
-        .example = "edit{path=\"src/a.zig\", oldText=\"old\", newText=\"new\"}",
+        .signature = "edit{path, old, new} | edit{glob|paths|qid, find, with, expect?}",
+        .example = "edit{path=\"src/a.zig\", old=\"old\", new=\"new\"}",
         .tags = &.{ "replace", "regex", "patch", "modify", "substitute", "rewrite", "sed" },
-        .args = &.{ "path", "oldText", "newText", "edits", "glob", "steps" },
+        .args = &.{
+            "path", "old", "new", "edits", "glob", "paths", "qid", "find", "with", "steps",
+        },
     },
     .{
         .name = "write",

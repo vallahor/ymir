@@ -347,6 +347,7 @@ pub const SessionCatalog = struct {
         if (inputs.coordination) |coordination| {
             coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
             session.codemode.coordination = coordination.helpers();
+            session.codemode.virtual_handles = &coordination.query_state.virtual_handles;
             session.codemode.consultant = coordination.coordinator.caller.role == .consultant;
         }
         if (inputs.policy) |policy| {

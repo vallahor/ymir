@@ -6149,7 +6149,7 @@ test "reference: tooling mid session" {
             break block.text;
     } else "";
     try testing.expect(std.mem.find(u8, text, "LSP covers .hs:") != null);
-    try testing.expect(std.mem.find(u8, text, "tools.lsp{action=") != null);
+    try testing.expect(std.mem.find(u8, text, "lsp{action=") != null);
     try testing.expect(std.mem.find(u8, text, "Structure:") == null);
     _ = try prepare(native, arena);
     try testing.expectEqual(1, notices(native));
