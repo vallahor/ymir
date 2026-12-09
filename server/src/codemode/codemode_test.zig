@@ -6442,7 +6442,8 @@ test "codemode edit aliases: file works when path is absent" {
         r.arena.allocator(),
         r.fake.catalog(),
         "text(tools.read{file=\"a.zig\"})\n" ++
-            "text(tools.edit{file=\"a.zig\", old=\"a\", new=\"b\"})",
+            "text(tools.edit{file=\"a.zig\", old=\"a\", new=\"b\"})\n" ++
+            "text(tools.edit{file=\"b.zig\", edits={{old=\"c\", new=\"d\"}}})",
         .{ .stop = &r.stop },
     );
     try testing.expect(!ok_res.failed);
@@ -6450,6 +6451,10 @@ test "codemode edit aliases: file works when path is absent" {
     try testing.expect(
         std.mem.find(u8, ok_res.text, "\"old\":\"a\"") != null and
             std.mem.find(u8, ok_res.text, "\"new\":\"b\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, ok_res.text, "\"old\":\"c\"") != null and
+            std.mem.find(u8, ok_res.text, "\"new\":\"d\"") != null,
     );
 
     // Passing both file and path is rejected.

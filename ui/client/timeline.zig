@@ -1936,7 +1936,8 @@ test "timeline: an edit call's block is its changes as diff lines; a codemode ca
 
     _ = try apply_text(&timeline, arena,
         \\{"seq":1,"session":"s","type":"item.started","data":{"id":"i_1","kind":"tool_call","status":"running","data":{"tool":"edit",
-        \\ "args":{"path":"a","edits":[{"old":"a\nb\n","new":"c"},{"old":"d","new":""}],"old":"e","new":"f\ng"}}}}
+        \\ "args":{"path":"a","edits":[{"old":"a\nb\n","new":"c"},{"old":"d","new":""}],
+        \\  "old":"e","new":"f\ng"}}}}
     );
     try testing.expectEqual(BlockKind.diff, timeline.row(0).detail.tool.block_kind);
     try testing.expectEqualStrings("-a\n-b\n+c\n-d\n-e\n+f\n+g\n", timeline.row(0).block);
@@ -1990,7 +1991,8 @@ test "timeline: a tool row's patch: a script's records, a write's or an edit's r
     // A direct edit's patch shows instead of its arguments' changes; a write has its patch.
     _ = try apply_text(&timeline, arena,
         \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\ "args":{"path":"a","old":"a","new":"b"},"result":{"path":"a","edits":1,"line":1,"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}}}}
+        \\ "args":{"path":"a","old":"a","new":"b"},
+        \\ "result":{"path":"a","edits":1,"line":1,"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}}}}
     );
     try testing.expectEqual(BlockKind.none, timeline.row(1).detail.tool.block_kind);
     try testing.expectEqualStrings("", timeline.row(1).block);
@@ -2140,7 +2142,8 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     // An edit's patch: its spans are offsets in the patch.
     _ = try apply_text(&timeline, arena,
         \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\ "args":{"path":"a.zig","old":"a","new":"b"},"result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
+        \\ "args":{"path":"a.zig","old":"a","new":"b"},
+        \\ "result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
         \\ "x-ymir/highlight":[{"field":"result.patch","spans":[[13,5,1],[22,3,1]]}]}}}
     );
     const edit = timeline.row(1);

@@ -3363,7 +3363,12 @@ test "reference path_guess_test" {
     const Case = struct { tool: catalog.Kind, args: []const u8, text: []const u8, failed: bool };
     for ([_]Case{
         .{ .tool = .read, .args = "{\"path\":\"main.odin\"}", .text = "resolved from main.odin", .failed = false },
-        .{ .tool = .edit, .args = "{\"path\":\"main.odin\",\"old\":\"x\",\"new\":\"y\"}", .text = "path=\"src/app/main.odin\"", .failed = true },
+        .{
+            .tool = .edit,
+            .args = "{\"path\":\"main.odin\",\"old\":\"x\",\"new\":\"y\"}",
+            .text = "path=\"src/app/main.odin\"",
+            .failed = true,
+        },
         .{ .tool = .read, .args = "{\"path\":\"util.odin\"}", .text = "src/lib/a/util.odin, src/lib/b/util.odin", .failed = true },
         .{ .tool = .read, .args = "{\"path\":\"src/wrong/main.odin\",\"outline\":true}", .text = "src/app/main.odin", .failed = true },
         .{ .tool = .read, .args = "{\"path\":\"src/app/main.odin\",\"offset\":50}", .text = "offset 50 clamped", .failed = false },

@@ -261,9 +261,13 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "replacements, in order, written once. near=LINE picks the match closest to that " ++
             "line. An edits item written against the original file applies there when it " ++
             "overlaps no earlier item.",
-        .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"near":{"type":"integer","description":"line of the wanted match when old repeats"},"old":{"type":"string"},"new":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"near":{"type":"integer","description":"line of the wanted match when old repeats"},"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}}},"required":["path"]}
-        ,
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"near\":{\"type\":\"integer\",\"description\":\"line of the wanted match when " ++
+            "old repeats\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}," ++
+            "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
+            "\"near\":{\"type\":\"integer\",\"description\":\"line of the wanted match when " ++
+            "old repeats\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}}," ++
+            "\"required\":[\"old\",\"new\"]}}},\"required\":[\"path\"]}",
         .effect = .write,
         .fields = &.{ "path", "old", "new", "edits", "near" },
     },
