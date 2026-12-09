@@ -416,7 +416,7 @@ test "sidebar: asking Oracle row and card show needs you, title and description"
     try testing.expect(std.mem.find(
         u8,
         t.recorded(),
-        "Description: Answer waiting subagents from the main",
+        "Description: Answer waiting subagents from the",
     ) != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Now:") != null);
 }

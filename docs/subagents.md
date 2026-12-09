@@ -3,7 +3,7 @@
 This page is the contract of workers: every unit of work that runs apart from the caller's turn.
 One API commands workers: `start`, `worker`, `msg`, `wait` and `plan`. The host side of workers
 (the scheduler, slots, worktrees, cleanup, the oracle) is in
-[how-ymir-works.md](how-ymir-works.md#7-workers-and-the-planner).
+[how-ymir-works.md](how-ymir-works.md#7-subagents-and-the-planner).
 
 ## Actors
 
@@ -41,7 +41,7 @@ steps; `server/src/subagent/subagent_name.zig`):
   `It needs a name: worker{id="yw_...", name="..."} renames it.`
 - `worker{id, name}` renames a run of the caller's tree: `Done: yw_... is now named NAME.`
 
-## Recovery and policy of workers
+## Recovery and policy of subagents
 
 - A worker survives a host restart: a running run is queued again (`host_restart`), and a sleeping
   run stays asleep without a process.

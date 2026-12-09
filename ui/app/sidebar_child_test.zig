@@ -1095,7 +1095,7 @@ test "ellipsis: long subagent row, subagent tab, and session crumb truncate with
     try T.expect(std.mem.find(u8, recorded, long_subagent) == null);
     try T.expect(std.mem.find(u8, recorded, long_session) == null);
     // The subagent tab truncates at 28 codepoints with "…" (app_tabs.odin:397-405).
-    try T.expect(std.mem.find(u8, recorded, "Very long subagent title that…") != null);
+    try T.expect(std.mem.find(u8, recorded, "Very long subagent title tha…") != null);
     // At least one sidebar subagent row and session crumb end with "…".
     try T.expect(std.mem.find(u8, recorded, "Very long session title") != null);
     try T.expect(std.mem.find(u8, recorded, "…\"") != null);

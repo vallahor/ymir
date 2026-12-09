@@ -605,11 +605,11 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/subagent/risk_review.zig` "risk review: a cancel of a held subagent stops its reviewer and sends the notice at once",
 `server/src/subagent/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
 `server/src/subagent/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
-`server/src/subagent/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the subagent's own",
+`server/src/subagent/risk_review.zig` "risk review: reviewer uses route model unless Claude, else subagent own model",
 `server/src/subagent/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
 `server/src/subagent/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
 `server/src/runner/coordination.zig` "risk review: wait{} on a held subagent ends only at the release and gives the verdict" and
-`server/src/runner/coordination.zig` "risk review: wait{} on a done subagent says its review runs; a finished review follows its answer".
+`server/src/runner/coordination.zig` "risk review: wait{} on done subagent says review runs; finished review follows answer".
 
 ### Process hardening
 
@@ -726,7 +726,7 @@ folder checks do not pin a folder that the same user renames.
 that the repository adds later waits: `workspaceTrust` names it in `x-ymir/hosts_pending`, and `/ymir-trust`
 accepts it. The sandbox reads the list when the session starts.
 
-# 7. Workers and the planner
+# 7. Subagents and the planner
 
 A worker is a run of the agent that another agent started. Each project has one scheduler in the host
 (`server/src/subagent/scheduler.zig:Scheduler`); its bell is served on the host loop and its git work runs on the
