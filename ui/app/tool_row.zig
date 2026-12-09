@@ -1035,9 +1035,9 @@ pub fn parse_ansi_plain_opts(
     };
 }
 
-/// Bounded per-row cache of parsed tool outputs (plain text + ANSI spans + bash exit code).
+/// Bounded per-row LRU cache of parsed tool outputs (plain text + ANSI spans + bash exit code).
 /// reference: src/gui/app_tools.odin:25-114 (TOOL_OUT_CACHE_MAX, Tool_Out, Tool_Outs)
-pub const TOOL_OUT_CACHE_MAX = 64;
+pub const TOOL_OUT_CACHE_MAX = 256;
 
 pub fn presentation_label(kind: timeline_file.Presentation) []const u8 {
     return switch (kind) {
@@ -1057,6 +1057,7 @@ pub const ToolOut = struct {
     raw_len: usize = 0,
     raw_hash: u64 = 0,
     expand_tabs: bool = true,
+    last_used: u64 = 0,
     output: PlainOutput = .{},
 
     pub fn deinit(self: *ToolOut, gpa: std.mem.Allocator) void {
@@ -1091,6 +1092,7 @@ fn prepare_output(
 
 pub const ToolOuts = struct {
     entries: std.AutoHashMapUnmanaged(u32, ToolOut) = .empty,
+    clock: u64 = 0,
 
     pub fn find(self: *const ToolOuts, row: u32) ?*const ToolOut {
         return self.entries.getPtr(row);
@@ -1100,11 +1102,30 @@ pub const ToolOuts = struct {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| entry.deinit(gpa);
         self.entries.clearRetainingCapacity();
+        self.clock = 0;
     }
 
     pub fn deinit(self: *ToolOuts, gpa: std.mem.Allocator) void {
         self.clear(gpa);
         self.entries.deinit(gpa);
+    }
+
+    fn evict_lru(self: *ToolOuts, gpa: std.mem.Allocator) void {
+        var oldest_key: ?u32 = null;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.last_used <= oldest_tick) {
+                oldest_tick = kv.value_ptr.last_used;
+                oldest_key = kv.key_ptr.*;
+            }
+        }
+        if (oldest_key) |key| {
+            if (self.entries.fetchRemove(key)) |removed| {
+                var entry = removed.value;
+                entry.deinit(gpa);
+            }
+        }
     }
 
     pub fn get_or_prepare(
@@ -1116,11 +1137,14 @@ pub const ToolOuts = struct {
         expand_tabs: bool,
         kind: ?timeline_file.Presentation,
     ) std.mem.Allocator.Error!*const ToolOut {
+        self.clock +|= 1;
+        const tick = self.clock;
         const h = std.hash.Wyhash.hash(0, raw);
         if (self.entries.getPtr(row)) |existing| {
             if (existing.raw_len == raw.len and existing.raw_hash == h and
                 existing.expand_tabs == expand_tabs and existing.kind == kind)
             {
+                existing.last_used = tick;
                 return existing;
             }
             const output = try prepare_output(gpa, tool_name, raw, expand_tabs, kind);
@@ -1130,16 +1154,18 @@ pub const ToolOuts = struct {
                 .raw_len = raw.len,
                 .raw_hash = h,
                 .expand_tabs = expand_tabs,
+                .last_used = tick,
                 .output = output,
             };
             return existing;
         }
-        if (self.entries.count() >= TOOL_OUT_CACHE_MAX) self.clear(gpa);
+        if (self.entries.count() >= TOOL_OUT_CACHE_MAX) self.evict_lru(gpa);
         var prepared: ToolOut = .{
             .kind = kind,
             .raw_len = raw.len,
             .raw_hash = h,
             .expand_tabs = expand_tabs,
+            .last_used = tick,
             .output = try prepare_output(gpa, tool_name, raw, expand_tabs, kind),
         };
         errdefer prepared.deinit(gpa);

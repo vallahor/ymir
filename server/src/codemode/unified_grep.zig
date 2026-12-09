@@ -82,7 +82,10 @@ const RequestField = enum {
     count,
     depth,
     max,
+    limit,
     context,
+    expect,
+    always,
 };
 
 /// Typed error set for unified `grep{}` execution and request parsing.
@@ -127,6 +130,8 @@ pub const GrepContext = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     deadline_ms: ?i64 = null,
     max_output_bytes: ?usize = null,
+    /// Backing GPA for per-file scratch arenas and regex VM allocations (falls back to `arena`).
+    scratch_gpa: ?Allocator = null,
 };
 
 /// Context line attached before or after a content match.
@@ -263,12 +268,13 @@ pub fn parse_request_value(val: JsonValue) GrepError!GrepRequest {
             .depth => {
                 req.depth = try parse_u32(v, 0, 256);
             },
-            .max => {
+            .max, .limit => {
                 req.max = try parse_u32(v, 1, MAX_RESULTS_CAP);
             },
             .context => {
                 req.context = try parse_u32(v, 0, CONTEXT_MAX);
             },
+            .expect, .always => {},
         }
     }
     return req;
@@ -315,7 +321,7 @@ pub fn format_error(
             arena,
             "Error: invalid grep request arguments.\n" ++
                 "Next step: pass pattern?, path?, glob?, ext?, regex?, case?, count?, " ++
-                "depth?, max?.",
+                "depth?, limit?/max?, context?.",
             .{},
         ),
         error.Canceled => std.fmt.allocPrint(
@@ -380,11 +386,12 @@ pub fn execute(
     const out_budget = resolve_output_budget(ctx);
 
     // Pre-validate regex before walking so an invalid regex fails fast even on empty trees.
+    const scratch_gpa = ctx.scratch_gpa orelse arena;
     var regex_cache: regex.Cache = .empty;
-    defer regex_cache.deinit(arena);
+    defer regex_cache.deinit(scratch_gpa);
     const ignore_case = if (req.pattern) |pat| resolve_ignore_case(req.case, pat) else false;
     if (mode != .files and req.regex) {
-        try validate_regex(arena, req.pattern.?, ignore_case, &regex_cache);
+        try validate_regex(scratch_gpa, req.pattern.?, ignore_case, &regex_cache);
     }
 
     const candidates = switch (opened) {
@@ -413,6 +420,7 @@ pub fn execute(
         .files => try run_files_mode(arena, candidates, max_rows, out_budget),
         .content => try run_content_mode(
             arena,
+            scratch_gpa,
             ctx,
             root_dir,
             candidates,
@@ -424,6 +432,7 @@ pub fn execute(
         ),
         .count => try run_count_mode(
             arena,
+            scratch_gpa,
             ctx,
             root_dir,
             candidates,
@@ -834,6 +843,7 @@ fn lower_copy(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 
 fn run_content_mode(
     arena: Allocator,
+    scratch_gpa: Allocator,
     ctx: *const GrepContext,
     root_dir: Io.Dir,
     candidates: []const CandidateFile,
@@ -851,23 +861,27 @@ fn run_content_mode(
     var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
     var total_hits: u32 = 0;
     var truncated = false;
+    var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer file_arena_state.deinit();
 
     for (candidates) |cand| {
+        defer _ = file_arena_state.reset(.retain_capacity);
+        const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_confined_text(arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = read_confined_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
             } orelse continue;
 
-        const lines = try line_finder.split_lines(arena, bytes);
+        const lines = try line_finder.split_lines(file_arena, bytes);
         var entries_opt: ?[]const read_defs.Entry = null;
         var defs_computed = false;
 
         for (lines, 0..) |line_text, idx| {
             const col_opt = try match_line(
-                arena,
+                scratch_gpa,
                 line_text,
                 pattern,
                 req.regex,
@@ -889,7 +903,7 @@ fn run_content_mode(
 
             if (!defs_computed) {
                 defs_computed = true;
-                entries_opt = try extract_entries(arena, ctx.finder, cand.rel_path, bytes);
+                entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
             }
 
             const line_num: u32 = @intCast(idx + 1);
@@ -897,7 +911,7 @@ fn run_content_mode(
             var sym_kind: ?[]const u8 = null;
             if (entries_opt) |entries| {
                 if (read_defs.innermost(entries, line_num, false)) |enc| {
-                    sym_name = enc.name;
+                    sym_name = try arena.dupe(u8, enc.name);
                     sym_kind = @tagName(enc.kind);
                 }
             }
@@ -915,7 +929,7 @@ fn run_content_mode(
                 .path = cand.rel_path,
                 .line = line_num,
                 .col = col,
-                .text = line_text,
+                .text = try arena.dupe(u8, line_text),
                 .symbol = sym_name,
                 .kind = sym_kind,
                 .before = before,
@@ -943,6 +957,7 @@ fn run_content_mode(
 
 fn run_count_mode(
     arena: Allocator,
+    scratch_gpa: Allocator,
     ctx: *const GrepContext,
     root_dir: Io.Dir,
     candidates: []const CandidateFile,
@@ -957,21 +972,25 @@ fn run_count_mode(
     var unique: std.ArrayList([]const u8) = .empty;
     var total_hits: u32 = 0;
     var truncated = false;
+    var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer file_arena_state.deinit();
 
     for (candidates) |cand| {
+        defer _ = file_arena_state.reset(.retain_capacity);
+        const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_confined_text(arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = read_confined_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
             } orelse continue;
 
-        const lines = try line_finder.split_lines(arena, bytes);
+        const lines = try line_finder.split_lines(file_arena, bytes);
         var file_hits: u32 = 0;
         for (lines) |line_text| {
             const col_opt = try match_line(
-                arena,
+                scratch_gpa,
                 line_text,
                 pattern,
                 req.regex,
@@ -1112,7 +1131,10 @@ fn collect_context(
         const out = try arena.alloc(ContextLine, count);
         for (0..count) |i| {
             const line_idx = start + i;
-            out[i] = .{ .line = @intCast(line_idx + 1), .text = lines[line_idx] };
+            out[i] = .{
+                .line = @intCast(line_idx + 1),
+                .text = try arena.dupe(u8, lines[line_idx]),
+            };
         }
         return out;
     }
@@ -1123,7 +1145,10 @@ fn collect_context(
     const out = try arena.alloc(ContextLine, count);
     for (0..count) |i| {
         const line_idx = start + i;
-        out[i] = .{ .line = @intCast(line_idx + 1), .text = lines[line_idx] };
+        out[i] = .{
+            .line = @intCast(line_idx + 1),
+            .text = try arena.dupe(u8, lines[line_idx]),
+        };
     }
     return out;
 }
@@ -1552,4 +1577,41 @@ test "unified_grep: confinement rejection, invalid enums, and invalid regex" {
     defer guard.exit();
     const compact_res = try execute(arena, &c, .{});
     try testing.expectEqual(GrepMode.files, compact_res.mode);
+}
+
+test "unified_grep: limit and call options parse, and scratch_gpa bounds regex arena" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(testing.allocator);
+    for (0..600) |i| {
+        try content.print(testing.allocator, "line {d}: alpha beta gamma delta epsilon\n", .{i});
+    }
+    try content.appendSlice(testing.allocator, "needle_target_row = 42;\n");
+    try fx.write("a.zig", content.items);
+    try fx.write("b.zig", content.items);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `limit`, `expect`, and `always` parse cleanly without InvalidRequest.
+    const req = try parse_request_json(
+        arena,
+        "{\"pattern\":\"needle|target\",\"limit\":5,\"expect\":\"any\",\"always\":true}",
+    );
+    try testing.expectEqual(@as(?u32, 5), req.max);
+
+    var c = fx.ctx();
+    c.scratch_gpa = testing.allocator;
+    const before_bytes = arena_state.queryCapacity();
+    const res = try execute(arena, &c, req);
+    const after_bytes = arena_state.queryCapacity();
+
+    try testing.expectEqual(@as(u32, 2), res.total);
+    try testing.expectEqual(@as(usize, 2), res.rows.content.len);
+    // Per-file buffers and Pike VM runs must stay on scratch_gpa, not grow output arena.
+    try testing.expect(after_bytes - before_bytes < 64 * 1024);
 }

@@ -7883,3 +7883,55 @@ test "codemode human MCP namespace, schema help, and unified edit/grep/run signa
     try testing.expect(!ro.failed);
     try testing.expectEqualStrings("ro_ok", ro.text);
 }
+
+test "codemode run forwards job/wait/cwd and grep stays under tight mem_limit" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    // run{job=..., wait=...} without cmd forwards cleanly to the shell tool.
+    const job_res = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        \\local a = run({job="b1", wait=30}, {structured=true})
+        \\local b = run{cmd="echo hi", cwd="sub"}
+        \\return tostring(a) .. "\n" .. tostring(b)
+    ,
+        .{ .stop = &r.stop },
+    );
+    errdefer std.debug.print("run job/cwd test failed: {s}\n", .{job_res.text});
+    try testing.expect(!job_res.failed);
+    try testing.expect(std.mem.find(u8, job_res.text, "\"job\":\"b1\"") != null);
+    try testing.expect(std.mem.find(u8, job_res.text, "\"wait\":30") != null);
+    try testing.expect(std.mem.find(u8, job_res.text, "cd 'sub' && echo hi") != null);
+
+    // Regex grep over many lines must not blow the Lua MemGuard arena.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(testing.allocator);
+    for (0..2500) |i| {
+        try big.print(testing.allocator, "row {d}: some sample source text line\n", .{i});
+    }
+    try big.appendSlice(testing.allocator, "const match_marker_xyz = 1;\n");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.zig", .data = big.items });
+    const root_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", r.arena.allocator());
+
+    const grep_res = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        \\local g = grep{pattern="match_marker|other_pat", path=".", limit=5, expect="any"}
+        \\return tostring(g.total) .. ":" .. tostring(#g.rows)
+    ,
+        .{
+            .stop = &r.stop,
+            .io = testing.io,
+            .root = root_abs,
+            .mem_limit = 2 << 20,
+        },
+    );
+    errdefer std.debug.print("grep mem_limit test failed: {s}\n", .{grep_res.text});
+    try testing.expect(!grep_res.failed);
+    try testing.expectEqualStrings("1:1", grep_res.text);
+}

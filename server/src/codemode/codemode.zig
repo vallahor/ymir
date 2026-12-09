@@ -8603,6 +8603,9 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
 
     // Native unified_read path when a workspace root and Io are available.
     if (runner.options.root.len > 0 and runner.options.io != null) {
+        const backing = runner.gpa orelse runner.arena;
+        var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+        defer scratch_arena.deinit();
         const ctx: unified_read.ReadContext = .{
             .io = runner.options.io.?,
             .root_path = runner.options.root,
@@ -8610,16 +8613,17 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             .finder = if (runner.options.explore) |ex| ex.finder else null,
             .max_output_bytes = req.max_bytes,
         };
-        const res = unified_read.execute(ev.arena, &ctx, req) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                const target = req.path orelse req.qid orelse "";
-                return eval.throw_at_caller(
-                    ev,
-                    try unified_read.format_error(ev.arena, err, target),
-                );
-            },
-        };
+        const res = unified_read.execute(scratch_arena.allocator(), &ctx, req) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const target = req.path orelse req.qid orelse "";
+                    return eval.throw_at_caller(
+                        ev,
+                        try unified_read.format_error(ev.arena, err, target),
+                    );
+                },
+            };
         return lib.ret1(ev, try read_result_to_lua(ev, res));
     }
 
@@ -8749,13 +8753,14 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         error.OutOfMemory => return error.OutOfMemory,
         else => return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE),
     };
-    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const outcome = try unified_edit.edit(ev.arena, link.unified_files(), parsed);
+    const runner = runner_of(ev);
+    const backing = runner.gpa orelse runner.arena;
+    var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+    defer scratch_arena.deinit();
+    var link: Link = .{ .ev = ev, .runner = runner };
+    const outcome = try unified_edit.edit(scratch_arena.allocator(), link.unified_files(), parsed);
     if (outcome.failed) {
-        if (outcome.read_error and ev.protected == 0) {
-            return eval.throw_at_caller(ev, outcome.text);
-        }
-        return eval.throw_at_caller(ev, outcome.text);
+        return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
     }
     const details_str = try value.str_copy(&ev.o, ev.arena, outcome.details_json);
     const result = try json.decode(ev, details_str);
@@ -8792,19 +8797,24 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (try gate_check(ev, gate_tool, encoded)) |why| return eval.throw(ev, why);
 
     if (runner.options.root.len > 0 and runner.options.io != null) {
+        const backing = runner.gpa orelse runner.arena;
+        var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+        defer scratch_arena.deinit();
         const ctx: unified_grep.GrepContext = .{
             .io = runner.options.io.?,
             .root_path = runner.options.root,
             .finder = if (runner.options.explore) |ex| ex.finder else null,
             .stop = runner.options.stop,
+            .scratch_gpa = backing,
         };
-        const res = unified_grep.execute(ev.arena, &ctx, req) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return eval.throw_at_caller(
-                ev,
-                try unified_grep.format_error(ev.arena, err, req.path),
-            ),
-        };
+        const res = unified_grep.execute(scratch_arena.allocator(), &ctx, req) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_grep.format_error(ev.arena, err, req.path),
+                ),
+            };
         runner.grep_qid_seq += 1;
         const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
         const store = runner.handle_store();
@@ -8909,6 +8919,8 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     var argv_opt: ?[]const []const u8 = null;
     var has_background = false;
     var has_cwd = false;
+    var has_env = false;
+    var has_job = false;
     var tbl_opt: ?TableId = null;
 
     if (given.kind == .string) {
@@ -8934,80 +8946,107 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             return eval.throw_at_caller(ev, "run: argv must be a list of strings");
         }
         has_background = value.truthy(value.raw_get_str(&ev.o, tbl, "background"));
-        has_cwd = value.raw_get_str(&ev.o, tbl, "cwd").kind != .nil;
+        has_cwd = value.raw_get_str(&ev.o, tbl, "cwd").kind != .nil or
+            value.raw_get_str(&ev.o, tbl, "dir").kind != .nil;
+        has_env = value.raw_get_str(&ev.o, tbl, "env").kind != .nil;
+        has_job = value.raw_get_str(&ev.o, tbl, "job").kind != .nil;
     } else {
         return eval.throw_at_caller(
             ev,
-            "run: pass run{cmd=\"...\"}, run{command=\"...\"}, or run{argv={\"...\"}}",
+            "run: pass run{cmd=\"...\"}, run{argv={\"...\"}}, or run{job=\"...\"}",
         );
     }
 
-    if ((cmd_opt != null) == (argv_opt != null)) {
+    if (cmd_opt != null and argv_opt != null) {
         return eval.throw_at_caller(
             ev,
-            "run: give exactly one of cmd/command (string) or argv (list of strings)",
+            "run: pass either cmd/command or argv, not both",
+        );
+    }
+    if (cmd_opt == null and argv_opt == null and !has_job) {
+        return eval.throw_at_caller(
+            ev,
+            "run: give cmd (string), argv (list of strings), or job (string)",
         );
     }
 
-    const input: run_dispatch.RunInput = if (argv_opt) |av|
-        .{ .argv = av }
-    else
-        .{ .command = cmd_opt.? };
-    const shell_cmd = if (argv_opt) |av|
-        try quote_argv_for_shell(ev.arena, av)
-    else
-        cmd_opt.?;
+    var shell_cmd_opt: ?[]const u8 = null;
+    if (cmd_opt != null or argv_opt != null) {
+        const input: run_dispatch.RunInput = if (argv_opt) |av|
+            .{ .argv = av }
+        else
+            .{ .command = cmd_opt.? };
+        const shell_cmd = if (argv_opt) |av|
+            try quote_argv_for_shell(ev.arena, av)
+        else
+            cmd_opt.?;
+        shell_cmd_opt = shell_cmd;
 
-    // Enforce PolicyGate BEFORE native classification or shell dispatch.
-    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .command = shell_cmd }, .{});
-    if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+        // Enforce PolicyGate BEFORE native classification or shell dispatch.
+        const gate_json = try std.json.Stringify.valueAlloc(
+            ev.arena,
+            .{ .command = shell_cmd },
+            .{},
+        );
+        if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
 
-    const plan = try run_dispatch.classify(ev.arena, input);
-    const has_root = runner.options.root.len > 0 and runner.options.io != null;
-    switch (plan) {
-        .native => |fast| {
-            if (!has_background and !has_cwd and has_root) {
-                if (try execute_native_fast_path(ev, runner, fast)) |body| {
-                    const hint = try run_dispatch.format_native_hint(ev.arena, fast);
-                    const full = if (body.len > 0)
-                        try ev.arena.print("{s}\n{s}", .{ body, hint })
-                    else
-                        hint;
-                    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
-                    try set_val(ev, out, "ok", value.bool_value(true));
-                    try set_val(ev, out, "exit", value.int_value(0));
-                    try set_val(ev, out, "native", value.bool_value(true));
-                    try set_str(ev, out, "hint", hint);
-                    try set_str(ev, out, "stdout", body);
-                    try set_str(ev, out, "text", full);
-                    return lib.ret1(ev, helpers.text_result(ev, out));
+        const plan = try run_dispatch.classify(ev.arena, input);
+        const has_root = runner.options.root.len > 0 and runner.options.io != null;
+        switch (plan) {
+            .native => |fast| {
+                if (!has_background and !has_cwd and !has_env and !has_job and has_root) {
+                    if (try execute_native_fast_path(ev, runner, fast)) |body| {
+                        const hint = try run_dispatch.format_native_hint(ev.arena, fast);
+                        const full = if (body.len > 0)
+                            try ev.arena.print("{s}\n{s}", .{ body, hint })
+                        else
+                            hint;
+                        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+                        try set_val(ev, out, "ok", value.bool_value(true));
+                        try set_val(ev, out, "exit", value.int_value(0));
+                        try set_val(ev, out, "native", value.bool_value(true));
+                        try set_str(ev, out, "hint", hint);
+                        try set_str(ev, out, "stdout", body);
+                        try set_str(ev, out, "text", full);
+                        return lib.ret1(ev, helpers.text_result(ev, out));
+                    }
                 }
-            }
-        },
-        .shell_fallback => {},
+            },
+            .shell_fallback => {},
+        }
     }
 
-    // Fallback to catalog `bash` tool (preserving argv quoting safely).
+    // Fallback to catalog shell tool (`bash`, or `powershell` on Windows).
     const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
     if (tools_tbl.kind != .table) return eval.throw(ev, "run: shell tool is not available");
-    const bash_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "bash");
-    if (bash_fn.kind != .function) return eval.throw(ev, "run: bash tool is not available");
+    var shell_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "bash");
+    if (shell_fn.kind != .function) {
+        shell_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "powershell");
+    }
+    if (shell_fn.kind != .function) return eval.throw(ev, "run: shell tool is not available");
 
     const bash_args = try value.new_table(&ev.o, ev.arena, 0, .object);
-    try set_str(ev, bash_args, "command", shell_cmd);
+    if (shell_cmd_opt) |shell_cmd| try set_str(ev, bash_args, "command", shell_cmd);
     if (tbl_opt) |tbl| {
         const passthrough = [_][]const u8{
-            "timeout", "cwd", "background", "job", "wait", "expect", "structured",
+            "timeout",    "dir",  "env",         "background", "job",
+            "wait",       "kill", "status_only", "expect",     "always",
+            "structured",
         };
         for (passthrough) |k| {
             const v = value.raw_get_str(&ev.o, tbl, k);
             if (v.kind != .nil) try set_val(ev, bash_args, k, v);
         }
+        // Map OS-neutral `cwd` onto `dir` when `dir` is absent.
+        if (value.raw_get_str(&ev.o, tbl, "dir").kind == .nil) {
+            const cwd_v = value.raw_get_str(&ev.o, tbl, "cwd");
+            if (cwd_v.kind != .nil) try set_val(ev, bash_args, "dir", cwd_v);
+        }
     }
     if (args.len > 1) {
-        return eval.call_value(ev, bash_fn, &.{ value.table_value(bash_args), args[1] });
+        return eval.call_value(ev, shell_fn, &.{ value.table_value(bash_args), args[1] });
     }
-    return eval.call_value(ev, bash_fn, &.{value.table_value(bash_args)});
+    return eval.call_value(ev, shell_fn, &.{value.table_value(bash_args)});
 }
 
 fn execute_native_fast_path(
@@ -9017,11 +9056,15 @@ fn execute_native_fast_path(
 ) LuaFailure!?[]const u8 {
     const io = runner.options.io orelse return null;
     const root = runner.options.root;
+    const backing = runner.gpa orelse runner.arena;
+    var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
     switch (fast) {
         .read_file => |fr| {
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
             const res = unified_read.execute(
-                ev.arena,
+                scratch,
                 &ctx,
                 .{ .path = fr.path, .whole = true },
             ) catch |err| switch (err) {
@@ -9031,11 +9074,11 @@ fn execute_native_fast_path(
                     try unified_read.format_error(ev.arena, err, fr.path),
                 ),
             };
-            return res.text;
+            return try ev.arena.dupe(u8, res.text);
         },
         .read_head => |fr| {
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
-            const res = unified_read.execute(ev.arena, &ctx, .{
+            const res = unified_read.execute(scratch, &ctx, .{
                 .path = fr.path,
                 .offset = 1,
                 .limit = fr.lines orelse 10,
@@ -9046,11 +9089,11 @@ fn execute_native_fast_path(
                     try unified_read.format_error(ev.arena, err, fr.path),
                 ),
             };
-            return res.text;
+            return try ev.arena.dupe(u8, res.text);
         },
         .read_tail => |fr| {
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
-            const res = unified_read.execute(ev.arena, &ctx, .{
+            const res = unified_read.execute(scratch, &ctx, .{
                 .path = fr.path,
                 .tail = fr.lines orelse 10,
             }) catch |err| switch (err) {
@@ -9060,11 +9103,11 @@ fn execute_native_fast_path(
                     try unified_read.format_error(ev.arena, err, fr.path),
                 ),
             };
-            return res.text;
+            return try ev.arena.dupe(u8, res.text);
         },
         .line_count => |fr| {
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
-            const res = unified_read.execute(ev.arena, &ctx, .{
+            const res = unified_read.execute(scratch, &ctx, .{
                 .path = fr.path,
                 .lines = true,
             }) catch |err| switch (err) {
@@ -9106,8 +9149,9 @@ fn execute_native_fast_path(
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
+                .scratch_gpa = runner.gpa,
             };
-            const res = unified_grep.execute(ev.arena, &ctx, .{
+            const res = unified_grep.execute(scratch, &ctx, .{
                 .pattern = null,
                 .path = normalize_root_path(ld.path),
                 .depth = ld.max_depth orelse 1,
@@ -9118,15 +9162,16 @@ fn execute_native_fast_path(
                     try unified_grep.format_error(ev.arena, err, ld.path),
                 ),
             };
-            return res.text;
+            return try ev.arena.dupe(u8, res.text);
         },
         .find_files => |ff| {
             const ctx: unified_grep.GrepContext = .{
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
+                .scratch_gpa = runner.gpa,
             };
-            const res = unified_grep.execute(ev.arena, &ctx, .{
+            const res = unified_grep.execute(scratch, &ctx, .{
                 .pattern = null,
                 .path = normalize_root_path(ff.path),
                 .glob = ff.glob,
@@ -9138,15 +9183,16 @@ fn execute_native_fast_path(
                     try unified_grep.format_error(ev.arena, err, ff.path),
                 ),
             };
-            return res.text;
+            return try ev.arena.dupe(u8, res.text);
         },
         .grep => |fg| {
             const ctx: unified_grep.GrepContext = .{
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
+                .scratch_gpa = runner.gpa,
             };
-            const res = unified_grep.execute(ev.arena, &ctx, .{
+            const res = unified_grep.execute(scratch, &ctx, .{
                 .pattern = fg.pattern,
                 .path = normalize_root_path(fg.path),
                 .glob = fg.glob,
@@ -9159,7 +9205,7 @@ fn execute_native_fast_path(
                     try unified_grep.format_error(ev.arena, err, fg.path),
                 ),
             };
-            return res.text;
+            return try ev.arena.dupe(u8, res.text);
         },
         .git_read => |gr| {
             const git_tbl = value.raw_get_str(&ev.o, ev.globals, "git");

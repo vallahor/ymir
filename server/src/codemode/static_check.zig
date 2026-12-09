@@ -195,15 +195,26 @@ const BareTool = enum {
     }
 };
 
-/// Extra argument keys accepted by `run{}` in addition to `bash`'s `command`.
+/// Extra argument keys accepted by `run{}` in addition to `bash`'s schema.
 const RunField = enum {
     cmd,
     argv,
+    cwd,
+    dir,
+    env,
 
     fn schema_kind(self: RunField) SchemaType {
         return switch (self) {
-            .cmd => .string,
+            .cmd, .cwd, .dir => .string,
             .argv => .array,
+            .env => .object,
+        };
+    }
+
+    fn satisfies_command(self: RunField) bool {
+        return switch (self) {
+            .cmd, .argv => true,
+            .cwd, .dir, .env => false,
         };
     }
 };
@@ -540,10 +551,15 @@ fn tool_problems(
         null;
     for (fields) |field| {
         if (tool_fields.is_option(field.key)) continue;
-        if (is_run_alias and std.meta.stringToEnum(RunField, field.key) != null) {
-            try have.put(arena, field.key, {});
-            try have.put(arena, "command", {});
-            continue;
+        if (is_run_alias) {
+            if (std.meta.stringToEnum(RunField, field.key)) |rf| {
+                try have.put(arena, field.key, {});
+                if (rf.satisfies_command()) try have.put(arena, "command", {});
+                continue;
+            }
+            if (std.mem.eql(u8, field.key, "job")) {
+                try have.put(arena, "command", {});
+            }
         }
         if (bare_kind) |bk| {
             if (bare_satisfies_required(bk, field.key)) |req_key| {
@@ -630,7 +646,19 @@ fn tool_problems(
     try problems.appendSlice(arena, types.items);
 }
 
-const BareReadField = enum { whole, lines, json, jsonl, tail, paths, qid, batch };
+const BareReadField = enum {
+    whole,
+    lines,
+    json,
+    jsonl,
+    tail,
+    paths,
+    qid,
+    batch,
+    match,
+    match_regex,
+    max_bytes,
+};
 const BareEditField = enum {
     mode,
     old,
@@ -646,7 +674,20 @@ const BareEditField = enum {
     expect,
     dry,
 };
-const BareGrepField = enum { regex, glob, limit, kind, path, pattern };
+const BareGrepField = enum {
+    regex,
+    glob,
+    limit,
+    max,
+    ext,
+    case,
+    count,
+    depth,
+    context,
+    kind,
+    path,
+    pattern,
+};
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.
 fn bare_satisfies_required(bare: BareTool, key: []const u8) ?[]const u8 {
