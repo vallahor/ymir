@@ -3878,7 +3878,11 @@ test "workflow journal: register_run OOM rolls back cleanly without double-unloc
             saw_oom = true;
             var check_arena: std.heap.ArenaAllocator = .init(gpa);
             defer check_arena.deinit();
-            const found = try journal.load_run_meta(rig.t.db, check_arena.allocator(), "yw_oom_reg");
+            const found = try journal.load_run_meta(
+                rig.t.db,
+                check_arena.allocator(),
+                "yw_oom_reg",
+            );
             try testing.expect(found == null);
         }
     }

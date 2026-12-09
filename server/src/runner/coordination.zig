@@ -11806,8 +11806,13 @@ pub fn workflow_call(
                             }, .model);
                             switch (bound.result) {
                                 .allow => {
+                                    const matches_target = std.mem.eql(
+                                        u8,
+                                        bound.resolved_path,
+                                        resolved.real_target,
+                                    );
                                     if (bound.resolved_path.len == 0 or
-                                        !std.mem.eql(u8, bound.resolved_path, resolved.real_target) or
+                                        !matches_target or
                                         !path_inside_workspace(
                                             bound.resolved_path,
                                             resolved.real_ws,
