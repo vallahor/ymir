@@ -48,6 +48,14 @@ pub const EDIT_FILES_USAGE =
 pub const PATHS_MIXED = "edit_files: paths mixes list items and keys: give a list of paths; " ++
     EDIT_FILES_USAGE;
 
+pub const unified_edit = @import("unified_edit.zig");
+pub const edit = unified_edit.edit;
+pub const edit_structured = unified_edit.edit_structured;
+pub const EditMode = unified_edit.EditMode;
+pub const EditPlan = unified_edit.EditPlan;
+pub const UnifiedEditResult = unified_edit.UnifiedEditResult;
+pub const EDIT_USAGE = unified_edit.EDIT_USAGE;
+
 pub const Kind = enum(u2) { code, comment, string };
 const KIND_NAMES = [_][]const u8{ "code", "comment", "string" };
 
@@ -58,6 +66,11 @@ pub const Found = struct {
     paths: []const []const u8 = &.{},
     truncated: bool = false,
     err: []const u8 = "",
+};
+/// The result of resolving a query `qid` handle to its file paths.
+pub const QidLookup = union(enum) {
+    found: []const []const u8,
+    unknown,
 };
 
 /// The catalog calls of the helpers. Each may end the run (a stop, an unread failure).
@@ -74,7 +87,11 @@ pub const Files = struct {
             limit: u32,
         ) Failure!Found,
         /// Claim the batch before the first write; "": granted.
-        claim: ?*const fn (context: *anyopaque, arena: Allocator, paths: []const []const u8) Failure![]const u8 = null,
+        claim: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            paths: []const []const u8,
+        ) Failure![]const u8 = null,
         /// "": written; else why not.
         write: *const fn (
             context: *anyopaque,
@@ -82,21 +99,46 @@ pub const Files = struct {
             path: []const u8,
             content: []const u8,
         ) Failure![]const u8,
+        /// Resolve a query `qid` handle to its file paths, or `.unknown`.
+        resolve_qid: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            qid: []const u8,
+        ) Failure!QidLookup = null,
+        /// Optional auto-claim hook invoked by unified `edit{}` before writing target paths.
+        /// Falls back to `claim` when null. "": granted; else refusal text.
+        auto_claim: ?*const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            paths: []const []const u8,
+        ) Failure![]const u8 = null,
     };
 
-    fn read(files: Files, arena: Allocator, path: []const u8) Failure!Read {
+    pub fn read(files: Files, arena: Allocator, path: []const u8) Failure!Read {
         return files.vtable.read(files.context, arena, path);
     }
-    fn find(files: Files, arena: Allocator, pattern: []const u8, limit: u32) Failure!Found {
+    pub fn find(files: Files, arena: Allocator, pattern: []const u8, limit: u32) Failure!Found {
         return files.vtable.find(files.context, arena, pattern, limit);
     }
-    fn write(
+    pub fn write(
         files: Files,
         arena: Allocator,
         path: []const u8,
         content: []const u8,
     ) Failure![]const u8 {
         return files.vtable.write(files.context, arena, path, content);
+    }
+    pub fn resolve_qid(files: Files, arena: Allocator, qid: []const u8) Failure!?QidLookup {
+        const resolver = files.vtable.resolve_qid orelse return null;
+        return try resolver(files.context, arena, qid);
+    }
+    pub fn claim_batch(
+        files: Files,
+        arena: Allocator,
+        paths: []const []const u8,
+    ) Failure![]const u8 {
+        const hook = files.vtable.auto_claim orelse files.vtable.claim orelse return "";
+        return try hook(files.context, arena, paths);
     }
 };
 
@@ -206,7 +248,7 @@ pub fn line_kind(comment: Comment, line: []const u8, column: usize) Kind {
     return if (quote != 0) .string else .code;
 }
 
-fn kind_at(comment: Comment, s: []const u8, at: usize) Kind {
+pub fn kind_at(comment: Comment, s: []const u8, at: usize) Kind {
     const from = if (std.mem.findScalarLast(u8, s[0..at], '\n')) |n| n + 1 else 0;
     const end = if (std.mem.findScalar(u8, s[at..], '\n')) |n| at + n else s.len;
     return line_kind(comment, s[from..end], at - from);
@@ -254,7 +296,7 @@ pub fn dollar_refs(arena: Allocator, with: []const u8) Allocator.Error!DollarRef
     return .{ .repl = b.items, .top = top };
 }
 
-const Replaced = struct {
+pub const Replaced = struct {
     out: []const u8 = "",
     count: u32 = 0,
     first: usize = 0,
@@ -363,6 +405,34 @@ fn replace_text(
     keep: ?[3]bool,
     skipped: *[3]u32,
 ) Allocator.Error!Replaced {
+    return replace_text_classified(
+        arena,
+        comment,
+        null,
+        s,
+        pattern,
+        repl,
+        is_regex,
+        top,
+        keep,
+        skipped,
+    );
+}
+
+/// Like `replace_text`, classifying match offsets with `classifier` (Tree-sitter + fallback)
+/// when non-null.
+pub fn replace_text_classified(
+    arena: Allocator,
+    comment: Comment,
+    classifier: ?*const unified_edit.SyntaxClassifier,
+    s: []const u8,
+    pattern: []const u8,
+    repl: []const u8,
+    is_regex: bool,
+    top: u8,
+    keep: ?[3]bool,
+    skipped: *[3]u32,
+) Allocator.Error!Replaced {
     if (s.len + pattern.len + repl.len > TEXT_MAX) return .{ .err = try too_big(arena, s.len) };
     var out: Replaced = .{};
     var groups: usize = 1;
@@ -392,7 +462,8 @@ fn replace_text(
         var kept: std.ArrayList(i64) = .empty;
         var m: usize = 0;
         while (m + per <= ints.items.len) : (m += per) {
-            const kind = kind_at(comment, s, @intCast(ints.items[m]));
+            const at: usize = @intCast(ints.items[m]);
+            const kind = if (classifier) |cls| cls.kind_at(s, at) else kind_at(comment, s, at);
             if (kinds[@backingInt(kind)]) {
                 try kept.appendSlice(arena, ints.items[m .. m + per]);
             } else skipped[@backingInt(kind)] += 1;
@@ -458,10 +529,10 @@ fn line_matches(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.
     return .{ .ints = ints.items, .per = 2 * groups };
 }
 
-const Found1 = struct { at: usize = 0, found: bool = false, err: []const u8 = "" };
+pub const Found1 = struct { at: usize = 0, found: bool = false, err: []const u8 = "" };
 
 /// The first (or the last) match of a regex in s, ^ and $ at line bounds.
-fn line_find(
+pub fn line_find(
     arena: Allocator,
     s: []const u8,
     pattern: []const u8,
@@ -495,10 +566,10 @@ pub fn statement_end(s: []const u8, from: usize) ?usize {
     return if (depth <= 0) s.len else null;
 }
 
-const Deleted = struct { out: []const u8, n: u32 = 0, err: []const u8 = "" };
+pub const Deleted = struct { out: []const u8, n: u32 = 0, err: []const u8 = "" };
 
 /// s without each whole line a regex matches (^ and $ at line bounds).
-fn delete_lines(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.Error!Deleted {
+pub fn delete_lines(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.Error!Deleted {
     const m = try line_matches(arena, s, pattern);
     if (m.err.len > 0) return .{ .out = s, .err = m.err };
     var b: std.ArrayList(u8) = .empty;
@@ -531,8 +602,10 @@ pub fn has_line(arena: Allocator, s: []const u8, line: []const u8) Allocator.Err
     return std.mem.endsWith(u8, s, try std.mem.concat(arena, u8, &.{ "\n", body }));
 }
 
+pub const Preview = struct { line: u32, text: []const u8 };
+
 /// The line number and the preview of the line that holds byte `at`.
-fn preview_of(s: []const u8, at: usize) struct { line: u32, text: []const u8 } {
+pub fn preview_of(s: []const u8, at: usize) Preview {
     const start = if (std.mem.findScalarLast(u8, s[0..at], '\n')) |x| x + 1 else 0;
     const end = if (std.mem.findScalar(u8, s[start..], '\n')) |x| start + x else s.len;
     const line: u32 = @intCast(1 + std.mem.count(u8, s[0..at], "\n"));
@@ -576,7 +649,7 @@ fn text_of(arena: Allocator, v: JsonValue) Allocator.Error![]const u8 {
 }
 
 /// The kinds filter: null without one; bad: why the value is refused.
-fn kinds_of(arena: Allocator, v: ?JsonValue, bad: *[]const u8) Allocator.Error!?[3]bool {
+pub fn kinds_of(arena: Allocator, v: ?JsonValue, bad: *[]const u8) Allocator.Error!?[3]bool {
     const x = v orelse return null;
     if (x != .array or x.array.items.len == 0) {
         bad.* = "kinds is a list of \"code\", \"comment\" or \"string\"";
@@ -585,15 +658,11 @@ fn kinds_of(arena: Allocator, v: ?JsonValue, bad: *[]const u8) Allocator.Error!?
     var keep: [3]bool = .{ false, false, false };
     for (x.array.items) |item| {
         const name = if (item == .string) item.string else "";
-        for (KIND_NAMES, 0..) |known, j| {
-            if (std.mem.eql(u8, name, known)) {
-                keep[j] = true;
-                break;
-            }
-        } else {
+        const kind = std.meta.stringToEnum(Kind, name) orelse {
             bad.* = try arena.print("unknown kind {s}", .{try text_of(arena, item)});
             return null;
-        }
+        };
+        keep[@backingInt(kind)] = true;
     }
     return keep;
 }
@@ -609,7 +678,7 @@ fn expect_ok(v: ?JsonValue, total: u32) bool {
 }
 
 /// A path outside the project: absolute, with a .. part, or with a colon (a drive or a scheme).
-fn outside(path: []const u8) bool {
+pub fn outside(path: []const u8) bool {
     if (path.len > 0 and (path[0] == '/' or path[0] == '\\')) return true;
     if (std.mem.findScalar(u8, path, ':') != null) return true;
     var it = std.mem.tokenizeAny(u8, path, "/\\");
@@ -729,7 +798,7 @@ fn known_fields(
 }
 
 /// Writes each file in order. On a failure: the error, the files written and the rest.
-fn write_all(
+pub fn write_all(
     arena: Allocator,
     files: Files,
     name: []const u8,
@@ -752,7 +821,11 @@ fn write_all(
     return null;
 }
 
-fn skipped_line(w: *std.ArrayList(u8), arena: Allocator, skipped: [3]u32) Allocator.Error!void {
+pub fn skipped_line(
+    w: *std.ArrayList(u8),
+    arena: Allocator,
+    skipped: [3]u32,
+) Allocator.Error!void {
     try w.print(arena, "\nskipped by kind: {d}", .{skipped[0] + skipped[1] + skipped[2]});
     var sep: []const u8 = " (";
     for (skipped, KIND_NAMES) |n, kind| {
@@ -908,7 +981,7 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
 
 /// One step: a replacement (find), an insert (insert, anchored after or before a line) or a
 /// line delete (delete).
-const Step = struct {
+pub const Step = struct {
     find: []const u8 = "",
     repl: []const u8 = "",
     insert: []const u8 = "",
@@ -932,7 +1005,7 @@ const EditFile = struct {
 };
 
 /// An insert's text in one file: placed by a step, already there, or without its anchor.
-const Insert = struct {
+pub const Insert = struct {
     text: []const u8,
     placed: bool = false,
     there: bool = false,
@@ -1343,7 +1416,7 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
 }
 
 /// "\nlabel: N files: a, b" (nothing when no path).
-fn paths_line(
+pub fn paths_line(
     w: *std.ArrayList(u8),
     arena: Allocator,
     label: []const u8,
