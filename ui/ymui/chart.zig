@@ -4,7 +4,9 @@ const Canvas = @import("canvas.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const plot = @import("plot.zig");
-const ColorToken = @import("command.zig").ColorToken;
+const command = @import("command.zig");
+const ColorToken = command.ColorToken;
+const Rgba = command.Rgba;
 const tooltip = @import("kit/tooltip.zig");
 const Point = Canvas.Point;
 const Rect = Canvas.Rect;
@@ -46,6 +48,8 @@ pub const Series = struct {
     y: []const f64,
     /// Null is an unknown key when the chart has an ordinal color scale.
     category: ?plot.CategoryIndex = null,
+    /// Exact RGBA color override for this series (when null, uses theme token palette).
+    color_rgba: ?Rgba = null,
 };
 
 pub const Histogram = struct {
@@ -115,6 +119,8 @@ pub const Orientation = enum { vertical, horizontal };
 pub const LegendMode = enum { auto, show, hide };
 pub const TickFormat = enum { number, usd, compact };
 pub const GridLines = enum { both, horizontal, none };
+pub const CrosshairMode = enum { both, vertical, none };
+pub const TooltipMode = enum { point, column_card };
 
 pub const Options = struct {
     key: Key = .none,
@@ -142,6 +148,11 @@ pub const Options = struct {
     stacked: bool = false,
     area_alpha: f32 = 0.32,
     area_stroke: bool = false,
+    stroke_width: ?f32 = null,
+    crosshair_mode: CrosshairMode = .both,
+    tooltip_mode: TooltipMode = .point,
+    /// Optional per-index header labels for `.column_card` hover tooltips.
+    x_tooltip_labels: []const []const u8 = &.{},
     orientation: Orientation = .vertical,
     point_mark: PointMark = .circle,
     slice_label_angle: f32 = std.math.pi / 9.0,
@@ -489,9 +500,16 @@ fn draw_view(
         }
         if (result.area.width <= 0 or result.area.height <= 0) return result;
         result.hovered, cursor = try interact(canvas, src, interaction, view, &drawing, options);
-        try draw_marks(canvas, view, bounds, &drawing, options, cursor);
+        try draw_marks(canvas, view, bounds, &drawing, options, result.hovered, cursor);
         try drawing.geometry.labels(canvas, drawing.layout_options);
         if (drawing.custom_y.len > 0) try draw_custom_y_labels(canvas, &drawing);
+        if (options.tooltip_mode == .column_card) {
+            if (result.hovered) |picked| {
+                if (cursor) |pt| {
+                    try draw_column_card(canvas, local, view, &drawing, options, picked, pt);
+                }
+            }
+        }
         if (interaction.ring) {
             try canvas.draw_rect(local, .{
                 .stroke = .focus,
@@ -631,6 +649,7 @@ fn draw_marks(
     bounds: Bounds,
     drawing: *const Drawing,
     options: Options,
+    picked: ?Hit,
     cursor: ?Point,
 ) DrawError!void {
     const area = drawing.geometry.area;
@@ -653,7 +672,13 @@ fn draw_marks(
             if (heat.values.len > HEAT_BATCH) return;
         },
     }
-    if (cursor) |point| try crosshair(canvas, area, point);
+    if (cursor) |point| {
+        switch (options.crosshair_mode) {
+            .both => try crosshair(canvas, area, point),
+            .vertical => try vertical_guide(canvas, view, drawing, options, picked, point),
+            .none => {},
+        }
+    }
 }
 
 fn series_color(series: Series, index: usize, scale: ?plot.Ordinal(ColorToken)) ColorToken {
@@ -694,44 +719,59 @@ fn draw_series(
     else
         MARK_POINTS_MAX / per_mark;
     const budget = total_budget / bounds.active;
-    for (view.series, 0..) |series, s| {
-        if (series.y.len == 0) continue;
-        var storage: [POINTS_PER_SERIES_MAX]Mark = undefined;
-        const marks = storage[0..series.y.len];
-        for (marks, 0..) |*mark, i| {
-            const x = x_at(series, i);
-            const span = try stack_span(view.series, s, i, view.stacked(options));
-            mark.* = .{
-                .point = try mapping.point(x, span.end),
-                .base = if (view.kind == .bar or view.kind == .area)
-                    try mapping.point(x, try mapping.base(span.start))
-                else
-                    undefined,
-                .index = @intCast(i),
-            };
-        }
-        const selected = decimate(marks, mapping, budget);
-        const color = series_color(series, s, options.series_colors);
-        switch (view.kind) {
-            .line, .sparkline => try draw_line(canvas, selected, color, smooth, radius),
-            .area => try draw_area(
-                canvas,
-                selected,
-                color,
-                options.area_alpha,
-                smooth,
-                options.area_stroke,
-                radius,
-            ),
-            .bar => {
-                const groups = if (options.stacked) 1 else view.series.len;
-                const group = if (options.stacked) 0 else s;
-                try draw_bars(canvas, selected, mapping, bounds.slots, groups, group, color);
-            },
-            .scatter => for (selected) |mark| {
-                try draw_point(canvas, mark.point, radius, color, options.point_mark);
-            },
-            else => unreachable,
+    const stroke_w = options.stroke_width orelse plot.stroke_width(canvas.ctx);
+    const passes: usize = if (view.kind == .area and options.area_stroke) 2 else 1;
+    for (0..passes) |pass| {
+        for (view.series, 0..) |series, s| {
+            if (series.y.len == 0) continue;
+            var storage: [POINTS_PER_SERIES_MAX]Mark = undefined;
+            const marks = storage[0..series.y.len];
+            for (marks, 0..) |*mark, i| {
+                const x = x_at(series, i);
+                const span = try stack_span(view.series, s, i, view.stacked(options));
+                mark.* = .{
+                    .point = try mapping.point(x, span.end),
+                    .base = if (view.kind == .bar or view.kind == .area)
+                        try mapping.point(x, try mapping.base(span.start))
+                    else
+                        undefined,
+                    .index = @intCast(i),
+                };
+            }
+            const selected = decimate(marks, mapping, budget);
+            const color = series_color(series, s, options.series_colors);
+            switch (view.kind) {
+                .line, .sparkline => try draw_line(
+                    canvas,
+                    selected,
+                    color,
+                    series.color_rgba,
+                    smooth,
+                    radius,
+                    stroke_w,
+                ),
+                .area => try draw_area(
+                    canvas,
+                    selected,
+                    color,
+                    series.color_rgba,
+                    options.area_alpha,
+                    smooth,
+                    pass == 0,
+                    options.area_stroke and pass == passes - 1,
+                    radius,
+                    stroke_w,
+                ),
+                .bar => {
+                    const groups = if (options.stacked) 1 else view.series.len;
+                    const group = if (options.stacked) 0 else s;
+                    try draw_bars(canvas, selected, mapping, bounds.slots, groups, group, color);
+                },
+                .scatter => for (selected) |mark| {
+                    try draw_point(canvas, mark.point, radius, color, options.point_mark);
+                },
+                else => unreachable,
+            }
         }
     }
 }
@@ -792,27 +832,84 @@ fn mark_radius(ctx: *const context.Context) f32 {
     return if (ctx.metrics.unit == .cell) 0.42 else std.math.clamp(ctx.metrics.line / 7, 1, 3);
 }
 
+fn monotone_tangents(marks: []const Mark, comptime use_base: bool, out: []f32) void {
+    const n = marks.len;
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 0;
+        return;
+    }
+    var slopes: [POINTS_PER_SERIES_MAX]f32 = undefined;
+    for (0..n - 1) |i| {
+        const p0 = if (use_base) marks[i].base else marks[i].point;
+        const p1 = if (use_base) marks[i + 1].base else marks[i + 1].point;
+        const dx = p1.x - p0.x;
+        slopes[i] = if (@abs(dx) > 1e-6) (p1.y - p0.y) / dx else 0;
+    }
+    out[0] = slopes[0];
+    out[n - 1] = slopes[n - 2];
+    for (1..n - 1) |i| {
+        if (slopes[i - 1] * slopes[i] <= 0) {
+            out[i] = 0;
+        } else {
+            out[i] = (slopes[i - 1] + slopes[i]) * 0.5;
+        }
+    }
+    // Fritsch-Carlson monotonicity limiter prevents any overshoot between samples.
+    for (0..n - 1) |i| {
+        const d = slopes[i];
+        if (@abs(d) <= 1e-6) {
+            out[i] = 0;
+            out[i + 1] = 0;
+            continue;
+        }
+        const a = out[i] / d;
+        const b = out[i + 1] / d;
+        const sq = a * a + b * b;
+        if (sq > 9.0) {
+            const factor = 3.0 / @sqrt(sq);
+            out[i] = factor * a * d;
+            out[i + 1] = factor * b * d;
+        }
+    }
+}
+
+fn hermite_y(y0: f32, y1: f32, m0: f32, m1: f32, dx: f32, t: f32) f32 {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    return h00 * y0 + h10 * dx * m0 + h01 * y1 + h11 * dx * m1;
+}
+
 fn draw_line(
     canvas: Canvas,
     marks: []const Mark,
     color: ColorToken,
+    color_rgba: ?Rgba,
     smooth: bool,
     radius: f32,
+    stroke_w: f32,
 ) DrawError!void {
-    if (marks.len == 1) return canvas.circle(marks[0].point, radius, .{ .fill = color });
+    if (marks.len == 1) {
+        return canvas.circle(marks[0].point, radius, .{ .fill = color, .fill_rgba = color_rgba });
+    }
     std.debug.assert(marks.len <= POINTS_PER_SERIES_MAX);
+    var tangents: [POINTS_PER_SERIES_MAX]f32 = undefined;
+    if (smooth) monotone_tangents(marks, false, tangents[0..marks.len]);
     var points: [MARK_POINTS_MAX]Point = undefined;
     var count: u16 = 0;
     for (marks, 0..) |mark, i| {
         if (smooth and i > 0) {
             const prev = marks[i - 1].point;
+            const dx = mark.point.x - prev.x;
             for (1..4) |step| {
                 const t = scalar(step) / 4;
-                // Flatten the tangent at the sample. The curve never overshoots its samples.
-                const part = t * t * (3 - 2 * t);
                 points[count] = .{
-                    .x = prev.x + (mark.point.x - prev.x) * t,
-                    .y = prev.y + (mark.point.y - prev.y) * part,
+                    .x = prev.x + dx * t,
+                    .y = hermite_y(prev.y, mark.point.y, tangents[i - 1], tangents[i], dx, t),
                 };
                 count += 1;
             }
@@ -820,7 +917,11 @@ fn draw_line(
         points[count] = mark.point;
         count += 1;
     }
-    const ink: Canvas.LineOptions = .{ .color = color, .width = plot.stroke_width(canvas.ctx) };
+    const ink: Canvas.LineOptions = .{
+        .color = color,
+        .color_rgba = color_rgba,
+        .width = stroke_w,
+    };
     try canvas.polyline(points[0..count], ink);
 }
 
@@ -828,39 +929,71 @@ fn draw_area(
     canvas: Canvas,
     marks: []Mark,
     color: ColorToken,
+    color_rgba: ?Rgba,
     alpha: f32,
     smooth: bool,
-    stroke: bool,
+    draw_fill: bool,
+    draw_stroke: bool,
     radius: f32,
+    stroke_w: f32,
 ) DrawError!void {
     if (marks.len == 1) {
         const mark = marks[0];
-        try canvas.circle(mark.point, radius * 2.0, .{ .fill = color, .alpha = alpha });
-        return canvas.circle(mark.point, radius, .{ .fill = color });
+        if (draw_fill) {
+            try canvas.circle(mark.point, radius * 2.0, .{
+                .fill = color,
+                .fill_rgba = color_rgba,
+                .alpha = alpha,
+            });
+        }
+        if (draw_stroke) {
+            try canvas.circle(mark.point, radius, .{ .fill = color, .fill_rgba = color_rgba });
+        }
+        return;
     }
     std.mem.sort(Mark, marks, false, shape_less);
     const edge_count: usize = if (smooth) 4 * marks.len - 3 else marks.len;
     std.debug.assert(edge_count * 2 <= MARK_POINTS_MAX);
+    var tangents: [POINTS_PER_SERIES_MAX]f32 = undefined;
+    var base_tangents: [POINTS_PER_SERIES_MAX]f32 = undefined;
+    if (smooth) {
+        monotone_tangents(marks, false, tangents[0..marks.len]);
+        monotone_tangents(marks, true, base_tangents[0..marks.len]);
+    }
     var polygon: [MARK_POINTS_MAX]Point = undefined;
     var count: usize = 0;
     for (marks, 0..) |mark, i| {
         if (smooth and i > 0) {
             const prev = marks[i - 1];
+            const dx = mark.point.x - prev.point.x;
+            const base_dx = mark.base.x - prev.base.x;
             const non_negative = prev.point.y <= prev.base.y and mark.point.y <= mark.base.y;
             const non_positive = prev.point.y >= prev.base.y and mark.point.y >= mark.base.y;
             for (1..4) |step| {
                 const t = scalar(step) / 4;
-                // Flatten the tangent at the sample. The curve never overshoots its samples.
-                const part = t * t * (3 - 2 * t);
                 const base_point: Point = .{
-                    .x = prev.base.x + (mark.base.x - prev.base.x) * t,
-                    .y = prev.base.y + (mark.base.y - prev.base.y) * part,
+                    .x = prev.base.x + base_dx * t,
+                    .y = hermite_y(
+                        prev.base.y,
+                        mark.base.y,
+                        base_tangents[i - 1],
+                        base_tangents[i],
+                        base_dx,
+                        t,
+                    ),
                 };
-                var top_y = prev.point.y + (mark.point.y - prev.point.y) * part;
+                var top_y = hermite_y(
+                    prev.point.y,
+                    mark.point.y,
+                    tangents[i - 1],
+                    tangents[i],
+                    dx,
+                    t,
+                );
                 if (non_negative) top_y = @min(top_y, base_point.y);
                 if (non_positive) top_y = @max(top_y, base_point.y);
                 polygon[count] = .{
-                    .x = prev.point.x + (mark.point.x - prev.point.x) * t,
+                    .x = prev.point.x + dx * t,
                     .y = top_y,
                 };
                 polygon[2 * edge_count - 1 - count] = base_point;
@@ -872,11 +1005,18 @@ fn draw_area(
         count += 1;
     }
     std.debug.assert(count == edge_count);
-    try canvas.polygon(polygon[0 .. 2 * edge_count], .{ .fill = color, .alpha = alpha });
-    if (stroke) {
+    if (draw_fill) {
+        try canvas.polygon(polygon[0 .. 2 * edge_count], .{
+            .fill = color,
+            .fill_rgba = color_rgba,
+            .alpha = alpha,
+        });
+    }
+    if (draw_stroke) {
         try canvas.polyline(polygon[0..edge_count], .{
             .color = color,
-            .width = plot.stroke_width(canvas.ctx),
+            .color_rgba = color_rgba,
+            .width = stroke_w,
         });
     }
 }
@@ -1883,6 +2023,7 @@ fn hover_tip(
     hovered: bool,
     keyboard: bool,
 ) DrawError!void {
+    if (options.tooltip_mode == .column_card) return;
     const ctx = canvas.ctx;
     const screen = canvas.rect().?;
     if (view.kind == .candlestick) {
@@ -1969,4 +2110,155 @@ fn crosshair(canvas: Canvas, box: Rect, point: Point) Canvas.Error!void {
     const ink: Canvas.LineOptions = .{ .color = .focus, .width = plot.stroke_width(canvas.ctx) };
     try canvas.line(.{ .x = p.x, .y = box.y }, .{ .x = p.x, .y = box.y + box.height }, ink);
     try canvas.line(.{ .x = box.x, .y = p.y }, .{ .x = box.x + box.width, .y = p.y }, ink);
+}
+
+fn vertical_guide(
+    canvas: Canvas,
+    view: View,
+    drawing: *const Drawing,
+    options: Options,
+    picked: ?Hit,
+    point: Point,
+) DrawError!void {
+    const box = drawing.geometry.area;
+    const x = std.math.clamp(point.x, box.x, box.x + box.width);
+    const guide_ink: Canvas.LineOptions = .{ .color = .border_variant, .width = 1 };
+    try canvas.line(.{ .x = x, .y = box.y }, .{ .x = x, .y = box.y + box.height }, guide_ink);
+    const hit = picked orelse return;
+    const dot_r: f32 = if (canvas.ctx.metrics.unit == .cell) 0.45 else 3.5;
+    for (view.series, 0..) |series, s| {
+        if (hit.point >= series.y.len) continue;
+        const p = try point_position(view, drawing, options, .{
+            .series = @intCast(s),
+            .point = hit.point,
+        });
+        const color = series_color(series, s, options.series_colors);
+        try canvas.circle(p, dot_r, .{ .fill = color, .fill_rgba = series.color_rgba });
+    }
+}
+
+fn draw_column_card(
+    canvas: Canvas,
+    local: Rect,
+    view: View,
+    drawing: *const Drawing,
+    options: Options,
+    picked: Hit,
+    cursor: Point,
+) DrawError!void {
+    const ctx = canvas.ctx;
+    if (ctx.metrics.unit == .cell) return;
+    const idx: usize = picked.point;
+
+    var header_buf: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    const header: []const u8 = if (idx < options.x_tooltip_labels.len)
+        options.x_tooltip_labels[idx]
+    else if (drawing.mapping.x == .point and idx < drawing.mapping.x.point.len)
+        drawing.mapping.x.point[idx]
+    else
+        plot.number_label(number(idx), &header_buf) catch "";
+
+    var val_bufs: [SERIES_MAX][plot.LABEL_BYTES_MAX]u8 = undefined;
+    var val_texts: [SERIES_MAX][]const u8 = undefined;
+    var total: f64 = 0;
+    var max_name_w: f32 = 0;
+    var max_val_w: f32 = 0;
+    const row_count = @min(view.series.len, SERIES_MAX);
+    for (view.series[0..row_count], 0..) |series, s| {
+        const y_val: f64 = if (idx < series.y.len) series.y[idx] else 0;
+        total += y_val;
+        val_texts[s] = try format_tick_value(options.y_tick_format, y_val, &val_bufs[s]);
+        max_name_w = @max(max_name_w, ctx.text_size(.small, series.name).width);
+        max_val_w = @max(max_val_w, ctx.text_size(.small, val_texts[s]).width);
+    }
+    var total_buf: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    const total_text = try format_tick_value(options.y_tick_format, total, &total_buf);
+    max_name_w = @max(max_name_w, ctx.text_size(.small, "Total").width);
+    max_val_w = @max(max_val_w, ctx.text_size(.small, total_text).width);
+    const header_w = ctx.text_size(.small, header).width;
+
+    const line_h = @max(1, ctx.text_size(.small, "Ag").height);
+    const pad_x: f32 = 10;
+    const pad_y: f32 = 8;
+    const dot_d: f32 = 7;
+    const dot_gap: f32 = 6;
+    const col_gap: f32 = 16;
+    const row_h = line_h + 3;
+    const show_total = row_count > 1;
+    const divider_h: f32 = if (show_total) 9 else 0;
+    const content_w = @max(header_w, dot_d + dot_gap + max_name_w + col_gap + max_val_w);
+    const card_w = @min(local.width - 8, @max(144, content_w + 2 * pad_x));
+    const card_h = pad_y * 2 + row_h + row_h * @as(f32, @floatFromInt(row_count)) +
+        divider_h + (if (show_total) row_h else 0);
+
+    const area = drawing.geometry.area;
+    const prefer_right = cursor.x + 12 + card_w <= local.x + local.width - 4;
+    const raw_x = if (prefer_right) cursor.x + 12 else cursor.x - 12 - card_w;
+    const max_x = @max(local.x + 4, local.x + local.width - card_w - 4);
+    const card_x = std.math.clamp(raw_x, local.x + 4, max_x);
+    const card_y = std.math.clamp(
+        area.y + 4,
+        local.y + 4,
+        @max(local.y + 4, local.y + local.height - card_h - 4),
+    );
+    const card: Rect = .{ .x = card_x, .y = card_y, .width = card_w, .height = card_h };
+    try canvas.draw_rect(card, .{
+        .fill = .raised,
+        .stroke = .border_variant,
+        .stroke_width = 1,
+        .radius = 8,
+    });
+
+    var y = card_y + pad_y;
+    try canvas.text(.{ .x = card_x + pad_x, .y = y }, header, .{
+        .role = .small,
+        .color = .muted,
+        .anchor = .start,
+        .baseline = .top,
+    });
+    y += row_h;
+
+    for (view.series[0..row_count], 0..) |series, s| {
+        const color = series_color(series, s, options.series_colors);
+        const cy = y + line_h * 0.5;
+        try canvas.circle(.{ .x = card_x + pad_x + dot_d * 0.5, .y = cy }, dot_d * 0.5, .{
+            .fill = color,
+            .fill_rgba = series.color_rgba,
+        });
+        try canvas.text(.{ .x = card_x + pad_x + dot_d + dot_gap, .y = y }, series.name, .{
+            .role = .small,
+            .color = .muted,
+            .anchor = .start,
+            .baseline = .top,
+        });
+        try canvas.text(.{ .x = card_x + card_w - pad_x, .y = y }, val_texts[s], .{
+            .role = .small,
+            .color = .strong,
+            .anchor = .end,
+            .baseline = .top,
+        });
+        y += row_h;
+    }
+
+    if (show_total) {
+        const div_y = y + 4;
+        try canvas.line(
+            .{ .x = card_x + pad_x, .y = div_y },
+            .{ .x = card_x + card_w - pad_x, .y = div_y },
+            .{ .color = .border_variant, .width = 1 },
+        );
+        y += divider_h;
+        try canvas.text(.{ .x = card_x + pad_x, .y = y }, "Total", .{
+            .role = .small,
+            .color = .muted,
+            .anchor = .start,
+            .baseline = .top,
+        });
+        try canvas.text(.{ .x = card_x + card_w - pad_x, .y = y }, total_text, .{
+            .role = .small,
+            .color = .strong,
+            .anchor = .end,
+            .baseline = .top,
+        });
+    }
 }

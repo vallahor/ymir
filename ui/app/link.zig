@@ -1812,38 +1812,71 @@ fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Projec
             }
         }
     }
-    const query = page.take_fetch() orelse return;
     const offset_s = ymir_client.time.local_offset_s(@divTrunc(app.wall_ms, 1000));
-    const params: wire.XUsageSummaryParams = .{
-        .session = session,
-        .scope = query.scope,
-        .project_id = switch (query.scope) {
-            .project => switch (project) {
-                .id => |id| id,
-                // A folder the host did not list: the runner's own project.
-                .root => null,
+    const tz_offset_min: i32 = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840));
+    if (page.take_fetch()) |query| {
+        const params: wire.XUsageSummaryParams = .{
+            .session = session,
+            .scope = query.scope,
+            .project_id = switch (query.scope) {
+                .project => switch (project) {
+                    .id => |id| id,
+                    // A folder the host did not list: the runner's own project.
+                    .root => null,
+                },
+                .global, .session => null,
             },
-            .global, .session => null,
-        },
-        .session_id = switch (query.scope) {
-            .session => session,
-            .global, .project => null,
-        },
-        .include_subagents = query.include_subagents,
-        .window = query.window,
-        .provider = query.provider,
-        .group_by = query.group_by,
-        .tz_offset_min = @intCast(std.math.clamp(@divTrunc(offset_s, 60), -840, 840)),
-    };
-    client.cancel_async(.usage_summary);
-    _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
-        .tag = session,
-        .aux_u8 = @backingInt(UsageSummaryTarget.page),
-    }) catch |err| switch (err) {
-        error.Remote => page.set_failed(client.last_error.message()),
-        error.Backlog => page.set_failed("Too many requests in flight"),
-        else => |rest| return rest,
-    };
+            .session_id = switch (query.scope) {
+                .session => session,
+                .global, .project => null,
+            },
+            .include_subagents = query.include_subagents,
+            .window = query.window,
+            .provider = query.provider,
+            .group_by = query.group_by,
+            .tz_offset_min = tz_offset_min,
+        };
+        client.cancel_async(.usage_summary);
+        _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
+            .tag = session,
+            .aux_u8 = @backingInt(UsageSummaryTarget.page),
+        }) catch |err| switch (err) {
+            error.Remote => page.set_failed(client.last_error.message()),
+            error.Backlog => page.set_failed("Too many requests in flight"),
+            else => |rest| return rest,
+        };
+    }
+    if (page.take_model_fetch()) |mq| {
+        const params: wire.XUsageSummaryParams = .{
+            .session = session,
+            .scope = mq.scope,
+            .project_id = switch (mq.scope) {
+                .project => switch (project) {
+                    .id => |id| id,
+                    .root => null,
+                },
+                .global, .session => null,
+            },
+            .session_id = switch (mq.scope) {
+                .session => session,
+                .global, .project => null,
+            },
+            .include_subagents = mq.include_subagents,
+            .window = mq.window,
+            .provider = mq.provider,
+            .model = mq.model,
+            .group_by = .model,
+            .tz_offset_min = tz_offset_min,
+        };
+        _ = client.begin_async(.usage_summary, .@"x-ymir/usage.summary", params, .{
+            .tag = session,
+            .aux_u8 = @backingInt(UsageSummaryTarget.model_dialog),
+        }) catch |err| switch (err) {
+            error.Remote => page.set_model_failed(),
+            error.Backlog => page.set_model_failed(),
+            else => |rest| return rest,
+        };
+    }
 }
 
 fn sync_storage_worktrees(
@@ -4158,7 +4191,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
     };
 }
 
-const UsageSummaryTarget = enum(u8) { popover, page };
+const UsageSummaryTarget = enum(u8) { popover, page, model_dialog };
 
 fn cancel_session_async(client: *Client) void {
     const kinds = [_]ymir_client.client.AsyncKind{
@@ -4537,6 +4570,23 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                                 error.Timeout => app.usage_page.set_failed(
                                     "Usage request timed out",
                                 ),
+                                else => return err,
+                            }
+                        }
+                    },
+                    .model_dialog => {
+                        var next: std.heap.ArenaAllocator = .init(app.gpa);
+                        const model_res = client.take_async(
+                            next.allocator(),
+                            view.id,
+                            .@"x-ymir/usage.summary",
+                        );
+                        if (model_res) |result| {
+                            app.usage_page.set_model_summary(next, result);
+                        } else |err| {
+                            next.deinit();
+                            switch (err) {
+                                error.Remote, error.Timeout => app.usage_page.set_model_failed(),
                                 else => return err,
                             }
                         }

@@ -1994,17 +1994,18 @@ pub const XResult = struct {
 
 pub const XUsageScope = enum { global, project, session };
 pub const XUsageWindow = enum { @"24h", @"7d", @"30d", @"90d", all };
-pub const XUsageGroupBy = enum { model, day, project, session, provider };
+pub const XUsageGroupBy = enum { model, day, hour, project, session, provider };
+pub const XUsageResolution = enum { day, hour };
 
 pub const XUsageSummaryParams = struct {
     session: []const u8,
-    author: ?Author = null,
     scope: XUsageScope = .global,
     project_id: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     include_subagents: bool = true,
     window: XUsageWindow = .@"30d",
     provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
     group_by: XUsageGroupBy = .model,
     include_summaries: bool = true,
     tz_offset_min: i32 = 0,
@@ -2049,6 +2050,15 @@ pub const XUsageDailyPoint = struct {
     records: u64 = 0,
 };
 
+pub const XUsageHourlyPoint = struct {
+    hour_iso: []const u8 = "",
+    provider: []const u8 = "",
+    total_tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    cache_savings_usd: f64 = 0,
+    records: u64 = 0,
+};
+
 pub const XUsageBreakdownRow = struct {
     key: []const u8 = "",
     label: []const u8 = "",
@@ -2082,7 +2092,9 @@ pub const XUsageLimit = struct {
 pub const XUsageSummaryResult = struct {
     totals: XUsageTokenTotals = .{},
     cost: XUsageCostTotals = .{},
+    resolution: XUsageResolution = .day,
     daily: []const XUsageDailyPoint = &.{},
+    hourly: []const XUsageHourlyPoint = &.{},
     rows: []const XUsageBreakdownRow = &.{},
     providers: []const []const u8 = &.{},
     unlisted_models: []const []const u8 = &.{},

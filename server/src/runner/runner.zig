@@ -5051,12 +5051,17 @@ fn usage_summary_rpc(
     const group_by: usage_summary.GroupBy = switch (params.group_by) {
         .model => .model,
         .day => .day,
+        .hour => .hour,
         .project => .project,
         .session => .session,
         .provider => .provider,
     };
     const provider_filter: ?[]const u8 = if (params.provider) |p|
         (if (p.len > 0) p else null)
+    else
+        null;
+    const model_filter: ?[]const u8 = if (params.model) |m|
+        (if (m.len > 0) m else null)
     else
         null;
     const job: RpcJobs.UsageSummaryJob = .{
@@ -5066,6 +5071,7 @@ fn usage_summary_rpc(
         .window = window,
         .group_by = group_by,
         .provider_filter = provider_filter,
+        .model_filter = model_filter,
         .include_summaries = params.include_summaries,
         .tz_offset_min = params.tz_offset_min,
         .now_ms = runner.clock.wall_ms(),
@@ -5098,6 +5104,7 @@ fn compute_usage_summary(
         .window = job.window,
         .now_ms = job.now_ms,
         .provider = job.provider_filter,
+        .model = job.model_filter,
         .group_by = job.group_by,
         .include_summaries = job.include_summaries,
         .tz_offset_min = job.tz_offset_min,
@@ -5112,6 +5119,18 @@ fn compute_usage_summary(
     for (summary.daily, daily) |point, *out| {
         out.* = .{
             .day_ymd = arena.dupe(u8, &point.day_ymd) catch return .out_of_memory,
+            .provider = point.provider,
+            .total_tokens = point.total_tokens,
+            .cost_usd = point.cost_usd,
+            .cache_savings_usd = point.cache_savings_usd,
+            .records = point.records,
+        };
+    }
+    const hourly = arena.alloc(protocol.XUsageHourlyPoint, summary.hourly.len) catch
+        return .out_of_memory;
+    for (summary.hourly, hourly) |point, *out| {
+        out.* = .{
+            .hour_iso = arena.dupe(u8, &point.hour_iso) catch return .out_of_memory,
             .provider = point.provider,
             .total_tokens = point.total_tokens,
             .cost_usd = point.cost_usd,
@@ -5135,7 +5154,12 @@ fn compute_usage_summary(
     return .{ .ok = .{
         .totals = convert_token_totals(summary.totals),
         .cost = convert_cost_totals(summary.cost),
+        .resolution = switch (summary.resolution) {
+            .day => .day,
+            .hour => .hour,
+        },
         .daily = daily,
+        .hourly = hourly,
         .rows = rows,
         .providers = summary.providers,
         .unlisted_models = summary.unlisted_models,
@@ -5168,7 +5192,9 @@ fn reply_usage_summary(
             try runner.reply(id, protocol.XUsageSummaryResult{
                 .totals = data.totals,
                 .cost = data.cost,
+                .resolution = data.resolution,
                 .daily = data.daily,
+                .hourly = data.hourly,
                 .rows = data.rows,
                 .providers = data.providers,
                 .unlisted_models = data.unlisted_models,
@@ -7337,6 +7363,7 @@ const RpcJobs = struct {
         window: usage_summary.Window,
         group_by: usage_summary.GroupBy,
         provider_filter: ?[]const u8,
+        model_filter: ?[]const u8,
         include_summaries: bool,
         tz_offset_min: i32,
         now_ms: i64,
@@ -7361,7 +7388,9 @@ const RpcJobs = struct {
         ok: struct {
             totals: protocol.XUsageTokenTotals,
             cost: protocol.XUsageCostTotals,
+            resolution: protocol.XUsageResolution,
             daily: []const protocol.XUsageDailyPoint,
+            hourly: []const protocol.XUsageHourlyPoint,
             rows: []const protocol.XUsageBreakdownRow,
             providers: []const []const u8,
             unlisted_models: []const []const u8,
@@ -7460,6 +7489,7 @@ const RpcJobs = struct {
                 .window = u.window,
                 .group_by = u.group_by,
                 .provider_filter = if (u.provider_filter) |p| try arena.dupe(u8, p) else null,
+                .model_filter = if (u.model_filter) |m| try arena.dupe(u8, m) else null,
                 .include_summaries = u.include_summaries,
                 .tz_offset_min = u.tz_offset_min,
                 .now_ms = u.now_ms,

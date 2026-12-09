@@ -1422,7 +1422,8 @@ pub const UsageWindow = enum {
 };
 
 /// The key of the breakdown rows of a usage summary.
-pub const UsageGroupBy = enum { model, day, project, session, provider };
+pub const UsageGroupBy = enum { model, day, hour, project, session, provider };
+pub const UsageResolution = enum { day, hour };
 
 /// The params of `x-ymir/usage.summary`. `session` routes the call to a live runner.
 pub const XUsageSummaryParams = struct {
@@ -1433,6 +1434,7 @@ pub const XUsageSummaryParams = struct {
     include_subagents: bool = true,
     window: UsageWindow = .d30,
     provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
     group_by: UsageGroupBy = .model,
     include_summaries: bool = true,
     tz_offset_min: i32 = 0,
@@ -1479,6 +1481,16 @@ pub const XUsageDailyPoint = struct {
     records: u64 = 0,
 };
 
+/// One provider on one local hour (`YYYY-MM-DDTHH:00`).
+pub const XUsageHourlyPoint = struct {
+    hour_iso: []const u8 = "",
+    provider: []const u8 = "",
+    total_tokens: u64 = 0,
+    cost_usd: f64 = 0,
+    cache_savings_usd: f64 = 0,
+    records: u64 = 0,
+};
+
 pub const XUsageBreakdownRow = struct {
     key: []const u8 = "",
     label: []const u8 = "",
@@ -1513,7 +1525,9 @@ pub const XUsageLimit = struct {
 pub const XUsageSummaryResult = struct {
     totals: XUsageTokenTotals = .{},
     cost: XUsageCostTotals = .{},
+    resolution: UsageResolution = .day,
     daily: []const XUsageDailyPoint = &.{},
+    hourly: []const XUsageHourlyPoint = &.{},
     rows: []const XUsageBreakdownRow = &.{},
     providers: []const []const u8 = &.{},
     unlisted_models: []const []const u8 = &.{},
