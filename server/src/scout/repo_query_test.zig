@@ -1844,5 +1844,32 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
         const n_str = try count_of(arena, r_str.details_json);
         try std.testing.expect(n_str > 0);
         try std.testing.expectEqual(n_str, try count_of(arena, r_arr.details_json));
+
+        const r_flat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\"," ++
+                "\"group\":[\"kind\"],\"agg\":{\"count\":\"*\"}}",
+            true,
+        );
+        try std.testing.expect(!r_flat.failed);
+        try std.testing.expectEqual(n_str, try count_of(arena, r_flat.details_json));
+
+        const r_bool = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":{\"count\":true}}",
+            true,
+        );
+        try std.testing.expect(!r_bool.failed);
+        try std.testing.expectEqual(n_str, try count_of(arena, r_bool.details_json));
+
+        const r_bad = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":{\"n\":\"bogus\"}}",
+            true,
+        );
+        try std.testing.expect(r_bad.failed);
     }
 }

@@ -1494,7 +1494,7 @@ fn scan_entity(
             return .{
                 .fatal_error = try format_error_prompt(
                     arena,
-                    "from=\"ast\" requires \"match\" S-expression query (or where={kind=\"<node>\"})",
+                    "from=\"ast\" requires \"match\" S-expression (or where={kind=\"<node>\"})",
                     ast_next,
                 ),
             };
@@ -2467,7 +2467,9 @@ fn apply_group_agg(
         switch (av) {
             .string => |s| try append_shorthand_agg_spec(arena, s, &specs, issues),
             .array => |arr| for (arr.items) |item| {
-                if (item == .string) try append_shorthand_agg_spec(arena, item.string, &specs, issues);
+                if (item == .string) {
+                    try append_shorthand_agg_spec(arena, item.string, &specs, issues);
+                }
             },
             .object => {
                 var it = av.object.iterator();
@@ -2482,9 +2484,44 @@ fn apply_group_agg(
                                     .op = parsed.op,
                                     .field = parsed.field,
                                 });
+                            } else if (std.meta.stringToEnum(AggOp, alias)) |op| {
+                                const trimmed = std.mem.trim(u8, s, " \t");
+                                const is_star = trimmed.len == 0 or
+                                    std.mem.eql(u8, trimmed, "*");
+                                if (op != .count and is_star) {
+                                    try append_unique_issue(arena, issues, .unknown_agg, s, &.{});
+                                } else {
+                                    try specs.append(arena, .{
+                                        .alias = alias,
+                                        .op = op,
+                                        .field = if (trimmed.len == 0) "*" else trimmed,
+                                    });
+                                }
                             } else {
-                                const sugg = try ast_query.did_you_mean(arena, s, AggOp.ALL_NAMES, 3);
+                                const sugg = try ast_query.did_you_mean(
+                                    arena,
+                                    s,
+                                    AggOp.ALL_NAMES,
+                                    3,
+                                );
                                 try append_unique_issue(arena, issues, .unknown_agg, s, sugg);
+                            }
+                        },
+                        .bool => |flag| {
+                            if (std.meta.stringToEnum(AggOp, alias) == .count and flag) {
+                                try specs.append(arena, .{
+                                    .alias = alias,
+                                    .op = .count,
+                                    .field = "*",
+                                });
+                            } else {
+                                try append_unique_issue(
+                                    arena,
+                                    issues,
+                                    .unknown_agg,
+                                    alias,
+                                    &.{},
+                                );
                             }
                         },
                         .object => |ao| {
@@ -2508,7 +2545,13 @@ fn apply_group_agg(
                                         AggOp.ALL_NAMES,
                                         3,
                                     );
-                                    try append_unique_issue(arena, issues, .unknown_agg, op_str, sugg);
+                                    try append_unique_issue(
+                                        arena,
+                                        issues,
+                                        .unknown_agg,
+                                        op_str,
+                                        sugg,
+                                    );
                                 }
                             }
                         },

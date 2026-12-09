@@ -1253,7 +1253,8 @@ const SqlBuilder = struct {
                 try out.appendSlice(arena, fname);
                 try out.append(arena, '_');
                 for (col) |ch| {
-                    try out.append(arena, if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_');
+                    const safe: u8 = if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_';
+                    try out.append(arena, safe);
                 }
                 return out.items;
             }
@@ -1293,11 +1294,30 @@ const SqlBuilder = struct {
                         ));
                     };
                     target = std.mem.trim(u8, s[open + 1 .. s.len - 1], " ");
+                } else if (std.meta.stringToEnum(Query.AggFunc, alias)) |f| {
+                    // Shorthand object form: `{count = "*"}` or `{sum = "col"}`.
+                    const trimmed = std.mem.trim(u8, s, " \t");
+                    if (f != .count and (trimmed.len == 0 or std.mem.eql(u8, trimmed, "*"))) {
+                        return b.invalid(try b.arena.print(
+                            "query: agg '{s}': {t} needs a column",
+                            .{ alias, f },
+                        ));
+                    }
+                    func = f;
+                    target = if (trimmed.len == 0) "*" else trimmed;
                 } else {
                     return b.invalid(try b.arena.print(
                         "query: invalid agg spec '{s}'; use count or {{sum=\"col\"}}",
                         .{s},
                     ));
+                }
+            },
+            .bool => |flag| {
+                if (std.meta.stringToEnum(Query.AggFunc, alias) == .count and flag) {
+                    func = .count;
+                    target = "*";
+                } else {
+                    return b.invalid("query: agg value must be a function table or string");
                 }
             },
             .object => |obj| {
@@ -1653,11 +1673,15 @@ const SqlBuilder = struct {
                 },
                 .array => |arr| {
                     if (arr.items.len == 0) {
-                        return b.invalid("query: agg is a non-empty table, string, or list of aggregates");
+                        return b.invalid(
+                            "query: agg is a non-empty table, string, or list of aggregates",
+                        );
                     }
                     for (arr.items) |item| {
                         if (item != .string) {
-                            return b.invalid("query: agg list entries must be strings like \"count(*)\"");
+                            return b.invalid(
+                                "query: agg list entries must be strings like \"count(*)\"",
+                            );
                         }
                         const alias = try derive_agg_alias(b.arena, item.string);
                         const spec = try b.parse_agg(alias, item);
@@ -1666,14 +1690,18 @@ const SqlBuilder = struct {
                 },
                 .object => {
                     if (av.object.count() == 0) {
-                        return b.invalid("query: agg is a non-empty table of alias = {func = col}");
+                        return b.invalid(
+                            "query: agg is a non-empty table of alias = {func = col}",
+                        );
                     }
                     for (try sorted_object_keys(b.arena, av.object)) |alias| {
                         const spec = try b.parse_agg(alias, av.object.get(alias).?);
                         try b.aggs.append(b.arena, spec);
                     }
                 },
-                else => return b.invalid("query: agg is a non-empty table of alias = {func = col}"),
+                else => return b.invalid(
+                    "query: agg is a non-empty table of alias = {func = col}",
+                ),
             }
         }
         const has_agg = b.aggs.items.len > 0;

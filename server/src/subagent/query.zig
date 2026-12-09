@@ -1753,11 +1753,30 @@ fn parse_agg_spec(
                     ));
                 };
                 target = std.mem.trim(u8, s[open + 1 .. s.len - 1], " ");
+            } else if (std.meta.stringToEnum(AggFunc, alias)) |f| {
+                // Shorthand object form: `{count = "*"}` or `{sum = "col"}`.
+                const trimmed = std.mem.trim(u8, s, " \t");
+                if (f != .count and (trimmed.len == 0 or std.mem.eql(u8, trimmed, "*"))) {
+                    return builder.invalid(try arena.print(
+                        "query: agg '{s}': {t} needs a column, as {{{t}=\"col\"}}",
+                        .{ alias, f, f },
+                    ));
+                }
+                func = f;
+                target = if (trimmed.len == 0) "*" else trimmed;
             } else {
                 return builder.invalid(try arena.print(
                     "query: invalid agg spec '{s}'; use count or {{sum=\"col\"}}",
                     .{s},
                 ));
+            }
+        },
+        .bool => |b| {
+            if (std.meta.stringToEnum(AggFunc, alias) == .count and b) {
+                func = .count;
+                target = "*";
+            } else {
+                return builder.invalid("query: agg value must be a function table or string");
             }
         },
         .object => |obj| {
@@ -1925,11 +1944,15 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
             },
             .array => |arr| {
                 if (arr.items.len == 0) {
-                    return builder.invalid("query: agg is a non-empty table, string, or list of aggregates");
+                    return builder.invalid(
+                        "query: agg is a non-empty table, string, or list of aggregates",
+                    );
                 }
                 for (arr.items) |item| {
                     if (item != .string) {
-                        return builder.invalid("query: agg list entries must be strings like \"count(*)\"");
+                        return builder.invalid(
+                            "query: agg list entries must be strings like \"count(*)\"",
+                        );
                     }
                     const alias = try derive_agg_alias(arena, item.string);
                     const spec = try parse_agg_spec(builder, alias, item);
@@ -1938,14 +1961,18 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
             },
             .object => {
                 if (agg_val.object.count() == 0) {
-                    return builder.invalid("query: agg is a non-empty table of alias = {func = col}");
+                    return builder.invalid(
+                        "query: agg is a non-empty table of alias = {func = col}",
+                    );
                 }
                 for (try sorted_keys(builder, agg_val.object)) |alias| {
                     const spec = try parse_agg_spec(builder, alias, agg_val.object.get(alias).?);
                     try builder.aggs.append(arena, spec);
                 }
             },
-            else => return builder.invalid("query: agg is a non-empty table of alias = {func = col}"),
+            else => return builder.invalid(
+                "query: agg is a non-empty table of alias = {func = col}",
+            ),
         }
     }
     const has_agg = builder.aggs.items.len > 0;

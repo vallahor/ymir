@@ -725,7 +725,8 @@ test "file_query: nested key segment fallback and agg string/array shorthands" {
     {
         const req = try parse_json(
             arena,
-            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"where\":{\"key\":\"fff_darwin_arm64\"}}",
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\"," ++
+                "\"where\":{\"key\":\"fff_darwin_arm64\"}}",
         );
         const res = try file_query.execute_json(io, arena, tmp.dir, req, .{});
         try testing.expect(!res.failed);
@@ -767,7 +768,8 @@ test "file_query: nested key segment fallback and agg string/array shorthands" {
 
         const req_arr = try parse_json(
             arena,
-            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"group\":[\"type\"],\"agg\":[\"count(*)\"]}",
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\"," ++
+                "\"group\":[\"type\"],\"agg\":[\"count(*)\"]}",
         );
         const res_arr = try file_query.execute_json(io, arena, tmp.dir, req_arr, .{});
         try testing.expect(!res_arr.failed);

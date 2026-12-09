@@ -1383,7 +1383,7 @@ test "query dispatch: queries batch normalizes sub-query aliases before classify
     try testing.expect(std.mem.find(u8, mixed_res.text, "mixed SQL and repo") != null);
 }
 
-test "query dispatch: empirical shorthands (runs agg, ast pattern/kind, files ext dot, nested json key)" {
+test "query dispatch: empirical shorthands (agg, ast, ext dot, nested key)" {
     var fx: DispatchFixture = undefined;
     try fx.init();
     defer fx.deinit();
@@ -1408,6 +1408,42 @@ test "query dispatch: empirical shorthands (runs agg, ast pattern/kind, files ex
         j_str.object.get("rows").?.array.items.len,
         j_arr.object.get("rows").?.array.items.len,
     );
+
+    // Flat `{func = col}` shorthands (`{count = "*"}`, `{count = true}`, `{sum = "input"}`).
+    const r_flat_star = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":[\"state\"],\"agg\":{\"count\":\"*\"}}",
+    );
+    try testing.expect(!r_flat_star.failed);
+    const j_flat_star = try parse_json(arena, r_flat_star.details_json);
+    try testing.expectEqual(
+        j_str.object.get("rows").?.array.items.len,
+        j_flat_star.object.get("rows").?.array.items.len,
+    );
+
+    const r_flat_bool = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\",\"agg\":{\"count\":true}}",
+    );
+    try testing.expect(!r_flat_bool.failed);
+
+    const r_flat_sum = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\",\"agg\":{\"sum\":\"input\"}}",
+    );
+    try testing.expect(!r_flat_sum.failed);
+
+    // Negative cases: non-count flat agg with "*" and unknown alias string still fail.
+    const r_bad_avg = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\",\"agg\":{\"avg\":\"*\"}}",
+    );
+    try testing.expect(r_bad_avg.failed);
+    const r_bad_alias = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\",\"agg\":{\"n\":\"bogus\"}}",
+    );
+    try testing.expect(r_bad_alias.failed);
 
     // 2. AST queries via dispatch accept both pattern= and where={kind=...}.
     const ast_pat = try fx.coord.query(

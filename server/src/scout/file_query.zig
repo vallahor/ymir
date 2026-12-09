@@ -2255,25 +2255,41 @@ fn apply_group_agg(
                 while (it.next()) |entry| {
                     const k = entry.key_ptr.*;
                     const v = entry.value_ptr.*;
-                    // Form 1: { "count": "*" } or { "sum": "depth" } (op is key, field is string)
-                    if (std.meta.stringToEnum(AggOp, k)) |op| {
-                        const field = if (v == .string) v.string else "*";
-                        try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
-                    } else if (v == .string) {
-                        const parsed = parse_file_agg_str(v.string) orelse return error.InvalidAgg;
-                        try specs.append(arena, .{
-                            .out_name = k,
-                            .op = parsed.op,
-                            .field = parsed.field,
-                        });
-                    } else if (v == .object) {
+                    if (v == .object) {
                         // Form 2: { "total_depth": { "sum": "depth" } }
                         var vit = v.object.iterator();
                         const first = vit.next() orelse return error.InvalidAgg;
                         const op = std.meta.stringToEnum(AggOp, first.key_ptr.*) orelse
                             return error.InvalidAgg;
-                        const field = if (first.value_ptr.* == .string) first.value_ptr.string else "*";
+                        const field = if (first.value_ptr.* == .string)
+                            first.value_ptr.string
+                        else
+                            "*";
                         try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
+                    } else if (v == .string) {
+                        if (parse_file_agg_str(v.string)) |parsed| {
+                            try specs.append(arena, .{
+                                .out_name = k,
+                                .op = parsed.op,
+                                .field = parsed.field,
+                            });
+                        } else if (std.meta.stringToEnum(AggOp, k)) |op| {
+                            // Form 1: { "count": "*" } or { "sum": "depth" }
+                            const trimmed = std.mem.trim(u8, v.string, " \t");
+                            const is_star = trimmed.len == 0 or std.mem.eql(u8, trimmed, "*");
+                            if (op != .count and is_star) return error.InvalidAgg;
+                            try specs.append(arena, .{
+                                .out_name = k,
+                                .op = op,
+                                .field = if (trimmed.len == 0) "*" else trimmed,
+                            });
+                        } else {
+                            return error.InvalidAgg;
+                        }
+                    } else if (v == .bool and v.bool and
+                        std.meta.stringToEnum(AggOp, k) == .count)
+                    {
+                        try specs.append(arena, .{ .out_name = k, .op = .count, .field = "*" });
                     } else {
                         return error.InvalidAgg;
                     }
