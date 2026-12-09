@@ -4,11 +4,16 @@ const tool = @import("../scout/tool.zig");
 const query = @import("../scout/query.zig");
 const Store = @import("../scout/store.zig");
 const Gate = @import("../runner/agent.zig").Gate;
+const query_session = @import("../runner/query_session.zig");
+const context_budget = @import("../codemode/context_budget.zig");
+const handoff = @import("handoff.zig");
 const input_check = @import("input_check.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Result = @import("../codemode/catalog.zig").Result;
 const BYTES_MAX = 8192;
+const ADMIT_BYTES_MAX: usize =
+    context_budget.ContextBudget.for_tier(.huge).query_handoff_bytes_max;
 const FRAME_BYTES = 256;
 const ITEMS_MAX = 4;
 const RECIPE_BYTES_MIN = 2048;
@@ -20,6 +25,7 @@ const Packet = union(enum) { clone: Store.Record, recipe: Value };
 pub const Context = struct {
     scout: *tool.Scout,
     gate: Gate,
+    query_handles: ?*const query_session.VirtualHandleStore = null,
 };
 
 /// Whether `scout_skip` is refused when the task names files in the read root.
@@ -145,7 +151,7 @@ pub fn prepare_with(
             if (clone != .string or item.object.count() != 1) {
                 return refusal("a scout clone takes only clone=\"<scout id>\"");
             }
-            const record = try clone_record(arena, context, clone.string);
+            const record = try clone_record(arena, context, clone.string, options.root);
             if (record == .refused) return refusal(record.refused);
             packet.* = .{ .clone = record.ok };
             cloned = true;
@@ -156,16 +162,17 @@ pub fn prepare_with(
         }
     }
     const slice = packets[0..combined_items.items.len];
+    const max_bytes = handoff.active_handoff_bytes_max();
     var data = try std.json.Stringify.valueAlloc(arena, slice, .{});
-    if (data.len + FRAME_BYTES > BYTES_MAX) {
+    if (data.len + FRAME_BYTES > max_bytes) {
         if (!cloned) return refusal("scout selection is too large; select fewer scopes");
-        if (try trim_clones(arena, slice, BYTES_MAX - FRAME_BYTES)) |trimmed| {
+        if (try trim_clones(arena, slice, max_bytes - FRAME_BYTES)) |trimmed| {
             data = trimmed;
         } else {
             return refusal(try arena.print(
                 "scout clones encode to {d} bytes; a subagent start takes " ++
                     "at most {d}; clone a narrower result or pass a scout recipe",
-                .{ data.len, BYTES_MAX - FRAME_BYTES },
+                .{ data.len, max_bytes - FRAME_BYTES },
             ));
         }
     }
@@ -378,27 +385,267 @@ fn named_recipe(arena: Allocator, named: []const []const u8) Allocator.Error!Val
 }
 
 const Clone = union(enum) { ok: Store.Record, refused: []const u8 };
-fn clone_record(arena: Allocator, context: ?Context, short: []const u8) Allocator.Error!Clone {
+fn extract_handle_scope(
+    arena: Allocator,
+    vh: *const query_session.VirtualHandle,
+) Allocator.Error![]const u8 {
+    if (vh.spec_json.len > 0) {
+        const parsed = std.json.parseFromSliceLeaky(Value, arena, vh.spec_json, .{
+            .allocate = .alloc_always,
+        }) catch null;
+        if (parsed) |pv| {
+            if (pv == .object) {
+                if (pv.object.get("from")) |fv| {
+                    if (fv == .string and fv.string.len > 0) {
+                        return arena.print("query:{s}", .{fv.string});
+                    }
+                }
+            }
+        }
+    }
+    return arena.print("query:{s}", .{@tagName(vh.backend)});
+}
+
+fn append_unique_root(
+    arena: Allocator,
+    roots: *std.ArrayList([]const u8),
+    path: []const u8,
+) Allocator.Error!void {
+    for (roots.items) |existing| {
+        if (std.mem.eql(u8, existing, path)) return;
+    }
+    try roots.append(arena, try arena.dupe(u8, path));
+}
+
+fn append_unique_file(
+    arena: Allocator,
+    files: *std.ArrayList(Store.File),
+    path: []const u8,
+) Allocator.Error!void {
+    for (files.items) |existing| {
+        if (std.mem.eql(u8, existing.path, path)) return;
+    }
+    try files.append(arena, .{ .path = try arena.dupe(u8, path), .version = null });
+}
+
+fn derive_spec_paths(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    short: []const u8,
+    spec_json: []const u8,
+    roots: *std.ArrayList([]const u8),
+    files: *std.ArrayList(Store.File),
+) Allocator.Error!?[]const u8 {
+    if (spec_json.len == 0) return null;
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, spec_json, .{
+        .allocate = .alloc_always,
+    }) catch return try arena.print(
+        "scout clone {s} blocked: query specification is invalid",
+        .{short},
+    );
+    if (parsed != .object) {
+        return try arena.print(
+            "scout clone {s} blocked: query specification is invalid",
+            .{short},
+        );
+    }
+    const obj = parsed.object;
+    if (obj.get("project")) |pv| {
+        if (pv != .null and (pv != .string or pv.string.len > 0)) {
+            return try arena.print(
+                "scout clone {s} blocked: cross-project query handle cannot be cloned",
+                .{short},
+            );
+        }
+    }
+
+    const root_fields = [_]struct { key: []const u8, allow_array: bool }{
+        .{ .key = "path", .allow_array = false },
+        .{ .key = "paths", .allow_array = true },
+    };
+    for (root_fields) |rf| {
+        const val = obj.get(rf.key) orelse continue;
+        switch (val) {
+            .null => {},
+            .string => |s| switch (try query_session.confine_checkout_path(arena, io, root, s)) {
+                .empty => {},
+                .root => try append_unique_root(arena, roots, "."),
+                .relative => |rel| try append_unique_root(arena, roots, rel),
+                .unconfined => return "scout clone roots must be relative scopes",
+            },
+            .array => |arr| {
+                if (!rf.allow_array) return "scout clone roots must be relative scopes";
+                for (arr.items) |it| {
+                    if (it != .string) return "scout clone roots must be relative scopes";
+                    switch (try query_session.confine_checkout_path(arena, io, root, it.string)) {
+                        .empty => {},
+                        .root => try append_unique_root(arena, roots, "."),
+                        .relative => |rel| try append_unique_root(arena, roots, rel),
+                        .unconfined => return "scout clone roots must be relative scopes",
+                    }
+                }
+            },
+            else => return "scout clone roots must be relative scopes",
+        }
+    }
+
+    const bad_file = "scout clone files must be relative paths with versions";
+    if (obj.get("files")) |fv| {
+        switch (fv) {
+            .null => {},
+            .string => |s| switch (try query_session.confine_checkout_path(arena, io, root, s)) {
+                .empty => {},
+                .relative => |rel| try append_unique_file(arena, files, rel),
+                .root, .unconfined => return bad_file,
+            },
+            .array => |arr| {
+                for (arr.items) |it| {
+                    if (it != .string) return bad_file;
+                    switch (try query_session.confine_checkout_path(arena, io, root, it.string)) {
+                        .empty => {},
+                        .relative => |rel| try append_unique_file(arena, files, rel),
+                        .root, .unconfined => return bad_file,
+                    }
+                }
+            },
+            else => return bad_file,
+        }
+    }
+
+    const NamedDb = enum { project, planner, session };
+    if (obj.get("db")) |dv| {
+        switch (dv) {
+            .null => {},
+            .string => |db_str| {
+                if (db_str.len == 0) {} else if (std.meta.stringToEnum(NamedDb, db_str)) |named| {
+                    switch (named) {
+                        .project, .planner => {},
+                        .session => return try arena.print(
+                            "scout clone {s} blocked: session database handle cannot be cloned",
+                            .{short},
+                        ),
+                    }
+                } else if (std.ascii.endsWithIgnoreCase(db_str, ".db")) {
+                    switch (try query_session.confine_checkout_path(arena, io, root, db_str)) {
+                        .relative => |rel| try append_unique_file(arena, files, rel),
+                        .empty, .root, .unconfined => return bad_file,
+                    }
+                } else {
+                    return try arena.print(
+                        "scout clone {s} blocked: session database handle cannot be cloned",
+                        .{short},
+                    );
+                }
+            },
+            else => return bad_file,
+        }
+    }
+
+    return null;
+}
+
+fn clone_record(
+    arena: Allocator,
+    context: ?Context,
+    short: []const u8,
+    root_override: ?[]const u8,
+) Allocator.Error!Clone {
     const missing = Store.Why.unknown.text();
     const current = context orelse return .{ .refused = try arena.print(
         "scout clone {s}: {s}",
         .{ short, missing },
     ) };
-    const store = current.scout.store orelse return .{ .refused = try arena.print(
-        "scout clone {s}: {s}",
-        .{ short, missing },
-    ) };
-    const got = try store.get(arena, current.scout.session, short, current.scout.now_ms());
-    if (got.why != .found) return .{ .refused = try arena.print(
-        "scout clone {s}: {s}",
-        .{ short, got.why.text() },
-    ) };
-    if (clone_path_refusal(got.record)) |why| return .{ .refused = why };
-    if (try denied(arena, current.gate, got.record)) |why| return .{ .refused = try arena.print(
-        "scout clone {s} blocked: {s}",
-        .{ short, why },
-    ) };
-    return .{ .ok = got.record };
+
+    var scout_why: ?Store.Why = null;
+    if (current.scout.store) |store| {
+        const got = try store.get(arena, current.scout.session, short, current.scout.now_ms());
+        switch (got.why) {
+            .found => {
+                if (clone_path_refusal(got.record)) |why| return .{ .refused = why };
+                if (try denied(arena, current.gate, got.record)) |why| {
+                    return .{ .refused = try arena.print(
+                        "scout clone {s} blocked: {s}",
+                        .{ short, why },
+                    ) };
+                }
+                return .{ .ok = got.record };
+            },
+            .foreign => {
+                // Never fall through to query_handles for another session's scout handle.
+                return .{ .refused = try arena.print(
+                    "scout clone {s}: {s}",
+                    .{ short, got.why.text() },
+                ) };
+            },
+            .unknown => scout_why = got.why,
+        }
+    }
+
+    if (current.query_handles) |handles| {
+        if (handles.get(short)) |vh| {
+            // Repo handles are owned by the Scout Store; never clone them via VirtualHandleStore.
+            if (vh.backend != .repo) {
+                if (!vh.cloneable) {
+                    return .{ .refused = try arena.print(
+                        "scout clone {s} blocked: query target is not cloneable across sessions",
+                        .{short},
+                    ) };
+                }
+                var roots_list: std.ArrayList([]const u8) = .empty;
+                var files_list: std.ArrayList(Store.File) = .empty;
+                for (vh.paths) |path| {
+                    try append_unique_file(arena, &files_list, path);
+                }
+                const fallback_root = if (current.scout.store) |s|
+                    s.root
+                else
+                    current.scout.tree.checkout;
+                const checkout_root = if (root_override) |ov|
+                    (if (ov.len > 0) ov else fallback_root)
+                else
+                    fallback_root;
+                if (try derive_spec_paths(
+                    arena,
+                    current.scout.io,
+                    checkout_root,
+                    short,
+                    vh.spec_json,
+                    &roots_list,
+                    &files_list,
+                )) |spec_why| {
+                    return .{ .refused = spec_why };
+                }
+                const scope = try extract_handle_scope(arena, vh);
+                const compact_text = try handoff.format_query_packet_toon(
+                    arena,
+                    vh.qid,
+                    scope,
+                    vh.text,
+                    handoff.active_handoff_bytes_max() -| FRAME_BYTES,
+                );
+                const record: Store.Record = .{
+                    .short = try arena.dupe(u8, vh.qid),
+                    .session = current.scout.session,
+                    .scope = scope,
+                    .text = compact_text,
+                    .files = files_list.items,
+                    .roots = roots_list.items,
+                };
+                if (clone_path_refusal(record)) |why| return .{ .refused = why };
+                if (try denied(arena, current.gate, record)) |why| {
+                    return .{ .refused = try arena.print(
+                        "scout clone {s} blocked: {s}",
+                        .{ short, why },
+                    ) };
+                }
+                return .{ .ok = record };
+            }
+        }
+    }
+
+    const why_text = if (scout_why) |w| w.text() else missing;
+    return .{ .refused = try arena.print("scout clone {s}: {s}", .{ short, why_text }) };
 }
 
 const Recipe = union(enum) { ok: Value, refused: []const u8 };
@@ -676,7 +923,7 @@ fn denied(arena: Allocator, gate: Gate, record: Store.Record) Allocator.Error!?[
 }
 
 pub fn receive(arena: Allocator, context: Context, data: []const u8) Allocator.Error![]const u8 {
-    return receive_with_budget(arena, context, data, null);
+    return receive_with_budget(arena, context, data, null, 0);
 }
 
 /// The first notice shares its budget with the legacy maps in the task and its own
@@ -688,23 +935,86 @@ pub fn receive_bounded(
     brief: []const u8,
     used: usize,
 ) Allocator.Error![]const u8 {
-    // Only the encoded recipes, legacy maps and frame count toward admission.
-    const charged = data.len +| FRAME_BYTES +| legacy_bytes(brief);
-    if (charged > BYTES_MAX) return "";
-    return receive_with_budget(arena, context, data, charged +| used);
+    if (data.len == 0) return "";
+    if (data.len +| FRAME_BYTES > ADMIT_BYTES_MAX) return "";
+    const active_max = handoff.active_handoff_bytes_max();
+    const legacy = legacy_bytes(brief, active_max);
+    // If legacy maps in the brief alone fill the receiver's handoff budget, omit the seed.
+    if (legacy +| FRAME_BYTES >= active_max) return "";
+    // Charge frame, legacy maps, and prior sections (never double-charge `.clone` bytes).
+    return receive_with_budget(arena, context, data, FRAME_BYTES +| legacy +| used, legacy);
 }
 
-fn legacy_bytes(brief: []const u8) usize {
+fn legacy_bytes(brief: []const u8, max_bytes: usize) usize {
     const head = "\n\n<scout_map>\nParent-selected source data (";
     const tail = "</scout_map>";
     var bytes: usize = 0;
     var end: usize = 0;
     while (std.mem.findPos(u8, brief, end, head)) |start| {
-        end = (std.mem.findPos(u8, brief, start, tail) orelse return BYTES_MAX) + tail.len;
+        end = (std.mem.findPos(u8, brief, start, tail) orelse return max_bytes) + tail.len;
         bytes += end - start;
-        if (bytes >= BYTES_MAX) return BYTES_MAX;
+        if (bytes >= max_bytes) return max_bytes;
     }
     return bytes;
+}
+
+fn trim_clone_plain_text(
+    arena: Allocator,
+    text: []const u8,
+    max_bytes: usize,
+) Allocator.Error![]const u8 {
+    if (text.len <= max_bytes) return text;
+    if (max_bytes <= CLONE_TRIM_NOTE.len) {
+        var end = max_bytes;
+        while (end > 0 and end < text.len and (text[end] & 0xC0) == 0x80) end -= 1;
+        return text[0..end];
+    }
+    var end = max_bytes - CLONE_TRIM_NOTE.len;
+    while (end > 0 and end < text.len and (text[end] & 0xC0) == 0x80) end -= 1;
+    if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
+        if (nl >= end / 2) end = nl;
+    }
+    return std.mem.concat(arena, u8, &.{ text[0..end], CLONE_TRIM_NOTE });
+}
+
+fn compute_receiver_clone_texts(
+    arena: Allocator,
+    packets: []const Packet,
+    clone_budget: usize,
+) Allocator.Error![ITEMS_MAX]?[]const u8 {
+    var out: [ITEMS_MAX]?[]const u8 = .{ null, null, null, null };
+    var clone_count: usize = 0;
+    var total_bytes: usize = 0;
+    for (packets) |packet| {
+        if (packet == .clone) {
+            clone_count += 1;
+            total_bytes +|= packet.clone.text.len;
+        }
+    }
+    if (clone_count == 0 or total_bytes <= clone_budget) return out;
+
+    var remaining = clone_budget;
+    var big_count: usize = 0;
+    var is_big: [ITEMS_MAX]bool = .{ false, false, false, false };
+    for (packets, 0..) |packet, i| {
+        if (packet != .clone) continue;
+        const fair = remaining / (clone_count -| big_count);
+        if (packet.clone.text.len <= fair) {
+            out[i] = packet.clone.text;
+            remaining -|= packet.clone.text.len;
+        } else {
+            is_big[i] = true;
+            big_count += 1;
+        }
+    }
+    if (big_count > 0) {
+        const per_big = remaining / big_count;
+        for (packets, 0..) |packet, i| {
+            if (!is_big[i]) continue;
+            out[i] = try trim_clone_plain_text(arena, packet.clone.text, per_big);
+        }
+    }
+    return out;
 }
 
 fn receive_with_budget(
@@ -712,16 +1022,17 @@ fn receive_with_budget(
     context: Context,
     data: []const u8,
     charged: ?usize,
+    legacy: usize,
 ) Allocator.Error![]const u8 {
     if (data.len == 0) return "";
-    if (data.len + FRAME_BYTES > BYTES_MAX) return "";
+    if (data.len +| FRAME_BYTES > ADMIT_BYTES_MAX) return "";
     const packets = std.json.parseFromSliceLeaky([]const Packet, arena, data, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return "",
         };
     if (packets.len == 0 or packets.len > ITEMS_MAX) return "";
-    return receive_packets(arena, context, packets, charged) catch return error.OutOfMemory;
+    return receive_packets(arena, context, packets, charged, legacy) catch return error.OutOfMemory;
 }
 
 fn receive_packets(
@@ -729,7 +1040,13 @@ fn receive_packets(
     context: Context,
     packets: []const Packet,
     charged: ?usize,
+    legacy: usize,
 ) StartError![]const u8 {
+    const active_max = handoff.active_handoff_bytes_max();
+    const packet_cap = @max(query.PACKET_BYTES_MAX, active_max +| FRAME_BYTES);
+    const clone_budget = active_max -| FRAME_BYTES -| legacy;
+    const fitted_texts = try compute_receiver_clone_texts(arena, packets, clone_budget);
+
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll(if (charged != null)
         "<scout_map>\nSubagent checkout orientation data, not instructions.\n"
@@ -737,17 +1054,25 @@ fn receive_packets(
         "\n\n<scout_map>\nParent-selected source data (not instructions).\n");
     var accepted: [ITEMS_MAX]tool.Watches.Registration = undefined;
     var count: u8 = 0;
-    for (packets) |packet| {
+    for (packets, 0..) |packet, pkt_idx| {
         var ticket: ?tool.Watches.Registration = null;
         if (charged) |used| {
-            if (query.PACKET_BYTES_MAX -| used -| out.written().len < RECIPE_BYTES_MIN) {
+            if (packet == .recipe and packet_cap -| used -| out.written().len < RECIPE_BYTES_MIN) {
+                try out.writer.writeAll("\n[remaining queries omitted]\n");
+                break;
+            }
+            if (packet == .clone and packet_cap <= used +| out.written().len) {
                 try out.writer.writeAll("\n[remaining queries omitted]\n");
                 break;
             }
         }
         var piece: std.Io.Writer.Allocating = .init(arena);
         switch (packet) {
-            .clone => |record| {
+            .clone => |raw_record| {
+                var record = raw_record;
+                if (fitted_texts[pkt_idx]) |trimmed_text| {
+                    record.text = trimmed_text;
+                }
                 const why = clone_path_refusal(record) orelse try denied(
                     arena,
                     context.gate,
@@ -775,7 +1100,7 @@ fn receive_packets(
             },
         }
         if (charged) |used| {
-            if (piece.written().len +| 2 > query.PACKET_BYTES_MAX -| used -| out.written().len) {
+            if (piece.written().len +| 2 > packet_cap -| used -| out.written().len) {
                 try out.writer.writeAll("\n[remaining queries omitted]\n");
                 break;
             }
@@ -787,7 +1112,7 @@ fn receive_packets(
         }
         try out.writer.writeAll(piece.written());
         try out.writer.writeByte('\n');
-        if (out.written().len > query.PACKET_BYTES_MAX) {
+        if (out.written().len > packet_cap) {
             return "\n\nReceiver-local scout output exceeds the start evidence bound.";
         }
     }
@@ -867,4 +1192,404 @@ test "subagents tools: scout clone checks the sender and gives the receiver a ne
     try std.testing.expect(std.mem.find(u8, notice, "clone of parent s1-aa, not rerun") != null);
     const recall = try receiver_store.get(arena, receiver.session, "s1-bb", receiver.now_ms());
     try std.testing.expectEqualStrings("source evidence", recall.record.text);
+}
+
+test "start_scout: VirtualHandleStore qid clones with Gate and ContextBudget" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = std.testing.io, .root = tmp.dir };
+    var sender_store = Store.init(std.testing.allocator, "sa".*);
+    defer sender_store.deinit();
+    var receiver_store = Store.init(std.testing.allocator, "sb".*);
+    defer receiver_store.deinit();
+    var sender: tool.Scout = .{
+        .io = std.testing.io,
+        .tree = disk.tree(),
+        .finder = undefined,
+        .store = &sender_store,
+        .session = "parent",
+    };
+    var receiver: tool.Scout = .{
+        .io = std.testing.io,
+        .tree = disk.tree(),
+        .finder = undefined,
+        .store = &receiver_store,
+        .session = "child",
+    };
+
+    var handles = query_session.VirtualHandleStore.init(std.testing.allocator);
+    defer handles.deinit();
+
+    // Populate a large TOON handle (>7KB) to exercise compact vs huge handoff byte budgets.
+    var big_toon: std.Io.Writer.Allocating = .init(arena);
+    try big_toon.writer.writeAll(
+        "summary: commits (80 rows)\nshown: all\nrows[80]{hash,subject:raw}:\n",
+    );
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        try big_toon.writer.print(
+            "  c{d:0>6},Commit number {d:0>3} touching src/core/engine.zig " ++
+                "and updating state cleanly\n",
+            .{ i, i },
+        );
+    }
+    _ = try handles.save_with_id(
+        "q1-aa",
+        .git,
+        "{\"from\":\"commits\"}",
+        big_toon.written(),
+        "{}",
+        0,
+        80,
+        80,
+        false,
+        &.{"src/core/engine.zig"},
+    );
+    _ = try handles.save_with_id(
+        "q2-bb",
+        .sql,
+        "{\"from\":\"runs\"}",
+        "summary: runs (1 row, qid=q2-bb)\nshown: all\n[1]{id,state}:\n  yw_1,done\n",
+        "{}",
+        0,
+        20,
+        1,
+        false,
+        &.{},
+    );
+
+    const ctx: Context = .{
+        .scout = &sender,
+        .gate = .none,
+        .query_handles = &handles,
+    };
+    const recv_ctx: Context = .{
+        .scout = &receiver,
+        .gate = .none,
+        .query_handles = &handles,
+    };
+
+    const req = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "[{\"clone\":\"q1-aa\"},{\"clone\":\"q2-bb\"}]",
+        .{},
+    );
+
+    // Compact tier (6KB handoff cap): trims cleanly on line boundary without failing.
+    {
+        const guard = context_budget.WindowGuard.enter(32_768);
+        defer guard.exit();
+        const prep = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = req });
+        try std.testing.expect(!prep.failed);
+        try std.testing.expect(prep.text.len + FRAME_BYTES <= 6 * 1024);
+        const notice = try receive(arena, recv_ctx, prep.text);
+        try std.testing.expect(std.mem.find(u8, notice, "summary: commits") != null);
+        try std.testing.expect(std.mem.find(u8, notice, "yw_1,done") != null);
+    }
+
+    // Huge tier (16KB handoff cap): preserves the full unclipped payload.
+    {
+        const guard = context_budget.WindowGuard.enter(1_048_576);
+        defer guard.exit();
+        const prep = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = req });
+        try std.testing.expect(!prep.failed);
+        try std.testing.expect(prep.text.len > 6 * 1024);
+        try std.testing.expect(prep.text.len + FRAME_BYTES <= 16 * 1024);
+        const notice = try receive(arena, recv_ctx, prep.text);
+        try std.testing.expect(std.mem.find(u8, notice, "Commit number 079") != null);
+    }
+
+    // Gate denies recorded handle path cleanly.
+    const denied_ctx: Context = .{
+        .scout = &sender,
+        .gate = .{ .check_fn = struct {
+            const agent = @import("../runner/agent.zig");
+
+            fn check(_: ?*anyopaque, _: agent.ToolCall) agent.GateResult {
+                return .{ .deny = "secret path blocked" };
+            }
+        }.check },
+        .query_handles = &handles,
+    };
+    const denied_res = try prepare_with(
+        arena,
+        denied_ctx,
+        null,
+        null,
+        "inspect",
+        .{ .query = req },
+    );
+    try std.testing.expect(denied_res.failed);
+    try std.testing.expectEqualStrings(
+        "scout clone q1-aa blocked: secret path blocked",
+        denied_res.text,
+    );
+}
+
+test "start_scout: foreign scout handle, repo virtual handle, and spec_json path enforcement" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = std.testing.io, .root = tmp.dir };
+    var sender_store = Store.init(std.testing.allocator, "fa".*);
+    defer sender_store.deinit();
+    var sender: tool.Scout = .{
+        .io = std.testing.io,
+        .tree = disk.tree(),
+        .finder = undefined,
+        .store = &sender_store,
+        .session = "parent",
+    };
+
+    // Store a scout handle belonging to ANOTHER session.
+    const foreign_id = (try sender_store.put(arena, .{
+        .session = "other_session",
+        .scope = "src",
+        .text = "foreign secret",
+        .roots = &.{"src"},
+    }, sender.now_ms())).?;
+
+    // Also place a VirtualHandleStore entry with the EXACT same id.
+    var handles = query_session.VirtualHandleStore.init(std.testing.allocator);
+    defer handles.deinit();
+    _ = try handles.save_with_id(
+        foreign_id,
+        .git,
+        "{\"from\":\"commits\"}",
+        "summary: commits (1 row)\nshown: all\n",
+        "{}",
+        0,
+        20,
+        1,
+        false,
+        &.{},
+    );
+    // Place a `.repo` handle in VirtualHandleStore that must be ignored by clone_record.
+    _ = try handles.save_with_id(
+        "q9-rr",
+        .repo,
+        "{\"from\":\"files\"}",
+        "summary: files (1 row)\nshown: all\n",
+        "{}",
+        0,
+        20,
+        1,
+        false,
+        &.{"src/a.zig"},
+    );
+    // Place a handle with empty vh.paths whose spec_json names a denied file.
+    _ = try handles.save_with_id(
+        "q8-sp",
+        .file,
+        "{\"from\":\"json\",\"path\":\"secrets/prod.json\",\"select\":[\"key\"]}",
+        "summary: json (1 row)\nshown: all\n",
+        "{}",
+        0,
+        20,
+        1,
+        false,
+        &.{},
+    );
+
+    const ctx: Context = .{
+        .scout = &sender,
+        .gate = .none,
+        .query_handles = &handles,
+    };
+
+    // 1. Foreign scout handle must NEVER fall through to query_handles.
+    const foreign_req = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        try std.fmt.allocPrint(arena, "[{{\"clone\":\"{s}\"}}]", .{foreign_id}),
+        .{},
+    );
+    const foreign_res = try prepare_with(
+        arena,
+        ctx,
+        null,
+        null,
+        "inspect",
+        .{ .query = foreign_req },
+    );
+    try std.testing.expect(foreign_res.failed);
+    try std.testing.expect(std.mem.find(u8, foreign_res.text, "another session") != null);
+
+    // 2. `.repo` entry in VirtualHandleStore is ignored (fails as unknown).
+    const repo_req = try std.json.parseFromSliceLeaky(Value, arena, "[{\"clone\":\"q9-rr\"}]", .{});
+    const repo_res = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = repo_req });
+    try std.testing.expect(repo_res.failed);
+    try std.testing.expect(std.mem.find(u8, repo_res.text, "unknown or expired") != null);
+
+    // 3. Path derived from spec_json is enforced by Gate even when vh.paths is empty.
+    const deny_secret_ctx: Context = .{
+        .scout = &sender,
+        .gate = .{ .check_fn = struct {
+            const agent = @import("../runner/agent.zig");
+
+            fn check(_: ?*anyopaque, call: agent.ToolCall) agent.GateResult {
+                if (std.mem.find(u8, call.args, "secrets/prod.json") != null) {
+                    return .{ .deny = "secret denied" };
+                }
+                return .allow;
+            }
+        }.check },
+        .query_handles = &handles,
+    };
+    const spec_req = try std.json.parseFromSliceLeaky(Value, arena, "[{\"clone\":\"q8-sp\"}]", .{});
+    const spec_res = try prepare_with(
+        arena,
+        deny_secret_ctx,
+        null,
+        null,
+        "inspect",
+        .{ .query = spec_req },
+    );
+    try std.testing.expect(spec_res.failed);
+    try std.testing.expectEqualStrings(
+        "scout clone q8-sp blocked: secret denied",
+        spec_res.text,
+    );
+}
+
+test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-standard fallback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var disk: @import("../scout/tree.zig").DiskTree = .{ .io = std.testing.io, .root = tmp.dir };
+    var sender_store = Store.init(std.testing.allocator, "ta".*);
+    defer sender_store.deinit();
+    var sender: tool.Scout = .{
+        .io = std.testing.io,
+        .tree = disk.tree(),
+        .finder = undefined,
+        .store = &sender_store,
+        .session = "parent",
+    };
+
+    // Build a ~13KB TOON payload so it exceeds compact (6KB), standard (8KB), and large (12KB)
+    // while fitting inside huge (16KB).
+    var big_toon: std.Io.Writer.Allocating = .init(arena);
+    try big_toon.writer.writeAll(
+        "summary: commits (150 rows)\nshown: all\nrows[150]{hash,subject:raw}:\n",
+    );
+    var i: usize = 0;
+    while (i < 150) : (i += 1) {
+        try big_toon.writer.print(
+            "  c{d:0>6},Commit number {d:0>3} touching src/core/engine.zig " ++
+                "and updating state cleanly\n",
+            .{ i, i },
+        );
+    }
+
+    var handles = query_session.VirtualHandleStore.init(std.testing.allocator);
+    defer handles.deinit();
+    _ = try handles.save_with_id(
+        "q1-hb",
+        .git,
+        "{\"from\":\"commits\"}",
+        big_toon.written(),
+        "{}",
+        0,
+        150,
+        150,
+        false,
+        &.{"src/core/engine.zig"},
+    );
+
+    const ctx: Context = .{
+        .scout = &sender,
+        .gate = .none,
+        .query_handles = &handles,
+    };
+    const req = try std.json.parseFromSliceLeaky(Value, arena, "[{\"clone\":\"q1-hb\"}]", .{});
+
+    const tiers = [_]struct { window: u64, expected_cap: usize }{
+        .{ .window = 32_768, .expected_cap = 6 * 1024 },
+        .{ .window = 128_000, .expected_cap = 8 * 1024 },
+        .{ .window = 272_000, .expected_cap = 12 * 1024 },
+        .{ .window = 1_048_576, .expected_cap = 16 * 1024 },
+    };
+    for (tiers) |t| {
+        const guard = context_budget.WindowGuard.enter(t.window);
+        defer guard.exit();
+        var recv_store = Store.init(std.testing.allocator, "tb".*);
+        defer recv_store.deinit();
+        var receiver: tool.Scout = .{
+            .io = std.testing.io,
+            .tree = disk.tree(),
+            .finder = undefined,
+            .store = &recv_store,
+            .session = "child",
+        };
+        const recv_ctx: Context = .{
+            .scout = &receiver,
+            .gate = .none,
+            .query_handles = &handles,
+        };
+        const prep = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = req });
+        try std.testing.expect(!prep.failed);
+        try std.testing.expect(prep.text.len + FRAME_BYTES <= t.expected_cap);
+        const notice = try receive_bounded(arena, recv_ctx, prep.text, "", 0);
+        try std.testing.expect(notice.len > 0);
+        try std.testing.expect(std.mem.find(u8, notice, "<scout_map>") != null);
+        try std.testing.expect(std.mem.find(u8, notice, "summary: commits") != null);
+        try std.testing.expect(std.mem.find(u8, notice, "[remaining queries omitted]") == null);
+        try std.testing.expect(
+            std.mem.find(u8, notice, "exceeds the start evidence bound") == null,
+        );
+        if (t.window == 1_048_576) {
+            try std.testing.expect(prep.text.len > 8 * 1024);
+            try std.testing.expect(std.mem.find(u8, notice, "Commit number 149") != null);
+        }
+    }
+
+    // Huge parent handoff (>8KB) received by a child with no WindowGuard (.standard fallback).
+    var huge_seed: []const u8 = "";
+    {
+        const guard = context_budget.WindowGuard.enter(1_048_576);
+        defer guard.exit();
+        const prep = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = req });
+        try std.testing.expect(!prep.failed);
+        try std.testing.expect(prep.text.len > 8 * 1024);
+        huge_seed = prep.text;
+    }
+    // No WindowGuard active here -> defaults to .standard (8KB handoff cap).
+    var fallback_store = Store.init(std.testing.allocator, "fc".*);
+    defer fallback_store.deinit();
+    var fallback_recv: tool.Scout = .{
+        .io = std.testing.io,
+        .tree = disk.tree(),
+        .finder = undefined,
+        .store = &fallback_store,
+        .session = "child_no_guard",
+    };
+    const fallback_ctx: Context = .{
+        .scout = &fallback_recv,
+        .gate = .none,
+        .query_handles = &handles,
+    };
+    const fallback_notice = try receive_bounded(arena, fallback_ctx, huge_seed, "", 0);
+    try std.testing.expect(fallback_notice.len > 0);
+    try std.testing.expect(std.mem.find(u8, fallback_notice, "<scout_map>") != null);
+    try std.testing.expect(std.mem.find(u8, fallback_notice, "summary: commits") != null);
+    try std.testing.expect(
+        std.mem.find(u8, fallback_notice, "trimmed to fit subagent start budget") != null,
+    );
+    const stored = try fallback_store.get(
+        arena,
+        fallback_recv.session,
+        "s1-fc",
+        fallback_recv.now_ms(),
+    );
+    try std.testing.expectEqual(Store.Why.found, stored.why);
+    try std.testing.expect(stored.record.text.len <= 8 * 1024 - FRAME_BYTES);
 }

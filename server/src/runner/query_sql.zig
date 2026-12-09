@@ -13,6 +13,8 @@ const db_read = @import("db_read.zig");
 const query_session = @import("query_session.zig");
 const peer = @import("../policy/peer.zig");
 const model_text = @import("../harness/model_text.zig");
+const context_budget = @import("../codemode/context_budget.zig");
+const file_query = @import("../scout/file_query.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 
 const Allocator = std.mem.Allocator;
@@ -135,7 +137,7 @@ fn parse_order_spec(raw: []const u8) OrderSpec {
     return .{ .field = trimmed, .desc = false };
 }
 
-const YmirEntity = enum {
+pub const YmirEntity = enum {
     runs,
     events,
     mail,
@@ -163,7 +165,19 @@ const YmirEntity = enum {
     commitments,
     commitment_parts,
     strategies,
+
+    pub const ALL_NAMES: []const []const u8 = blk: {
+        const fields = @typeInfo(YmirEntity).@"enum".field_names;
+        var arr: [fields.len][]const u8 = undefined;
+        for (fields, 0..) |f, i| arr[i] = f;
+        const final = arr;
+        break :blk &final;
+    };
 };
+
+pub fn is_ymir_entity(name: []const u8) bool {
+    return std.meta.stringToEnum(YmirEntity, name) != null;
+}
 
 const SafeFieldAlias = enum {
     from,
@@ -228,12 +242,170 @@ fn resolve_generic_alias(
     return table.find_column(target);
 }
 
+pub const TopAlias = enum {
+    table,
+    filter,
+    fields,
+    cols,
+    columns,
+    sort,
+    order_by,
+    max,
+    take,
+    skip,
+
+    pub fn canonical(alias: TopAlias) []const u8 {
+        return switch (alias) {
+            .table => "from",
+            .filter => "where",
+            .fields, .cols, .columns => "select",
+            .sort, .order_by => "order",
+            .max, .take => "limit",
+            .skip => "offset",
+        };
+    }
+};
+
+pub const TopAliasResult = union(enum) {
+    ok: std.json.ObjectMap,
+    err: []const u8,
+};
+
+/// Normalizes forgiving top-level aliases when the canonical key is absent.
+/// Fails closed if both an alias and its canonical key (or two aliases for the same canonical key)
+/// are supplied, and leaves genuinely unknown keys untouched for strict validation.
+pub fn normalize_top_aliases(
+    arena: Allocator,
+    raw: std.json.ObjectMap,
+) Allocator.Error!TopAliasResult {
+    var has_alias = false;
+    var check_it = raw.iterator();
+    while (check_it.next()) |entry| {
+        if (std.meta.stringToEnum(TopAlias, entry.key_ptr.*) != null) {
+            has_alias = true;
+            break;
+        }
+    }
+    if (!has_alias) return .{ .ok = raw };
+
+    var out: std.json.ObjectMap = .empty;
+    for (try sorted_object_keys(arena, raw)) |key| {
+        const val = raw.get(key).?;
+        if (std.meta.stringToEnum(TopAlias, key)) |alias| {
+            const target = alias.canonical();
+            if (raw.contains(target) or out.contains(target)) {
+                const what = try arena.print(
+                    "query: conflicting alias '{s}' (already specified '{s}')",
+                    .{ key, target },
+                );
+                const next = switch (alias) {
+                    .table => "query{from=\"runs\", limit=20}",
+                    .filter => "query{from=\"runs\", where={state=\"done\"}}",
+                    .fields, .cols, .columns => "query{from=\"runs\", select={\"id\", \"state\"}}",
+                    .sort, .order_by => "query{from=\"runs\", order=\"-created\"}",
+                    .max, .take => "query{from=\"runs\", limit=20}",
+                    .skip => "query{from=\"runs\", offset=0, limit=20}",
+                };
+                return .{ .err = try format_error_prompt(arena, what, next) };
+            }
+            try out.put(arena, target, val);
+        } else {
+            try out.put(arena, key, val);
+        }
+    }
+    return .{ .ok = out };
+}
+
+fn active_budget() context_budget.ContextBudget {
+    return context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
+}
+
 fn format_error_prompt(
     arena: Allocator,
     what: []const u8,
     next_step: []const u8,
 ) Allocator.Error![]const u8 {
     return arena.print("Error: {s}\nNext step: {s}", .{ what, next_step });
+}
+
+fn arg_key_example(key: ArgKey) []const u8 {
+    return switch (key) {
+        .db => "\"project\"",
+        .from => "\"runs\"",
+        .where => "{state=\"done\"}",
+        .select => "{\"id\"}",
+        .group => "{\"state\"}",
+        .agg => "{n={count=\"*\"}}",
+        .having => "{n={gt=0}}",
+        .order => "\"-created\"",
+        .limit => "20",
+        .offset => "0",
+        .format => "\"table\"",
+        .slice => "\"head\"",
+        .full => "false",
+        .with => "{}",
+        .@"continue" => "r.qid",
+        .queries => "{a={from=\"runs\", limit=10}}",
+        .of => "\"runs\"",
+        .count => "true",
+        .by => "\"state\"",
+        .project => "\"project\"",
+        .partial => "true",
+    };
+}
+
+fn lua_table_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+    const is_ident = blk: {
+        if (key.len == 0) break :blk false;
+        if (!(std.ascii.isAlphabetic(key[0]) or key[0] == '_')) break :blk false;
+        for (key[1..]) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_')) break :blk false;
+        }
+        break :blk true;
+    };
+    if (is_ident) return key;
+    return arena.print("[{s}]", .{try file_query.quote_lua_string(arena, key)});
+}
+
+fn ensure_error_prompt(
+    arena: Allocator,
+    from_name: []const u8,
+    db_name: []const u8,
+    err_text: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.startsWith(u8, err_text, "Error: ") and
+        std.mem.find(u8, err_text, "Next step:") != null)
+    {
+        return err_text;
+    }
+    const next = if (db_name.len > 0 and from_name.len > 0)
+        try arena.print("query{{db={s}, from={s}, limit=20}}", .{
+            try file_query.quote_lua_string(arena, db_name),
+            try file_query.quote_lua_string(arena, from_name),
+        })
+    else if (db_name.len > 0) blk: {
+        const default_tbl = if (std.meta.stringToEnum(NamedDb, db_name)) |named|
+            switch (named) {
+                .planner => "plan",
+                .project => "run",
+                .session => "sqlite_master",
+            }
+        else
+            "sqlite_master";
+        break :blk try arena.print("query{{db={s}, from=\"{s}\", limit=20}}", .{
+            try file_query.quote_lua_string(arena, db_name),
+            default_tbl,
+        });
+    } else if (from_name.len > 0)
+        try arena.print("query{{from={s}, limit=20}}", .{
+            try file_query.quote_lua_string(arena, from_name),
+        })
+    else
+        "query{from=\"runs\", limit=20}";
+    if (std.mem.startsWith(u8, err_text, "Error: ")) {
+        return arena.print("{s}\nNext step: {s}", .{ err_text, next });
+    }
+    return format_error_prompt(arena, err_text, next);
 }
 
 const BATCH_MAX: usize = 16;
@@ -257,7 +429,8 @@ pub fn run_sql_query(
         .allocate = .alloc_always,
     }) catch return .{
         .failed = true,
-        .text = "query: invalid JSON arguments",
+        .text = "Error: query: invalid JSON arguments.\n" ++
+            "Next step: pass a valid Lua table to query{from=\"runs\", limit=20}.",
     };
     return run_sql_query_value(place, io, arena, parsed, opts);
 }
@@ -271,7 +444,8 @@ pub fn run_sql_query_value(
 ) Allocator.Error!Result {
     if (root != .object) return .{
         .failed = true,
-        .text = "query: arguments must be a JSON object",
+        .text = "Error: query: arguments must be a JSON object.\n" ++
+            "Next step: call query{from=\"runs\", limit=20}.",
     };
     const obj = root.object;
     if (obj.get("queries")) |qval| {
@@ -290,11 +464,13 @@ fn run_batch(
 ) Allocator.Error!Result {
     if (qval != .object or qval.object.count() == 0) return .{
         .failed = true,
-        .text = "query: queries must be a non-empty object of named query specs",
+        .text = "Error: query: queries must be a non-empty object of named query specs.\n" ++
+            "Next step: query{queries={a={from=\"runs\", limit=10}}}",
     };
     if (qval.object.count() > BATCH_MAX) return .{
         .failed = true,
-        .text = "query: queries supports at most 16 named sub-queries per call",
+        .text = "Error: query: queries supports at most 16 named sub-queries per call.\n" ++
+            "Next step: query{queries={a={from=\"runs\", limit=10}}}",
     };
     const keys = try sorted_object_keys(arena, qval.object);
     var out_text: Writer.Allocating = .init(arena);
@@ -364,19 +540,34 @@ fn run_single(
     place: Query.Place,
     io: std.Io,
     arena: Allocator,
-    raw_obj: std.json.ObjectMap,
+    input_obj: std.json.ObjectMap,
     opts: Options,
     in_batch: bool,
 ) Allocator.Error!Result {
+    const raw_obj = switch (try normalize_top_aliases(arena, input_obj)) {
+        .ok => |obj| obj,
+        .err => |msg| return .{ .failed = true, .text = msg },
+    };
+
     if (in_batch and raw_obj.get("queries") != null) return .{
         .failed = true,
-        .text = "query: nested queries inside queries are not allowed",
+        .text = "Error: query: nested queries inside queries are not allowed.\n" ++
+            "Next step: query{queries={a={from=\"runs\", limit=10}}}",
     };
 
     const partial_flag = if (raw_obj.get("partial")) |pv| switch (pv) {
         .bool => pv.bool,
-        else => return .{ .failed = true, .text = "query: partial is true or false" },
+        else => return .{
+            .failed = true,
+            .text = "Error: query: partial is true or false.\n" ++
+                "Next step: query{from=\"runs\", partial=true}",
+        },
     } else false;
+
+    const hint_from = if (raw_obj.get("from")) |fv|
+        (if (fv == .string and fv.string.len > 0) fv.string else "runs")
+    else
+        "runs";
 
     // Validate top-level keys against ArgKey; collect unknown keys when partial=true.
     var initial_issues: std.ArrayList(Query.Issue) = .empty;
@@ -393,7 +584,17 @@ fn run_single(
                 try arena.print("query: unknown field '{s}'; did you mean '{s}'?", .{ key, dym })
             else
                 try arena.print("query: unknown field '{s}'", .{key});
-            if (!partial_flag) return .{ .failed = true, .text = msg };
+            if (!partial_flag) {
+                const q_from = try file_query.quote_lua_string(arena, hint_from);
+                const next = if (dym.len > 0) blk: {
+                    const ex = if (std.meta.stringToEnum(ArgKey, dym)) |ak|
+                        arg_key_example(ak)
+                    else
+                        "20";
+                    break :blk try arena.print("query{{from={s}, {s}={s}}}", .{ q_from, dym, ex });
+                } else try arena.print("query{{from={s}, limit=20}}", .{q_from});
+                return .{ .failed = true, .text = try format_error_prompt(arena, msg, next) };
+            }
             try initial_issues.append(arena, .{
                 .kind = .unknown_field,
                 .field = key,
@@ -406,29 +607,41 @@ fn run_single(
     // Resolve `continue="<qid>"` or `from="<qid>"` against session QID store.
     var effective_obj = raw_obj;
     var continuing_qid: []const u8 = "";
+    var parent_non_cloneable = false;
 
     if (raw_obj.get("continue")) |cv| {
         if (cv != .string or cv.string.len == 0) return .{
             .failed = true,
-            .text = "query: continue takes a qid string (e.g. \"q1-ab\")",
+            .text = "Error: query: continue takes a qid string (e.g. \"q1-ab\").\n" ++
+                "Next step: query{continue=r.qid}",
         };
         const session = opts.session orelse return .{
             .failed = true,
-            .text = "query: continue requires an active query session",
+            .text = "Error: query: continue requires an active query session.\n" ++
+                "Next step: query{from=\"runs\", limit=20}",
         };
         const entry = session.qids.get(cv.string) orelse return .{
             .failed = true,
-            .text = try arena.print("query: unknown qid '{s}'", .{cv.string}),
+            .text = try format_error_prompt(
+                arena,
+                try arena.print("query: unknown qid '{s}'", .{cv.string}),
+                "query{from=\"runs\", limit=20}",
+            ),
         };
+        if (session.virtual_handles.get(cv.string)) |vh| {
+            if (!vh.cloneable) parent_non_cloneable = true;
+        }
         const base_val = std.json.parseFromSliceLeaky(Value, arena, entry.spec_json, .{
             .allocate = .alloc_always,
         }) catch return .{
             .failed = true,
-            .text = "query: stored qid spec is invalid",
+            .text = "Error: query: stored qid spec is invalid.\n" ++
+                "Next step: query{from=\"runs\", limit=20}",
         };
         if (base_val != .object) return .{
             .failed = true,
-            .text = "query: stored qid spec is not an object",
+            .text = "Error: query: stored qid spec is not an object.\n" ++
+                "Next step: query{from=\"runs\", limit=20}",
         };
         var merged = try clone_object(arena, base_val.object);
         const step = if (entry.returned_count > 0) entry.returned_count else entry.last_limit;
@@ -445,11 +658,15 @@ fn run_single(
         if (fv == .string and query_session.looks_like_qid(fv.string)) {
             if (opts.session) |session| {
                 if (session.qids.get(fv.string)) |entry| {
+                    if (session.virtual_handles.get(fv.string)) |vh| {
+                        if (!vh.cloneable) parent_non_cloneable = true;
+                    }
                     const base_val = std.json.parseFromSliceLeaky(Value, arena, entry.spec_json, .{
                         .allocate = .alloc_always,
                     }) catch return .{
                         .failed = true,
-                        .text = "query: stored qid spec is invalid",
+                        .text = "Error: query: stored qid spec is invalid.\n" ++
+                            "Next step: query{from=\"runs\", limit=20}",
                     };
                     if (base_val == .object) {
                         effective_obj = try merge_refinement(arena, base_val.object, raw_obj);
@@ -457,23 +674,35 @@ fn run_single(
                 } else {
                     return .{
                         .failed = true,
-                        .text = try arena.print("query: unknown qid '{s}'", .{fv.string}),
+                        .text = try format_error_prompt(
+                            arena,
+                            try arena.print("query: unknown qid '{s}'", .{fv.string}),
+                            "query{from=\"runs\", limit=20}",
+                        ),
                     };
                 }
             } else {
                 return .{
                     .failed = true,
-                    .text = try arena.print(
-                        "query: unknown qid '{s}' (no active query session)",
-                        .{fv.string},
+                    .text = try format_error_prompt(
+                        arena,
+                        try arena.print(
+                            "query: unknown qid '{s}' (no active query session)",
+                            .{fv.string},
+                        ),
+                        "query{from=\"runs\", limit=20}",
                     ),
                 };
             }
         }
     }
 
+    const budget = active_budget();
+    const default_rows: u32 = @min(budget.query_default_rows, db_read.ROWS_MAX);
+
     // Reserve / save QID in session before rendering so details_json includes `qid`.
     var assigned_qid: []const u8 = "";
+    var saved_spec_json: []const u8 = "{}";
     const effective_offset: u32 = if (effective_obj.get("offset")) |ov|
         (if (ov == .integer and ov.integer >= 0 and ov.integer <= Query.OFFSET_MAX)
             @intCast(ov.integer)
@@ -485,17 +714,22 @@ fn run_single(
         (if (lv == .integer and lv.integer >= 1 and lv.integer <= db_read.ROWS_MAX)
             @intCast(lv.integer)
         else
-            20)
+            default_rows)
     else
-        20;
+        default_rows;
 
     if (opts.session) |session| {
         if (continuing_qid.len > 0) {
             assigned_qid = continuing_qid;
+            if (session.qids.get(continuing_qid)) |ce| {
+                saved_spec_json = try arena.dupe(u8, ce.spec_json);
+            } else {
+                saved_spec_json = try serialize_object(arena, effective_obj);
+            }
         } else {
-            const spec_json = try serialize_object(arena, effective_obj);
+            saved_spec_json = try serialize_object(arena, effective_obj);
             assigned_qid = try session.qids.save(
-                spec_json,
+                saved_spec_json,
                 effective_offset,
                 effective_limit,
                 0,
@@ -507,6 +741,7 @@ fn run_single(
     // Route: omitted/null `db` -> Ymir entities; string `db` -> generic SQLite engine.
     const db_val = effective_obj.get("db");
     const is_ymir = (db_val == null or db_val.? == .null);
+    const db_name = if (db_val) |dv| (if (dv == .string) dv.string else "") else "";
     const from_name = if (effective_obj.get("from")) |fv|
         (if (fv == .string) fv.string else "")
     else
@@ -520,6 +755,11 @@ fn run_single(
     }
 
     var result = if (is_ymir) blk: {
+        // Apply ContextBudget default row limit when caller omitted `limit` on Ymir query.
+        if (effective_obj.get("limit") == null and effective_obj.get("count") == null) {
+            const ymir_default: u32 = @min(default_rows, 200);
+            try effective_obj.put(arena, "limit", .{ .integer = @intCast(ymir_default) });
+        }
         const args = object_to_query_args(effective_obj);
         var res = try Query.run_with_options(place, arena, args, .{
             .qid = assigned_qid,
@@ -578,15 +818,33 @@ fn run_single(
         if (fv != .string) break :blk .table;
         break :blk std.meta.stringToEnum(Query.Format, fv.string) orelse .table;
     };
-    if (!result.failed and out_fmt == .table and result.details_json.len > 0) {
-        const cross_head = extract_cross_head(result.text);
-        if (try render_sql_toon(arena, from_name, result.details_json, cross_head)) |toon_text| {
+    if (result.failed) {
+        result.text = try ensure_error_prompt(arena, from_name, db_name, result.text);
+        return result;
+    }
+
+    const cross_head = extract_cross_head(result.text);
+    const project_hint: []const u8 = if (effective_obj.get("project")) |pv|
+        (if (pv == .string) pv.string else "")
+    else
+        "";
+
+    if (out_fmt == .table and result.details_json.len > 0) {
+        if (try render_sql_toon(
+            arena,
+            from_name,
+            result.details_json,
+            cross_head,
+            budget.query_inline_bytes,
+            budget.query_body_bytes_max,
+        )) |toon_text| {
             result.text = toon_text;
         }
     }
 
-    // Update QID pagination metadata on success.
-    if (!result.failed and assigned_qid.len > 0) {
+    // Update QID pagination metadata and record handle in `virtual_handles` for deterministic
+    // cross-source pipelines and `query={{clone=r.qid}}` subagent handoffs.
+    if (assigned_qid.len > 0) {
         if (opts.session) |session| {
             const page = extract_page_info(arena, result.details_json);
             session.qids.update_page(
@@ -596,6 +854,30 @@ fn run_single(
                 page.count,
                 page.more,
             );
+            const handle_meta = try extract_sql_handle_paths(
+                arena,
+                io,
+                place.caller.cwd,
+                db_name,
+                project_hint,
+                cross_head,
+                result.details_json,
+            );
+            _ = try session.virtual_handles.save_with_id(
+                assigned_qid,
+                .sql,
+                saved_spec_json,
+                result.text,
+                result.details_json,
+                effective_offset,
+                effective_limit,
+                page.count,
+                page.more,
+                handle_meta.paths,
+            );
+            if (parent_non_cloneable or !handle_meta.cloneable) {
+                session.virtual_handles.mark_non_cloneable(assigned_qid);
+            }
         }
     }
     return result;
@@ -1153,9 +1435,14 @@ const SqlBuilder = struct {
                     continue;
                 }
                 const sug = if (dym.len > 0) dym else "contains";
+                const q_tbl = try file_query.quote_lua_string(
+                    b.arena,
+                    if (b.base_table) |t| t.name else "runs",
+                );
+                const k_field = try lua_table_key(b.arena, field_name);
                 const next = try b.arena.print(
-                    "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
-                    .{ if (b.base_table) |t| t.name else "table", field_name, sug },
+                    "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
+                    .{ q_tbl, k_field, sug },
                 );
                 return b.invalid(try format_error_prompt(b.arena, msg, next));
             };
@@ -1318,8 +1605,11 @@ const SqlBuilder = struct {
                 )
             else
                 try b.arena.print("query: unknown table '{s}'", .{from_name});
-            const sug = if (dym.len > 0) dym else if (cands.len > 0) cands[0] else "table";
-            const next = try b.arena.print("query{{from=\"{s}\", limit=20}}", .{sug});
+            const sug = if (dym.len > 0) dym else if (cands.len > 0) cands[0] else "runs";
+            const next = try b.arena.print(
+                "query{{from={s}, limit=20}}",
+                .{try file_query.quote_lua_string(b.arena, sug)},
+            );
             return b.invalid(try format_error_prompt(b.arena, what, next));
         }
 
@@ -1392,7 +1682,7 @@ const SqlBuilder = struct {
                 var sample: Writer.Allocating = .init(b.arena);
                 for (cands[0..@min(cands.len, 4)], 0..) |c, i| {
                     if (i != 0) try sample.writer.writeAll(", ");
-                    try sample.writer.print("\"{s}\"", .{c});
+                    try sample.writer.writeAll(try file_query.quote_lua_string(b.arena, c));
                 }
                 const tbl_name = if (b.base_cte) |cte| cte.name else b.base_table.?.name;
                 const what = try b.arena.print(
@@ -1400,8 +1690,8 @@ const SqlBuilder = struct {
                     .{tbl_name},
                 );
                 const next = try b.arena.print(
-                    "query{{from=\"{s}\", select={{{s}}}}}",
-                    .{ tbl_name, sample.written() },
+                    "query{{from={s}, select={{{s}}}}}",
+                    .{ try file_query.quote_lua_string(b.arena, tbl_name), sample.written() },
                 );
                 return b.invalid(try format_error_prompt(b.arena, what, next));
             }
@@ -1575,7 +1865,8 @@ fn run_generic_db(
         },
     } else "";
 
-    const lim_val = obj.get("limit") orelse Value{ .integer = 20 };
+    const default_rows: i64 = @intCast(@min(active_budget().query_default_rows, db_read.ROWS_MAX));
+    const lim_val = obj.get("limit") orelse Value{ .integer = default_rows };
     if (lim_val != .integer or lim_val.integer < 1 or lim_val.integer > db_read.ROWS_MAX) {
         return .{
             .failed = true,
@@ -1973,8 +2264,11 @@ fn normalize_where_obj(
                     .{ mapped_key, k },
                 );
             const next = try arena.print(
-                "query{{from=\"{s}\", where={{{s}=\"...\"}}}}",
-                .{ tbl, mapped_key },
+                "query{{from={s}, where={{{s}=\"value\"}}}}",
+                .{
+                    try file_query.quote_lua_string(arena, tbl),
+                    try lua_table_key(arena, mapped_key),
+                },
             );
             return .{ .err = try format_error_prompt(arena, what, next) };
         }
@@ -2011,8 +2305,12 @@ fn normalize_field_cond(
             const sug = if (dym.len > 0) dym else "contains";
             const tbl = if (from_name.len > 0) from_name else "runs";
             const next = try arena.print(
-                "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
-                .{ tbl, field_name, sug },
+                "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
+                .{
+                    try file_query.quote_lua_string(arena, tbl),
+                    try lua_table_key(arena, field_name),
+                    sug,
+                },
             );
             return .{ .err = try format_error_prompt(arena, what, next) };
         };
@@ -2031,8 +2329,12 @@ fn normalize_field_cond(
                     .{ canon, field_name, op_key },
                 );
             const next = try arena.print(
-                "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
-                .{ tbl, field_name, canon },
+                "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
+                .{
+                    try file_query.quote_lua_string(arena, tbl),
+                    try lua_table_key(arena, field_name),
+                    canon,
+                },
             );
             return .{ .err = try format_error_prompt(arena, what, next) };
         }
@@ -2146,10 +2448,14 @@ fn check_partial_select(
             )
         else
             try arena.print("query: all selected fields are unknown on '{s}'", .{from_name});
+        const q_from = try file_query.quote_lua_string(arena, from_name);
         const next = if (first_dym.len > 0)
-            try arena.print("query{{from=\"{s}\", select={{\"{s}\"}}}}", .{ from_name, first_dym })
+            try arena.print(
+                "query{{from={s}, select={{{s}}}}}",
+                .{ q_from, try file_query.quote_lua_string(arena, first_dym) },
+            )
         else
-            try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name});
+            try arena.print("query{{from={s}, limit=20}}", .{q_from});
         return .{ .all_unknown = try format_error_prompt(arena, what, next) };
     }
     return .usable;
@@ -2197,9 +2503,14 @@ fn is_raw_tail_col(name: []const u8) bool {
 }
 
 const NoisyCol = enum { col };
+const PathCol = enum { path };
 
 fn is_noisy_col(name: []const u8) bool {
     return std.meta.stringToEnum(NoisyCol, name) != null;
+}
+
+fn is_path_col(name: []const u8) bool {
+    return std.meta.stringToEnum(PathCol, name) != null;
 }
 
 fn json_str_field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
@@ -2207,7 +2518,80 @@ fn json_str_field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     return if (v == .string) v.string else "";
 }
 
-fn write_json_toon_cell(w: *Writer, val: Value, as_raw: bool) Writer.Error!void {
+const NamedDb = enum { project, planner, session };
+
+const SqlHandleMeta = struct {
+    paths: []const []const u8,
+    cloneable: bool,
+};
+
+fn extract_sql_handle_paths(
+    arena: Allocator,
+    io: ?std.Io,
+    cwd: []const u8,
+    db_name: []const u8,
+    project_hint: []const u8,
+    cross_head: []const u8,
+    details_json: []const u8,
+) Allocator.Error!SqlHandleMeta {
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var cloneable = project_hint.len == 0 and cross_head.len == 0;
+
+    if (db_name.len > 0) {
+        if (std.meta.stringToEnum(NamedDb, db_name)) |named| {
+            switch (named) {
+                .project, .planner => {},
+                .session => cloneable = false,
+            }
+        } else if (std.ascii.endsWithIgnoreCase(db_name, ".db")) {
+            switch (try query_session.confine_checkout_path(arena, io, cwd, db_name)) {
+                .relative => |clean| {
+                    try seen.put(arena, clean, {});
+                    try out.append(arena, clean);
+                },
+                .empty, .root, .unconfined => cloneable = false,
+            }
+        } else {
+            // Non-.db targets other than project/planner resolve to session or cross-session DBs.
+            cloneable = false;
+        }
+    }
+    if (details_json.len == 0) return .{ .paths = out.items, .cloneable = cloneable };
+    const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
+        .allocate = .alloc_always,
+    }) catch return .{ .paths = out.items, .cloneable = cloneable };
+    if (parsed != .object) return .{ .paths = out.items, .cloneable = cloneable };
+    const rows_val = parsed.object.get("rows") orelse
+        return .{ .paths = out.items, .cloneable = cloneable };
+    if (rows_val != .array) return .{ .paths = out.items, .cloneable = cloneable };
+    for (rows_val.array.items) |rv| {
+        if (out.items.len >= query_session.HANDLE_PATHS_MAX) break;
+        if (rv != .object) continue;
+        if (rv.object.get("path")) |pv| {
+            if (pv == .string) {
+                switch (try query_session.confine_checkout_path(arena, io, cwd, pv.string)) {
+                    .relative => |clean| {
+                        if (!seen.contains(clean)) {
+                            try seen.put(arena, clean, {});
+                            try out.append(arena, clean);
+                        }
+                    },
+                    .empty, .root, .unconfined => {},
+                }
+            }
+        }
+    }
+    return .{ .paths = out.items, .cloneable = cloneable };
+}
+
+fn write_json_toon_cell(
+    arena: Allocator,
+    w: *Writer,
+    val: Value,
+    as_raw: bool,
+    body_bytes_max: usize,
+) (Allocator.Error || Writer.Error)!void {
     switch (val) {
         .null => try w.writeAll(if (as_raw) "-" else "null"),
         .bool => |b| try w.writeAll(if (b) "true" else "false"),
@@ -2215,10 +2599,11 @@ fn write_json_toon_cell(w: *Writer, val: Value, as_raw: bool) Writer.Error!void 
         .float => |f| try w.print("{d}", .{f}),
         .number_string => |s| try w.writeAll(s),
         .string => |s| {
+            const clipped = try file_query.clip_body_text(arena, s, body_bytes_max);
             if (as_raw) {
-                try model_text.raw(w, s);
+                try model_text.raw(w, clipped);
             } else {
-                try model_text.cell(w, s);
+                try model_text.cell(w, clipped);
             }
         },
         .array, .object => try w.writeAll("..."),
@@ -2242,6 +2627,8 @@ fn render_sql_toon(
     from_name: []const u8,
     details_json: []const u8,
     cross_head: []const u8,
+    inline_bytes_max: usize,
+    body_bytes_max: usize,
 ) Allocator.Error!?[]const u8 {
     const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
         .allocate = .alloc_always,
@@ -2301,26 +2688,90 @@ fn render_sql_toon(
     }
 
     if (count > 0 and cols.items.len > 0) {
-        const last_is_raw = is_raw_tail_col(cols.items[cols.items.len - 1]);
-        w.print("[{d}]{{", .{count}) catch return error.OutOfMemory;
-        for (cols.items, 0..) |col, i| {
-            if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
-            w.writeAll(col) catch return error.OutOfMemory;
-            if (last_is_raw and i + 1 == cols.items.len) {
-                w.writeAll(":raw") catch return error.OutOfMemory;
+        var has_path = false;
+        var sub_cols: std.ArrayList([]const u8) = .empty;
+        for (cols.items) |c| {
+            if (is_path_col(c)) {
+                has_path = true;
+            } else {
+                try sub_cols.append(arena, c);
             }
         }
-        w.writeAll("}:\n") catch return error.OutOfMemory;
-        for (rows_val.array.items) |row_val| {
-            if (row_val != .object) continue;
-            w.writeAll("  ") catch return error.OutOfMemory;
+        if (has_path and sub_cols.items.len > 0) {
+            // Grouped by "path"[n]{cols}: using samehdr + rawtail.
+            const last_is_raw = is_raw_tail_col(sub_cols.items[sub_cols.items.len - 1]);
+            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Value)) = .empty;
+            for (rows_val.array.items) |row_val| {
+                if (row_val != .object) continue;
+                const pstr = json_str_field(row_val.object, "path");
+                const key = if (pstr.len > 0) pstr else "-";
+                const g = try groups.getOrPut(arena, key);
+                if (!g.found_existing) g.value_ptr.* = .empty;
+                try g.value_ptr.append(arena, row_val);
+            }
+            var git = groups.iterator();
+            var first_group = true;
+            while (git.next()) |g| {
+                model_text.key(w, g.key_ptr.*) catch return error.OutOfMemory;
+                w.print("[{d}]", .{g.value_ptr.items.len}) catch return error.OutOfMemory;
+                if (first_group) {
+                    w.writeByte('{') catch return error.OutOfMemory;
+                    for (sub_cols.items, 0..) |col, i| {
+                        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                        w.writeAll(col) catch return error.OutOfMemory;
+                        if (last_is_raw and i + 1 == sub_cols.items.len) {
+                            w.writeAll(":raw") catch return error.OutOfMemory;
+                        }
+                    }
+                    w.writeByte('}') catch return error.OutOfMemory;
+                    first_group = false;
+                }
+                w.writeAll(":\n") catch return error.OutOfMemory;
+                for (g.value_ptr.items) |row_val| {
+                    w.writeAll("  ") catch return error.OutOfMemory;
+                    for (sub_cols.items, 0..) |col, i| {
+                        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                        const cell_val = row_val.object.get(col) orelse Value.null;
+                        const as_raw = last_is_raw and i + 1 == sub_cols.items.len;
+                        write_json_toon_cell(
+                            arena,
+                            w,
+                            cell_val,
+                            as_raw,
+                            body_bytes_max,
+                        ) catch return error.OutOfMemory;
+                    }
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+            }
+        } else {
+            const last_is_raw = is_raw_tail_col(cols.items[cols.items.len - 1]);
+            w.print("[{d}]{{", .{count}) catch return error.OutOfMemory;
             for (cols.items, 0..) |col, i| {
                 if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
-                const cell_val = row_val.object.get(col) orelse Value.null;
-                const as_raw = last_is_raw and i + 1 == cols.items.len;
-                write_json_toon_cell(w, cell_val, as_raw) catch return error.OutOfMemory;
+                w.writeAll(col) catch return error.OutOfMemory;
+                if (last_is_raw and i + 1 == cols.items.len) {
+                    w.writeAll(":raw") catch return error.OutOfMemory;
+                }
             }
-            w.writeByte('\n') catch return error.OutOfMemory;
+            w.writeAll("}:\n") catch return error.OutOfMemory;
+            for (rows_val.array.items) |row_val| {
+                if (row_val != .object) continue;
+                w.writeAll("  ") catch return error.OutOfMemory;
+                for (cols.items, 0..) |col, i| {
+                    if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+                    const cell_val = row_val.object.get(col) orelse Value.null;
+                    const as_raw = last_is_raw and i + 1 == cols.items.len;
+                    write_json_toon_cell(
+                        arena,
+                        w,
+                        cell_val,
+                        as_raw,
+                        body_bytes_max,
+                    ) catch return error.OutOfMemory;
+                }
+                w.writeByte('\n') catch return error.OutOfMemory;
+            }
         }
     }
 
@@ -2348,7 +2799,137 @@ fn render_sql_toon(
         }
     }
 
-    return out.written();
+    const bounded = try file_query.trim_toon_to_budget(arena, out.written(), inline_bytes_max, qid);
+    return bounded.text;
+}
+
+test "query_sql: safe aliases, grouped TOON fx2 without col, and ContextBudget body/inline caps" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Top-level safe alias normalization.
+    const parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"table\":\"runs\",\"filter\":{\"state\":\"done\"},\"columns\":[\"id\"]," ++
+            "\"order_by\":\"-created\",\"take\":5,\"skip\":2}",
+        .{ .allocate = .alloc_always },
+    );
+    const norm = try normalize_top_aliases(arena, parsed.object);
+    try testing.expect(norm == .ok);
+    try testing.expectEqualStrings("runs", norm.ok.get("from").?.string);
+    try testing.expect(norm.ok.get("where") != null);
+    try testing.expect(norm.ok.get("select") != null);
+    try testing.expectEqualStrings("-created", norm.ok.get("order").?.string);
+    try testing.expectEqual(@as(i64, 5), norm.ok.get("limit").?.integer);
+    try testing.expectEqual(@as(i64, 2), norm.ok.get("offset").?.integer);
+
+    // 2. Collision fails closed with Error: / Next step:.
+    const dup = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"runs\",\"table\":\"events\"}",
+        .{ .allocate = .alloc_always },
+    );
+    const dup_res = try normalize_top_aliases(arena, dup.object);
+    try testing.expect(dup_res == .err);
+    try testing.expect(std.mem.startsWith(u8, dup_res.err, "Error: "));
+    try testing.expect(std.mem.find(u8, dup_res.err, "Next step:") != null);
+
+    // 3. render_sql_toon groups by path with samehdr + rawtail, omits col, clips body & inline.
+    const long_msg = try arena.alloc(u8, 600);
+    @memset(long_msg, 'Z');
+    const details = try std.fmt.allocPrint(
+        arena,
+        "{{\"qid\":\"q9-zz\",\"more\":false,\"columns\":[\"path\",\"line\",\"col\",\"message\"]," ++
+            "\"rows\":[" ++
+            "{{\"path\":\"src/a.zig\",\"line\":10,\"col\":4,\"message\":\"{s}\"}}," ++
+            "{{\"path\":\"src/b.zig\",\"line\":20,\"col\":2,\"message\":\"short\"}}]}}",
+        .{long_msg},
+    );
+    const toon = (try render_sql_toon(arena, "findings", details, "", 4096, 64)).?;
+    try testing.expect(std.mem.find(u8, toon, "summary: findings (2 rows, qid=q9-zz)") != null);
+    try testing.expect(std.mem.find(u8, toon, "shown: all") != null);
+    try testing.expect(std.mem.find(u8, toon, "\"src/a.zig\"[1]{line,message:raw}:") != null);
+    try testing.expect(std.mem.find(u8, toon, "\"src/b.zig\"[1]:\n") != null);
+    try testing.expect(std.mem.find(u8, toon, ",col,") == null);
+    try testing.expect(std.mem.find(u8, toon, "…") != null);
+
+    // 4. Inline budget trims cleanly with continue="q9-zz".
+    const tight = (try render_sql_toon(arena, "findings", details, "", 160, 64)).?;
+    try testing.expect(tight.len <= 160);
+    try testing.expect(std.mem.find(u8, tight, "continue=\"q9-zz\"") != null);
+
+    // 5. Duplicate "path" columns fall back cleanly to tabular TOON with zero panic.
+    const dup_path_details =
+        "{\"qid\":\"q9-dp\",\"more\":false,\"columns\":[\"path\",\"path\"]," ++
+        "\"rows\":[{\"path\":\"src/a.zig\"}]}";
+    const dup_toon = (try render_sql_toon(arena, "files", dup_path_details, "", 4096, 64)).?;
+    try testing.expect(std.mem.find(u8, dup_toon, "[1]{path,path}:") != null);
+    try testing.expect(std.mem.find(u8, dup_toon, "src/a.zig,src/a.zig") != null);
+}
+
+test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects session/unconfined" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Absolute checkout DB path normalizes relative to cwd.
+    const abs_ok = try extract_sql_handle_paths(
+        arena,
+        null,
+        "/repo/root",
+        "/repo/root/secrets/app.db",
+        "",
+        "",
+        "{}",
+    );
+    try testing.expect(abs_ok.cloneable);
+    try testing.expectEqual(@as(usize, 1), abs_ok.paths.len);
+    try testing.expectEqualStrings("secrets/app.db", abs_ok.paths[0]);
+
+    // 2. Outside-checkout absolute DB path is marked non-cloneable.
+    const abs_bad = try extract_sql_handle_paths(
+        arena,
+        null,
+        "/repo/root",
+        "/other/outside.db",
+        "",
+        "",
+        "{}",
+    );
+    try testing.expect(!abs_bad.cloneable);
+
+    // 3. Parent-only `session` and cross-session id DB targets are marked non-cloneable.
+    const sess = try extract_sql_handle_paths(arena, null, "/repo/root", "session", "", "", "{}");
+    try testing.expect(!sess.cloneable);
+    const x_sess = try extract_sql_handle_paths(
+        arena,
+        null,
+        "/repo/root",
+        "yw_other_123",
+        "",
+        "",
+        "{}",
+    );
+    try testing.expect(!x_sess.cloneable);
+
+    // 4. Scoped project DB remains cloneable; cross-project hint is non-cloneable.
+    const proj = try extract_sql_handle_paths(arena, null, "/repo/root", "project", "", "", "{}");
+    try testing.expect(proj.cloneable);
+    const x_proj = try extract_sql_handle_paths(
+        arena,
+        null,
+        "/repo/root",
+        "project",
+        "other_proj",
+        "",
+        "{}",
+    );
+    try testing.expect(!x_proj.cloneable);
 }
 
 test {

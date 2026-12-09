@@ -386,11 +386,82 @@ pub fn format_qid(allocator: Allocator, seq: u32, spec_json: []const u8) Allocat
 /// paths (`..`, NUL bytes, drive letters, or disallowed separators).
 pub fn confined_handle_path(raw: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return null;
+    if (trimmed.len == 0 or trimmed[0] == '~') return null;
     var buf: [confine.PARTS_MAX][]const u8 = undefined;
     const parts = confine.parts_of(trimmed, confine.NATIVE, &buf) catch return null;
     if (parts.len == 0) return null;
+    if (parts[0].len > 0 and parts[0][0] == '~') return null;
     return trimmed;
+}
+
+pub const ConfinedPath = union(enum) {
+    empty,
+    root,
+    relative: []const u8,
+    unconfined,
+};
+
+fn relative_child_path(root: []const u8, file: []const u8) ?[]const u8 {
+    if (root.len == 0 or file.len <= root.len) return null;
+    if (!std.mem.startsWith(u8, file, root)) return null;
+    if (std.fs.path.isSep(root[root.len - 1])) return file[root.len..];
+    if (std.fs.path.isSep(file[root.len])) return file[root.len + 1 ..];
+    return null;
+}
+
+fn confine_relative_parts(arena: Allocator, raw: []const u8) Allocator.Error!ConfinedPath {
+    if (raw.len == 0) return .empty;
+    if (raw[0] == '~') return .unconfined;
+    var buf: [confine.PARTS_MAX][]const u8 = undefined;
+    const parts = confine.parts_of(raw, confine.NATIVE, &buf) catch return .unconfined;
+    if (parts.len == 0) return .root;
+    if (parts[0].len > 0 and parts[0][0] == '~') return .unconfined;
+    var out: std.ArrayList(u8) = .empty;
+    for (parts, 0..) |part, i| {
+        if (i != 0) try out.append(arena, '/');
+        try out.appendSlice(arena, part);
+    }
+    return .{ .relative = out.items };
+}
+
+/// Normalizes a requested checkout path (relative or absolute inside `cwd`) to a clean
+/// checkout-relative path. Returns `.root` for `.`/`./` or `cwd` itself, `.empty` for blank
+/// inputs, and `.unconfined` for escaping, NUL-containing, tilde, or outside-checkout paths.
+pub fn confine_checkout_path(
+    arena: Allocator,
+    io: ?std.Io,
+    cwd: []const u8,
+    raw: []const u8,
+) Allocator.Error!ConfinedPath {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .empty;
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return .unconfined;
+    if (trimmed[0] == '~') return .unconfined;
+
+    if (std.fs.path.isAbsolute(trimmed)) {
+        if (cwd.len == 0) return .unconfined;
+        if (std.fs.path.isAbsolute(cwd)) {
+            const root_res = std.fs.path.resolveAlloc(arena, &.{cwd}) catch return .unconfined;
+            const file_res = std.fs.path.resolveAlloc(arena, &.{trimmed}) catch return .unconfined;
+            if (std.mem.eql(u8, root_res, file_res)) return .root;
+            if (relative_child_path(root_res, file_res)) |rel| {
+                return confine_relative_parts(arena, rel);
+            }
+        }
+        if (io) |active_io| {
+            const root_real = std.Io.Dir.cwd().realPathFileAlloc(active_io, cwd, arena) catch
+                return .unconfined;
+            const file_real = std.Io.Dir.cwd().realPathFileAlloc(active_io, trimmed, arena) catch
+                return .unconfined;
+            if (std.mem.eql(u8, root_real, file_real)) return .root;
+            if (relative_child_path(root_real, file_real)) |rel| {
+                return confine_relative_parts(arena, rel);
+            }
+        }
+        return .unconfined;
+    }
+
+    return confine_relative_parts(arena, trimmed);
 }
 
 pub const VirtualHandle = struct {
@@ -404,6 +475,7 @@ pub const VirtualHandle = struct {
     returned_count: u32,
     has_more: bool,
     paths: [][]u8,
+    cloneable: bool = true,
 };
 
 pub const VirtualHandleStore = struct {
@@ -499,6 +571,7 @@ pub const VirtualHandleStore = struct {
                 existing.returned_count = returned_count;
                 existing.has_more = has_more;
                 existing.paths = paths_copy;
+                existing.cloneable = true;
                 return existing.qid;
             }
         }
@@ -521,8 +594,19 @@ pub const VirtualHandleStore = struct {
             .returned_count = returned_count,
             .has_more = has_more,
             .paths = paths_copy,
+            .cloneable = true,
         });
         return qid_copy;
+    }
+
+    /// Marks a saved virtual handle non-cloneable for parent-only or unconfined targets.
+    pub fn mark_non_cloneable(store: *VirtualHandleStore, qid: []const u8) void {
+        for (store.entries.items) |*entry| {
+            if (std.mem.eql(u8, entry.qid, qid)) {
+                entry.cloneable = false;
+                return;
+            }
+        }
     }
 
     pub fn get(store: *const VirtualHandleStore, qid: []const u8) ?*const VirtualHandle {

@@ -321,7 +321,11 @@ pub const SessionCatalog = struct {
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| top: {
             coordination.scout = &session.scout;
-            coordination.coordinator.scout = .{ .scout = &session.scout, .gate = inputs.gate };
+            coordination.coordinator.scout = .{
+                .scout = &session.scout,
+                .gate = inputs.gate,
+                .query_handles = &coordination.query_state.virtual_handles,
+            };
             break :top try coordination.catalog(inner);
         } else inner;
         session.codemode = .{
