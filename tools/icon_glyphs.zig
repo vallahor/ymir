@@ -1,15 +1,14 @@
-//! Adds glyphs that the bundled Lucide icon font (ui/gui/icons/lucide.ttf) lacks.
+//! Adds custom and Geist geometric glyphs to the bundled icon font (ui/gui/icons/lucide.ttf).
 //!
-//!   lucide_glyphs FONT
+//!   icon_glyphs FONT
 //!
-//! The outlines come from the Lucide icon data (ISC licence, ui/gui/icons/LICENSE): each icon is
-//! drawn on a 24-unit grid with a round stroke 2 units wide. A font glyph is a filled outline, so
-//! this program turns each stroke into filled TrueType contours: a ring (an outer contour and a
-//! reversed inner one) for a circle, and for a path a bar per segment and a
+//! Each icon is drawn on a 24-unit grid with a round stroke 2 units wide. A font glyph is a filled
+//! outline, so this program turns each stroke into filled TrueType contours: a ring (an outer
+//! contour and a reversed inner one) for a circle, and for a path a bar per segment and a
 //! disc per point. The pieces of one stroke overlap with the same winding, so the rasterizer fills
 //! their union. A codepoint the font already maps stays as it is, so a second run changes
 //! nothing. The new glyphs go after the last glyph; the other tables keep their glyph ids.
-//! `zig build lucide_glyphs` rewrites the font in place. Exit 0 on success, 1 on an error.
+//! `zig build icon_glyphs` rewrites the font in place. Exit 0 on success, 1 on an error.
 const std = @import("std");
 const assert = std.debug.assert;
 
@@ -73,10 +72,113 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
         .{ .path = mid_bar },
         .{ .path = right_bar },
     });
+
+    // Geist geometric hierarchy icons (24-unit grid, uniform stroke):
+    // 0xe905 layers_2: two stacked isometric planes (top diamond + lower V).
+    const layers_top = try arena.dupe(Point, &.{
+        .{ .x = 12, .y = 3.75 },
+        .{ .x = 21.3, .y = 9.15 },
+        .{ .x = 12, .y = 14.55 },
+        .{ .x = 2.7, .y = 9.15 },
+        .{ .x = 12, .y = 3.75 },
+    });
+    const layers_bottom = try arena.dupe(Point, &.{
+        .{ .x = 2.7, .y = 14.55 },
+        .{ .x = 12, .y = 19.95 },
+        .{ .x = 21.3, .y = 14.55 },
+    });
+    const layers_2 = try arena.dupe(Shape, &.{
+        .{ .path = layers_top },
+        .{ .path = layers_bottom },
+    });
+
+    // 0xe906 pyramid: 3D isometric pyramid with vertical center ridge.
+    const pyramid_outer = try arena.dupe(Point, &.{
+        .{ .x = 12, .y = 3.0 },
+        .{ .x = 21.0, .y = 17.1 },
+        .{ .x = 12, .y = 21.3 },
+        .{ .x = 3.0, .y = 17.1 },
+        .{ .x = 12, .y = 3.0 },
+    });
+    const pyramid_ridge = try arena.dupe(Point, &.{
+        .{ .x = 12, .y = 3.0 },
+        .{ .x = 12, .y = 21.3 },
+    });
+    const geist_pyramid = try arena.dupe(Shape, &.{
+        .{ .path = pyramid_outer },
+        .{ .path = pyramid_ridge },
+    });
+
+    // 0xe907 diamond: crisp geometric diamond.
+    const diamond_pts = try arena.dupe(Point, &.{
+        .{ .x = 12, .y = 2.7 },
+        .{ .x = 21.3, .y = 12.0 },
+        .{ .x = 12, .y = 21.3 },
+        .{ .x = 2.7, .y = 12.0 },
+        .{ .x = 12, .y = 2.7 },
+    });
+    const geist_diamond = try arena.dupe(Shape, &.{
+        .{ .path = diamond_pts },
+    });
+
+    // 0xe908 square: rounded square centered at (12, 12), x=3.75..20.25, y=3.75..20.25, r=2.4.
+    var sq_pts: std.ArrayList(Point) = .empty;
+    const sq_r: f64 = 2.4;
+    const sq_lo: f64 = 3.75;
+    const sq_hi: f64 = 20.25;
+    try sq_pts.append(arena, .{ .x = sq_lo + sq_r, .y = sq_lo });
+    try sq_pts.append(arena, .{ .x = sq_hi - sq_r, .y = sq_lo });
+    try arc(arena, &sq_pts, .{ .x = sq_hi - sq_r, .y = sq_lo + sq_r }, sq_r, -std.math.pi / 2.0, 0);
+    try sq_pts.append(arena, .{ .x = sq_hi, .y = sq_hi - sq_r });
+    try arc(arena, &sq_pts, .{ .x = sq_hi - sq_r, .y = sq_hi - sq_r }, sq_r, 0, std.math.pi / 2.0);
+    try sq_pts.append(arena, .{ .x = sq_lo + sq_r, .y = sq_hi });
+    try arc(
+        arena,
+        &sq_pts,
+        .{ .x = sq_lo + sq_r, .y = sq_hi - sq_r },
+        sq_r,
+        std.math.pi / 2.0,
+        std.math.pi,
+    );
+    try sq_pts.append(arena, .{ .x = sq_lo, .y = sq_lo + sq_r });
+    try arc(
+        arena,
+        &sq_pts,
+        .{ .x = sq_lo + sq_r, .y = sq_lo + sq_r },
+        sq_r,
+        std.math.pi,
+        3.0 * std.math.pi / 2.0,
+    );
+    const geist_square = try arena.dupe(Shape, &.{
+        .{ .path = sq_pts.items },
+    });
+
+    // 0xe909 circle: crisp geometric circle centered at (12, 12), r=8.55.
+    const geist_circle = try arena.dupe(Shape, &.{
+        .{ .circle = .{ .center = .{ .x = 12, .y = 12 }, .radius = 8.55 } },
+    });
+
+    // 0xe90a triangle: crisp equilateral triangle with subtle rounded stroke joins.
+    const tri_pts = try arena.dupe(Point, &.{
+        .{ .x = 12, .y = 3.45 },
+        .{ .x = 21.3, .y = 19.95 },
+        .{ .x = 2.7, .y = 19.95 },
+        .{ .x = 12, .y = 3.45 },
+    });
+    const geist_triangle = try arena.dupe(Shape, &.{
+        .{ .path = tri_pts },
+    });
+
     return arena.dupe(NewGlyph, &.{
         .{ .codepoint = 0xe902, .shapes = triangle },
         .{ .codepoint = 0xe903, .shapes = dot },
         .{ .codepoint = 0xe904, .shapes = chart_no_axes_column },
+        .{ .codepoint = 0xe905, .shapes = layers_2 },
+        .{ .codepoint = 0xe906, .shapes = geist_pyramid },
+        .{ .codepoint = 0xe907, .shapes = geist_diamond },
+        .{ .codepoint = 0xe908, .shapes = geist_square },
+        .{ .codepoint = 0xe909, .shapes = geist_circle },
+        .{ .codepoint = 0xe90a, .shapes = geist_triangle },
     });
 }
 
@@ -526,29 +628,29 @@ pub fn main(init: std.process.Init) u8 {
     const io = init.io;
     const args = init.minimal.args.toSlice(arena) catch return 1;
     if (args.len != 2) {
-        std.debug.print("usage: lucide_glyphs FONT\n", .{});
+        std.debug.print("usage: icon_glyphs FONT\n", .{});
         return 1;
     }
     const path = args[1];
     const cwd = std.Io.Dir.cwd();
     const font = cwd.readFileAlloc(io, path, arena, .limited(FONT_BYTES_MAX)) catch |err| {
-        std.debug.print("lucide_glyphs: read {s}: {t}\n", .{ path, err });
+        std.debug.print("icon_glyphs: read {s}: {t}\n", .{ path, err });
         return 1;
     };
     const glyphs = new_glyphs(arena) catch return 1;
     var added: u32 = 0;
     const result = add_glyphs(arena, font, glyphs, &added) catch |err| {
-        std.debug.print("lucide_glyphs: {s}: {t}\n", .{ path, err });
+        std.debug.print("icon_glyphs: {s}: {t}\n", .{ path, err });
         return 1;
     };
     if (added == 0) {
-        std.debug.print("lucide_glyphs: {s} has every glyph\n", .{path});
+        std.debug.print("icon_glyphs: {s} has every glyph\n", .{path});
         return 0;
     }
     cwd.writeFile(io, .{ .sub_path = path, .data = result }) catch |err| {
-        std.debug.print("lucide_glyphs: write {s}: {t}\n", .{ path, err });
+        std.debug.print("icon_glyphs: write {s}: {t}\n", .{ path, err });
         return 1;
     };
-    std.debug.print("lucide_glyphs: {s}: {d} glyphs added\n", .{ path, added });
+    std.debug.print("icon_glyphs: {s}: {d} glyphs added\n", .{ path, added });
     return 0;
 }

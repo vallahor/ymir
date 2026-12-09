@@ -685,11 +685,63 @@ test "sidebar paint: tree lines touch the icon ink at both densities" {
     }
 }
 
+test "sidebar paint: workflow layers_2 row connects tree tick and child trunk at both densities" {
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.workers_cleanup_s = -1;
+        try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+        try app.set_current("root");
+        try expect(!app.load_workers(&.{
+            .{ .session = "wf", .state = "running", .role = "workflow", .parent_id = "sup:root" },
+            .{
+                .session = "sub",
+                .state = "running",
+                .role = "worker",
+                .parent_id = "wf",
+                .depth = 1,
+            },
+        }));
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const line = rgba_color(ctx.options.theme.rgba(.faint));
+        const wf_box = try box(ctx, "child_0_0");
+        const wf = gui.paint.pixel_rect(wf_box, scale);
+        const layers = gui.paint.pixel_rect(try icon_in(ctx, wf_box, .layers_2), scale);
+        const ground = pixel_at(image, wf.x + 1, wf.y + 1);
+        var elbow_rows: u32 = 0;
+        var y = wf.y;
+        while (y < wf.y + wf.height) : (y += 1) {
+            if (!std.mem.eql(u8, &pixel_at(image, layers.x - 1, y), &line)) continue;
+            elbow_rows += 1;
+            try expect_line_meets_ink(image, layers.x - 1, y, 1, 0, line, ground);
+        }
+        try std.testing.expectEqual(density, elbow_rows);
+        const down = column_of(image, layers, wf.y + wf.height - 1, line) orelse
+            return error.MissingChildLine;
+        try expect_line_meets_ink(image, down, wf.y + wf.height - 1, 0, -1, line, ground);
+    }
+}
+
 // no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04: icon tree
 // with one child of each role under a session; the reference draws no lines.
 test "sidebar paint: each role's child gets its icon, a tick into it and one indent" {
     const roles = [_]struct { role: []const u8, icon: ymui.command.Icon }{
         .{ .role = "supervisor", .icon = .diamond },
+        .{ .role = "workflow", .icon = .layers_2 },
         .{ .role = "worker", .icon = .square },
         .{ .role = "reviewer", .icon = .circle },
         .{ .role = "oracle", .icon = .triangle },
@@ -706,6 +758,12 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
                 .session = "w_sup",
                 .state = "running",
                 .role = "supervisor",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_wf",
+                .state = "running",
+                .role = "workflow",
                 .parent_id = "sup:root",
             },
             .{

@@ -3007,11 +3007,14 @@ fn tree_trunk_x(sizes: Sizes, card: bool) f32 {
 /// icon data.
 fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
     const grid: ymui.metrics.Point = switch (icon) {
-        .square => .{ .x = 10, .y = 10 },
-        .pyramid => .{ .x = 10.8, .y = 11 },
-        // The left side runs from (10.27, 4) to (2.27, 18): on the middle row (y 12) its
-        // outer edge is at x 4.55, 7.45 from the center (lesson 206).
-        .triangle => .{ .x = 7.45, .y = 10 },
+        // Geist geometric hierarchy icons (tools/icon_glyphs.zig, 24-unit grid, stroke width 2):
+        // outer stroke edge from the glyph ink center on the middle row (x) and bottom center (y).
+        .layers_2 => .{ .x = 6.64, .y = 9.1 },
+        .pyramid => .{ .x = 7.03, .y = 10.15 },
+        .diamond => .{ .x = 10.3, .y = 10.3 },
+        .square => .{ .x = 9.25, .y = 9.25 },
+        .circle => .{ .x = 9.55, .y = 9.55 },
+        .triangle => .{ .x = 5.8, .y = 9.25 },
         .message_square => .{ .x = 11, .y = 10.4 },
         else => .{ .x = 11, .y = 11 },
     };

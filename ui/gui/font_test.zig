@@ -120,6 +120,20 @@ test "gui font: every action icon has ink and every file layer has an atlas entr
         try std.testing.expect(!entry.area.is_empty());
         try std.testing.expect(inside(entry.area));
     }
+    const hierarchy = [_]struct { icon: @import("ymui").command.Icon, cp: u21 }{
+        .{ .icon = .layers_2, .cp = 0xe905 },
+        .{ .icon = .pyramid, .cp = 0xe906 },
+        .{ .icon = .diamond, .cp = 0xe907 },
+        .{ .icon = .square, .cp = 0xe908 },
+        .{ .icon = .circle, .cp = 0xe909 },
+        .{ .icon = .triangle, .cp = 0xe90a },
+    };
+    for (hierarchy) |item| {
+        try std.testing.expectEqual(item.cp, map.codepoint(item.icon));
+        const entry = atlas.icon(&fonts, .lucide, item.cp, 16);
+        try std.testing.expect(!entry.area.is_empty());
+        try std.testing.expect(inside(entry.area));
+    }
     try std.testing.expectEqual(
         font.Glyph{ .tofu = .one },
         fonts.glyph(.sans, map.codepoint(.search)),
