@@ -5635,8 +5635,18 @@ fn bash_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.
     return std.json.Stringify.valueAlloc(arena, parsed, .{});
 }
 
-/// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
-/// the default) becomes `left_ms`.
+fn wait_asked_ms(object: std.json.ObjectMap) f64 {
+    for ([_][]const u8{ "seconds", "timeout" }) |key| {
+        const field = object.get(key) orelse continue;
+        return switch (field) {
+            .integer => |i| @as(f64, @floatFromInt(i)) * 1000,
+            .float => |f| f * 1000,
+            else => continue,
+        };
+    }
+    return @floatFromInt(helpers.WAIT_DEFAULT_MS);
+}
+
 /// Preserves the caller's requested wait duration (for re-parking on interrupt) while passing
 /// `active_ms` to cap how long the current script slice may actively poll.
 fn wait_with_active_cap(
@@ -5655,10 +5665,14 @@ fn wait_with_active_cap(
         else => return args_json,
     };
     if (parsed != .object) return args_json;
+    const left: f64 = @floatFromInt(left_ms);
+    if (wait_asked_ms(parsed.object) <= left) return args_json;
     try parsed.object.put(arena, "active_ms", .{ .integer = left_ms });
     return std.json.Stringify.valueAlloc(arena, parsed, .{});
 }
 
+/// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
+/// the default) becomes `left_ms`.
 fn wait_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.Error![]const u8 {
     assert(left_ms > 0);
     var parsed = std.json.parseFromSliceLeaky(
@@ -5671,18 +5685,8 @@ fn wait_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.
         else => return args_json,
     };
     if (parsed != .object) return args_json;
-    var asked_ms: f64 = @floatFromInt(helpers.WAIT_DEFAULT_MS);
-    for ([_][]const u8{ "seconds", "timeout" }) |key| {
-        const field = parsed.object.get(key) orelse continue;
-        asked_ms = switch (field) {
-            .integer => |i| @as(f64, @floatFromInt(i)) * 1000,
-            .float => |f| f * 1000,
-            else => continue,
-        };
-        break;
-    }
     const left: f64 = @floatFromInt(left_ms);
-    if (asked_ms <= left) return args_json;
+    if (wait_asked_ms(parsed.object) <= left) return args_json;
     _ = parsed.object.orderedRemove("timeout");
     try parsed.object.put(arena, "seconds", .{ .float = left / 1000 });
     return std.json.Stringify.valueAlloc(arena, parsed, .{});

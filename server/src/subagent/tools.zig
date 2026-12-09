@@ -3825,8 +3825,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         if (lines.written().len > 0) try lines.writer.writeByte('\n');
         // An ended recipient: undeliverable at once, kept with the reason.
         const dead = try dead_end(coordinator.db, arena, recipient);
-        const steer = args.urgent and !args.call and args.reply == 0 and dead.len == 0 and
-            try is_steer_target(coordinator.db, coordinator.caller, recipient);
+        const steer = args.urgent and !args.call and args.reply == 0 and kind == .message and
+            dead.len == 0 and try is_steer_target(coordinator.db, coordinator.caller, recipient);
         const mail_text = if (steer)
             try arena.print(
                 db_module.STEER_PREFIX ++ "{s}]\n{s}",
