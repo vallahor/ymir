@@ -1,4 +1,4 @@
-# edit result lists remaining uses of a removed identifier (approved difference)
+# edit result lists remaining uses of a removed identifier (approved trial, rejected after bench)
 
 - Created: 2026-11-29
 - Updated: 2026-11-29
