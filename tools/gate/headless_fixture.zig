@@ -72,6 +72,7 @@ const Builder = enum {
     subagent_stats,
     subagent_plan_suite,
     subagent_workflow_activity,
+    workflow_opening_block,
     settings_quota_migrate,
 };
 
@@ -157,6 +158,7 @@ const USES = [_]Uses{
         "subagent_missing_cards",
     } },
     .{ .builder = .subagent_workflow_activity, .scripts = &.{"subagent_workflow_activity"} },
+    .{ .builder = .workflow_opening_block, .scripts = &.{"workflow_opening_block"} },
     .{ .builder = .settings_quota_migrate, .scripts = &.{"settings_quota_migrate"} },
 };
 
@@ -2285,6 +2287,90 @@ const builders = struct {
         try fx.add_subagent_session("w_wf", "", "workflow: review", "", AT_NOV_04, &.{
             "user",  "Run the review workflow",
             "agent", "Running review workflow now.",
+        });
+    }
+
+    fn workflow_opening_block(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("wf_open_root", "2026-11-06T09:00:00.000Z", &.{
+            "user", "Inspect phased workflow opening block",
+        });
+        try fx.set_args(&.{ "--session", "wf_open_root" });
+        try fx.add_subagent("wf_open_root", .{
+            .session = "w_wf_open",
+            .state = "running",
+            .agent = "workflow",
+            .role = "workflow",
+            .parent_id = "wf_open_root",
+            .workflow = .{
+                .name = "release-check",
+                .step = 2,
+                .verb = "verify",
+                .state = "running",
+            },
+        });
+        try fx.add_subagent("wf_open_root", .{
+            .session = "w_build_a",
+            .state = "done",
+            .role = "subagent",
+            .name = "Build binary",
+            .phase = "Build",
+            .parent_id = "w_wf_open",
+            .model = "anthropic/claude-sonnet-4",
+            .started_ms = 50_000,
+            .ended_ms = 95_000,
+            .result = "Compiled release binary",
+        });
+        try fx.add_subagent("wf_open_root", .{
+            .session = "w_verify_a",
+            .state = "running",
+            .role = "reviewer",
+            .name = "Verify reviewer",
+            .phase = "Verify",
+            .parent_id = "w_wf_open",
+            .model = "openai/gpt-5.4",
+            .started_ms = 100_000,
+            .running_tool = .{ .call = "zig build test", .since_ms = 105_000 },
+        });
+        try fx.add_subagent("wf_open_root", .{
+            .session = "w_verify_b",
+            .state = "failed",
+            .role = "subagent",
+            .name = "Verify lint",
+            .phase = "Verify",
+            .parent_id = "w_wf_open",
+            .model = "claude-haiku-4",
+            .started_ms = 100_000,
+            .ended_ms = 108_000,
+            .@"error" = "Lint failed on line 42",
+        });
+        try fx.add_subagent("wf_open_root", .{
+            .session = "w_notes",
+            .state = "queued",
+            .role = "oracle",
+            .name = "Release notes",
+            .parent_id = "w_wf_open",
+            .task = "Draft release notes",
+        });
+        const wf_script =
+            \\Run release workflow:
+            \\```lua
+            \\local s1 = run("build_step_one")
+            \\local s2 = run("build_step_two")
+            \\local s3 = run("verify_step_three")
+            \\local s4 = run("verify_step_four")
+            \\local s5 = run("verify_step_five")
+            \\local s6 = run("verify_step_six")
+            \\local s7 = run("step_seven_expanded_marker")
+            \\return s7
+            \\```
+        ;
+        try fx.add_subagent_session("w_wf_open", "", "workflow: release-check", "", AT_NOV_04, &.{
+            "user",  wf_script,
+            "agent", "Release workflow running.",
+        });
+        try fx.add_subagent_session("w_verify_a", "", "Verify reviewer", "", AT_NOV_04, &.{
+            "user",  "Review release test suite",
+            "agent", "Checking release test suite now.",
         });
     }
 

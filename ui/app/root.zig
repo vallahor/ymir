@@ -40,6 +40,7 @@ pub const sidebar_actions = @import("sidebar_actions.zig");
 pub const subagent_activity = @import("subagent_activity.zig");
 pub const subagent_tabs = @import("subagent_tabs.zig");
 pub const subagents = @import("subagents.zig");
+pub const workflow_opening = @import("workflow_opening.zig");
 pub const plan_view = @import("plan_view.zig");
 pub const plan_popup = @import("plan_popup.zig");
 pub const requests_view = @import("requests_view.zig");
@@ -82,6 +83,7 @@ test {
     _ = @import("host_test.zig");
     _ = @import("link_test.zig");
     _ = @import("subagent_tab_test.zig");
+    _ = @import("workflow_opening_test.zig");
     _ = @import("SubagentDiff.zig");
     _ = @import("path_cache_test.zig");
     _ = @import("reconnect_test.zig");

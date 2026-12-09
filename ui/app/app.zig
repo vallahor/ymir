@@ -54,6 +54,7 @@ const CleanupDialog = @import("CleanupDialog.zig");
 const Continuation = @import("Continuation.zig");
 const subagent_tabs = @import("subagent_tabs.zig");
 const subagent_activity = @import("subagent_activity.zig");
+const workflow_opening = @import("workflow_opening.zig");
 pub const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
@@ -668,6 +669,8 @@ pub const App = struct {
     subagent_bar_bottom: bool = false,
     /// The subagent bar's height in the last layout (pixels); null: not measured yet.
     subagent_bar_height: ?f32 = null,
+    /// Pinned workflow opening block height and script expand state.
+    workflow_opening: workflow_opening.State = .{},
     /// Standalone prompt text queued by `Intent.send_prompt` (e.g., Diff comment Prompt).
     direct_prompt: std.ArrayList(u8) = .empty,
 
@@ -4229,12 +4232,54 @@ pub const App = struct {
             subagent_activity.subagent_status_band(ctx, row_width)
         else
             .{};
+        const subagent_idx = app.subagents.index_at(tab);
+        const show_opening = workflow_opening.is_workflow(&app.subagents.meta[subagent_idx]);
+        if (!show_opening) {
+            app.workflow_opening.height = null;
+            app.workflow_opening.content_height = null;
+        } else {
+            const bar_height = app.subagent_bar_height orelse 0;
+            const max_opening_h: f32 = if (pixels)
+                @min(
+                    center.body_height * 0.55,
+                    @max(140, center.body_height - bar_height - band.height() - 120),
+                )
+            else
+                @floatFromInt(@max(@as(i32, 4), @divFloor(center.timeline_lines, 2)));
+            var wf_title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const wf_title = app.subagent_tab_display_title(tab, &wf_title_buf);
+            const shown = app.subagent_shown(tab);
+            const opening_action = try workflow_opening.draw(ctx, .{
+                .tabs = &app.subagents,
+                .workflow_index = subagent_idx,
+                .workflow_title = wf_title,
+                .timeline = if (shown) &app.subagent_timeline else null,
+                .wall_ms = app.wall_ms,
+                .width = center.width,
+                .max_height = max_opening_h,
+                .state = &app.workflow_opening,
+            });
+            switch (opening_action) {
+                .none => {},
+                .open_member => |member_idx| {
+                    app.open_subagent(member_idx);
+                    ctx.refresh(@src());
+                    return;
+                },
+            }
+        }
         var timeline_lines = center.timeline_lines;
         var timeline_height = center.timeline_height;
+        const opening_height: f32 = if (show_opening) (app.workflow_opening.height orelse 0) else 0;
         if (pixels) {
             const bar_height = app.subagent_bar_height orelse 0;
-            timeline_height = @max(0, center.body_height - bar_height - band.height());
+            timeline_height = @max(
+                0,
+                center.body_height - bar_height - opening_height - band.height(),
+            );
             timeline_lines = ctx.metrics.lines_in(timeline_height);
+        } else if (show_opening and opening_height > 0) {
+            timeline_lines = @max(0, timeline_lines - ctx.metrics.lines_in(opening_height));
         }
         if (timeline_lines > 0) {
             var buffer: [subagent_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
