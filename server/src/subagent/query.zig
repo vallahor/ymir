@@ -3787,13 +3787,24 @@ fn write_issues_json(out: *Writer, issues: []const Issue) WriteError!void {
     try out.writeByte(']');
 }
 
-fn key_column_text(arena: Allocator, statement: sqlite.Statement, idx: u32) WriteError![]const u8 {
+fn key_column_text(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    idx: u32,
+    max_bytes: usize,
+) WriteError![]const u8 {
     return switch (statement.column_type(idx)) {
         .integer => try arena.print("{d}", .{statement.column_int(idx)}),
         .float => try arena.print("{d}", .{statement.column_float(idx)}),
         .null => "null",
         .blob => try arena.print("(blob {d} bytes)", .{statement.column_blob(idx).len}),
-        .text => try arena.dupe(u8, statement.column_text(idx)),
+        .text => blk: {
+            const value = statement.column_text(idx);
+            if (value.len <= max_bytes) break :blk try arena.dupe(u8, value);
+            var cut: usize = max_bytes;
+            while (cut > 0 and value[cut] & 0xc0 == 0x80) cut -= 1;
+            break :blk try arena.print("{s}…", .{value[0..cut]});
+        },
     };
 }
 
@@ -3888,15 +3899,27 @@ pub fn render_formatted(
         val_text: []const u8,
     };
     var collected: std.ArrayList(RowEntry) = .empty;
-    const need_collected = opts.format != .table;
+    const need_collected = opts.format != .table and opts.format != .rows;
 
     // Fixed JSON framing + count/more/truncated + closing footer reserve.
     const DETAILS_FRAME_RESERVE: usize = 256;
     const base_overhead = columns_buf.written().len + meta_extra.written().len +
         DETAILS_FRAME_RESERVE;
-    var text_json_len = json_escaped_len(text.written());
+    var extra_json_len: usize = switch (opts.format) {
+        .table, .rows => 0,
+        .values, .map, .grouped => 16,
+        .summary => columns_buf.written().len + 64,
+    };
+    var final_text_json_len: usize = switch (opts.format) {
+        .table => json_escaped_len(text.written()),
+        .rows => 2,
+        .values, .map, .grouped => 0,
+        .summary => columns_buf.written().len + 64,
+    };
     var row_json: Writer.Allocating = .init(arena);
     var row_text: Writer.Allocating = .init(arena);
+    var vj: Writer.Allocating = .init(arena);
+    var vt: Writer.Allocating = .init(arena);
     var count: u32 = 0;
     var more = false;
     var truncated = false;
@@ -3916,27 +3939,48 @@ pub fn render_formatted(
             full_verdict_column,
             cell_max,
         );
-        if (need_collected) {
-            const key_str = if (columns > 0)
-                try key_column_text(arena, statement, @intCast(by_index))
-            else
-                "";
-            var vj: Writer.Allocating = .init(arena);
-            var vt: Writer.Allocating = .init(arena);
-            if (columns > 0) {
-                try cell(arena, &vj.writer, &vt.writer, statement, @intCast(by_index), cell_max);
-            }
-            try collected.append(arena, .{
-                .key = key_str,
-                .json = try arena.dupe(u8, row_json.written()),
-                .val_json = vj.written(),
-                .val_text = vt.written(),
-            });
+        var key_str: []const u8 = "";
+        vj.clearRetainingCapacity();
+        vt.clearRetainingCapacity();
+        if (need_collected and columns > 0) {
+            key_str = try key_column_text(arena, statement, @intCast(by_index), cell_max);
+            try cell(arena, &vj.writer, &vt.writer, statement, @intCast(by_index), cell_max);
+        }
+        const comma_len: usize = if (count != 0) 1 else 0;
+        var row_extra: usize = 0;
+        var row_final_text: usize = 0;
+        switch (opts.format) {
+            .table => {
+                row_final_text = json_escaped_len(row_text.written()) + 2;
+            },
+            .rows => {
+                row_final_text = json_escaped_len(row_json.written()) + comma_len;
+            },
+            .values => {
+                row_extra = vj.written().len + comma_len;
+                row_final_text = json_escaped_len(vt.written()) + 2;
+            },
+            .map => {
+                const key_esc = json_escaped_len(key_str);
+                row_extra = key_esc + 3 + row_json.written().len + comma_len;
+                row_final_text = key_esc + 4 + json_escaped_len(row_json.written());
+            },
+            .grouped => {
+                const key_esc = json_escaped_len(key_str);
+                row_extra = key_esc + 5 + row_json.written().len + comma_len;
+                row_final_text = key_esc + 20 + json_escaped_len(row_json.written());
+            },
+            .summary => {
+                if (count < 3) {
+                    row_extra = row_json.written().len + 1;
+                    row_final_text = json_escaped_len(row_json.written()) + 4;
+                }
+            },
         }
         if (max_details_bytes) |cap_bytes| {
-            const comma_len: usize = if (count != 0) 1 else 0;
             const projected = base_overhead + rows.written().len + comma_len +
-                row_json.written().len + text_json_len + json_escaped_len(row_text.written()) + 2;
+                row_json.written().len + extra_json_len + row_extra +
+                final_text_json_len + row_final_text;
             if (projected > cap_bytes) {
                 if (count > 0) {
                     more = true;
@@ -3944,10 +3988,15 @@ pub fn render_formatted(
                     break;
                 }
                 // Each truncated cell carries column name, quotes, and truncation note in both
-                // rows JSON and text (~160 bytes per column).
+                // rows JSON and text (~160 bytes per column). Non-table formats repeat rows/keys.
+                const copies: usize = switch (opts.format) {
+                    .map, .grouped => 6,
+                    .rows, .values, .summary => 3,
+                    .table => 2,
+                };
                 const avail = cap_bytes -| base_overhead -| columns_buf.written().len -|
                     (columns * 160);
-                const cell_cap = @max(@as(usize, 32), (avail / 2) / @max(@as(usize, 1), columns));
+                const cell_cap = @max(@as(usize, 32), (avail / copies) / @max(@as(usize, 1), columns));
                 try write_row(
                     arena,
                     &row_json,
@@ -3959,14 +4008,29 @@ pub fn render_formatted(
                     full_verdict_column,
                     cell_cap,
                 );
+                if (need_collected and columns > 0) {
+                    key_str = try key_column_text(arena, statement, @intCast(by_index), cell_cap);
+                    vj.clearRetainingCapacity();
+                    vt.clearRetainingCapacity();
+                    try cell(arena, &vj.writer, &vt.writer, statement, @intCast(by_index), cell_cap);
+                }
                 truncated = true;
             }
+        }
+        if (need_collected) {
+            try collected.append(arena, .{
+                .key = key_str,
+                .json = try arena.dupe(u8, row_json.written()),
+                .val_json = try arena.dupe(u8, vj.written()),
+                .val_text = try arena.dupe(u8, vt.written()),
+            });
         }
         if (count != 0) try rows.writer.writeByte(',');
         try rows.writer.writeAll(row_json.written());
         try text.writer.writeAll(row_text.written());
         try text.writer.writeByte('\n');
-        text_json_len += json_escaped_len(row_text.written()) + 2;
+        extra_json_len += row_extra;
+        final_text_json_len += row_final_text;
     }
     try rows.writer.writeByte(']');
     if (truncated) {

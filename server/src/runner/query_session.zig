@@ -188,10 +188,13 @@ pub fn introspect_schema(
 ) db_read.Error!DbSchema {
     var table_names: std.ArrayList([]const u8) = .empty;
     {
-        var stmt = try connection.prepare(
+        const list_sql = if (policy == .snapshot)
             "SELECT name FROM pragma_table_list " ++
-                "WHERE schema='main' AND type IN ('table', 'view') ORDER BY name",
-        );
+                "WHERE schema='main' AND type IN ('table', 'view') ORDER BY name"
+        else
+            "SELECT name FROM pragma_table_list " ++
+                "WHERE schema='main' AND type = 'table' ORDER BY name";
+        var stmt = try connection.prepare(list_sql);
         defer stmt.finalize();
         var count: u32 = 0;
         while (try stmt.step()) {

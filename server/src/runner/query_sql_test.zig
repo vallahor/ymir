@@ -3,6 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const sqlite = @import("../store/sqlite.zig");
 const Query = @import("../subagent/query.zig");
+const db_read = @import("db_read.zig");
 const query_sql = @import("query_sql.zig");
 const query_session = @import("query_session.zig");
 const Value = std.json.Value;
@@ -696,4 +697,266 @@ test "query_sql: partial execution + did_you_mean + qid continue and from refine
     const vals = d_ref.object.get("values").?.array.items;
     try testing.expectEqual(@as(i64, 101), vals[0].integer);
     try testing.expectEqual(@as(i64, 102), vals[1].integer);
+}
+
+test "query_sql: scoped project, planner, and session snapshots materialize tables" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // Seed planner.db with a plan row scoped to this session/cwd.
+    const insert_plan = try arena.print(
+        "INSERT INTO plan(id, cwd, session, state, updated) VALUES (1, '{s}', 's_one', 1, 100)",
+        .{f.root},
+    );
+    try f.planner.exec(try arena.dupeSentinel(u8, insert_plan, 0));
+
+    // 1. db="project" materializes scoped project tables.
+    const r_proj = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"project\",\"from\":\"run\",\"select\":[\"id\",\"name\",\"state\"],\"order\":\"id\"}",
+        .{},
+    );
+    const d_proj = try parse_details(arena, r_proj);
+    try testing.expectEqual(@as(i64, 4), d_proj.object.get("count").?.integer);
+    try testing.expectEqualStrings(
+        "yw_a1",
+        d_proj.object.get("rows").?.array.items[0].object.get("id").?.string,
+    );
+
+    // 2. db="planner" materializes scoped planner tables.
+    const r_plan = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"planner\",\"from\":\"plan\",\"select\":[\"id\",\"session\"],\"order\":\"id\"}",
+        .{},
+    );
+    const d_plan = try parse_details(arena, r_plan);
+    try testing.expectEqual(@as(i64, 1), d_plan.object.get("count").?.integer);
+    try testing.expectEqual(
+        @as(i64, 1),
+        d_plan.object.get("rows").?.array.items[0].object.get("id").?.integer,
+    );
+
+    // 3. db="session" reads own session tables.
+    const r_sess = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"session\",\"from\":\"agent_message\",\"select\":[\"n\",\"at\"],\"order\":\"n\"}",
+        .{},
+    );
+    const d_sess = try parse_details(arena, r_sess);
+    try testing.expectEqual(@as(i64, 1), d_sess.object.get("count").?.integer);
+    try testing.expectEqual(
+        @as(i64, 1),
+        d_sess.object.get("rows").?.array.items[0].object.get("n").?.integer,
+    );
+}
+
+test "query_sql: blocks CTE name collision with denied table and view" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // Add a view over the denied `credentials` table in app.db.
+    {
+        var app = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, f.app_db_path, 0),
+            .read_write,
+        );
+        defer app.close();
+        try app.exec("CREATE VIEW leak AS SELECT id, secret FROM credentials;");
+    }
+
+    // 1. CTE colliding with denied table `credentials` is rejected.
+    const r_cred_cte = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\"," ++
+            "\"with\":{\"credentials\":{\"from\":\"users\",\"select\":[\"id\"]}}," ++
+            "\"from\":\"credentials\",\"select\":[\"id\"]}",
+        .{},
+    );
+    try testing.expect(r_cred_cte.failed);
+
+    // 2. CTE colliding with existing view `leak` is rejected.
+    const r_view_cte = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\"," ++
+            "\"with\":{\"leak\":{\"from\":\"users\",\"select\":[\"id\"]}}," ++
+            "\"from\":\"leak\",\"select\":[\"id\"]}",
+        .{},
+    );
+    try testing.expect(r_view_cte.failed);
+
+    // 3. Direct query against view `leak` is rejected (views excluded when policy != .snapshot).
+    const r_view_direct = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"leak\",\"select\":[\"id\"]}",
+        .{},
+    );
+    try testing.expect(r_view_direct.failed);
+
+    // 4. Authorizer defense-in-depth: even if `credentials` and `leak` were in allowed_ctes,
+    //    reading main.credentials or view `leak` is denied.
+    {
+        var app = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, f.app_db_path, 0),
+            .read_only,
+        );
+        defer app.close();
+        var auth: db_read.AuthState = .{
+            .policy = .external,
+            .allowed_ctes = &.{ "credentials", "leak" },
+        };
+        try app.set_authorizer(db_read.authorize, &auth);
+        defer app.set_authorizer(null, null) catch {};
+        try testing.expectError(
+            error.Authorization,
+            app.prepare_read_options("SELECT id FROM main.credentials", false),
+        );
+        try testing.expectError(
+            error.Authorization,
+            app.prepare_read_options("SELECT id FROM leak", false),
+        );
+    }
+}
+
+test "query_sql: CTE limit returns exact row count without extra row" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // `orders` has 5 rows; CTE limit=2 must yield exactly 2 rows, not 3.
+    const r = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"app.db\"," ++
+            "\"with\":{\"top_orders\":{\"from\":\"orders\",\"select\":[\"id\",\"amount\"]," ++
+            "\"order\":\"id\",\"limit\":2}}," ++
+            "\"from\":\"top_orders\",\"select\":[\"id\",\"amount\"],\"order\":\"id\",\"limit\":10}",
+        .{},
+    );
+    const d = try parse_details(arena, r);
+    try testing.expectEqual(@as(i64, 2), d.object.get("count").?.integer);
+    try testing.expect(!d.object.get("more").?.bool);
+    const rows = d.object.get("rows").?.array.items;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(@as(i64, 101), rows[0].object.get("id").?.integer);
+    try testing.expectEqual(@as(i64, 102), rows[1].object.get("id").?.integer);
+}
+
+test "query_sql: non-table formats respect DB_DETAILS_BYTES_MAX and do not leak truncated rows" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    const big_db_path = try std.fs.path.join(arena, &.{ f.root, "big.db" });
+    {
+        var db = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, big_db_path, 0),
+            .read_write_create,
+        );
+        defer db.close();
+        try db.exec(
+            \\CREATE TABLE items (id INTEGER PRIMARY KEY, k TEXT NOT NULL, payload TEXT NOT NULL);
+            \\CREATE TABLE huge_one (
+            \\  id INTEGER PRIMARY KEY, k TEXT NOT NULL,
+            \\  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT,
+            \\  p9 TEXT, p10 TEXT, p11 TEXT, p12 TEXT, p13 TEXT, p14 TEXT, p15 TEXT, p16 TEXT
+            \\);
+        );
+        const pad = try arena.alloc(u8, 3500);
+        @memset(pad, 'x');
+        var ins = try db.prepare("INSERT INTO items(id, k, payload) VALUES (?1, ?2, ?3)");
+        defer ins.finalize();
+        var i: i64 = 1;
+        while (i <= 20) : (i += 1) {
+            const k = try arena.print("key_{d}_{s}", .{ i, pad });
+            const p = try arena.print("val_{d}_{s}", .{ i, pad });
+            try ins.bind_int(1, i);
+            try ins.bind_text(2, k);
+            try ins.bind_text(3, p);
+            _ = try ins.step();
+            ins.reset();
+        }
+
+        const huge_pad = try arena.alloc(u8, 80_000);
+        @memset(huge_pad, 'y');
+        var ins_huge = try db.prepare(
+            "INSERT INTO huge_one(id, k, p1, p2, p3, p4, p5, p6, p7, p8, " ++
+                "p9, p10, p11, p12, p13, p14, p15, p16) VALUES " ++
+                "(1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
+        );
+        defer ins_huge.finalize();
+        try ins_huge.bind_text(1, huge_pad);
+        try ins_huge.bind_text(2, pad);
+        _ = try ins_huge.step();
+    }
+
+    // Multi-row truncation across map, values, and grouped formats.
+    const formats = [_][]const u8{ "map", "values", "grouped" };
+    for (formats) |fmt_name| {
+        const req = try arena.print(
+            "{{\"db\":\"big.db\",\"from\":\"items\",\"select\":[\"k\",\"payload\"]," ++
+                "\"order\":\"id\",\"limit\":20,\"format\":\"{s}\",\"by\":\"k\"}}",
+            .{fmt_name},
+        );
+        const r = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(!r.failed);
+        try testing.expect(r.details_json.len <= db_read.DB_DETAILS_BYTES_MAX);
+        const d = try parse_details(arena, r);
+        try testing.expect(d.object.get("truncated").?.bool);
+        const count: usize = @intCast(d.object.get("count").?.integer);
+        try testing.expect(count > 0 and count < 20);
+        try testing.expectEqual(count, d.object.get("rows").?.array.items.len);
+        if (std.mem.eql(u8, fmt_name, "values")) {
+            try testing.expectEqual(count, d.object.get("values").?.array.items.len);
+        } else if (std.mem.eql(u8, fmt_name, "map")) {
+            const m = d.object.get("map").?.object;
+            try testing.expectEqual(count, m.count());
+            var it = m.iterator();
+            while (it.next()) |kv| {
+                try testing.expect(kv.key_ptr.*.len <= Query.CELL_BYTES_MAX + 8);
+            }
+        } else {
+            const g = d.object.get("grouped").?.object;
+            try testing.expectEqual(count, g.count());
+            var it = g.iterator();
+            while (it.next()) |kv| {
+                try testing.expect(kv.key_ptr.*.len <= Query.CELL_BYTES_MAX + 8);
+            }
+        }
+    }
+
+    // Single-row overflow fallback for map, values, and grouped formats.
+    for (formats) |fmt_name| {
+        const req = try arena.print(
+            "{{\"db\":\"big.db\",\"from\":\"huge_one\"," ++
+                "\"select\":[\"k\",\"p1\",\"p2\",\"p3\",\"p4\",\"p5\",\"p6\",\"p7\",\"p8\"," ++
+                "\"p9\",\"p10\",\"p11\",\"p12\",\"p13\",\"p14\",\"p15\",\"p16\"]," ++
+                "\"limit\":5,\"format\":\"{s}\",\"by\":\"k\"}}",
+            .{fmt_name},
+        );
+        const r = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(!r.failed);
+        try testing.expect(r.details_json.len <= db_read.DB_DETAILS_BYTES_MAX);
+        const d = try parse_details(arena, r);
+        try testing.expect(d.object.get("truncated").?.bool);
+        try testing.expectEqual(@as(i64, 1), d.object.get("count").?.integer);
+    }
 }

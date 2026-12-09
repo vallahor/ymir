@@ -1058,6 +1058,7 @@ const SqlBuilder = struct {
         obj: std.json.ObjectMap,
         limit: ?u32,
         offset: u32,
+        extra_for_more: bool,
     ) BuildError![]const u8 {
         const from_val = obj.get("from") orelse return b.invalid("query: from names the table");
         if (from_val != .string or from_val.string.len == 0) {
@@ -1262,7 +1263,7 @@ const SqlBuilder = struct {
         try head.writer.writeAll(tail.written());
         if (limit) |lim| {
             try head.writer.writeAll(" LIMIT ?");
-            try b.bind(.{ .integer = @as(i64, lim) + 1 });
+            try b.bind(.{ .integer = @as(i64, lim) + @intFromBool(extra_for_more) });
             if (offset > 0) {
                 try head.writer.writeAll(" OFFSET ?");
                 try b.bind(.{ .integer = offset });
@@ -1271,6 +1272,16 @@ const SqlBuilder = struct {
         return head.written();
     }
 };
+
+fn schema_has_object(connection: sqlite.Db, name: []const u8) sqlite.Error!bool {
+    var stmt = try connection.prepare(
+        "SELECT 1 FROM main.sqlite_schema " ++
+            "WHERE lower(name) = lower(?1) AND type IN ('table', 'view') LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, name);
+    return stmt.step();
+}
 
 fn valid_ident(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;
@@ -1387,6 +1398,23 @@ fn run_generic_db(
                     .text = try arena.print("query: invalid CTE name '{s}'", .{cte_name}),
                 };
             }
+            if (!db_read.readable_table(.external, cte_name)) {
+                return .{
+                    .failed = true,
+                    .text = try arena.print("query: CTE name '{s}' is not allowed", .{cte_name}),
+                };
+            }
+            const collides = schema_has_object(connection, cte_name) catch |err|
+                return db_read.refusal(arena, "query", err);
+            if (collides) {
+                return .{
+                    .failed = true,
+                    .text = try arena.print(
+                        "query: CTE name '{s}' collides with an existing table or view",
+                        .{cte_name},
+                    ),
+                };
+            }
             const cte_spec = with_val.object.get(cte_name).?;
             if (cte_spec != .object) {
                 return .{
@@ -1410,6 +1438,7 @@ fn run_generic_db(
                 cte_spec.object,
                 cte_lim,
                 0,
+                false,
             ) catch |err| switch (err) {
                 error.InvalidQuery => return .{ .failed = true, .text = cte_builder.problem },
                 error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
@@ -1439,6 +1468,7 @@ fn run_generic_db(
         obj,
         limit,
         render_opts.offset,
+        true,
     ) catch |err| switch (err) {
         error.InvalidQuery => return .{ .failed = true, .text = main_builder.problem },
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,

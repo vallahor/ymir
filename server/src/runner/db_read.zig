@@ -1038,9 +1038,12 @@ pub fn authorize(
     }
     const is_json_each = std.ascii.eqlIgnoreCase(a, "json_each");
     const orig = if (origin) |str| std.mem.span(str) else "";
-    const is_cte_table = state.allowed_ctes.len > 0 and listed(a, state.allowed_ctes);
+    const is_main = std.mem.eql(u8, db_name, "main");
+    const is_cte_table = db_name.len == 0 and state.allowed_ctes.len > 0 and
+        listed(a, state.allowed_ctes);
     const origin_ok = origin == null or
         (state.allowed_ctes.len > 0 and listed(orig, state.allowed_ctes));
+    const table_ok = readable_table(policy, a) or is_json_each or is_cte_table;
     const allowed = switch (action) {
         21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
         // SQLite omits the database and column for a table-only read, such as count(*).
@@ -1049,9 +1052,9 @@ pub fn authorize(
         // (a CTE, a schema prefix with a comment, the temp schema).
         // json_each is a read-only table-valued JSON function whose input columns are
         // independently authorized by SQLITE_READ.
-        20 => (readable_table(policy, a) or is_json_each or is_cte_table) and readable_column(b) and
+        20 => table_ok and readable_column(b) and
             (policy == .snapshot or (origin_ok and
-                (std.mem.eql(u8, db_name, "main") or
+                (is_main or
                     (db_name.len == 0 and (b.len == 0 or is_json_each or is_cte_table))))),
         31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
         // Snapshots allow the read-only schema pragma set; session and external connections
@@ -1337,7 +1340,7 @@ pub fn open_admitted_db(
     const args: DbArgs = .{
         .name = db_name,
         .sql = "",
-        .schema = false,
+        .schema = true,
         .project = project_hint,
     };
     if (project_hint.len == 0 and place.peer_resolver == null) {
