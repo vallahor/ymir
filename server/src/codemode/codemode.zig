@@ -37,6 +37,17 @@ const catalog_module = @import("catalog.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
+const unified_edit = @import("unified_edit.zig");
+const unified_grep = @import("unified_grep.zig");
+const unified_read = @import("unified_read.zig");
+const run_dispatch = @import("run_dispatch.zig");
+const capability_search = @import("capability_search.zig");
+const recipes = @import("recipes.zig");
+const http_egress = @import("http_egress.zig");
+const wait_loop = @import("wait_loop.zig");
+const query_session = @import("../runner/query_session.zig");
+const vault = @import("../vault/root.zig");
+const keepwarm_module = @import("../agent/keepwarm.zig");
 const helpers = @import("helpers.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
@@ -81,6 +92,49 @@ pub const ContextBudget = context_budget.ContextBudget;
 pub const ContextTier = context_budget.ContextTier;
 pub const PayloadKind = context_budget.PayloadKind;
 pub const WindowGuard = context_budget.WindowGuard;
+pub const WaitPolicy = wait_loop.WaitPolicy;
+pub const WaitProgress = wait_loop.WaitProgress;
+
+/// Sink for visible wait auto-rewait status lines (`wait_loop.format_status`).
+pub const WaitStatusSink = struct {
+    context: *anyopaque,
+    emit: *const fn (context: *anyopaque, line: []const u8) void,
+};
+
+/// Monotonic millisecond clock override for deterministic wait-loop tests.
+pub const WaitClock = struct {
+    context: *anyopaque,
+    now_ms: *const fn (context: *anyopaque) u64,
+};
+
+/// Closed error set for `http{}` outbound transports.
+pub const HttpTransportError = Allocator.Error || error{TransportFailed};
+
+/// Optional HTTP transport hook for `http{}` egress (used for production TLS/HTTP or deterministic
+/// tests). Receives a validated, policy-approved `PreparedHttpEgress` and returns raw upstream
+/// response data to be scrubbed by `http_egress.redact_response`.
+pub const HttpTransport = struct {
+    context: *anyopaque,
+    send: *const fn (
+        context: *anyopaque,
+        gpa: Allocator,
+        prepared: *const http_egress.PreparedHttpEgress,
+    ) HttpTransportError!http_egress.RawHttpResponse,
+};
+
+/// Vault-backed egress configuration for codemode `http{}`.
+pub const HttpEgressOptions = struct {
+    vault_store: ?*vault.VaultStore = null,
+    handle_table: ?*const vault.HandleTable = null,
+    calling_run_id: []const u8 = "",
+    resolved_ips: []const std.Io.net.IpAddress = &.{},
+    require_approval: bool = false,
+    approval_answer: ?vault.ApprovalAnswer = null,
+    grant_allowed_hosts: ?[]const vault.HostRule = null,
+    grant_allowed_placements: ?vault.PlacementSet = null,
+    grant_expires_at_ms: i64 = 0,
+    transport: ?HttpTransport = null,
+};
 
 pub const Catalog = catalog_module.Catalog;
 pub const Tool = catalog_module.Tool;
@@ -320,6 +374,19 @@ pub const Options = struct {
     /// JSON text of the call's `params`: the script's global `params`, decoded before the
     /// script runs. "": no global.
     params: []const u8 = "",
+    /// Optional session-scoped virtual handle store for composable `grep{}` / `read{}` / `edit{}`
+    /// `qid` handles. When null, a run-local store is created lazily.
+    virtual_handles: ?*query_session.VirtualHandleStore = null,
+    /// Optional vault-backed HTTP egress configuration for bare `http{}`.
+    http_egress: ?HttpEgressOptions = null,
+    /// Optional auto-rewait policy for waiting codemode blocks (`wait_loop.zig`).
+    wait_policy: ?wait_loop.WaitPolicy = null,
+    /// Optional keepwarm state probe for visible wait progress lines and threshold notices.
+    keepwarm: ?*const keepwarm_module = null,
+    /// Optional callback receiving visible wait status lines (`wait_loop.format_status`).
+    on_wait_status: ?WaitStatusSink = null,
+    /// Optional monotonic millisecond clock override for deterministic wait-loop tests.
+    wait_now_ms: ?WaitClock = null,
 };
 
 threadlocal var thread_mcp_call_budget_ms: u32 = 0;
@@ -614,6 +681,36 @@ const Runner = struct {
     always_line: u32 = 0,
     /// The first cleanup error can also be the engine's final error; show it once.
     cleanup_error: []const u8 = "",
+    /// Run-local virtual handle store used when `options.virtual_handles` is null.
+    local_handles: ?query_session.VirtualHandleStore = null,
+    /// Monotonic counter for `grep{}`-produced `qid` handles (`q<N>-gr`).
+    grep_qid_seq: u32 = 0,
+    /// Set when a waiting slice timed out under `wait_policy` and should enter `WaitController`.
+    wait_still_waiting: bool = false,
+    /// Visible status lines emitted during auto-rewait slices.
+    wait_status_lines: std.ArrayList([]const u8) = .empty,
+
+    fn deinit_local_handles(runner: *Runner) void {
+        if (runner.local_handles) |*store| {
+            store.deinit();
+            runner.local_handles = null;
+        }
+    }
+
+    fn handle_store(runner: *Runner) *query_session.VirtualHandleStore {
+        if (runner.options.virtual_handles) |shared| return shared;
+        if (runner.local_handles == null) {
+            const alloc = runner.gpa orelse runner.arena;
+            runner.local_handles = query_session.VirtualHandleStore.init(alloc);
+        }
+        return &runner.local_handles.?;
+    }
+
+    fn handle_store_const(runner: *const Runner) ?*const query_session.VirtualHandleStore {
+        if (runner.options.virtual_handles) |shared| return shared;
+        if (runner.local_handles) |*local| return local;
+        return null;
+    }
 
     // Reserve in dispatch order. An interrupted gate or wait can leave the slot unfinished.
     fn start_op(runner: *Runner, target: catalog_module.CallName, bytes_in: usize) ?u32 {
@@ -748,6 +845,30 @@ pub fn run(
     }
     var kept: ?*resume_module.Kept = null;
     if (options.kept) |slot| {
+        switch (try resume_module.parse_continue(gpa, arena, script)) {
+            .other => {},
+            .usage => return refusal(
+                arena,
+                resume_module.REFUSED_HEAD,
+                resume_module.CONTINUE_USAGE,
+                script.len,
+            ),
+            .alone => return refusal(
+                arena,
+                resume_module.REFUSED_HEAD,
+                resume_module.CONTINUE_ALONE,
+                script.len,
+            ),
+            .spec => |spec| return resume_run(
+                gpa,
+                arena,
+                catalog,
+                slot,
+                spec.to_args(),
+                script.len,
+                options,
+            ),
+        }
         switch (try resume_module.form(gpa, arena, script)) {
             .other => {},
             .usage => return refusal(
@@ -1239,6 +1360,7 @@ fn run_parsed(
         .top_spans = parser.ast.top_spans.items,
         .revert = revert_of(gpa, options),
     };
+    defer runner.deinit_local_handles();
     defer drain_prefetched(gpa, catalog, runner.local_prefetched);
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const run_options: engine.Options = .{
@@ -1263,13 +1385,26 @@ fn run_parsed(
     runner.lua_bytes = guard.used;
     runner.lua_bytes_max = guard.limit;
     runner.elapsed_ms = @intCast(@max(0, runner.clock.since(runner.clock.started_ms)));
-    const end = ran catch |e| switch (e) {
+    var end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
     };
+    if (kept) |k| {
+        if (try drive_wait_loop(
+            &runner,
+            k,
+            options.kept.?,
+            host,
+            &parser.ast,
+            &end,
+            false,
+        )) |notice_result| {
+            return notice_result;
+        }
+    }
     // The engine rejects an oversized tree before it initializes the evaluator.
     if (parser.ast.nodes.len <= ast_module.NODES_MAX) {
         runner.native_scratch_capacity = ev.json_buf.capacity;
@@ -1347,6 +1482,7 @@ fn resume_run(
     }
     var runner: Runner = .{
         .arena = arena,
+        .gpa = gpa,
         .catalog = catalog,
         .options = options,
         .tools = try run_tools(arena, catalog, options.bash_preferred),
@@ -1357,7 +1493,13 @@ fn resume_run(
         .top_spans = parser.ast.top_spans.items,
         .revert = revert_of(gpa, options),
     };
+    defer runner.deinit_local_handles();
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
+    if (args.mode == .continue_wait) {
+        if (k.wait_ctrl) |*ctrl| {
+            ctrl.continue_window(wait_now_ms_of(options));
+        }
+    }
     const slots = try resume_module.first_slots(
         &k.ev,
         &k.tree,
@@ -1393,13 +1535,24 @@ fn resume_run(
     runner.lua_bytes_max = k.guard.limit;
     runner.native_scratch_capacity = k.ev.json_buf.capacity;
     runner.elapsed_ms = @intCast(@max(0, runner.clock.since(runner.clock.started_ms)));
-    const end = resumed catch |e| switch (e) {
+    var end = resumed catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
     };
+    if (try drive_wait_loop(
+        &runner,
+        k,
+        slot,
+        host,
+        &parser.ast,
+        &end,
+        args.mode == .continue_wait,
+    )) |notice_result| {
+        return notice_result;
+    }
     if (runner.write_failed) return error.OutOfMemory;
     const gated = try gate_end(&runner, end);
     const keep = try keep_plan(&runner, k, slot, end, &parser.ast);
@@ -1467,9 +1620,14 @@ fn keep_plan(
     }
     if (point >= spans.len) return false;
     const insert = at < point;
-    // A replace keeps the run only when a statement follows the failed one.
+    const rest_bytes = tree.source.len - spans[at].start;
+    // A replace keeps a failed run only when a statement follows the failed one.
     if (!insert and point + 1 >= spans.len) return false;
-    if (tree.source.len - spans[at].start < resume_module.RESUME_MIN_REST) return false;
+    if (!resume_module.should_keep(.failed, rest_bytes, k.memory.queryCapacity(), k.guard.over)) {
+        return false;
+    }
+    k.kind = .failed;
+    k.wait_ctrl = null;
     k.tree = tree.*;
     k.slots = slots;
     k.at = at;
@@ -1480,7 +1638,7 @@ fn keep_plan(
     runner.resume_text = try resume_module.stop_text(
         runner.arena,
         tree,
-        .{ .id = k.id, .at = at, .point = point, .insert = insert },
+        .{ .id = k.id, .at = at, .point = point, .insert = insert, .kind = .failed },
     );
     return true;
 }
@@ -1660,6 +1818,7 @@ pub fn stream_run(
     else
         engine.run_streamed(gpa, host, source, run_options, gate);
     try drain_handles(&s.runner, s.runner.handles.len);
+    s.runner.deinit_local_handles();
     s.end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
@@ -2288,6 +2447,13 @@ fn setup(ev: *Eval) LuaFailure!void {
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
     const helper_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const mcp_table = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "mcp", value.table_value(mcp_table));
+    var has_read = false;
+    var has_edit = false;
+    var has_grep = false;
+    var has_find = false;
+    var has_shell = false;
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
@@ -2305,11 +2471,56 @@ fn setup(ev: *Eval) LuaFailure!void {
         } else {
             try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
         }
-        // skill{...} is a global where the host has the skill tool.
-        if (std.mem.eql(u8, tool.name, "skill")) {
-            try value.raw_set_str(&ev.o, ev.arena, ev.globals, "skill", f);
+        // Mount connected MCP tools into nested `mcp.<server>.<tool>` namespace (while keeping
+        // `tools.mcp__<server>__<tool>` working as silent alias).
+        if (std.mem.startsWith(u8, tool.name, "mcp__")) {
+            const rest = tool.name["mcp__".len..];
+            if (std.mem.indexOf(u8, rest, "__")) |sep| {
+                const srv = rest[0..sep];
+                const member = rest[sep + 2 ..];
+                if (srv.len > 0 and member.len > 0) {
+                    const existing = value.raw_get_str(&ev.o, mcp_table, srv);
+                    const srv_tbl = if (existing.kind == .table) existing.u.t else blk: {
+                        const fresh = try value.new_table(&ev.o, ev.arena, 0, .none);
+                        try value.raw_set_str(
+                            &ev.o,
+                            ev.arena,
+                            mcp_table,
+                            srv,
+                            value.table_value(fresh),
+                        );
+                        break :blk fresh;
+                    };
+                    try value.raw_set_str(&ev.o, ev.arena, srv_tbl, member, f);
+                }
+            }
         }
+        const BareTool = enum { skill, read, edit, write, grep, find, ls, bash, powershell };
+        if (std.meta.stringToEnum(BareTool, tool.name)) |bt| switch (bt) {
+            .skill => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "skill", f),
+            .read => has_read = true,
+            .edit => has_edit = true,
+            .write => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "write", f),
+            .grep => has_grep = true,
+            .find => {
+                has_find = true;
+                try value.raw_set_str(&ev.o, ev.arena, ev.globals, "find", f);
+            },
+            .ls => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ls", f),
+            .bash => {
+                has_shell = true;
+                try value.raw_set_str(&ev.o, ev.arena, ev.globals, "bash", f);
+            },
+            .powershell => has_shell = true,
+        };
     }
+    if (has_read) try lib.set_fn(ev, ev.globals, "read", lua_unified_read);
+    if (has_edit) try lib.set_fn(ev, ev.globals, "edit", lua_unified_edit);
+    if (has_grep or has_find) try lib.set_fn(ev, ev.globals, "grep", lua_unified_grep);
+    if (has_shell) try lib.set_fn(ev, ev.globals, "run", lua_run);
+    try lib.set_fn(ev, ev.globals, "http", lua_http);
+    try lib.set_fn(ev, ev.globals, "help", lua_help);
+    try setup_recipe(ev);
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
     try lib.set_fn(ev, ev.globals, "read_json", lua_read_json);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
@@ -4334,8 +4545,34 @@ const Link = struct {
         .claim = claim,
     };
 
+    const UNIFIED_VTABLE: file_helpers.Files.VTable = .{
+        .read = read,
+        .find = find,
+        .write = write,
+        .claim = claim,
+        .auto_claim = claim,
+        .resolve_qid = resolve_qid,
+    };
+
     fn files(link: *Link, replace: bool) file_helpers.Files {
         return .{ .context = link, .vtable = if (replace) &REPLACE_VTABLE else &VTABLE };
+    }
+
+    fn unified_files(link: *Link) file_helpers.Files {
+        return .{ .context = link, .vtable = &UNIFIED_VTABLE };
+    }
+
+    fn resolve_qid(
+        context: *anyopaque,
+        arena: Allocator,
+        qid: []const u8,
+    ) LuaFailure!file_helpers.QidLookup {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const store = link.runner.handle_store_const() orelse return .unknown;
+        const handle = store.get(qid) orelse return .unknown;
+        const out = try arena.alloc([]const u8, handle.paths.len);
+        for (handle.paths, out) |src, *dst| dst.* = try arena.dupe(u8, src);
+        return .{ .found = out };
     }
 
     fn effect_of(link: *Link, kind: harness_catalog.Kind) catalog_module.Effect {
@@ -5421,6 +5658,15 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             return lib.ret2(ev, NIL, text);
         }
         return lib.ret1(ev, text);
+    }
+    // Auto-rewait controller: when wait_policy + kept slot are active and a wait slice
+    // times out, unwind the statement cleanly so `drive_wait_loop` can re-run it natively
+    // (0 model turns) or emit the compact threshold `Notice:` asking for `continue{run="rN"}`.
+    if (waits and runner.options.wait_policy != null and runner.options.kept != null and
+        !result.failed and is_wait_timeout(result.details_json))
+    {
+        runner.wait_still_waiting = true;
+        return eval.throw(ev, WAIT_SLICE_SENTINEL);
     }
     // External MCP budget timeout: return graceful non-error slice_limited table.
     if (waits and runner.options.mcp_call_budget_ms > 0 and !result.failed and
@@ -7871,6 +8117,1910 @@ test "codemode: admitted owner timeout blocks later effects" {
     try testing.expectEqual(1, runner.calls.items.len);
     try testing.expectEqual(@as(?Stop, .timed_out), runner.stop);
     try testing.expect(ev.stopped);
+}
+
+// ---- Stage 2A composable bare globals, recipes, http egress, capability help, and wait loop
+
+const WAIT_SLICE_SENTINEL = "__ymir_wait_still_waiting__";
+
+fn wait_now_ms_of(options: Options) u64 {
+    if (options.wait_now_ms) |clk| return clk.now_ms(clk.context);
+    if (options.io) |io| {
+        const ms = Clock.now_ms(io);
+        return if (ms > 0) @intCast(ms) else 0;
+    }
+    return 0;
+}
+
+fn emit_wait_status(runner: *Runner, line: []const u8) Allocator.Error!void {
+    try runner.wait_status_lines.append(runner.arena, line);
+    if (runner.options.on_wait_status) |sink| {
+        sink.emit(sink.context, line);
+    }
+    if (runner.options.observer) |obs| {
+        if (obs.status) |bind| {
+            if (bind(obs.context, runner.arena, runner.observed)) |st| {
+                st.publish(st.context, line);
+            }
+        }
+    }
+}
+
+/// Drives native auto-rewait slices with keepwarm up to threshold when a waiting statement
+/// times out with `.still_waiting`. Returns a non-null `Result` only when the threshold is
+/// reached and the run is kept as `KeepKind.waiting` with a compact `Notice:`.
+fn drive_wait_loop(
+    runner: *Runner,
+    k: *resume_module.Kept,
+    slot: *resume_module.Slot,
+    host: lua_host.Host,
+    active_tree: *const ast_module.Ast,
+    end: *engine.End,
+    is_continue: bool,
+) Allocator.Error!?Result {
+    const policy = runner.options.wait_policy orelse return null;
+    if (end.* != .failed or !runner.wait_still_waiting) return null;
+
+    const initial_now = wait_now_ms_of(runner.options);
+    var local_ctrl: wait_loop.WaitController = undefined;
+    const ctrl: *wait_loop.WaitController = if (is_continue and k.wait_ctrl != null)
+        &k.wait_ctrl.?
+    else blk: {
+        const run_id = if (k.id > 0) k.id else slot.next_id();
+        const started_ms: u64 = if (runner.options.wait_now_ms != null)
+            initial_now
+        else if (runner.clock.started_ms > 0)
+            @intCast(runner.clock.started_ms)
+        else
+            initial_now;
+        local_ctrl = wait_loop.WaitController.init(run_id, policy, started_ms);
+        break :blk &local_ctrl;
+    };
+
+    var safety: u32 = 0;
+    while (end.* == .failed and runner.wait_still_waiting and
+        safety <= wait_loop.MAX_ATTEMPTS_LIMIT) : (safety += 1)
+    {
+        const now_ms = wait_now_ms_of(runner.options);
+        const kw_pings: u32 = if (runner.options.keepwarm) |kw| kw.ping_count() else 0;
+        const kw_live: bool = if (runner.options.keepwarm) |kw|
+            kw.is_active(@intCast(now_ms))
+        else
+            policy.keepwarm_enabled;
+
+        if (runner.options.stop.load(.acquire)) {
+            _ = ctrl.on_slice(.cancelled, now_ms, kw_pings, kw_live);
+            runner.wait_still_waiting = false;
+            return null;
+        }
+
+        const dec = ctrl.on_slice(.still_waiting, now_ms, kw_pings, kw_live);
+        const status_line = try wait_loop.format_status(
+            runner.arena,
+            dec.progress,
+            dec.keepwarm_active,
+        );
+        try emit_wait_status(runner, status_line);
+
+        switch (dec.action) {
+            .re_run => {
+                const kept_slots = k.ev.kept_slots orelse {
+                    runner.wait_still_waiting = false;
+                    return null;
+                };
+                const stmt_idx = k.ev.stmt_index;
+                runner.wait_still_waiting = false;
+                runner.err = "";
+                runner.failed_tool = "";
+                runner.failed_err = "";
+                runner.waited_ms = 0;
+                runner.gate_line = 0;
+                runner.gate_failed = false;
+                runner.gate_err = "";
+
+                const rerun = engine.resume_tree(
+                    &k.ev,
+                    host,
+                    active_tree.*,
+                    stmt_idx,
+                    kept_slots,
+                    .{ .lib_ctx = runner, .keep = true },
+                );
+                try drain_handles(runner, runner.handles.len);
+                runner.lua_bytes = k.guard.used;
+                runner.lua_bytes_max = k.guard.limit;
+                runner.elapsed_ms = @intCast(@max(0, runner.clock.since(runner.clock.started_ms)));
+                end.* = rerun catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.WriteFailed => return error.OutOfMemory,
+                    error.LuaError => unreachable,
+                };
+                if (end.* == .done) {
+                    const done_ms = wait_now_ms_of(runner.options);
+                    const done_pings: u32 = if (runner.options.keepwarm) |kw|
+                        kw.ping_count()
+                    else
+                        0;
+                    const done_live: bool = if (runner.options.keepwarm) |kw|
+                        kw.is_active(@intCast(done_ms))
+                    else
+                        policy.keepwarm_enabled;
+                    _ = ctrl.on_slice(.completed, done_ms, done_pings, done_live);
+                    return null;
+                }
+                if (end.* == .failed and !runner.wait_still_waiting) {
+                    const fail_ms = wait_now_ms_of(runner.options);
+                    _ = ctrl.on_slice(.failed, fail_ms, kw_pings, kw_live);
+                    return null;
+                }
+            },
+            .emit_notice => {
+                const kept_slots = k.ev.kept_slots orelse {
+                    runner.wait_still_waiting = false;
+                    return null;
+                };
+                if (!resume_module.should_keep(
+                    .waiting,
+                    0,
+                    k.memory.queryCapacity(),
+                    k.guard.over,
+                )) {
+                    runner.wait_still_waiting = false;
+                    return null;
+                }
+                k.kind = .waiting;
+                k.id = ctrl.run_id;
+                k.tree = active_tree.*;
+                k.slots = kept_slots;
+                k.at = k.ev.stmt_index;
+                k.point = k.ev.stmt_index;
+                k.insert = false;
+                k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
+                k.wait_ctrl = ctrl.*;
+                slot.put(k);
+
+                const notice = try wait_loop.format_threshold_notice(runner.arena, ctrl);
+                const body = if (runner.texts.items.len > 0)
+                    try runner.arena.print("{s}\n{s}", .{ runner.texts.items, notice })
+                else
+                    notice;
+                return .{
+                    .text = body,
+                    .failed = false,
+                    .state_changed = runner.state_changed,
+                    .tool_calls = @intCast(runner.calls.items.len),
+                    .nested = runner.nested.items,
+                    .ops = runner.ops[0..runner.ops_len],
+                    .ops_dropped = runner.ops_dropped,
+                };
+            },
+            .finish => break,
+        }
+    }
+    return null;
+}
+
+fn set_val(ev: *Eval, tbl: TableId, key: []const u8, v: Value) LuaFailure!void {
+    try value.raw_set_str(&ev.o, ev.arena, tbl, key, v);
+}
+
+fn set_str(ev: *Eval, tbl: TableId, key: []const u8, s: []const u8) LuaFailure!void {
+    try value.raw_set_str(&ev.o, ev.arena, tbl, key, try value.str_copy(&ev.o, ev.arena, s));
+}
+
+fn set_idx(ev: *Eval, tbl: TableId, idx: usize, v: Value) LuaFailure!void {
+    try value.raw_set(&ev.o, ev.arena, tbl, value.int_value(@intCast(idx)), v);
+}
+
+fn set_idx_str(ev: *Eval, tbl: TableId, idx: usize, s: []const u8) LuaFailure!void {
+    try set_idx(ev, tbl, idx, try value.str_copy(&ev.o, ev.arena, s));
+}
+
+fn normalize_root_path(p: []const u8) []const u8 {
+    return if (p.len == 1 and p[0] == '.') "" else p;
+}
+
+fn json_value_to_lua(ev: *Eval, jv: std.json.Value) LuaFailure!Value {
+    const encoded = try std.json.Stringify.valueAlloc(ev.arena, jv, .{});
+    return json.decode(ev, try value.str_copy(&ev.o, ev.arena, encoded));
+}
+
+fn lua_string_list(ev: *Eval, tbl: TableId) LuaFailure![]const []const u8 {
+    const len: usize = @intCast(@max(@as(i64, 0), value.raw_len(&ev.o, tbl)));
+    var list: std.ArrayList([]const u8) = .empty;
+    for (1..len + 1) |idx| {
+        const item = value.raw_get(&ev.o, tbl, value.int_value(@intCast(idx)));
+        if (item.kind != .string) {
+            return eval.throw_at_caller(ev, "expected a list of strings");
+        }
+        try list.append(ev.arena, value.as_str(&ev.o, item));
+    }
+    return list.items;
+}
+
+fn has_unified_read_options(ev: *Eval, tbl: TableId) bool {
+    const keys = [_][]const u8{
+        "whole",
+        "lines",
+        "json",
+        "jsonl",
+        "tail",
+        "region",
+        "paths",
+        "qid",
+        "symbols",
+        "match",
+        "match_regex",
+        "max_bytes",
+    };
+    for (keys) |k| {
+        const v = value.raw_get_str(&ev.o, tbl, k);
+        if (v.kind != .nil and !(v.kind == .bool and !v.u.b)) return true;
+    }
+    return false;
+}
+
+fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const given = lib.arg(args, 0);
+
+    // Positional string shorthand: read("path.zig") -> read{path="path.zig"}.
+    var fields_val = given;
+    if (given.kind == .string) {
+        const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_val(ev, tbl, "path", given);
+        fields_val = value.table_value(tbl);
+    }
+
+    // Standard path/offset/limit/outline/symbol delegates cleanly to the catalog `read` tool.
+    if (fields_val.kind != .table or !has_unified_read_options(ev, fields_val.u.t)) {
+        const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
+        if (tools_tbl.kind == .table) {
+            const read_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "read");
+            if (read_fn.kind == .function) {
+                var fwd: [3]Value = undefined;
+                var n: usize = 0;
+                if (args.len > 0) {
+                    fwd[0] = fields_val;
+                    n = 1;
+                    for (args[1..@min(args.len, 3)]) |a| {
+                        fwd[n] = a;
+                        n += 1;
+                    }
+                }
+                return eval.call_value(ev, read_fn, fwd[0..n]);
+            }
+        }
+        return eval.throw(ev, "read: tool is not available");
+    }
+
+    const tbl = fields_val.u.t;
+    var req: unified_read.ReadRequest = .{};
+    const path_v = value.raw_get_str(&ev.o, tbl, "path");
+    if (path_v.kind == .string) req.path = value.as_str(&ev.o, path_v);
+
+    const paths_v = value.raw_get_str(&ev.o, tbl, "paths");
+    if (paths_v.kind == .string) {
+        // Ergonomic composition: read{paths=r.qid} resolves the VirtualHandleStore qid.
+        req.qid = value.as_str(&ev.o, paths_v);
+    } else if (paths_v.kind == .table) {
+        req.paths = try lua_string_list(ev, paths_v.u.t);
+    }
+
+    const qid_v = value.raw_get_str(&ev.o, tbl, "qid");
+    if (qid_v.kind == .string) req.qid = value.as_str(&ev.o, qid_v);
+
+    const off_v = value.raw_get_str(&ev.o, tbl, "offset");
+    if (off_v.kind == .int and off_v.u.i > 0) req.offset = @intCast(off_v.u.i);
+    const lim_v = value.raw_get_str(&ev.o, tbl, "limit");
+    if (lim_v.kind == .int and lim_v.u.i > 0) req.limit = @intCast(lim_v.u.i);
+
+    req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole"));
+    req.lines = value.truthy(value.raw_get_str(&ev.o, tbl, "lines"));
+    req.json = value.truthy(value.raw_get_str(&ev.o, tbl, "json"));
+    req.jsonl = value.truthy(value.raw_get_str(&ev.o, tbl, "jsonl"));
+    req.outline = value.truthy(value.raw_get_str(&ev.o, tbl, "outline"));
+
+    const sym_v = value.raw_get_str(&ev.o, tbl, "symbol");
+    if (sym_v.kind == .string) req.symbol = value.as_str(&ev.o, sym_v);
+    const syms_v = value.raw_get_str(&ev.o, tbl, "symbols");
+    if (syms_v.kind == .table) req.symbols = try lua_string_list(ev, syms_v.u.t);
+
+    const reg_v = value.raw_get_str(&ev.o, tbl, "region");
+    if (reg_v.kind == .int and reg_v.u.i > 0) {
+        req.region = .{ .line = @intCast(reg_v.u.i) };
+    } else if (reg_v.kind == .table) {
+        const line_v = value.raw_get_str(&ev.o, reg_v.u.t, "line");
+        if (line_v.kind != .int or line_v.u.i <= 0) {
+            return eval.throw_at_caller(ev, "read: region.line must be a positive integer");
+        }
+        const ctx_v = value.raw_get_str(&ev.o, reg_v.u.t, "context");
+        req.region = .{
+            .line = @intCast(line_v.u.i),
+            .context = if (ctx_v.kind == .int and ctx_v.u.i >= 0) @intCast(ctx_v.u.i) else 0,
+        };
+    }
+
+    const tail_v = value.raw_get_str(&ev.o, tbl, "tail");
+    if (tail_v.kind == .int and tail_v.u.i > 0) {
+        req.tail = @intCast(tail_v.u.i);
+    } else if (tail_v.kind == .bool and tail_v.u.b) {
+        req.tail = 20;
+    }
+
+    const match_v = value.raw_get_str(&ev.o, tbl, "match");
+    if (match_v.kind == .string) req.match = value.as_str(&ev.o, match_v);
+    req.match_regex = value.truthy(value.raw_get_str(&ev.o, tbl, "match_regex"));
+    const max_b_v = value.raw_get_str(&ev.o, tbl, "max_bytes");
+    if (max_b_v.kind == .int and max_b_v.u.i > 0) req.max_bytes = @intCast(max_b_v.u.i);
+
+    // Enforce PolicyGate on every target path (including qid-resolved paths) before reading.
+    var gate_paths: std.ArrayList([]const u8) = .empty;
+    if (req.path) |p| try gate_paths.append(ev.arena, p);
+    for (req.paths) |p| try gate_paths.append(ev.arena, p);
+    if (req.qid) |qid| {
+        const store = runner.handle_store_const() orelse {
+            return eval.throw_at_caller(
+                ev,
+                try unified_read.format_error(ev.arena, error.UnknownHandle, qid),
+            );
+        };
+        const handle = store.get(qid) orelse {
+            return eval.throw_at_caller(
+                ev,
+                try unified_read.format_error(ev.arena, error.UnknownHandle, qid),
+            );
+        };
+        for (handle.paths) |p| try gate_paths.append(ev.arena, p);
+    }
+    for (gate_paths.items) |p| {
+        const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = p }, .{});
+        const checked = try gate_check_path(ev, "read", gate_json);
+        if (checked.refused) |why| return eval.throw(ev, why);
+    }
+
+    // Native unified_read path when a workspace root and Io are available.
+    if (runner.options.root.len > 0 and runner.options.io != null) {
+        const ctx: unified_read.ReadContext = .{
+            .io = runner.options.io.?,
+            .root_path = runner.options.root,
+            .handles = runner.handle_store_const(),
+            .finder = if (runner.options.explore) |ex| ex.finder else null,
+            .max_output_bytes = req.max_bytes,
+        };
+        const res = unified_read.execute(ev.arena, &ctx, req) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const target = req.path orelse req.qid orelse "";
+                return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, err, target),
+                );
+            },
+        };
+        return lib.ret1(ev, try read_result_to_lua(ev, res));
+    }
+
+    // Fallback when running over a fake catalog without a real root directory.
+    if (req.path) |p| {
+        const rf = try read_file(ev, p);
+        if (rf.err.len > 0) return eval.throw_at_caller(ev, rf.err);
+        if (rf.binary) {
+            return eval.throw_at_caller(
+                ev,
+                try unified_read.format_error(ev.arena, error.BinaryFile, p),
+            );
+        }
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_str(ev, out, "path", p);
+        if (req.json) {
+            const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, rf.content));
+            try set_val(ev, out, "data", decoded);
+            try set_val(ev, out, "json", decoded);
+            try set_str(ev, out, "mode", "json");
+        } else if (req.lines) {
+            const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
+            var it = std.mem.splitScalar(u8, rf.content, '\n');
+            var idx: usize = 1;
+            while (it.next()) |ln| : (idx += 1) {
+                try set_idx_str(ev, arr, idx, ln);
+            }
+            try set_val(ev, out, "lines", value.table_value(arr));
+            try set_str(ev, out, "mode", "lines");
+        } else {
+            try set_str(ev, out, "mode", "whole");
+        }
+        try set_str(ev, out, "content", rf.content);
+        try set_str(ev, out, "text", rf.content);
+        return lib.ret1(ev, helpers.text_result(ev, out));
+    }
+    return eval.throw_at_caller(ev, "read: workspace root is unavailable for batch/qid reads");
+}
+
+fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_str(ev, out, "mode", @tagName(res.mode));
+    try set_val(ev, out, "truncated", value.bool_value(res.truncated));
+    try set_str(ev, out, "text", res.text);
+
+    const entries_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (res.entries, 0..) |entry, idx| {
+        try set_idx_str(ev, paths_tbl, idx + 1, entry.path);
+
+        const et = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_str(ev, et, "path", entry.path);
+        try set_val(ev, et, "first", value.int_value(@intCast(entry.first)));
+        try set_val(ev, et, "last", value.int_value(@intCast(entry.last)));
+        try set_val(ev, et, "total", value.int_value(@intCast(entry.total)));
+        try set_val(ev, et, "truncated", value.bool_value(entry.truncated));
+        switch (entry.payload) {
+            .text => |s| try set_str(ev, et, "content", s),
+            .lines => |ls| {
+                const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                for (ls, 0..) |ln, li| try set_idx_str(ev, ltbl, li + 1, ln);
+                try set_val(ev, et, "lines", value.table_value(ltbl));
+            },
+            .json_value => |jv| {
+                const dv = try json_value_to_lua(ev, jv);
+                try set_val(ev, et, "data", dv);
+                try set_val(ev, et, "json", dv);
+            },
+            .jsonl_values => |jvs| {
+                const rtbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                for (jvs, 0..) |jv, ri| {
+                    try set_idx(ev, rtbl, ri + 1, try json_value_to_lua(ev, jv));
+                }
+                try set_val(ev, et, "rows", value.table_value(rtbl));
+            },
+            .outline => |items| {
+                const itbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                for (items, 0..) |it, ii| {
+                    const row = try value.new_table(&ev.o, ev.arena, 0, .object);
+                    try set_str(ev, row, "name", it.name);
+                    try set_str(ev, row, "kind", it.kind);
+                    try set_val(ev, row, "first", value.int_value(@intCast(it.first)));
+                    try set_val(ev, row, "last", value.int_value(@intCast(it.last)));
+                    try set_val(ev, row, "depth", value.int_value(@intCast(it.depth)));
+                    if (it.parent) |par| try set_str(ev, row, "parent", par);
+                    if (it.signature.len > 0) try set_str(ev, row, "signature", it.signature);
+                    try set_idx(ev, itbl, ii + 1, value.table_value(row));
+                }
+                try set_val(ev, et, "items", value.table_value(itbl));
+            },
+        }
+        try set_idx(ev, entries_tbl, idx + 1, value.table_value(et));
+
+        if (res.entries.len == 1 and res.mode != .batch) {
+            try set_str(ev, out, "path", entry.path);
+            try set_val(ev, out, "first", value.int_value(@intCast(entry.first)));
+            try set_val(ev, out, "last", value.int_value(@intCast(entry.last)));
+            try set_val(ev, out, "total", value.int_value(@intCast(entry.total)));
+            switch (entry.payload) {
+                .text => |s| try set_str(ev, out, "content", s),
+                .lines => try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines")),
+                .json_value => {
+                    const dv = value.raw_get_str(&ev.o, et, "data");
+                    try set_val(ev, out, "data", dv);
+                    try set_val(ev, out, "json", dv);
+                },
+                .jsonl_values => try set_val(ev, out, "rows", value.raw_get_str(&ev.o, et, "rows")),
+                .outline => try set_val(ev, out, "items", value.raw_get_str(&ev.o, et, "items")),
+            }
+        }
+    }
+    try set_val(ev, out, "entries", value.table_value(entries_tbl));
+    try set_val(ev, out, "paths", value.table_value(paths_tbl));
+    return helpers.text_result(ev, out);
+}
+
+fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const fields = lib.arg(args, 0);
+    if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
+    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        ev.arena,
+        encoded,
+        .{},
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE),
+    };
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    const outcome = try unified_edit.edit(ev.arena, link.unified_files(), parsed);
+    if (outcome.failed) {
+        if (outcome.read_error and ev.protected == 0) {
+            return eval.throw_at_caller(ev, outcome.text);
+        }
+        return eval.throw_at_caller(ev, outcome.text);
+    }
+    const details_str = try value.str_copy(&ev.o, ev.arena, outcome.details_json);
+    const result = try json.decode(ev, details_str);
+    if (result.kind != .table) return lib.ret1(ev, result);
+    return lib.ret1(ev, helpers.text_result(ev, result.u.t));
+}
+
+fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const given = lib.arg(args, 0);
+    var fields_val = given;
+    if (given.kind == .nil) {
+        const empty_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+        fields_val = value.table_value(empty_tbl);
+    } else if (given.kind == .string) {
+        const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_val(ev, tbl, "pattern", given);
+        fields_val = value.table_value(tbl);
+    } else if (given.kind != .table) {
+        return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
+    }
+
+    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
+    const req = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return eval.throw_at_caller(
+            ev,
+            try unified_grep.format_error(ev.arena, err, ""),
+        ),
+    };
+
+    // Enforce PolicyGate before scanning files.
+    const gate_tool = if (req.pattern != null) "grep" else "find";
+    if (try gate_check(ev, gate_tool, encoded)) |why| return eval.throw(ev, why);
+
+    if (runner.options.root.len > 0 and runner.options.io != null) {
+        const ctx: unified_grep.GrepContext = .{
+            .io = runner.options.io.?,
+            .root_path = runner.options.root,
+            .finder = if (runner.options.explore) |ex| ex.finder else null,
+            .stop = runner.options.stop,
+        };
+        const res = unified_grep.execute(ev.arena, &ctx, req) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return eval.throw_at_caller(
+                ev,
+                try unified_grep.format_error(ev.arena, err, req.path),
+            ),
+        };
+        runner.grep_qid_seq += 1;
+        const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
+        const store = runner.handle_store();
+        _ = try res.register_handle(store, qid, encoded);
+        return lib.ret1(ev, try grep_result_to_lua(ev, res, qid));
+    }
+
+    // Fallback when running over a fake catalog without a real workspace root.
+    const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
+    if (tools_tbl.kind == .table) {
+        const target = value.raw_get_str(&ev.o, tools_tbl.u.t, gate_tool);
+        if (target.kind == .function) {
+            const opts_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_val(ev, opts_tbl, "structured", value.bool_value(true));
+            const out_vals = try eval.call_value(
+                ev,
+                target,
+                &.{ fields_val, value.table_value(opts_tbl) },
+            );
+            const res_val = if (out_vals.len > 0) out_vals[0] else NIL;
+            if (res_val.kind == .table) {
+                runner.grep_qid_seq += 1;
+                const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
+                try set_str(ev, res_val.u.t, "qid", qid);
+                return lib.ret1(ev, helpers.text_result(ev, res_val.u.t));
+            }
+            return out_vals;
+        }
+    }
+    return eval.throw(ev, "grep: tool is not available");
+}
+
+fn grep_result_to_lua(
+    ev: *Eval,
+    res: unified_grep.GrepResult,
+    qid: []const u8,
+) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_str(ev, out, "mode", @tagName(res.mode));
+    try set_str(ev, out, "qid", qid);
+    try set_val(ev, out, "total", value.int_value(@intCast(res.total)));
+    try set_val(ev, out, "truncated", value.bool_value(res.truncated));
+    try set_str(ev, out, "text", res.text);
+
+    const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (res.unique_paths, 0..) |path, idx| {
+        try set_idx_str(ev, paths_tbl, idx + 1, path);
+    }
+    try set_val(ev, out, "paths", value.table_value(paths_tbl));
+
+    const rows_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    switch (res.rows) {
+        .content => |items| for (items, 0..) |row, idx| {
+            const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_str(ev, rt, "path", row.path);
+            try set_val(ev, rt, "line", value.int_value(@intCast(row.line)));
+            try set_val(ev, rt, "col", value.int_value(@intCast(row.col)));
+            try set_str(ev, rt, "text", row.text);
+            if (row.symbol) |sym| try set_str(ev, rt, "symbol", sym);
+            if (row.kind) |knd| try set_str(ev, rt, "kind", knd);
+            try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
+        },
+        .files => |items| for (items, 0..) |row, idx| {
+            const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_str(ev, rt, "path", row.path);
+            try set_val(ev, rt, "size", value.int_value(@intCast(row.size)));
+            try set_str(ev, rt, "ext", row.ext);
+            try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
+        },
+        .count => |items| for (items, 0..) |row, idx| {
+            const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_str(ev, rt, "path", row.path);
+            try set_val(ev, rt, "count", value.int_value(@intCast(row.count)));
+            try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
+        },
+    }
+    try set_val(ev, out, "rows", value.table_value(rows_tbl));
+    return helpers.text_result(ev, out);
+}
+
+fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (argv, 0..) |arg, idx| {
+        if (idx > 0) try out.append(arena, ' ');
+        try out.append(arena, '\'');
+        for (arg) |ch| {
+            if (ch == '\'') {
+                try out.appendSlice(arena, "'\\''");
+            } else {
+                try out.append(arena, ch);
+            }
+        }
+        try out.append(arena, '\'');
+    }
+    return out.items;
+}
+
+fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const given = lib.arg(args, 0);
+    var cmd_opt: ?[]const u8 = null;
+    var argv_opt: ?[]const []const u8 = null;
+    var has_background = false;
+    var has_cwd = false;
+    var tbl_opt: ?TableId = null;
+
+    if (given.kind == .string) {
+        cmd_opt = value.as_str(&ev.o, given);
+    } else if (given.kind == .table) {
+        const tbl = given.u.t;
+        tbl_opt = tbl;
+        const c1 = value.raw_get_str(&ev.o, tbl, "cmd");
+        const c2 = value.raw_get_str(&ev.o, tbl, "command");
+        const av = value.raw_get_str(&ev.o, tbl, "argv");
+        if (c1.kind != .nil and c2.kind != .nil) {
+            return eval.throw_at_caller(ev, "run: pass either cmd or command, not both");
+        }
+        if (c1.kind == .string) cmd_opt = value.as_str(&ev.o, c1);
+        if (c2.kind == .string) cmd_opt = value.as_str(&ev.o, c2);
+        if (av.kind == .table) {
+            const list = try lua_string_list(ev, av.u.t);
+            if (list.len == 0) {
+                return eval.throw_at_caller(ev, "run: argv must be a non-empty list of strings");
+            }
+            argv_opt = list;
+        } else if (av.kind != .nil) {
+            return eval.throw_at_caller(ev, "run: argv must be a list of strings");
+        }
+        has_background = value.truthy(value.raw_get_str(&ev.o, tbl, "background"));
+        has_cwd = value.raw_get_str(&ev.o, tbl, "cwd").kind != .nil;
+    } else {
+        return eval.throw_at_caller(
+            ev,
+            "run: pass run{cmd=\"...\"}, run{command=\"...\"}, or run{argv={\"...\"}}",
+        );
+    }
+
+    if ((cmd_opt != null) == (argv_opt != null)) {
+        return eval.throw_at_caller(
+            ev,
+            "run: give exactly one of cmd/command (string) or argv (list of strings)",
+        );
+    }
+
+    const input: run_dispatch.RunInput = if (argv_opt) |av|
+        .{ .argv = av }
+    else
+        .{ .command = cmd_opt.? };
+    const shell_cmd = if (argv_opt) |av|
+        try quote_argv_for_shell(ev.arena, av)
+    else
+        cmd_opt.?;
+
+    // Enforce PolicyGate BEFORE native classification or shell dispatch.
+    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .command = shell_cmd }, .{});
+    if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+
+    const plan = try run_dispatch.classify(ev.arena, input);
+    const has_root = runner.options.root.len > 0 and runner.options.io != null;
+    switch (plan) {
+        .native => |fast| {
+            if (!has_background and !has_cwd and has_root) {
+                if (try execute_native_fast_path(ev, runner, fast)) |body| {
+                    const hint = try run_dispatch.format_native_hint(ev.arena, fast);
+                    const full = if (body.len > 0)
+                        try ev.arena.print("{s}\n{s}", .{ body, hint })
+                    else
+                        hint;
+                    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+                    try set_val(ev, out, "ok", value.bool_value(true));
+                    try set_val(ev, out, "exit", value.int_value(0));
+                    try set_val(ev, out, "native", value.bool_value(true));
+                    try set_str(ev, out, "hint", hint);
+                    try set_str(ev, out, "stdout", body);
+                    try set_str(ev, out, "text", full);
+                    return lib.ret1(ev, helpers.text_result(ev, out));
+                }
+            }
+        },
+        .shell_fallback => {},
+    }
+
+    // Fallback to catalog `bash` tool (preserving argv quoting safely).
+    const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
+    if (tools_tbl.kind != .table) return eval.throw(ev, "run: shell tool is not available");
+    const bash_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "bash");
+    if (bash_fn.kind != .function) return eval.throw(ev, "run: bash tool is not available");
+
+    const bash_args = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_str(ev, bash_args, "command", shell_cmd);
+    if (tbl_opt) |tbl| {
+        const passthrough = [_][]const u8{
+            "timeout", "cwd", "background", "job", "wait", "expect", "structured",
+        };
+        for (passthrough) |k| {
+            const v = value.raw_get_str(&ev.o, tbl, k);
+            if (v.kind != .nil) try set_val(ev, bash_args, k, v);
+        }
+    }
+    if (args.len > 1) {
+        return eval.call_value(ev, bash_fn, &.{ value.table_value(bash_args), args[1] });
+    }
+    return eval.call_value(ev, bash_fn, &.{value.table_value(bash_args)});
+}
+
+fn execute_native_fast_path(
+    ev: *Eval,
+    runner: *Runner,
+    fast: run_dispatch.NativeFastPath,
+) LuaFailure!?[]const u8 {
+    const io = runner.options.io orelse return null;
+    const root = runner.options.root;
+    switch (fast) {
+        .read_file => |fr| {
+            const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
+            const res = unified_read.execute(
+                ev.arena,
+                &ctx,
+                .{ .path = fr.path, .whole = true },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, err, fr.path),
+                ),
+            };
+            return res.text;
+        },
+        .read_head => |fr| {
+            const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
+            const res = unified_read.execute(ev.arena, &ctx, .{
+                .path = fr.path,
+                .offset = 1,
+                .limit = fr.lines orelse 10,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, err, fr.path),
+                ),
+            };
+            return res.text;
+        },
+        .read_tail => |fr| {
+            const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
+            const res = unified_read.execute(ev.arena, &ctx, .{
+                .path = fr.path,
+                .tail = fr.lines orelse 10,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, err, fr.path),
+                ),
+            };
+            return res.text;
+        },
+        .line_count => |fr| {
+            const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
+            const res = unified_read.execute(ev.arena, &ctx, .{
+                .path = fr.path,
+                .lines = true,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, err, fr.path),
+                ),
+            };
+            const total: u32 = if (res.entries.len > 0) res.entries[0].total else 0;
+            return try ev.arena.print("{d} {s}", .{ total, fr.path });
+        },
+        .stat => |st| {
+            const stat_fn = value.raw_get_str(&ev.o, ev.globals, "stat");
+            if (stat_fn.kind != .function) return null;
+            const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_str(ev, tbl, "path", st.path);
+            const vals = try eval.call_value(ev, stat_fn, &.{value.table_value(tbl)});
+            if (vals.len > 0 and vals[0].kind == .table) {
+                const tv = value.raw_get_str(&ev.o, vals[0].u.t, "text");
+                if (tv.kind == .string) return value.as_str(&ev.o, tv);
+            }
+            return "";
+        },
+        .disk_free => |df| {
+            const df_fn = value.raw_get_str(&ev.o, ev.globals, "disk_free");
+            if (df_fn.kind != .function) return null;
+            const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            if (df.path) |dp| try set_str(ev, tbl, "path", dp);
+            const vals = try eval.call_value(ev, df_fn, &.{value.table_value(tbl)});
+            if (vals.len > 0 and vals[0].kind == .table) {
+                const tv = value.raw_get_str(&ev.o, vals[0].u.t, "text");
+                if (tv.kind == .string) return value.as_str(&ev.o, tv);
+            }
+            return "";
+        },
+        .list_dir => |ld| {
+            const ctx: unified_grep.GrepContext = .{
+                .io = io,
+                .root_path = root,
+                .stop = runner.options.stop,
+            };
+            const res = unified_grep.execute(ev.arena, &ctx, .{
+                .pattern = null,
+                .path = normalize_root_path(ld.path),
+                .depth = ld.max_depth orelse 1,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_grep.format_error(ev.arena, err, ld.path),
+                ),
+            };
+            return res.text;
+        },
+        .find_files => |ff| {
+            const ctx: unified_grep.GrepContext = .{
+                .io = io,
+                .root_path = root,
+                .stop = runner.options.stop,
+            };
+            const res = unified_grep.execute(ev.arena, &ctx, .{
+                .pattern = null,
+                .path = normalize_root_path(ff.path),
+                .glob = ff.glob,
+                .depth = ff.max_depth,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_grep.format_error(ev.arena, err, ff.path),
+                ),
+            };
+            return res.text;
+        },
+        .grep => |fg| {
+            const ctx: unified_grep.GrepContext = .{
+                .io = io,
+                .root_path = root,
+                .stop = runner.options.stop,
+            };
+            const res = unified_grep.execute(ev.arena, &ctx, .{
+                .pattern = fg.pattern,
+                .path = normalize_root_path(fg.path),
+                .glob = fg.glob,
+                .regex = !fg.fixed_strings,
+                .case = if (fg.ignore_case) .insensitive else .sensitive,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return eval.throw_at_caller(
+                    ev,
+                    try unified_grep.format_error(ev.arena, err, fg.path),
+                ),
+            };
+            return res.text;
+        },
+        .git_read => |gr| {
+            const git_tbl = value.raw_get_str(&ev.o, ev.globals, "git");
+            if (git_tbl.kind != .table) return null;
+            const verb_fn = value.raw_get_str(&ev.o, git_tbl.u.t, @tagName(gr.op));
+            if (verb_fn.kind != .function) return null;
+            const args_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            if (gr.op == .diff and gr.staged) {
+                try set_val(ev, args_tbl, "staged", value.bool_value(true));
+            }
+            if (gr.op == .log) {
+                if (gr.limit) |lim| {
+                    try set_val(ev, args_tbl, "limit", value.int_value(@intCast(lim)));
+                }
+            }
+            if (gr.op == .show) {
+                if (gr.rev) |rev| {
+                    if (std.mem.indexOfScalar(u8, rev, ':') != null) {
+                        try set_str(ev, args_tbl, "spec", rev);
+                    } else {
+                        try set_str(ev, args_tbl, "rev", rev);
+                    }
+                }
+                if (gr.path) |gp| try set_str(ev, args_tbl, "path", gp);
+            } else if (gr.path) |gp| {
+                const plist = try value.new_table(&ev.o, ev.arena, 0, .array);
+                try set_idx_str(ev, plist, 1, gp);
+                try set_val(ev, args_tbl, "paths", value.table_value(plist));
+            }
+            const vals = try eval.call_value(ev, verb_fn, &.{value.table_value(args_tbl)});
+            if (vals.len > 0 and vals[0].kind == .table) {
+                const tv = value.raw_get_str(&ev.o, vals[0].u.t, "text");
+                if (tv.kind == .string) return value.as_str(&ev.o, tv);
+            }
+            return "";
+        },
+    }
+}
+
+fn lua_kv_table(ev: *Eval, tbl: TableId) LuaFailure![]const http_egress.KeyValue {
+    var out: std.ArrayList(http_egress.KeyValue) = .empty;
+    var key = NIL;
+    while (value.table_next(&ev.o, tbl, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string or next.v.kind != .string) {
+            return eval.throw_at_caller(
+                ev,
+                "http: headers and query maps must have string keys and string values",
+            );
+        }
+        try out.append(ev.arena, .{
+            .name = value.as_str(&ev.o, next.k),
+            .value = value.as_str(&ev.o, next.v),
+        });
+    }
+    return out.items;
+}
+
+fn parse_one_cred_binding(
+    ev: *Eval,
+    tbl: TableId,
+) LuaFailure!http_egress.RawCredentialBinding {
+    const hv = value.raw_get_str(&ev.o, tbl, "handle");
+    const pv = value.raw_get_str(&ev.o, tbl, "placement");
+    const tv = value.raw_get_str(&ev.o, tbl, "target");
+    const vp = value.raw_get_str(&ev.o, tbl, "value_prefix");
+    const pref = value.raw_get_str(&ev.o, tbl, "prefix");
+    if (hv.kind != .string or pv.kind != .string or tv.kind != .string) {
+        return eval.throw_at_caller(
+            ev,
+            "http: credential binding requires string handle, placement, and target",
+        );
+    }
+    const prefix_str = if (vp.kind == .string)
+        value.as_str(&ev.o, vp)
+    else if (pref.kind == .string)
+        value.as_str(&ev.o, pref)
+    else
+        "";
+    return .{
+        .handle = value.as_str(&ev.o, hv),
+        .placement = value.as_str(&ev.o, pv),
+        .target = value.as_str(&ev.o, tv),
+        .value_prefix = prefix_str,
+    };
+}
+
+fn lua_credential_bindings(
+    ev: *Eval,
+    v: Value,
+) LuaFailure![]const http_egress.RawCredentialBinding {
+    if (v.kind == .nil) return &.{};
+    if (v.kind != .table) return eval.throw_at_caller(ev, "http: credentials/auth must be a table");
+    var out: std.ArrayList(http_egress.RawCredentialBinding) = .empty;
+    const len: usize = @intCast(@max(@as(i64, 0), value.raw_len(&ev.o, v.u.t)));
+    if (len > 0) {
+        for (1..len + 1) |idx| {
+            const item = value.raw_get(&ev.o, v.u.t, value.int_value(@intCast(idx)));
+            if (item.kind != .table) {
+                return eval.throw_at_caller(ev, "http: each credential binding must be a table");
+            }
+            try out.append(ev.arena, try parse_one_cred_binding(ev, item.u.t));
+        }
+    } else if (value.raw_get_str(&ev.o, v.u.t, "handle").kind != .nil) {
+        try out.append(ev.arena, try parse_one_cred_binding(ev, v.u.t));
+    }
+    return out.items;
+}
+
+fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) {
+        return eval.throw_at_caller(
+            ev,
+            "Error: http{}: expected a table.\n" ++
+                "Next step: call http{method=\"GET\", url=\"https://...\"}.",
+        );
+    }
+    const tbl = given.u.t;
+    const method_v = value.raw_get_str(&ev.o, tbl, "method");
+    const url_v = value.raw_get_str(&ev.o, tbl, "url");
+    if (url_v.kind != .string) {
+        return eval.throw_at_caller(
+            ev,
+            "Error: http{}: missing required string field `url`.\n" ++
+                "Next step: pass url=\"https://...\".",
+        );
+    }
+    const method_str = if (method_v.kind == .string) value.as_str(&ev.o, method_v) else "GET";
+    const url_str = value.as_str(&ev.o, url_v);
+
+    const headers_v = value.raw_get_str(&ev.o, tbl, "headers");
+    const headers: []const http_egress.KeyValue = if (headers_v.kind == .table)
+        try lua_kv_table(ev, headers_v.u.t)
+    else
+        &.{};
+    const query_v = value.raw_get_str(&ev.o, tbl, "query");
+    const query_params: []const http_egress.KeyValue = if (query_v.kind == .table)
+        try lua_kv_table(ev, query_v.u.t)
+    else
+        &.{};
+
+    var body_kind: []const u8 = "none";
+    var body_content: []const u8 = "";
+    const bk_v = value.raw_get_str(&ev.o, tbl, "body_kind");
+    const body_v = value.raw_get_str(&ev.o, tbl, "body");
+    const json_v = value.raw_get_str(&ev.o, tbl, "json");
+    if (bk_v.kind == .string) body_kind = value.as_str(&ev.o, bk_v);
+    if (json_v.kind != .nil) {
+        body_kind = "json";
+        body_content = try ev.arena.dupe(u8, try json.encode(ev, &.{json_v}));
+    } else if (body_v.kind == .string) {
+        if (bk_v.kind == .nil) body_kind = "text";
+        body_content = value.as_str(&ev.o, body_v);
+    } else if (body_v.kind == .table) {
+        if (bk_v.kind == .nil) body_kind = "json";
+        body_content = try ev.arena.dupe(u8, try json.encode(ev, &.{body_v}));
+    }
+
+    const creds_v = blk: {
+        const a = value.raw_get_str(&ev.o, tbl, "credential_bindings");
+        if (a.kind != .nil) break :blk a;
+        const b = value.raw_get_str(&ev.o, tbl, "credentials");
+        if (b.kind != .nil) break :blk b;
+        break :blk value.raw_get_str(&ev.o, tbl, "auth");
+    };
+    const bindings = try lua_credential_bindings(ev, creds_v);
+
+    const timeout_v = value.raw_get_str(&ev.o, tbl, "timeout_ms");
+    const timeout_ms: u32 = if (timeout_v.kind == .int and timeout_v.u.i >= 0)
+        @intCast(@min(timeout_v.u.i, std.math.maxInt(u32)))
+    else
+        http_egress.DEFAULT_TIMEOUT_MS;
+
+    const max_resp_v = value.raw_get_str(&ev.o, tbl, "max_response_bytes");
+    const max_response_bytes: usize = if (max_resp_v.kind == .int and max_resp_v.u.i >= 0)
+        @intCast(max_resp_v.u.i)
+    else
+        http_egress.DEFAULT_MAX_RESPONSE_BYTES;
+
+    var parsed_outcome = try http_egress.parse_request(gpa, .{
+        .method = method_str,
+        .url = url_str,
+        .headers = headers,
+        .query = query_params,
+        .body_kind = body_kind,
+        .body_content = body_content,
+        .credential_bindings = bindings,
+        .timeout_ms = timeout_ms,
+        .max_response_bytes = max_response_bytes,
+    });
+    defer parsed_outcome.deinit(gpa);
+
+    const parsed_req = switch (parsed_outcome) {
+        .ok => |p| p.request,
+        .invalid => |fail| {
+            const msg = try ev.arena.dupe(u8, fail.message);
+            return eval.throw_at_caller(ev, msg);
+        },
+    };
+
+    // Enforce PolicyGate before egress preparation or network transmission (zero secrets).
+    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{
+        .method = method_str,
+        .url = url_str,
+        .credentials = bindings.len,
+    }, .{});
+    if (try gate_check(ev, "http", gate_json)) |why| return eval.throw(ev, why);
+
+    const cfg = runner.options.http_egress;
+    var prepared: http_egress.PreparedHttpEgress = undefined;
+    var prepared_owned = false;
+    defer if (prepared_owned) prepared.deinit(gpa);
+
+    if (parsed_req.credential_bindings.len > 0) {
+        const http_cfg = cfg orelse return eval.throw_at_caller(
+            ev,
+            "Error: http{}: vault egress is not configured for credential handles.\n" ++
+                "Next step: configure vault egress in this session or omit credential bindings.",
+        );
+        const vs = http_cfg.vault_store orelse return eval.throw_at_caller(
+            ev,
+            "Error: http{}: vault store is unavailable for credential handles.",
+        );
+        const ht = http_cfg.handle_table orelse return eval.throw_at_caller(
+            ev,
+            "Error: http{}: credential handle table is unavailable.",
+        );
+        const now_ms: i64 = if (runner.options.io) |io| Clock.now_ms(io) else 0;
+        var prep_out = http_egress.prepare_egress(gpa, vs, ht, parsed_req, .{
+            .calling_run_id = http_cfg.calling_run_id,
+            .resolved_ips = http_cfg.resolved_ips,
+            .now_ms = now_ms,
+            .require_approval = http_cfg.require_approval,
+            .approval_answer = http_cfg.approval_answer,
+            .grant_allowed_hosts = http_cfg.grant_allowed_hosts,
+            .grant_allowed_placements = http_cfg.grant_allowed_placements,
+            .grant_expires_at_ms = http_cfg.grant_expires_at_ms,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const msg = try ev.arena.print(
+                    "Error: http{{}}: vault egress preparation failed ({s}).",
+                    .{@errorName(err)},
+                );
+                return eval.throw_at_caller(ev, msg);
+            },
+        };
+        switch (prep_out) {
+            .prepared => |p| {
+                prepared = p;
+                prepared_owned = true;
+            },
+            .invalid => |*fail| {
+                defer fail.deinit(gpa);
+                return eval.throw_at_caller(ev, try ev.arena.dupe(u8, fail.message));
+            },
+            .denied => |*den| {
+                defer den.deinit(gpa);
+                return eval.throw_at_caller(ev, try ev.arena.dupe(u8, den.message));
+            },
+        }
+    } else {
+        var val_out = try http_egress.validate_request(gpa, parsed_req);
+        defer val_out.deinit(gpa);
+        const target = switch (val_out) {
+            .ok => |t| t,
+            .invalid => |fail| {
+                return eval.throw_at_caller(ev, try ev.arena.dupe(u8, fail.message));
+            },
+        };
+        const first_ip: ?std.Io.net.IpAddress = if (cfg) |c|
+            (if (c.resolved_ips.len > 0) c.resolved_ips[0] else null)
+        else
+            null;
+        prepared = .{
+            .method = parsed_req.method,
+            .target = target,
+            .resolved_ip = first_ip,
+            .redirect_behavior = .unhandled,
+            .accept_encoding = null,
+            .outbound_url = try vault.SecretBuf.copy(gpa, parsed_req.url),
+            .outbound_body = try vault.SecretBuf.copy(gpa, parsed_req.body.content),
+            .injected_headers = try gpa.alloc(http_egress.InjectedHeader, 0),
+            .prepared_bindings = try gpa.alloc(vault.PreparedEgress, 0),
+            .timeout_ms = parsed_req.timeout_ms,
+            .max_response_bytes = parsed_req.max_response_bytes,
+        };
+        prepared_owned = true;
+    }
+
+    // Execute transport and immediately zeroize outbound secrets while keeping redactors alive.
+    var raw_resp: http_egress.RawHttpResponse = undefined;
+    var live_body_buf: ?[]u8 = null;
+    defer if (live_body_buf) |b| gpa.free(b);
+
+    if (cfg != null and cfg.?.transport != null) {
+        const tr = cfg.?.transport.?;
+        raw_resp = tr.send(tr.context, gpa, &prepared) catch |err| {
+            prepared.zeroize_outbound();
+            const msg = try ev.arena.print(
+                "Error: http{{}}: transport failed ({s}).",
+                .{@errorName(err)},
+            );
+            return eval.throw_at_caller(ev, msg);
+        };
+        prepared.zeroize_outbound();
+    } else if (runner.options.io) |io| {
+        const fetched = execute_live_http(gpa, io, &prepared, headers) catch |err| {
+            prepared.zeroize_outbound();
+            const msg = try ev.arena.print(
+                "Error: http{{}}: request failed ({s}).",
+                .{@errorName(err)},
+            );
+            return eval.throw_at_caller(ev, msg);
+        };
+        prepared.zeroize_outbound();
+        live_body_buf = fetched.body;
+        const chunks = try ev.arena.alloc([]const u8, 1);
+        chunks[0] = fetched.body;
+        raw_resp = .{
+            .status = fetched.status,
+            .headers = &.{},
+            .body_chunks = chunks,
+            .content_encoding = null,
+        };
+    } else {
+        prepared.zeroize_outbound();
+        return eval.throw_at_caller(
+            ev,
+            "Error: http{}: no HTTP transport or IO available in this run.",
+        );
+    }
+
+    var redacted = http_egress.redact_response(gpa, &prepared, raw_resp) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const msg = try ev.arena.print(
+                "Error: http{{}}: response redaction failed ({s}).",
+                .{@errorName(err)},
+            );
+            return eval.throw_at_caller(ev, msg);
+        },
+    };
+    defer redacted.deinit(gpa);
+
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, out, "ok", value.bool_value(redacted.ok));
+    try set_val(ev, out, "status", value.int_value(@intCast(redacted.status)));
+    try set_str(ev, out, "body", redacted.body);
+    try set_val(ev, out, "truncated", value.bool_value(redacted.truncated));
+    try set_val(ev, out, "redacted", value.bool_value(redacted.redacted));
+    try set_str(ev, out, "text", redacted.text);
+    const hdr_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    for (redacted.headers) |kv| try set_str(ev, hdr_tbl, kv.name, kv.value);
+    try set_val(ev, out, "headers", value.table_value(hdr_tbl));
+    return lib.ret1(ev, helpers.text_result(ev, out));
+}
+
+const LiveHttpResult = struct {
+    status: u16,
+    body: []u8,
+};
+
+fn execute_live_http(
+    gpa: Allocator,
+    io: std.Io,
+    prepared: *const http_egress.PreparedHttpEgress,
+    extra_headers: []const http_egress.KeyValue,
+) HttpTransportError!LiveHttpResult {
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    var all_headers: std.ArrayList(std.http.Header) = .empty;
+    defer all_headers.deinit(gpa);
+    for (extra_headers) |kv| {
+        try all_headers.append(gpa, .{ .name = kv.name, .value = kv.value });
+    }
+    for (prepared.injected_headers) |ih| {
+        try all_headers.append(gpa, .{ .name = ih.name, .value = ih.value.slice() });
+    }
+
+    const method: std.http.Method = switch (prepared.method) {
+        .get => .GET,
+        .post => .POST,
+        .put => .PUT,
+        .patch => .PATCH,
+        .delete => .DELETE,
+        .head => .HEAD,
+    };
+    var body_out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer body_out.deinit();
+
+    const payload: ?[]const u8 = if (prepared.outbound_body.slice().len > 0)
+        prepared.outbound_body.slice()
+    else
+        null;
+    const fetched = client.fetch(.{
+        .location = .{ .url = prepared.outbound_url.slice() },
+        .method = method,
+        .payload = payload,
+        .extra_headers = all_headers.items,
+        .redirect_behavior = .not_allowed,
+        .response_writer = &body_out.writer,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TransportFailed,
+    };
+    return .{
+        .status = @backingInt(fetched.status),
+        .body = try body_out.toOwnedSlice(),
+    };
+}
+
+fn is_builtin_catalog_tool(name: []const u8) bool {
+    const BuiltinName = enum {
+        read,
+        edit,
+        write,
+        grep,
+        find,
+        ls,
+        bash,
+        powershell,
+        scout,
+        skill,
+        wait,
+        lsp,
+    };
+    return std.meta.stringToEnum(BuiltinName, name) != null;
+}
+
+fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    var query_str: []const u8 = "";
+    var opts: capability_search.SearchOptions = .{};
+
+    const a0 = lib.arg(args, 0);
+    const a1 = lib.arg(args, 1);
+    var opt_tbl: ?TableId = null;
+
+    if (a0.kind == .string) {
+        query_str = value.as_str(&ev.o, a0);
+        if (a1.kind == .table) opt_tbl = a1.u.t;
+    } else if (a0.kind == .table) {
+        const qv = value.raw_get_str(&ev.o, a0.u.t, "query");
+        if (qv.kind == .string) query_str = value.as_str(&ev.o, qv);
+        opt_tbl = a0.u.t;
+    } else if (a0.kind != .nil) {
+        return eval.throw_at_caller(
+            ev,
+            "help: pass help(\"keyword\"), help(), or help{query=\"...\", kind?=\"mcp\", limit?=5}",
+        );
+    }
+
+    if (opt_tbl) |tbl| {
+        const kv = value.raw_get_str(&ev.o, tbl, "kind");
+        if (kv.kind == .string) {
+            opts.kind = capability_search.parse_capability_kind(value.as_str(&ev.o, kv)) catch {
+                return eval.throw_at_caller(
+                    ev,
+                    "help: unknown kind (valid: builtin, mcp, plugin, recipe)",
+                );
+            };
+        }
+        const lv = value.raw_get_str(&ev.o, tbl, "limit");
+        if (lv.kind == .int and lv.u.i > 0) opts.limit = @intCast(lv.u.i);
+    }
+
+    var catalog: std.ArrayList(capability_search.CapabilityEntry) = .empty;
+    // 1. Built-ins.
+    try catalog.appendSlice(ev.arena, &capability_search.BUILTIN_CAPABILITIES);
+
+    // 2. Connected MCP tools (`mcp.<server>.<tool>`) and plugins from `runner.tools`.
+    for (runner.tools) |tool| {
+        if (!tool.listed) continue;
+        if (std.mem.startsWith(u8, tool.name, "mcp__")) {
+            const rest = tool.name["mcp__".len..];
+            if (std.mem.indexOf(u8, rest, "__")) |sep| {
+                const srv = rest[0..sep];
+                const member = rest[sep + 2 ..];
+                if (srv.len > 0 and member.len > 0) {
+                    const disp = try ev.arena.print("mcp.{s}.{s}", .{ srv, member });
+                    const sig = try ev.arena.print("{s}{{...}}", .{disp});
+                    const ex = try ev.arena.print("{s}{{}}", .{disp});
+                    const tags = try ev.arena.dupe([]const u8, &.{ "mcp", srv, member });
+                    const sum = if (tool.description.len > 0)
+                        tool.description
+                    else
+                        "Connected MCP tool";
+                    try catalog.append(ev.arena, .{
+                        .name = disp,
+                        .kind = .mcp,
+                        .summary = sum,
+                        .signature = sig,
+                        .example = ex,
+                        .tags = tags,
+                        .args = tool.fields,
+                    });
+                }
+            }
+        } else if (!is_builtin_catalog_tool(tool.name)) {
+            const sig = try ev.arena.print("{s}{{...}}", .{tool.name});
+            const ex = try ev.arena.print("{s}{{}}", .{tool.name});
+            const tags = try ev.arena.dupe([]const u8, &.{ "plugin", tool.name });
+            const sum = if (tool.description.len > 0) tool.description else "Connected plugin tool";
+            try catalog.append(ev.arena, .{
+                .name = tool.name,
+                .kind = .plugin,
+                .summary = sum,
+                .signature = sig,
+                .example = ex,
+                .tags = tags,
+                .args = tool.fields,
+            });
+        }
+    }
+
+    // 3. Workspace recipes from `.ymir/recipes/*.lua`.
+    var loaded_recipes: []recipes.RecipeMeta = &.{};
+    defer if (loaded_recipes.len > 0) recipes.free_recipe_list(gpa, loaded_recipes);
+    if (runner.options.root.len > 0 and runner.options.io != null) {
+        const io = runner.options.io.?;
+        if (std.Io.Dir.cwd().openDir(io, runner.options.root, .{})) |root_dir| {
+            var dir = root_dir;
+            defer dir.close(io);
+            if (recipes.list_recipes(gpa, io, dir)) |list| {
+                loaded_recipes = list;
+                for (list) |meta| {
+                    var tag_list: std.ArrayList([]const u8) = .empty;
+                    try tag_list.append(ev.arena, "recipe");
+                    try tag_list.append(ev.arena, meta.name);
+                    var arg_names: std.ArrayList([]const u8) = .empty;
+                    for (meta.inputs) |inp| {
+                        try tag_list.append(ev.arena, inp.name);
+                        try arg_names.append(ev.arena, inp.name);
+                    }
+                    const sig = try ev.arena.print(
+                        "recipe.run{{name=\"{s}\", args={{...}}}}",
+                        .{meta.name},
+                    );
+                    const ex = try ev.arena.print(
+                        "recipe.run{{name=\"{s}\", args={{}}}}",
+                        .{meta.name},
+                    );
+                    const sum = if (meta.description.len > 0)
+                        meta.description
+                    else
+                        "Workspace Lua recipe";
+                    try catalog.append(ev.arena, .{
+                        .name = meta.name,
+                        .kind = .recipe,
+                        .summary = sum,
+                        .signature = sig,
+                        .example = ex,
+                        .tags = tag_list.items,
+                        .args = arg_names.items,
+                    });
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const rendered = capability_search.format_help(
+        gpa,
+        catalog.items,
+        query_str,
+        opts,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.QueryTooLong => return eval.throw_at_caller(ev, "help: query exceeds 256 bytes"),
+        error.TooManyCapabilities => return eval.throw_at_caller(
+            ev,
+            "help: capability catalog limit exceeded",
+        ),
+    };
+    defer gpa.free(rendered);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, rendered));
+}
+
+fn setup_recipe(ev: *Eval) LuaFailure!void {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try lib.set_fn(ev, tbl, "list", lua_recipe_list);
+    try lib.set_fn(ev, tbl, "save", lua_recipe_save);
+    try lib.set_fn(ev, tbl, "load", lua_recipe_load);
+    try lib.set_fn(ev, tbl, "run", lua_recipe_run);
+    try set_val(ev, ev.globals, "recipe", value.table_value(tbl));
+}
+
+const RecipeRoot = struct { io: std.Io, dir: std.Io.Dir };
+
+fn open_recipe_root(ev: *Eval, runner: *const Runner) LuaFailure!RecipeRoot {
+    const io = runner.options.io orelse {
+        return eval.throw_at_caller(ev, "recipe: no file IO in this run");
+    };
+    if (runner.options.root.len == 0) {
+        return eval.throw_at_caller(ev, "recipe: workspace root is unavailable");
+    }
+    const dir = std.Io.Dir.cwd().openDir(io, runner.options.root, .{}) catch {
+        return eval.throw_at_caller(ev, "recipe: cannot open workspace root");
+    };
+    return .{ .io = io, .dir = dir };
+}
+
+fn recipe_inputs_to_lua(ev: *Eval, inputs: []const recipes.InputSpec) LuaFailure!Value {
+    const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (inputs, 0..) |inp, idx| {
+        const it = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_str(ev, it, "name", inp.name);
+        try set_str(ev, it, "type", @tagName(inp.kind));
+        try set_val(ev, it, "required", value.bool_value(inp.required));
+        if (inp.default_text) |d| try set_str(ev, it, "default", d);
+        if (inp.description.len > 0) try set_str(ev, it, "description", inp.description);
+        try set_idx(ev, arr, idx + 1, value.table_value(it));
+    }
+    return value.table_value(arr);
+}
+
+fn lua_recipe_list(ev: *Eval, _: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    var root = try open_recipe_root(ev, runner);
+    defer root.dir.close(root.io);
+
+    const list = recipes.list_recipes(gpa, root.io, root.dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print("Error: recipe.list: failed ({s}).", .{@errorName(err)}),
+        ),
+    };
+    defer recipes.free_recipe_list(gpa, list);
+
+    const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var summary: std.ArrayList(u8) = .empty;
+    for (list, 0..) |meta, idx| {
+        const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_str(ev, rt, "name", meta.name);
+        try set_str(ev, rt, "description", meta.description);
+        try set_str(ev, rt, "path", meta.source_path);
+        try set_val(ev, rt, "inputs", try recipe_inputs_to_lua(ev, meta.inputs));
+        try set_idx(ev, arr, idx + 1, value.table_value(rt));
+        if (idx > 0) try summary.append(ev.arena, '\n');
+        try summary.print(ev.arena, "- {s}: {s}", .{ meta.name, meta.description });
+    }
+    if (list.len == 0) try summary.appendSlice(ev.arena, "(no recipes)");
+
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, out, "recipes", value.table_value(arr));
+    try set_val(ev, out, "count", value.int_value(@intCast(list.len)));
+    try set_str(ev, out, "text", summary.items);
+    return lib.ret1(ev, helpers.text_result(ev, out));
+}
+
+fn lua_recipe_save(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) {
+        return eval.throw_at_caller(
+            ev,
+            "recipe.save: expected table {name, description?, inputs?, body}",
+        );
+    }
+    const tbl = given.u.t;
+    const name_v = value.raw_get_str(&ev.o, tbl, "name");
+    const body_v = blk: {
+        const b = value.raw_get_str(&ev.o, tbl, "body");
+        if (b.kind != .nil) break :blk b;
+        break :blk value.raw_get_str(&ev.o, tbl, "code");
+    };
+    if (name_v.kind != .string or body_v.kind != .string) {
+        return eval.throw_at_caller(ev, "recipe.save: requires string `name` and string `body`");
+    }
+    const name = value.as_str(&ev.o, name_v);
+    const body = value.as_str(&ev.o, body_v);
+    const desc_v = value.raw_get_str(&ev.o, tbl, "description");
+    const desc = if (desc_v.kind == .string) value.as_str(&ev.o, desc_v) else "";
+
+    var specs: std.ArrayList(recipes.InputSpec) = .empty;
+    const inputs_v = value.raw_get_str(&ev.o, tbl, "inputs");
+    if (inputs_v.kind == .table) {
+        const len: usize = @intCast(@max(@as(i64, 0), value.raw_len(&ev.o, inputs_v.u.t)));
+        for (1..len + 1) |idx| {
+            const item = value.raw_get(&ev.o, inputs_v.u.t, value.int_value(@intCast(idx)));
+            if (item.kind != .table) {
+                return eval.throw_at_caller(ev, "recipe.save: each input spec must be a table");
+            }
+            const iname_v = value.raw_get_str(&ev.o, item.u.t, "name");
+            const itype_v = blk: {
+                const t1 = value.raw_get_str(&ev.o, item.u.t, "type");
+                if (t1.kind != .nil) break :blk t1;
+                break :blk value.raw_get_str(&ev.o, item.u.t, "kind");
+            };
+            if (iname_v.kind != .string or itype_v.kind != .string) {
+                return eval.throw_at_caller(
+                    ev,
+                    "recipe.save: input spec requires string `name` and `type`",
+                );
+            }
+            const kind = recipes.parse_input_type(value.as_str(&ev.o, itype_v)) catch {
+                return eval.throw_at_caller(
+                    ev,
+                    "recipe.save: unknown input type (valid: string, integer, number, " ++
+                        "boolean, array, table)",
+                );
+            };
+            const req_v = value.raw_get_str(&ev.o, item.u.t, "required");
+            const def_v = value.raw_get_str(&ev.o, item.u.t, "default");
+            const idesc_v = value.raw_get_str(&ev.o, item.u.t, "description");
+            const required = if (req_v.kind == .bool) req_v.u.b else (def_v.kind == .nil);
+            try specs.append(ev.arena, .{
+                .name = value.as_str(&ev.o, iname_v),
+                .kind = kind,
+                .required = required,
+                .default_text = if (def_v.kind == .string) value.as_str(&ev.o, def_v) else null,
+                .description = if (idesc_v.kind == .string) value.as_str(&ev.o, idesc_v) else "",
+            });
+        }
+    }
+
+    // Validate name & enforce PolicyGate on `.ymir/recipes/<name>.lua` before writing.
+    const rel_path = recipes.recipe_rel_path(gpa, name) catch {
+        return eval.throw_at_caller(
+            ev,
+            "Error: recipe.save: invalid recipe name (use lowercase letters, digits, '_' or '-').",
+        );
+    };
+    defer gpa.free(rel_path);
+    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = rel_path }, .{});
+    if (try gate_check(ev, "write", gate_json)) |why| return eval.throw(ev, why);
+
+    var root = try open_recipe_root(ev, runner);
+    defer root.dir.close(root.io);
+
+    var saved = recipes.save_recipe(gpa, root.io, root.dir, .{
+        .name = name,
+        .description = desc,
+        .inputs = specs.items,
+        .body = body,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print("Error: recipe.save({s}): {s}", .{ name, @errorName(err) }),
+        ),
+    };
+    defer saved.deinit(gpa);
+
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_val(ev, out, "ok", value.bool_value(true));
+    try set_str(ev, out, "name", saved.name);
+    try set_str(ev, out, "path", saved.source_path);
+    try set_str(ev, out, "description", saved.description);
+    const line = try ev.arena.print(
+        "Saved recipe '{s}' to {s}",
+        .{ saved.name, saved.source_path },
+    );
+    try set_str(ev, out, "text", line);
+    return lib.ret1(ev, helpers.text_result(ev, out));
+}
+
+fn lua_recipe_load(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    const given = lib.arg(args, 0);
+    const name: []const u8 = if (given.kind == .string)
+        value.as_str(&ev.o, given)
+    else if (given.kind == .table) blk: {
+        const nv = value.raw_get_str(&ev.o, given.u.t, "name");
+        if (nv.kind != .string) {
+            return eval.throw_at_caller(ev, "recipe.load: requires string `name`");
+        }
+        break :blk value.as_str(&ev.o, nv);
+    } else return eval.throw_at_caller(
+        ev,
+        "recipe.load: pass recipe.load{name=\"...\"} or recipe.load(\"...\")",
+    );
+
+    var root = try open_recipe_root(ev, runner);
+    defer root.dir.close(root.io);
+
+    var meta = recipes.load_recipe(gpa, root.io, root.dir, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RecipeNotFound => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "Error: recipe '{s}' not found.\n" ++
+                    "Next step: call recipe.list{{}} to view saved recipes.",
+                .{name},
+            ),
+        ),
+        else => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print("Error: recipe.load({s}): {s}", .{ name, @errorName(err) }),
+        ),
+    };
+    defer meta.deinit(gpa);
+
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_str(ev, out, "name", meta.name);
+    try set_str(ev, out, "description", meta.description);
+    try set_str(ev, out, "path", meta.source_path);
+    try set_str(ev, out, "body", meta.body);
+    try set_val(ev, out, "inputs", try recipe_inputs_to_lua(ev, meta.inputs));
+    const line = try ev.arena.print(
+        "{s}: {s} ({s})",
+        .{ meta.name, meta.description, meta.source_path },
+    );
+    try set_str(ev, out, "text", line);
+    return lib.ret1(ev, helpers.text_result(ev, out));
+}
+
+fn lua_recipe_args_to_inputs(ev: *Eval, args_tbl: TableId) LuaFailure![]const recipes.NamedInput {
+    var out: std.ArrayList(recipes.NamedInput) = .empty;
+    var key = NIL;
+    while (value.table_next(&ev.o, args_tbl, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) {
+            return eval.throw_at_caller(ev, "recipe.run: args keys must be strings");
+        }
+        const k = value.as_str(&ev.o, next.k);
+        const iv: recipes.InputValue = switch (next.v.kind) {
+            .string => .{ .string = value.as_str(&ev.o, next.v) },
+            .int => .{ .integer = next.v.u.i },
+            .float => .{ .number = next.v.u.f },
+            .bool => .{ .boolean = next.v.u.b },
+            .table => blk: {
+                if (!json.is_object(&ev.o, next.v.u.t) and value.raw_len(&ev.o, next.v.u.t) > 0) {
+                    const list = try lua_string_list(ev, next.v.u.t);
+                    break :blk .{ .array = list };
+                }
+                var entries: std.ArrayList(recipes.TableEntry) = .empty;
+                var tk = NIL;
+                while (value.table_next(&ev.o, next.v.u.t, tk)) |tn| {
+                    if (tn.k.kind == .nil) break;
+                    tk = tn.k;
+                    if (tn.k.kind == .string and tn.v.kind == .string) {
+                        try entries.append(ev.arena, .{
+                            .key = value.as_str(&ev.o, tn.k),
+                            .value = value.as_str(&ev.o, tn.v),
+                        });
+                    }
+                }
+                break :blk .{ .table = entries.items };
+            },
+            else => return eval.throw_at_caller(
+                ev,
+                try ev.arena.print("recipe.run: unsupported argument value for '{s}'", .{k}),
+            ),
+        };
+        try out.append(ev.arena, .{ .name = k, .value = iv });
+    }
+    return out.items;
+}
+
+fn recipe_default_value(ev: *Eval, kind: recipes.InputType, def: []const u8) LuaFailure!Value {
+    const BoolLiteral = enum { true, false };
+    return switch (kind) {
+        .integer => if (std.fmt.parseInt(i64, def, 10)) |n|
+            value.int_value(n)
+        else |_|
+            try value.str_copy(&ev.o, ev.arena, def),
+        .number => if (std.fmt.parseFloat(f64, def)) |f|
+            value.float_value(f)
+        else |_|
+            try value.str_copy(&ev.o, ev.arena, def),
+        .boolean => value.bool_value(std.meta.stringToEnum(BoolLiteral, def) == .true),
+        else => try value.str_copy(&ev.o, ev.arena, def),
+    };
+}
+
+fn lua_recipe_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) {
+        return eval.throw_at_caller(ev, "recipe.run: pass recipe.run{name=\"...\", args?={...}}");
+    }
+    const name_v = value.raw_get_str(&ev.o, given.u.t, "name");
+    if (name_v.kind != .string) {
+        return eval.throw_at_caller(ev, "recipe.run: missing required string `name`");
+    }
+    const name = value.as_str(&ev.o, name_v);
+    const args_v = value.raw_get_str(&ev.o, given.u.t, "args");
+    if (args_v.kind != .nil and args_v.kind != .table) {
+        return eval.throw_at_caller(ev, "recipe.run: `args` must be a table");
+    }
+
+    var root = try open_recipe_root(ev, runner);
+    defer root.dir.close(root.io);
+
+    var meta = recipes.load_recipe(gpa, root.io, root.dir, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RecipeNotFound => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "Error: recipe '{s}' not found.\n" ++
+                    "Next step: call recipe.list{{}} to view saved recipes.",
+                .{name},
+            ),
+        ),
+        else => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print("Error: recipe.run({s}): {s}", .{ name, @errorName(err) }),
+        ),
+    };
+    defer meta.deinit(gpa);
+
+    // Strictly validate declared @input schema BEFORE loading or executing any recipe Lua.
+    const supplied: []const recipes.NamedInput = if (args_v.kind == .table)
+        try lua_recipe_args_to_inputs(ev, args_v.u.t)
+    else
+        &.{};
+    var validation = recipes.validate_inputs(gpa, &meta, supplied) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManySuppliedInputs => return eval.throw_at_caller(
+            ev,
+            "Error: recipe.run: too many supplied arguments.",
+        ),
+    };
+    defer validation.deinit(gpa);
+    if (!validation.ok) {
+        return eval.throw_at_caller(ev, try ev.arena.dupe(u8, validation.error_text));
+    }
+
+    // Build isolated child environment with `args` bound and `__index = ev.globals`.
+    const env_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const env_mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try set_val(ev, env_mt, "__index", value.table_value(ev.globals));
+    ev.o.tables.items(.mt)[@backingInt(env_tbl)] = env_mt;
+
+    const bound_args = try value.new_table(&ev.o, ev.arena, 0, .object);
+    if (args_v.kind == .table) {
+        var key = NIL;
+        while (value.table_next(&ev.o, args_v.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            try value.raw_set(&ev.o, ev.arena, bound_args, next.k, next.v);
+        }
+    }
+    for (meta.inputs) |inp| {
+        if (value.raw_get_str(&ev.o, bound_args, inp.name).kind == .nil) {
+            if (inp.default_text) |def| {
+                try set_val(ev, bound_args, inp.name, try recipe_default_value(ev, inp.kind, def));
+            }
+        }
+    }
+    try set_val(ev, env_tbl, "args", value.table_value(bound_args));
+
+    const load_fn = value.raw_get_str(&ev.o, ev.globals, "load");
+    if (load_fn.kind != .function) return eval.throw(ev, "recipe.run: Lua load is unavailable");
+    const chunk_name = try ev.arena.print("=recipe:{s}", .{meta.name});
+    const loaded = try eval.call_value(ev, load_fn, &.{
+        try value.str_copy(&ev.o, ev.arena, meta.body),
+        try value.str_copy(&ev.o, ev.arena, chunk_name),
+        try value.str_copy(&ev.o, ev.arena, "t"),
+        value.table_value(env_tbl),
+    });
+    if (loaded.len == 0 or loaded[0].kind != .function) {
+        const msg = if (loaded.len > 1 and loaded[1].kind == .string)
+            value.as_str(&ev.o, loaded[1])
+        else
+            "recipe failed to compile";
+        return eval.throw_at_caller(ev, msg);
+    }
+    return eval.call_function(ev, loaded[0].u.func, &.{value.table_value(bound_args)});
+}
+
+test {
+    _ = @import("unified_edit.zig");
+    _ = @import("unified_grep.zig");
+    _ = @import("unified_read.zig");
+    _ = @import("run_dispatch.zig");
+    _ = @import("capability_search.zig");
+    _ = @import("recipes.zig");
+    _ = @import("http_egress.zig");
+    _ = @import("wait_loop.zig");
 }
 
 // reference: src/codemode/lua_jobs_test.odin:150

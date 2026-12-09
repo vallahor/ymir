@@ -124,6 +124,8 @@ pub const Kept = struct {
     insert: bool = false,
     /// When the run stopped, in ms of the awake clock; null: no clock, no TTL.
     stamp_ms: ?i64 = null,
+    /// Active auto-rewait controller preserved across `continue{run="rN"}` windows.
+    wait_ctrl: ?@import("wait_loop.zig").WaitController = null,
 
     pub fn create(gpa: Allocator, mem_limit: usize) Allocator.Error!*Kept {
         const k = try gpa.create(Kept);
