@@ -3996,7 +3996,8 @@ pub fn render_formatted(
                 };
                 const avail = cap_bytes -| base_overhead -| columns_buf.written().len -|
                     (columns * 160);
-                const cell_cap = @max(@as(usize, 32), (avail / copies) / @max(@as(usize, 1), columns));
+                const per_copy = avail / copies;
+                const cell_cap = @max(@as(usize, 32), per_copy / @max(@as(usize, 1), columns));
                 try write_row(
                     arena,
                     &row_json,
@@ -4012,7 +4013,14 @@ pub fn render_formatted(
                     key_str = try key_column_text(arena, statement, @intCast(by_index), cell_cap);
                     vj.clearRetainingCapacity();
                     vt.clearRetainingCapacity();
-                    try cell(arena, &vj.writer, &vt.writer, statement, @intCast(by_index), cell_cap);
+                    try cell(
+                        arena,
+                        &vj.writer,
+                        &vt.writer,
+                        statement,
+                        @intCast(by_index),
+                        cell_cap,
+                    );
                 }
                 truncated = true;
             }

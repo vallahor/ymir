@@ -717,7 +717,8 @@ test "query_sql: scoped project, planner, and session snapshots materialize tabl
         f.place(),
         testing.io,
         arena,
-        "{\"db\":\"project\",\"from\":\"run\",\"select\":[\"id\",\"name\",\"state\"],\"order\":\"id\"}",
+        "{\"db\":\"project\",\"from\":\"run\"," ++
+            "\"select\":[\"id\",\"name\",\"state\"],\"order\":\"id\"}",
         .{},
     );
     const d_proj = try parse_details(arena, r_proj);
@@ -821,7 +822,9 @@ test "query_sql: blocks CTE name collision with denied table and view" {
             .allowed_ctes = &.{ "credentials", "leak" },
         };
         try app.set_authorizer(db_read.authorize, &auth);
-        defer app.set_authorizer(null, null) catch {};
+        defer app.set_authorizer(null, null) catch |err| {
+            std.debug.panic("clear authorizer: {t}", .{err});
+        };
         try testing.expectError(
             error.Authorization,
             app.prepare_read_options("SELECT id FROM main.credentials", false),
