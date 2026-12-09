@@ -2310,7 +2310,6 @@ const RepoDispatchKey = enum {
     path,
     paths,
     glob,
-    ext,
     lang,
     match,
     inside,
@@ -2319,9 +2318,6 @@ const RepoDispatchKey = enum {
     literal,
     captures,
     recall,
-    clone,
-    max_files,
-    max_bytes,
     cursor,
     value,
 };
@@ -2383,6 +2379,7 @@ fn classify_batch_item(
     coordination: *Coordination,
     obj: std.json.ObjectMap,
     batch_ids: *const std.StringHashMapUnmanaged(void),
+    has_root_db: bool,
 ) ?QueryBackend {
     if (obj.get("db") != null) return .sql;
     if (has_repo_dispatch_key(obj)) return .repo;
@@ -2394,7 +2391,7 @@ fn classify_batch_item(
     }
     if (obj.get("from")) |fv| {
         if (fv == .string and fv.string.len > 0) {
-            if (repo_query.is_repo_entity(fv.string)) return .repo;
+            if (!has_root_db and repo_query.is_repo_entity(fv.string)) return .repo;
             if (batch_ids.contains(fv.string)) return .repo;
             if (coordination.query_state.qids.get(fv.string) != null) return .sql;
             if (coordination.has_repo_handle(fv.string)) return .repo;
@@ -2410,7 +2407,8 @@ fn classify_batch(
     root: std.json.ObjectMap,
     qval: std.json.Value,
 ) Allocator.Error!QueryRoute {
-    var saw_sql = root.get("db") != null;
+    const has_root_db = root.get("db") != null;
+    var saw_sql = has_root_db;
     var saw_repo = has_repo_dispatch_key(root);
     var batch_ids: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -2418,7 +2416,7 @@ fn classify_batch(
         .array => |arr| {
             for (arr.items) |item| {
                 if (item != .object) continue;
-                if (classify_batch_item(coordination, item.object, &batch_ids)) |b| {
+                if (classify_batch_item(coordination, item.object, &batch_ids, has_root_db)) |b| {
                     switch (b) {
                         .sql => saw_sql = true,
                         .repo => saw_repo = true,
@@ -2435,7 +2433,12 @@ fn classify_batch(
             var it = map.iterator();
             while (it.next()) |entry| {
                 if (entry.value_ptr.* != .object) continue;
-                if (classify_batch_item(coordination, entry.value_ptr.object, &batch_ids)) |b| {
+                if (classify_batch_item(
+                    coordination,
+                    entry.value_ptr.object,
+                    &batch_ids,
+                    has_root_db,
+                )) |b| {
                     switch (b) {
                         .sql => saw_sql = true,
                         .repo => saw_repo = true,
@@ -2556,11 +2559,22 @@ pub fn query_with(
             );
         },
         .repo => {
+            if (stop) |flag| {
+                if (flag.load(.acquire)) return .{ .failed = true, .text = "query: interrupted" };
+            }
+            if (deadline_ms) |limit_ms| {
+                if (std.Io.Timestamp.now(coordination.io, .awake).toMilliseconds() > limit_ms) {
+                    return .{ .failed = true, .text = "query: deadline exceeded" };
+                }
+            }
             const scout = coordination.active_scout() orelse return .{
                 .failed = true,
                 .text = "query: repository/AST queries require an active session scout",
             };
-            const res = try repo_query.run_repo_query_value(scout, arena, parsed, true);
+            const res = try repo_query.run_repo_query_value(scout, arena, parsed, true, .{
+                .stop = stop,
+                .deadline_ms = deadline_ms,
+            });
             const details = if (!res.failed and res.details_json.len > 0)
                 try inject_text_field(arena, res.details_json, res.text)
             else

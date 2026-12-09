@@ -616,21 +616,21 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "query", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "from",       "db",       "path",      "paths",     "glob",
-                "ext",        "lang",     "where",     "select",    "group",
-                "agg",        "having",   "order",     "limit",     "offset",
-                "count",      "format",   "by",        "value",     "slice",
-                "full",       "with",     "continue",  "cursor",    "recall",
-                "clone",      "queries",  "id",        "match",     "inside",
-                "not_inside", "contains", "literal",   "captures",  "of",
-                "project",    "partial",  "max_files", "max_bytes",
+                "from",    "db",       "path",   "paths",      "glob",
+                "lang",    "where",    "select", "group",      "agg",
+                "having",  "order",    "limit",  "offset",     "count",
+                "format",  "by",       "value",  "slice",      "full",
+                "with",    "continue", "cursor", "recall",     "queries",
+                "id",      "match",    "inside", "not_inside", "contains",
+                "literal", "captures", "of",     "project",    "partial",
             },
             .required = &.{"from"},
         },
         .{
             .fields = &.{
-                "continue", "limit",  "offset", "where", "select",
-                "order",    "format", "full",   "slice",
+                "continue", "limit",   "offset", "where", "select",
+                "order",    "format",  "full",   "slice", "by",
+                "value",    "partial",
             },
             .required = &.{"continue"},
         },

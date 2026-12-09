@@ -460,14 +460,13 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .query = .{
         .fields = &.{
-            "from",       "db",       "path",      "paths",     "glob",
-            "ext",        "lang",     "where",     "select",    "group",
-            "agg",        "having",   "order",     "limit",     "offset",
-            "count",      "format",   "by",        "value",     "slice",
-            "full",       "with",     "continue",  "cursor",    "recall",
-            "clone",      "queries",  "id",        "match",     "inside",
-            "not_inside", "contains", "literal",   "captures",  "of",
-            "project",    "partial",  "max_files", "max_bytes",
+            "from",    "db",       "path",   "paths",      "glob",
+            "lang",    "where",    "select", "group",      "agg",
+            "having",  "order",    "limit",  "offset",     "count",
+            "format",  "by",       "value",  "slice",      "full",
+            "with",    "continue", "cursor", "recall",     "queries",
+            "id",      "match",    "inside", "not_inside", "contains",
+            "literal", "captures", "of",     "project",    "partial",
         },
         .usage = "query{from|continue|recall|queries, db?, path?, where?, " ++
             "select?, agg?, group?, limit?}",
@@ -1365,7 +1364,6 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         .msg => &.{.{ .field = "text" }},
         .query => if (get(ev, t, "continue").kind != .nil or
             get(ev, t, "recall").kind != .nil or
-            get(ev, t, "clone").kind != .nil or
             get(ev, t, "queries").kind != .nil)
             &.{}
         else

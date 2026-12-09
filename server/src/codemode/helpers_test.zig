@@ -7361,7 +7361,6 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
             "match='(identifier)', inside='fn', captures={'fn'}}))",
         "return select(2, pcall(query, {continue='q1-ab', limit=10}))",
         "return select(2, pcall(query, {recall='s1-ab'}))",
-        "return select(2, pcall(query, {clone='s1-ab'}))",
         "return select(2, pcall(query, {queries={{id='a', from='symbols', path='src'}}}))",
     };
     for (cases) |source| {
@@ -7377,7 +7376,18 @@ test "codemode helpers: unified query accepts SQL/repo fields and omits from" {
         try testing.expect(std.mem.find(u8, result.text, "not available") != null);
     }
 
-    // Missing from AND missing continue/recall/clone/queries still fails field check.
+    // Unsupported/phantom fields such as clone fail field validation.
+    const bad_clone = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(query, {clone='s1-ab'}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.find(u8, bad_clone.text, "clone") != null);
+    try testing.expect(std.mem.find(u8, bad_clone.text, "not available") == null);
+
+    // Missing from AND missing continue/recall/queries still fails field check.
     const missing = try codemode.run(
         testing.allocator,
         arena,

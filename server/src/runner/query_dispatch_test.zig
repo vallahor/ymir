@@ -330,3 +330,70 @@ test "query dispatch: unknown handle and mixed-backend batch errors" {
     try testing.expect(no_scout.failed);
     try testing.expect(std.mem.find(u8, no_scout.text, "active session scout") != null);
 }
+
+test "query dispatch: top-level db batch routes repo-named tables to SQL" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Add SQLite tables whose names collide with repo entities (`files`, `comments`).
+    const app_db_path = try std.fs.path.join(arena, &.{ fx.root, "app.db" });
+    const app_db_z = try arena.dupeSentinel(u8, app_db_path, 0);
+    {
+        var app_db = try sqlite.Db.open(app_db_z, .read_write);
+        defer app_db.close();
+        try app_db.exec(
+            \\CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            \\CREATE TABLE comments (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+            \\INSERT INTO files(id, name) VALUES (1, 'sql_file_row');
+            \\INSERT INTO comments(id, body) VALUES (1, 'sql_comment_row');
+        );
+    }
+
+    // (a) Top-level db= batch with table names `files` and `comments` dispatches to .sql.
+    const sql_batch = try fx.coord.query(
+        arena,
+        "{\"db\":\"app.db\",\"queries\":{\"a\":{\"from\":\"files\"}," ++
+            "\"b\":{\"from\":\"comments\"}}}",
+    );
+    try testing.expect(!sql_batch.failed);
+    try testing.expect(std.mem.find(u8, sql_batch.text, "sql_file_row") != null);
+    try testing.expect(std.mem.find(u8, sql_batch.text, "sql_comment_row") != null);
+
+    // (b) Genuinely mixed batch (top-level db= with explicit repo dispatch key path=) still fails.
+    const mixed = try fx.coord.query(
+        arena,
+        "{\"db\":\"app.db\",\"queries\":{\"a\":{\"from\":\"files\",\"path\":\"src\"}}}",
+    );
+    try testing.expect(mixed.failed);
+    try testing.expect(std.mem.find(u8, mixed.text, "mixed SQL and repo") != null);
+}
+
+test "query dispatch: pre-set stop and expired deadline abort repo query cleanly" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    var canceled: std.atomic.Value(bool) = .init(true);
+    const stopped = try fx.coord.query_with(
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\"}",
+        &canceled,
+        null,
+    );
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.find(u8, stopped.text, "interrupted") != null);
+
+    var open_stop: std.atomic.Value(bool) = .init(false);
+    const expired_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() - 1;
+    const timed_out = try fx.coord.query_with(
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src\"}",
+        &open_stop,
+        expired_ms,
+    );
+    try testing.expect(timed_out.failed);
+    try testing.expect(std.mem.find(u8, timed_out.text, "deadline") != null);
+}

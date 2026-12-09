@@ -175,6 +175,23 @@ const PARSE_DEADLINE_MS: u64 = 5_000;
 // Public entrypoints for Lane C wiring
 // ---------------------------------------------------------------------------
 
+pub const RunOptions = struct {
+    stop: ?*const std.atomic.Value(bool) = null,
+    deadline_ms: ?i64 = null,
+};
+
+fn check_run_options(io: std.Io, opts: RunOptions) ?Result {
+    if (opts.stop) |flag| {
+        if (flag.load(.acquire)) return .{ .text = "query: interrupted", .failed = true };
+    }
+    if (opts.deadline_ms) |limit_ms| {
+        if (std.Io.Timestamp.now(io, .awake).toMilliseconds() > limit_ms) {
+            return .{ .text = "query: deadline exceeded", .failed = true };
+        }
+    }
+    return null;
+}
+
 /// Runs a unified repository/AST query from raw JSON arguments.
 pub fn run_repo_query(
     scout: *Scout,
@@ -194,7 +211,7 @@ pub fn run_repo_query(
             .failed = true,
         },
     };
-    return run_repo_query_value(scout, arena, parsed, structured);
+    return run_repo_query_value(scout, arena, parsed, structured, .{});
 }
 
 /// Runs a unified repository/AST query from a parsed `std.json.Value`.
@@ -203,7 +220,9 @@ pub fn run_repo_query_value(
     arena: Allocator,
     request: JsonValue,
     structured: bool,
+    opts: RunOptions,
 ) Allocator.Error!Result {
+    if (check_run_options(scout.io, opts)) |aborted| return aborted;
     if (request != .object) {
         return .{ .text = "query arguments must be a JSON object", .failed = true };
     }
@@ -219,14 +238,14 @@ pub fn run_repo_query_value(
     // 2. Continue / resume a bounded scan by handle ID
     if (obj.get("continue")) |cont| {
         if (cont == .string and cont.string.len > 0) {
-            return run_continue(scout, arena, cont.string, obj, structured);
+            return run_continue(scout, arena, cont.string, obj, structured, opts);
         }
     }
 
     // 3. Batched queries
     if (obj.get("queries")) |qval| {
         if (qval == .array) {
-            return run_batch(scout, arena, request, qval.array.items, structured);
+            return run_batch(scout, arena, request, qval.array.items, structured, opts);
         }
         return .{ .text = "queries must be a JSON array", .failed = true };
     }
@@ -234,7 +253,7 @@ pub fn run_repo_query_value(
     // 4. Single query
     var cache: ScanCache = .{};
     var batch_rows: std.StringHashMapUnmanaged([]Row) = .empty;
-    const outcome = try execute_single(scout, arena, request, &cache, &batch_rows, 0);
+    const outcome = try execute_single(scout, arena, request, &cache, &batch_rows, 0, opts);
     return render_outcome(scout, arena, outcome, structured);
 }
 
@@ -433,6 +452,7 @@ fn run_continue(
     handle_id: []const u8,
     overrides: std.json.ObjectMap,
     structured: bool,
+    opts: RunOptions,
 ) Allocator.Error!Result {
     const store = scout.store orelse return .{
         .text = "query continue unavailable: no session store",
@@ -507,6 +527,7 @@ fn run_continue(
         &cache,
         &batch_rows,
         resume_file_index,
+        opts,
     );
     return render_outcome(scout, arena, outcome, structured);
 }
@@ -521,6 +542,7 @@ fn run_batch(
     root_request: JsonValue,
     items: []const JsonValue,
     structured: bool,
+    opts: RunOptions,
 ) Allocator.Error!Result {
     if (items.len == 0) {
         return .{ .text = "queries array must not be empty", .failed = true };
@@ -535,6 +557,7 @@ fn run_batch(
 
     const root_obj = root_request.object;
     for (items, 0..) |item, idx| {
+        if (check_run_options(scout.io, opts)) |aborted| return aborted;
         if (item != .object) {
             return .{ .text = "each entry in queries must be an object", .failed = true };
         }
@@ -558,6 +581,7 @@ fn run_batch(
             &cache,
             &batch_rows,
             0,
+            opts,
         );
         outcome.id = sub_id;
         try batch_rows.put(arena, sub_id, outcome.all_rows);
@@ -635,6 +659,7 @@ fn execute_single(
     cache: *ScanCache,
     batch_rows: *const std.StringHashMapUnmanaged([]Row),
     start_file_index: usize,
+    opts: RunOptions,
 ) Allocator.Error!QueryOutcome {
     const obj = request.object;
     var issues: std.ArrayList(Issue) = .empty;
@@ -794,6 +819,7 @@ fn execute_single(
             literals.items,
             start_file_index,
             &issues,
+            opts,
         );
         raw_rows = scan_res.rows;
         if (scan_res.partial) partial = true;
@@ -992,6 +1018,7 @@ fn scan_entity(
     literals: []const []const u8,
     start_file_index: usize,
     issues: *std.ArrayList(Issue),
+    opts: RunOptions,
 ) Allocator.Error!ScanResult {
     var rows: std.ArrayList(Row) = .empty;
     var files_scanned: usize = 0;
@@ -1030,11 +1057,53 @@ fn scan_entity(
         while (it.next()) |cq| cq.deinit();
     }
     var compile_failed_langs: std.AutoHashMapUnmanaged(grammars.Builtin, void) = .empty;
-    const parse_stop = Stop.after_ms(scout.io, null, PARSE_DEADLINE_MS);
+    const parse_stop: Stop = blk: {
+        const limit_ms = opts.deadline_ms orelse break :blk Stop.after_ms(
+            scout.io,
+            opts.stop,
+            PARSE_DEADLINE_MS,
+        );
+        const now_ms = std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
+        const remaining = limit_ms -| now_ms;
+        if (remaining <= 0) {
+            break :blk .{
+                .io = scout.io,
+                .flag = opts.stop,
+                .deadline = .fromNow(scout.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+            };
+        }
+        break :blk Stop.after_ms(
+            scout.io,
+            opts.stop,
+            @min(PARSE_DEADLINE_MS, @as(u64, @intCast(remaining))),
+        );
+    };
 
     for (sources, 0..) |src, idx| {
         if (idx < start_file_index) continue;
         if (src.kind != .file) continue;
+
+        parse_stop.check() catch |err| switch (err) {
+            error.Canceled => return .{ .fatal_error = "query: interrupted" },
+            error.Timeout => {
+                if (opts.deadline_ms) |limit_ms| {
+                    if (std.Io.Timestamp.now(scout.io, .awake).toMilliseconds() > limit_ms) {
+                        return .{ .fatal_error = "query: deadline exceeded" };
+                    }
+                }
+                return .{
+                    .rows = rows.items,
+                    .partial = true,
+                    .next_file_index = idx,
+                    .files_scanned = files_scanned,
+                    .files_parsed = files_parsed,
+                    .files_skipped_prefilter = files_skipped_prefilter,
+                    .fallback_files = fallback_files,
+                    .coverage = compute_coverage(syntax_files, fallback_files),
+                    .fallback_notes = fallback_notes.items,
+                };
+            },
+        };
 
         scout.io.checkCancel() catch {
             return .{
