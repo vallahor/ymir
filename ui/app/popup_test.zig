@@ -3074,3 +3074,62 @@ test "skills popover: keyboard opens submenu, inserts skills, Settings, and Esc 
     try screen.settle();
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") == null);
 }
+
+test "access picker: opens immediately without requesting palette_load before palette loads" {
+    for ([_]Metrics{ cells, pixels }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init(metrics);
+        defer screen.deinit();
+        const app = &screen.app;
+        try testing.expect(app.current() != null);
+        try testing.expect(!app.palette.loaded);
+        app.take_setting(.{ .key = "mode", .value = .{ .string = "full" } });
+        try screen.settle();
+        _ = app.take_intent();
+
+        try screen.t.click_tag(screen.ctx, "access");
+        try screen.settle();
+        try testing.expect(app.palette.shown);
+        try testing.expectEqual(.access, app.palette.level);
+        try testing.expect(screen.ctx.find_tag("palette") != null);
+        try testing.expectEqual(Intent.none, app.take_intent());
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "Read-only") != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "Full access") != null);
+    }
+}
+
+test "model picker: opens immediately from loading state or cached catalog while refreshing" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.take_setting(.{ .key = "model", .value = .{ .string = "anthropic/claude-opus" } });
+    try testing.expect(!app.palette.loaded);
+    try screen.settle();
+    _ = app.take_intent();
+
+    // First click before catalog loads: opens immediately with non-blocking loading text.
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.models, app.palette.level);
+    try testing.expect(screen.ctx.find_tag("palette") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Loading models") != null);
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+
+    // Populate cached catalog, close, and reopen: cached models draw immediately while refreshing.
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus", .name = "Cached Opus" },
+    } }, &.{});
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!app.palette.shown);
+
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.models, app.palette.level);
+    try testing.expect(screen.ctx.find_tag("palette") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Cached Opus") != null);
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+}

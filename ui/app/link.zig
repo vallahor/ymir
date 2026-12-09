@@ -353,6 +353,8 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     const group = try sidebar.add_project_group(app, root);
     try install_group(app, page, group);
     if (left) |before| if (left_rows) |rows| replace_roster(app, app.btw.parent_of(before), rows);
+    client.cancel_catalog();
+    cancel_session_async(client);
     enter_folder(app, root, draft_key);
     adopted = true;
 }
@@ -464,6 +466,7 @@ pub fn load_project_draft(
     if (app.status.model().len == 0 or !client.serves(.@"model/list")) return;
     client.begin_catalog_params(project_catalog_params(project)) catch |err|
         return report_with(app, client, .background, .project, .{ .method = .@"model/list" }, err);
+    app.palette_load.project_catalog_gen = app.palette_load.generation;
 }
 
 fn read_project_draft(
@@ -1230,7 +1233,9 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     }
     app.offer_grammars();
     app.diff_pending = true;
-    if (app.open_palette_due and intent != .palette_load) try load_palette(app, client, arena);
+    if (app.open_palette_due and intent != .palette_load) {
+        try begin_palette_load_async(app, client, false);
+    }
     app.open_palette_due = false;
     return false;
 }
@@ -1348,9 +1353,9 @@ fn perform_intent(
         .load_diff => try load_diff(app, client, arena),
         .trust => try trust(app, client, arena),
         .palette_load => if (app.current() == null)
-            try load_project_catalog(app, client, arena, project)
+            try begin_project_catalog_async(app, client, project)
         else
-            try load_palette(app, client, arena),
+            try begin_palette_load_async(app, client, false),
         .set_subagent_model => |pick| try set_subagent_model(app, client, arena, pick),
         .write_setting => |chosen| {
             if (app.current() == null) {
@@ -2714,7 +2719,7 @@ fn set_skill(
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
-    try load_palette(app, client, arena);
+    try begin_palette_load_async(app, client, true);
 }
 
 /// Catalog names are optional; a refused list leaves an id in the footer.
@@ -2779,28 +2784,35 @@ fn project_catalog_params(project: Project) wire.ModelListParams {
     };
 }
 
-/// The real catalog is available on the project before there is a runner.
-fn load_project_catalog(
+/// Starts a non-blocking `model/list` for the current project when no session is open,
+/// reusing an already in-flight project catalog request for the current generation.
+fn begin_project_catalog_async(
     app: *App,
     client: *Client,
-    arena: Allocator,
     project: Project,
 ) Error!void {
-    const models = (if (app.open_details == null and client.catalog_id != null)
-        client.wait_catalog(arena)
-    else
-        client.call(arena, .@"model/list", project_catalog_params(project))) catch |err|
-        switch (err) {
-            error.Remote => return app.composer.refused(&client.last_error),
-            else => |other| return other,
-        };
-    app.status.set_model_catalog(models.models);
-    try app.palette.fill(app.gpa, .{}, models, &.{});
+    if (!client.serves(.@"model/list")) return;
+    if (app.open_details == null and client.catalog_id != null and
+        app.palette_load.project_catalog_gen == app.palette_load.generation)
+    {
+        return;
+    }
+    try client.begin_catalog_params(project_catalog_params(project));
+    app.palette_load.project_catalog_gen = app.palette_load.generation;
 }
 
 fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bool {
     if (app.open_details != null or client.catalog_id == null) return false;
     if (client.catalog_wait_ms() != 0) return false;
+    if (app.current() == null and
+        app.palette_load.project_catalog_gen != app.palette_load.generation)
+    {
+        _ = client.take_catalog(arena) catch |err| switch (err) {
+            error.Closed, error.NotConnected => return err,
+            else => {},
+        };
+        return false;
+    }
     const models = client.take_catalog(arena) catch |err| {
         const origin: ReportOrigin = if (app.current() != null) .main else .project;
         try report_with(app, client, .background, origin, .{ .method = .@"model/list" }, err);
@@ -2814,61 +2826,222 @@ fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bo
     return true;
 }
 
-/// The palette's lists of the open session: its commands and skills, the models, the settings
-/// and their values in force. A refusal of one shows its reason; the palette keeps what came.
-fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
-    const session = try arena.dupe(u8, app.current() orelse return);
-    const params: wire.SessionParams = .{ .session = session };
-    var commands: wire.CommandsListResult = .{};
-    if (client.call(arena, .@"commands/list", params)) |listed| {
-        commands = listed;
-    } else |err| switch (err) {
-        error.Remote => app.composer.refused(&client.last_error),
-        else => |other| return other,
-    }
-    const models = try load_model_catalog(app, client, arena, session);
-    var settings: []const wire.SettingSchema = &.{};
-    if (client.call(arena, .@"settings/schema", params)) |schema| {
-        settings = schema.settings;
-    } else |err| switch (err) {
-        error.Remote => app.composer.refused(&client.last_error),
-        else => |other| return other,
-    }
-    try app.palette.fill(app.gpa, commands, models, settings);
-    app.continuation.set_from_commands(commands.commands);
+fn cancel_palette_async(app: *App, client: *Client) void {
+    client.cancel_async(.commands_list);
+    app.palette_load.cancel();
+}
+
+/// Dispatches the open session's palette lists asynchronously without blocking the frame loop:
+/// commands and skills, models, settings schema, providers, and current setting values.
+/// Deduplicates while a refresh for the same session is already in flight unless `force` is true.
+fn begin_palette_load_async(app: *App, client: *Client, force: bool) Error!void {
+    const session = app.current() orelse return;
+    if (!force and app.palette_load.in_flight_for(session)) return;
+    cancel_palette_async(app, client);
+    const gen = app.palette_load.begin(app.gpa, session);
+    const gen_i64: i64 = @bitCast(gen);
     app.skills.removable = client.serves(.@"skills/set");
-    if (client.serves(.@"skills/set")) {
-        var guard: u32 = 0;
-        while (guard < @import("app.zig").AUTO_SKILLS_MAX) : (guard += 1) {
-            const skill_idx = app.auto_skills_tick() orelse break;
-            try set_skill(app, client, arena, skill_idx, true);
+
+    if (client.begin_async(
+        .commands_list,
+        .@"commands/list",
+        .{ .session = session },
+        .{
+            .tag = session,
+            .aux_i64 = gen_i64,
+            .aux_u8 = @backingInt(PaletteAsyncStep.commands),
+        },
+    )) |_| {
+        app.palette_load.core_pending.commands = true;
+    } else |err| switch (err) {
+        error.Backlog => {},
+        else => {
+            cancel_palette_async(app, client);
+            return err;
+        },
+    }
+
+    if (client.serves(.@"model/list")) {
+        if (client.begin_async(
+            .commands_list,
+            .@"model/list",
+            .{ .session = session },
+            .{
+                .tag = session,
+                .aux_i64 = gen_i64,
+                .aux_u8 = @backingInt(PaletteAsyncStep.models),
+            },
+        )) |_| {
+            app.palette_load.core_pending.models = true;
+        } else |err| switch (err) {
+            error.Backlog => {},
+            else => {
+                cancel_palette_async(app, client);
+                return err;
+            },
         }
     }
+
+    if (client.begin_async(
+        .commands_list,
+        .@"settings/schema",
+        .{ .session = session },
+        .{
+            .tag = session,
+            .aux_i64 = gen_i64,
+            .aux_u8 = @backingInt(PaletteAsyncStep.schema),
+        },
+    )) |_| {
+        app.palette_load.core_pending.schema = true;
+    } else |err| switch (err) {
+        error.Backlog => {},
+        else => {
+            cancel_palette_async(app, client);
+            return err;
+        },
+    }
+
     // The providers' names and key states head the model groups.
     if (client.serves(.@"x-ymir/providers/list")) {
-        const page = &app.palette.providers;
-        const list_params: wire.ProvidersListParams = .{ .session = params.session };
-        if (client.call(arena, .@"x-ymir/providers/list", list_params)) |listed| {
-            page.fill(listed, .list);
+        if (client.begin_async(
+            .commands_list,
+            .@"x-ymir/providers/list",
+            .{ .session = session },
+            .{
+                .tag = session,
+                .aux_i64 = gen_i64,
+                .aux_u8 = @backingInt(PaletteAsyncStep.providers),
+            },
+        )) |_| {
+            app.palette_load.extra_pending.providers = true;
         } else |err| switch (err) {
-            error.Remote => {},
-            else => |other| return other,
+            error.Backlog => {},
+            else => {
+                cancel_palette_async(app, client);
+                return err;
+            },
         }
     }
+
     // No keys: the values of every key.
-    if (client.call(arena, .@"settings/read", .{ .session = session })) |values| {
-        for (values.settings) |setting| app.take_setting(setting);
+    if (client.begin_async(
+        .commands_list,
+        .@"settings/read",
+        .{ .session = session },
+        .{
+            .tag = session,
+            .aux_i64 = gen_i64,
+            .aux_u8 = @backingInt(PaletteAsyncStep.settings),
+        },
+    )) |_| {
+        app.palette_load.extra_pending.settings = true;
     } else |err| switch (err) {
-        error.Remote => app.composer.refused(&client.last_error),
-        else => |other| return other,
+        error.Backlog => {},
+        else => {
+            cancel_palette_async(app, client);
+            return err;
+        },
     }
-    if (app.palette.model_tools.supported) try load_model_tools(app, client, arena, session);
+
+    app.palette_load.finish_if_idle();
+}
+
+/// Commits the staged core replies once commands, models, and schema have all settled, then
+/// dispatches any schema-dependent follow-ups (`model_tools`, `context`, auto-skills).
+fn finish_palette_core(
+    app: *App,
+    client: *Client,
+    session: []const u8,
+    gen: u64,
+) Error!void {
+    app.palette_load.core_applied = true;
+    const commands = app.palette_load.commands;
+    const models = app.palette_load.models;
+    const settings = app.palette_load.settings;
+    const any_ok = app.palette_load.core_any_ok;
+    defer app.palette_load.clear_stage();
+
+    if (!client.serves(.@"model/list")) {
+        app.status.set_model_catalog(&.{});
+        app.status.model_catalog_due = false;
+    } else if (models.models.len > 0) {
+        app.status.set_model_catalog(models.models);
+    }
+    if (any_ok or !app.palette.loaded) {
+        try app.palette.fill(app.gpa, commands, models, settings);
+        app.continuation.set_from_commands(commands.commands);
+    }
+    app.skills.removable = client.serves(.@"skills/set");
+
+    const gen_i64: i64 = @bitCast(gen);
+    if (app.palette.model_tools.supported) {
+        if (client.begin_async(
+            .commands_list,
+            .@"settings/read",
+            .{
+                .session = session,
+                .scope = .global,
+                .keys = &.{ model_tools.DEFAULT_KEY, model_tools.KEY },
+            },
+            .{
+                .tag = session,
+                .aux_i64 = gen_i64,
+                .aux_u8 = @backingInt(PaletteAsyncStep.model_tools),
+            },
+        )) |_| {
+            app.palette_load.extra_pending.model_tools = true;
+        } else |err| switch (err) {
+            error.Backlog => {},
+            else => return err,
+        }
+    }
     if (app.palette.schema.context != null) {
-        const value = read_context(client, arena, session) catch |err| switch (err) {
-            error.Remote => return app.composer.refused(&client.last_error),
-            else => |other| return other,
-        };
-        app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+        if (client.begin_async(
+            .commands_list,
+            .@"settings/read",
+            .{
+                .session = session,
+                .scope = .global,
+                .keys = &.{"context"},
+            },
+            .{
+                .tag = session,
+                .aux_i64 = gen_i64,
+                .aux_u8 = @backingInt(PaletteAsyncStep.context),
+            },
+        )) |_| {
+            app.palette_load.extra_pending.context = true;
+        } else |err| switch (err) {
+            error.Backlog => {},
+            else => return err,
+        }
+    }
+    if (client.serves(.@"skills/set") and
+        app.auto_skills_guard < @import("app.zig").AUTO_SKILLS_MAX)
+    {
+        if (app.auto_skills_tick()) |skill_idx| {
+            const entries = app.palette.entries.items;
+            if (skill_idx < entries.len and entries[skill_idx].kind == .skill) {
+                const label = app.palette.text(entries[skill_idx].name);
+                const name = @import("skills_menu.zig").skill_name(label);
+                app.auto_skills_guard += 1;
+                if (client.begin_async(
+                    .commands_list,
+                    .@"skills/set",
+                    .{ .session = session, .name = name, .on = true },
+                    .{
+                        .tag = session,
+                        .aux_i64 = gen_i64,
+                        .aux_u8 = @backingInt(PaletteAsyncStep.auto_skill),
+                    },
+                )) |_| {
+                    app.palette_load.extra_pending.auto_skill = true;
+                } else |err| switch (err) {
+                    error.Backlog => {},
+                    else => return err,
+                }
+            }
+        }
     }
 }
 
@@ -3003,22 +3176,6 @@ fn write_project_draft(
             app.status.set_model_name(app.palette.text(entry.detail));
         }
     }
-}
-
-fn load_model_tools(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
-    const result = client.call(arena, .@"settings/read", .{
-        .session = session,
-        .scope = .global,
-        .keys = &.{ model_tools.DEFAULT_KEY, model_tools.KEY },
-    }) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
-        else => |other| return other,
-    };
-    const settings = &app.palette.model_tools;
-    settings.take_default(.null);
-    settings.take_models(.null);
-    for (result.settings) |setting| settings.take(setting.key, setting.value);
-    settings.ready = true;
 }
 
 /// The same edit is used by the scripted link, backed by its own settings state.
@@ -4243,6 +4400,18 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
 
 const UsageSummaryTarget = enum(u8) { popover, page, model_dialog };
 
+const PaletteAsyncStep = enum(u8) {
+    legacy_commands = 0,
+    commands = 1,
+    models = 2,
+    schema = 3,
+    providers = 4,
+    settings = 5,
+    model_tools = 6,
+    context = 7,
+    auto_skill = 8,
+};
+
 fn cancel_session_async(client: *Client) void {
     const kinds = [_]ymir_client.client.AsyncKind{
         .subagent_diff,
@@ -4398,6 +4567,269 @@ fn finish_subagent_diff_slot(
     return true;
 }
 
+/// Re-applies the active model's display name after async `settings/read` updates `status.model`,
+/// regardless of whether `model/list` arrived before or after `settings/read`.
+fn resolve_status_model_name(app: *App) void {
+    if (app.palette_load.models.models.len > 0) {
+        app.status.set_model_catalog(app.palette_load.models.models);
+        return;
+    }
+    if (!app.palette.loaded) return;
+    const active = app.status.model();
+    if (active.len == 0) return;
+    for (app.palette.entries.items) |entry| {
+        if (entry.kind != .model) continue;
+        if (!std.mem.eql(u8, app.palette.text(entry.name), active)) continue;
+        const detail = app.palette.text(entry.detail);
+        if (detail.len > 0) app.status.set_model_name(detail);
+        return;
+    }
+}
+
+fn finish_palette_async_slot(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    view: ymir_client.client.AsyncSlotView,
+    tag: []const u8,
+) Error!bool {
+    const step = std.enums.fromInt(PaletteAsyncStep, view.aux_u8) orelse {
+        client.cancel_async_id(view.id);
+        return false;
+    };
+    if (step == .legacy_commands) {
+        const listed = client.take_async(arena, view.id, .@"commands/list") catch |err| {
+            try report_with(app, client, .background, .main, .{ .method = .@"commands/list" }, err);
+            return true;
+        };
+        if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+            app.continuation.set_from_commands(listed.commands);
+            return true;
+        };
+        return false;
+    }
+
+    const gen: u64 = @bitCast(view.aux_i64);
+    const cur = app.current();
+    if (cur == null or !std.mem.eql(u8, cur.?, tag) or !app.palette_load.matches(tag, gen)) {
+        client.cancel_async_id(view.id);
+        return false;
+    }
+
+    switch (step) {
+        .legacy_commands => unreachable,
+        .commands => {
+            app.palette_load.core_pending.commands = false;
+            const stage_alloc = app.palette_load.stage_arena.?.allocator();
+            if (client.take_async(stage_alloc, view.id, .@"commands/list")) |listed| {
+                app.palette_load.commands = listed;
+                app.palette_load.core_any_ok = true;
+            } else |err| switch (err) {
+                error.Remote => app.composer.refused(&client.last_error),
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"commands/list" },
+                    err,
+                ),
+            }
+            if (!app.palette_load.core_pending.any() and !app.palette_load.core_applied) {
+                try finish_palette_core(app, client, tag, gen);
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .models => {
+            app.palette_load.core_pending.models = false;
+            const stage_alloc = app.palette_load.stage_arena.?.allocator();
+            if (client.take_async(stage_alloc, view.id, .@"model/list")) |listed| {
+                app.palette_load.models = listed;
+                app.palette_load.core_any_ok = true;
+                app.status.set_model_catalog(listed.models);
+                app.status.model_catalog_due = false;
+            } else |err| switch (err) {
+                error.Remote => {
+                    app.status.set_model_catalog(&.{});
+                    app.status.model_catalog_due = false;
+                },
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"model/list" },
+                    err,
+                ),
+            }
+            if (!app.palette_load.core_pending.any() and !app.palette_load.core_applied) {
+                try finish_palette_core(app, client, tag, gen);
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .schema => {
+            app.palette_load.core_pending.schema = false;
+            const stage_alloc = app.palette_load.stage_arena.?.allocator();
+            if (client.take_async(stage_alloc, view.id, .@"settings/schema")) |listed| {
+                app.palette_load.settings = listed.settings;
+                app.palette_load.core_any_ok = true;
+            } else |err| switch (err) {
+                error.Remote => app.composer.refused(&client.last_error),
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"settings/schema" },
+                    err,
+                ),
+            }
+            if (!app.palette_load.core_pending.any() and !app.palette_load.core_applied) {
+                try finish_palette_core(app, client, tag, gen);
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .providers => {
+            app.palette_load.extra_pending.providers = false;
+            if (client.take_async(arena, view.id, .@"x-ymir/providers/list")) |listed| {
+                app.palette.providers.fill(listed, .list);
+            } else |err| switch (err) {
+                error.Remote => {},
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"x-ymir/providers/list" },
+                    err,
+                ),
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .settings => {
+            app.palette_load.extra_pending.settings = false;
+            if (client.take_async(arena, view.id, .@"settings/read")) |values| {
+                for (values.settings) |setting| app.take_setting(setting);
+                resolve_status_model_name(app);
+            } else |err| switch (err) {
+                error.Remote => app.composer.refused(&client.last_error),
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"settings/read" },
+                    err,
+                ),
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .model_tools => {
+            app.palette_load.extra_pending.model_tools = false;
+            if (client.take_async(arena, view.id, .@"settings/read")) |result| {
+                const settings = &app.palette.model_tools;
+                settings.take_default(.null);
+                settings.take_models(.null);
+                for (result.settings) |setting| settings.take(setting.key, setting.value);
+                settings.ready = true;
+            } else |err| switch (err) {
+                error.Remote => app.composer.refused(&client.last_error),
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"settings/read" },
+                    err,
+                ),
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .context => {
+            app.palette_load.extra_pending.context = false;
+            if (client.take_async(arena, view.id, .@"settings/read")) |read| {
+                const value: wire.Value = if (read.settings.len == 0)
+                    .null
+                else
+                    read.settings[0].value;
+                app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+            } else |err| switch (err) {
+                error.Remote => app.composer.refused(&client.last_error),
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"settings/read" },
+                    err,
+                ),
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .auto_skill => {
+            app.palette_load.extra_pending.auto_skill = false;
+            if (client.take_async(arena, view.id, .@"skills/set")) |_| {
+                try begin_palette_load_async(app, client, true);
+                return true;
+            } else |err| switch (err) {
+                error.Remote => {
+                    app.composer.refused(&client.last_error);
+                    app.auto_skills_checked = true;
+                },
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"skills/set" },
+                    err,
+                ),
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+    }
+}
+
 fn drain_subagent_diffs(app: *App, client: *Client, arena: Allocator) Error!bool {
     try client.poll_async_ready();
     var changed = false;
@@ -4507,22 +4939,9 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                 };
             },
             .commands_list => {
-                const listed = client.take_async(arena, view.id, .@"commands/list") catch |err| {
-                    try report_with(
-                        app,
-                        client,
-                        .background,
-                        .main,
-                        .{ .method = .@"commands/list" },
-                        err,
-                    );
+                if (try finish_palette_async_slot(app, client, arena, view, tag)) {
                     changed = true;
-                    continue;
-                };
-                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
-                    app.continuation.set_from_commands(listed.commands);
-                    changed = true;
-                };
+                }
             },
             .session_stats => {
                 const stats = client.take_async(arena, view.id, .@"session/stats") catch |err| {
@@ -4850,6 +5269,7 @@ fn refresh_untitled_session(
 /// Freeze uncertain deliveries; an offline frame cannot send or acknowledge them.
 pub fn mark_disconnected(app: *App, client: *Client) void {
     client.close_link();
+    app.palette_load.cancel();
     freeze_deliveries(app);
 }
 

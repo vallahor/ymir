@@ -1084,6 +1084,12 @@ test "settings window: gear writes at project scope and reopen reads the host va
     try s.click("side_settings");
     try testing.expectEqual(.palette_load, s.app.intent);
     try link.perform(&s.app, &client, arena, project);
+    for (0..200) |_| {
+        _ = try link.read_connected(&s.app, &client, arena, project);
+        if (s.app.palette.loaded and !s.app.palette_load.in_flight()) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(s.app.palette.loaded and !s.app.palette_load.in_flight());
     try s.settle();
     try s.nav("advanced");
     try s.click("grammar_offer");
@@ -1113,6 +1119,12 @@ test "settings window: gear writes at project scope and reopen reads the host va
     try s.settle();
     try s.click("side_settings");
     try link.perform(&s.app, &client, arena, project);
+    for (0..200) |_| {
+        _ = try link.read_connected(&s.app, &client, arena, project);
+        if (s.app.palette.loaded and !s.app.palette_load.in_flight()) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(s.app.palette.loaded and !s.app.palette_load.in_flight());
     try s.settle();
     try s.nav("advanced");
     try s.click("grammar_offer");
