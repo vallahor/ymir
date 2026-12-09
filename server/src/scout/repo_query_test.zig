@@ -537,6 +537,16 @@ test "repo_query: recursive glob_match (** followed by *)" {
     try std.testing.expect(glob_match("src/**/*.zig", "src/a/b/c.zig"));
     try std.testing.expect(!glob_match("src/**/*.zig", "src_other/main.zig"));
     try std.testing.expect(!glob_match("src/*.zig", "src/sub/main.zig"));
+
+    // Segment boundary checks for `**/` (must not match mid-segment suffixes)
+    try std.testing.expect(glob_match("**/main.zig", "main.zig"));
+    try std.testing.expect(glob_match("**/main.zig", "src/main.zig"));
+    try std.testing.expect(glob_match("**/main.zig", "a/b/main.zig"));
+    try std.testing.expect(!glob_match("**/main.zig", "src/not_main.zig"));
+    try std.testing.expect(!glob_match("src/**/foo.zig", "src/bar_foo.zig"));
+    try std.testing.expect(!glob_match("a/**/b.zig", "a/xb.zig"));
+    try std.testing.expect(glob_match("src/**/foo.zig", "src/foo.zig"));
+    try std.testing.expect(glob_match("src/**/foo.zig", "src/bar/foo.zig"));
 }
 
 test "repo_query: from=files reports non-zero bytes and lines for where, order, and agg" {
@@ -809,4 +819,115 @@ test "ast_query: extract_literals soundness on multi-pattern, nested brackets, o
     );
     try std.testing.expectEqual(@as(usize, 1), single.len);
     try std.testing.expectEqualStrings("start_server", single[0]);
+}
+
+test "repo_query: symlink escape outside root is skipped and refused safely" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    try TestFixture.write_file(outside.dir, "secret.zig",
+        \\pub fn leaked_outside_secret() void {
+        \\    const token = "TOP_SECRET_OUTSIDE_TOKEN";
+        \\    _ = token;
+        \\}
+    );
+    const outside_file = try outside.dir.realPathFileAlloc(std.testing.io, "secret.zig", arena);
+    const outside_dir = try outside.dir.realPathFileAlloc(std.testing.io, ".", arena);
+
+    // Create file and directory symlinks inside the workspace pointing outside root
+    try fx.tmp.dir.symLink(std.testing.io, outside_file, "src/escape.zig", .{});
+    try fx.tmp.dir.symLink(
+        std.testing.io,
+        outside_dir,
+        "linked_outside",
+        .{ .is_directory = true },
+    );
+
+    // Scanning files, symbols, and strings must not traverse or leak outside content
+    for ([_][]const u8{
+        "{\"from\":\"files\"}",
+        "{\"from\":\"symbols\"}",
+        "{\"from\":\"strings\"}",
+    }) |req| {
+        const r = try run_repo_query(&fx.scout, arena, req, true);
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "leaked_outside_secret") == null);
+        try std.testing.expect(
+            std.mem.find(u8, r.details_json, "TOP_SECRET_OUTSIDE_TOKEN") == null,
+        );
+        try std.testing.expect(std.mem.find(u8, r.details_json, "secret.zig") == null);
+    }
+
+    // Direct query targeting the escaping symlink path must not expose outside content
+    const direct = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"symbols\",\"path\":\"src/escape.zig\"}",
+        true,
+    );
+    try std.testing.expect(std.mem.find(u8, direct.details_json, "leaked_outside_secret") == null);
+    try std.testing.expect(std.mem.find(u8, direct.text, "leaked_outside_secret") == null);
+}
+
+test "repo_query: binary files with NUL bytes are handled safely without corrupting results" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const bin_payload = "\x7fELF\x00\x00pub fn ghost_binary_fn() void { " ++
+        "const s = \"BINARY_SENTINEL\"; }\x00\xff\xfe";
+    try TestFixture.write_file(fx.tmp.dir, "assets/blob.bin", bin_payload);
+    try TestFixture.write_file(fx.tmp.dir, "src/binary_named.zig", bin_payload);
+
+    // 1. from=files succeeds and produces valid JSON with normal text files intact
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"order\":\"path\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        _ = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        try std.testing.expect(std.mem.find(u8, r.details_json, "src/main.zig") != null);
+        try std.testing.expect(std.mem.findScalar(u8, r.details_json, 0) == null);
+    }
+
+    // 2. Code/text entities skip binary content without crashing or leaking NUL/binary sentinels
+    for ([_][]const u8{
+        "{\"from\":\"symbols\"}",
+        "{\"from\":\"strings\"}",
+        "{\"from\":\"calls\"}",
+        "{\"from\":\"ast\",\"lang\":\"zig\",\"match\":\"(identifier) @id\"}",
+    }) |req| {
+        const r = try run_repo_query(&fx.scout, arena, req, true);
+        try std.testing.expect(!r.failed);
+        _ = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        try std.testing.expect(std.mem.findScalar(u8, r.details_json, 0) == null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "ghost_binary_fn") == null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "BINARY_SENTINEL") == null);
+    }
+
+    // 3. Normal text symbols remain unaffected
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"where\":{\"name\":\"start_server\"}}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(
+            std.mem.find(u8, r.details_json, "\"name\":\"start_server\"") != null,
+        );
+    }
 }

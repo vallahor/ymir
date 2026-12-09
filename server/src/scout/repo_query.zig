@@ -2665,6 +2665,10 @@ pub fn glob_match(pattern: []const u8, path: []const u8) bool {
     return glob_match_raw(pattern, path);
 }
 
+fn is_globstar_slash(pat: []const u8, pi: usize) bool {
+    return pi + 2 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*' and pat[pi + 2] == '/';
+}
+
 fn glob_epsilon_close(pat: []const u8, states: []bool) void {
     var changed = true;
     while (changed) {
@@ -2672,10 +2676,17 @@ fn glob_epsilon_close(pat: []const u8, states: []bool) void {
         var pi: usize = 0;
         while (pi < pat.len) : (pi += 1) {
             if (!states[pi]) continue;
-            if (pi + 1 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*') {
-                const next = if (pi + 2 < pat.len and pat[pi + 2] == '/') pi + 3 else pi + 2;
-                if (!states[next]) {
-                    states[next] = true;
+            if (is_globstar_slash(pat, pi)) {
+                // Segment-boundary `**/`: matches zero segments via epsilon to `pi + 3`.
+                if (!states[pi + 3]) {
+                    states[pi + 3] = true;
+                    changed = true;
+                }
+            } else if (pi > 0 and is_globstar_slash(pat, pi - 1)) {
+                // Mid-segment consuming state of `**/`: never epsilon-closes across `/`.
+            } else if (pi + 1 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*') {
+                if (!states[pi + 2]) {
+                    states[pi + 2] = true;
                     changed = true;
                 }
             } else if (pat[pi] == '*') {
@@ -2702,11 +2713,24 @@ fn glob_match_raw(pat: []const u8, str: []const u8) bool {
         var pi: usize = 0;
         while (pi < pat.len) : (pi += 1) {
             if (!cur[pi]) continue;
-            if (pi + 1 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*') {
-                nxt[pi] = true;
-                if (pi + 2 < pat.len and pat[pi + 2] == '/' and ch == '/') {
-                    nxt[pi + 3] = true;
+            if (is_globstar_slash(pat, pi)) {
+                // Segment-boundary `**/`: `/` stays at boundary `pi` (epsilon-closes to `pi + 3`);
+                // any other byte enters mid-segment state `pi + 1`.
+                if (ch == '/') {
+                    nxt[pi] = true;
+                } else {
+                    nxt[pi + 1] = true;
                 }
+            } else if (pi > 0 and is_globstar_slash(pat, pi - 1)) {
+                // Mid-segment state of `**/`: stays mid-segment until `/`, which returns to
+                // segment boundary `pi - 1` (epsilon-closing to `pi + 2`, i.e. past `**/`).
+                if (ch == '/') {
+                    nxt[pi - 1] = true;
+                } else {
+                    nxt[pi] = true;
+                }
+            } else if (pi + 1 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*') {
+                nxt[pi] = true;
             } else if (pat[pi] == '*') {
                 if (ch != '/') nxt[pi] = true;
             } else if (pat[pi] == '?') {

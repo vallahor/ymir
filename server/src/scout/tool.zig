@@ -1333,5 +1333,6 @@ test {
     _ = repo_query;
     _ = @import("repo_query_test.zig");
     _ = @import("../syntax/universal.zig");
+    _ = @import("../syntax/universal_test.zig");
     _ = @import("../syntax/ast_query.zig");
 }
