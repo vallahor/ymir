@@ -26,6 +26,13 @@ pub const EndCheckKind = enum { fmt, diff_lint, accept_cmd };
 
 pub const CheckOrigin = enum { host, model_claim };
 
+pub const CheckOutcome = enum {
+    passed,
+    failed,
+    zero_tests_executed,
+    unverified_claim,
+};
+
 pub const HostCheckRow = struct {
     kind: EndCheckKind,
     cmd: []const u8,
@@ -64,6 +71,73 @@ pub fn has_host_verified_check(rows: []const HostCheckRow) bool {
             .host => if (row.exit == 0) return true,
             .model_claim => {},
         }
+    }
+    return false;
+}
+
+/// True when test runner output shows zero tests executed (for example, a zero-match filter).
+pub fn is_zero_test_run(output: []const u8) bool {
+    const exact_markers = [_][]const u8{
+        "All 0 tests passed.",
+        "running 0 tests",
+        "collected 0 items",
+        "[no test files]",
+        "testing: warning: no tests to run",
+        "No test files found",
+    };
+    for (exact_markers) |marker| {
+        if (std.mem.find(u8, output, marker) != null) return true;
+    }
+    if (has_zero_slash_zero(output)) return true;
+    if (has_zero_passed(output)) return true;
+    return false;
+}
+
+/// Classify one check row by origin, exit status, and zero-test-run output guard.
+pub fn classify_check_row(row: HostCheckRow) CheckOutcome {
+    switch (row.origin) {
+        .model_claim => return .unverified_claim,
+        .host => {},
+    }
+    if (row.exit != 0) return .failed;
+    if (is_zero_test_run(row.snippet)) return .zero_tests_executed;
+    return .passed;
+}
+
+/// True only when at least one host check exited 0 without reporting zero executed tests.
+pub fn has_meaningful_test_pass(rows: []const HostCheckRow) bool {
+    for (rows) |row| {
+        if (classify_check_row(row) == .passed) return true;
+    }
+    return false;
+}
+
+fn has_zero_slash_zero(output: []const u8) bool {
+    const needle = "0/0 ";
+    var pos: usize = 0;
+    while (pos < output.len) {
+        const rel = std.mem.find(u8, output[pos..], needle) orelse return false;
+        const start = pos + rel;
+        const left_ok = start == 0 or !std.ascii.isDigit(output[start - 1]);
+        if (left_ok) return true;
+        pos = start + 1;
+    }
+    return false;
+}
+
+fn has_zero_passed(output: []const u8) bool {
+    const needle = "0 passed";
+    var pos: usize = 0;
+    while (pos < output.len) {
+        const rel = std.mem.find(u8, output[pos..], needle) orelse return false;
+        const start = pos + rel;
+        const end = start + needle.len;
+        const left_ok = start == 0 or
+            (!std.ascii.isDigit(output[start - 1]) and output[start - 1] != '.');
+        const right_ok = end == output.len or
+            (!std.ascii.isAlphanumeric(output[end]) and output[end] != '_');
+        if (left_ok and right_ok) return true;
+        pos = start + 1;
     }
     return false;
 }
@@ -153,8 +227,17 @@ fn run_one(
         .exited => |code| code,
         .signal, .stopped, .unknown => NO_EXIT,
     };
+    const zero_line = if (exit == 0)
+        (zero_test_snippet(outcome.stderr) orelse zero_test_snippet(outcome.stdout))
+    else
+        null;
     const stderr_line = bounded_snippet(outcome.stderr);
-    const output_line = if (stderr_line.len > 0) stderr_line else bounded_snippet(outcome.stdout);
+    const output_line = if (zero_line) |line|
+        line
+    else if (stderr_line.len > 0)
+        stderr_line
+    else
+        bounded_snippet(outcome.stdout);
     const snippet = if (output_line.len > 0) output_line else switch (outcome.term) {
         .exited => "",
         .signal => "terminated by a signal",
@@ -164,16 +247,30 @@ fn run_one(
     return .{ .kind = kind, .cmd = label, .exit = exit, .snippet = snippet };
 }
 
+fn bound_line(trimmed: []const u8) []const u8 {
+    if (trimmed.len <= SNIPPET_BYTES_MAX) return trimmed;
+    var end = SNIPPET_BYTES_MAX;
+    while (end > 0 and (trimmed[end] & 0xC0) == 0x80) end -= 1;
+    return trimmed[0..end];
+}
+
+fn zero_test_snippet(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (is_zero_test_run(trimmed)) return bound_line(trimmed);
+    }
+    return null;
+}
+
 /// The first non-empty line of `text`, trimmed, cut at `SNIPPET_BYTES_MAX` on a UTF-8 boundary.
 fn bounded_snippet(text: []const u8) []const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
-        if (trimmed.len <= SNIPPET_BYTES_MAX) return trimmed;
-        var end = SNIPPET_BYTES_MAX;
-        while (end > 0 and (trimmed[end] & 0xC0) == 0x80) end -= 1;
-        return trimmed[0..end];
+        return bound_line(trimmed);
     }
     return "";
 }
@@ -345,4 +442,94 @@ test "end_checks: a failed summary gives the host_check_failed refusal" {
     try testing.expect((try result.validate_pass_with_guards(arena, .report, code_ok, .ok, .{
         .failed_host_check = passed.first_failure_detail,
     })) == null);
+}
+
+test "end_checks: is_zero_test_run detects zero-test runners without false positives" {
+    const zero_outputs = [_][]const u8{
+        "All 0 tests passed.",
+        "0/0 passed",
+        "test summary: 0/0 passed\n",
+        "running 0 tests\ntest result: ok. 0 passed; 0 failed",
+        "collected 0 items\nno tests ran in 0.01s",
+        "=== 0 passed in 0.02s ===",
+        "0 passed",
+        "?   \tacme/widget\t[no test files]",
+        "testing: warning: no tests to run\nPASS",
+        "No test files found, exiting with code 0",
+        "Tests  0 passed (0)",
+    };
+    for (zero_outputs) |out| {
+        try testing.expect(is_zero_test_run(out));
+    }
+
+    const real_outputs = [_][]const u8{
+        "",
+        "All 12 tests passed.",
+        "All 10 tests passed.",
+        "10/0 failed",
+        "10/10 passed",
+        "running 10 tests",
+        "collected 10 items\n10 passed in 0.14s",
+        "10 passed",
+        "20 passed",
+        "100 passed",
+        "5 passed, 0 failed",
+    };
+    for (real_outputs) |out| {
+        try testing.expect(!is_zero_test_run(out));
+    }
+}
+
+test "end_checks: classify_check_row and has_meaningful_test_pass reject zero-test runs" {
+    const real_pass: HostCheckRow = .{
+        .kind = .accept_cmd,
+        .cmd = "zig build test_server -Dfilter=widget",
+        .exit = 0,
+        .snippet = "All 12 tests passed.",
+    };
+    const zero_pass: HostCheckRow = .{
+        .kind = .accept_cmd,
+        .cmd = "zig build test_server -Dfilter=nonexistent",
+        .exit = 0,
+        .snippet = "All 0 tests passed.",
+    };
+    const failed_row: HostCheckRow = .{
+        .kind = .accept_cmd,
+        .cmd = "zig build test_server -Dfilter=widget",
+        .exit = 1,
+        .snippet = "1 failed",
+    };
+    const claim_row: HostCheckRow = .{
+        .kind = .accept_cmd,
+        .cmd = "zig build test_server",
+        .exit = 0,
+        .origin = .model_claim,
+        .snippet = "All 12 tests passed.",
+    };
+
+    try testing.expectEqual(CheckOutcome.passed, classify_check_row(real_pass));
+    try testing.expectEqual(CheckOutcome.zero_tests_executed, classify_check_row(zero_pass));
+    try testing.expectEqual(CheckOutcome.failed, classify_check_row(failed_row));
+    try testing.expectEqual(CheckOutcome.unverified_claim, classify_check_row(claim_row));
+
+    try testing.expect(!has_meaningful_test_pass(&.{}));
+    try testing.expect(!has_meaningful_test_pass(&.{zero_pass}));
+    try testing.expect(!has_meaningful_test_pass(&.{ claim_row, failed_row, zero_pass }));
+    try testing.expect(has_meaningful_test_pass(&.{ zero_pass, real_pass }));
+}
+
+test "end_checks: run_specs captures a zero-test line from multiline output" {
+    if (builtin.os.tag == .windows) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const summary = try run_specs(arena, testing.io, ".", &.{.{
+        .kind = .accept_cmd,
+        .argv = &.{ "/bin/sh", "-c", "printf 'Compiling widget\\nrunning 0 tests\\n'; exit 0" },
+        .label = "cargo test",
+    }});
+    try testing.expectEqual(1, summary.rows.len);
+    try testing.expectEqual(CheckOutcome.zero_tests_executed, classify_check_row(summary.rows[0]));
+    try testing.expect(!has_meaningful_test_pass(summary.rows));
 }

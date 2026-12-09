@@ -35,6 +35,13 @@ const Rule = enum {
     /// docs/testing.md: a `test "..."` declaration in a source file over `FILE_LINES_MAX` lines;
     /// new tests go in a sibling `_test.zig` file.
     inline_test_large_file,
+    /// Decision #343: stub marker in a comment or a stub `@panic(...)` literal.
+    todo_stub,
+    /// Decision #343: a newly added `SkipZigTest` error in Zig code.
+    skipped_test,
+    /// Decision #343: a changed `_test.zig` file removed more `testing.expect*` calls than it
+    /// added.
+    assertion_removed,
 
     fn level(rule: Rule) Level {
         return switch (rule) {
@@ -46,6 +53,9 @@ const Rule = enum {
             .orelse_unreachable,
             .test_only_seam,
             .inline_test_large_file,
+            .todo_stub,
+            .skipped_test,
+            .assertion_removed,
             => .review,
         };
     }
@@ -76,20 +86,32 @@ fn scan_line(line: []const u8) Hits {
     var tokenizer: std.zig.Tokenizer = .init(buffer[0..len :0]);
     var before: [2]Tag = .{ .invalid, .invalid };
     var before_is_eql = false;
+    var before_is_panic = false;
     var public = false;
     var public_function = false;
     var depth: u32 = 0;
     var compare_depth: ?u32 = null;
+    var panic_depth: ?u32 = null;
+    var prev_end: usize = 0;
     for (0..SCAN_BYTES_MAX + 1) |_| {
         const token = tokenizer.next();
+        const gap = buffer[prev_end..token.loc.start];
+        if (std.mem.find(u8, gap, "//")) |idx| {
+            if (has_todo_marker(gap[idx + 2 ..])) hits.insert(.todo_stub);
+        }
+        prev_end = token.loc.end;
         const text = buffer[token.loc.start..token.loc.end];
         switch (token.tag) {
             .eof => break,
+            .doc_comment, .container_doc_comment => {
+                if (has_todo_marker(text)) hits.insert(.todo_stub);
+            },
             .keyword_anytype => hits.insert(.any_type),
             .identifier => {
                 // `anyerror` is a primitive type name, not a keyword.
                 if (std.mem.eql(u8, text, "anyerror")) hits.insert(.any_error);
                 if (is_test_only_name(text, before[1])) hits.insert(.test_only_seam);
+                if (SKIP_ZIG_TEST_IDENT.has(text)) hits.insert(.skipped_test);
             },
             .keyword_pub => public = true,
             .keyword_fn => public_function = public,
@@ -104,22 +126,106 @@ fn scan_line(line: []const u8) Hits {
             },
             .l_paren => {
                 if (before_is_eql and compare_depth == null) compare_depth = depth;
+                if (before_is_panic and panic_depth == null) panic_depth = depth;
                 depth += 1;
             },
             .r_paren => {
                 depth -|= 1;
                 if (compare_depth == depth) compare_depth = null;
+                if (panic_depth == depth) panic_depth = null;
             },
             .string_literal => {
                 if (compare_depth != null) hits.insert(.text_compare);
+                if (panic_depth != null and is_stub_panic_literal(text)) hits.insert(.todo_stub);
                 if (before[1] == .keyword_test) hits.insert(.inline_test_large_file);
             },
             else => {},
         }
         before_is_eql = token.tag == .identifier and std.mem.eql(u8, text, "eql");
+        before_is_panic = token.tag == .builtin and PANIC_BUILTIN.has(text);
         before = .{ before[1], token.tag };
     }
     return hits;
+}
+
+const SKIP_ZIG_TEST_IDENT = std.StaticStringMap(void).initComptime(.{
+    .{ "SkipZigTest", {} },
+});
+const PANIC_BUILTIN = std.StaticStringMap(void).initComptime(.{
+    .{ "@panic", {} },
+});
+const TESTING_IDENT = std.StaticStringMap(void).initComptime(.{
+    .{ "testing", {} },
+});
+
+fn is_word_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// True when `comment` contains a standalone uppercase stub marker.
+fn has_todo_marker(comment: []const u8) bool {
+    const markers = [_][]const u8{ "TODO", "FIXME", "XXX" };
+    for (markers) |marker| {
+        var pos: usize = 0;
+        while (pos < comment.len) {
+            const rel = std.mem.find(u8, comment[pos..], marker) orelse break;
+            const start = pos + rel;
+            const end = start + marker.len;
+            const left_ok = start == 0 or !is_word_byte(comment[start - 1]);
+            const right_ok = end == comment.len or !is_word_byte(comment[end]);
+            if (left_ok and right_ok) return true;
+            pos = start + 1;
+        }
+    }
+    return false;
+}
+
+fn contains_ascii_icase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    const limit = haystack.len - needle.len;
+    while (i <= limit) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// True when a `@panic(...)` string literal mentions a stub or unimplemented placeholder.
+fn is_stub_panic_literal(literal: []const u8) bool {
+    const phrases = [_][]const u8{ "todo", "unimplemented", "not implemented", "stub" };
+    for (phrases) |phrase| {
+        if (contains_ascii_icase(literal, phrase)) return true;
+    }
+    return false;
+}
+
+/// Counts `testing.expect*(` calls in one Zig line, ignoring comments and string literals.
+fn count_testing_expects(line: []const u8) u32 {
+    var buffer: [SCAN_BYTES_MAX + 1]u8 = undefined;
+    const len = @min(line.len, SCAN_BYTES_MAX);
+    @memcpy(buffer[0..len], line[0..len]);
+    buffer[len] = 0;
+    var tokenizer: std.zig.Tokenizer = .init(buffer[0..len :0]);
+    var count: u32 = 0;
+    var prev_testing = false;
+    var prev_testing_dot = false;
+    var prev_testing_expect = false;
+    for (0..SCAN_BYTES_MAX + 1) |_| {
+        const token = tokenizer.next();
+        if (token.tag == .eof) break;
+        const text = buffer[token.loc.start..token.loc.end];
+        if (token.tag == .l_paren and prev_testing_expect) count += 1;
+        const is_expect = prev_testing_dot and
+            token.tag == .identifier and
+            std.mem.startsWith(u8, text, "expect");
+        const is_dot = prev_testing and token.tag == .period;
+        const is_testing = token.tag == .identifier and TESTING_IDENT.has(text);
+        prev_testing = is_testing;
+        prev_testing_dot = is_dot;
+        prev_testing_expect = is_expect;
+    }
+    return count;
 }
 
 /// `builtin.is_test` (read as `.is_test`) or a name that marks a test-only seam.
@@ -214,6 +320,25 @@ fn file_line_count(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u32 {
 /// Where `scan_diff` reads the line counts of the changed files; null gives 0 lines.
 const Files = struct { gpa: std.mem.Allocator, io: std.Io };
 
+fn flush_assertion_balance(
+    report: *Report,
+    out: *std.Io.Writer,
+    path: ?[]const u8,
+    removed_expects: u32,
+    added_expects: u32,
+    removed_line: u32,
+) std.Io.Writer.Error!void {
+    const name = path orelse return;
+    if (!is_zig(name) or !std.mem.endsWith(u8, name, "_test.zig")) return;
+    if (removed_expects <= added_expects) return;
+    report.counts.getPtr(.assertion_removed).* += 1;
+    const line_no = if (removed_line > 0) removed_line else 1;
+    try out.print(
+        "{s}:{d}: assertion_removed (review): removed {d} testing.expect* calls, added {d}\n",
+        .{ name, line_no, removed_expects, added_expects },
+    );
+}
+
 /// Reads a `git diff -U0` text: each added line of a Zig file goes to the report.
 fn scan_diff(
     report: *Report,
@@ -225,16 +350,30 @@ fn scan_diff(
     var file_lines: u32 = 0;
     var number: u32 = 0;
     var old_header = false;
+    var removed_expects: u32 = 0;
+    var added_expects: u32 = 0;
+    var removed_expect_line: u32 = 0;
     var lines = std.mem.splitScalar(u8, diff, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         const header = old_header and std.mem.startsWith(u8, line, "+++ ");
         old_header = std.mem.startsWith(u8, line, "--- ");
         if (header) {
+            try flush_assertion_balance(
+                report,
+                out,
+                path,
+                removed_expects,
+                added_expects,
+                removed_expect_line,
+            );
             const prefix = "+++ b/";
             path = if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else null;
             number = 0;
             file_lines = 0;
+            removed_expects = 0;
+            added_expects = 0;
+            removed_expect_line = 0;
             if (files) |source| if (path) |name| if (is_zig(name)) {
                 file_lines = try file_line_count(source.gpa, source.io, name);
             };
@@ -243,11 +382,34 @@ fn scan_diff(
         } else if (line.len != 0 and line[0] == '+') {
             if (number == 0) return error.BadDiff;
             if (path) |name| {
-                if (is_zig(name)) try report.add(out, name, file_lines, number, line[1..]);
+                if (is_zig(name)) {
+                    try report.add(out, name, file_lines, number, line[1..]);
+                    if (std.mem.endsWith(u8, name, "_test.zig")) {
+                        added_expects += count_testing_expects(line[1..]);
+                    }
+                }
             }
             number += 1;
+        } else if (!old_header and number > 0 and line.len != 0 and line[0] == '-') {
+            if (path) |name| {
+                if (is_zig(name) and std.mem.endsWith(u8, name, "_test.zig")) {
+                    const removed = count_testing_expects(line[1..]);
+                    if (removed > 0) {
+                        if (removed_expect_line == 0) removed_expect_line = number;
+                        removed_expects += removed;
+                    }
+                }
+            }
         }
     }
+    try flush_assertion_balance(
+        report,
+        out,
+        path,
+        removed_expects,
+        added_expects,
+        removed_expect_line,
+    );
 }
 
 fn git_diff(init: std.process.Init, base: []const u8) ![]u8 {
@@ -946,4 +1108,81 @@ test "diff lint: format literal golden matches fixed parts in order on one line"
     try std.testing.expectEqual(Status.golden_updated, report.items[1].status);
     try std.testing.expectEqual(Status.golden_updated, report.items[2].status);
     try std.testing.expectEqual(Status.no_golden, report.items[3].status);
+}
+
+test "diff lint: todo_stub flags comment markers and stub panics only" {
+    try expect_hits("    // TODO: finish parsing", &.{.todo_stub});
+    try expect_hits("    /// FIXME handle empty slice", &.{.todo_stub});
+    try expect_hits("    //! XXX temporary shortcut", &.{.todo_stub});
+    try expect_hits("    const x = 1; // TODO(acme)", &.{.todo_stub});
+    try expect_hits("    @panic(\"TODO: wire handler\");", &.{.todo_stub});
+    try expect_hits("    @panic(\"Unimplemented branch\");", &.{.todo_stub});
+    try expect_hits("    @panic(\"not implemented yet\");", &.{.todo_stub});
+    try expect_hits("    @panic(\"stub response\");", &.{.todo_stub});
+
+    try expect_hits("    const tag = \"TODO\";", &.{});
+    try expect_hits("    const note = \"// FIXME inside string\";", &.{});
+    try expect_hits("    \\\\TODO inside multiline string", &.{});
+    try expect_hits("    @panic(\"buffer capacity exceeded\");", &.{});
+    try expect_hits("    // photodox documentation note", &.{});
+    try std.testing.expectEqual(.review, Rule.todo_stub.level());
+}
+
+test "diff lint: skipped_test flags added SkipZigTest identifiers only" {
+    try expect_hits("    return error.SkipZigTest;", &.{.skipped_test});
+    try expect_hits("    if (skip) return error.SkipZigTest;", &.{.skipped_test});
+
+    try expect_hits("    // return error.SkipZigTest;", &.{});
+    try expect_hits("    const msg = \"error.SkipZigTest\";", &.{});
+    try expect_hits("    return error.NotFound;", &.{});
+    try std.testing.expectEqual(.review, Rule.skipped_test.level());
+}
+
+test "diff lint: assertion_removed flags net assertion loss in _test.zig files only" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var weakened: Report = .{};
+    try scan_diff(&weakened, &out.writer,
+        \\diff --git a/server/src/widget_test.zig b/server/src/widget_test.zig
+        \\--- a/server/src/widget_test.zig
+        \\+++ b/server/src/widget_test.zig
+        \\@@ -10,2 +10,1 @@
+        \\-    try testing.expect(ok);
+        \\-    try std.testing.expectEqualStrings("a", got);
+        \\+    try testing.expect(ok);
+        \\
+    , null);
+    try std.testing.expectEqual(1, weakened.counts.get(.assertion_removed));
+    try std.testing.expect(!try weakened.summary(&out.writer));
+    try std.testing.expect(std.mem.find(
+        u8,
+        out.written(),
+        "server/src/widget_test.zig:10: assertion_removed (review): removed 2",
+    ) != null);
+
+    var strengthened: Report = .{};
+    var out_ok: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out_ok.deinit();
+    try scan_diff(&strengthened, &out_ok.writer,
+        \\diff --git a/server/src/widget_test.zig b/server/src/widget_test.zig
+        \\--- a/server/src/widget_test.zig
+        \\+++ b/server/src/widget_test.zig
+        \\@@ -10,1 +10,2 @@
+        \\-    try testing.expect(ok);
+        \\+    try testing.expectEqual(1, count);
+        \\+    try testing.expectEqual(true, ok);
+        \\diff --git a/server/src/widget.zig b/server/src/widget.zig
+        \\--- a/server/src/widget.zig
+        \\+++ b/server/src/widget.zig
+        \\@@ -20,1 +20,0 @@
+        \\-    try testing.expect(ok);
+        \\diff --git a/server/src/comment_test.zig b/server/src/comment_test.zig
+        \\--- a/server/src/comment_test.zig
+        \\+++ b/server/src/comment_test.zig
+        \\@@ -5,1 +5,0 @@
+        \\-    // try testing.expect(ok);
+        \\
+    , null);
+    try std.testing.expectEqual(0, strengthened.counts.get(.assertion_removed));
+    try std.testing.expectEqual(.review, Rule.assertion_removed.level());
 }
