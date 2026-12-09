@@ -40,6 +40,11 @@ const assert = std.debug.assert;
 pub const PROJECT_ROWS: u32 = 5;
 /// The rows each "Show more" adds.
 pub const PROJECT_MORE: u32 = 10;
+/// A session lists all active subagents and up to this many rows initially; older completed
+/// subagents wait behind "+N more".
+pub const SUBAGENT_ROWS: u32 = 16;
+/// The subagent rows each "+N more" click adds.
+pub const SUBAGENT_MORE: u32 = 16;
 pub const PROJECTS_MAX: u32 = 32;
 /// A longer project name or branch shows its start.
 pub const NAME_BYTES_MAX: u32 = 64;
@@ -336,12 +341,19 @@ pub const TreeLines = packed struct(u8) {
 pub const SubagentRest = struct {
     owner: u32,
     kind: enum(u8) {
-        /// Live subagents past the roster slots.
+        /// Hidden loaded subagents and/or runs past the 64-slot roster cap.
         more,
         /// Subagents whose cleanup waits for a person.
         need_you,
     },
+    /// Total hidden subagents (paginated loaded rows + overflow past `SUBAGENTS_MAX`).
     count: u32,
+    /// Loaded subagents hidden behind sidebar pagination (expanding reveals them).
+    hidden_loaded: u32 = 0,
+    /// Subagents currently shown for this owner (used to advance pagination on click).
+    shown_rows: u32 = 0,
+    /// True when expanded past the default slice so "Show less" collapses rows.
+    can_collapse: bool = false,
 };
 
 pub const Gap = enum(u8) { folder, folded };
@@ -438,6 +450,13 @@ pub const RenameState = struct {
     }
 };
 
+/// Per-session subagent pagination state, keyed by session ID so listing refreshes keep it.
+pub const SubagentPage = struct {
+    id: subagents.RunId,
+    /// Visible subagent row budget after "+N more" (0: default `SUBAGENT_ROWS`).
+    shown: u32 = 0,
+};
+
 /// The sidebar's state: the projects, the filter, collapse/rename/drag/hover state,
 /// the list's lines and its scroll.
 pub const Side = struct {
@@ -465,6 +484,9 @@ pub const Side = struct {
     /// Stable session-ID subagent collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
     collapsed_ids: [COLLAPSED_MAX]subagents.RunId = undefined,
     collapsed_count: u32 = 0,
+    /// Stable session-ID subagent expansion table for clickable "+N more" / "Show less".
+    subagent_pages: [COLLAPSED_MAX]SubagentPage = undefined,
+    subagent_page_count: u32 = 0,
     pending: ?subagents.RunId = null,
     wheeled: bool = false,
     revealed: u32 = 0,
@@ -501,6 +523,35 @@ pub const Side = struct {
             if (std.mem.eql(u8, entry.get(), id)) return true;
         }
         return false;
+    }
+
+    pub fn subagent_shown(side: *const Side, id: []const u8) u32 {
+        for (side.subagent_pages[0..side.subagent_page_count]) |*entry| {
+            if (std.mem.eql(u8, entry.id.get(), id)) return entry.shown;
+        }
+        return 0;
+    }
+
+    pub fn set_subagent_shown(side: *Side, id: []const u8, shown: u32) void {
+        for (side.subagent_pages[0..side.subagent_page_count], 0..) |*entry, i| {
+            if (!std.mem.eql(u8, entry.id.get(), id)) continue;
+            if (shown == 0) {
+                side.subagent_page_count -= 1;
+                side.subagent_pages[i] = side.subagent_pages[side.subagent_page_count];
+            } else {
+                entry.shown = shown;
+            }
+            return;
+        }
+        if (shown == 0) return;
+        const run_id = subagents.RunId.from(id) catch return;
+        if (side.subagent_page_count < COLLAPSED_MAX) {
+            side.subagent_pages[side.subagent_page_count] = .{ .id = run_id, .shown = shown };
+            side.subagent_page_count += 1;
+        } else {
+            for (1..COLLAPSED_MAX) |i| side.subagent_pages[i - 1] = side.subagent_pages[i];
+            side.subagent_pages[COLLAPSED_MAX - 1] = .{ .id = run_id, .shown = shown };
+        }
     }
 
     fn add(side: *Side, item: Item) void {
@@ -1602,11 +1653,63 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     }
 }
 
+/// Marks `pos` and its enclosing pre-order ancestors in `list` so nested rows never lose
+/// their parent line when subagent pagination hides later completed entries.
+fn mark_subagent_with_ancestors(
+    list: []const SideSubagent,
+    keep: *[subagents.SUBAGENTS_MAX]bool,
+    pos: usize,
+    kept_count: *u32,
+) void {
+    if (!keep[pos]) {
+        keep[pos] = true;
+        kept_count.* += 1;
+    }
+    var need_depth = list[pos].depth;
+    var j = pos;
+    while (need_depth > 0 and j > 0) {
+        j -= 1;
+        if (list[j].depth < need_depth) {
+            if (!keep[j]) {
+                keep[j] = true;
+                kept_count.* += 1;
+            }
+            need_depth = list[j].depth;
+        }
+    }
+}
+
 fn add_children(app: *App, owner: u32, card: bool) void {
     if (is_subagents_collapsed(app, owner)) return;
     const is_cur = app.is_current(owner);
     const list = side_subagents(app, owner);
-    for (list) |entry| {
+    const viewing: ?u32 = if (is_cur)
+        if (app.active_subagent_tab()) |tab| app.subagents.index_at(tab) else null
+    else
+        null;
+    var keep: [subagents.SUBAGENTS_MAX]bool = @splat(false);
+    var kept_count: u32 = 0;
+    // Active (live, cleaning, or open-tab) subagents and their ancestors always stay visible.
+    for (list, 0..) |entry, pos| {
+        const active = if (is_cur)
+            app.subagents.states[entry.index].is_live() or
+                app.subagents.meta[entry.index].cleanup != .none or
+                viewing == entry.index
+        else
+            app.side.background.states[entry.index].is_live();
+        if (!active) continue;
+        mark_subagent_with_ancestors(list, &keep, pos, &kept_count);
+    }
+    const active_kept = kept_count;
+    const saved_shown = app.side.subagent_shown(app.session_id(owner));
+    const limit: u32 = if (saved_shown > 0) saved_shown else SUBAGENT_ROWS;
+    for (list, 0..) |_, pos| {
+        if (kept_count >= limit) break;
+        if (keep[pos]) continue;
+        mark_subagent_with_ancestors(list, &keep, pos, &kept_count);
+    }
+    for (list, 0..) |entry, pos| {
+        if (!keep[pos]) continue;
         const base_depth: u8 = if (is_cur)
             subagent_depth(
                 app.subagents.meta[entry.index].kind,
@@ -1625,10 +1728,20 @@ fn add_children(app: *App, owner: u32, card: bool) void {
             .card = card,
         });
     }
+    const hidden_loaded: u32 = @as(u32, @intCast(list.len)) - kept_count;
     const counts = app.subagent_counts(owner);
-    if (counts.more > 0) {
+    const total_more = hidden_loaded +| counts.more;
+    const can_collapse = saved_shown > 0 and kept_count > @max(active_kept, SUBAGENT_ROWS);
+    if (total_more > 0 or can_collapse) {
         app.side.add(.{
-            .line = .{ .rest = .{ .owner = owner, .kind = .more, .count = counts.more } },
+            .line = .{ .rest = .{
+                .owner = owner,
+                .kind = .more,
+                .count = total_more,
+                .hidden_loaded = hidden_loaded,
+                .shown_rows = kept_count,
+                .can_collapse = can_collapse,
+            } },
             .card = card,
         });
     }
@@ -2230,13 +2343,14 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     const items = app.side.lines();
     for (items[first..], first..) |item, at| {
         if (y >= frame.height) break;
+        const clip_bottom = frame.height - y;
         y += line_height(sizes, item);
         if (item.card and card == null) {
             card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
                 .w(.{ .percent = 1 }).px(if (pixels) .sm else .none).bg(side_card_color(ctx))
                 .rounded(if (pixels) .card else .round));
         }
-        try draw_line(app, ctx, sizes, item, frame, at);
+        try draw_line(app, ctx, sizes, item, frame, at, clip_bottom);
         if (card != null and item.card_last) {
             if (item.line != .project and item.line != .loose) {
                 try kit.Gap.put_h(ctx, @src(), sizes.card_pad);
@@ -2257,6 +2371,7 @@ fn draw_line(
     item: Item,
     frame: Frame,
     at: usize,
+    clip_bottom: f32,
 ) Error!void {
     switch (item.line) {
         .pinned_head => {
@@ -2265,9 +2380,25 @@ fn draw_line(
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
-        .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
-        .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
-        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
+        .session => |session| try draw_session(
+            app,
+            ctx,
+            sizes,
+            session,
+            item.card,
+            frame,
+            clip_bottom,
+        ),
+        .child => |child| try draw_child(
+            app,
+            ctx,
+            sizes,
+            frame.width,
+            child,
+            item.card,
+            clip_bottom,
+        ),
+        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card, clip_bottom),
         .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at, frame),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
@@ -2298,6 +2429,7 @@ const PlainLine = struct {
     picked: enum { none, more, less, need_you } = .none,
     name: [TAG_BYTES_MAX]u8 = undefined,
     tag: [TAG_BYTES_MAX]u8 = undefined,
+    less_tag: [TAG_BYTES_MAX]u8 = undefined,
 
     const Cx = elements.Cx(PlainLine);
 
@@ -2320,20 +2452,35 @@ const PlainLine = struct {
                     .more => std.mem.print(&plain.tag, "subagent_more_{d}", .{owner}),
                     .need_you => std.mem.print(&plain.tag, "subagent_need_you_{d}", .{owner}),
                 } catch unreachable;
-                const text = switch (line.rest.kind) {
-                    .more => elements.fmt_text("+{d} more", .{count}),
-                    .need_you => elements.fmt_text("{d} need you", .{count}),
-                };
                 if (line.rest.kind == .need_you) {
+                    const text = elements.fmt_text("{d} need you", .{count});
                     const link = kit.TextLink.new(text).tag(tag)
                         .on_click(cx.listener(pick_need_you));
                     return row.h(.{ .fixed = s.more })
                         .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
                         .child(link);
                 }
-                return row.tag(tag).h(.{ .fixed = s.more })
-                    .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
-                    .child(text.text_role(.small).text_color(.muted).whitespace_nowrap());
+                var links = row.h(.{ .fixed = s.more }).gap(.xs)
+                    .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0));
+                if (count > 0) {
+                    const label = if (line.rest.hidden_loaded == 0)
+                        elements.fmt_text(
+                            "+{d} more (limit {d})",
+                            .{ count, subagents.SUBAGENTS_MAX },
+                        )
+                    else
+                        elements.fmt_text("+{d} more", .{count});
+                    links = links.child(kit.TextLink.new(label).tag(tag)
+                        .on_click(cx.listener(pick_more)));
+                }
+                if (!line.rest.can_collapse) return links;
+                const less_tag = std.mem.print(
+                    &plain.less_tag,
+                    "subagent_less_{d}",
+                    .{owner},
+                ) catch unreachable;
+                const less = kit.TextLink.new(elements.text("Show less")).tag(less_tag);
+                return links.child(less.on_click(cx.listener(pick_less)));
             },
             .more => |line| {
                 const more = cx.listener(pick_more);
@@ -2576,6 +2723,7 @@ fn draw_session(
     session: SessionLine,
     card: bool,
     frame: Frame,
+    clip_bottom: f32,
 ) Error!void {
     const index = session.index;
     const session_id = app.session_id(index);
@@ -2633,7 +2781,7 @@ fn draw_session(
             .y = bottom,
             .width = sizes.tree_line,
             .height = look.height - bottom,
-        });
+        }, @min(look.height, clip_bottom));
     }
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try row.lower(ctx, kit.Gap.w(left));
@@ -3027,13 +3175,18 @@ fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
     return .{ .x = grid.x * pixels / 24, .y = grid.y * pixels / 24 };
 }
 
-/// One tree line in the open row's coordinates, in `.faint` (the arrow it replaces had it).
-fn tree_segment(ctx: *Context, number: u32, rect: Rect) Error!void {
-    if (rect.width <= 0 or rect.height <= 0) return;
+/// One tree line in the open row's coordinates, in `.faint` (the arrow it replaces had it),
+/// clipped vertically to `0..clip_bottom` so attached segments stay inside the `sessions`
+/// viewport and never bleed over the footer or sidebar bottom edge.
+fn tree_segment(ctx: *Context, number: u32, rect: Rect, clip_bottom: f32) Error!void {
+    const top = @max(rect.y, 0);
+    const bottom = @min(rect.y + rect.height, clip_bottom);
+    const height = bottom - top;
+    if (rect.width <= 0 or height <= 0) return;
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().key(number).attached().left(rect.x).top(rect.y)
-        .w(.{ .fixed = rect.width }).h(.{ .fixed = rect.height }).bg(.faint)
+    try tree.lower(ctx, div().key(number).attached().left(rect.x).top(top)
+        .w(.{ .fixed = rect.width }).h(.{ .fixed = height }).bg(.faint)
         .pointer_passthrough());
 }
 
@@ -3062,11 +3215,14 @@ fn draw_tree_lines(
     sizes: Sizes,
     card: bool,
     height: f32,
+    clip_bottom: f32,
     level: u3,
     lines: TreeLines,
     icon: TreeIcon,
 ) Error!void {
     if (sizes.tree_line <= 0) return;
+    const limit = @min(height, clip_bottom);
+    if (limit <= 0) return;
     const width = sizes.tree_line;
     const half = width / 2;
     const trunk = tree_trunk_x(sizes, card);
@@ -3079,19 +3235,19 @@ fn draw_tree_lines(
         .y = 0,
         .width = width,
         .height = middle + half,
-    });
+    }, limit);
     try tree_segment(ctx, 1, .{
         .x = parent - half,
         .y = middle - half,
         .width = left_ink - (parent - half),
         .height = width,
-    });
+    }, limit);
     if (lines.more) try tree_segment(ctx, 2, .{
         .x = parent - half,
         .y = middle,
         .width = width,
         .height = height - middle,
-    });
+    }, limit);
     for (0..level) |k| {
         if (lines.rails & (@as(u4, 1) << @intCast(k)) == 0) continue;
         const x = trunk + @as(f32, @floatFromInt(k)) * sizes.subagent_indent;
@@ -3100,7 +3256,7 @@ fn draw_tree_lines(
             .y = 0,
             .width = width,
             .height = height,
-        });
+        }, limit);
     }
     if (lines.children) {
         const bottom = icon.center.y + icon.half.y;
@@ -3109,7 +3265,7 @@ fn draw_tree_lines(
             .y = bottom,
             .width = width,
             .height = height - bottom,
-        });
+        }, limit);
     }
 }
 
@@ -3137,6 +3293,7 @@ fn draw_child(
     row_width: f32,
     child: Child,
     card: bool,
+    clip_bottom: f32,
 ) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
@@ -3349,11 +3506,20 @@ fn draw_child(
     column.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right));
     row.end(ctx);
-    // Over the row's fill, and on through the gap below it.
-    try draw_tree_lines(ctx, sizes, card, look.height + gap, level, child.tree, snap_ink(.{
-        .center = .{ .x = row_left + sizes.subagent_arrow / 2, .y = name_top + icon_middle },
-        .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
-    }, density));
+    // Over the row's fill, and on through the gap below it, clipped to the list viewport.
+    try draw_tree_lines(
+        ctx,
+        sizes,
+        card,
+        look.height + gap,
+        clip_bottom,
+        level,
+        child.tree,
+        snap_ink(.{
+            .center = .{ .x = row_left + sizes.subagent_arrow / 2, .y = name_top + icon_middle },
+            .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
+        }, density),
+    );
     outer.end(ctx);
 
     // Record hover target for deferred rendering in `sidebar_post` (above other columns).
@@ -3373,7 +3539,14 @@ fn draw_child(
 }
 
 /// Draw a `/btw` or Oracle child conversation row (draw_btw, src/gui/app_sidebar.odin:909-960).
-fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) Error!void {
+fn draw_btw(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    btw: SideChild,
+    card: bool,
+    clip_bottom: f32,
+) Error!void {
     const owner = btw.owner;
     const session_id = app.session_id(owner);
     const src = if (btw.oracle) @src() else @src();
@@ -3403,7 +3576,7 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
         // A tree row at level 0: its line takes the arrow's place (lesson 205).
         const center_x = tree_trunk_x(sizes, card) + sizes.subagent_indent;
         const icon_size = ymui.command.IconSize.medium.pixels(.message_square);
-        try draw_tree_lines(ctx, sizes, card, sizes.row, 0, btw.tree, .{
+        try draw_tree_lines(ctx, sizes, card, sizes.row, clip_bottom, 0, btw.tree, .{
             .center = .{ .x = center_x, .y = sizes.row / 2 },
             .half = ink_half(.message_square, icon_size),
         });
@@ -3865,7 +4038,8 @@ pub fn draw_session_menu_card(
     }
 }
 
-/// An owner's subagent count row: "+N more" (plain) or "N need you" (hover card + cleanup modal).
+/// An owner's subagent count row: clickable "+N more" / "Show less" pagination, or
+/// "N need you" (hover card + cleanup modal).
 fn draw_rest(
     app: *App,
     ctx: *Context,
@@ -3881,7 +4055,54 @@ fn draw_rest(
         .at = at,
     };
     try elements.mount(ctx, PlainLine, &line, PlainLine.render);
-    if (rest.kind != .need_you) return;
+    if (rest.kind == .more) {
+        assert(rest.owner < app.sessions.items.len);
+        const sid = app.session_id(rest.owner);
+        if (rest.count > 0 and rest.hidden_loaded == 0) {
+            var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+            const tag = std.mem.print(
+                &tag_buf,
+                "subagent_more_{d}",
+                .{rest.owner},
+            ) catch unreachable;
+            if (ctx.find_tag(tag)) |id| {
+                if (ctx.target_of(id)) |target| {
+                    if (ctx.hovered(target)) {
+                        var tip_buf: [96]u8 = undefined;
+                        const tip = std.mem.print(
+                            &tip_buf,
+                            "Showing the {d} most recent subagents; {d} older not loaded",
+                            .{ subagents.SUBAGENTS_MAX, rest.count },
+                        ) catch "Showing the most recent subagents";
+                        try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
+                    }
+                }
+            }
+        }
+        switch (line.picked) {
+            .none, .need_you => {},
+            .more => {
+                if (rest.hidden_loaded > 0) {
+                    const next = @max(rest.shown_rows, SUBAGENT_ROWS) +| SUBAGENT_MORE;
+                    app.side.set_subagent_shown(sid, next);
+                } else if (rest.count > 0) {
+                    var msg_buf: [96]u8 = undefined;
+                    const msg = std.mem.print(
+                        &msg_buf,
+                        "Showing the {d} most recent subagents; {d} older not loaded",
+                        .{ subagents.SUBAGENTS_MAX, rest.count },
+                    ) catch "Showing the most recent subagents";
+                    app.toasts.push(.info, msg, ctx.now_ms +| toasts_file.UNDO_MS);
+                }
+                ctx.refresh(@src());
+            },
+            .less => {
+                app.side.set_subagent_shown(sid, 0);
+                ctx.refresh(@src());
+            },
+        }
+        return;
+    }
     var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buf, "subagent_need_you_{d}", .{rest.owner}) catch unreachable;
     if (ctx.find_tag(tag)) |id| {
