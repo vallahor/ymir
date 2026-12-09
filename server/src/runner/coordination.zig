@@ -17145,7 +17145,7 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     },
     .{
         .code = "query{from=\"runs\", select={\"cots\"}}",
-        .want = "query: unknown field cots in runs; fields: id,",
+        .want = "Error: query: all selected fields are unknown on 'runs'; did you mean 'cost'?",
         .bad = true,
     },
     .{
@@ -17155,7 +17155,7 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     },
     .{
         .code = "query{from=\"runs\", where={plan={eq=7}}}",
-        .want = "query: unknown operator eq on runs.plan",
+        .want = "Error: query: unknown operator 'eq' on 'plan'; did you mean 'ne'?",
         .bad = true,
     },
     .{
