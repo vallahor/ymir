@@ -652,6 +652,7 @@ const QueryOutcome = struct {
     fallback_files: usize = 0,
     coverage: Coverage = .syntax,
     fallback_notes: []const []const u8 = &.{},
+    fallback_rows: []Row = &.{},
     issues: []const Issue = &.{},
     failed: bool = false,
     error_text: []const u8 = "",
@@ -888,9 +889,23 @@ fn execute_single(
         try filtered.appendSlice(arena, raw_rows);
     }
 
-    // 1b. Bounded fallback on zero exact hits for repo/symbol/path queries so the model
-    // gets actionable orientation in 1 turn instead of an empty result.
-    if (filtered.items.len == 0 and !has_fatal_where_issue(issues.items)) {
+    // Parse `group` / `agg` up front so zero-hit fallback skips aggregate queries.
+    var group_cols: std.ArrayList([]const u8) = .empty;
+    if (obj.get("group")) |gv| {
+        switch (gv) {
+            .string => |s| if (s.len > 0) try group_cols.append(arena, s),
+            .array => |arr| for (arr.items) |it| {
+                if (it == .string and it.string.len > 0) try group_cols.append(arena, it.string);
+            },
+            else => {},
+        }
+    }
+    const is_aggregate = group_cols.items.len > 0 or obj.get("agg") != null;
+
+    // 1b. Bounded fallback on zero exact hits for non-aggregate repo/symbol/path queries so the
+    // model gets actionable orientation in 1 turn while exact rows/count/total stay 0.
+    var raw_fallback_rows: []Row = &.{};
+    if (filtered.items.len == 0 and !is_aggregate and !has_fatal_where_issue(issues.items)) {
         if (std.meta.stringToEnum(RepoEntity, from_name)) |entity| {
             const has_filter = obj.get("where") != null or obj.get("contains") != null or
                 obj.get("literal") != null or obj.get("match") != null;
@@ -920,12 +935,22 @@ fn execute_single(
                         &dummy_issues,
                         opts,
                     );
+                    if (rescan.fatal_error.len > 0) {
+                        return .{
+                            .entity_name = from_name,
+                            .request = request,
+                            .roots = roots,
+                            .issues = issues.items,
+                            .failed = true,
+                            .error_text = rescan.fatal_error,
+                        };
+                    }
                     pool = rescan.rows;
                 }
                 if (pool.len > 0) {
                     const fb = try build_zero_hit_fallback(arena, pool, obj);
                     if (fb.rows.len > 0) {
-                        try filtered.appendSlice(arena, fb.rows);
+                        raw_fallback_rows = fb.rows;
                         var notes: std.ArrayList([]const u8) = .empty;
                         try notes.appendSlice(arena, fallback_notes);
                         try notes.append(arena, fb.note);
@@ -937,19 +962,8 @@ fn execute_single(
     }
 
     // 2. Group & Aggregate (`group` / `agg`)
-    var group_cols: std.ArrayList([]const u8) = .empty;
-    if (obj.get("group")) |gv| {
-        switch (gv) {
-            .string => |s| if (s.len > 0) try group_cols.append(arena, s),
-            .array => |arr| for (arr.items) |it| {
-                if (it == .string and it.string.len > 0) try group_cols.append(arena, it.string);
-            },
-            else => {},
-        }
-    }
-
     var working_rows: []Row = filtered.items;
-    if (group_cols.items.len > 0 or obj.get("agg") != null) {
+    if (is_aggregate) {
         working_rows = try apply_group_agg(
             arena,
             working_rows,
@@ -1045,6 +1059,10 @@ fn execute_single(
     for (working_rows) |row| {
         try projected.append(arena, try project_row(arena, row, select_cols, full_text));
     }
+    var projected_fallback: std.ArrayList(Row) = .empty;
+    for (raw_fallback_rows) |row| {
+        try projected_fallback.append(arena, try project_row(arena, row, select_cols, full_text));
+    }
 
     // 6. Pagination (`offset` + `limit`)
     const total = projected.items.len;
@@ -1089,6 +1107,7 @@ fn execute_single(
         .fallback_files = fallback_files,
         .coverage = coverage,
         .fallback_notes = fallback_notes,
+        .fallback_rows = projected_fallback.items,
         .issues = issues.items,
     };
 }
@@ -2338,6 +2357,14 @@ fn render_outcome(
             bw.print("  - {s}\n", .{note}) catch return error.OutOfMemory;
         }
     }
+    if (outcome.fallback_rows.len > 0) {
+        var fb_outcome = outcome;
+        fb_outcome.page_rows = outcome.fallback_rows;
+        if (fb_outcome.columns.len == 0) {
+            fb_outcome.columns = try row_keys(arena, outcome.fallback_rows[0]);
+        }
+        try render_toon_table(bw, arena, fb_outcome);
+    }
 
     const body_text = body_buf.written();
 
@@ -2568,6 +2595,10 @@ fn encode_outcome_json(
     }
     w.writeAll(",\"rows\":") catch return error.OutOfMemory;
     try write_rows_json(w, o.page_rows);
+    if (o.fallback_rows.len > 0) {
+        w.writeAll(",\"fallback_rows\":") catch return error.OutOfMemory;
+        try write_rows_json(w, o.fallback_rows);
+    }
     w.writeAll(",\"issues\":[") catch return error.OutOfMemory;
     for (o.issues, 0..) |iss, i| {
         if (i > 0) w.writeAll(",") catch return error.OutOfMemory;
@@ -2965,6 +2996,7 @@ fn collect_search_terms(
         if (wv == .object) {
             var it = wv.object.iterator();
             while (it.next()) |entry| {
+                if (std.meta.stringToEnum(WhereOp, entry.key_ptr.*) == .not) continue;
                 const v = entry.value_ptr.*;
                 switch (v) {
                     .string => |s| if (s.len > 0) try terms.append(arena, s),
@@ -2976,6 +3008,12 @@ fn collect_search_terms(
                     .object => |ops| {
                         var oit = ops.iterator();
                         while (oit.next()) |oentry| {
+                            if (std.meta.stringToEnum(WhereOp, oentry.key_ptr.*)) |op_tag| {
+                                switch (op_tag) {
+                                    .ne, .not_in, .not => continue,
+                                    else => {},
+                                }
+                            }
                             switch (oentry.value_ptr.*) {
                                 .string => |s| if (s.len > 0) try terms.append(arena, s),
                                 .array => |arr| for (arr.items) |it_val| {

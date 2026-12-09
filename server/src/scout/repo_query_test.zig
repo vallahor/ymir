@@ -1000,7 +1000,7 @@ test "repo_query: forgiving ops, order, partial select, fallback, and TOON fx2" 
         try std.testing.expect(std.mem.find(u8, r.text, "Next step:") != null);
     }
 
-    // 4. Zero exact hits -> automatic bounded fallback with `fallback:` note
+    // 4. Zero exact hits -> fallback in text/fallback_rows while exact rows/count stay 0
     {
         const r = try run_repo_query(
             &fx.scout,
@@ -1009,7 +1009,92 @@ test "repo_query: forgiving ops, order, partial select, fallback, and TOON fx2" 
             true,
         );
         try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.startsWith(u8, r.text, "summary: symbols (0 rows"));
+        try std.testing.expect(std.mem.find(u8, r.text, "shown: none") != null);
         try std.testing.expect(std.mem.find(u8, r.text, "fallback:") != null);
         try std.testing.expect(std.mem.find(u8, r.text, "start_server") != null);
+        const parsed = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            r.details_json,
+            .{ .allocate = .alloc_always },
+        );
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("count").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("total").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), parsed.object.get("rows").?.array.items.len);
+        const fb_rows = parsed.object.get("fallback_rows").?.array.items;
+        try std.testing.expect(fb_rows.len > 0);
+        // Stored qid handle must also contain 0 exact rows so pipelines are not polluted.
+        if (parsed.object.get("qid")) |qv| {
+            const chain_req = try std.fmt.allocPrint(
+                arena,
+                "{{\"from\":\"{s}\"}}",
+                .{qv.string},
+            );
+            const r_chain = try run_repo_query(&fx.scout, arena, chain_req, true);
+            try std.testing.expect(!r_chain.failed);
+            const parsed_chain = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                r_chain.details_json,
+                .{ .allocate = .alloc_always },
+            );
+            try std.testing.expectEqual(@as(i64, 0), parsed_chain.object.get("total").?.integer);
+        }
+    }
+
+    // 5. Aggregate 0-hit query skips fallback and keeps aggregate count at 0
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\"," ++
+                "\"where\":{\"name\":\"START_SERVER\"}," ++
+                "\"group\":\"kind\",\"agg\":{\"n\":{\"count\":\"*\"}}}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(std.mem.find(u8, r.text, "fallback:") == null);
+        const parsed = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            r.details_json,
+            .{ .allocate = .alloc_always },
+        );
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("count").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("total").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), parsed.object.get("rows").?.array.items.len);
+        try std.testing.expect(parsed.object.get("fallback_rows") == null);
+    }
+
+    // 6. Negated where terms (`ne`, `not_in`, `not`) are not collected for zero-hit fallback
+    {
+        const r_ne = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src/main.zig\"," ++
+                "\"where\":{\"name\":{\"ne\":\"start_server\"}," ++
+                "\"kind\":{\"not_in\":[\"function\",\"struct\"]}}}",
+            true,
+        );
+        try std.testing.expect(!r_ne.failed);
+        try std.testing.expect(std.mem.find(u8, r_ne.text, "fallback:") == null);
+        const parsed_ne = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            r_ne.details_json,
+            .{ .allocate = .alloc_always },
+        );
+        try std.testing.expect(parsed_ne.object.get("fallback_rows") == null);
+
+        const r_not = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src/main.zig\"," ++
+                "\"where\":{\"not\":{\"path\":\"src/main.zig\"}}}",
+            true,
+        );
+        try std.testing.expect(!r_not.failed);
+        try std.testing.expect(std.mem.find(u8, r_not.text, "fallback:") == null);
     }
 }

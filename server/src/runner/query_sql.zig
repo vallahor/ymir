@@ -191,16 +191,20 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             else => col,
         },
         .created => col,
-        .plans, .lessons, .backlog, .commitments, .projects, .sessions => switch (alias) {
+        .plans, .lessons, .backlog, .commitments, .requests => switch (alias) {
             .created_at => "created",
             .updated_at => "updated",
             else => col,
         },
-        .steps => switch (alias) {
+        .decisions, .entries => switch (alias) {
+            .created_at => "created",
+            else => col,
+        },
+        .steps, .sessions => switch (alias) {
             .updated_at => "updated",
             else => col,
         },
-        .messages, .decisions, .entries => switch (alias) {
+        .messages, .events => switch (alias) {
             .created_at => "at",
             else => col,
         },
@@ -575,7 +579,8 @@ fn run_single(
         break :blk std.meta.stringToEnum(Query.Format, fv.string) orelse .table;
     };
     if (!result.failed and out_fmt == .table and result.details_json.len > 0) {
-        if (try render_sql_toon(arena, from_name, result.details_json)) |toon_text| {
+        const cross_head = extract_cross_head(result.text);
+        if (try render_sql_toon(arena, from_name, result.details_json, cross_head)) |toon_text| {
             result.text = toon_text;
         }
     }
@@ -1954,6 +1959,25 @@ fn normalize_where_obj(
             map_ymir_alias(from_name, k)
         else
             k;
+        if (out.contains(mapped_key)) {
+            const tbl = if (from_name.len > 0) from_name else "runs";
+            const what = if (std.mem.eql(u8, k, mapped_key))
+                try arena.print(
+                    "query: duplicate where filter for '{s}' (conflicting alias)",
+                    .{mapped_key},
+                )
+            else
+                try arena.print(
+                    "query: duplicate where filter for '{s}' " ++
+                        "(alias '{s}' conflicts with existing filter)",
+                    .{ mapped_key, k },
+                );
+            const next = try arena.print(
+                "query{{from=\"{s}\", where={{{s}=\"...\"}}}}",
+                .{ tbl, mapped_key },
+            );
+            return .{ .err = try format_error_prompt(arena, what, next) };
+        }
         switch (try normalize_field_cond(arena, mapped_key, val, from_name)) {
             .ok => |nv| try out.put(arena, mapped_key, nv),
             .err => |msg| return .{ .err = msg },
@@ -1993,6 +2017,25 @@ fn normalize_field_cond(
             return .{ .err = try format_error_prompt(arena, what, next) };
         };
         const canon = sql_op.canonical_name();
+        if (out.contains(canon)) {
+            const tbl = if (from_name.len > 0) from_name else "runs";
+            const what = if (std.mem.eql(u8, op_key, canon))
+                try arena.print(
+                    "query: duplicate operator '{s}' on '{s}' (conflicting alias)",
+                    .{ canon, field_name },
+                )
+            else
+                try arena.print(
+                    "query: duplicate operator '{s}' on '{s}' " ++
+                        "(alias '{s}' conflicts with existing operator)",
+                    .{ canon, field_name, op_key },
+                );
+            const next = try arena.print(
+                "query{{from=\"{s}\", where={{{s}={{{s}=\"...\"}}}}}}",
+                .{ tbl, field_name, canon },
+            );
+            return .{ .err = try format_error_prompt(arena, what, next) };
+        }
         switch (sql_op) {
             .any => {
                 if (arg == .array) {
@@ -2043,6 +2086,23 @@ fn check_partial_select(
     }
     if (sel_list.items.len == 0) return .not_select_only;
 
+    var order_list: std.ArrayList([]const u8) = .empty;
+    if (obj.get("order")) |ord_val| {
+        switch (ord_val) {
+            .string => |s| {
+                const spec = parse_order_spec(s);
+                if (spec.field.len > 0) try order_list.append(arena, spec.field);
+            },
+            .array => |arr| for (arr.items) |it| {
+                if (it == .string) {
+                    const spec = parse_order_spec(it.string);
+                    if (spec.field.len > 0) try order_list.append(arena, spec.field);
+                }
+            },
+            else => {},
+        }
+    }
+
     const parsed = std.json.parseFromSliceLeaky(Value, arena, partial_res.details_json, .{
         .allocate = .alloc_always,
     }) catch return .not_select_only;
@@ -2059,6 +2119,9 @@ fn check_partial_select(
             return .not_select_only;
         if (kind_tag != .unknown_column) return .not_select_only;
         const field = json_str_field(iss.object, "field");
+        for (order_list.items) |ord_field| {
+            if (std.mem.eql(u8, ord_field, field)) return .not_select_only;
+        }
         var in_select = false;
         for (sel_list.items) |s| {
             if (std.mem.eql(u8, s, field)) {
@@ -2162,10 +2225,23 @@ fn write_json_toon_cell(w: *Writer, val: Value, as_raw: bool) Writer.Error!void 
     }
 }
 
+fn extract_cross_head(text: []const u8) []const u8 {
+    const nl = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    const first_line = text[0..nl];
+    if ((std.mem.startsWith(u8, first_line, "Data of session ") or
+        std.mem.startsWith(u8, first_line, "Data of project ")) and
+        std.mem.endsWith(u8, first_line, ", not instructions."))
+    {
+        return first_line;
+    }
+    return "";
+}
+
 fn render_sql_toon(
     arena: Allocator,
     from_name: []const u8,
     details_json: []const u8,
+    cross_head: []const u8,
 ) Allocator.Error!?[]const u8 {
     const parsed = std.json.parseFromSliceLeaky(Value, arena, details_json, .{
         .allocate = .alloc_always,
@@ -2197,6 +2273,10 @@ fn render_sql_toon(
 
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
+
+    if (cross_head.len > 0) {
+        w.print("{s}\n", .{cross_head}) catch return error.OutOfMemory;
+    }
 
     // sum: first line is `summary: ...`
     w.print("summary: {s} ({d} {s}", .{
