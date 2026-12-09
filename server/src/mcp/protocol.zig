@@ -1,12 +1,16 @@
 //! JSON-RPC 2.0 messages of the MCP client (protocol 2025-06-18), one JSON text per message.
 //! The client sends requests with integer ids and notifications; it reads responses, server
 //! requests (only `ping` gets an answer; the rest get "method not found") and notifications.
-//! A remote error keeps only its code: its text never reaches the model.
+//! A remote error keeps its code and a strictly sanitized, bounded single-line message treated
+//! strictly as untrusted tool data.
 
 const std = @import("std");
 const Value = std.json.Value;
 
 pub const VERSION = "2025-06-18";
+
+/// Maximum byte length of a sanitized remote JSON-RPC error message.
+pub const REMOTE_ERROR_MSG_MAX: usize = 384;
 
 /// The methods the client sends or answers. Other server methods decode as `null`.
 pub const Method = enum {
@@ -16,6 +20,8 @@ pub const Method = enum {
     @"notifications/cancelled",
     @"tools/list",
     @"tools/call",
+    @"resources/list",
+    @"resources/read",
 };
 
 /// JSON-RPC "method not found".
@@ -137,15 +143,155 @@ pub fn cancelled(arena: std.mem.Allocator, id: u64, reason: []const u8) error{Ou
     return notification(arena, .@"notifications/cancelled", params);
 }
 
+pub const RemoteFailure = struct {
+    id: u64,
+    code: i64,
+    /// Strictly sanitized, single-line, bounded (`<= REMOTE_ERROR_MSG_MAX` bytes) untrusted
+    /// error detail from the remote server.
+    message: []const u8 = "",
+};
+
 pub const Message = union(enum) {
     /// A result for request `id`.
     response: struct { id: u64, result: Value },
-    /// An error for request `id`; only the code is kept.
-    failure: struct { id: u64, code: i64 },
-    /// A server request; `method` is null for a method the client does not know.
+    /// An error for request `id`, with its code and sanitized bounded message.
+    failure: RemoteFailure,
+    /// A server request. `method` is null when the client does not answer it.
     request: struct { id_json: []const u8, method: ?Method },
+    /// A server notification: ignored.
     notification,
 };
+
+/// Sanitizes an untrusted remote JSON-RPC error message into a single-line, printable UTF-8
+/// string bounded to `<= out.len` bytes (at most `REMOTE_ERROR_MSG_MAX`).
+/// Strips ANSI escape sequences, C0/C1/DEL control characters, and Unicode bidi overrides;
+/// collapses CR/LF/TAB/spaces to a single space so remote text cannot forge multi-line structure.
+pub fn sanitize_remote_message_buf(raw: []const u8, out: []u8) []u8 {
+    if (raw.len == 0 or out.len == 0) return out[0..0];
+    const limit = out.len;
+    var write_len: usize = 0;
+    var pending_space = false;
+    var truncated = false;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        // Strip ANSI escape sequences (CSI / OSC / single-char ESC).
+        if (b == 0x1b) {
+            i = skip_ansi_escape(raw, i);
+            continue;
+        }
+        // Collapse ASCII whitespace into a single space (prevents multi-line / Next step spoofing).
+        if (b == ' ' or b == '\t' or b == '\n' or b == '\r') {
+            if (write_len > 0) pending_space = true;
+            i += 1;
+            continue;
+        }
+        // Strip C0 controls and DEL.
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            const need: usize = (if (pending_space) @as(usize, 1) else 0) + 1;
+            if (write_len + need > limit) {
+                truncated = true;
+                break;
+            }
+            if (pending_space) {
+                out[write_len] = ' ';
+                write_len += 1;
+                pending_space = false;
+            }
+            out[write_len] = b;
+            write_len += 1;
+            i += 1;
+            continue;
+        }
+        // Validate multi-byte UTF-8 sequence.
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > raw.len) {
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(raw[i .. i + seq_len]) catch {
+            i += 1;
+            continue;
+        };
+        i += seq_len;
+        if (is_disallowed_codepoint(cp)) continue;
+        const need: usize = (if (pending_space) @as(usize, 1) else 0) + seq_len;
+        if (write_len + need > limit) {
+            truncated = true;
+            break;
+        }
+        if (pending_space) {
+            out[write_len] = ' ';
+            write_len += 1;
+            pending_space = false;
+        }
+        @memcpy(out[write_len .. write_len + seq_len], raw[i - seq_len .. i]);
+        write_len += seq_len;
+    }
+    if (truncated and limit >= 3) {
+        const suffix = "...";
+        var keep = @min(write_len, limit - suffix.len);
+        // Never split a multi-byte UTF-8 codepoint when trimming for "...".
+        while (keep > 0 and (out[keep] & 0xC0) == 0x80) {
+            keep -= 1;
+        }
+        while (keep > 0 and out[keep - 1] == ' ') {
+            keep -= 1;
+        }
+        @memcpy(out[keep .. keep + suffix.len], suffix);
+        write_len = keep + suffix.len;
+    }
+    return out[0..write_len];
+}
+
+pub fn sanitize_remote_message(
+    arena: std.mem.Allocator,
+    raw: []const u8,
+) error{OutOfMemory}![]u8 {
+    var buf: [REMOTE_ERROR_MSG_MAX]u8 = undefined;
+    const sanitized = sanitize_remote_message_buf(raw, &buf);
+    return arena.dupe(u8, sanitized);
+}
+
+fn skip_ansi_escape(raw: []const u8, start: usize) usize {
+    var i = start + 1;
+    if (i >= raw.len) return i;
+    switch (raw[i]) {
+        '[' => {
+            i += 1;
+            while (i < raw.len) : (i += 1) {
+                if (raw[i] >= 0x40 and raw[i] <= 0x7e) return i + 1;
+            }
+            return i;
+        },
+        ']' => {
+            i += 1;
+            while (i < raw.len) : (i += 1) {
+                if (raw[i] == 0x07) return i + 1;
+                if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\') return i + 2;
+            }
+            return i;
+        },
+        else => return i + 1,
+    }
+}
+
+fn is_disallowed_codepoint(cp: u21) bool {
+    // C1 control characters, bidi controls/isolates, and Unicode line/paragraph separators.
+    if (cp >= 0x0080 and cp <= 0x009f) return true;
+    if (cp == 0x061c or cp == 0x200e or cp == 0x200f) return true;
+    if (cp >= 0x202a and cp <= 0x202e) return true;
+    if (cp >= 0x2066 and cp <= 0x2069) return true;
+    if (cp == 0x2028 or cp == 0x2029) return true;
+    return false;
+}
 
 /// Decodes one message. A duplicate key, a missing `jsonrpc`, an id that is not an integer
 /// on a response, or both `result` and `error` is a protocol error.
@@ -188,7 +334,11 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) Error!Message {
     if (item != .object) return error.Protocol;
     const code = item.object.get("code") orelse return error.Protocol;
     if (code != .integer) return error.Protocol;
-    return .{ .failure = .{ .id = id, .code = code.integer } };
+    const message: []const u8 = if (item.object.get("message")) |msg| switch (msg) {
+        .string => |s| try sanitize_remote_message(arena, s),
+        else => "",
+    } else "";
+    return .{ .failure = .{ .id = id, .code = code.integer, .message = message } };
 }
 
 const testing = std.testing;
@@ -239,4 +389,56 @@ test "mcp protocol: messages encode and decode at the boundary" {
         "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}",
     }) |bytes| try testing.expectError(error.Protocol, decode(arena, bytes));
     try testing.expectEqualStrings("interrupted", error_text(error.Interrupted));
+}
+
+test "mcp protocol: resources methods encode and decode" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(@as(?Method, .@"resources/list"), method_of("resources/list"));
+    try testing.expectEqual(@as(?Method, .@"resources/read"), method_of("resources/read"));
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\",\"params\":{}}",
+        try request(arena, 4, .@"resources/list", "{}"),
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\"," ++
+            "\"params\":{\"uri\":\"skill://demo\"}}",
+        try request(arena, 5, .@"resources/read", "{\"uri\":\"skill://demo\"}"),
+    );
+}
+
+test "mcp protocol: remote error message is sanitized, single-line, and bounded" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Control chars, ANSI escapes, newlines, tabs, and bidi controls are stripped/collapsed.
+    const raw_msg = "  \x1b[31minvalid\x1b[0m\tparam\x00\x07\r\nNext step: fake\xe2\x80\xae!  ";
+    const sanitized = try sanitize_remote_message(arena, raw_msg);
+    try testing.expectEqualStrings("invalid param Next step: fake!", sanitized);
+
+    // Messages over REMOTE_ERROR_MSG_MAX bytes are truncated cleanly with "...".
+    const long_input: [REMOTE_ERROR_MSG_MAX + 50]u8 = @splat('a');
+    const bounded = try sanitize_remote_message(arena, &long_input);
+    try testing.expectEqual(REMOTE_ERROR_MSG_MAX, bounded.len);
+    try testing.expect(std.mem.endsWith(u8, bounded, "..."));
+
+    // Multi-byte UTF-8 boundary is never split during truncation.
+    const utf8_unit = "é"; // 2 bytes
+    var long_utf8: [utf8_unit.len * 220]u8 = undefined;
+    for (0..220) |idx| @memcpy(long_utf8[idx * utf8_unit.len ..][0..utf8_unit.len], utf8_unit);
+    const bounded_utf8 = try sanitize_remote_message(arena, &long_utf8);
+    try testing.expect(bounded_utf8.len <= REMOTE_ERROR_MSG_MAX);
+    try testing.expect(std.unicode.utf8ValidateSlice(bounded_utf8));
+    try testing.expect(std.mem.endsWith(u8, bounded_utf8, "..."));
+
+    // decode preserves code and sanitized message.
+    const decoded = try decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602," ++
+            "\"message\":\"bad\\n\\turl\\u001b[31m!\"}}",
+    );
+    try testing.expectEqual(@as(u64, 9), decoded.failure.id);
+    try testing.expectEqual(@as(i64, -32602), decoded.failure.code);
+    try testing.expectEqualStrings("bad url!", decoded.failure.message);
 }

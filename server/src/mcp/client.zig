@@ -1,8 +1,8 @@
-//! One MCP server connection: the handshake, the tool listing and tool calls over a `Channel`
-//! (stdio or HTTP). One request is open at a time per client; a second caller waits for the
-//! first. A stop or a timeout sends `notifications/cancelled` for the open request. Server
-//! annotations grant nothing, and no capability is offered: no sampling, elicitation, roots,
-//! resources or prompts.
+//! One MCP server connection: the handshake, tool listing/calls, and resource listing/reads
+//! over a `Channel` (stdio or HTTP). One request is open at a time per client; a second caller
+//! waits for the first. A stop or a timeout sends `notifications/cancelled` for the open request.
+//! Server annotations grant nothing, and no privileged client capability (sampling, elicitation,
+//! roots) is offered; `io.modelcontextprotocol/skills` may be advertised via `Options`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,6 +18,8 @@ pub const MESSAGE_BYTES_DEFAULT: u32 = 1 << 20;
 pub const MESSAGE_BYTES_MAX: u32 = 4 << 20;
 pub const TOOLS_DEFAULT: u32 = 256;
 pub const TOOLS_MAX: u32 = 1024;
+pub const RESOURCES_DEFAULT: u32 = 256;
+pub const RESOURCES_MAX: u32 = 1024;
 pub const PAGES_DEFAULT: u32 = 32;
 pub const PAGES_MAX: u32 = 128;
 /// The most messages read while one answer is awaited.
@@ -25,19 +27,32 @@ pub const MESSAGES_MAX: u32 = 256;
 /// How long the cancel of an open request may take to send.
 pub const CANCEL_GRACE_MS: u32 = 50;
 
+pub const SKILLS_EXTENSION = "io.modelcontextprotocol/skills";
+
 pub const INITIALIZE_PARAMS = "{\"protocolVersion\":\"" ++ protocol.VERSION ++
     "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
+
+pub const INITIALIZE_PARAMS_WITH_SKILLS = "{\"protocolVersion\":\"" ++ protocol.VERSION ++
+    "\",\"capabilities\":{\"extensions\":{\"" ++ SKILLS_EXTENSION ++ "\":{}}}," ++
+    "\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
+
+pub const Options = struct {
+    /// Advertise `io.modelcontextprotocol/skills` in `initialize.params.capabilities.extensions`.
+    advertise_skills: bool = false,
+};
 
 pub const Limits = struct {
     timeout_ms: u32 = TIMEOUT_MS_DEFAULT,
     message_bytes: u32 = MESSAGE_BYTES_DEFAULT,
     tools: u32 = TOOLS_DEFAULT,
+    resources: u32 = RESOURCES_DEFAULT,
     pages: u32 = PAGES_DEFAULT,
 
     pub fn valid(limits: Limits) bool {
         return limits.timeout_ms > 0 and limits.timeout_ms <= TIMEOUT_MS_MAX and
             limits.message_bytes > 0 and limits.message_bytes <= MESSAGE_BYTES_MAX and
             limits.tools > 0 and limits.tools <= TOOLS_MAX and
+            limits.resources > 0 and limits.resources <= RESOURCES_MAX and
             limits.pages > 0 and limits.pages <= PAGES_MAX;
     }
 };
@@ -103,15 +118,67 @@ pub const CallResult = struct {
     is_error: bool = false,
 };
 
+/// Sanitized detail from the last remote JSON-RPC error response; untrusted tool data only.
+pub const RemoteError = struct {
+    code: i64 = 0,
+    message_buf: [protocol.REMOTE_ERROR_MSG_MAX]u8 = undefined,
+    message_len: usize = 0,
+
+    pub fn message(self: *const RemoteError) []const u8 {
+        return self.message_buf[0..self.message_len];
+    }
+};
+
+pub const ResourceInfo = struct {
+    uri: []const u8,
+    name: []const u8,
+    title: []const u8 = "",
+    description: []const u8 = "",
+    mime_type: []const u8 = "",
+    size: ?u64 = null,
+};
+
+pub const ResourcePayload = union(enum) {
+    text: []const u8,
+    blob: []const u8,
+};
+
+pub const ResourceContent = struct {
+    uri: []const u8,
+    mime_type: []const u8 = "",
+    payload: ResourcePayload,
+
+    pub fn text(content: ResourceContent) ?[]const u8 {
+        return switch (content.payload) {
+            .text => |value| value,
+            .blob => null,
+        };
+    }
+
+    pub fn blob(content: ResourceContent) ?[]const u8 {
+        return switch (content.payload) {
+            .blob => |value| value,
+            .text => null,
+        };
+    }
+};
+
 pub const Client = struct {
     io: std.Io,
     clock: Clock,
     channel: Channel,
     limits: Limits,
+    options: Options = .{},
     mutex: std.Io.Mutex = .init,
     next_id: u64 = 1,
     /// The server offers tools (set by `handshake`).
     has_tools: bool = false,
+    /// The server offers resources (set by `handshake`).
+    has_resources: bool = false,
+    /// The server advertises `io.modelcontextprotocol/skills` (set by `handshake`).
+    has_skills: bool = false,
+    /// Sanitized detail of the most recent `error.Remote`, if any.
+    last_remote_error: ?RemoteError = null,
     /// A deadline over every request (the start of the servers); each request also stops at
     /// `limits.timeout_ms`, whichever comes first.
     cap_ns: u64 = std.math.maxInt(u64),
@@ -123,8 +190,24 @@ pub const Client = struct {
     catalog_changed: bool = false,
 
     pub fn init(io: std.Io, clock: Clock, channel: Channel, limits: Limits) Client {
+        return init_with_options(io, clock, channel, limits, .{});
+    }
+
+    pub fn init_with_options(
+        io: std.Io,
+        clock: Clock,
+        channel: Channel,
+        limits: Limits,
+        options: Options,
+    ) Client {
         assert(limits.valid());
-        return .{ .io = io, .clock = clock, .channel = channel, .limits = limits };
+        return .{
+            .io = io,
+            .clock = clock,
+            .channel = channel,
+            .limits = limits,
+            .options = options,
+        };
     }
 
     fn deadline(client: *const Client) u64 {
@@ -152,7 +235,11 @@ pub const Client = struct {
         stop: *const std.atomic.Value(bool),
     ) Error!void {
         const until = client.deadline();
-        const result = try client.exchange(arena, .initialize, INITIALIZE_PARAMS, until, stop);
+        const init_params = if (client.options.advertise_skills)
+            INITIALIZE_PARAMS_WITH_SKILLS
+        else
+            INITIALIZE_PARAMS;
+        const result = try client.exchange(arena, .initialize, init_params, until, stop);
         if (result != .object) return error.Protocol;
         const version = result.object.get("protocolVersion") orelse return error.Protocol;
         if (version != .string) return error.Protocol;
@@ -166,6 +253,11 @@ pub const Client = struct {
             if (item != .string) return error.Protocol;
         }
         client.has_tools = capabilities.object.get("tools") != null;
+        client.has_resources = if (capabilities.object.get("resources")) |v|
+            v == .object
+        else
+            false;
+        client.has_skills = has_extension_capability(capabilities, SKILLS_EXTENSION);
         try client.channel.send(
             try protocol.notification(arena, .@"notifications/initialized", "{}"),
             .notification,
@@ -233,6 +325,19 @@ pub const Client = struct {
         args_json: []const u8,
         stop: *const std.atomic.Value(bool),
     ) Error!CallResult {
+        return client.call_detailed(arena, tool, args_json, stop, null);
+    }
+
+    /// Like `call`, and copies sanitized `RemoteError` details into `remote_out` under the client
+    /// lock when the server returns `error.Remote`.
+    pub fn call_detailed(
+        client: *Client,
+        arena: std.mem.Allocator,
+        tool: []const u8,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+        remote_out: ?*RemoteError,
+    ) Error!CallResult {
         const args = std.json.parseFromSliceLeaky(
             Value,
             arena,
@@ -261,9 +366,107 @@ pub const Client = struct {
                 client.needs_session = true;
                 return error.Closed;
             }
+            if (err == error.Remote) {
+                if (remote_out) |out| {
+                    if (client.last_remote_error) |remote| out.* = remote;
+                }
+            }
             return err;
         };
         return result_of(arena, result);
+    }
+
+    /// Lists resources page by page under one deadline, one resource count, and one page count.
+    pub fn list_resources(
+        client: *Client,
+        arena: std.mem.Allocator,
+        stop: *const std.atomic.Value(bool),
+    ) Error![]ResourceInfo {
+        client.mutex.lockUncancelable(client.io);
+        defer client.mutex.unlock(client.io);
+        if (client.catalog_changed) return error.CatalogChanged;
+        if (client.needs_session) try client.open_session(arena, stop);
+        return client.list_resources_locked(arena, stop) catch |err| {
+            if (err == error.SessionGone) {
+                client.needs_session = true;
+                return error.Closed;
+            }
+            return err;
+        };
+    }
+
+    fn list_resources_locked(
+        client: *Client,
+        arena: std.mem.Allocator,
+        stop: *const std.atomic.Value(bool),
+    ) Error![]ResourceInfo {
+        const until = client.deadline();
+        var resources: std.ArrayList(ResourceInfo) = .empty;
+        var cursors: std.ArrayList([]const u8) = .empty;
+        var params: []const u8 = "{}";
+        var pages: u32 = 0;
+        while (pages < client.limits.pages) : (pages += 1) {
+            const result = try client.exchange(arena, .@"resources/list", params, until, stop);
+            if (result != .object) return error.Protocol;
+            const list = result.object.get("resources") orelse return error.Protocol;
+            if (list != .array) return error.Protocol;
+            for (list.array.items) |item| {
+                if (resources.items.len >= client.limits.resources) return error.Limit;
+                try resources.append(arena, try resource_info_of(item, resources.items));
+            }
+            const next = result.object.get("nextCursor") orelse return resources.items;
+            switch (next) {
+                .null => return resources.items,
+                .string => |cursor| {
+                    if (cursor.len == 0) return error.Protocol;
+                    for (cursors.items) |seen|
+                        if (std.mem.eql(u8, seen, cursor)) return error.Protocol;
+                    try cursors.append(arena, cursor);
+                    const quoted = std.json.Stringify.valueAlloc(
+                        arena,
+                        cursor,
+                        .{},
+                    ) catch return error.OutOfMemory;
+                    params = try arena.print("{{\"cursor\":{s}}}", .{quoted});
+                },
+                else => return error.Protocol,
+            }
+        }
+        return error.Limit;
+    }
+
+    /// Reads one resource by URI (`resources/read`), respecting `Limits` and `stop`.
+    pub fn read_resource(
+        client: *Client,
+        arena: std.mem.Allocator,
+        uri: []const u8,
+        stop: *const std.atomic.Value(bool),
+    ) Error![]ResourceContent {
+        if (uri.len == 0) return error.Config;
+        const uri_json = std.json.Stringify.valueAlloc(
+            arena,
+            uri,
+            .{},
+        ) catch return error.OutOfMemory;
+        const params = try arena.print("{{\"uri\":{s}}}", .{uri_json});
+        client.mutex.lockUncancelable(client.io);
+        defer client.mutex.unlock(client.io);
+        if (client.catalog_changed) return error.CatalogChanged;
+        if (client.needs_session) try client.open_session(arena, stop);
+        const result = client.exchange(
+            arena,
+            .@"resources/read",
+            params,
+            client.deadline(),
+            stop,
+        ) catch |err| {
+            if (err == error.SessionGone) {
+                client.needs_session = true;
+                return error.Closed;
+            }
+            return err;
+        };
+        return resource_contents_of(arena, result, client.limits.resources);
     }
 
     /// A new session after the server ended the last one: `initialize`, then `tools/list`.
@@ -300,6 +503,7 @@ pub const Client = struct {
         until: u64,
         stop: *const std.atomic.Value(bool),
     ) Error!Value {
+        client.last_remote_error = null;
         const id = client.next_id;
         client.next_id += 1;
         try client.channel.send(try protocol.request(arena, id, method, params), .request, until);
@@ -316,7 +520,14 @@ pub const Client = struct {
             if (bytes.len > client.limits.message_bytes) return error.Limit;
             switch (try protocol.decode(arena, bytes)) {
                 .response => |response| if (response.id == id) return response.result,
-                .failure => |failure| if (failure.id == id) return error.Remote,
+                .failure => |failure| if (failure.id == id) {
+                    var remote: RemoteError = .{ .code = failure.code };
+                    const copy_len = @min(failure.message.len, remote.message_buf.len);
+                    @memcpy(remote.message_buf[0..copy_len], failure.message[0..copy_len]);
+                    remote.message_len = copy_len;
+                    client.last_remote_error = remote;
+                    return error.Remote;
+                },
                 .request => |request| {
                     const reply = if (request.method == .ping)
                         try protocol.reply_result(arena, request.id_json, "{}")
@@ -435,6 +646,85 @@ fn result_of(arena: std.mem.Allocator, result: Value) Error!CallResult {
         out.is_error = flag.bool;
     }
     return out;
+}
+
+fn has_extension_capability(capabilities: Value, extension: []const u8) bool {
+    if (capabilities != .object) return false;
+    for ([_][]const u8{ "extensions", "experimental" }) |bucket| {
+        if (capabilities.object.get(bucket)) |entry| {
+            if (entry == .object and entry.object.get(extension) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn optional_string(object: std.json.ObjectMap, key: []const u8) Error![]const u8 {
+    const val = object.get(key) orelse return "";
+    return switch (val) {
+        .string => |s| s,
+        .null => "",
+        else => error.Protocol,
+    };
+}
+
+fn resource_info_of(item: Value, known: []const ResourceInfo) Error!ResourceInfo {
+    if (item != .object) return error.Protocol;
+    const obj = item.object;
+    const uri = obj.get("uri") orelse return error.Protocol;
+    if (uri != .string or uri.string.len == 0) return error.Protocol;
+    for (known) |existing| if (std.mem.eql(u8, existing.uri, uri.string)) return error.Protocol;
+    const name = obj.get("name") orelse return error.Protocol;
+    if (name != .string or name.string.len == 0) return error.Protocol;
+    const size: ?u64 = if (obj.get("size")) |val| switch (val) {
+        .null => null,
+        .integer => |n| if (n < 0) return error.Protocol else @intCast(n),
+        else => return error.Protocol,
+    } else null;
+    return .{
+        .uri = uri.string,
+        .name = name.string,
+        .title = try optional_string(obj, "title"),
+        .description = try optional_string(obj, "description"),
+        .mime_type = try optional_string(obj, "mimeType"),
+        .size = size,
+    };
+}
+
+fn resource_contents_of(
+    arena: std.mem.Allocator,
+    result: Value,
+    max_items: u32,
+) Error![]ResourceContent {
+    if (result != .object) return error.Protocol;
+    const contents = result.object.get("contents") orelse return error.Protocol;
+    if (contents != .array) return error.Protocol;
+    if (contents.array.items.len > max_items) return error.Limit;
+    var out: std.ArrayList(ResourceContent) = .empty;
+    for (contents.array.items) |item| {
+        if (item != .object) return error.Protocol;
+        const obj = item.object;
+        const uri = obj.get("uri") orelse return error.Protocol;
+        if (uri != .string or uri.string.len == 0) return error.Protocol;
+        const mime_type = try optional_string(obj, "mimeType");
+        const text_val = obj.get("text");
+        const blob_val = obj.get("blob");
+        const has_text = text_val != null and text_val.? != .null;
+        const has_blob = blob_val != null and blob_val.? != .null;
+        if (has_text == has_blob) return error.Protocol;
+        const payload: ResourcePayload = if (has_text) blk: {
+            if (text_val.? != .string) return error.Protocol;
+            break :blk .{ .text = text_val.?.string };
+        } else blk: {
+            if (blob_val.? != .string) return error.Protocol;
+            break :blk .{ .blob = blob_val.?.string };
+        };
+        try out.append(arena, .{
+            .uri = uri.string,
+            .mime_type = mime_type,
+            .payload = payload,
+        });
+    }
+    return out.items;
 }
 
 /// A channel for tests: answers from a list, in order; what the client sent is kept.
@@ -688,4 +978,193 @@ test "mcp client: a stop ends the call and sends the cancel of its request" {
     );
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"," ++
         "\"params\":{\"requestId\":1,\"reason\":\"interrupted\"}}", fixture.script.sent.items[1]);
+}
+
+test "mcp client: skills capability option and server capability detection" {
+    var system: SystemClock = .init(testing.io);
+    var script: ScriptChannel = .{
+        .gpa = testing.allocator,
+        .answers = &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"," ++
+                "\"capabilities\":{\"tools\":{},\"resources\":{}," ++
+                "\"extensions\":{\"io.modelcontextprotocol/skills\":{}}}," ++
+                "\"serverInfo\":{\"name\":\"skills-srv\",\"version\":\"1\"}}}",
+        },
+    };
+    defer script.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var client: Client = .init_with_options(
+        testing.io,
+        system.clock(),
+        script.channel(),
+        .{},
+        .{ .advertise_skills = true },
+    );
+    var stop: std.atomic.Value(bool) = .init(false);
+    try client.handshake(arena_state.allocator(), &stop);
+    try testing.expect(client.has_tools);
+    try testing.expect(client.has_resources);
+    try testing.expect(client.has_skills);
+    try testing.expect(
+        std.mem.find(u8, script.sent.items[0], "\"io.modelcontextprotocol/skills\":{}") != null,
+    );
+}
+
+test "mcp client: resources/list pages with cursors and validates limits and protocol" {
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[{\"uri\":\"skill://alpha\"," ++
+            "\"name\":\"alpha\",\"title\":\"Alpha\",\"description\":\"First skill\"," ++
+            "\"mimeType\":\"text/markdown\",\"size\":42}],\"nextCursor\":\"r1\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resources\":[{\"uri\":\"skill://beta\"," ++
+            "\"name\":\"beta\",\"mimeType\":\"text/plain\"}]}}",
+    }, .{});
+    defer fixture.deinit();
+    const resources = try fixture.client.list_resources(
+        fixture.arena_state.allocator(),
+        &fixture.stop,
+    );
+    try testing.expectEqual(@as(usize, 2), resources.len);
+    try testing.expectEqualStrings("skill://alpha", resources[0].uri);
+    try testing.expectEqualStrings("alpha", resources[0].name);
+    try testing.expectEqualStrings("Alpha", resources[0].title);
+    try testing.expectEqualStrings("First skill", resources[0].description);
+    try testing.expectEqualStrings("text/markdown", resources[0].mime_type);
+    try testing.expectEqual(@as(?u64, 42), resources[0].size);
+    try testing.expectEqualStrings("skill://beta", resources[1].uri);
+    try testing.expectEqual(@as(?u64, null), resources[1].size);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"," ++
+            "\"params\":{\"cursor\":\"r1\"}}",
+        fixture.script.sent.items[1],
+    );
+
+    // Duplicate URI, repeated cursor, page limit, and resource count limit fail cleanly.
+    const bad_cases = [_]struct { answers: []const []const u8, limits: Limits, err: Error }{
+        .{
+            .answers = &.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[" ++
+                "{\"uri\":\"u\",\"name\":\"a\"},{\"uri\":\"u\",\"name\":\"b\"}]}}"},
+            .limits = .{},
+            .err = error.Protocol,
+        },
+        .{
+            .answers = &.{
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[],\"nextCursor\":\"c\"}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resources\":[],\"nextCursor\":\"c\"}}",
+            },
+            .limits = .{},
+            .err = error.Protocol,
+        },
+        .{
+            .answers = &.{"{\"jsonrpc\":\"2.0\",\"id\":1," ++
+                "\"result\":{\"resources\":[],\"nextCursor\":\"c\"}}"},
+            .limits = .{ .pages = 1 },
+            .err = error.Limit,
+        },
+        .{
+            .answers = &.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resources\":[" ++
+                "{\"uri\":\"u1\",\"name\":\"a\"},{\"uri\":\"u2\",\"name\":\"b\"}]}}"},
+            .limits = .{ .resources = 1 },
+            .err = error.Limit,
+        },
+    };
+    for (bad_cases) |case| {
+        var f: Fixture = undefined;
+        f.init(case.answers, case.limits);
+        defer f.deinit();
+        try testing.expectError(
+            case.err,
+            f.client.list_resources(f.arena_state.allocator(), &f.stop),
+        );
+    }
+}
+
+test "mcp client: resources/read parses text and blob payloads and enforces errors and cancel" {
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":[" ++
+            "{\"uri\":\"skill://alpha\",\"mimeType\":\"text/markdown\",\"text\":\"# Hello\"}," ++
+            "{\"uri\":\"skill://bin\",\"mimeType\":\"application/octet-stream\"," ++
+            "\"blob\":\"AQID\"}]}}",
+    }, .{});
+    defer fixture.deinit();
+    const contents = try fixture.client.read_resource(
+        fixture.arena_state.allocator(),
+        "skill://alpha",
+        &fixture.stop,
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\"," ++
+            "\"params\":{\"uri\":\"skill://alpha\"}}",
+        fixture.script.sent.items[0],
+    );
+    try testing.expectEqual(@as(usize, 2), contents.len);
+    try testing.expectEqualStrings("# Hello", contents[0].text().?);
+    try testing.expectEqual(@as(?[]const u8, null), contents[0].blob());
+    try testing.expectEqualStrings("AQID", contents[1].blob().?);
+    try testing.expectEqual(@as(?[]const u8, null), contents[1].text());
+
+    // Empty URI is refused locally before any send.
+    try testing.expectError(
+        error.Config,
+        fixture.client.read_resource(fixture.arena_state.allocator(), "", &fixture.stop),
+    );
+    try testing.expectEqual(@as(usize, 1), fixture.script.sent.items.len);
+
+    // Content with both text and blob, or neither, is a protocol error.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":[" ++
+            "{\"uri\":\"u\",\"text\":\"a\",\"blob\":\"b\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":[{\"uri\":\"u\"}]}}",
+    }) |bad| {
+        var f: Fixture = undefined;
+        f.init(&.{bad}, .{});
+        defer f.deinit();
+        try testing.expectError(
+            error.Protocol,
+            f.client.read_resource(f.arena_state.allocator(), "u", &f.stop),
+        );
+    }
+
+    // Cancellation during resources/read sends notifications/cancelled.
+    var cancel_f: Fixture = undefined;
+    cancel_f.init(&.{"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}"}, .{});
+    cancel_f.script.stop_after = 1;
+    defer cancel_f.deinit();
+    try testing.expectError(
+        error.Interrupted,
+        cancel_f.client.read_resource(
+            cancel_f.arena_state.allocator(),
+            "skill://slow",
+            &cancel_f.stop,
+        ),
+    );
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"," ++
+            "\"params\":{\"requestId\":1,\"reason\":\"interrupted\"}}",
+        cancel_f.script.sent.items[1],
+    );
+}
+
+test "mcp client: call_detailed captures sanitized remote error code and message" {
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602," ++
+            "\"message\":\"missing\\n\\tfield: url\"}}",
+    }, .{});
+    defer fixture.deinit();
+    var remote: RemoteError = .{};
+    try testing.expectError(
+        error.Remote,
+        fixture.client.call_detailed(
+            fixture.arena_state.allocator(),
+            "fetch",
+            "{}",
+            &fixture.stop,
+            &remote,
+        ),
+    );
+    try testing.expectEqual(@as(i64, -32602), remote.code);
+    try testing.expectEqualStrings("missing field: url", remote.message());
 }

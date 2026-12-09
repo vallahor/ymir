@@ -1,8 +1,10 @@
 //! The MCP servers of one session: each trusted server starts (stdio through the server
-//! host, HTTP through the provider transport), shakes hands and lists its tools, all at once
-//! under one startup deadline. The first server that fails stops the start of all: every
-//! child is killed and no MCP tool is offered; the session goes on without them. A reload
-//! makes a new `Servers` at an idle boundary and ends the old one, with all its children.
+//! host, HTTP through the provider transport), shakes hands and lists its tools concurrently
+//! under one startup deadline. Failures are isolated per server: a server that fails to spawn,
+//! times out, or fails `initialize`/`tools/list` has only its own child/channel stopped and
+//! records a sanitized diagnostic status while all healthy sibling servers finish starting and
+//! expose their tools. Caller-initiated cancellation (`stop`) halts all servers cleanly. A
+//! reload makes a new `Servers` at an idle boundary and ends the old one, with all its children.
 //!
 //! Must not move after `start`.
 
@@ -30,18 +32,21 @@ web: http.Web = undefined,
 web_live: bool = false,
 entries: [config.CONFIGS_MAX]Entry = undefined,
 count: u32 = 0,
-/// The index of the server whose failure stopped the start; NONE when all started.
-failed: std.atomic.Value(u32) = .init(NONE),
-/// Set by the first failure or by the caller's stop: the other starts end.
+/// Set ONLY by caller cancellation (`stop`) or the global startup deadline; never by one
+/// server failing so healthy sibling servers finish starting.
 halt: std.atomic.Value(bool) = .init(false),
+watch_done: std.atomic.Value(bool) = .init(false),
+/// True when caller-initiated cancellation (`stop`) aborted startup.
+cancelled: bool = false,
 
 /// One deadline for `initialize` and `tools/list` of all servers together. Each request also
 /// stops at the server's own `timeout_ms`; the earlier of the two wins.
 pub const STARTUP_TIMEOUT_MS: u32 = 30_000;
+/// Maximum bytes retained from a failed stdio server's sanitized stderr ring for diagnostics.
+pub const STDERR_TAIL_MAX: usize = 512;
 /// The most time the closing DELETE of an HTTP session takes.
 const CLOSE_TIMEOUT_MS: u32 = 1_000;
 const POLL_MS = 10;
-const NONE: u32 = std.math.maxInt(u32);
 
 /// Why a stdio server whose command was not found did not start. A stdio server gets no PATH,
 /// so a command without a slash is searched only in /usr/bin and /bin.
@@ -50,14 +55,33 @@ pub const BARE_NOT_FOUND_TEXT =
     "the MCP server did not start: its command was not found. A stdio server gets no PATH, " ++
     "so a bare command resolves only in /usr/bin:/bin; give the command's full path in the config";
 
-pub const State = enum { ready, failed };
+pub const ServerStatus = enum { pending, ready, failed, timed_out, unsupported };
+pub const State = ServerStatus;
+
+pub const FailurePhase = enum { none, spawn, transport, initialize, tools_list, cancelled };
+
+/// Read-only sanitized diagnostic snapshot for a non-ready MCP server.
+pub const ServerDiagnostic = struct {
+    id: []const u8,
+    transport: config.Transport,
+    status: ServerStatus,
+    failure_phase: FailurePhase,
+    failure_reason: []const u8,
+    stderr_tail: []const u8,
+};
 
 pub const Entry = struct {
     id: []const u8,
     transport: config.Transport,
-    state: State = .failed,
-    /// Why the server is out (a fixed text); "" when ready.
+    state: ServerStatus = .pending,
+    /// Fixed protocol/spawn reason text for callers expecting `Entry.why`; "" when ready.
     why: []const u8 = "",
+    failure_phase: FailurePhase = .none,
+    /// Sanitized diagnostic reason; "" when ready.
+    failure_reason: []const u8 = "",
+    /// Optional sanitized stderr tail captured on stdio failure; "" when none.
+    stderr_tail: []const u8 = "",
+    spawn_index: ?u32 = null,
     arena: std.heap.ArenaAllocator,
     line: stdio.LineChannel = undefined,
     web: http.Channel = undefined,
@@ -66,9 +90,9 @@ pub const Entry = struct {
     tools: []const client_module.Tool = &.{},
 };
 
-/// Starts every server and waits for all to be ready, or for the first failure (then
-/// nothing stays: see `failure`). `stop` ends the waits; `startup_ms` is the one
-/// deadline of the whole start (`STARTUP_TIMEOUT_MS` outside tests).
+/// Starts every configured server concurrently and isolates failures per server: healthy
+/// servers become `.ready` and expose their tools even if other servers fail or time out.
+/// Caller-initiated `stop` halts all servers cleanly; `startup_ms` is the global deadline.
 pub fn start(
     servers: *Servers,
     gpa: std.mem.Allocator,
@@ -84,7 +108,6 @@ pub fn start(
     servers.* = .{ .gpa = gpa, .io = io, .clock = clock };
     const until = clock.monotonic_ns() +| @as(u64, startup_ms) * std.time.ns_per_ms;
     var spawns: [config.CONFIGS_MAX]stdio.Spawn = undefined;
-    var spawn_of: [config.CONFIGS_MAX]u32 = undefined;
     var spawn_count: u32 = 0;
     var has_web = false;
     for (configs, 0..) |server, index| {
@@ -97,11 +120,25 @@ pub fn start(
         switch (server.transport) {
             .stdio => {
                 spawns[spawn_count] = .{ .argv = server.argv, .env = server.env };
-                spawn_of[index] = spawn_count;
+                servers.entries[index].spawn_index = spawn_count;
                 spawn_count += 1;
             },
             .http => has_web = true,
         }
+    }
+    if (stop.load(.acquire)) {
+        servers.cancelled = true;
+        for (0..servers.count) |index| {
+            servers.mark_entry_failed(
+                @intCast(index),
+                .failed,
+                .cancelled,
+                protocol.error_text(error.Interrupted),
+                protocol.error_text(error.Interrupted),
+                "",
+            );
+        }
+        return;
     }
     if (spawn_count > 0) {
         if (servers.host.start(gpa, io, clock, spawns[0..spawn_count], sandbox)) {
@@ -112,17 +149,19 @@ pub fn start(
         servers.web = http.Web.init(gpa, io);
         servers.web_live = true;
     }
+    var pending_count: u32 = 0;
     for (configs, servers.entries[0..servers.count], 0..) |server, *entry, index| {
         switch (server.transport) {
             .stdio => {
                 if (builtin.os.tag == .windows) {
-                    servers.fail(@intCast(index), protocol.error_text(error.Unsupported));
+                    const why = protocol.error_text(error.Unsupported);
+                    servers.mark_entry_failed(@intCast(index), .unsupported, .spawn, why, why, "");
                     continue;
                 }
-                const fd = if (servers.host_live) servers.host.socket(spawn_of[index]) else null;
+                const si = entry.spawn_index.?;
+                const fd = if (servers.host_live) servers.host.socket(si) else null;
                 if (fd == null) {
-                    const not_found = servers.host_live and
-                        servers.host.program_not_found(spawn_of[index]);
+                    const not_found = servers.host_live and servers.host.program_not_found(si);
                     const bare = std.mem.findScalar(u8, server.argv[0], '/') == null;
                     const why = if (!not_found)
                         "the MCP server did not start"
@@ -130,7 +169,8 @@ pub fn start(
                         BARE_NOT_FOUND_TEXT
                     else
                         NOT_FOUND_TEXT;
-                    servers.fail(@intCast(index), why);
+                    const tail = servers.capture_stderr_tail(entry, si);
+                    servers.mark_entry_failed(@intCast(index), .failed, .spawn, why, why, tail);
                     continue;
                 }
                 entry.line = .{
@@ -149,7 +189,15 @@ pub fn start(
                     server.headers,
                     limits.message_bytes,
                 ) catch |err| {
-                    servers.fail(@intCast(index), protocol.error_text(err));
+                    const why = protocol.error_text(err);
+                    servers.mark_entry_failed(
+                        @intCast(index),
+                        status_of_error(err),
+                        .transport,
+                        why,
+                        why,
+                        "",
+                    );
                     continue;
                 };
                 entry.channel_live = true;
@@ -157,51 +205,248 @@ pub fn start(
             },
         }
         entry.client.cap_ns = until;
+        pending_count += 1;
     }
-    if (servers.failure() == null) {
-        // One watcher turns the caller's stop and the startup deadline into `halt`. When
-        // it cannot start, the requests still end at the same deadline.
+    if (pending_count > 0) {
+        // One watcher turns caller cancellation (`stop`) and the global startup deadline into
+        // `halt`. Individual server failures never set `halt`.
         var watcher: ?std.Io.Future(void) =
             io.concurrent(watch, .{ servers, stop, until }) catch null;
-        // Each server shakes hands and lists its tools as its own concurrent task; when
-        // none can start, here.
         var group: std.Io.Group = .init;
         for (0..servers.count) |index| {
+            if (!servers.entries[index].channel_live) continue;
             group.concurrent(io, ready, .{ servers, @as(u32, @intCast(index)) }) catch
                 servers.ready(@intCast(index));
         }
         group.await(io) catch |err| switch (err) {
             error.Canceled => io.recancel(),
         };
+        servers.watch_done.store(true, .release);
         if (watcher) |*future| future.cancel(io);
     }
-    if (servers.failure() != null) {
-        servers.release();
+    // Caller-initiated cancellation halts every server cleanly, even if one finished racing.
+    if (stop.load(.acquire)) {
+        servers.cancelled = true;
+        for (servers.entries[0..servers.count], 0..) |*entry, index| {
+            if (entry.state == .ready or entry.state == .pending) {
+                const why = protocol.error_text(error.Interrupted);
+                servers.mark_entry_failed(@intCast(index), .failed, .cancelled, why, why, "");
+            }
+        }
+        servers.release_transports();
         return;
     }
-    for (servers.entries[0..servers.count]) |*entry| {
-        entry.client.cap_ns = std.math.maxInt(u64);
-        entry.state = .ready;
+    var ready_stdio: u32 = 0;
+    var ready_http: u32 = 0;
+    for (servers.entries[0..servers.count]) |entry| {
+        if (entry.state != .ready) continue;
+        switch (entry.transport) {
+            .stdio => ready_stdio += 1,
+            .http => ready_http += 1,
+        }
+    }
+    if (ready_stdio == 0 and servers.host_live) {
+        servers.host.deinit();
+        servers.host_live = false;
+    }
+    if (ready_http == 0 and servers.web_live) {
+        servers.web.deinit();
+        servers.web_live = false;
     }
 }
 
-/// The server whose failure stopped the start, with why; null when all started.
+/// Returns the first non-ready entry when startup produced zero ready servers (or was
+/// cancelled by the caller); returns null when at least one server is ready or none were
+/// configured. Use `degraded_servers` / `status_summary` to inspect partial failures.
 pub fn failure(servers: *const Servers) ?*const Entry {
-    const index = servers.failed.load(.acquire);
-    return if (index == NONE) null else &servers.entries[index];
+    if (servers.count == 0) return null;
+    if (!servers.cancelled and servers.ready_count() > 0) return null;
+    for (servers.entries[0..servers.count]) |*entry| {
+        if (entry.state != .ready) return entry;
+    }
+    return null;
 }
 
-/// Records the first failure and ends the other starts.
-fn fail(servers: *Servers, index: u32, why: []const u8) void {
-    servers.entries[index].why = why;
-    _ = servers.failed.cmpxchgStrong(NONE, index, .acq_rel, .acquire);
-    servers.halt.store(true, .release);
+/// Read-only slice of all configured server entries and their current statuses.
+pub fn statuses(servers: *const Servers) []const Entry {
+    return servers.entries[0..servers.count];
 }
 
-/// Sets `halt` at the caller's stop or at `until`, then ends; a cancel ends it before.
+pub fn ready_count(servers: *const Servers) u32 {
+    var n: u32 = 0;
+    for (servers.entries[0..servers.count]) |entry| {
+        if (entry.state == .ready) n += 1;
+    }
+    return n;
+}
+
+pub fn degraded_count(servers: *const Servers) u32 {
+    return servers.count - servers.ready_count();
+}
+
+/// Returns sanitized diagnostic records for every non-ready server, in config order.
+pub fn degraded_servers(
+    servers: *const Servers,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}![]ServerDiagnostic {
+    var out: std.ArrayList(ServerDiagnostic) = .empty;
+    for (servers.entries[0..servers.count]) |entry| {
+        if (entry.state == .ready) continue;
+        try out.append(arena, .{
+            .id = entry.id,
+            .transport = entry.transport,
+            .status = entry.state,
+            .failure_phase = entry.failure_phase,
+            .failure_reason = entry.failure_reason,
+            .stderr_tail = entry.stderr_tail,
+        });
+    }
+    return out.items;
+}
+
+/// Formats a concise, sanitized human/UI status summary covering ready and degraded servers.
+pub fn status_summary(
+    servers: *const Servers,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}![]u8 {
+    if (servers.count == 0) return arena.dupe(u8, "mcp: 0 servers configured");
+    const ready_n = servers.ready_count();
+    const degraded_n = servers.count - ready_n;
+    if (degraded_n == 0) {
+        return arena.print("mcp: {d}/{d} ready", .{ ready_n, servers.count });
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(
+        arena,
+        try arena.print("mcp: {d}/{d} ready, {d} degraded: ", .{
+            ready_n,
+            servers.count,
+            degraded_n,
+        }),
+    );
+    var written: u32 = 0;
+    for (servers.entries[0..servers.count]) |entry| {
+        if (entry.state == .ready) continue;
+        if (written > 0) try buf.appendSlice(arena, "; ");
+        try buf.appendSlice(
+            arena,
+            try arena.print("{s} [{s}/{s}: {s}", .{
+                entry.id,
+                @tagName(entry.state),
+                @tagName(entry.failure_phase),
+                entry.failure_reason,
+            }),
+        );
+        if (entry.stderr_tail.len > 0) {
+            const compact = try compact_single_line(arena, entry.stderr_tail);
+            if (compact.len > 0) {
+                try buf.appendSlice(arena, ", stderr: ");
+                try buf.appendSlice(arena, compact);
+            }
+        }
+        try buf.append(arena, ']');
+        written += 1;
+    }
+    return buf.items;
+}
+
+fn compact_single_line(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pending_sep = false;
+    for (text) |b| {
+        if (b == '\n' or b == '\r') {
+            if (out.items.len > 0) pending_sep = true;
+            continue;
+        }
+        if (b == '\t') {
+            if (out.items.len > 0 and !pending_sep) try out.append(arena, ' ');
+            continue;
+        }
+        if (pending_sep) {
+            try out.appendSlice(arena, " | ");
+            pending_sep = false;
+        }
+        try out.append(arena, b);
+    }
+    return out.items;
+}
+
+fn status_of_error(err: protocol.Error) ServerStatus {
+    return switch (err) {
+        error.Timeout => .timed_out,
+        error.Unsupported => .unsupported,
+        else => .failed,
+    };
+}
+
+fn mark_entry_failed(
+    servers: *Servers,
+    index: u32,
+    status: ServerStatus,
+    phase: FailurePhase,
+    why: []const u8,
+    reason: []const u8,
+    tail: []const u8,
+) void {
+    const entry = &servers.entries[index];
+    entry.state = status;
+    entry.failure_phase = phase;
+    entry.why = why;
+    entry.failure_reason = reason;
+    entry.stderr_tail = tail;
+}
+
+fn capture_stderr_tail(servers: *Servers, entry: *Entry, spawn_index: u32) []const u8 {
+    if (!servers.host_live) return "";
+    var tail_buf: [STDERR_TAIL_MAX]u8 = undefined;
+    const raw_tail = servers.host.stderr_tail(spawn_index, &tail_buf);
+    const trimmed = std.mem.trim(u8, raw_tail, " \t\n\r");
+    if (trimmed.len == 0) return "";
+    return entry.arena.allocator().dupe(u8, trimmed) catch "";
+}
+
+/// Tears down ONLY the failed entry's channel and stdio child, and records its sanitized status.
+fn fail_live_entry(servers: *Servers, index: u32, phase: FailurePhase, err: protocol.Error) void {
+    const entry = &servers.entries[index];
+    const why = protocol.error_text(err);
+    const reason: []const u8 = if (err == error.Remote) blk: {
+        if (entry.client.last_remote_error) |remote| {
+            const msg = remote.message();
+            if (msg.len > 0) {
+                break :blk entry.arena.allocator().print(
+                    "{s} ({d}: {s})",
+                    .{ why, remote.code, msg },
+                ) catch why;
+            }
+            break :blk entry.arena.allocator().print("{s} ({d})", .{ why, remote.code }) catch why;
+        }
+        break :blk why;
+    } else why;
+    if (entry.channel_live) {
+        switch (entry.transport) {
+            .stdio => entry.line.deinit(),
+            .http => {
+                entry.web.close(CLOSE_TIMEOUT_MS) catch |close_err|
+                    std.log.debug("mcp: close {s}: {t}", .{ entry.id, close_err });
+                entry.web.deinit();
+            },
+        }
+        entry.channel_live = false;
+    }
+    var tail: []const u8 = "";
+    if (entry.transport == .stdio and servers.host_live) {
+        if (entry.spawn_index) |si| {
+            servers.host.stop_server(si);
+            tail = servers.capture_stderr_tail(entry, si);
+        }
+    }
+    servers.mark_entry_failed(index, status_of_error(err), phase, why, reason, tail);
+}
+
+/// Sets `halt` at the caller's stop or at `until`; a cancel or `watch_done` ends it early.
 /// Each pass waits up to POLL_MS; the startup deadline bounds the passes.
 fn watch(servers: *Servers, stop: *const std.atomic.Value(bool), until: u64) void {
-    while (!servers.halt.load(.acquire)) {
+    while (!servers.halt.load(.acquire) and !servers.watch_done.load(.acquire)) {
         if (stop.load(.acquire) or servers.clock.monotonic_ns() >= until) {
             servers.halt.store(true, .release);
             return;
@@ -213,19 +458,24 @@ fn watch(servers: *Servers, stop: *const std.atomic.Value(bool), until: u64) voi
 fn ready(servers: *Servers, index: u32) void {
     const entry = &servers.entries[index];
     const arena = entry.arena.allocator();
-    entry.client.handshake(arena, &servers.halt) catch |err|
-        return servers.fail(index, protocol.error_text(err));
+    entry.client.handshake(arena, &servers.halt) catch |err| {
+        const phase: FailurePhase = if (err == error.Interrupted) .cancelled else .initialize;
+        return servers.fail_live_entry(index, phase, err);
+    };
     entry.tools = if (entry.client.has_tools)
         entry.client.list_tools(arena, &servers.halt) catch |err| {
-            return servers.fail(index, protocol.error_text(err));
+            const phase: FailurePhase = if (err == error.Interrupted) .cancelled else .tools_list;
+            return servers.fail_live_entry(index, phase, err);
         }
     else
         &.{};
     // A new session after a 404 must list these same tools.
     entry.client.published = entry.tools;
+    entry.client.cap_ns = std.math.maxInt(u64);
+    entry.state = .ready;
 }
 
-/// The ready servers, for `tools.Set.build`; none after a failed start. Lives in `arena`.
+/// The ready servers, for `tools.Set.build`; only healthy servers are included. Lives in `arena`.
 pub fn listed(
     servers: *Servers,
     arena: std.mem.Allocator,
@@ -242,13 +492,12 @@ pub fn listed(
     return out.items;
 }
 
-/// Kills and reaps the children and closes the connections; an open HTTP session ends
-/// with its DELETE. The entries stay, out.
-fn release(servers: *Servers) void {
+/// Kills and reaps remaining children and closes remaining connections while preserving entry
+/// status and diagnostics.
+fn release_transports(servers: *Servers) void {
     if (servers.host_live) servers.host.deinit();
     servers.host_live = false;
     for (servers.entries[0..servers.count]) |*entry| {
-        entry.state = .failed;
         if (!entry.channel_live) continue;
         switch (entry.transport) {
             .stdio => entry.line.deinit(),
@@ -266,7 +515,7 @@ fn release(servers: *Servers) void {
 
 /// Ends every server: the children are killed and reaped, the connections closed.
 pub fn deinit(servers: *Servers) void {
-    servers.release();
+    servers.release_transports();
     for (servers.entries[0..servers.count]) |*entry| entry.arena.deinit();
     servers.* = undefined;
 }
@@ -360,12 +609,13 @@ test "mcp servers: stdio servers start and answer; a crash during a call reports
     );
 }
 
-test "mcp servers: the first failure stops the start of all: no catalog and no child stays" {
+test "mcp servers: failures and timeouts isolate per server while healthy servers serve tools" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
-    // A crash ends the start at once, not at the hung server's 20 s limit.
+    // When one server crashes and another times out, the healthy server still becomes ready
+    // and serves its tools, while failed/timed-out servers are stopped and report diagnostics.
     {
         const configs = [_]config.Server{
             fake_server("good", "serve"),
@@ -378,26 +628,85 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
             &servers,
             &system,
             &configs,
-            .{ .timeout_ms = 20_000 },
+            .{ .timeout_ms = 300 },
             STARTUP_TIMEOUT_MS,
             &stop,
         );
         defer servers.deinit();
         try testing.expect(system.clock().monotonic_ns() - started < 5 * std.time.ns_per_s);
-        const failed = servers.failure().?;
-        try testing.expectEqualStrings("crash", failed.id);
-        try testing.expectEqualStrings(protocol.error_text(error.Closed), failed.why);
-        try testing.expect(!servers.host_live);
-        for (servers.entries[0..servers.count]) |entry|
-            try testing.expectEqual(State.failed, entry.state);
+        try testing.expect(servers.failure() == null);
+        try testing.expect(servers.host_live);
+        try testing.expectEqual(@as(u32, 1), servers.ready_count());
+        try testing.expectEqual(@as(u32, 2), servers.degraded_count());
+        try testing.expectEqual(ServerStatus.ready, servers.entries[0].state);
+        try testing.expectEqual(ServerStatus.failed, servers.entries[1].state);
+        try testing.expectEqual(FailurePhase.initialize, servers.entries[1].failure_phase);
+        try testing.expectEqualStrings(protocol.error_text(error.Closed), servers.entries[1].why);
+        try testing.expect(!servers.entries[1].channel_live);
+        try testing.expectEqual(ServerStatus.timed_out, servers.entries[2].state);
+        try testing.expectEqual(FailurePhase.initialize, servers.entries[2].failure_phase);
+        try testing.expectEqualStrings(protocol.error_text(error.Timeout), servers.entries[2].why);
+        try testing.expect(!servers.entries[2].channel_live);
+
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
-        try testing.expectEqual(@as(usize, 0), (try servers.listed(arena_state.allocator())).len);
+        const arena = arena_state.allocator();
+        const listed_tools = try servers.listed(arena);
+        try testing.expectEqual(@as(usize, 1), listed_tools.len);
+        try testing.expectEqualStrings("good", listed_tools[0].server);
+        var set = try tools_module.Set.build(
+            arena,
+            @import("../agent/tools.zig").Tools.none,
+            listed_tools,
+        );
+        const res = set.tools().run(
+            arena,
+            .{ .id = "c1", .name = "mcp__good__echo", .args_json = "{}" },
+            &stop,
+        );
+        try testing.expect(!res.is_error);
+        try testing.expectEqualStrings("ok", res.text);
+
+        const degraded = try servers.degraded_servers(arena);
+        try testing.expectEqual(@as(usize, 2), degraded.len);
+        try testing.expectEqualStrings("crash", degraded[0].id);
+        try testing.expectEqual(ServerStatus.failed, degraded[0].status);
+        try testing.expectEqualStrings("hang", degraded[1].id);
+        try testing.expectEqual(ServerStatus.timed_out, degraded[1].status);
+
+        const summary = try servers.status_summary(arena);
+        try testing.expect(std.mem.startsWith(u8, summary, "mcp: 1/3 ready, 2 degraded: "));
+        try testing.expect(std.mem.find(u8, summary, "crash [failed/initialize:") != null);
+        try testing.expect(std.mem.find(u8, summary, "hang [timed_out/initialize:") != null);
     }
-    // A program that does not start stops the start before any handshake.
+    // A missing binary fails only itself; the healthy sibling still becomes ready and serves.
     {
         const configs = [_]config.Server{
             fake_server("good", "serve"),
+            .{
+                .id = "missing",
+                .transport = .stdio,
+                .argv = &.{"/nonexistent/mcp-server"},
+                .env = &.{},
+            },
+        };
+        var servers: Servers = undefined;
+        try start_test(&servers, &system, &configs, .{}, STARTUP_TIMEOUT_MS, &stop);
+        defer servers.deinit();
+        try testing.expect(servers.failure() == null);
+        try testing.expectEqual(ServerStatus.ready, servers.entries[0].state);
+        try testing.expectEqual(ServerStatus.failed, servers.entries[1].state);
+        try testing.expectEqual(FailurePhase.spawn, servers.entries[1].failure_phase);
+        try testing.expectEqualStrings(NOT_FOUND_TEXT, servers.entries[1].failure_reason);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const listed_tools = try servers.listed(arena_state.allocator());
+        try testing.expectEqual(@as(usize, 1), listed_tools.len);
+        try testing.expectEqualStrings("good", listed_tools[0].server);
+    }
+    // When every server fails to spawn, `failure()` reports it and the host stops.
+    {
+        const configs = [_]config.Server{
             .{
                 .id = "missing",
                 .transport = .stdio,
@@ -427,7 +736,55 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
         defer servers.deinit();
         try testing.expectEqualStrings("bare", servers.failure().?.id);
         try testing.expectEqualStrings(BARE_NOT_FOUND_TEXT, servers.failure().?.why);
+        try testing.expect(!servers.host_live);
     }
+}
+
+test "mcp servers: failing stdio server attaches sanitized stderr tail while sibling stays ready" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var system: SystemClock = .init(testing.io);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const configs = [_]config.Server{
+        .{
+            .id = "noisy_fail",
+            .transport = .stdio,
+            .argv = &.{
+                "/bin/sh",
+                "-c",
+                "printf '\\033[31mboot failed\\033[0m: SECRET_TOKEN=topsecret99\\n' >&2; exit 2",
+            },
+            .env = &.{"PATH=/usr/bin:/bin"},
+        },
+        fake_server("healthy", "serve"),
+    };
+    var servers: Servers = undefined;
+    try start_test(
+        &servers,
+        &system,
+        &configs,
+        .{ .timeout_ms = 2_000 },
+        STARTUP_TIMEOUT_MS,
+        &stop,
+    );
+    defer servers.deinit();
+    try testing.expect(servers.failure() == null);
+    try testing.expectEqual(ServerStatus.failed, servers.entries[0].state);
+    try testing.expectEqual(ServerStatus.ready, servers.entries[1].state);
+    try testing.expectEqualStrings(
+        "boot failed: SECRET_TOKEN=[REDACTED]",
+        servers.entries[0].stderr_tail,
+    );
+    try testing.expect(std.mem.find(u8, servers.entries[0].stderr_tail, "topsecret99") == null);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const summary = try servers.status_summary(arena);
+    try testing.expect(
+        std.mem.find(u8, summary, "stderr: boot failed: SECRET_TOKEN=[REDACTED]") != null,
+    );
+    try testing.expect(std.mem.find(u8, summary, "topsecret99") == null);
 }
 
 test "mcp servers: one startup deadline for all servers; each request also stops at its own limit" {
@@ -539,6 +896,36 @@ test "mcp servers: a stop ends a start that waits" {
     defer servers.deinit();
     try testing.expect(system.clock().monotonic_ns() - started < 5 * std.time.ns_per_s);
     try testing.expectEqualStrings("interrupted", servers.failure().?.why);
+
+    // Caller-initiated cancellation mid-start halts all servers (including healthy siblings).
+    var mid_stop: std.atomic.Value(bool) = .init(false);
+    const Trigger = struct {
+        fn fire(io: std.Io, flag: *std.atomic.Value(bool)) void {
+            io.sleep(.fromMilliseconds(80), .awake) catch return;
+            flag.store(true, .release);
+        }
+    };
+    var trigger = try testing.io.concurrent(Trigger.fire, .{ testing.io, &mid_stop });
+    const mixed = [_]config.Server{
+        fake_server("good", "serve"),
+        fake_server("hang", "sleep"),
+    };
+    var mid_servers: Servers = undefined;
+    const mid_started = system.clock().monotonic_ns();
+    try start_test(
+        &mid_servers,
+        &system,
+        &mixed,
+        .{ .timeout_ms = 20_000 },
+        STARTUP_TIMEOUT_MS,
+        &mid_stop,
+    );
+    trigger.await(testing.io);
+    defer mid_servers.deinit();
+    try testing.expect(system.clock().monotonic_ns() - mid_started < 5 * std.time.ns_per_s);
+    try testing.expect(!mid_servers.host_live);
+    try testing.expectEqual(@as(u32, 0), mid_servers.ready_count());
+    try testing.expectEqualStrings("interrupted", mid_servers.failure().?.why);
 }
 
 // The metric of P8: the time of one MCP call through the client and a local stdio server.
