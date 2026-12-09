@@ -27,6 +27,7 @@ const db_module = @import("db.zig");
 const prep_module = @import("prep.zig");
 const Token = @import("../loop/loop.zig").Token;
 const retained = @import("retained_tree.zig");
+const commitments = @import("commitments.zig");
 const paths = @import("../platform/paths.zig");
 const artifacts = @import("cleanup_artifacts.zig");
 const build_gate = @import("../harness/build_gate.zig");
@@ -830,12 +831,13 @@ pub const Cleaner = struct {
                 return;
             }
         }
+        const now = scheduler.clock.wall_ms();
         if (job.merged or job.branch_removed) {
             _ = branch_ledger.mark_merged(
                 scheduler.db,
                 cleaner.io,
                 run.id,
-                scheduler.clock.wall_ms(),
+                now,
             ) catch |err| {
                 std.log.warn("subagents: branch ledger merged update for {s} failed: {t}", .{
                     run.id,
@@ -843,7 +845,19 @@ pub const Cleaner = struct {
                 });
             };
         }
-        const now = scheduler.clock.wall_ms();
+        if (job.merged) {
+            const root = if (job.root.len > 0) job.root else scheduler.options.project_root;
+            commitments.on_lane_merge_from_roots(
+                scheduler.db,
+                cleaner.io,
+                scheduler.options.state_root,
+                root,
+                "",
+                run.id,
+                run.wt_tip,
+                now,
+            );
+        }
         if (job.evidence_moved.created_run_folder) {
             var dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
             if (std.mem.print(&dst_buf, "{s}/.ymir/local/runs/{s}", .{ job.root, run.id })) |p| {

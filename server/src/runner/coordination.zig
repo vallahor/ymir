@@ -9780,6 +9780,7 @@ fn commitment_refused(
     arena: Allocator,
     id: ?i64,
     part: ?commitments.PartKind,
+    target_state: ?commitments.StateTag,
     refusal: commitments.Refusal,
 ) Allocator.Error!catalog_module.Result {
     const text = switch (refusal) {
@@ -9815,11 +9816,19 @@ fn commitment_refused(
             ),
         .open_parts => |parts| blk: {
             var out: std.ArrayList(u8) = .empty;
-            try out.print(
-                arena,
-                "commitment: #{d} cannot be verified while parts are not verified: ",
-                .{id orelse 0},
-            );
+            if (target_state == .merged) {
+                try out.print(
+                    arena,
+                    "commitment: #{d} cannot be merged while parts are open: ",
+                    .{id orelse 0},
+                );
+            } else {
+                try out.print(
+                    arena,
+                    "commitment: #{d} cannot be verified while parts are not verified: ",
+                    .{id orelse 0},
+                );
+            }
             for (parts, 0..) |p, i| {
                 if (i > 0) try out.appendSlice(arena, ", ");
                 try out.print(arena, "{t} ({t})", .{ p.kind, std.meta.activeTag(p.state) });
@@ -9895,7 +9904,7 @@ fn commitment_result(
     note: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const found = commitments.get(db, arena, id) catch |err| return commitment_failed(arena, err);
-    const item = found orelse return commitment_refused(arena, id, null, .no_commitment);
+    const item = found orelse return commitment_refused(arena, id, null, null, .no_commitment);
     const head = try format_commitment_line(arena, item, what);
     const line = try arena.print("{s}{s}", .{ head, note });
     const j = try item_to_json(arena, item);
@@ -10155,7 +10164,7 @@ fn commitment_file_call(
         return commitment_failed(arena, err);
     const ids = switch (res) {
         .ok => |v| v,
-        .refused => |r| return commitment_refused(arena, null, null, r),
+        .refused => |r| return commitment_refused(arena, null, null, null, r),
     };
 
     var out: std.ArrayList(u8) = .empty;
@@ -10163,7 +10172,7 @@ fn commitment_file_call(
     for (ids, 0..) |id, i| {
         const found = commitments.get(coordination.db, arena, id) catch |err|
             return commitment_failed(arena, err);
-        const item = found orelse return commitment_refused(arena, id, null, .no_commitment);
+        const item = found orelse return commitment_refused(arena, id, null, null, .no_commitment);
         if (i > 0) try out.appendSlice(arena, "\n");
         try out.appendSlice(arena, try format_commitment_line(arena, item, "added"));
         items_json[i] = try item_to_json(arena, item);
@@ -10266,7 +10275,7 @@ fn commitment_call(
         }, now) catch |err| return commitment_failed(arena, err);
         return switch (added) {
             .ok => |id| commitment_result(arena, coordination.db, id, "added", ""),
-            .refused => |r| commitment_refused(arena, null, null, r),
+            .refused => |r| commitment_refused(arena, null, null, null, r),
         };
     }
 
@@ -10374,7 +10383,7 @@ fn commitment_call(
                 try arena.print("part {t} {t}", .{ pk, state_tag }),
                 try close_linked_request(coordination, arena, id, caller_session_db, now),
             ),
-            .refused => |r| commitment_refused(arena, id, pk, r),
+            .refused => |r| commitment_refused(arena, id, pk, state_tag, r),
         };
     }
     const res = commitments.set_state(
@@ -10394,7 +10403,7 @@ fn commitment_call(
             @tagName(state_tag),
             try close_linked_request(coordination, arena, id, caller_session_db, now),
         ),
-        .refused => |r| commitment_refused(arena, id, null, r),
+        .refused => |r| commitment_refused(arena, id, null, state_tag, r),
     };
 }
 

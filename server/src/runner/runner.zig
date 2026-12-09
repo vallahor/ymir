@@ -101,6 +101,7 @@ const claude_module = @import("claude.zig");
 const ask_card_module = @import("ask_card.zig");
 const reload_slot_module = @import("reload_slot.zig");
 const backlog_module = @import("../subagent/backlog.zig");
+const commitments_module = @import("../subagent/commitments.zig");
 pub const Backend = claude_module.Backend;
 pub const Queue = @import("queue.zig");
 pub const QUEUE_MAX = Queue.QUEUE_MAX;
@@ -305,6 +306,11 @@ oracle_source: []u8 = &.{},
 oracle_import: []u8 = &.{},
 /// planner.db for the backlog methods, opened at the first call; null: not yet.
 backlog_db: ?store.Db = null,
+/// `said` row ids in planner.db captured for the active user turn (and steers).
+turn_said_ids: std.ArrayList(i64) = .empty,
+/// The last completed assistant message id of the running turn (empty: none yet).
+last_answer_id: [ID_BYTES]u8 = undefined,
+last_answer_id_len: usize = 0,
 /// True when opening an existing main session (`turns > 0` and not a subagent): the first
 /// prompt of the restarted runner prepends the open user requests ledger block (native path).
 restart_ledger_pending: bool = false,
@@ -1350,6 +1356,7 @@ pub fn close(runner: *Runner) void {
     runner.project_db.close();
     if (runner.file_root) |dir| dir.close(runner.io);
     if (runner.backlog_db) |*db| db.close();
+    runner.turn_said_ids.deinit(runner.gpa);
     runner.queue.deinit(runner.gpa);
     runner.command_context.deinit(runner.gpa);
     runner.turn.deinit(runner.gpa);
@@ -2210,6 +2217,10 @@ fn close_agent_message_text(
     message_text: []const u8,
 ) !void {
     assert(runner.message_id.items.len > 0);
+    if (status == .completed and runner.message_id.items.len <= runner.last_answer_id.len) {
+        @memcpy(runner.last_answer_id[0..runner.message_id.items.len], runner.message_id.items);
+        runner.last_answer_id_len = runner.message_id.items.len;
+    }
     try runner.publish_agent_item_text(.@"item.completed", status, message_text, "");
     runner.message_id.clearRetainingCapacity();
     runner.message_text.clearRetainingCapacity();
@@ -2601,6 +2612,7 @@ fn begin_prompt(
     try runner.turn.appendSlice(runner.gpa, turn_id);
     runner.last_failure_kind = .other;
     runner.last_provider_end = null;
+    runner.last_answer_id_len = 0;
     errdefer runner.turn.clearRetainingCapacity();
     var time_buffer: [24]u8 = undefined;
     _ = try runner.publish(.@"turn.started", runner.turn.items, null, author, protocol.Turn{
@@ -2665,6 +2677,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     if (runner.message_id.items.len > 0) {
         try runner.close_agent_message(if (status == .failed) .failed else .completed);
     }
+    try runner.close_answered_turn_said(status);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn = id_buffer[0..runner.turn.items.len];
     @memcpy(turn, runner.turn.items);
@@ -2694,6 +2707,7 @@ fn begin_queued_turn(runner: *Runner) !void {
     if (runner.user_command != null) return;
     var entry = runner.queue.take(null) orelse return;
     defer entry.deinit(runner.gpa);
+    if (entry.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
     // begin_turn publishes the queue without the entry and submits the user item.
     try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
     try Queue.discard(runner.writer.db, entry.id);
@@ -2723,6 +2737,7 @@ pub fn step(runner: *Runner) !void {
         if (tracked orelse try runner.agent.steer(user.input)) {
             var accepted = runner.queue.entries.orderedRemove(index);
             defer accepted.deinit(runner.gpa);
+            if (accepted.said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
             if (tracked == null) try runner.publish_user_item(user);
             try Queue.discard(runner.writer.db, accepted.id);
             var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
@@ -4044,9 +4059,9 @@ fn capture_user_said(
     arena: std.mem.Allocator,
     text: []const u8,
     author: protocol.Author,
-) error{OutOfMemory}!void {
-    if (agent_author(author)) return;
-    const db = try runner.open_backlog_db(arena) orelse return;
+) error{OutOfMemory}!?i64 {
+    if (agent_author(author)) return null;
+    const db = try runner.open_backlog_db(arena) orelse return null;
     const new: backlog_module.New = .{
         .kind = .said,
         .text = text,
@@ -4056,14 +4071,59 @@ fn capture_user_said(
         .session = runner.session_id,
         .actor = .user,
     };
-    _ = backlog_module.add(db, runner.backlog_project(), new, runner.clock.wall_ms()) catch |err|
-        switch (err) {
+    const added = backlog_module.add(
+        db,
+        runner.backlog_project(),
+        new,
+        runner.clock.wall_ms(),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("backlog: user message capture failed: {t}", .{err});
+            return null;
+        },
+    };
+    return switch (added) {
+        .ok => |id| id,
+        .refused => null,
+    };
+}
+
+/// Closes open, unowned, untriaged `said` rows of a completed user turn when the model answered
+/// them directly without linking an open commitment or lane.
+fn close_answered_turn_said(
+    runner: *Runner,
+    status: protocol.TurnStatus,
+) error{OutOfMemory}!void {
+    defer runner.turn_said_ids.clearRetainingCapacity();
+    if (status != .completed or runner.subagent) return;
+    if (runner.turn_said_ids.items.len == 0 or runner.last_answer_id_len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const db = try runner.open_backlog_db(arena) orelse return;
+    const project = runner.backlog_project();
+    const answer_ref = runner.last_answer_id[0..runner.last_answer_id_len];
+    const now = runner.clock.wall_ms();
+    for (runner.turn_said_ids.items) |said_id| {
+        _ = commitments_module.close_answered_request(
+            runner.project_db,
+            db,
+            arena,
+            project,
+            said_id,
+            answer_ref,
+            now,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                std.log.warn("backlog: user message capture failed: {t}", .{err});
-                return;
+                std.log.warn("backlog: close answered request #{d} failed: {t}", .{
+                    said_id,
+                    err,
+                });
             },
         };
+    }
 }
 
 /// planner.db of the state folder, opened at the first backlog call; null after an error
@@ -5719,7 +5779,7 @@ fn turn_start(
     }
     // The user acts: held mail goes with this message.
     runner.mail_release();
-    try runner.capture_user_said(arena, input.text, caller.author);
+    const said_id = try runner.capture_user_said(arena, input.text, caller.author);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
     runner.continuation.invalidate(.User_Input);
@@ -5736,6 +5796,7 @@ fn turn_start(
             session.rfc3339_ms(&time_buffer, at_ms),
         );
         const index = runner.queue.len() - 1;
+        runner.queue.entries.items[index].said_id = said_id;
         Queue.save(
             &runner.queue.entries.items[index],
             arena,
@@ -5748,6 +5809,7 @@ fn turn_start(
         };
         _ = try runner.publish_queue(arena);
     } else {
+        if (said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
         try runner.begin_turn(user_id, input, mode, caller.author);
     }
     try runner.reply(message.id, protocol.TurnStartResult{
@@ -8291,7 +8353,8 @@ fn turn_interrupt(
         // starts a turn, and the reply is the seq.
         if (runner.continuation.live()) runner.continuation.invalidate(.Stop);
         if (has_then) {
-            try runner.capture_user_said(arena, then.?.text, caller.author);
+            const said_id = try runner.capture_user_said(arena, then.?.text, caller.author);
+            if (said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
             var id_buffer: [ID_BYTES]u8 = undefined;
             const user_id = runner.new_id(&id_buffer, "u");
             try runner.begin_turn(user_id, then.?, .steer, caller.author);
@@ -8302,7 +8365,8 @@ fn turn_interrupt(
     try runner.mark_interrupted();
     try runner.end_turn(.interrupted, !has_then);
     if (has_then) {
-        try runner.capture_user_said(arena, then.?.text, caller.author);
+        const said_id = try runner.capture_user_said(arena, then.?.text, caller.author);
+        if (said_id) |sid| try runner.turn_said_ids.append(runner.gpa, sid);
         var id_buffer: [ID_BYTES]u8 = undefined;
         const user_id = runner.new_id(&id_buffer, "u");
         try runner.begin_turn(user_id, then.?, .steer, caller.author);

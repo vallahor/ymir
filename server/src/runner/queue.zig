@@ -25,6 +25,8 @@ pub const Entry = struct {
     at: []const u8,
     author: protocol.Author,
     mode: protocol.TurnMode,
+    /// Optional `said` row id in planner.db captured when the user submitted this prompt.
+    said_id: ?i64 = null,
 
     pub fn deinit(entry: *Entry, gpa: std.mem.Allocator) void {
         entry.prompt.deinit(gpa);

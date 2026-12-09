@@ -15,6 +15,7 @@ const Scheduler = @import("../subagent/scheduler.zig");
 const cleanup_module = @import("../subagent/cleanup.zig");
 const artifacts = @import("../subagent/cleanup_artifacts.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
+const commitments = @import("../subagent/commitments.zig");
 const created_paths = @import("../subagent/created_paths.zig");
 const prep_module = @import("../subagent/prep.zig");
 const paths = @import("../platform/paths.zig");
@@ -496,6 +497,18 @@ pub fn run_cleanup(
         };
         try append_unique(arena, &removed, br.path);
     }
+    if (is_merged) {
+        commitments.on_lane_merge_from_roots(
+            db,
+            io,
+            scheduler.options.state_root,
+            project_root,
+            "",
+            run_id,
+            target.wt_tip,
+            now_ms,
+        );
+    }
 
     if (parent_approvable) {
         if (scheduler.actor.find(run_id)) |idx| {
@@ -578,6 +591,10 @@ pub const MergedLaneCleanupOptions = struct {
     run_id: []const u8,
     /// Optional explicit archive root; empty uses `<project_root>/.ymir/local/archive/runs`.
     archive_root: []const u8 = "",
+    /// Optional `planner.db` handle to close request rows owned by the merged lane.
+    planner_db: ?sqlite.Db = null,
+    /// Optional merge commit SHA; empty falls back to `target.wt_tip` or `run_id`.
+    commit: []const u8 = "",
     now_ms: i64 = 0,
     stats: run_summary.StrategyStats = .{},
 };
@@ -847,6 +864,23 @@ pub fn cleanup_merged_lane(
             std.log.warn("merged lane cleanup: mark branch removed failed: {t}", .{err});
         };
     }
+
+    const merge_project = if (opts.project_id.len > 0) opts.project_id else project_root;
+    const merge_commit = if (opts.commit.len > 0) opts.commit else target.wt_tip;
+    _ = commitments.on_lane_merge(
+        opts.db,
+        opts.planner_db,
+        arena,
+        merge_project,
+        opts.run_id,
+        merge_commit,
+        opts.now_ms,
+    ) catch |err| {
+        std.log.warn("merged lane cleanup: commitment close failed for {s}: {t}", .{
+            opts.run_id,
+            err,
+        });
+    };
 
     // Step 5: delete the ephemeral `run` row ONLY after stats, archive, and worktree removal.
     const removed_row = try run_summary.delete_ephemeral_run(opts.db, opts.run_id);

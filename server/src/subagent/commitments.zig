@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const store = @import("../store/store.zig");
 const schema = @import("../store/schema.zig");
+const paths = @import("../platform/paths.zig");
+const codec = @import("../wire/codec.zig");
 const backlog = @import("backlog.zig");
 
 pub const Db = sqlite.Db;
@@ -139,6 +141,38 @@ pub const RequestClose = union(enum) {
 };
 
 pub const CloseError = Error || backlog.Error;
+
+/// Result of closing commitments, parts and request rows after a lane merges.
+pub const LaneMergeReport = struct {
+    merged_parts: []const Part = &.{},
+    merged_commitments: []const i64 = &.{},
+    kept_open_commitments: []const i64 = &.{},
+    closed_requests: []const i64 = &.{},
+    kept_open_requests: []const i64 = &.{},
+};
+
+/// Whether a commitment or part state is closed (`merged`, `verified` or `dropped`).
+pub fn is_closed_state(tag: StateTag) bool {
+    return switch (tag) {
+        .merged, .verified, .dropped => true,
+        .open, .owned, .in_lane => false,
+    };
+}
+
+fn has_open_parts(parts: []const Part) bool {
+    for (parts) |part| {
+        if (!is_closed_state(std.meta.activeTag(part.state))) return true;
+    }
+    return false;
+}
+
+fn all_parts_dropped(parts: []const Part) bool {
+    if (parts.len == 0) return false;
+    for (parts) |part| {
+        if (std.meta.activeTag(part.state) != .dropped) return false;
+    }
+    return true;
+}
 
 pub const New = struct {
     text: []const u8,
@@ -555,15 +589,46 @@ fn write_state(db: Db, id: i64, cols: StateCols, now_ms: i64) Error!void {
     _ = try stmt.step();
 }
 
+fn has_open_parts_db(db: Db, commitment_id: i64) Error!bool {
+    if (!try table_exists(db, "commitment_part")) return false;
+    var stmt = try db.prepare(
+        "SELECT 1 FROM commitment_part WHERE commitment = ?1 " ++
+            "AND state_tag IN ('open', 'owned', 'in_lane') LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_int(1, commitment_id);
+    return try stmt.step();
+}
+
+/// True when any commitment linked to `request_id` is still open or has an open part.
+fn has_open_commitment_for_request(db: Db, request_id: i64) Error!bool {
+    if (!try table_exists(db, "commitment")) return false;
+    const has_parts_table = try table_exists(db, "commitment_part");
+    const sql = if (has_parts_table)
+        "SELECT 1 FROM commitment c WHERE c.source_tag = 'user_message' AND c.source_id = ?1 " ++
+            "AND (c.state_tag IN ('open', 'owned', 'in_lane') " ++
+            "OR (c.state_tag != 'dropped' AND EXISTS (SELECT 1 FROM commitment_part p " ++
+            "WHERE p.commitment = c.id AND p.state_tag IN ('open', 'owned', 'in_lane')))) LIMIT 1"
+    else
+        "SELECT 1 FROM commitment c WHERE c.source_tag = 'user_message' AND c.source_id = ?1 " ++
+            "AND c.state_tag IN ('open', 'owned', 'in_lane') LIMIT 1";
+    var stmt = try db.prepare(sql);
+    defer stmt.finalize();
+    try stmt.bind_int(1, request_id);
+    return try stmt.step();
+}
+
 /// The state an open commitment takes when one of its parts moves: the part's owner or
-/// lane, or merged with the part's commit (a verified part leaves the commitment merged:
-/// the commitment is verified only by its own call). Null: the commitment keeps its state.
-fn derived_parent_state(parent_tag: StateTag, part_state: State) ?State {
+/// lane, or merged with the part's commit only when no part remains open (a verified part
+/// leaves the commitment merged: the commitment is verified only by its own call).
+/// Null: the commitment keeps its state.
+fn derived_parent_state(parent_tag: StateTag, part_state: State, has_open: bool) ?State {
     if (parent_tag != .open) return null;
     return switch (part_state) {
         .open, .dropped => null,
-        .owned, .in_lane, .merged => part_state,
-        .verified => |v| .{ .merged = .{ .commit = v.commit } },
+        .owned, .in_lane => part_state,
+        .merged => if (has_open) null else part_state,
+        .verified => |v| if (has_open) null else .{ .merged = .{ .commit = v.commit } },
     };
 }
 
@@ -589,11 +654,16 @@ pub fn set_state(
         };
     };
     if (!try commitment_exists(db, id)) return .{ .refused = .no_commitment };
-    if (clean == .verified) {
+    if (clean == .merged or clean == .verified) {
         const parts = try list_parts(db, arena, id);
         var open_list: std.ArrayList(Part) = .empty;
         for (parts) |part| {
-            if (part.state != .verified) try open_list.append(arena, part);
+            const blocked = switch (clean) {
+                .merged => !is_closed_state(std.meta.activeTag(part.state)),
+                .verified => std.meta.activeTag(part.state) != .verified,
+                else => false,
+            };
+            if (blocked) try open_list.append(arena, part);
         }
         if (open_list.items.len > 0) {
             return .{ .refused = .{ .open_parts = try open_list.toOwnedSlice(arena) } };
@@ -681,7 +751,8 @@ pub fn set_part_state(
         try stmt.bind_text(11, @tagName(part_kind));
         _ = try stmt.step();
     }
-    if (derived_parent_state(parent_tag, clean)) |derived| {
+    const has_open = try has_open_parts_db(db, id);
+    if (derived_parent_state(parent_tag, clean, has_open)) |derived| {
         try write_state(db, id, state_cols(derived), now_ms);
     } else if (parent_tag == .verified and clean != .verified) {
         var demote = try db.prepare(
@@ -827,17 +898,10 @@ pub fn check(db: Db, arena: Allocator) Error!CheckReport {
     };
 }
 
-fn request_is_closed(state: backlog.State) bool {
-    return switch (state) {
-        .done, .rejected, .dropped => true,
-        .open, .approved, .blocked, .queued, .in_lane => false,
-    };
-}
-
 /// Closes the request row in planner.db that a closed commitment links to (source
 /// user_message is the request row id). The caller changes the commitment in project.db
 /// first; a row this leaves open shows in `open_requests`. Merged and verified make the row
-/// done with the commit; dropped drops it with the commitment's reason.
+/// done with the commit when no part remains open; dropped drops it with the commitment's reason.
 pub fn close_request(
     planner_db: Db,
     arena: Allocator,
@@ -853,8 +917,14 @@ pub fn close_request(
     };
     const change: backlog.Change = switch (item.state) {
         .open, .owned, .in_lane => return .none,
-        .merged => |v| .{ .done = v.commit },
-        .verified => |v| .{ .done = v.commit },
+        .merged => |v| blk: {
+            if (has_open_parts(item.parts)) return .none;
+            break :blk .{ .done = v.commit };
+        },
+        .verified => |v| blk: {
+            if (has_open_parts(item.parts)) return .none;
+            break :blk .{ .done = v.commit };
+        },
         .dropped => |v| .{ .dropped = .{
             .decision = v.reason,
             .actor = actor,
@@ -862,7 +932,7 @@ pub fn close_request(
         } },
     };
     const row = try backlog.get(planner_db, arena, project, request) orelse return .none;
-    if (request_is_closed(row.state)) return .none;
+    if (backlog.is_closed_state(row.state)) return .none;
     return switch (try backlog.set(planner_db, project, request, change, now_ms)) {
         .ok => .{ .closed = .{
             .request = request,
@@ -872,8 +942,318 @@ pub fn close_request(
     };
 }
 
+/// Closes an open, untriaged, unowned request row in planner.db when the model answers it
+/// directly (`answer_ref` is the assistant message id). Rows already closed, assigned to a lane,
+/// triaged, or linked to an open commitment stay untouched.
+pub fn close_answered_request(
+    db: Db,
+    planner_db: Db,
+    arena: Allocator,
+    project: []const u8,
+    request_id: i64,
+    answer_ref: []const u8,
+    now_ms: i64,
+) CloseError!RequestClose {
+    const clean_ref = trim(answer_ref);
+    if (project.len == 0 or request_id <= 0 or clean_ref.len == 0) return .none;
+    const row = try backlog.get(planner_db, arena, project, request_id) orelse return .none;
+    if (!backlog.is_request_kind(row.kind)) return .none;
+    if (row.state != .open or row.triaged or row.run.len > 0) return .none;
+    if (try has_open_commitment_for_request(db, request_id)) return .none;
+    const ref = if (clean_ref.len > backlog.REF_BYTES_MAX)
+        clean_ref[0..backlog.REF_BYTES_MAX]
+    else
+        clean_ref;
+    return switch (try backlog.set(planner_db, project, request_id, .{ .done = ref }, now_ms)) {
+        .ok => .{ .closed = .{ .request = request_id, .state = .done } },
+        .refused => |refusal| .{ .refused = .{ .request = request_id, .refusal = refusal } },
+    };
+}
+
+fn append_unique_id(arena: Allocator, list: *std.ArrayList(i64), value: i64) Allocator.Error!void {
+    for (list.items) |existing| {
+        if (existing == value) return;
+    }
+    try list.append(arena, value);
+}
+
+/// Updates commitments, commitment parts, and request rows when lane `run_id` merges.
+/// - Parts owned by `run_id` move to `merged`.
+/// - A commitment with an open part stays open (and leaves `in_lane`/`owned` for `run_id` to
+///   `open`); its linked request row stays open too.
+/// - A commitment owned by `run_id` (or whose last open part just merged) with no open parts
+///   moves to `merged` and closes its linked request row as `done`.
+/// - Any remaining open request row directly owned by `run_id` closes as `done`, unless an open
+///   commitment still links to it.
+pub fn on_lane_merge(
+    db: Db,
+    planner_db: ?Db,
+    arena: Allocator,
+    project: []const u8,
+    run_id: []const u8,
+    commit_ref: []const u8,
+    now_ms: i64,
+) CloseError!LaneMergeReport {
+    const clean_run = trim(run_id);
+    if (clean_run.len == 0) return .{};
+    const raw_commit = trim(commit_ref);
+    const chosen = if (raw_commit.len > 0) raw_commit else clean_run;
+    const max_len = @min(FIELD_BYTES_MAX, backlog.REF_BYTES_MAX);
+    const effective_commit = if (chosen.len > max_len) chosen[0..max_len] else chosen;
+    const merged_state: State = .{ .merged = .{ .commit = effective_commit } };
+    const merged_cols = state_cols(merged_state);
+
+    var merged_parts: std.ArrayList(Part) = .empty;
+    var merged_commitments: std.ArrayList(i64) = .empty;
+    var kept_open_commitments: std.ArrayList(i64) = .empty;
+    var candidate_requests: std.ArrayList(i64) = .empty;
+    var closed_requests: std.ArrayList(i64) = .empty;
+    var kept_open_requests: std.ArrayList(i64) = .empty;
+
+    if (try table_exists(db, "commitment")) {
+        try db.exec("BEGIN IMMEDIATE");
+        var committed = false;
+        defer if (!committed) {
+            db.exec("ROLLBACK") catch |err| {
+                std.log.warn("commitments: rollback failed in on_lane_merge: {t}", .{err});
+            };
+        };
+
+        var touched: std.ArrayList(i64) = .empty;
+
+        if (try table_exists(db, "commitment_part")) {
+            var pselect = try db.prepare(
+                "SELECT p.commitment, p.kind, p.created FROM commitment_part p " ++
+                    "JOIN commitment c ON c.id = p.commitment " ++
+                    "WHERE p.run = ?1 AND p.state_tag IN ('owned', 'in_lane') " ++
+                    "AND c.state_tag != 'dropped' ORDER BY p.commitment ASC, p.kind ASC",
+            );
+            defer pselect.finalize();
+            try pselect.bind_text(1, clean_run);
+            while (try pselect.step()) {
+                const cid = pselect.column_int(0);
+                const pk = std.meta.stringToEnum(PartKind, pselect.column_text(1)) orelse
+                    return error.Mismatch;
+                const created = pselect.column_int(2);
+                try merged_parts.append(arena, .{
+                    .commitment = cid,
+                    .kind = pk,
+                    .state = merged_state,
+                    .created = created,
+                    .updated = now_ms,
+                });
+                try append_unique_id(arena, &touched, cid);
+            }
+            for (merged_parts.items) |part| {
+                var pupd = try db.prepare(
+                    "UPDATE commitment_part SET state_tag = ?1, run = ?2, branch = ?3, " ++
+                        "\"commit\" = ?4, gate = ?5, test = ?6, reason = ?7, by_user = ?8, " ++
+                        "updated = ?9 WHERE commitment = ?10 AND kind = ?11",
+                );
+                defer pupd.finalize();
+                try pupd.bind_text(1, merged_cols.tag);
+                try pupd.bind_text(2, merged_cols.run);
+                try pupd.bind_text(3, merged_cols.branch);
+                try pupd.bind_text(4, merged_cols.commit);
+                try pupd.bind_text(5, merged_cols.gate);
+                try pupd.bind_text(6, merged_cols.@"test");
+                try pupd.bind_text(7, merged_cols.reason);
+                try pupd.bind_int(8, merged_cols.by_user);
+                try pupd.bind_int(9, now_ms);
+                try pupd.bind_int(10, part.commitment);
+                try pupd.bind_text(11, @tagName(part.kind));
+                _ = try pupd.step();
+            }
+        }
+
+        {
+            var cselect = try db.prepare(
+                "SELECT id FROM commitment WHERE run = ?1 " ++
+                    "AND state_tag IN ('owned', 'in_lane') ORDER BY id ASC",
+            );
+            defer cselect.finalize();
+            try cselect.bind_text(1, clean_run);
+            while (try cselect.step()) {
+                try append_unique_id(arena, &touched, cselect.column_int(0));
+            }
+        }
+
+        for (touched.items) |cid| {
+            const item = (try get(db, arena, cid)) orelse continue;
+            const current_tag = std.meta.activeTag(item.state);
+            if (is_closed_state(current_tag)) continue;
+
+            const current_run: []const u8 = switch (item.state) {
+                .owned => |r| r,
+                .in_lane => |v| v.run,
+                else => "",
+            };
+            const owned_by_lane = std.mem.eql(u8, current_run, clean_run);
+            const open_parts = has_open_parts(item.parts);
+            if (item.parts.len > 0 and open_parts) {
+                if (owned_by_lane) {
+                    try write_state(db, cid, state_cols(.open), now_ms);
+                } else {
+                    var touch = try db.prepare(
+                        "UPDATE commitment SET updated = ?1 WHERE id = ?2",
+                    );
+                    defer touch.finalize();
+                    try touch.bind_int(1, now_ms);
+                    try touch.bind_int(2, cid);
+                    _ = try touch.step();
+                }
+                try append_unique_id(arena, &kept_open_commitments, cid);
+                if (item.source == .user_message) {
+                    try append_unique_id(arena, &kept_open_requests, item.source.user_message);
+                }
+            } else if (!all_parts_dropped(item.parts)) {
+                try write_state(db, cid, merged_cols, now_ms);
+                try append_unique_id(arena, &merged_commitments, cid);
+                if (item.source == .user_message) {
+                    try append_unique_id(arena, &candidate_requests, item.source.user_message);
+                }
+            }
+        }
+
+        try db.exec("COMMIT");
+        committed = true;
+    }
+
+    if (planner_db) |pdb| {
+        if (project.len > 0) {
+            for (candidate_requests.items) |req_id| {
+                if (try has_open_commitment_for_request(db, req_id)) {
+                    try append_unique_id(arena, &kept_open_requests, req_id);
+                    continue;
+                }
+                const row = try backlog.get(pdb, arena, project, req_id) orelse continue;
+                if (backlog.is_closed_state(row.state)) continue;
+                const done_change: backlog.Change = .{ .done = effective_commit };
+                switch (try backlog.set(pdb, project, req_id, done_change, now_ms)) {
+                    .ok => try append_unique_id(arena, &closed_requests, req_id),
+                    .refused => {},
+                }
+            }
+
+            const owned_rows = try backlog.list_open_for_run(pdb, arena, project, clean_run);
+            for (owned_rows) |row| {
+                if (try has_open_commitment_for_request(db, row.id)) {
+                    try append_unique_id(arena, &kept_open_requests, row.id);
+                    continue;
+                }
+                switch (try backlog.set(
+                    pdb,
+                    project,
+                    row.id,
+                    .{ .done = effective_commit },
+                    now_ms,
+                )) {
+                    .ok => try append_unique_id(arena, &closed_requests, row.id),
+                    .refused => {},
+                }
+            }
+        }
+    }
+
+    return .{
+        .merged_parts = try merged_parts.toOwnedSlice(arena),
+        .merged_commitments = try merged_commitments.toOwnedSlice(arena),
+        .kept_open_commitments = try kept_open_commitments.toOwnedSlice(arena),
+        .closed_requests = try closed_requests.toOwnedSlice(arena),
+        .kept_open_requests = try kept_open_requests.toOwnedSlice(arena),
+    };
+}
+
+const PROJECT_FILE_BYTES_MAX: usize = 64 * 1024;
+
+fn resolve_backlog_project(
+    arena: Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    project_id: []const u8,
+) Allocator.Error![]const u8 {
+    if (project_id.len > 0) return project_id;
+    if (project_root.len == 0) return "";
+    const state = paths.project_file(arena, paths.Os.native, project_root, .state) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return project_root,
+        };
+    const path = paths.join(arena, paths.Os.native, &.{ state, "project.json" }) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return project_root,
+        };
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(PROJECT_FILE_BYTES_MAX),
+    ) catch return project_root;
+    const ProjectFile = struct { id: []const u8 = "" };
+    const parsed = codec.decode(ProjectFile, arena, text, null) catch return project_root;
+    return if (parsed.id.len > 0) parsed.id else project_root;
+}
+
+/// Best-effort hook for lane cleanup sites: opens `planner.db` from `state_root` when present
+/// and reconciles commitments, parts, and request rows for merged lane `run_id`.
+pub fn on_lane_merge_from_roots(
+    db: Db,
+    io: std.Io,
+    state_root: []const u8,
+    project_root: []const u8,
+    project_id: []const u8,
+    run_id: []const u8,
+    commit_ref: []const u8,
+    now_ms: i64,
+) void {
+    if (run_id.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var planner_db: ?Db = null;
+    defer if (planner_db) |*pdb| pdb.close();
+    if (state_root.len > 0) {
+        if (std.fs.path.join(arena, &.{ state_root, "planner.db" })) |joined| {
+            if (arena.dupeSentinel(u8, joined, 0)) |zpath| {
+                var refusal: store.Refusal = .{};
+                planner_db = store.open(.planner, zpath, .read_write, &refusal) catch |err| blk: {
+                    std.log.warn("commitments: planner.db open failed on lane merge {s}: {t}", .{
+                        run_id,
+                        err,
+                    });
+                    break :blk null;
+                };
+            } else |err| {
+                std.log.warn("commitments: path alloc failed on lane merge {s}: {t}", .{
+                    run_id,
+                    err,
+                });
+            }
+        } else |err| {
+            std.log.warn("commitments: path join failed on lane merge {s}: {t}", .{
+                run_id,
+                err,
+            });
+        }
+    }
+
+    const project = resolve_backlog_project(arena, io, project_root, project_id) catch |err| blk: {
+        std.log.warn("commitments: project resolve failed on lane merge {s}: {t}", .{
+            run_id,
+            err,
+        });
+        break :blk project_root;
+    };
+
+    _ = on_lane_merge(db, planner_db, arena, project, run_id, commit_ref, now_ms) catch |err| {
+        std.log.warn("commitments: lane merge close failed for {s}: {t}", .{ run_id, err });
+    };
+}
+
 /// Request rows that are still open while the commitment that links them is merged,
-/// verified or dropped.
+/// verified or dropped (excluding commitments that still have open parts).
 pub fn open_requests(
     db: Db,
     planner_db: Db,
@@ -889,13 +1269,15 @@ pub fn open_requests(
     try stmt.bind_int(1, LIST_MAX);
     var out: std.ArrayList(OpenRequest) = .empty;
     while (try stmt.step()) {
+        const cid = stmt.column_int(0);
         const tag = std.meta.stringToEnum(StateTag, stmt.column_text(1)) orelse
             return error.Mismatch;
+        if (tag != .dropped and try has_open_parts_db(db, cid)) continue;
         const request = stmt.column_int(2);
         const row = try backlog.get(planner_db, arena, project, request) orelse continue;
-        if (request_is_closed(row.state)) continue;
+        if (backlog.is_closed_state(row.state)) continue;
         try out.append(arena, .{
-            .commitment = stmt.column_int(0),
+            .commitment = cid,
             .commitment_state = tag,
             .request = request,
             .request_state = row.state,
@@ -989,4 +1371,216 @@ test "commitments store: check excludes merged parts of a dropped commitment" {
     try testing.expectEqual(@as(usize, 0), report.merged_unverified.len);
     try testing.expectEqual(@as(usize, 0), report.merged_unverified_parts.len);
     _ = id;
+}
+
+test "commitments store: close_answered_request closes open request and keeps tracked" {
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer pdb.close();
+    try ensure(pdb);
+
+    var planner = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner.close();
+    try backlog.ensure(planner);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Plain open said row closes on answer with answer_ref as done_ref.
+    const r_qa = (try backlog.add(planner, "p1", .{
+        .kind = .said,
+        .text = "How does query work?",
+        .actor = .user,
+    }, 10)).ok;
+    const res_qa = try close_answered_request(pdb, planner, arena, "p1", r_qa, "a_1", 20);
+    try testing.expectEqual(RequestClose{ .closed = .{ .request = r_qa, .state = .done } }, res_qa);
+    const got_qa = (try backlog.get(planner, arena, "p1", r_qa)).?;
+    try testing.expectEqual(backlog.State.done, got_qa.state);
+    try testing.expectEqualStrings("a_1", got_qa.done_ref);
+
+    // 2. Request row linked to an open commitment stays open on answer.
+    const r_work = (try backlog.add(planner, "p1", .{
+        .kind = .said,
+        .text = "Fix scroll overlap",
+        .actor = .user,
+    }, 30)).ok;
+    _ = (try add(pdb, .{
+        .text = "Fix scroll overlap",
+        .kind = .fix,
+        .source = .{ .user_message = r_work },
+        .run = "yw_fix",
+    }, 31)).ok;
+    try testing.expectEqual(
+        RequestClose.none,
+        try close_answered_request(pdb, planner, arena, "p1", r_work, "a_2", 40),
+    );
+    try testing.expectEqual(
+        backlog.State.open,
+        (try backlog.get(planner, arena, "p1", r_work)).?.state,
+    );
+
+    // 3. Request row assigned to a lane stays in_lane on answer.
+    const r_lane = (try backlog.add(planner, "p1", .{
+        .kind = .request,
+        .text = "Run in lane",
+        .state = .in_lane,
+        .run = "yw_l1",
+        .actor = .model,
+    }, 50)).ok;
+    try testing.expectEqual(
+        RequestClose.none,
+        try close_answered_request(pdb, planner, arena, "p1", r_lane, "a_3", 60),
+    );
+    try testing.expectEqual(
+        backlog.State.in_lane,
+        (try backlog.get(planner, arena, "p1", r_lane)).?.state,
+    );
+
+    // 4. Non-request backlog task and already-rejected row are untouched.
+    const t_task = (try backlog.add(planner, "p1", .{
+        .kind = .task,
+        .text = "Background task",
+        .actor = .model,
+    }, 70)).ok;
+    try testing.expectEqual(
+        RequestClose.none,
+        try close_answered_request(pdb, planner, arena, "p1", t_task, "a_4", 80),
+    );
+    try testing.expectEqual(
+        backlog.State.open,
+        (try backlog.get(planner, arena, "p1", t_task)).?.state,
+    );
+}
+
+test "commitments store: on_lane_merge closes owned requests and keeps parted commitments open" {
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer pdb.close();
+    try ensure(pdb);
+
+    var planner = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner.close();
+    try backlog.ensure(planner);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Direct request owned by yw_plain (no commitment).
+    const r_plain = (try backlog.add(planner, "p1", .{
+        .kind = .request,
+        .text = "Plain lane request",
+        .state = .in_lane,
+        .run = "yw_plain",
+        .actor = .model,
+    }, 10)).ok;
+    // Non-request task on the same lane must stay open.
+    const t_plain = (try backlog.add(planner, "p1", .{
+        .kind = .task,
+        .text = "Non-request task",
+        .state = .in_lane,
+        .run = "yw_plain",
+        .actor = .model,
+    }, 11)).ok;
+    // Request linked to a no-part commitment owned by yw_plain (request itself has no run).
+    const r_linked = (try backlog.add(planner, "p1", .{
+        .kind = .request,
+        .text = "Linked commitment request",
+        .actor = .model,
+    }, 12)).ok;
+    const c_linked = (try add(pdb, .{
+        .text = "Linked commitment",
+        .kind = .fix,
+        .source = .{ .user_message = r_linked },
+        .run = "yw_plain",
+    }, 13)).ok;
+
+    const rep1 = try on_lane_merge(pdb, planner, arena, "p1", "yw_plain", "sha_plain", 20);
+    try testing.expectEqual(@as(usize, 1), rep1.merged_commitments.len);
+    try testing.expectEqual(c_linked, rep1.merged_commitments[0]);
+    try testing.expectEqual(@as(usize, 2), rep1.closed_requests.len);
+    const got_plain = (try backlog.get(planner, arena, "p1", r_plain)).?;
+    try testing.expectEqual(backlog.State.done, got_plain.state);
+    try testing.expectEqualStrings("sha_plain", got_plain.done_ref);
+    const got_linked = (try backlog.get(planner, arena, "p1", r_linked)).?;
+    try testing.expectEqual(backlog.State.done, got_linked.state);
+    const got_task = (try backlog.get(planner, arena, "p1", t_plain)).?;
+    try testing.expectEqual(backlog.State.in_lane, got_task.state);
+    const got_c = (try get(pdb, arena, c_linked)).?;
+    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_c.state));
+
+    // Parted commitment (code + wiring) linked to r_parted (even with r_parted.run = yw_code).
+    const r_parted = (try backlog.add(planner, "p1", .{
+        .kind = .request,
+        .text = "Feature with code and wiring",
+        .state = .in_lane,
+        .run = "yw_code",
+        .actor = .model,
+    }, 30)).ok;
+    const c_parted = (try add(pdb, .{
+        .text = "Feature with parts",
+        .kind = .feature,
+        .source = .{ .user_message = r_parted },
+        .parts = &.{ .code, .wiring },
+    }, 31)).ok;
+    _ = try set_part_state(
+        pdb,
+        c_parted,
+        .code,
+        .{ .in_lane = .{ .run = "yw_code", .branch = "ymir/yw_code" } },
+        .model,
+        null,
+        32,
+    );
+    // Parent became in_lane(yw_code) via code part; wiring is still open.
+    try testing.expectEqual(
+        StateTag.in_lane,
+        std.meta.activeTag((try get(pdb, arena, c_parted)).?.state),
+    );
+
+    // Code lane merges while wiring is still open -> commitment and request MUST stay open.
+    const rep2 = try on_lane_merge(pdb, planner, arena, "p1", "yw_code", "sha_code", 40);
+    try testing.expectEqual(@as(usize, 1), rep2.merged_parts.len);
+    try testing.expectEqual(PartKind.code, rep2.merged_parts[0].kind);
+    try testing.expectEqual(@as(usize, 0), rep2.merged_commitments.len);
+    try testing.expectEqual(@as(usize, 1), rep2.kept_open_commitments.len);
+    try testing.expectEqual(c_parted, rep2.kept_open_commitments[0]);
+    try testing.expectEqual(@as(usize, 0), rep2.closed_requests.len);
+    try testing.expectEqual(@as(usize, 1), rep2.kept_open_requests.len);
+    try testing.expectEqual(r_parted, rep2.kept_open_requests[0]);
+
+    const after_code = (try get(pdb, arena, c_parted)).?;
+    try testing.expectEqual(StateTag.open, std.meta.activeTag(after_code.state));
+    try testing.expectEqual(StateTag.merged, std.meta.activeTag(after_code.parts[0].state));
+    try testing.expectEqual(StateTag.open, std.meta.activeTag(after_code.parts[1].state));
+    try testing.expectEqual(
+        backlog.State.in_lane,
+        (try backlog.get(planner, arena, "p1", r_parted)).?.state,
+    );
+
+    // Wiring lane runs and merges -> all parts merged -> commitment merges and request closes.
+    _ = try set_part_state(
+        pdb,
+        c_parted,
+        .wiring,
+        .{ .in_lane = .{ .run = "yw_wiring", .branch = "ymir/yw_wiring" } },
+        .model,
+        null,
+        50,
+    );
+    const rep3 = try on_lane_merge(pdb, planner, arena, "p1", "yw_wiring", "sha_wiring", 60);
+    try testing.expectEqual(@as(usize, 1), rep3.merged_parts.len);
+    try testing.expectEqual(PartKind.wiring, rep3.merged_parts[0].kind);
+    try testing.expectEqual(@as(usize, 1), rep3.merged_commitments.len);
+    try testing.expectEqual(c_parted, rep3.merged_commitments[0]);
+    try testing.expectEqual(@as(usize, 1), rep3.closed_requests.len);
+    try testing.expectEqual(r_parted, rep3.closed_requests[0]);
+
+    const after_wiring = (try get(pdb, arena, c_parted)).?;
+    try testing.expectEqual(StateTag.merged, std.meta.activeTag(after_wiring.state));
+    try testing.expectEqualStrings("sha_wiring", after_wiring.state.merged.commit);
+    const req_done = (try backlog.get(planner, arena, "p1", r_parted)).?;
+    try testing.expectEqual(backlog.State.done, req_done.state);
+    try testing.expectEqualStrings("sha_wiring", req_done.done_ref);
 }

@@ -81,6 +81,14 @@ pub fn is_request_kind(kind: Kind) bool {
     };
 }
 
+/// Whether `state` is a closed backlog state (`done`, `rejected` or `dropped`).
+pub fn is_closed_state(state: State) bool {
+    return switch (state) {
+        .done, .rejected, .dropped => true,
+        .open, .approved, .blocked, .queued, .in_lane => false,
+    };
+}
+
 fn table_exists(db: Db, name: []const u8) Error!bool {
     var stmt = try db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1",
@@ -740,6 +748,30 @@ pub fn get(db: Db, arena: Allocator, project: []const u8, id: i64) Error!?Item {
     try statement.bind_text(2, project);
     if (!try statement.step()) return null;
     return try item_of(arena, statement);
+}
+
+/// Open request rows (`request`, `said`, `constraint`) owned by `run_id`, oldest first.
+pub fn list_open_for_run(
+    db: Db,
+    arena: Allocator,
+    project: []const u8,
+    run_id: []const u8,
+) Error![]const Item {
+    if (project.len == 0 or run_id.len == 0) return &.{};
+    if (!try table_exists(db, "backlog")) return &.{};
+    try ensure(db);
+    var statement = try db.prepare(
+        "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 AND run = ?2 " ++
+            "AND kind IN ('request', 'said', 'constraint') " ++
+            "AND state NOT IN ('done', 'rejected', 'dropped') ORDER BY id ASC LIMIT ?3",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, project);
+    try statement.bind_text(2, run_id);
+    try statement.bind_int(3, LIST_MAX);
+    var items: std.ArrayList(Item) = .empty;
+    while (try statement.step()) try items.append(arena, try item_of(arena, statement));
+    return items.toOwnedSlice(arena);
 }
 
 /// The items of one state, or all; null: the `open` and `approved` ones. Newest first.
@@ -1690,4 +1722,70 @@ test "keeper S9 N3: dropped or already-triaged said row inserts no linked rows" 
     for (all) |item| {
         if (item.said_id != 0) try testing.expectEqual(id_race, item.said_id);
     }
+}
+
+test "backlog: is_closed_state and list_open_for_run filter request rows by lane and state" {
+    try testing.expect(!is_closed_state(.open));
+    try testing.expect(!is_closed_state(.approved));
+    try testing.expect(!is_closed_state(.blocked));
+    try testing.expect(!is_closed_state(.queued));
+    try testing.expect(!is_closed_state(.in_lane));
+    try testing.expect(is_closed_state(.done));
+    try testing.expect(is_closed_state(.rejected));
+    try testing.expect(is_closed_state(.dropped));
+
+    var t = try TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const r1 = (try add(t.db, "p1", .{
+        .kind = .request,
+        .text = "Own by lane1",
+        .state = .in_lane,
+        .run = "yw_lane1",
+        .actor = .model,
+    }, 1)).ok;
+    const r2 = (try add(t.db, "p1", .{
+        .kind = .said,
+        .text = "Said on lane1",
+        .state = .open,
+        .run = "yw_lane1",
+        .actor = .user,
+    }, 2)).ok;
+    _ = (try add(t.db, "p1", .{
+        .kind = .task,
+        .text = "Non-request task on lane1",
+        .state = .in_lane,
+        .run = "yw_lane1",
+        .actor = .model,
+    }, 3)).ok;
+    const r_done = (try add(t.db, "p1", .{
+        .kind = .request,
+        .text = "Already done on lane1",
+        .state = .in_lane,
+        .run = "yw_lane1",
+        .actor = .model,
+    }, 4)).ok;
+    _ = try set(t.db, "p1", r_done, .{ .done = "sha0" }, 5);
+    _ = (try add(t.db, "p1", .{
+        .kind = .request,
+        .text = "Other lane",
+        .state = .in_lane,
+        .run = "yw_lane2",
+        .actor = .model,
+    }, 6)).ok;
+    _ = (try add(t.db, "p2", .{
+        .kind = .request,
+        .text = "Other project",
+        .state = .in_lane,
+        .run = "yw_lane1",
+        .actor = .model,
+    }, 7)).ok;
+
+    const rows = try list_open_for_run(t.db, arena, "p1", "yw_lane1");
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(r1, rows[0].id);
+    try testing.expectEqual(r2, rows[1].id);
 }

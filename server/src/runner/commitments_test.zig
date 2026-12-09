@@ -8,7 +8,11 @@ const catalog_module = @import("../codemode/catalog.zig");
 const helpers = @import("../codemode/helpers.zig");
 const store = @import("../store/store.zig");
 const schema = @import("../store/schema.zig");
+const backlog = @import("../subagent/backlog.zig");
+const commitments = @import("../subagent/commitments.zig");
 const run_module = @import("../subagent/run.zig");
+const Runner = @import("runner.zig");
+const FakeAgent = @import("agent.zig").FakeAgent;
 
 const Empty = struct {
     fn list(_: *anyopaque) []const catalog_module.Tool {
@@ -803,44 +807,293 @@ test "commitment verb: check lists open request rows of merged, verified or drop
     try testing.expectEqualStrings("ok", out);
 }
 
-test "commitment verb: a part change moves an open commitment out of unowned open" {
+test "commitment verb: a part change moves an open commitment only when parts allow" {
     var f: Fixture = undefined;
     try f.open(.main, false);
     defer f.deinit();
 
     const out = try f.run(
-        \\local function add(text)
+        \\local function add(text, parts)
         \\  return commitment{
-        \\    add=text, kind='feature', source={decision='d.md'}, parts={'code', 'wiring'},
+        \\    add=text, kind='feature', source={decision='d.md'}, parts=parts,
         \\  }
         \\end
-        \\local c1 = add('Owned by part')
+        \\local c1 = add('Owned by part', {'code', 'wiring'})
         \\local p1 = commitment{id=c1.id, part='code', state='owned', run='yw_a'}
         \\assert(p1.state == 'owned' and p1.run == 'yw_a', p1.text)
         \\
-        \\local c2 = add('In lane by part')
+        \\local c2 = add('In lane by part', {'code', 'wiring'})
         \\local p2 = commitment{
         \\  id=c2.id, part='wiring', state='in_lane', run='yw_b', branch='ymir/b',
         \\}
         \\assert(p2.state == 'in_lane' and p2.run == 'yw_b' and p2.branch == 'ymir/b', p2.text)
         \\
-        \\local c3 = add('Merged by part')
+        \\-- Single-part commitment merges when its only part merges.
+        \\local c3 = add('Merged single part', {'code'})
         \\local p3 = commitment{id=c3.id, part='code', state='merged', commit='sha3', gate='g3'}
         \\assert(p3.state == 'merged' and p3.commit == 'sha3' and p3.gate == 'g3', p3.text)
         \\
-        \\local c4 = add('Verified by part')
-        \\local p4 = commitment{id=c4.id, part='code', state='verified', commit='sha4', test='t4'}
-        \\assert(p4.state == 'merged' and p4.commit == 'sha4', p4.text)
+        \\-- Two-part commitment stays open when only code merges and wiring is still open.
+        \\local c4 = add('Parted stays open', {'code', 'wiring'})
+        \\local p4a = commitment{id=c4.id, part='code', state='merged', commit='sha4a'}
+        \\assert(p4a.state == 'open', p4a.text)
+        \\local ok_m, msg_m = pcall(commitment, {id=c4.id, state='merged', commit='sha4a'})
+        \\assert(not ok_m, 'merged must be refused while wiring is open')
+        \\local exp_m = 'commitment: #4 cannot be merged while parts are open: wiring (open)'
+        \\assert(msg_m == exp_m, tostring(msg_m))
+        \\
+        \\-- Once wiring also closes, the open parent promotes to merged.
+        \\local p4b = commitment{
+        \\  id=c4.id, part='wiring', state='verified', commit='sha4b', test='t',
+        \\}
+        \\assert(p4b.state == 'merged' and p4b.commit == 'sha4b', p4b.text)
         \\
         \\-- A part back to open does not change an owned commitment.
         \\local p5 = commitment{id=c1.id, part='code', state='open'}
         \\assert(p5.state == 'owned' and p5.run == 'yw_a', p5.text)
         \\
         \\local chk = commitment{check=true}
-        \\-- Only the merged commitments 3 and 4 are listed.
         \\assert(chk.ok == false and #chk.unowned_open == 0, chk.text)
         \\assert(#chk.merged_unverified == 2, chk.text)
         \\return 'ok'
     );
     try testing.expectEqualStrings("ok", out);
+}
+
+test "commitments S2: runner closes answered user request row and keeps failed or tracked ones" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var clock_state: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var fake: FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_ans",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock_state.clock(),
+        .lock_wait_ms = 0,
+        .state_root = root,
+    });
+    defer runner.close();
+
+    // 1. User prompt answered cleanly -> said row closes as done with assistant message id.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_ans\",\"input\":{\"text\":\"Explain query syntax\"}}}",
+    );
+    var steps: usize = 0;
+    while (runner.busy() and steps < 200) : (steps += 1) try runner.step();
+    try testing.expect(!runner.busy());
+
+    const planner_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "planner.db" }),
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer pdb.close();
+
+    const r1 = (try backlog.get(pdb, arena, runner.backlog_project(), 1)).?;
+    try testing.expectEqual(backlog.State.done, r1.state);
+    try testing.expect(r1.done_ref.len > 0);
+    try testing.expect(std.mem.startsWith(u8, r1.done_ref, "a"));
+
+    // 2. Interrupted turn must keep its said row open.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_ans\",\"input\":{\"text\":\"Interrupted request\"}}}",
+    );
+    try testing.expect(runner.busy());
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\",\"params\":" ++
+            "{\"session\":\"s_ans\"}}",
+    );
+    try testing.expect(!runner.busy());
+    const r2 = (try backlog.get(pdb, arena, runner.backlog_project(), 2)).?;
+    try testing.expectEqual(backlog.State.open, r2.state);
+
+    // 3. Said row linked to an open commitment stays open even after the turn completes.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_ans\",\"input\":{\"text\":\"Build feature tracked in commitment\"}}}",
+    );
+    const added = try commitments.add(runner.project_db, .{
+        .text = "Build feature",
+        .kind = .feature,
+        .source = .{ .user_message = 3 },
+        .run = "yw_feat",
+    }, 100);
+    try testing.expect(added == .ok);
+    steps = 0;
+    while (runner.busy() and steps < 200) : (steps += 1) try runner.step();
+    try testing.expect(!runner.busy());
+    const r3 = (try backlog.get(pdb, arena, runner.backlog_project(), 3)).?;
+    try testing.expectEqual(backlog.State.open, r3.state);
+}
+
+test "commitments S2: lane merge, open-part guard, requests view and queries work together" {
+    var f: Fixture = undefined;
+    try f.open(.main, true);
+    defer f.deinit();
+    f.coord.backlog_project = "p1";
+    f.coord.coordinator.backlog_project = "p1";
+    const arena = f.arena_state.allocator();
+
+    // Seed requests, backlog task, and commitments (plain lane, parted lane, answered request).
+    const setup = try f.run(
+        \\local r_ans = request{text='Answer directly'}
+        \\local r_lane = request{text='Direct lane work'}
+        \\request{id=r_lane.id, state='in_lane', run='yw_direct'}
+        \\local r_part = request{text='Code and bench work'}
+        \\request{id=r_part.id, state='in_lane', run='yw_code'}
+        \\local r_rej = request{text='Rejected by user'}
+        \\request{id=r_rej.id, state='rejected', decision='user rejected in msg_user1'}
+        \\backlog{add='Internal task', kind='task'}
+        \\
+        \\local c_part = commitment{
+        \\  add='Code and bench commitment', kind='feature',
+        \\  source={user_message=r_part.id}, parts={'code', 'bench'},
+        \\}
+        \\commitment{
+        \\  id=c_part.id, part='code', state='in_lane',
+        \\  run='yw_code', branch='ymir/yw_code',
+        \\}
+        \\assert(r_ans.id == 1 and r_lane.id == 2 and r_part.id == 3 and r_rej.id == 4)
+        \\assert(c_part.id == 1)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", setup);
+
+    // 1. Answer closes r_ans.
+    const ans_res = try commitments.close_answered_request(
+        f.coord.db,
+        f.coord.planner_db,
+        arena,
+        "p1",
+        1,
+        "a_10",
+        200,
+    );
+    try testing.expectEqual(
+        commitments.RequestClose{ .closed = .{ .request = 1, .state = .done } },
+        ans_res,
+    );
+
+    // 2. Direct lane merge closes r_lane.
+    const m_direct = try commitments.on_lane_merge(
+        f.coord.db,
+        f.coord.planner_db,
+        arena,
+        "p1",
+        "yw_direct",
+        "sha_direct",
+        210,
+    );
+    try testing.expectEqual(@as(usize, 1), m_direct.closed_requests.len);
+    try testing.expectEqual(@as(i64, 2), m_direct.closed_requests[0]);
+
+    // 3. Code lane merges while bench part is still open -> c_part and r_part MUST stay open.
+    const m_code = try commitments.on_lane_merge(
+        f.coord.db,
+        f.coord.planner_db,
+        arena,
+        "p1",
+        "yw_code",
+        "sha_code",
+        220,
+    );
+    try testing.expectEqual(@as(usize, 1), m_code.merged_parts.len);
+    try testing.expectEqual(@as(usize, 0), m_code.merged_commitments.len);
+    try testing.expectEqual(@as(usize, 1), m_code.kept_open_commitments.len);
+    try testing.expectEqual(@as(usize, 0), m_code.closed_requests.len);
+    try testing.expectEqual(@as(usize, 1), m_code.kept_open_requests.len);
+
+    // Fold/requests view still shows r_part and omits closed r_ans, r_lane, r_rej.
+    const block_mid = try backlog.block_lines(f.coord.planner_db, arena, "p1");
+    try testing.expect(std.mem.find(u8, block_mid, "Code and bench work") != null);
+    try testing.expect(std.mem.find(u8, block_mid, "Answer directly") == null);
+    try testing.expect(std.mem.find(u8, block_mid, "Direct lane work") == null);
+
+    // Verify queries: requests, backlog, commitments, commitment_parts all work cleanly together.
+    const mid = try f.run(
+        \\-- Default requests ordering puts open/in_lane rows ahead of done/rejected.
+        \\local reqs_def = query{from='requests', select={'id', 'state'}}
+        \\assert(reqs_def.count == 4, tostring(reqs_def.count))
+        \\assert(reqs_def.rows[1].id == 3 and reqs_def.rows[1].state == 'in_lane')
+        \\
+        \\local reqs = query{
+        \\  from='requests', select={'id', 'kind', 'state', 'done_ref'}, order='id',
+        \\}
+        \\assert(reqs.count == 4, tostring(reqs.count))
+        \\assert(reqs.rows[1].id == 1 and reqs.rows[1].state == 'done')
+        \\assert(reqs.rows[1].done_ref == 'a_10')
+        \\assert(reqs.rows[2].id == 2 and reqs.rows[2].state == 'done')
+        \\assert(reqs.rows[2].done_ref == 'sha_direct')
+        \\assert(reqs.rows[3].id == 3 and reqs.rows[3].state == 'in_lane')
+        \\assert(reqs.rows[4].id == 4 and reqs.rows[4].state == 'rejected')
+        \\
+        \\local bl = query{from='backlog', select={'id', 'kind', 'state'}, order='id'}
+        \\assert(bl.count == 5, tostring(bl.count))
+        \\assert(bl.rows[5].kind == 'task' and bl.rows[5].state == 'open')
+        \\
+        \\local cm = query{from='commitments', select={'id', 'state_tag'}}
+        \\assert(cm.count == 1 and cm.rows[1].state_tag == 'open')
+        \\
+        \\local cp = query{
+        \\  from='commitment_parts', select={'commitment', 'kind', 'state_tag'}, order='kind',
+        \\}
+        \\assert(cp.count == 2)
+        \\assert(cp.rows[1].kind == 'bench' and cp.rows[1].state_tag == 'open')
+        \\assert(cp.rows[2].kind == 'code' and cp.rows[2].state_tag == 'merged')
+        \\
+        \\-- Bench part starts in its own lane.
+        \\commitment{
+        \\  id=1, part='bench', state='in_lane', run='yw_bench', branch='ymir/yw_bench',
+        \\}
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", mid);
+
+    // 4. Bench lane merges -> all parts merged -> commitment merges and r_part closes as done.
+    const m_bench = try commitments.on_lane_merge(
+        f.coord.db,
+        f.coord.planner_db,
+        arena,
+        "p1",
+        "yw_bench",
+        "sha_bench",
+        230,
+    );
+    try testing.expectEqual(@as(usize, 1), m_bench.merged_parts.len);
+    try testing.expectEqual(@as(usize, 1), m_bench.merged_commitments.len);
+    try testing.expectEqual(@as(usize, 1), m_bench.closed_requests.len);
+    try testing.expectEqual(@as(i64, 3), m_bench.closed_requests[0]);
+
+    // Fold/requests view now omits all closed requests; only the open backlog task remains.
+    const block_end = try backlog.block_lines(f.coord.planner_db, arena, "p1");
+    try testing.expect(std.mem.find(u8, block_end, "Code and bench work") == null);
+    try testing.expect(std.mem.find(u8, block_end, "1 more: query{from=\"backlog\"}") != null);
+
+    // Verify final query states across requests, commitments, and backlog.
+    const fin = try f.run(
+        \\local r3 = query{from='requests', where={id=3}, select={'state', 'done_ref'}}.rows[1]
+        \\assert(r3.state == 'done' and r3.done_ref == 'sha_bench')
+        \\local c1 = query{from='commitments', where={id=1}, select={'state_tag', 'commit'}}.rows[1]
+        \\assert(c1.state_tag == 'merged' and c1.commit == 'sha_bench')
+        \\local bl_open = query{from='backlog', where={state='open'}, select={'kind'}}
+        \\assert(bl_open.count == 1 and bl_open.rows[1].kind == 'task')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", fin);
 }
