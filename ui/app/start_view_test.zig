@@ -425,3 +425,11 @@ test "start view: untitled recent session shows New session and active model hid
     try testing.expect(!screen.has("Select model"));
     try testing.expect(!screen.has("No model provider is set up yet"));
 }
+
+test "App.create allocates and destroys cleanly without leaks" {
+    const app = try App.create(gpa);
+    defer app.destroy();
+    app.set_project_root("/tmp/ymir");
+    try testing.expectEqualStrings("/tmp/ymir", app.project_root());
+    try testing.expectEqual(app_file.Pane.sidebar, app.focus);
+}

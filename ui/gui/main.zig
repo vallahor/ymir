@@ -100,23 +100,25 @@ pub fn main(os_init: std.process.Init) !u8 {
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
-            var screen: ymui.gallery.Gallery = .{
+            const screen = try gpa.create(ymui.gallery.Gallery);
+            defer gpa.destroy(screen);
+            screen.* = .{
                 .inspection_clock = init.io,
                 .kit = .{ .page = options.page },
             };
-            return show(gpa, init.io, err_out, out, &screen, options, &memory);
+            return show(gpa, init.io, err_out, out, screen, options, &memory);
         },
         .fixture => {
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
             defer arena_state.deinit();
-            var app: App = .init(gpa);
-            defer app.deinit();
+            const app = try App.create(gpa);
+            defer app.destroy();
             // The window starts with the keys in the prompt; its skills have their own menu.
             app.focus = .composer;
             app.palette.skill_rows = false;
-            load_fixture(&app, init.io, arena_state.allocator(), options.fixture) catch |err|
+            load_fixture(app, init.io, arena_state.allocator(), options.fixture) catch |err|
                 return fail(err_out, "ymir: {s}: {t}\n", .{ options.fixture, err });
-            return show(gpa, init.io, err_out, out, &app, options, &memory);
+            return show(gpa, init.io, err_out, out, app, options, &memory);
         },
         .conformance => return conformance(init.gpa, init.io, out, options),
         .diff => return diff_files(init.gpa, init.io, err_out, out, options),
@@ -370,22 +372,23 @@ fn show(
 ) !u8 {
     const title = if (options.mode == .gallery) "ymir gallery" else "ymir";
     const path = options.capture orelse {
-        var renderer: Renderer = undefined;
+        const renderer = try gpa.create(Renderer);
+        defer gpa.destroy(renderer);
         try renderer.init(gpa, io, window_options(title, options));
         defer renderer.deinit();
         if (@TypeOf(screen) == *ymui.gallery.Gallery) {
-            try prepare_gallery_image(&renderer, &screen.kit);
+            try prepare_gallery_image(renderer, &screen.kit);
         }
         const ctx = try ymui.Context.create(gpa, options.display.context_options());
         defer ctx.destroy(gpa);
         var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
         const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
-        try gui.window.run(&renderer, ctx, screen, options.frames_max, report_or_null);
+        try gui.window.run(renderer, ctx, screen, options.frames_max, report_or_null);
         try report.finish();
         return 0;
     };
-    var driver: Driver = try offscreen(gpa, io, title, options);
-    defer close_offscreen(&driver);
+    const driver = try offscreen(gpa, io, title, options);
+    defer close_offscreen(gpa, driver);
     if (@TypeOf(screen) == *ymui.gallery.Gallery) {
         try prepare_gallery_image(&driver.inner, &screen.kit);
     }
@@ -393,7 +396,7 @@ fn show(
     defer ctx.destroy(gpa);
     var frames: u32 = 0;
     if (options.frames_max) |limit| {
-        for (0..limit) |_| _ = try ymui.renderer.run_frame(ctx, &driver, screen);
+        for (0..limit) |_| _ = try ymui.renderer.run_frame(ctx, driver, screen);
         frames = limit;
     } else {
         frames = driver.settle(ctx, screen) catch |err| switch (err) {
@@ -438,8 +441,10 @@ fn prepare_gallery_image(renderer: *Renderer, kit: *ymui.GalleryKit) !void {
 }
 
 /// The real renderer offscreen, with scripted events and the frame clock.
-fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: Arguments) !Driver {
-    var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa } };
+fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: Arguments) !*Driver {
+    const driver = try gpa.create(Driver);
+    errdefer gpa.destroy(driver);
+    driver.* = .{ .inner = undefined, .script = .{ .gpa = gpa } };
     try driver.inner.init(gpa, io, .{
         .title = title,
         .width = options.width,
@@ -452,9 +457,10 @@ fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: A
     return driver;
 }
 
-fn close_offscreen(driver: *Driver) void {
+fn close_offscreen(gpa: std.mem.Allocator, driver: *Driver) void {
     driver.script.deinit();
     driver.inner.deinit();
+    gpa.destroy(driver);
 }
 
 fn write_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8, image: Image) !void {
@@ -554,13 +560,13 @@ fn load_draft_image(app: *App, arena: std.mem.Allocator, encoded: []const u8) !v
 
 /// The gallery script on the real renderer: its trace must equal the cell trace.
 fn conformance(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Arguments) !u8 {
-    var driver: Driver = try offscreen(gpa, io, "ymir conformance", options);
-    defer close_offscreen(&driver);
+    const driver = try offscreen(gpa, io, "ymir conformance", options);
+    defer close_offscreen(gpa, driver);
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var trace: std.Io.Writer.Allocating = .init(gpa);
     defer trace.deinit();
-    try ymui.conformance.run_gallery(ctx, &driver, &driver.script, &trace.writer);
+    try ymui.conformance.run_gallery(ctx, driver, &driver.script, &trace.writer);
     const expected = ymui.conformance.gallery_trace;
     const size = .{ options.width, options.height, options.scale };
     if (ymui.conformance.first_difference(expected, trace.written())) |line| {
@@ -676,12 +682,12 @@ fn app_screen(
     defer persistence.close(io);
     const root = persistence.root orelse {
         // No state root means there is no default host socket either. Keep the window usable.
-        var offline: App = .init(gpa);
-        defer offline.deinit();
+        const offline = try App.create(gpa);
+        defer offline.destroy();
         try offline.window_themes.start(gpa, io, init.environ_map.get("HOME"));
         offline.focus = .composer;
         offline.composer.set_notice(.failure, "No state folder. Offline; state not saved.", .{});
-        return show(gpa, io, err_out, out, &offline, options, memory);
+        return show(gpa, io, err_out, out, offline, options, memory);
     };
     var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_folder = discover.real_folder(io, folder, &folder_buffer) catch |err| {
@@ -689,12 +695,14 @@ fn app_screen(
         const text = discover.folder_error_text(&text_buffer, folder, err);
         return fail(err_out, "ymir: {s}\n", .{text});
     };
-    var connection = try HostConnection.init(gpa, io, root, project_folder, options.startup);
+    const connection = try gpa.create(HostConnection);
+    defer gpa.destroy(connection);
+    connection.* = try HostConnection.init(gpa, io, root, project_folder, options.startup);
     defer connection.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var app: App = .init(gpa);
-    defer app.deinit();
+    const app = try App.create(gpa);
+    defer app.destroy();
     app.composer.image_io = io;
     app.pulls.project = true;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
@@ -711,9 +719,9 @@ fn app_screen(
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe_len = std.process.executablePath(io, &exe_buffer) catch 0;
     app.settings_window.set_executable(exe_buffer[0..exe_len], init.environ_map.get("HOME") orelse "");
-    try persistence.restore(&app, project_folder);
-    try persistence.restore_subagents(io, &app);
-    set_rebuild_source(&app, io, init.environ_map);
+    try persistence.restore(app, project_folder);
+    try persistence.restore_subagents(io, app);
+    set_rebuild_source(app, io, init.environ_map);
     app.alert_state.env_override = ymir_app.dialogs.AlertState.parse_env(
         init.environ_map.get("YMIR_NOTIFY"),
     );
@@ -726,7 +734,8 @@ fn app_screen(
         .state_dir = persistence.root orelse "",
         .home_dir = init.environ_map.get("HOME") orelse "",
     };
-    var renderer: Renderer = undefined;
+    const renderer = try gpa.create(Renderer);
+    defer gpa.destroy(renderer);
     try renderer.init(gpa, io, window_options("ymir", options));
     defer renderer.deinit();
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
@@ -734,7 +743,7 @@ fn app_screen(
     ctx.clipboard = gui.input.clipboard;
     var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
-    while (try app_loop(&renderer, ctx, &app, &connection, &arena_state, .{
+    while (try app_loop(renderer, ctx, app, connection, &arena_state, .{
         .frames_max = options.frames_max,
         .report = report_or_null,
         .project_folder = project_folder,
@@ -744,11 +753,11 @@ fn app_screen(
     }) == .reload) {
         // Rebuild & reload: the state is saved, then the new binary takes this process
         // (src/gui/app_rebuild.odin:151, dev_exec). It returns only when that failed.
-        persistence.save_on_exit(io, gpa, &app, app.project_root());
-        const why = reload_in_place(io, &app, project_folder);
+        persistence.save_on_exit(io, gpa, app, app.project_root());
+        const why = reload_in_place(io, app, project_folder);
         app.rebuild.reload_failed(&app.composer, why, renderer.now_ms());
     }
-    persistence.save_on_exit(io, gpa, &app, app.project_root());
+    persistence.save_on_exit(io, gpa, app, app.project_root());
     try report.finish();
     return 0;
 }
