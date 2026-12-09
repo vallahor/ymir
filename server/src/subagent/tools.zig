@@ -127,7 +127,6 @@ const START_FIELDS = [_][]const u8{
     "scout",
     "scout_skip",
     "lessons",
-    "agent",
 };
 
 const MSG_SCHEMA =
@@ -1067,8 +1066,8 @@ const StartArgs = struct {
     scout_skip: ?[]const u8 = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
-    /// Legacy alias for role ("worker" or "supervisor" -> orchestrator).
-    agent: []const u8 = "",
+    /// Removed field: kept only so `start_with_options` refuses it with a clear message.
+    agent: ?std.json.Value = null,
     goal: []const u8 = "",
     accept: ?std.json.Value = null,
     checks: ?std.json.Value = null,
@@ -1197,6 +1196,9 @@ pub fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
 
 pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
 pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
+pub const AGENT_REMOVED_ERROR =
+    "agent is removed; use subagent.code{}, subagent.review{}, subagent.specialist{}, " ++
+    "agent.orchestrator{}, or agent.oracle{}";
 
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
@@ -1398,6 +1400,10 @@ fn start_with_options(
     };
     const explicit_kind = start_kind(args.kind) catch return .{
         .text = KIND_ERROR,
+        .failed = true,
+    };
+    if (args.agent != null) return .{
+        .text = AGENT_REMOVED_ERROR,
         .failed = true,
     };
 

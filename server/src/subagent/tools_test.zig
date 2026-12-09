@@ -3873,23 +3873,128 @@ test "orch-role b1: of= refuses non-reviewer agent or metadata role" {
     try testing.expectEqual(run_module.Role.reviewer, rig.scheduler.actor.get(1).role);
 }
 
-test "orch-role b4: start refuses specialist and extra role aliases" {
+test "orch-role b4: subagent.* and start_child_json refuse removed agent and role aliases" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
+    const arena = rig.arena.allocator();
 
-    const r1 = try rig.go("return start{task='x', role='specialist', scout_skip='no files'}");
-    try testing.expect(r1.failed);
-    const r2 = try rig.go("return start{task='x', agent='specialist', scout_skip='no files'}");
-    try testing.expect(r2.failed);
-    const r3 = try rig.go("return start{task='x', agent='reviewer', scout_skip='no files'}");
-    try testing.expect(r3.failed);
-    const r4 = try rig.go("return start{task='x', agent='orchestrator', scout_skip='no files'}");
-    try testing.expect(r4.failed);
-    const r5 = try rig.go(
-        "return start{task='x', metadata={role='specialist'}, scout_skip='no files'}",
+    const child = try rig.go(
+        "return subagent.code{task='child', accept={'ok'}, scout_skip='no files'}",
     );
-    try testing.expect(r5.failed);
+    try testing.expect(!child.failed);
+    const child_id = rig.scheduler.actor.get(0).id;
+
+    // subagent.code{} refuses role=, removed agent= values, agent='orchestrator' with of=,
+    // and metadata.role='specialist'.
+    const c_role = try rig.go(
+        "return subagent.code{task='x', accept={'ok'}, role='specialist', scout_skip='no files'}",
+    );
+    try testing.expect(c_role.failed);
+    try testing.expect(std.mem.find(u8, c_role.text, "unknown field role") != null);
+
+    const disallowed_agents = [_][]const u8{
+        "specialist",
+        "reviewer",
+        "orchestrator",
+        "oracle",
+        "subagent",
+    };
+    for (disallowed_agents) |bad_agent| {
+        const res = try rig.go(try std.fmt.allocPrint(
+            arena,
+            "return subagent.code{{task='x', accept={{'ok'}}, agent='{s}', scout_skip='no files'}}",
+            .{bad_agent},
+        ));
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "unknown field agent") != null);
+    }
+
+    const c_orch_of = try rig.go(try std.fmt.allocPrint(
+        arena,
+        "return subagent.code{{task='x', accept={{'ok'}}, agent='orchestrator', of='{s}', " ++
+            "scout_skip='no files'}}",
+        .{child_id},
+    ));
+    try testing.expect(c_orch_of.failed);
+    try testing.expect(std.mem.find(u8, c_orch_of.text, "unknown field") != null);
+
+    const c_meta = try rig.go(
+        "return subagent.code{task='x', accept={'ok'}, metadata={role='specialist'}, " ++
+            "scout_skip='no files'}",
+    );
+    try testing.expect(c_meta.failed);
+    try testing.expect(std.mem.find(u8, c_meta.text, "metadata") != null);
+
+    // Other subagent.* verb helpers also refuse agent=.
+    const rev_orch = try rig.go(try std.fmt.allocPrint(
+        arena,
+        "return subagent.review{{task='x', of='{s}', agent='orchestrator', scout_skip='no files'}}",
+        .{child_id},
+    ));
+    try testing.expect(rev_orch.failed);
+    try testing.expect(std.mem.find(u8, rev_orch.text, "unknown field agent") != null);
+
+    const verb_calls = [_][]const u8{
+        "return subagent.fix{task='x', accept={'ok'}, agent='specialist', scout_skip='no files'}",
+        "return subagent.investigate{task='x', agent='specialist', scout_skip='no files'}",
+        "return subagent.design{task='x', agent='specialist', scout_skip='no files'}",
+        "return subagent.docs{task='x', accept={'ok'}, agent='specialist', scout_skip='no files'}",
+        "return subagent.specialist{name='sec', task='x', agent='specialist', " ++
+            "scout_skip='no files'}",
+    };
+    for (verb_calls) |code| {
+        const res = try rig.go(code);
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "unknown field agent") != null);
+    }
+    const eval_bad = try rig.go(try std.fmt.allocPrint(
+        arena,
+        "return subagent.eval{{task='x', of='{s}', agent='specialist', scout_skip='no files'}}",
+        .{child_id},
+    ));
+    try testing.expect(eval_bad.failed);
+    try testing.expect(std.mem.find(u8, eval_bad.text, "unknown field agent") != null);
+
+    // Direct start backend refuses any agent= field, agent= with of=,
+    // and metadata.role='specialist'.
+    for (disallowed_agents) |bad_agent| {
+        const res = try rig.coordinator.start_child_json(
+            arena,
+            try std.fmt.allocPrint(
+                arena,
+                "{{\"task\":\"x\",\"agent\":\"{s}\",\"scout_skip\":\"no files\"}}",
+                .{bad_agent},
+            ),
+            "",
+        );
+        try testing.expect(res.failed);
+        try testing.expectEqualStrings(Coordinator.AGENT_REMOVED_ERROR, res.text);
+    }
+
+    const direct_orch_of = try rig.coordinator.start_child_json(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"task\":\"x\",\"agent\":\"orchestrator\",\"of\":\"{s}\"," ++
+                "\"scout_skip\":\"no files\"}}",
+            .{child_id},
+        ),
+        "",
+    );
+    try testing.expect(direct_orch_of.failed);
+    try testing.expectEqualStrings(Coordinator.AGENT_REMOVED_ERROR, direct_orch_of.text);
+
+    const direct_meta = try rig.coordinator.start_child_json(
+        arena,
+        "{\"task\":\"x\",\"metadata\":{\"role\":\"specialist\"},\"scout_skip\":\"no files\"}",
+        "",
+    );
+    try testing.expect(direct_meta.failed);
+    try testing.expect(std.mem.find(u8, direct_meta.text, "metadata") != null);
+
+    // Only the initial child run was started; every refused call had no effect.
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }
 
 test "orch-role b5: specialty=review reads back role and real prompt role" {
