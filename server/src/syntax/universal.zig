@@ -1,0 +1,1883 @@
+//! Level 1 Universal Entities for unified `query{}` (zero tree-sitter grammars in model context).
+//! Normalizes code, document, and config structures across all built-in grammars into clean,
+//! consistent typed rows.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ts = @import("ts.zig");
+const grammars = @import("grammars.zig");
+const Finder = @import("../scout/finder.zig");
+const line_finder = @import("../scout/line_finder.zig");
+
+/// Closed set of repository/AST entities supported by unified `query{}`.
+pub const RepoEntity = enum {
+    // Code & filesystem entities
+    files,
+    symbols,
+    calls,
+    strings,
+    comments,
+    imports,
+    refs,
+    // Structured / doc / config entities
+    headings,
+    code_blocks,
+    links,
+    pairs,
+    // Level 2 on-demand AST entity
+    ast,
+
+    pub const ALL_NAMES: []const []const u8 = blk: {
+        const raw = @typeInfo(RepoEntity).@"enum".field_names;
+        var names: [raw.len][]const u8 = undefined;
+        for (raw, 0..) |n, i| names[i] = n;
+        const final = names;
+        break :blk &final;
+    };
+};
+
+pub fn is_repo_entity(name: []const u8) bool {
+    return std.meta.stringToEnum(RepoEntity, name) != null;
+}
+
+pub const CommentKind = enum { doc, block, line };
+pub const RefKind = enum { definition, call, use };
+pub const PairKind = enum { string, number, boolean, null, object, array };
+
+pub const SymbolRow = struct {
+    path: []const u8,
+    line: u32,
+    end_line: u32,
+    name: []const u8,
+    kind: []const u8,
+    enclosing: []const u8,
+    signature: []const u8,
+    text: []const u8,
+};
+
+pub const CallRow = struct {
+    path: []const u8,
+    line: u32,
+    callee: []const u8,
+    enclosing: []const u8,
+    text: []const u8,
+};
+
+pub const StringRow = struct {
+    path: []const u8,
+    line: u32,
+    value: []const u8,
+    enclosing: []const u8,
+    text: []const u8,
+};
+
+pub const CommentRow = struct {
+    path: []const u8,
+    line: u32,
+    text: []const u8,
+    enclosing: []const u8,
+    kind: CommentKind,
+};
+
+pub const ImportRow = struct {
+    path: []const u8,
+    line: u32,
+    target: []const u8,
+    alias: []const u8,
+    text: []const u8,
+};
+
+pub const RefRow = struct {
+    path: []const u8,
+    line: u32,
+    name: []const u8,
+    enclosing: []const u8,
+    kind: RefKind,
+    text: []const u8,
+};
+
+pub const HeadingRow = struct {
+    path: []const u8,
+    line: u32,
+    level: u32,
+    text: []const u8,
+    parent: []const u8,
+};
+
+pub const CodeBlockRow = struct {
+    path: []const u8,
+    line: u32,
+    end_line: u32,
+    lang: []const u8,
+    text: []const u8,
+    heading: []const u8,
+};
+
+pub const LinkRow = struct {
+    path: []const u8,
+    line: u32,
+    text: []const u8,
+    target: []const u8,
+    heading: []const u8,
+};
+
+pub const PairRow = struct {
+    path: []const u8,
+    line: u32,
+    key: []const u8,
+    key_path: []const u8,
+    value: []const u8,
+    kind: PairKind,
+};
+
+pub const LangInfo = struct {
+    id: []const u8,
+    builtin: ?grammars.Builtin = null,
+    is_zon: bool = false,
+};
+
+const NODES_MAX: u32 = 200_000;
+const ROWS_PER_FILE_MAX: u32 = 4096;
+
+/// Returns a grammar install hint if `path` matches a downloadable (non-builtin) grammar.
+pub fn missing_grammar_hint(path: []const u8) ?[]const u8 {
+    const known = grammars.known_of_path(path) orelse return null;
+    return switch (known) {
+        .builtin => null,
+        .download => |d| grammars.missing_install_hint(d),
+    };
+}
+
+/// Resolves canonical language id and built-in grammar for a file path.
+pub fn language_for_path(path: []const u8) LangInfo {
+    const ext = grammars.extension_of(path);
+    if (std.ascii.eqlIgnoreCase(ext, "zon")) {
+        return .{ .id = "zon", .builtin = .zig, .is_zon = true };
+    }
+    if (grammars.known_of_path(path)) |known| {
+        return switch (known) {
+            .builtin => |b| .{ .id = @tagName(b), .builtin = b },
+            .download => |d| .{ .id = @tagName(d), .builtin = null },
+        };
+    }
+    return .{ .id = "", .builtin = null };
+}
+
+/// Resolves a user-supplied `lang` filter (e.g. "zig", "zon", "ts", "js", "md", "yml")
+/// to a built-in grammar if available.
+pub fn builtin_for_lang_name(name: []const u8) ?grammars.Builtin {
+    if (std.ascii.eqlIgnoreCase(name, "zon")) return .zig;
+    if (std.ascii.eqlIgnoreCase(name, "js")) return .javascript;
+    if (std.ascii.eqlIgnoreCase(name, "ts")) return .typescript;
+    if (std.ascii.eqlIgnoreCase(name, "py")) return .python;
+    if (std.ascii.eqlIgnoreCase(name, "rs")) return .rust;
+    if (std.ascii.eqlIgnoreCase(name, "md")) return .markdown;
+    if (std.ascii.eqlIgnoreCase(name, "yml")) return .yaml;
+    if (std.ascii.eqlIgnoreCase(name, "sh")) return .bash;
+    if (grammars.known_of_id(name)) |known| {
+        return switch (known) {
+            .builtin => |b| b,
+            .download => null,
+        };
+    }
+    return null;
+}
+
+/// Parses `source` with `builtin` grammar. Caller must `ts.ts_tree_delete(tree)`.
+pub fn parse_tree(builtin: grammars.Builtin, source: []const u8) ?*ts.Tree {
+    if (source.len > std.math.maxInt(u32)) return null;
+    const parser = ts.ts_parser_new() orelse return null;
+    defer ts.ts_parser_delete(parser);
+    const lang = grammars.builtin_grammar(builtin).language;
+    if (!ts.ts_parser_set_language(parser, lang)) return null;
+    return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
+}
+
+/// Converts `Finder.Def` list into normalized `SymbolRow` slices.
+pub fn extract_symbols(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    defs: []const Finder.Def,
+) Allocator.Error![]const SymbolRow {
+    var rows: std.ArrayList(SymbolRow) = .empty;
+    for (defs) |def| {
+        const sig = if (def.signature.len > 0) def.signature else line_text_at(source, def.first);
+        try rows.append(arena, .{
+            .path = path,
+            .line = def.first,
+            .end_line = def.last,
+            .name = def.name,
+            .kind = @tagName(def.kind),
+            .enclosing = def.parent,
+            .signature = sig,
+            .text = sig,
+        });
+    }
+    return rows.items;
+}
+
+/// Extracts normalized function/method call rows across all built-in code grammars.
+pub fn extract_calls(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+) Allocator.Error![]const CallRow {
+    var rows: std.ArrayList(CallRow) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const k = ts.kind(node);
+        if (is_call_node(k)) {
+            if (callee_of(node, k, source)) |callee| {
+                const start_line = ts.ts_node_start_point(node).row + 1;
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = start_line,
+                    .callee = callee,
+                    .enclosing = enclosing_name(defs, start_line),
+                    .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
+                });
+            }
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return rows.items;
+}
+
+/// Extracts normalized string literal rows (`value` unquoted, `text` raw).
+pub fn extract_strings(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+) Allocator.Error![]const StringRow {
+    var rows: std.ArrayList(StringRow) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const k = ts.kind(node);
+        var descend = true;
+        if (is_string_node(k)) {
+            descend = false;
+            const raw = ts.text(node, source);
+            if (raw.len > 0) {
+                const start_line = ts.ts_node_start_point(node).row + 1;
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = start_line,
+                    .value = try unquote_string(arena, raw),
+                    .enclosing = enclosing_name(defs, start_line),
+                    .text = raw,
+                });
+            }
+        }
+        if (descend and ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return rows.items;
+}
+
+/// Extracts normalized comment rows (`kind`: doc, block, line).
+pub fn extract_comments(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+) Allocator.Error![]const CommentRow {
+    var rows: std.ArrayList(CommentRow) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const k = ts.kind(node);
+        var descend = true;
+        if (std.mem.find(u8, k, "comment") != null) {
+            descend = false;
+            const raw = std.mem.trim(u8, ts.text(node, source), " \t\r\n");
+            if (raw.len > 0) {
+                const start_line = ts.ts_node_start_point(node).row + 1;
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = start_line,
+                    .text = raw,
+                    .enclosing = enclosing_name(defs, start_line),
+                    .kind = classify_comment(k, raw),
+                });
+            }
+        }
+        if (descend and ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return rows.items;
+}
+
+/// Extracts normalized import / include / use / require rows across built-in grammars.
+pub fn extract_imports(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    builtin: grammars.Builtin,
+) Allocator.Error![]const ImportRow {
+    var rows: std.ArrayList(ImportRow) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const k = ts.kind(node);
+        if (try extract_import_node(arena, path, source, node, k, builtin)) |row| {
+            try rows.append(arena, row);
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return rows.items;
+}
+
+/// Extracts normalized identifier reference rows across built-in code grammars.
+pub fn extract_refs(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: *const ts.Tree,
+    defs: []const Finder.Def,
+) Allocator.Error![]const RefRow {
+    var rows: std.ArrayList(RefRow) = .empty;
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and rows.items.len < ROWS_PER_FILE_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const k = ts.kind(node);
+        var descend = true;
+        if (std.mem.find(u8, k, "comment") != null or is_string_node(k)) {
+            descend = false;
+        } else if (ts.ts_node_child_count(node) == 0 and ts.ts_node_is_named(node)) {
+            descend = false;
+            if (is_identifier_kind(k)) {
+                const name = ts.text(node, source);
+                if (name.len > 0) {
+                    const start_line = ts.ts_node_start_point(node).row + 1;
+                    const kind: RefKind = classify_ref(node, defs, start_line, name);
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = start_line,
+                        .name = name,
+                        .enclosing = enclosing_name(defs, start_line),
+                        .kind = kind,
+                        .text = line_text_at_byte(source, ts.ts_node_start_byte(node)),
+                    });
+                }
+            }
+        }
+        if (descend and ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return rows.items;
+}
+
+/// Extracts Markdown headings, fenced code blocks, and links in one pass.
+pub const MarkdownData = struct {
+    headings: []const HeadingRow = &.{},
+    code_blocks: []const CodeBlockRow = &.{},
+    links: []const LinkRow = &.{},
+};
+
+pub fn extract_markdown(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error!MarkdownData {
+    var headings: std.ArrayList(HeadingRow) = .empty;
+    var code_blocks: std.ArrayList(CodeBlockRow) = .empty;
+    var links: std.ArrayList(LinkRow) = .empty;
+
+    // Heading stack by level (1..6) to compute `parent` and enclosing `heading`.
+    var stack: [7][]const u8 = @splat("");
+    var current_heading: []const u8 = "";
+
+    var in_fence = false;
+    var fence_char: u8 = 0;
+    var fence_len: usize = 0;
+    var fence_start_line: u32 = 0;
+    var fence_lang: []const u8 = "";
+    var fence_heading: []const u8 = "";
+    var fence_body_start: usize = 0;
+
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const raw_line = source[pos..nl];
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (in_fence) {
+            if (is_closing_fence(trimmed, fence_char, fence_len)) {
+                const body_end = if (pos > 0 and pos >= fence_body_start)
+                    std.mem.trimEnd(u8, source[fence_body_start..pos], "\r\n")
+                else
+                    "";
+                try code_blocks.append(arena, .{
+                    .path = path,
+                    .line = fence_start_line,
+                    .end_line = line_num,
+                    .lang = fence_lang,
+                    .text = body_end,
+                    .heading = fence_heading,
+                });
+                in_fence = false;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        // Opening fenced code block (``` or ~~~)
+        if (parse_opening_fence(trimmed)) |fence| {
+            in_fence = true;
+            fence_char = fence.char;
+            fence_len = fence.len;
+            fence_start_line = line_num;
+            fence_lang = fence.lang;
+            fence_heading = current_heading;
+            fence_body_start = if (nl < source.len) nl + 1 else source.len;
+            pos = next_pos;
+            continue;
+        }
+
+        // ATX heading (# .. ######)
+        if (parse_atx_heading(trimmed)) |h| {
+            var parent: []const u8 = "";
+            var lvl = h.level - 1;
+            while (lvl >= 1) : (lvl -= 1) {
+                if (stack[lvl].len > 0) {
+                    parent = stack[lvl];
+                    break;
+                }
+            }
+            stack[h.level] = h.text;
+            for (h.level + 1..7) |clear_lvl| stack[clear_lvl] = "";
+            current_heading = h.text;
+            try headings.append(arena, .{
+                .path = path,
+                .line = line_num,
+                .level = h.level,
+                .text = h.text,
+                .parent = parent,
+            });
+            try extract_inline_links(arena, &links, path, line_num, h.text, current_heading);
+            pos = next_pos;
+            continue;
+        }
+
+        // Inline links [text](target) and autolinks <https://...>
+        try extract_inline_links(arena, &links, path, line_num, line, current_heading);
+        pos = next_pos;
+    }
+
+    // Unclosed fence at EOF
+    if (in_fence) {
+        const body = if (fence_body_start <= source.len)
+            std.mem.trimEnd(u8, source[fence_body_start..], "\r\n")
+        else
+            "";
+        try code_blocks.append(arena, .{
+            .path = path,
+            .line = fence_start_line,
+            .end_line = line_num,
+            .lang = fence_lang,
+            .text = body,
+            .heading = fence_heading,
+        });
+    }
+
+    return .{
+        .headings = headings.items,
+        .code_blocks = code_blocks.items,
+        .links = links.items,
+    };
+}
+
+/// Extracts normalized key-value `PairRow` entries across YAML, JSON, TOML, and Zig ZON.
+pub fn extract_pairs(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    tree: ?*const ts.Tree,
+    lang: LangInfo,
+) Allocator.Error![]const PairRow {
+    var rows: std.ArrayList(PairRow) = .empty;
+    if (lang.is_zon) {
+        var parser: ZonParser = .{ .source = source, .path = path };
+        try parser.parse_root(arena, &rows);
+        return rows.items;
+    }
+    const builtin = lang.builtin orelse return &.{};
+    const t = tree orelse return &.{};
+    switch (builtin) {
+        .json => try extract_json_pairs(arena, &rows, path, source, ts.ts_tree_root_node(t), ""),
+        .yaml => try extract_yaml_pairs(arena, &rows, path, source, ts.ts_tree_root_node(t), ""),
+        .toml => try extract_toml_pairs(arena, &rows, path, source, ts.ts_tree_root_node(t)),
+        else => {},
+    }
+    return rows.items;
+}
+
+// ---------------------------------------------------------------------------
+// Pair extractors: JSON, YAML, TOML, Zig ZON
+// ---------------------------------------------------------------------------
+
+fn join_key_path(arena: Allocator, prefix: []const u8, key: []const u8) Allocator.Error![]const u8 {
+    if (prefix.len == 0) return key;
+    return std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, key });
+}
+
+fn extract_json_pairs(
+    arena: Allocator,
+    rows: *std.ArrayList(PairRow),
+    path: []const u8,
+    source: []const u8,
+    node: ts.Node,
+    prefix: []const u8,
+) Allocator.Error!void {
+    if (rows.items.len >= ROWS_PER_FILE_MAX) return;
+    const k = ts.kind(node);
+    if (std.mem.eql(u8, k, "pair")) {
+        const key_node = ts.ts_node_child_by_field_name(node, "key", 3);
+        const val_node = ts.ts_node_child_by_field_name(node, "value", 5);
+        if (!ts.ts_node_is_null(key_node) and !ts.ts_node_is_null(val_node)) {
+            const key = try unquote_string(arena, ts.text(key_node, source));
+            const key_path = try join_key_path(arena, prefix, key);
+            const val_kind = classify_json_value(ts.kind(val_node));
+            const val_text = if (val_kind == .string)
+                try unquote_string(arena, ts.text(val_node, source))
+            else
+                std.mem.trim(u8, ts.text(val_node, source), " \t\r\n");
+            try rows.append(arena, .{
+                .path = path,
+                .line = ts.ts_node_start_point(node).row + 1,
+                .key = key,
+                .key_path = key_path,
+                .value = val_text,
+                .kind = val_kind,
+            });
+            if (val_kind == .object or val_kind == .array) {
+                try extract_json_pairs(arena, rows, path, source, val_node, key_path);
+            }
+            return;
+        }
+    }
+    const count = ts.ts_node_named_child_count(node);
+    for (0..count) |i| {
+        const child = ts.ts_node_named_child(node, @intCast(i));
+        try extract_json_pairs(arena, rows, path, source, child, prefix);
+    }
+}
+
+fn classify_json_value(kind: []const u8) PairKind {
+    if (std.mem.eql(u8, kind, "string")) return .string;
+    if (std.mem.eql(u8, kind, "number")) return .number;
+    if (std.mem.eql(u8, kind, "true") or std.mem.eql(u8, kind, "false")) return .boolean;
+    if (std.mem.eql(u8, kind, "null")) return .null;
+    if (std.mem.eql(u8, kind, "object")) return .object;
+    if (std.mem.eql(u8, kind, "array")) return .array;
+    return .string;
+}
+
+fn extract_yaml_pairs(
+    arena: Allocator,
+    rows: *std.ArrayList(PairRow),
+    path: []const u8,
+    source: []const u8,
+    node: ts.Node,
+    prefix: []const u8,
+) Allocator.Error!void {
+    if (rows.items.len >= ROWS_PER_FILE_MAX) return;
+    const k = ts.kind(node);
+    if (std.mem.eql(u8, k, "block_mapping_pair") or std.mem.eql(u8, k, "flow_pair")) {
+        const key_node = ts.ts_node_child_by_field_name(node, "key", 3);
+        const val_node = ts.ts_node_child_by_field_name(node, "value", 5);
+        if (!ts.ts_node_is_null(key_node)) {
+            const raw_key = std.mem.trim(u8, ts.text(key_node, source), " \t\r\n");
+            const key = try unquote_string(arena, raw_key);
+            const key_path = try join_key_path(arena, prefix, key);
+            if (!ts.ts_node_is_null(val_node)) {
+                const unwrapped = unwrap_yaml_value(val_node);
+                const val_kind = classify_yaml_value(ts.kind(unwrapped), ts.text(unwrapped, source));
+                const raw_val = std.mem.trim(u8, ts.text(unwrapped, source), " \t\r\n");
+                const val_text = if (val_kind == .string)
+                    try unquote_string(arena, raw_val)
+                else
+                    raw_val;
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = ts.ts_node_start_point(node).row + 1,
+                    .key = key,
+                    .key_path = key_path,
+                    .value = val_text,
+                    .kind = val_kind,
+                });
+                if (val_kind == .object or val_kind == .array) {
+                    try extract_yaml_pairs(arena, rows, path, source, val_node, key_path);
+                }
+            } else {
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = ts.ts_node_start_point(node).row + 1,
+                    .key = key,
+                    .key_path = key_path,
+                    .value = "",
+                    .kind = .null,
+                });
+            }
+            return;
+        }
+    }
+    const count = ts.ts_node_named_child_count(node);
+    for (0..count) |i| {
+        const child = ts.ts_node_named_child(node, @intCast(i));
+        try extract_yaml_pairs(arena, rows, path, source, child, prefix);
+    }
+}
+
+fn unwrap_yaml_value(node: ts.Node) ts.Node {
+    var cur = node;
+    var depth: u32 = 0;
+    while (depth < 6) : (depth += 1) {
+        const k = ts.kind(cur);
+        if (std.mem.eql(u8, k, "block_node") or std.mem.eql(u8, k, "flow_node")) {
+            if (ts.ts_node_named_child_count(cur) > 0) {
+                cur = ts.ts_node_named_child(cur, 0);
+                continue;
+            }
+        }
+        break;
+    }
+    return cur;
+}
+
+fn classify_yaml_value(kind: []const u8, text: []const u8) PairKind {
+    if (std.mem.eql(u8, kind, "block_mapping") or std.mem.eql(u8, kind, "flow_mapping")) return .object;
+    if (std.mem.eql(u8, kind, "block_sequence") or std.mem.eql(u8, kind, "flow_sequence")) return .array;
+    if (std.mem.eql(u8, kind, "double_quote_scalar") or std.mem.eql(u8, kind, "single_quote_scalar") or
+        std.mem.eql(u8, kind, "block_scalar")) return .string;
+    if (std.mem.eql(u8, kind, "plain_scalar")) {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        return classify_scalar_text(trimmed);
+    }
+    return classify_scalar_text(std.mem.trim(u8, text, " \t\r\n"));
+}
+
+fn extract_toml_pairs(
+    arena: Allocator,
+    rows: *std.ArrayList(PairRow),
+    path: []const u8,
+    source: []const u8,
+    root: ts.Node,
+) Allocator.Error!void {
+    const count = ts.ts_node_named_child_count(root);
+    for (0..count) |i| {
+        if (rows.items.len >= ROWS_PER_FILE_MAX) return;
+        const child = ts.ts_node_named_child(root, @intCast(i));
+        const k = ts.kind(child);
+        if (std.mem.eql(u8, k, "table") or std.mem.eql(u8, k, "table_array_element")) {
+            var table_prefix: []const u8 = "";
+            const sub_count = ts.ts_node_named_child_count(child);
+            for (0..sub_count) |j| {
+                const sub = ts.ts_node_named_child(child, @intCast(j));
+                const sk = ts.kind(sub);
+                if (std.mem.eql(u8, sk, "bare_key") or std.mem.eql(u8, sk, "quoted_key") or
+                    std.mem.eql(u8, sk, "dotted_key"))
+                {
+                    table_prefix = std.mem.trim(u8, ts.text(sub, source), " \t\r\n");
+                } else if (std.mem.eql(u8, sk, "pair")) {
+                    try emit_toml_pair(arena, rows, path, source, sub, table_prefix);
+                }
+            }
+        } else if (std.mem.eql(u8, k, "pair")) {
+            try emit_toml_pair(arena, rows, path, source, child, "");
+        }
+    }
+}
+
+fn emit_toml_pair(
+    arena: Allocator,
+    rows: *std.ArrayList(PairRow),
+    path: []const u8,
+    source: []const u8,
+    node: ts.Node,
+    prefix: []const u8,
+) Allocator.Error!void {
+    if (rows.items.len >= ROWS_PER_FILE_MAX) return;
+    if (ts.ts_node_named_child_count(node) < 2) return;
+    const key_node = ts.ts_node_named_child(node, 0);
+    const val_node = ts.ts_node_named_child(node, 1);
+    const raw_key = std.mem.trim(u8, ts.text(key_node, source), " \t\r\n");
+    const key = try unquote_string(arena, raw_key);
+    const key_path = try join_key_path(arena, prefix, key);
+    const vk = ts.kind(val_node);
+    const val_kind = classify_toml_value(vk);
+    const raw_val = std.mem.trim(u8, ts.text(val_node, source), " \t\r\n");
+    const val_text = if (val_kind == .string) try unquote_string(arena, raw_val) else raw_val;
+    try rows.append(arena, .{
+        .path = path,
+        .line = ts.ts_node_start_point(node).row + 1,
+        .key = key,
+        .key_path = key_path,
+        .value = val_text,
+        .kind = val_kind,
+    });
+    if (std.mem.eql(u8, vk, "inline_table")) {
+        const sub_count = ts.ts_node_named_child_count(val_node);
+        for (0..sub_count) |i| {
+            const sub = ts.ts_node_named_child(val_node, @intCast(i));
+            if (std.mem.eql(u8, ts.kind(sub), "pair")) {
+                try emit_toml_pair(arena, rows, path, source, sub, key_path);
+            }
+        }
+    }
+}
+
+fn classify_toml_value(kind: []const u8) PairKind {
+    if (std.mem.eql(u8, kind, "string")) return .string;
+    if (std.mem.eql(u8, kind, "integer") or std.mem.eql(u8, kind, "float")) return .number;
+    if (std.mem.eql(u8, kind, "boolean")) return .boolean;
+    if (std.mem.eql(u8, kind, "inline_table")) return .object;
+    if (std.mem.eql(u8, kind, "array")) return .array;
+    return .string;
+}
+
+const ZonParser = struct {
+    source: []const u8,
+    path: []const u8,
+    pos: usize = 0,
+    line: u32 = 1,
+
+    fn skip_ws(self: *ZonParser) void {
+        while (self.pos < self.source.len) {
+            const c = self.source[self.pos];
+            if (c == '\n') {
+                self.line += 1;
+                self.pos += 1;
+            } else if (c == ' ' or c == '\t' or c == '\r') {
+                self.pos += 1;
+            } else if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '/') {
+                while (self.pos < self.source.len and self.source[self.pos] != '\n') self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_root(self: *ZonParser, arena: Allocator, rows: *std.ArrayList(PairRow)) Allocator.Error!void {
+        self.skip_ws();
+        if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '{') {
+            self.pos += 2;
+            try self.parse_struct_body(arena, rows, "", 0);
+        }
+    }
+
+    fn parse_struct_body(
+        self: *ZonParser,
+        arena: Allocator,
+        rows: *std.ArrayList(PairRow),
+        prefix: []const u8,
+        depth: u32,
+    ) Allocator.Error!void {
+        if (depth > 32) return;
+        while (self.pos < self.source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+            self.skip_ws();
+            if (self.pos >= self.source.len) return;
+            if (self.source[self.pos] == '}') {
+                self.pos += 1;
+                return;
+            }
+            if (self.source[self.pos] == ',') {
+                self.pos += 1;
+                continue;
+            }
+            if (self.source[self.pos] == '.') {
+                const key_line = self.line;
+                self.pos += 1;
+                self.skip_ws();
+                const key = try self.parse_key(arena);
+                self.skip_ws();
+                if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                    self.pos += 1;
+                    self.skip_ws();
+                    const key_path = try join_key_path(arena, prefix, key);
+                    const val = try self.parse_value(arena, rows, key_path, depth + 1);
+                    try rows.append(arena, .{
+                        .path = self.path,
+                        .line = key_line,
+                        .key = key,
+                        .key_path = key_path,
+                        .value = val.text,
+                        .kind = val.kind,
+                    });
+                    continue;
+                }
+            }
+            // Positional element (tuple/array item) — skip value
+            _ = try self.parse_value(arena, rows, prefix, depth + 1);
+        }
+    }
+
+    fn parse_key(self: *ZonParser, arena: Allocator) Allocator.Error![]const u8 {
+        if (self.pos + 1 < self.source.len and self.source[self.pos] == '@' and self.source[self.pos + 1] == '"') {
+            self.pos += 1;
+            const raw = self.scan_quoted();
+            return unquote_string(arena, raw);
+        }
+        const start = self.pos;
+        while (self.pos < self.source.len) {
+            const c = self.source[self.pos];
+            if (std.ascii.isAlphanumeric(c) or c == '_') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        return self.source[start..self.pos];
+    }
+
+    const ParsedVal = struct { text: []const u8, kind: PairKind };
+
+    fn parse_value(
+        self: *ZonParser,
+        arena: Allocator,
+        rows: *std.ArrayList(PairRow),
+        key_path: []const u8,
+        depth: u32,
+    ) Allocator.Error!ParsedVal {
+        self.skip_ws();
+        if (self.pos >= self.source.len) return .{ .text = "", .kind = .null };
+        // Nested struct/array `.{ ... }`
+        if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '{') {
+            const start = self.pos;
+            self.pos += 2;
+            const before = rows.items.len;
+            try self.parse_struct_body(arena, rows, key_path, depth);
+            const raw = self.source[start..self.pos];
+            const kind: PairKind = if (rows.items.len > before) .object else .array;
+            return .{ .text = raw, .kind = kind };
+        }
+        // Quoted string
+        if (self.source[self.pos] == '"') {
+            const raw = self.scan_quoted();
+            return .{ .text = try unquote_string(arena, raw), .kind = .string };
+        }
+        // Scalar token (number, bool, null, enum literal `.foo`)
+        const start = self.pos;
+        while (self.pos < self.source.len) {
+            const c = self.source[self.pos];
+            if (c == ',' or c == '}' or c == '\n' or c == '\r') break;
+            if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '/') break;
+            self.pos += 1;
+        }
+        const raw = std.mem.trim(u8, self.source[start..self.pos], " \t");
+        return .{ .text = raw, .kind = classify_scalar_text(raw) };
+    }
+
+    fn scan_quoted(self: *ZonParser) []const u8 {
+        const start = self.pos;
+        if (self.pos >= self.source.len or self.source[self.pos] != '"') return "";
+        self.pos += 1;
+        while (self.pos < self.source.len) {
+            const c = self.source[self.pos];
+            if (c == '\\' and self.pos + 1 < self.source.len) {
+                self.pos += 2;
+                continue;
+            }
+            if (c == '\n') self.line += 1;
+            self.pos += 1;
+            if (c == '"') break;
+        }
+        return self.source[start..self.pos];
+    }
+};
+
+fn classify_scalar_text(text: []const u8) PairKind {
+    if (text.len == 0 or std.mem.eql(u8, text, "null") or std.mem.eql(u8, text, "~")) return .null;
+    if (std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false")) return .boolean;
+    if (is_number_text(text)) return .number;
+    return .string;
+}
+
+fn is_number_text(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var i: usize = 0;
+    if (s[0] == '-' or s[0] == '+') i = 1;
+    if (i >= s.len) return false;
+    var has_digit = false;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (std.ascii.isDigit(c)) {
+            has_digit = true;
+        } else if (c == '.' or c == '_' or c == 'e' or c == 'E' or c == '+' or c == '-' or c == 'x' or c == 'X') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return has_digit;
+}
+
+// ---------------------------------------------------------------------------
+// Markdown helpers
+// ---------------------------------------------------------------------------
+
+const FenceOpen = struct { char: u8, len: usize, lang: []const u8 };
+
+fn parse_opening_fence(trimmed: []const u8) ?FenceOpen {
+    if (trimmed.len < 3) return null;
+    const ch = trimmed[0];
+    if (ch != '`' and ch != '~') return null;
+    var n: usize = 0;
+    while (n < trimmed.len and trimmed[n] == ch) n += 1;
+    if (n < 3) return null;
+    const rest = std.mem.trim(u8, trimmed[n..], " \t");
+    // Backtick fence info string cannot contain backticks.
+    if (ch == '`' and std.mem.findScalar(u8, rest, '`') != null) return null;
+    // Language is the first whitespace-delimited token of the info string.
+    const lang_end = std.mem.findAny(u8, rest, " \t") orelse rest.len;
+    return .{ .char = ch, .len = n, .lang = rest[0..lang_end] };
+}
+
+fn is_closing_fence(trimmed: []const u8, char: u8, min_len: usize) bool {
+    if (trimmed.len < min_len or trimmed[0] != char) return false;
+    var n: usize = 0;
+    while (n < trimmed.len and trimmed[n] == char) n += 1;
+    if (n < min_len) return false;
+    return std.mem.trim(u8, trimmed[n..], " \t").len == 0;
+}
+
+const AtxHeading = struct { level: u32, text: []const u8 };
+
+fn parse_atx_heading(trimmed: []const u8) ?AtxHeading {
+    if (trimmed.len == 0 or trimmed[0] != '#') return null;
+    var lvl: u32 = 0;
+    while (lvl < trimmed.len and lvl < 7 and trimmed[lvl] == '#') lvl += 1;
+    if (lvl == 0 or lvl > 6) return null;
+    if (lvl < trimmed.len and trimmed[lvl] != ' ' and trimmed[lvl] != '\t') return null;
+    var text = std.mem.trim(u8, trimmed[lvl..], " \t");
+    text = std.mem.trimEnd(u8, text, "#");
+    text = std.mem.trimEnd(u8, text, " \t");
+    return .{ .level = lvl, .text = text };
+}
+
+fn extract_inline_links(
+    arena: Allocator,
+    links: *std.ArrayList(LinkRow),
+    path: []const u8,
+    line_num: u32,
+    line: []const u8,
+    heading: []const u8,
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == '[') {
+            // Skip image syntax `![alt](url)`? Keep or include; standard markdown links start at `[`
+            if (std.mem.findScalarPos(u8, line, i + 1, ']')) |close_b| {
+                if (close_b + 1 < line.len and line[close_b + 1] == '(') {
+                    if (std.mem.findScalarPos(u8, line, close_b + 2, ')')) |close_p| {
+                        const label = line[i + 1 .. close_b];
+                        const raw_target = std.mem.trim(u8, line[close_b + 2 .. close_p], " \t");
+                        // Strip optional title after space: `[text](url "title")`
+                        const target_end = std.mem.findAny(u8, raw_target, " \t") orelse raw_target.len;
+                        const target = raw_target[0..target_end];
+                        if (target.len > 0) {
+                            try links.append(arena, .{
+                                .path = path,
+                                .line = line_num,
+                                .text = label,
+                                .target = target,
+                                .heading = heading,
+                            });
+                        }
+                        i = close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if (line[i] == '<') {
+            if (std.mem.findScalarPos(u8, line, i + 1, '>')) |close_a| {
+                const inside = line[i + 1 .. close_a];
+                if (std.mem.startsWith(u8, inside, "http://") or
+                    std.mem.startsWith(u8, inside, "https://"))
+                {
+                    try links.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .text = inside,
+                        .target = inside,
+                        .heading = heading,
+                    });
+                    i = close_a + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code AST classification helpers
+// ---------------------------------------------------------------------------
+
+fn is_call_node(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "call_expression") or
+        std.mem.eql(u8, kind, "call") or
+        std.mem.eql(u8, kind, "function_call") or
+        std.mem.eql(u8, kind, "method_invocation") or
+        std.mem.eql(u8, kind, "invocation_expression") or
+        std.mem.eql(u8, kind, "function_call_expression") or
+        std.mem.eql(u8, kind, "member_call_expression") or
+        std.mem.eql(u8, kind, "scoped_call_expression") or
+        std.mem.eql(u8, kind, "macro_invocation") or
+        std.mem.eql(u8, kind, "new_expression");
+}
+
+fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
+    const fields = [_][]const u8{ "function", "method", "name", "macro", "constructor" };
+    for (fields) |f| {
+        const child = ts.ts_node_child_by_field_name(node, f.ptr, @intCast(f.len));
+        if (!ts.ts_node_is_null(child)) {
+            const text = std.mem.trim(u8, ts.text(child, source), " \t\r\n");
+            if (text.len > 0) return text;
+        }
+    }
+    if (ts.ts_node_named_child_count(node) > 0) {
+        const first = ts.ts_node_named_child(node, 0);
+        const text = std.mem.trim(u8, ts.text(first, source), " \t\r\n");
+        if (text.len > 0 and !std.mem.eql(u8, kind, "new_expression")) return text;
+    }
+    return null;
+}
+
+fn is_string_node(kind: []const u8) bool {
+    if (std.mem.eql(u8, kind, "string_content") or
+        std.mem.eql(u8, kind, "string_fragment") or
+        std.mem.eql(u8, kind, "string_start") or
+        std.mem.eql(u8, kind, "string_end") or
+        std.mem.eql(u8, kind, "escape_sequence"))
+    {
+        return false;
+    }
+    return std.mem.eql(u8, kind, "string") or
+        std.mem.eql(u8, kind, "string_literal") or
+        std.mem.eql(u8, kind, "multiline_string_literal") or
+        std.mem.eql(u8, kind, "interpreted_string_literal") or
+        std.mem.eql(u8, kind, "raw_string_literal") or
+        std.mem.eql(u8, kind, "template_string") or
+        std.mem.eql(u8, kind, "raw_string") or
+        std.mem.eql(u8, kind, "quoted_string");
+}
+
+pub fn unquote_string(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len == 0) return "";
+    // Zig multiline string (`\\...`)
+    if (std.mem.startsWith(u8, raw, "\\\\")) {
+        var out: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        var first = true;
+        while (it.next()) |line| {
+            if (!first) try out.append(arena, '\n');
+            first = false;
+            const trimmed = std.mem.trimStart(u8, line, " \t");
+            const body = if (std.mem.startsWith(u8, trimmed, "\\\\")) trimmed[2..] else trimmed;
+            try out.appendSlice(arena, std.mem.trimEnd(u8, body, "\r"));
+        }
+        return out.items;
+    }
+    // Python triple-quoted strings
+    if (raw.len >= 6 and ((std.mem.startsWith(u8, raw, "\"\"\"") and std.mem.endsWith(u8, raw, "\"\"\"")) or
+        (std.mem.startsWith(u8, raw, "'''") and std.mem.endsWith(u8, raw, "'''"))))
+    {
+        return raw[3 .. raw.len - 3];
+    }
+    // Rust raw strings: r"...", r#"..."#
+    if (raw.len >= 3 and raw[0] == 'r' and (raw[1] == '"' or raw[1] == '#')) {
+        var hashes: usize = 0;
+        while (1 + hashes < raw.len and raw[1 + hashes] == '#') hashes += 1;
+        const start = 1 + hashes;
+        if (start < raw.len and raw[start] == '"' and raw.len >= start + 2 + hashes) {
+            return raw[start + 1 .. raw.len - 1 - hashes];
+        }
+    }
+    // Standard single/double/backtick quotes
+    if (raw.len >= 2) {
+        const first = raw[0];
+        const last = raw[raw.len - 1];
+        if ((first == '"' and last == '"') or
+            (first == '\'' and last == '\'') or
+            (first == '`' and last == '`'))
+        {
+            return raw[1 .. raw.len - 1];
+        }
+    }
+    return raw;
+}
+
+fn classify_comment(kind: []const u8, text: []const u8) CommentKind {
+    if (std.mem.find(u8, kind, "doc") != null) return .doc;
+    if (std.mem.startsWith(u8, text, "///") or
+        std.mem.startsWith(u8, text, "//!") or
+        std.mem.startsWith(u8, text, "/**") or
+        std.mem.startsWith(u8, text, "/*!") or
+        std.mem.startsWith(u8, text, "---"))
+    {
+        return .doc;
+    }
+    if (std.mem.find(u8, kind, "block") != null or
+        std.mem.startsWith(u8, text, "/*") or
+        std.mem.startsWith(u8, text, "--[[") or
+        std.mem.startsWith(u8, text, "<!--"))
+    {
+        return .block;
+    }
+    return .line;
+}
+
+fn extract_import_node(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    node: ts.Node,
+    kind: []const u8,
+    builtin: grammars.Builtin,
+) Allocator.Error!?ImportRow {
+    const start_line = ts.ts_node_start_point(node).row + 1;
+    const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
+    switch (builtin) {
+        .zig => {
+            if (std.mem.eql(u8, kind, "builtin_function")) {
+                const raw = ts.text(node, source);
+                if (!std.mem.startsWith(u8, raw, "@import")) return null;
+                const target = try first_string_child(arena, node, source) orelse return null;
+                const alias = zig_import_alias(node, source);
+                return .{
+                    .path = path,
+                    .line = start_line,
+                    .target = target,
+                    .alias = alias,
+                    .text = line_txt,
+                };
+            }
+            return null;
+        },
+        .go => {
+            if (!std.mem.eql(u8, kind, "import_spec")) return null;
+            const path_node = ts.ts_node_child_by_field_name(node, "path", 4);
+            if (ts.ts_node_is_null(path_node)) return null;
+            const name_node = ts.ts_node_child_by_field_name(node, "name", 4);
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = try unquote_string(arena, ts.text(path_node, source)),
+                .alias = if (!ts.ts_node_is_null(name_node)) ts.text(name_node, source) else "",
+                .text = line_txt,
+            };
+        },
+        .rust => {
+            if (!std.mem.eql(u8, kind, "use_declaration")) return null;
+            const arg = ts.ts_node_child_by_field_name(node, "argument", 8);
+            const raw = if (!ts.ts_node_is_null(arg)) ts.text(arg, source) else ts.text(node, source);
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = std.mem.trim(u8, raw, " \t\r\n;"),
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .python => {
+            if (std.mem.eql(u8, kind, "import_statement")) {
+                const name_n = ts.ts_node_child_by_field_name(node, "name", 4);
+                const raw = if (!ts.ts_node_is_null(name_n)) ts.text(name_n, source) else ts.text(node, source);
+                return .{
+                    .path = path,
+                    .line = start_line,
+                    .target = std.mem.trim(u8, raw, " \t\r\n"),
+                    .alias = "",
+                    .text = line_txt,
+                };
+            }
+            if (std.mem.eql(u8, kind, "import_from_statement")) {
+                const mod = ts.ts_node_child_by_field_name(node, "module_name", 11);
+                const raw = if (!ts.ts_node_is_null(mod)) ts.text(mod, source) else ts.text(node, source);
+                return .{
+                    .path = path,
+                    .line = start_line,
+                    .target = std.mem.trim(u8, raw, " \t\r\n"),
+                    .alias = "",
+                    .text = line_txt,
+                };
+            }
+            return null;
+        },
+        .javascript, .typescript, .tsx => {
+            if (!std.mem.eql(u8, kind, "import_statement")) return null;
+            const src_n = ts.ts_node_child_by_field_name(node, "source", 6);
+            if (ts.ts_node_is_null(src_n)) return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = try unquote_string(arena, ts.text(src_n, source)),
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .c, .cpp => {
+            if (!std.mem.eql(u8, kind, "preproc_include")) return null;
+            const path_n = ts.ts_node_child_by_field_name(node, "path", 4);
+            if (ts.ts_node_is_null(path_n)) return null;
+            const raw = std.mem.trim(u8, ts.text(path_n, source), " \t\"<>");
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = raw,
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .lua => {
+            if (!std.mem.eql(u8, kind, "function_call")) return null;
+            const callee = callee_of(node, kind, source) orelse return null;
+            if (!std.mem.eql(u8, callee, "require")) return null;
+            const target = try first_string_child(arena, node, source) orelse return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = target,
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .java => {
+            if (!std.mem.eql(u8, kind, "import_declaration")) return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .csharp => {
+            if (!std.mem.eql(u8, kind, "using_directive")) return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .php => {
+            if (!std.mem.eql(u8, kind, "namespace_use_declaration")) return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        .ruby => {
+            if (!std.mem.eql(u8, kind, "call")) return null;
+            const callee = callee_of(node, kind, source) orelse return null;
+            if (!std.mem.eql(u8, callee, "require") and !std.mem.eql(u8, callee, "require_relative")) {
+                return null;
+            }
+            const target = try first_string_child(arena, node, source) orelse return null;
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = target,
+                .alias = "",
+                .text = line_txt,
+            };
+        },
+        else => return null,
+    }
+}
+
+fn first_string_child(arena: Allocator, node: ts.Node, source: []const u8) Allocator.Error!?[]const u8 {
+    var cursor = ts.ts_tree_cursor_new(node);
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < 64) : (visited += 1) {
+        const cur = ts.ts_tree_cursor_current_node(&cursor);
+        if (is_string_node(ts.kind(cur))) {
+            return try unquote_string(arena, ts.text(cur, source));
+        }
+        if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+            if (ts.ts_node_eq(ts.ts_tree_cursor_current_node(&cursor), node)) break :walk;
+        }
+    }
+    return null;
+}
+
+fn zig_import_alias(node: ts.Node, source: []const u8) []const u8 {
+    var cur = ts.ts_node_parent(node);
+    var depth: u32 = 0;
+    while (!ts.ts_node_is_null(cur) and depth < 4) : (depth += 1) {
+        if (std.mem.eql(u8, ts.kind(cur), "variable_declaration")) {
+            const count = ts.ts_node_named_child_count(cur);
+            for (0..count) |i| {
+                const ch = ts.ts_node_named_child(cur, @intCast(i));
+                if (std.mem.eql(u8, ts.kind(ch), "identifier")) {
+                    return ts.text(ch, source);
+                }
+            }
+            return "";
+        }
+        cur = ts.ts_node_parent(cur);
+    }
+    return "";
+}
+
+fn is_identifier_kind(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "identifier") or
+        std.mem.eql(u8, kind, "type_identifier") or
+        std.mem.eql(u8, kind, "field_identifier") or
+        std.mem.eql(u8, kind, "property_identifier") or
+        std.mem.eql(u8, kind, "constant") or
+        std.mem.eql(u8, kind, "shorthand_field_identifier");
+}
+
+fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []const u8) RefKind {
+    for (defs) |def| {
+        if (def.first == line and std.mem.eql(u8, def.name, name)) return .definition;
+    }
+    const parent = ts.ts_node_parent(node);
+    if (!ts.ts_node_is_null(parent)) {
+        const pk = ts.kind(parent);
+        if (is_call_node(pk)) {
+            const fn_n = ts.ts_node_child_by_field_name(parent, "function", 8);
+            if (!ts.ts_node_is_null(fn_n) and ts.ts_node_eq(fn_n, node)) return .call;
+            if (ts.ts_node_named_child_count(parent) > 0 and
+                ts.ts_node_eq(ts.ts_node_named_child(parent, 0), node)) return .call;
+        }
+        const gp = ts.ts_node_parent(parent);
+        if (!ts.ts_node_is_null(gp) and is_call_node(ts.kind(gp))) {
+            const fn_n = ts.ts_node_child_by_field_name(gp, "function", 8);
+            if (!ts.ts_node_is_null(fn_n) and ts.ts_node_eq(fn_n, parent)) return .call;
+        }
+    }
+    return .use;
+}
+
+fn enclosing_name(defs: []const Finder.Def, line: u32) []const u8 {
+    var best: []const u8 = "";
+    var best_span: u32 = std.math.maxInt(u32);
+    for (defs) |def| {
+        if (def.first <= line and line <= def.last) {
+            const span = def.last - def.first;
+            if (span <= best_span) {
+                best_span = span;
+                best = def.name;
+            }
+        }
+    }
+    return best;
+}
+
+fn line_text_at_byte(source: []const u8, byte: u32) []const u8 {
+    if (byte >= source.len) return "";
+    var start: usize = byte;
+    while (start > 0 and source[start - 1] != '\n') start -= 1;
+    var end: usize = byte;
+    while (end < source.len and source[end] != '\n') end += 1;
+    return std.mem.trim(u8, source[start..end], " \t\r");
+}
+
+fn line_text_at(source: []const u8, target_line: u32) []const u8 {
+    if (target_line == 0) return "";
+    var line_num: u32 = 1;
+    var pos: usize = 0;
+    while (pos <= source.len) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        if (line_num == target_line) {
+            return std.mem.trim(u8, source[pos..nl], " \t\r");
+        }
+        if (nl >= source.len) break;
+        pos = nl + 1;
+        line_num += 1;
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Grammar-less / parse-fallback extractors (never fail when Tree-sitter is absent)
+// ---------------------------------------------------------------------------
+
+pub fn fallback_extract_symbols(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const SymbolRow {
+    var rows: std.ArrayList(SymbolRow) = .empty;
+    if (line_finder.syntax_of(path)) |syn| {
+        const defs = try line_finder.defs(arena, syn, source);
+        if (defs.len > 0) return extract_symbols(arena, path, source, defs);
+    }
+    const guessed = try line_finder.guess_defs(arena, source);
+    if (guessed.len > 0) return extract_symbols(arena, path, source, guessed);
+    // Generic line heuristic for grammar-less languages (e.g. Swift, Kotlin, custom DSLs)
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+        if (generic_def_name(line)) |def| {
+            try rows.append(arena, .{
+                .path = path,
+                .line = line_num,
+                .end_line = line_num,
+                .name = def.name,
+                .kind = def.kind,
+                .enclosing = "",
+                .signature = line,
+                .text = line,
+            });
+        }
+        pos = next_pos;
+    }
+    return rows.items;
+}
+
+const GenericDef = struct { kind: []const u8, name: []const u8 };
+
+fn generic_def_name(line: []const u8) ?GenericDef {
+    const prefixes = [_]struct { kw: []const u8, kind: []const u8 }{
+        .{ .kw = "public func ", .kind = "function" },
+        .{ .kw = "private func ", .kind = "function" },
+        .{ .kw = "func ", .kind = "function" },
+        .{ .kw = "fun ", .kind = "function" },
+        .{ .kw = "fn ", .kind = "function" },
+        .{ .kw = "def ", .kind = "function" },
+        .{ .kw = "class ", .kind = "type" },
+        .{ .kw = "struct ", .kind = "type" },
+        .{ .kw = "enum ", .kind = "type" },
+        .{ .kw = "protocol ", .kind = "type" },
+        .{ .kw = "interface ", .kind = "type" },
+    };
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, line, p.kw)) {
+            const rest = std.mem.trimStart(u8, line[p.kw.len..], " \t");
+            var end: usize = 0;
+            while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
+            if (end > 0) return .{ .kind = p.kind, .name = rest[0..end] };
+        }
+    }
+    return null;
+}
+
+pub fn fallback_extract_calls(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const CallRow {
+    var rows: std.ArrayList(CallRow) = .empty;
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+        if (!std.mem.startsWith(u8, line, "//") and !std.mem.startsWith(u8, line, "#")) {
+            var i: usize = 0;
+            while (i < line.len) : (i += 1) {
+                if (line[i] != '(' or i == 0) continue;
+                var start = i;
+                while (start > 0 and (std.ascii.isAlphanumeric(line[start - 1]) or
+                    line[start - 1] == '_' or line[start - 1] == '.')) start -= 1;
+                const cand = line[start..i];
+                if (cand.len >= 2 and !is_control_keyword(cand) and generic_def_name(line) == null) {
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .callee = cand,
+                        .enclosing = "",
+                        .text = line,
+                    });
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    return rows.items;
+}
+
+fn is_control_keyword(s: []const u8) bool {
+    const kws = [_][]const u8{ "if", "for", "while", "switch", "return", "catch", "guard", "sizeof", "typeof" };
+    for (kws) |kw| if (std.mem.eql(u8, s, kw)) return true;
+    return false;
+}
+
+pub fn fallback_extract_strings(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const StringRow {
+    var rows: std.ArrayList(StringRow) = .empty;
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trimEnd(u8, source[pos..nl], "\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+        var i: usize = 0;
+        while (i < line.len) {
+            if (line[i] == '"') {
+                const start = i;
+                i += 1;
+                while (i < line.len and line[i] != '"') {
+                    if (line[i] == '\\' and i + 1 < line.len) i += 2 else i += 1;
+                }
+                if (i < line.len and line[i] == '"') {
+                    const raw = line[start .. i + 1];
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .value = raw[1 .. raw.len - 1],
+                        .enclosing = "",
+                        .text = raw,
+                    });
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        pos = next_pos;
+    }
+    return rows.items;
+}
+
+pub fn fallback_extract_comments(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const CommentRow {
+    var rows: std.ArrayList(CommentRow) = .empty;
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+        if (std.mem.startsWith(u8, line, "//") or std.mem.startsWith(u8, line, "#") or
+            std.mem.startsWith(u8, line, "--") or std.mem.startsWith(u8, line, "/*"))
+        {
+            try rows.append(arena, .{
+                .path = path,
+                .line = line_num,
+                .text = line,
+                .enclosing = "",
+                .kind = classify_comment("", line),
+            });
+        }
+        pos = next_pos;
+    }
+    return rows.items;
+}
+
+pub fn fallback_extract_imports(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const ImportRow {
+    var rows: std.ArrayList(ImportRow) = .empty;
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+        if (std.mem.startsWith(u8, line, "import ")) {
+            const target = std.mem.trim(u8, line[7..], " \t;\"'");
+            if (target.len > 0) {
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = line_num,
+                    .target = target,
+                    .alias = "",
+                    .text = line,
+                });
+            }
+        }
+        pos = next_pos;
+    }
+    return rows.items;
+}
+
+pub fn fallback_extract_refs(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+) Allocator.Error![]const RefRow {
+    var rows: std.ArrayList(RefRow) = .empty;
+    var line_num: u32 = 0;
+    var pos: usize = 0;
+    while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
+        const nl = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..nl], " \t\r");
+        line_num += 1;
+        const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
+        if (!std.mem.startsWith(u8, line, "//") and !std.mem.startsWith(u8, line, "#")) {
+            var i: usize = 0;
+            while (i < line.len and rows.items.len < ROWS_PER_FILE_MAX) {
+                if (std.ascii.isAlphabetic(line[i]) or line[i] == '_') {
+                    const start = i;
+                    while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
+                    const ident = line[start..i];
+                    if (ident.len >= 2) {
+                        try rows.append(arena, .{
+                            .path = path,
+                            .line = line_num,
+                            .name = ident,
+                            .enclosing = "",
+                            .kind = .use,
+                            .text = line,
+                        });
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    return rows.items;
+}
+
+test "universal: Zig code entities (calls, strings, comments, imports, refs)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const src =
+        \\/// Doc comment on module
+        \\const std = @import("std");
+        \\const util = @import("util.zig");
+        \\
+        \\pub fn greet(name: []const u8) void {
+        \\    // regular comment
+        \\    const msg = "hello world";
+        \\    util.say(msg, name);
+        \\}
+    ;
+    const tree = parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+    defer ts.ts_tree_delete(tree);
+
+    const defs = [_]Finder.Def{.{ .name = "greet", .kind = .function, .first = 5, .last = 9 }};
+
+    const calls = try extract_calls(arena, "a.zig", src, tree, &defs);
+    try std.testing.expect(calls.len >= 1);
+    var saw_say = false;
+    for (calls) |c| {
+        if (std.mem.eql(u8, c.callee, "util.say")) {
+            saw_say = true;
+            try std.testing.expectEqualStrings("greet", c.enclosing);
+            try std.testing.expectEqual(@as(u32, 8), c.line);
+        }
+    }
+    try std.testing.expect(saw_say);
+
+    const strings = try extract_strings(arena, "a.zig", src, tree, &defs);
+    var saw_hello = false;
+    for (strings) |s| {
+        if (std.mem.eql(u8, s.value, "hello world")) {
+            saw_hello = true;
+            try std.testing.expectEqualStrings("\"hello world\"", s.text);
+            try std.testing.expectEqualStrings("greet", s.enclosing);
+        }
+    }
+    try std.testing.expect(saw_hello);
+
+    const comments = try extract_comments(arena, "a.zig", src, tree, &defs);
+    try std.testing.expectEqual(@as(usize, 2), comments.len);
+    try std.testing.expectEqual(CommentKind.doc, comments[0].kind);
+    try std.testing.expectEqual(CommentKind.line, comments[1].kind);
+
+    const imports = try extract_imports(arena, "a.zig", src, tree, .zig);
+    try std.testing.expectEqual(@as(usize, 2), imports.len);
+    try std.testing.expectEqualStrings("std", imports[0].target);
+    try std.testing.expectEqualStrings("std", imports[0].alias);
+    try std.testing.expectEqualStrings("util.zig", imports[1].target);
+    try std.testing.expectEqualStrings("util", imports[1].alias);
+
+    const refs = try extract_refs(arena, "a.zig", src, tree, &defs);
+    var saw_greet_def = false;
+    var saw_msg_use = false;
+    for (refs) |r| {
+        if (std.mem.eql(u8, r.name, "greet") and r.kind == .definition) saw_greet_def = true;
+        if (std.mem.eql(u8, r.name, "msg") and std.mem.eql(u8, r.enclosing, "greet")) saw_msg_use = true;
+    }
+    try std.testing.expect(saw_greet_def);
+    try std.testing.expect(saw_msg_use);
+}
+
+test "universal: Markdown headings, code_blocks, links" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const md =
+        \\# Guide
+        \\See [Ymir](https://example.com/ymir).
+        \\## Install
+        \\```zig
+        \\const x = 1;
+        \\```
+        \\Check <https://ziglang.org>.
+    ;
+    const data = try extract_markdown(arena, "README.md", md);
+    try std.testing.expectEqual(@as(usize, 2), data.headings.len);
+    try std.testing.expectEqual(@as(u32, 1), data.headings[0].level);
+    try std.testing.expectEqualStrings("Guide", data.headings[0].text);
+    try std.testing.expectEqualStrings("", data.headings[0].parent);
+    try std.testing.expectEqual(@as(u32, 2), data.headings[1].level);
+    try std.testing.expectEqualStrings("Install", data.headings[1].text);
+    try std.testing.expectEqualStrings("Guide", data.headings[1].parent);
+
+    try std.testing.expectEqual(@as(usize, 1), data.code_blocks.len);
+    try std.testing.expectEqualStrings("zig", data.code_blocks[0].lang);
+    try std.testing.expectEqualStrings("const x = 1;", data.code_blocks[0].text);
+    try std.testing.expectEqualStrings("Install", data.code_blocks[0].heading);
+
+    try std.testing.expectEqual(@as(usize, 2), data.links.len);
+    try std.testing.expectEqualStrings("Ymir", data.links[0].text);
+    try std.testing.expectEqualStrings("https://example.com/ymir", data.links[0].target);
+    try std.testing.expectEqualStrings("Guide", data.links[0].heading);
+    try std.testing.expectEqualStrings("https://ziglang.org", data.links[1].target);
+    try std.testing.expectEqualStrings("Install", data.links[1].heading);
+}
+
+test "universal: pairs across JSON, YAML, TOML, and Zig ZON" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // JSON
+    {
+        const src = "{\"server\": {\"port\": 8080, \"tls\": true}}";
+        const tree = parse_tree(.json, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const pairs = try extract_pairs(arena, "cfg.json", src, tree, language_for_path("cfg.json"));
+        var found_port = false;
+        for (pairs) |p| {
+            if (std.mem.eql(u8, p.key_path, "server.port")) {
+                found_port = true;
+                try std.testing.expectEqualStrings("8080", p.value);
+                try std.testing.expectEqual(PairKind.number, p.kind);
+            }
+        }
+        try std.testing.expect(found_port);
+    }
+
+    // YAML
+    {
+        const src = "server:\n  port: 9090\n  host: localhost\n";
+        const tree = parse_tree(.yaml, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const pairs = try extract_pairs(arena, "cfg.yaml", src, tree, language_for_path("cfg.yaml"));
+        var found_port = false;
+        var found_host = false;
+        for (pairs) |p| {
+            if (std.mem.eql(u8, p.key_path, "server.port")) {
+                found_port = true;
+                try std.testing.expectEqualStrings("9090", p.value);
+                try std.testing.expectEqual(PairKind.number, p.kind);
+            }
+            if (std.mem.eql(u8, p.key_path, "server.host")) {
+                found_host = true;
+                try std.testing.expectEqualStrings("localhost", p.value);
+                try std.testing.expectEqual(PairKind.string, p.kind);
+            }
+        }
+        try std.testing.expect(found_port);
+        try std.testing.expect(found_host);
+    }
+
+    // TOML
+    {
+        const src = "[server]\nport = 7070\nenabled = true\n";
+        const tree = parse_tree(.toml, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const pairs = try extract_pairs(arena, "cfg.toml", src, tree, language_for_path("cfg.toml"));
+        var found_port = false;
+        for (pairs) |p| {
+            if (std.mem.eql(u8, p.key_path, "server.port")) {
+                found_port = true;
+                try std.testing.expectEqualStrings("7070", p.value);
+                try std.testing.expectEqual(PairKind.number, p.kind);
+            }
+        }
+        try std.testing.expect(found_port);
+    }
+
+    // Zig ZON
+    {
+        const src = ".{\n    .server = .{\n        .port = 6060,\n        .name = \"ymir\",\n    },\n}\n";
+        const tree = parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
+        defer ts.ts_tree_delete(tree);
+        const pairs = try extract_pairs(arena, "build.zig.zon", src, tree, language_for_path("build.zig.zon"));
+        var found_port = false;
+        var found_name = false;
+        for (pairs) |p| {
+            if (std.mem.eql(u8, p.key_path, "server.port")) {
+                found_port = true;
+                try std.testing.expectEqualStrings("6060", p.value);
+                try std.testing.expectEqual(PairKind.number, p.kind);
+            }
+            if (std.mem.eql(u8, p.key_path, "server.name")) {
+                found_name = true;
+                try std.testing.expectEqualStrings("ymir", p.value);
+                try std.testing.expectEqual(PairKind.string, p.kind);
+            }
+        }
+        try std.testing.expect(found_port);
+        try std.testing.expect(found_name);
+    }
+}

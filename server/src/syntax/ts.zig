@@ -174,7 +174,30 @@ pub extern fn ts_query_cursor_exec_with_options(
 ) void;
 pub extern fn ts_query_cursor_next_match(self: *QueryCursor, match: *QueryMatch) bool;
 
+pub const SymbolType = enum(c_int) { regular = 0, anonymous = 1, supertype = 2, auxiliary = 3, _ };
+
 pub extern fn ts_language_abi_version(self: *const Language) u32;
+pub extern fn ts_language_symbol_count(self: *const Language) u32;
+pub extern fn ts_language_symbol_name(self: *const Language, symbol: u16) ?[*:0]const u8;
+pub extern fn ts_language_symbol_type(self: *const Language, symbol: u16) SymbolType;
+
+/// Number of node kinds (symbols) defined by `language`.
+pub fn ts_language_node_kind_count(self: *const Language) u32 {
+    return ts_language_symbol_count(self);
+}
+
+/// Name of node kind `id` in `language`, or null if out of bounds.
+pub fn ts_language_node_kind_for_id(self: *const Language, id: u16) ?[*:0]const u8 {
+    return ts_language_symbol_name(self, id);
+}
+
+/// Whether node kind `id` is a named syntax node (regular or supertype, not anonymous/auxiliary).
+pub fn ts_language_node_kind_is_named(self: *const Language, id: u16) bool {
+    return switch (ts_language_symbol_type(self, id)) {
+        .regular, .supertype => true,
+        .anonymous, .auxiliary, _ => false,
+    };
+}
 
 /// The text of a node in `source`.
 pub fn text(node: Node, source: []const u8) []const u8 {
