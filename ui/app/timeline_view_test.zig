@@ -7635,3 +7635,106 @@ test "timeline_view: clicking Show Work opens running group below quote or trunc
         try testing.expect(std.mem.find(u8, after, "Hide Work · 1 tool · 1 running") != null);
     }
 }
+
+test "timeline_view: folded user bubble with quote past cutoff fits at bottom" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 16 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 360 }, 1);
+    const json =
+        "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[" ++
+        "{\"id\":\"a0\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Earlier reply line 1\\n\\nEarlier reply line 2\\n\\n" ++
+        "Earlier reply line 3\\n\\nEarlier reply line 4\"}}," ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"P01\\nP02\\nP03\\nP04\\nP05\\nP06\\nP07\\nP08\\nP09\\nP10\\n" ++
+        "P11\\nP12\\nP13\\nP14\\nP15\\nP16\\nP17\\nP18\\nP19\\nP20\\n" ++
+        "> quoted text past the fold cutoff\\n\\nP21\\nP22\"}}" ++
+        "]}";
+    try f.load(json);
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const vp = f.ctx.box_of(f.view.last_list) orelse return error.NoViewport;
+    const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+    const fold_id = f.ctx.find_tag("user_fold_bar") orelse return error.NoFoldBar;
+    const fold_box = f.ctx.box_of(fold_id) orelse return error.NoFoldBar;
+    const more_id = f.ctx.find_tag("user_show_more") orelse return error.NoShowMore;
+    const more_box = f.ctx.box_of(more_id) orelse return error.NoShowMore;
+
+    try testing.expect(f.view.last_first > 0);
+    try testing.expect(f.ctx.find_tag("cite_chip") != null);
+    try testing.expect(bubble_box.y + bubble_box.height <= fold_box.y + 0.5);
+    try testing.expect(fold_box.y + fold_box.height <= vp.y + vp.height + 0.5);
+    try testing.expect(more_box.y + more_box.height <= vp.y + vp.height + 0.5);
+}
+
+test "timeline_view: multi-line quote user bubble matches band height" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 14 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 320 }, 1);
+    const json =
+        "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[" ++
+        "{\"id\":\"a0\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"A1\\n\\nA2\\n\\nA3\\n\\nA4\\n\\nA5\\n\\nA6\\n\\nA7\\n\\nA8\"}}," ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"> q1\\n> q2\\n> q3\\n> q4\\n> q5\\n\\n" ++
+        "reply line 1\\nreply line 2\"}}" ++
+        "]}";
+    try f.load(json);
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const vp = f.ctx.box_of(f.view.last_list) orelse return error.NoViewport;
+    const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+    const chip_id = f.ctx.find_tag("cite_chip") orelse return error.NoCiteChip;
+    const chip_box = f.ctx.box_of(chip_id) orelse return error.NoCiteChip;
+
+    const chat = f.ctx.metrics.chat;
+    const border: f32 = @floatFromInt(f.ctx.metrics.border(.thin));
+    const edge = @max(border, chat.bubble_inner);
+    // 1 cite_chip + 2 prose lines inside bubble padding.
+    const expected_bubble_h = 2 * edge + 3 * chat.body_line;
+    try testing.expectApproxEqAbs(expected_bubble_h, bubble_box.height, 1.0);
+    try testing.expect(chip_box.y >= bubble_box.y and
+        chip_box.y + chip_box.height <= bubble_box.y + bubble_box.height + 0.5);
+    // Bubble sits above its action_line + footer, flush to the bottom with no blank gap or clip.
+    const below_bubble = (vp.y + vp.height) - (bubble_box.y + bubble_box.height);
+    const expected_below = chat.action_line + chat.footer;
+    try testing.expectApproxEqAbs(expected_below, below_bubble, 1.5);
+}
+
+test "timeline_view: mid-bubble scroll with quote hides cite_chip and fits bottom" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 5 };
+    defer f.deinit();
+    f.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 140 }, 1);
+    const json =
+        "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[" ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"> quoted text\\n\\nL1\\nL2\\nL3\\nL4\\nL5\"}}" ++
+        "]}";
+    try f.load(json);
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const vp = f.ctx.box_of(f.view.last_list) orelse return error.NoViewport;
+    const bubble_id = f.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = f.ctx.box_of(bubble_id) orelse return error.NoBubble;
+
+    // Scrolled to bottom: top of viewport lands mid-bubble (!first).
+    try testing.expect(f.view.last_first > 0);
+    try testing.expect(!f.view.line_at(f.view.last_first).first);
+    // cite_chip must not be re-emitted when scrolled partway into the bubble.
+    try testing.expectEqual(null, f.ctx.find_tag("cite_chip"));
+    // Bottom of bubble + footer fits strictly inside viewport with zero clipping.
+    const chat = f.ctx.metrics.chat;
+    const below_bubble = (vp.y + vp.height) - (bubble_box.y + bubble_box.height);
+    try testing.expectApproxEqAbs(chat.action_line + chat.footer, below_bubble, 1.5);
+}

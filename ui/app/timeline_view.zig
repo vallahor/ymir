@@ -298,6 +298,8 @@ pub const Line = struct {
     piece_end: u32 = 0,
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
+    /// A pixel-mode user bubble's `cite_chip` row replacing the first `> ...` blockquote.
+    cite: bool = false,
     heading_level: u8 = 0,
     section: Section = .calls,
     fence_icon: ymui.command.FileIcon = .default,
@@ -2775,6 +2777,19 @@ pub const View = struct {
             // Cache the width of the wrapped message, not just its visible suffix.
             for (view.cached.items[start..]) |line| {
                 if (line.kind != .user) continue;
+                if (line.cite) {
+                    const quote_slice = row.body[line.start..][0..line.len];
+                    var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+                    const chip_label = mention_file.Tokens.cite_label(
+                        quote_slice,
+                        false,
+                        &label_buf,
+                    );
+                    const advance = measure_width(layout.measure, chip_label) +
+                        measure_width(layout.measure, "    ");
+                    entry.bubble_text_width = @max(entry.bubble_text_width, advance);
+                    continue;
+                }
                 const piece = piece_of(part_of(line, row), line);
                 const advance = bubble_width(layout, piece, &chips);
                 entry.bubble_text_width = @max(entry.bubble_text_width, advance);
@@ -3503,11 +3518,26 @@ pub const View = struct {
             try .of(arena.allocator(), row.body, row.mention_original_bytes)
         else
             .{};
-        var lines: markdown.Lines = .init(if (user) chips.prose() else row.body, !user);
+        const prose = if (user) chips.prose() else row.body;
+        const sent_quote = if (user and layout.pixel_scale > 0) quote_find(prose) else null;
+        if (sent_quote) |q| {
+            try view.cached.append(gpa, .{
+                .row = row.index,
+                .kind = .user,
+                .start = @intCast(q.lo),
+                .len = @intCast(q.hi - q.lo),
+                .piece_end = @intCast(q.hi - q.lo),
+                .cite = true,
+            });
+        }
+        var lines: markdown.Lines = .init(prose, !user);
         var block_index: u8 = 0;
         var diagnostic: ?Line = null;
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
+            if (sent_quote) |q| {
+                if (line.start >= q.lo and line.start < q.hi) continue;
+            }
             const part = lines.bytes(line);
             var base: Line = .{
                 .row = row.index,
@@ -5605,7 +5635,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             bookmark.state.offset = @min(bookmark.state.offset, last_first);
             try bookmark.restore(ctx, window.id);
         }
-        if (index >= count and (used < height or (following and window.first == last_first))) {
+        if (index >= count and (used <= height or (following and window.first == last_first))) {
             var prev_relayed = false;
             var prev_delta: i64 = 0;
             while (window.first > 0 and used < height) {
@@ -5643,7 +5673,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 );
                 try bookmark.restore(ctx, window.id);
             }
-            if (used > height) pin = height - used;
+            // A truncated top user bubble draws its 1px border outside band(window.first).
+            const leading_edge: f32 = if (window.first < message_count) edge: {
+                const top_line = view.line_at(window.first);
+                if (top_line.kind == .user and !top_line.first) break :edge bubble_edge(ctx, false);
+                break :edge 0;
+            } else 0;
+            if (used + leading_edge > height) pin = height - (used + leading_edge);
         }
     }
     const final_needs_vbar = !cells and last_first > 0;
@@ -7776,55 +7812,57 @@ fn bubble(
         row.body,
         row.mention_original_bytes,
     );
-    const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(chips.prose()) else null;
-    if (sent_quote) |q| {
-        const quote_slice = row.body[q.lo..q.hi];
-        var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
-        const chip_label = mention_file.Tokens.cite_label(quote_slice, false, &label_buf);
-        const src_row = find_cite_source(view, quote_slice);
-        const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
-        view.selection.add_skip(chip_id);
-        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
-        {
-            var tree = elements.open(ctx);
-            defer tree.close();
-            try tree.lower(ctx, div().with_id(chip_id).hit(hit).tag("cite_chip").semantic(.button)
-                .bg(if (hit.hovered) .hover else .surface).border(.thin).rounded(.round).px(.sm)
-                .items_center().h(.{ .fixed = body })
-                .child(elements.text(chip_label).text_role(.small).text_color(.accent)
-                .whitespace_nowrap()));
-        }
-        var tip_buf: [512]u8 = undefined;
-        var tw: std.Io.Writer = .fixed(&tip_buf);
-        var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
-        var shown: usize = 0;
-        while (qlines.next()) |ql| {
-            if (shown >= 6) {
-                tw.writeAll("\n…") catch break;
-                break;
-            }
-            if (shown > 0) tw.writeByte('\n') catch break;
-            var stripped = ql;
-            if (std.mem.startsWith(u8, stripped, ">")) stripped = stripped[1..];
-            if (std.mem.startsWith(u8, stripped, " ")) stripped = stripped[1..];
-            tw.writeAll(stripped) catch break;
-            shown += 1;
-        }
-        if (src_row != null) {
-            tw.writeAll("\n\nClick to go to source") catch {};
-        }
-        try ymui.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
-        if (hit.fired()) {
-            if (src_row) |target_row| {
-                view.point(target_row);
-                ctx.refresh(@src());
-            }
-        }
-    }
     for (lines, 0..) |line, at| {
-        if (sent_quote) |q| {
-            const line_start: usize = line.start;
-            if (line_start >= q.lo and line_start < q.hi) continue;
+        if (line.cite) {
+            const quote_slice = row.body[line.start..][0..line.len];
+            var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+            const chip_label = mention_file.Tokens.cite_label(quote_slice, false, &label_buf);
+            const src_row = find_cite_source(view, quote_slice);
+            const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
+            view.selection.add_skip(chip_id);
+            const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(
+                    ctx,
+                    div().with_id(chip_id).hit(hit).tag("cite_chip").semantic(.button)
+                        .bg(if (hit.hovered) .hover else .surface)
+                        .border(.thin).rounded(.round).px(.sm)
+                        .items_center().h(.{ .fixed = body })
+                        .child(elements.text(chip_label).text_role(.small).text_color(.accent)
+                        .whitespace_nowrap()),
+                );
+            }
+            var tip_buf: [512]u8 = undefined;
+            var tw: std.Io.Writer = .fixed(&tip_buf);
+            var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
+            var shown: usize = 0;
+            while (qlines.next()) |ql| {
+                if (shown >= 6) {
+                    tw.writeAll("\n…") catch break;
+                    break;
+                }
+                if (shown > 0) tw.writeByte('\n') catch break;
+                var stripped = ql;
+                if (std.mem.startsWith(u8, stripped, ">")) stripped = stripped[1..];
+                if (std.mem.startsWith(u8, stripped, " ")) stripped = stripped[1..];
+                tw.writeAll(stripped) catch break;
+                shown += 1;
+            }
+            if (src_row != null) {
+                tw.writeAll("\n\nClick to go to source") catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            }
+            try ymui.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
+            if (hit.fired()) {
+                if (src_row) |target_row| {
+                    view.point(target_row);
+                    ctx.refresh(@src());
+                }
+            }
+            continue;
         }
         const line_text = piece_of(part_of(line, row), line);
         const box = try ctx.make_id(@src(), .{ .number = at });
