@@ -7235,6 +7235,218 @@ test "timeline vbar: has_vbar flip settles without oscillation and syncs across 
     }
 }
 
+test "timeline vbar: output_vbar stays clear on resize, partial top clip, and independent drags" {
+    const state = @import("state.zig");
+    var out_lines: std.ArrayList(u8) = .empty;
+    defer out_lines.deinit(gpa);
+    for (1..41) |n| {
+        if (n > 1) try out_lines.append(gpa, '\n');
+        try out_lines.print(gpa, "line {d:0>2}: ", .{n});
+        for (0..80) |_| try out_lines.appendSlice(gpa, "mn ");
+    }
+
+    var f: MarkdownFrame = .{
+        .ctx = try Context.create(gpa, .{}),
+        .column_width = state.column_width(.comfortable),
+        .lines = 23,
+    };
+    defer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1280, .height = 460 }, 1));
+
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    try items.print(
+        arena,
+        "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":\"text(1)\"}}," ++
+            "\"output\":{f},\"x-ymir/call_id\":\"c1\"}}}}",
+        .{std.json.fmt(out_lines.items, .{})},
+    );
+    for (0..18) |m| {
+        try items.print(
+            arena,
+            ",{{\"id\":\"m{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"after {d}\"}}}}",
+            .{ m, m },
+        );
+    }
+    const json = try arena.print(
+        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[{s}]}}",
+        .{items.items},
+    );
+    try f.load(json);
+    _ = try f.frame();
+    _ = try f.frame();
+
+    const list_box = try tag_box(&f, "timeline");
+    const margin: ymui.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
+    try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -500 } } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.frame();
+    _ = try f.frame();
+    var seek: usize = 0;
+    while (seek < 40) : (seek += 1) {
+        if (f.ctx.find_tag("tool_output") != null and
+            f.ctx.find_tag("output_wrap") != null) break;
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 2 } } });
+        _ = try f.frame();
+        _ = try f.frame();
+    }
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.frame();
+
+    // 1. Single-frame widen (comfortable -> full) and shrink (full -> comfortable) keep
+    // output_vbar inside the new card bounds, clear of text, and clear of the chat vbar.
+    for ([_]state.ChatWidth{ .full, .comfortable }) |next_col| {
+        f.column_width = state.column_width(next_col);
+        const resized = try f.frame();
+        const out_box = try tag_box(&f, "tool_output");
+        const out_vbar = try tag_box(&f, "output_vbar");
+        const vbar_box = try tag_box(&f, "vbar_thumb");
+        const vbar_grab_left = vbar_box.x - 3;
+
+        try testing.expect(out_box.x + out_box.width <= vbar_grab_left);
+        try testing.expect(out_vbar.x >= out_box.x);
+        try testing.expect(out_vbar.x + out_vbar.width <= out_box.x + out_box.width);
+        try testing.expect(out_vbar.x + out_vbar.width < vbar_grab_left);
+        try testing.expect(out_vbar.y >= out_box.y);
+        try testing.expect(out_vbar.y + out_vbar.height <= out_box.y + out_box.height);
+
+        var clip_stack: [16]f32 = undefined;
+        var clip_depth: usize = 0;
+        var saw_out_text = false;
+        for (resized.commands) |cmd| {
+            switch (cmd.kind) {
+                .scissor_start => {
+                    if (clip_depth < clip_stack.len) {
+                        const right = cmd.box.x + cmd.box.width;
+                        clip_stack[clip_depth] = if (clip_depth > 0)
+                            @min(clip_stack[clip_depth - 1], right)
+                        else
+                            right;
+                        clip_depth += 1;
+                    }
+                },
+                .scissor_end => clip_depth -|= 1,
+                .text => {
+                    if (cmd.box.y < out_box.y or
+                        cmd.box.y >= out_box.y + out_box.height) continue;
+                    const bytes = resized.bytes(cmd.kind.text.text);
+                    if (std.mem.find(u8, bytes, "mn") == null) continue;
+                    saw_out_text = true;
+                    const visible_right = if (clip_depth > 0)
+                        @min(cmd.box.x + cmd.box.width, clip_stack[clip_depth - 1])
+                    else
+                        cmd.box.x + cmd.box.width;
+                    try testing.expect(visible_right < out_vbar.x);
+                },
+                else => {},
+            }
+        }
+        try testing.expect(saw_out_text);
+    }
+
+    // 2. Independent drags: dragging output_vbar scrolls only tool output; dragging vbar_thumb
+    // scrolls only the chat timeline.
+    _ = try f.frame();
+    const settled_out = try tag_box(&f, "tool_output");
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.frame();
+    const out_thumb = (try tag_box(&f, "output_vbar")).center();
+    const timeline_before_out_drag = f.view.last_first;
+    const out_back_before = f.view.output_scrolls.get(0).?.back;
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = out_thumb,
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = out_thumb.x, .y = settled_out.y },
+        .button = .left,
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = out_thumb.x, .y = settled_out.y },
+    } });
+    _ = try f.frame();
+    const out_back_after = f.view.output_scrolls.get(0).?.back;
+    try testing.expect(out_back_after > out_back_before);
+    try testing.expectEqual(timeline_before_out_drag, f.view.last_first);
+
+    const vbar_thumb = (try tag_box(&f, "vbar_thumb")).center();
+    const timeline_before_vbar_drag = f.view.last_first;
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = vbar_thumb,
+    } });
+    _ = try f.frame();
+    try testing.expect(f.ctx.capture != .none);
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = vbar_thumb.x, .y = vbar_thumb.y + 80 },
+        .button = .left,
+    } });
+    _ = try f.frame();
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = vbar_thumb.x, .y = vbar_thumb.y + 80 },
+    } });
+    _ = try f.frame();
+    try testing.expect(f.ctx.capture == .none);
+    try testing.expect(f.view.last_first > timeline_before_vbar_drag);
+    try testing.expectEqual(out_back_after, f.view.output_scrolls.get(0).?.back);
+
+    // 3. Partial top clip: wheeling past the bottom of tool_output chains to the timeline
+    // while keeping the pointer over the card; output_vbar stays visible on that very frame,
+    // fits inside the shrunken card height, and clears both the footer and chat vbar.
+    try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -500 } } });
+    _ = try f.frame();
+    _ = try f.frame();
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        if (f.ctx.find_tag("tool_output") != null and
+            f.ctx.find_tag("output_wrap") != null) break;
+        try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = 1 } } });
+        _ = try f.frame();
+        _ = try f.frame();
+    }
+    const full_out = try tag_box(&f, "tool_output");
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.frame();
+    // Scroll output back to its bottom boundary so the next downward wheel chains to timeline.
+    try f.renderer.push(.{ .wheel = .{
+        .position = full_out.center(),
+        .delta = .{ .x = 0, .y = 100 },
+    } });
+    _ = try f.frame();
+    try testing.expectEqual(@as(u32, 0), f.view.output_scrolls.get(0).?.back);
+    // Single frame after chaining down onto the timeline: top of tool_output clips offscreen.
+    try f.renderer.push(.{ .wheel = .{
+        .position = full_out.center(),
+        .delta = .{ .x = 0, .y = 10 },
+    } });
+    _ = try f.frame();
+    const clipped_out = try tag_box(&f, "tool_output");
+    try testing.expect(clipped_out.height < full_out.height);
+    const clipped_out_vbar = try tag_box(&f, "output_vbar");
+    const clipped_vbar = try tag_box(&f, "vbar_thumb");
+    const clipped_wrap = try tag_box(&f, "output_wrap");
+    try testing.expect(clipped_out_vbar.y >= clipped_out.y);
+    try testing.expect(clipped_out_vbar.y + clipped_out_vbar.height <=
+        clipped_out.y + clipped_out.height);
+    try testing.expect(clipped_out_vbar.y + clipped_out_vbar.height <= clipped_wrap.y);
+    try testing.expect(clipped_out_vbar.x + clipped_out_vbar.width < clipped_vbar.x - 3);
+}
+
 test "timeline_view: P2 idle settle warms 2 viewport heights below and above before distant rows" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
