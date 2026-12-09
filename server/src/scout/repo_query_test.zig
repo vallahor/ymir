@@ -1743,3 +1743,106 @@ test "repo_query: error prompts for AST compile, recall/continue, entity name, a
         try std.testing.expectEqualStrings("query: deadline exceeded", r_timeout.text);
     }
 }
+
+test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.kind, agg shorthand" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    const count_of = struct {
+        fn run(a: std.mem.Allocator, details_json: []const u8) !i64 {
+            const p = try std.json.parseFromSlice(std.json.Value, a, details_json, .{});
+            return p.value.object.get("count").?.integer;
+        }
+    }.run;
+
+    // 1. where={ext=".zig"} and where={ext=[".zig"]} normalize leading dot identically to "zig".
+    {
+        const r_plain = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":\"zig\"}}",
+            true,
+        );
+        const r_dot = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":\".zig\"}}",
+            true,
+        );
+        const r_arr = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":[\".zig\"]}}",
+            true,
+        );
+        try std.testing.expect(!r_plain.failed);
+        try std.testing.expect(!r_dot.failed);
+        try std.testing.expect(!r_arr.failed);
+        const n_plain = try count_of(arena, r_plain.details_json);
+        try std.testing.expect(n_plain > 0);
+        try std.testing.expectEqual(n_plain, try count_of(arena, r_dot.details_json));
+        try std.testing.expectEqual(n_plain, try count_of(arena, r_arr.details_json));
+    }
+
+    // 2. from="ast" accepts pattern= alias and where={kind="function_declaration"} shorthand.
+    {
+        const r_pat = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\",\"lang\":\"zig\"," ++
+                "\"pattern\":\"(function_declaration) @fn\"}",
+            true,
+        );
+        try std.testing.expect(!r_pat.failed);
+        const n_pat = try count_of(arena, r_pat.details_json);
+        try std.testing.expect(n_pat > 0);
+        try std.testing.expect(std.mem.find(u8, r_pat.text, "unknown query field") == null);
+
+        const r_kind = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\"," ++
+                "\"where\":{\"kind\":\"function_declaration\"}}",
+            true,
+        );
+        try std.testing.expect(!r_kind.failed);
+        try std.testing.expectEqual(n_pat, try count_of(arena, r_kind.details_json));
+        try std.testing.expect(std.mem.find(u8, r_kind.text, "unknown_column") == null);
+
+        // Negative case: invalid node identifier in where.kind still fails with Error/Next step.
+        const r_bad = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"ast\",\"path\":\"src/main.zig\",\"where\":{\"kind\":\"bad()\"}}",
+            true,
+        );
+        try std.testing.expect(r_bad.failed);
+        try std.testing.expect(std.mem.find(u8, r_bad.text, "Error:") != null);
+        try std.testing.expect(std.mem.find(u8, r_bad.text, "Next step:") != null);
+    }
+
+    // 3. agg accepts string ("count", "count(*)") and array (["count(*)"]) shorthands.
+    {
+        const r_str = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":\"kind\",\"agg\":\"count\"}",
+            true,
+        );
+        const r_arr = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"symbols\",\"path\":\"src\",\"group\":[\"kind\"],\"agg\":[\"count(*)\"]}",
+            true,
+        );
+        try std.testing.expect(!r_str.failed);
+        try std.testing.expect(!r_arr.failed);
+        const n_str = try count_of(arena, r_str.details_json);
+        try std.testing.expect(n_str > 0);
+        try std.testing.expectEqual(n_str, try count_of(arena, r_arr.details_json));
+    }
+}

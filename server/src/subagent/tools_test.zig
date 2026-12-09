@@ -2760,7 +2760,7 @@ test "coordination tools: a script sees the reference names and flags; helpers k
             "query: query: from is required (entity/table/qid, or continue=/recall=/queries=); " ++
             "fields: from, db, path, paths, files, glob, lang, where, select, group, agg, " ++
             "having, order, limit, offset, count, format, by, value, slice, full, with, " ++
-            "continue, cursor, recall, queries, id, match, inside, not_inside, contains, " ++
+            "continue, cursor, recall, queries, id, match, pattern, inside, not_inside, contains, " ++
             "literal, captures, of, project, partial, rev, range, base, window, symbol, " ++
             "from_line, to_line, callee, tail, to, pipe\n" ++
             "start_subagent: [string \"codemode\"]:1: attempt to call a nil value (field '?')",

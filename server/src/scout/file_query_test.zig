@@ -695,3 +695,82 @@ test "file_query: sections trailing newline does not inflate final end_line" {
     try testing.expectEqual(@as(i64, 2), res.rows[0].get("end_line").?.int);
     try testing.expectEqual(@as(i64, 4), res.rows[1].get("end_line").?.int);
 }
+
+test "file_query: nested key segment fallback and agg string/array shorthands" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "build.zig.zon",
+        \\.{
+        \\    .name = .demo,
+        \\    .dependencies = .{
+        \\        .fff_darwin_arm64 = .{
+        \\            .url = "https://example.invalid/fff.tgz",
+        \\            .hash = "N-V-123",
+        \\            .lazy = true,
+        \\        },
+        \\        .other = .{
+        \\            .name = "nested_name",
+        \\        },
+        \\    },
+        \\}
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Single-segment key matches nested ZON block when exact match has 0 rows.
+    {
+        const req = try parse_json(
+            arena,
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"where\":{\"key\":\"fff_darwin_arm64\"}}",
+        );
+        const res = try file_query.execute_json(io, arena, tmp.dir, req, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 3), res.total);
+    }
+
+    // 2. Exact top-level match still wins without pulling nested `dependencies.other.name`.
+    {
+        const req = try parse_json(
+            arena,
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"where\":{\"key\":\"name\"}}",
+        );
+        const res = try file_query.execute_json(io, arena, tmp.dir, req, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), res.total);
+        try testing.expectEqualStrings("name", res.rows[0].get("key").?.string);
+    }
+
+    // 3. Nonexistent key segment still returns 0 rows.
+    {
+        const req = try parse_json(
+            arena,
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"where\":{\"key\":\"missing_dep\"}}",
+        );
+        const res = try file_query.execute_json(io, arena, tmp.dir, req, .{});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), res.total);
+    }
+
+    // 4. agg string and array shorthands work cleanly on structured files.
+    {
+        const req_str = try parse_json(
+            arena,
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"group\":\"type\",\"agg\":\"count\"}",
+        );
+        const res_str = try file_query.execute_json(io, arena, tmp.dir, req_str, .{});
+        try testing.expect(!res_str.failed);
+        try testing.expect(res_str.total > 0);
+
+        const req_arr = try parse_json(
+            arena,
+            "{\"from\":\"zon\",\"path\":\"build.zig.zon\",\"group\":[\"type\"],\"agg\":[\"count(*)\"]}",
+        );
+        const res_arr = try file_query.execute_json(io, arena, tmp.dir, req_arr, .{});
+        try testing.expect(!res_arr.failed);
+        try testing.expectEqual(res_str.total, res_arr.total);
+    }
+}

@@ -1382,3 +1382,63 @@ test "query dispatch: queries batch normalizes sub-query aliases before classify
     try testing.expect(mixed_res.failed);
     try testing.expect(std.mem.find(u8, mixed_res.text, "mixed SQL and repo") != null);
 }
+
+test "query dispatch: empirical shorthands (runs agg, ast pattern/kind, files ext dot, nested json key)" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // 1. Ymir runs table accepts agg="count" (with string or array group) and agg=["count(*)"].
+    const r_str = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\",\"agg\":\"count\"}",
+    );
+    try testing.expect(!r_str.failed);
+    const j_str = try parse_json(arena, r_str.details_json);
+    try testing.expect(j_str.object.get("rows").?.array.items.len > 0);
+
+    const r_arr = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"group\":[\"state\"],\"agg\":[\"count(*)\"]}",
+    );
+    try testing.expect(!r_arr.failed);
+    const j_arr = try parse_json(arena, r_arr.details_json);
+    try testing.expectEqual(
+        j_str.object.get("rows").?.array.items.len,
+        j_arr.object.get("rows").?.array.items.len,
+    );
+
+    // 2. AST queries via dispatch accept both pattern= and where={kind=...}.
+    const ast_pat = try fx.coord.query(
+        arena,
+        "{\"from\":\"ast\",\"path\":\"src/app.zig\",\"lang\":\"zig\"," ++
+            "\"pattern\":\"(function_declaration) @fn\"}",
+    );
+    try testing.expect(!ast_pat.failed);
+    try testing.expect(std.mem.find(u8, ast_pat.text, "send_packet") != null);
+
+    const ast_kind = try fx.coord.query(
+        arena,
+        "{\"from\":\"ast\",\"path\":\"src/app.zig\"," ++
+            "\"where\":{\"kind\":\"function_declaration\"}}",
+    );
+    try testing.expect(!ast_kind.failed);
+    try testing.expect(std.mem.find(u8, ast_kind.text, "send_packet") != null);
+
+    // 3. files query with leading-dot ext matches identically.
+    const ext_dot = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"path\":\"src\",\"where\":{\"ext\":\".zig\"}}",
+    );
+    try testing.expect(!ext_dot.failed);
+    try testing.expect(std.mem.find(u8, ext_dot.text, "app.zig") != null);
+
+    // 4. Structured json query matches nested key segment (e.g. `server.port` via `key="port"`).
+    const nested = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\",\"where\":{\"key\":\"port\"}}",
+    );
+    try testing.expect(!nested.failed);
+    try testing.expect(std.mem.find(u8, nested.text, "port") != null);
+}

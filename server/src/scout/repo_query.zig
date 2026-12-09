@@ -104,6 +104,7 @@ const RequestField = enum {
     queries,
     id,
     match,
+    pattern,
     inside,
     not_inside,
     contains,
@@ -1476,23 +1477,28 @@ fn scan_entity(
     if (entity == .ast) {
         const ast_next =
             "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}";
-        const mv = obj.get("match") orelse return .{
-            .fatal_error = try format_error_prompt(
-                arena,
-                "from=\"ast\" requires \"match\" S-expression query",
-                ast_next,
-            ),
-        };
-        if (mv != .string or mv.string.len == 0) {
+        if (obj.get("match") orelse obj.get("pattern")) |mv| {
+            if (mv != .string or mv.string.len == 0) {
+                return .{
+                    .fatal_error = try format_error_prompt(
+                        arena,
+                        "\"match\" must be a nonempty string",
+                        ast_next,
+                    ),
+                };
+            }
+            ast_match_src = mv.string;
+        } else if (try synthesize_ast_match_from_where(arena, obj.get("where"))) |synth| {
+            ast_match_src = synth;
+        } else {
             return .{
                 .fatal_error = try format_error_prompt(
                     arena,
-                    "\"match\" must be a nonempty string",
+                    "from=\"ast\" requires \"match\" S-expression query (or where={kind=\"<node>\"})",
                     ast_next,
                 ),
             };
         }
-        ast_match_src = mv.string;
         ast_inside = try parse_string_list(arena, obj.get("inside"));
         ast_not_inside = try parse_string_list(arena, obj.get("not_inside"));
         const match_lits = try ast_query.extract_literals(arena, ast_match_src);
@@ -2091,10 +2097,72 @@ fn eval_where(
             },
         };
 
-        const cell = row.get(key) orelse CellValue.null;
-        if (!try eval_field_pred(arena, cell, val, issues)) return false;
+        const cell = row.get(key) orelse
+            (if (std.mem.eql(u8, key, "kind")) row.get("node_kind") else null) orelse
+            CellValue.null;
+        const pred_val = if (std.mem.eql(u8, key, "ext"))
+            try normalize_ext_pred(arena, val)
+        else
+            val;
+        if (!try eval_field_pred(arena, cell, pred_val, issues)) return false;
     }
     return true;
+}
+
+fn is_ast_node_ident(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    }
+    return true;
+}
+
+fn synthesize_ast_match_from_where(
+    arena: Allocator,
+    where_val: ?JsonValue,
+) Allocator.Error!?[]const u8 {
+    const wv = where_val orelse return null;
+    if (wv != .object) return null;
+    const kv = wv.object.get("kind") orelse wv.object.get("node_kind") orelse return null;
+    if (kv != .string or !is_ast_node_ident(kv.string)) return null;
+    return try std.fmt.allocPrint(arena, "({s}) @node", .{kv.string});
+}
+
+fn strip_leading_dot(s: []const u8) []const u8 {
+    return if (s.len > 1 and s[0] == '.') s[1..] else s;
+}
+
+fn normalize_ext_pred(arena: Allocator, pred: JsonValue) Allocator.Error!JsonValue {
+    return switch (pred) {
+        .string => |s| .{ .string = strip_leading_dot(s) },
+        .array => |arr| blk: {
+            var out: std.json.Array = .init(arena);
+            try out.ensureTotalCapacity(arr.items.len);
+            for (arr.items) |item| {
+                out.appendAssumeCapacity(switch (item) {
+                    .string => |s| .{ .string = strip_leading_dot(s) },
+                    else => item,
+                });
+            }
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            var out: std.json.ObjectMap = .empty;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const v = entry.value_ptr.*;
+                const norm: JsonValue = switch (v) {
+                    .string => |s| .{ .string = strip_leading_dot(s) },
+                    .array => try normalize_ext_pred(arena, v),
+                    else => v,
+                };
+                try out.put(arena, entry.key_ptr.*, norm);
+            }
+            break :blk .{ .object = out };
+        },
+        else => pred,
+    };
 }
 
 fn eval_field_pred(
@@ -2356,6 +2424,37 @@ const AggSpec = struct {
     field: []const u8,
 };
 
+fn parse_agg_expr_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (std.meta.stringToEnum(AggOp, s)) |op| {
+        return .{ .op = op, .field = "*" };
+    }
+    const open = std.mem.findScalar(u8, s, '(') orelse return null;
+    if (s[s.len - 1] != ')') return null;
+    const fname = std.mem.trim(u8, s[0..open], " \t");
+    const op = std.meta.stringToEnum(AggOp, fname) orelse return null;
+    const field = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+    return .{ .op = op, .field = if (field.len == 0) "*" else field };
+}
+
+fn append_shorthand_agg_spec(
+    arena: Allocator,
+    raw: []const u8,
+    specs: *std.ArrayList(AggSpec),
+    issues: *std.ArrayList(Issue),
+) Allocator.Error!void {
+    if (parse_agg_expr_str(raw)) |parsed| {
+        const alias = if (parsed.op == .count and std.mem.eql(u8, parsed.field, "*"))
+            "count"
+        else
+            try std.fmt.allocPrint(arena, "{s}_{s}", .{ @tagName(parsed.op), parsed.field });
+        try specs.append(arena, .{ .alias = alias, .op = parsed.op, .field = parsed.field });
+    } else {
+        const sugg = try ast_query.did_you_mean(arena, raw, AggOp.ALL_NAMES, 3);
+        try append_unique_issue(arena, issues, .unknown_agg, raw, sugg);
+    }
+}
+
 fn apply_group_agg(
     arena: Allocator,
     rows: []const Row,
@@ -2365,48 +2464,59 @@ fn apply_group_agg(
 ) Allocator.Error![]Row {
     var specs: std.ArrayList(AggSpec) = .empty;
     if (agg_val) |av| {
-        if (av == .object) {
-            var it = av.object.iterator();
-            while (it.next()) |entry| {
-                const alias = entry.key_ptr.*;
-                const def = entry.value_ptr.*;
-                switch (def) {
-                    .string => |s| {
-                        if (std.meta.stringToEnum(AggOp, s)) |op| {
-                            try specs.append(arena, .{ .alias = alias, .op = op, .field = "*" });
-                        } else {
-                            const sugg = try ast_query.did_you_mean(arena, s, AggOp.ALL_NAMES, 3);
-                            try append_unique_issue(arena, issues, .unknown_agg, s, sugg);
-                        }
-                    },
-                    .object => |ao| {
-                        var ait = ao.iterator();
-                        if (ait.next()) |ae| {
-                            const op_str = ae.key_ptr.*;
-                            const fld = if (ae.value_ptr.* == .string)
-                                ae.value_ptr.*.string
-                            else
-                                "*";
-                            if (std.meta.stringToEnum(AggOp, op_str)) |op| {
+        switch (av) {
+            .string => |s| try append_shorthand_agg_spec(arena, s, &specs, issues),
+            .array => |arr| for (arr.items) |item| {
+                if (item == .string) try append_shorthand_agg_spec(arena, item.string, &specs, issues);
+            },
+            .object => {
+                var it = av.object.iterator();
+                while (it.next()) |entry| {
+                    const alias = entry.key_ptr.*;
+                    const def = entry.value_ptr.*;
+                    switch (def) {
+                        .string => |s| {
+                            if (parse_agg_expr_str(s)) |parsed| {
                                 try specs.append(arena, .{
                                     .alias = alias,
-                                    .op = op,
-                                    .field = fld,
+                                    .op = parsed.op,
+                                    .field = parsed.field,
                                 });
                             } else {
-                                const sugg = try ast_query.did_you_mean(
-                                    arena,
-                                    op_str,
-                                    AggOp.ALL_NAMES,
-                                    3,
-                                );
-                                try append_unique_issue(arena, issues, .unknown_agg, op_str, sugg);
+                                const sugg = try ast_query.did_you_mean(arena, s, AggOp.ALL_NAMES, 3);
+                                try append_unique_issue(arena, issues, .unknown_agg, s, sugg);
                             }
-                        }
-                    },
-                    else => {},
+                        },
+                        .object => |ao| {
+                            var ait = ao.iterator();
+                            if (ait.next()) |ae| {
+                                const op_str = ae.key_ptr.*;
+                                const fld = if (ae.value_ptr.* == .string)
+                                    ae.value_ptr.*.string
+                                else
+                                    "*";
+                                if (std.meta.stringToEnum(AggOp, op_str)) |op| {
+                                    try specs.append(arena, .{
+                                        .alias = alias,
+                                        .op = op,
+                                        .field = fld,
+                                    });
+                                } else {
+                                    const sugg = try ast_query.did_you_mean(
+                                        arena,
+                                        op_str,
+                                        AggOp.ALL_NAMES,
+                                        3,
+                                    );
+                                    try append_unique_issue(arena, issues, .unknown_agg, op_str, sugg);
+                                }
+                            }
+                        },
+                        else => {},
+                    }
                 }
-            }
+            },
+            else => {},
         }
     }
     if (specs.items.len == 0) {
@@ -3219,7 +3329,9 @@ fn validate_entity_fields(
             while (it.next()) |entry| {
                 const k = entry.key_ptr.*;
                 if (std.meta.stringToEnum(WhereLogic, k) != null) continue;
-                if (!contains_str(known, k)) {
+                const is_ast_kind_alias = std.mem.eql(u8, k, "kind") and
+                    contains_str(known, "node_kind");
+                if (!contains_str(known, k) and !is_ast_kind_alias) {
                     const sugg = try ast_query.did_you_mean(arena, k, known, 3);
                     try append_unique_issue(arena, issues, .unknown_column, k, sugg);
                 }

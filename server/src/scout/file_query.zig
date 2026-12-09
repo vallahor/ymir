@@ -1924,6 +1924,15 @@ pub fn run_pipeline(
             };
             if (matched) try filtered.append(arena, row);
         }
+        // If an exact single-segment `where={key="<seg>"}` matched 0 rows on a
+        // flattened structured file (e.g., `dependencies.fff_darwin_arm64.url` or
+        // `server.port`), fall back to segment-boundary matching on `key`.
+        if (filtered.items.len == 0 and raw_rows.len > 0 and has_single_segment_key_eq(w.object)) {
+            for (raw_rows) |row| {
+                const matched = eval_where_key_segment(row, w.object) catch false;
+                if (matched) try filtered.append(arena, row);
+            }
+        }
     } else {
         try filtered.appendSlice(arena, raw_rows);
     }
@@ -2022,6 +2031,37 @@ fn eval_where(row: Row, where_obj: std.json.ObjectMap) WhereError!bool {
         const field = entry.key_ptr.*;
         const pred = entry.value_ptr.*;
         const cell = row.get(field) orelse .null;
+        if (!try eval_pred(cell, pred)) return false;
+    }
+    return true;
+}
+
+fn has_single_segment_key_eq(where_obj: std.json.ObjectMap) bool {
+    const kv = where_obj.get("key") orelse return false;
+    if (kv != .string or kv.string.len == 0) return false;
+    return std.mem.findAny(u8, kv.string, ".[]") == null;
+}
+
+fn key_has_segment(dotted_key: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return false;
+    var it = std.mem.tokenizeAny(u8, dotted_key, ".[]");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, needle)) return true;
+    }
+    return false;
+}
+
+fn eval_where_key_segment(row: Row, where_obj: std.json.ObjectMap) WhereError!bool {
+    var it = where_obj.iterator();
+    while (it.next()) |entry| {
+        const field = entry.key_ptr.*;
+        const pred = entry.value_ptr.*;
+        const cell = row.get(field) orelse .null;
+        if (std.mem.eql(u8, field, "key") and pred == .string) {
+            const ks = cell_as_str(cell) orelse return false;
+            if (!key_has_segment(ks, pred.string)) return false;
+            continue;
+        }
         if (!try eval_pred(cell, pred)) return false;
     }
     return true;
@@ -2165,6 +2205,33 @@ const GroupResult = struct {
     columns: []const []const u8,
 };
 
+fn parse_file_agg_str(raw: []const u8) ?struct { op: AggOp, field: []const u8 } {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (std.meta.stringToEnum(AggOp, s)) |op| {
+        if (op != .count) return null;
+        return .{ .op = .count, .field = "*" };
+    }
+    const open = std.mem.findScalar(u8, s, '(') orelse return null;
+    if (s[s.len - 1] != ')') return null;
+    const fname = std.mem.trim(u8, s[0..open], " \t");
+    const op = std.meta.stringToEnum(AggOp, fname) orelse return null;
+    const field = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+    return .{ .op = op, .field = if (field.len == 0) "*" else field };
+}
+
+fn append_file_shorthand_agg(
+    arena: Allocator,
+    raw: []const u8,
+    specs: *std.ArrayList(AggSpec),
+) (Allocator.Error || error{InvalidAgg})!void {
+    const parsed = parse_file_agg_str(raw) orelse return error.InvalidAgg;
+    const out_name = if (parsed.op == .count and std.mem.eql(u8, parsed.field, "*"))
+        "count"
+    else
+        try std.fmt.allocPrint(arena, "{s}_{s}", .{ @tagName(parsed.op), parsed.field });
+    try specs.append(arena, .{ .out_name = out_name, .op = parsed.op, .field = parsed.field });
+}
+
 fn apply_group_agg(
     arena: Allocator,
     rows: []const Row,
@@ -2173,26 +2240,46 @@ fn apply_group_agg(
 ) (Allocator.Error || error{InvalidAgg})!GroupResult {
     var specs: std.ArrayList(AggSpec) = .empty;
     if (agg_val) |av| {
-        if (av != .object) return error.InvalidAgg;
-        var it = av.object.iterator();
-        while (it.next()) |entry| {
-            const k = entry.key_ptr.*;
-            const v = entry.value_ptr.*;
-            // Form 1: { "count": "*" } or { "sum": "depth" } (op is key, field is string)
-            if (std.meta.stringToEnum(AggOp, k)) |op| {
-                const field = if (v == .string) v.string else "*";
-                try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
-            } else if (v == .object) {
-                // Form 2: { "total_depth": { "sum": "depth" } }
-                var vit = v.object.iterator();
-                const first = vit.next() orelse return error.InvalidAgg;
-                const op = std.meta.stringToEnum(AggOp, first.key_ptr.*) orelse
-                    return error.InvalidAgg;
-                const field = if (first.value_ptr.* == .string) first.value_ptr.string else "*";
-                try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
-            } else {
-                return error.InvalidAgg;
-            }
+        switch (av) {
+            .string => |s| try append_file_shorthand_agg(arena, s, &specs),
+            .array => |arr| {
+                if (arr.items.len == 0) return error.InvalidAgg;
+                for (arr.items) |item| {
+                    if (item != .string) return error.InvalidAgg;
+                    try append_file_shorthand_agg(arena, item.string, &specs);
+                }
+            },
+            .object => {
+                if (av.object.count() == 0) return error.InvalidAgg;
+                var it = av.object.iterator();
+                while (it.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    const v = entry.value_ptr.*;
+                    // Form 1: { "count": "*" } or { "sum": "depth" } (op is key, field is string)
+                    if (std.meta.stringToEnum(AggOp, k)) |op| {
+                        const field = if (v == .string) v.string else "*";
+                        try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
+                    } else if (v == .string) {
+                        const parsed = parse_file_agg_str(v.string) orelse return error.InvalidAgg;
+                        try specs.append(arena, .{
+                            .out_name = k,
+                            .op = parsed.op,
+                            .field = parsed.field,
+                        });
+                    } else if (v == .object) {
+                        // Form 2: { "total_depth": { "sum": "depth" } }
+                        var vit = v.object.iterator();
+                        const first = vit.next() orelse return error.InvalidAgg;
+                        const op = std.meta.stringToEnum(AggOp, first.key_ptr.*) orelse
+                            return error.InvalidAgg;
+                        const field = if (first.value_ptr.* == .string) first.value_ptr.string else "*";
+                        try specs.append(arena, .{ .out_name = k, .op = op, .field = field });
+                    } else {
+                        return error.InvalidAgg;
+                    }
+                }
+            },
+            else => return error.InvalidAgg,
         }
     } else {
         // Default aggregate when group is given without agg: count

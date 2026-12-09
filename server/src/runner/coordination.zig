@@ -17341,12 +17341,12 @@ const QUERY_REFERENCE_GOOD = [_]QueryReferenceCase{
 const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     .{
         .code = "query{from=\"run\"}",
-        .want = "query: unknown entity run; entities: runs,",
+        .want = "Error: query: unknown table 'run'; did you mean 'runs'?",
         .bad = true,
     },
     .{
         .code = "query{from=\"runs\", select={\"cots\"}}",
-        .want = "query: unknown field cots in runs; fields: id,",
+        .want = "Error: query: all selected fields are unknown on 'runs'; did you mean 'cost'?",
         .bad = true,
     },
     .{
@@ -17356,7 +17356,7 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     },
     .{
         .code = "query{from=\"runs\", where={plan={eq=7}}}",
-        .want = "query: unknown operator eq on runs.plan",
+        .want = "Error: query: unknown operator 'eq' on 'plan'",
         .bad = true,
     },
     .{

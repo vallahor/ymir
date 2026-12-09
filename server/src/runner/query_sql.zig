@@ -1240,6 +1240,27 @@ const SqlBuilder = struct {
         return list.toOwnedSlice(b.arena);
     }
 
+    fn derive_agg_alias(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+        const s = std.mem.trim(u8, raw, " \t");
+        if (std.mem.findScalar(u8, s, '(')) |open| {
+            if (s.len > 0 and s[s.len - 1] == ')') {
+                const fname = std.mem.trim(u8, s[0..open], " \t");
+                const col = std.mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+                if (col.len == 0 or std.mem.eql(u8, col, "*")) {
+                    return if (fname.len > 0) fname else "count";
+                }
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(arena, fname);
+                try out.append(arena, '_');
+                for (col) |ch| {
+                    try out.append(arena, if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_');
+                }
+                return out.items;
+            }
+        }
+        return if (s.len > 0) s else "count";
+    }
+
     fn parse_agg(b: *SqlBuilder, alias: []const u8, spec: Value) BuildError!SqlAggSpec {
         if (!valid_ident(alias)) {
             return b.invalid(try b.arena.print(
@@ -1624,12 +1645,35 @@ const SqlBuilder = struct {
         }
 
         if (obj.get("agg")) |av| {
-            if (av != .object or av.object.count() == 0) {
-                return b.invalid("query: agg is a non-empty table of alias = {func = col}");
-            }
-            for (try sorted_object_keys(b.arena, av.object)) |alias| {
-                const spec = try b.parse_agg(alias, av.object.get(alias).?);
-                try b.aggs.append(b.arena, spec);
+            switch (av) {
+                .string => |s| {
+                    const alias = try derive_agg_alias(b.arena, s);
+                    const spec = try b.parse_agg(alias, av);
+                    try b.aggs.append(b.arena, spec);
+                },
+                .array => |arr| {
+                    if (arr.items.len == 0) {
+                        return b.invalid("query: agg is a non-empty table, string, or list of aggregates");
+                    }
+                    for (arr.items) |item| {
+                        if (item != .string) {
+                            return b.invalid("query: agg list entries must be strings like \"count(*)\"");
+                        }
+                        const alias = try derive_agg_alias(b.arena, item.string);
+                        const spec = try b.parse_agg(alias, item);
+                        try b.aggs.append(b.arena, spec);
+                    }
+                },
+                .object => {
+                    if (av.object.count() == 0) {
+                        return b.invalid("query: agg is a non-empty table of alias = {func = col}");
+                    }
+                    for (try sorted_object_keys(b.arena, av.object)) |alias| {
+                        const spec = try b.parse_agg(alias, av.object.get(alias).?);
+                        try b.aggs.append(b.arena, spec);
+                    }
+                },
+                else => return b.invalid("query: agg is a non-empty table of alias = {func = col}"),
             }
         }
         const has_agg = b.aggs.items.len > 0;
