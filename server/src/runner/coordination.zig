@@ -48,6 +48,10 @@ const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../subagent/housekeeping.zig");
 const lane_report_module = @import("../subagent/lane_report.zig");
 const worker_query = @import("../subagent/query.zig");
+const query_session = @import("query_session.zig");
+const query_sql = @import("query_sql.zig");
+const repo_query = @import("../scout/repo_query.zig");
+const scout_tool = @import("../scout/tool.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
 const policy_layers = @import("../policy/layers.zig");
@@ -79,6 +83,10 @@ session_db: []const u8,
 coordinator: Coordinator,
 coord: Coordinator.CoordCatalog = undefined,
 coord_ready: bool = false,
+/// Session-scoped state (QID pagination/refinement and cached SQLite schemas) for `query{}`.
+query_state: query_session.Session,
+/// Session scout for unified `query{}` repository/AST queries; null without a catalog.
+scout: ?*scout_tool.Scout = null,
 /// The user's question card of ask_user{}; null: this run has none (a worker).
 ask_card: ?*ask_card_module.Card = null,
 /// The project key of the backlog in planner.db; empty: the backlog is not read.
@@ -186,6 +194,7 @@ pub fn open(
         .session_db = options.session_db,
         .handoff_on_resume = options.handoff_on_resume,
         .db_notes = .{ .project_path = options.project_db, .planner_path = options.planner_db },
+        .query_state = .init(gpa),
         .coordinator = .{
             .db = db,
             .planner_db = planner_db,
@@ -233,6 +242,7 @@ pub fn deinit(coordination: *Coordination) void {
     coordination.drop_saved_wait();
     coordination.script_wait_request_bytes.deinit(coordination.gpa);
     coordination.script_wait_reply_bytes.deinit(coordination.gpa);
+    coordination.query_state.deinit();
     coordination.planner_db.close();
     coordination.db.close();
     coordination.* = undefined;
@@ -457,7 +467,7 @@ fn owner_helper_call(
         .decision => coordination.plan_action(arena, helper, args_json),
         .plan => coordination.plan(arena, args_json),
         .wait => coordination.wait_helper(arena, args_json, stop),
-        .query => coordination.query(arena, args_json),
+        .query => coordination.query_with(arena, args_json, stop, deadline_ms),
         .changes => coordination.changes_call(arena, args_json),
         .db => db_read.db(
             coordination.coordinator.query_place(),
@@ -2294,13 +2304,288 @@ fn wait_workers(
     return coordination.wait_helper(arena, args_json, stop);
 }
 
-fn query(
+const QueryBackend = enum { sql, repo };
+
+const RepoDispatchKey = enum {
+    path,
+    paths,
+    glob,
+    lang,
+    match,
+    inside,
+    not_inside,
+    contains,
+    literal,
+    captures,
+    recall,
+    cursor,
+    value,
+};
+
+const QueryRoute = union(enum) {
+    backend: QueryBackend,
+    err: []const u8,
+};
+
+fn active_scout(coordination: *Coordination) ?*scout_tool.Scout {
+    if (coordination.scout) |s| return s;
+    if (coordination.coordinator.scout) |ctx| return ctx.scout;
+    return null;
+}
+
+fn has_repo_handle(coordination: *Coordination, id: []const u8) bool {
+    const scout = coordination.active_scout() orelse return false;
+    const recall_store = scout.store orelse return false;
+    return recall_store.has_short(scout.session, id, scout.now_ms());
+}
+
+fn looks_like_scout_handle(s: []const u8) bool {
+    if (s.len < 5 or s[0] != 's') return false;
+    const dash = std.mem.findScalar(u8, s, '-') orelse return false;
+    if (dash < 2 or s.len - dash - 1 != 2) return false;
+    for (s[1..dash]) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    for (s[dash + 1 ..]) |c| {
+        if (!std.ascii.isAlphanumeric(c)) return false;
+    }
+    return true;
+}
+
+fn has_repo_dispatch_key(obj: std.json.ObjectMap) bool {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (std.meta.stringToEnum(RepoDispatchKey, entry.key_ptr.*) != null) return true;
+    }
+    return false;
+}
+
+fn route_handle(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+) Allocator.Error!QueryRoute {
+    if (coordination.query_state.qids.get(id) != null) return .{ .backend = .sql };
+    if (coordination.has_repo_handle(id)) return .{ .backend = .repo };
+    return .{
+        .err = try arena.print(
+            "query: unknown query handle '{s}' (not found in SQL or repo query session)",
+            .{id},
+        ),
+    };
+}
+
+fn classify_batch_item(
+    coordination: *Coordination,
+    obj: std.json.ObjectMap,
+    batch_ids: *const std.StringHashMapUnmanaged(void),
+    has_root_db: bool,
+) ?QueryBackend {
+    if (obj.get("db") != null) return .sql;
+    if (has_repo_dispatch_key(obj)) return .repo;
+    if (obj.get("continue")) |cv| {
+        if (cv == .string and cv.string.len > 0) {
+            if (coordination.query_state.qids.get(cv.string) != null) return .sql;
+            if (coordination.has_repo_handle(cv.string)) return .repo;
+        }
+    }
+    if (obj.get("from")) |fv| {
+        if (fv == .string and fv.string.len > 0) {
+            if (!has_root_db and repo_query.is_repo_entity(fv.string)) return .repo;
+            if (batch_ids.contains(fv.string)) return .repo;
+            if (coordination.query_state.qids.get(fv.string) != null) return .sql;
+            if (coordination.has_repo_handle(fv.string)) return .repo;
+            return .sql;
+        }
+    }
+    return null;
+}
+
+fn classify_batch(
+    coordination: *Coordination,
+    arena: Allocator,
+    root: std.json.ObjectMap,
+    qval: std.json.Value,
+) Allocator.Error!QueryRoute {
+    const has_root_db = root.get("db") != null;
+    var saw_sql = has_root_db;
+    var saw_repo = has_repo_dispatch_key(root);
+    var batch_ids: std.StringHashMapUnmanaged(void) = .empty;
+
+    switch (qval) {
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (item != .object) continue;
+                if (classify_batch_item(coordination, item.object, &batch_ids, has_root_db)) |b| {
+                    switch (b) {
+                        .sql => saw_sql = true,
+                        .repo => saw_repo = true,
+                    }
+                }
+                if (item.object.get("id")) |idv| {
+                    if (idv == .string and idv.string.len > 0) {
+                        try batch_ids.put(arena, idv.string, {});
+                    }
+                }
+            }
+        },
+        .object => |map| {
+            var it = map.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .object) continue;
+                if (classify_batch_item(
+                    coordination,
+                    entry.value_ptr.object,
+                    &batch_ids,
+                    has_root_db,
+                )) |b| {
+                    switch (b) {
+                        .sql => saw_sql = true,
+                        .repo => saw_repo = true,
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+
+    if (saw_sql and saw_repo) {
+        return .{
+            .err = "query: mixed SQL and repo items in queries batch are not supported; " ++
+                "split SQL/Ymir queries and repo/AST queries into separate query{} calls",
+        };
+    }
+    if (saw_repo) return .{ .backend = .repo };
+    if (saw_sql) return .{ .backend = .sql };
+    return .{ .backend = if (qval == .array) .repo else .sql };
+}
+
+fn classify_query(
+    coordination: *Coordination,
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+) Allocator.Error!QueryRoute {
+    if (obj.get("queries")) |qval| {
+        return classify_batch(coordination, arena, obj, qval);
+    }
+    if (obj.get("db") != null) return .{ .backend = .sql };
+    if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
+    if (obj.get("continue")) |cv| {
+        if (cv == .string and cv.string.len > 0) {
+            return route_handle(coordination, arena, cv.string);
+        }
+    }
+    if (obj.get("from")) |fv| {
+        if (fv == .string and fv.string.len > 0) {
+            if (repo_query.is_repo_entity(fv.string)) return .{ .backend = .repo };
+            if (coordination.query_state.qids.get(fv.string) != null) return .{ .backend = .sql };
+            if (coordination.has_repo_handle(fv.string)) return .{ .backend = .repo };
+            if (query_session.looks_like_qid(fv.string) or looks_like_scout_handle(fv.string)) {
+                return route_handle(coordination, arena, fv.string);
+            }
+        }
+    }
+    return .{ .backend = .sql };
+}
+
+fn inject_text_field(
+    arena: Allocator,
+    details_json: []const u8,
+    text: []const u8,
+) Allocator.Error![]const u8 {
+    if (details_json.len < 2 or details_json[0] != '{' or
+        details_json[details_json.len - 1] != '}')
+    {
+        return details_json;
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("{{\"text\":{f}", .{std.json.fmt(text, .{})}) catch return error.OutOfMemory;
+    if (details_json.len > 2) {
+        w.writeByte(',') catch return error.OutOfMemory;
+        w.writeAll(details_json[1..]) catch return error.OutOfMemory;
+    } else {
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+pub fn query(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    coordination.coordinator.backlog_project = coordination.backlog_project;
-    return coordination.coordinator.call(arena, .query, args_json);
+    return coordination.query_with(arena, args_json, null, null);
+}
+
+pub fn query_with(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: ?*const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) Allocator.Error!catalog_module.Result {
+    const text = if (args_json.len == 0) "{}" else args_json;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
+        .allocate = .alloc_always,
+    }) catch return .{
+        .failed = true,
+        .text = "query: invalid JSON arguments",
+    };
+    if (parsed != .object) return .{
+        .failed = true,
+        .text = "query: arguments must be a JSON object",
+    };
+
+    const routed = try classify_query(coordination, arena, parsed.object);
+    const backend = switch (routed) {
+        .backend => |b| b,
+        .err => |err_text| return .{ .failed = true, .text = err_text },
+    };
+
+    switch (backend) {
+        .sql => {
+            coordination.coordinator.backlog_project = coordination.backlog_project;
+            return query_sql.run_sql_query_value(
+                coordination.coordinator.query_place(),
+                coordination.io,
+                arena,
+                parsed,
+                .{
+                    .session = &coordination.query_state,
+                    .stop = stop,
+                    .deadline_ms = deadline_ms,
+                },
+            );
+        },
+        .repo => {
+            if (stop) |flag| {
+                if (flag.load(.acquire)) return .{ .failed = true, .text = "query: interrupted" };
+            }
+            if (deadline_ms) |limit_ms| {
+                if (std.Io.Timestamp.now(coordination.io, .awake).toMilliseconds() > limit_ms) {
+                    return .{ .failed = true, .text = "query: deadline exceeded" };
+                }
+            }
+            const scout = coordination.active_scout() orelse return .{
+                .failed = true,
+                .text = "query: repository/AST queries require an active session scout",
+            };
+            const res = try repo_query.run_repo_query_value(scout, arena, parsed, true, .{
+                .stop = stop,
+                .deadline_ms = deadline_ms,
+            });
+            const details = if (!res.failed and res.details_json.len > 0)
+                try inject_text_field(arena, res.details_json, res.text)
+            else
+                res.details_json;
+            return .{
+                .text = res.text,
+                .details_json = details,
+                .failed = res.failed,
+            };
+        },
+    }
 }
 
 fn changes_call(
@@ -23872,4 +24157,8 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     host.stop.store(true, .release);
     host_thread.join();
     joined = true;
+}
+
+test {
+    _ = @import("query_dispatch_test.zig");
 }

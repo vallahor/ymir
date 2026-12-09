@@ -78,8 +78,15 @@ const HEAD_SEARCH =
     \\  Search: tools.grep{pattern="main",path="src",glob="*.c"}; structured items have path,line,col,text,symbol,kind; expand="definition" adds def={name,kind,first,last}. tools.ls{path="src"}; tools.find{path="src",pattern="*.c"} (skips hidden and ignored folders).
     \\  Repo: git{base?, rev?, range?, paths?, names?, log?, show="REV:PATH", blame={path,from?,to?}} returns text; hunks=true: patches; no stat/diff/patch/staged fields (index: tools.bash{command="git diff --cached"}). dir="/path/to/worktree" switches repositories. lessons{about?, file?, symbol?, topic?, limit?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; tools.skill{load|select|drop|deselect="name"}.
     \\  Symbol history: git{history={path, symbol, n?}} traces a definition from HEAD.
-    \\  Ymir's own data (runs, events, mail, messages, plans, steps, criteria, entries, lessons, settings): query{from="runs", where={state="failed"}, select={"id","plan.title","error"}, limit=5} -> {rows,count,more,text}, no SQL, no schema lookup; contract("query"): fields. db{}: other databases.
-    \\
+++ "\n  Query: query{from=..., where?, select?, agg?, group?, having?, order?, limit?, " ++
+    "format?} -> {rows,count,more,qid,text}. Ymir data (runs, events, mail, messages, " ++
+    "plans, steps, criteria, entries, lessons, settings): query{from=\"runs\", " ++
+    "where={state=\"failed\"}, select={\"id\",\"plan.title\",\"error\"}, limit=5}; " ++
+    "generic SQLite: db=\"path.db\"|\"project\"|\"planner\"|\"session\", with={...}. " ++
+    "Repo/AST (files, symbols, calls, strings, comments, imports, refs, headings, " ++
+    "code_blocks, links, pairs, ast): query{from=\"calls\", path=\"src\", " ++
+    "where={callee=\"send\"}} or from=\"ast\", lang=\"zig\", match=\"(...)\". " ++
+    "Page/refine via continue=r.qid or from=r.qid; contract(\"query\"): full spec.\n\n" ++
     \\Examples:
     \\Edit and check: local p="src/a.c"; claim{paths={p}}; tools.edit{path=p,edits={{oldText="a = 1",newText="a = 2"},{oldText="a = 2",newText="a = 3"}}}; local ok,report=check{paths={p}}; text(report); if not ok then return end; text(tools.bash{command="<test>"})
     \\Small projection: local r=tools.grep({pattern="main",path="src"},{structured=true}); text(pick(r,{"path","line"}))
