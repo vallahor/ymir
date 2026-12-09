@@ -365,6 +365,7 @@ pub const Status = struct {
     full_access_highlight_s: i32 = 10,
     usage: Usage = .{},
     usage_popover: usage_view.Popover = .{},
+    cost_popover: CostPopover = .{},
     cost: ?f64 = null,
     tree_cost: ?wire.TreeCost = null,
     /// The terminal has the focus: the spinner turns only then.
@@ -657,6 +658,7 @@ pub const Status = struct {
         const priced = if (stats.cost_accounting) |account| account.unknown == 0 else false;
         status.cost = known_cost(stats.cost, priced);
         status.tree_cost = stats.tree_cost;
+        if (status.tree_cost == null) status.cost_popover.reset();
     }
 
     pub fn update_stats(status: *Status, stats: wire.StatsUpdatedData) void {
@@ -664,6 +666,7 @@ pub const Status = struct {
         status.context_window = stats.context_window;
         status.cost = known_cost(stats.cost, true);
         status.tree_cost = stats.tree_cost;
+        if (status.tree_cost == null) status.cost_popover.reset();
     }
 
     /// Effective total cost shown in the prompt status bar: `tree_cost.total` when present
@@ -699,7 +702,7 @@ pub const Status = struct {
     }
 
     fn draw_cost_part(
-        status: *const Status,
+        status: *Status,
         ctx: *Context,
         text: []const u8,
         small: ymui.element.LabelOptions,
@@ -709,10 +712,38 @@ pub const Status = struct {
         part.key = key;
         part.tag = "status_cost";
         const id = try ymui.label(ctx, @src(), text, part);
-        var tip_buf: [COST_TOOLTIP_BYTES_MAX]u8 = undefined;
-        if (status.cost_tooltip(&tip_buf)) |tip| {
-            try kit.Tooltip.new(id).text(tip).side(.above).show(ctx);
+        const tree = status.tree_cost orelse {
+            if (status.cost_popover.open or status.cost_popover.card != .none) {
+                status.cost_popover.reset();
+                ctx.refresh(@src());
+            }
+            return;
+        };
+        if (ctx.metrics.unit != .pixel) {
+            status.cost_popover.reset();
+            var tip_buf: [COST_TOOLTIP_BYTES_MAX]u8 = undefined;
+            if (status.cost_tooltip(&tip_buf)) |tip| {
+                try kit.Tooltip.new(id).text(tip).side(.above).show(ctx);
+            }
+            return;
         }
+        const hovering_chip = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+        const card_active = status.cost_popover.open and status.cost_popover.card != .none;
+        const hovering_card = if (card_active) card: {
+            var target = ctx.target_of(status.cost_popover.card) orelse break :card false;
+            target.layer = .menu;
+            break :card ctx.hovered(target);
+        } else false;
+        const open = ctx.support_hover and ctx.window_focused and (hovering_chip or hovering_card);
+        if (open != status.cost_popover.open) ctx.refresh(@src());
+        status.cost_popover.open = open;
+        const chip = ctx.box_of(id);
+        const row = ctx.box_of(status.row_id) orelse chip;
+        status.cost_popover.card = if (open and chip != null)
+            try draw_cost_popup(ctx, tree, chip.?, row.?)
+        else
+            .none;
+        if (open and chip == null) ctx.refresh(@src());
     }
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
@@ -783,6 +814,8 @@ pub const Status = struct {
             totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
             cost_index = count;
             count += 1;
+        } else {
+            status.cost_popover.reset();
         }
         var ring_action: StatusMore.Action = .none;
         if (status.context_window > 0 and pixels) {
@@ -955,6 +988,7 @@ pub const Status = struct {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
         var action: StatusMore.Action = .none;
         var more_drawn = false;
+        var cost_drawn = false;
         var gap: f32 = 0;
         var x: f32 = 0;
         for (line.kinds[0..line.count], widths, 0..) |kind, width, index| {
@@ -1003,6 +1037,7 @@ pub const Status = struct {
             } else if (kind == .cost) {
                 const text = status.format_text(&buffer, kind, line.text(index)).?;
                 try status.draw_cost_part(ctx, text, small, .{ .number = index });
+                cost_drawn = true;
             } else {
                 var label = small;
                 label.key = .{ .number = index };
@@ -1011,6 +1046,7 @@ pub const Status = struct {
             }
         }
         if (!more_drawn) status.more = .{};
+        if (!cost_drawn) status.cost_popover.reset();
         return action;
     }
 
@@ -1302,6 +1338,191 @@ pub fn draw_context_ring(ctx: *Context, percent: ?f64, text: []const u8) Error!v
     try kit.Gap.put_w(ctx, @src(), RING_GAP_PX * scale);
     const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
     _ = try ymui.label(ctx, @src(), text, label);
+}
+
+/// Hover state for the status bar cost breakdown popover.
+pub const CostPopover = struct {
+    open: bool = false,
+    card: ymui.Id = .none,
+
+    pub fn reset(popover: *CostPopover) void {
+        popover.* = .{};
+    }
+};
+
+const COST_POPUP_PX = 260;
+
+fn cost_share(part: f64, total: f64) f32 {
+    if (!std.math.isFinite(part) or !std.math.isFinite(total) or total <= 0 or part <= 0) {
+        return 0;
+    }
+    return @floatCast(std.math.clamp(part / total, 0.0, 1.0));
+}
+
+/// Structured cost breakdown card above the status bar, matching `provider_usage_popover`.
+fn draw_cost_popup(
+    ctx: *Context,
+    tree: wire.TreeCost,
+    chip: ymui.metrics.Rect,
+    row: ymui.metrics.Rect,
+) Error!ymui.Id {
+    const gap = ctx.metrics.px(6, 0);
+    const pad = ctx.metrics.gap(.md);
+    const row_pad = ctx.metrics.gap(.xs);
+    const row_height = ctx.label_size(.{}, "").height + row_pad;
+    const small_height = ctx.label_size(.{ .role = .small }, "").height + row_pad;
+    const bar_height = ctx.metrics.gap(.lg);
+    const section_gap = ctx.metrics.gap(.row_gap);
+    const note_gap = ctx.metrics.gap(.sm);
+    const slop = ctx.metrics.px(1, 0);
+    const faint: ymui.element.LabelOptions = .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    };
+
+    var total_buf: [PART_BYTES_MAX]u8 = undefined;
+    const total_text = std.mem.print(&total_buf, "${d:.2}", .{tree.total}) catch "$?";
+
+    const BreakdownRow = struct {
+        label: []const u8,
+        amount: f64,
+        share: f32,
+        color: ymui.command.ColorToken,
+    };
+    const breakdown = [_]BreakdownRow{
+        .{
+            .label = "Main session",
+            .amount = tree.main,
+            .share = cost_share(tree.main, tree.total),
+            .color = .accent,
+        },
+        .{
+            .label = "Subagents",
+            .amount = tree.subagents,
+            .share = cost_share(tree.subagents, tree.total),
+            .color = .muted,
+        },
+    };
+
+    var amount_bufs: [breakdown.len][PART_BYTES_MAX]u8 = undefined;
+    var share_bufs: [breakdown.len][PART_BYTES_MAX]u8 = undefined;
+    var amount_texts: [breakdown.len][]const u8 = undefined;
+    var share_texts: [breakdown.len][]const u8 = undefined;
+    for (breakdown, 0..) |item, index| {
+        amount_texts[index] = std.mem.print(
+            &amount_bufs[index],
+            "${d:.2}",
+            .{item.amount},
+        ) catch "$?";
+        const pct: u8 = @intFromFloat(@round(item.share * 100));
+        share_texts[index] = std.mem.print(&share_bufs[index], " · {d}%", .{pct}) catch "";
+    }
+
+    var note_buf: [PART_BYTES_MAX]u8 = undefined;
+    const unpriced_note: ?[]const u8 = if (tree.unknown > 0)
+        std.mem.print(&note_buf, "Unpriced calls: {d}", .{tree.unknown}) catch null
+    else
+        null;
+
+    var width = ctx.metrics.px(COST_POPUP_PX, 0);
+    const header_w = ctx.text_size(.small, "Session cost").width + gap +
+        ctx.text_size(.small, total_text).width;
+    width = @max(width, header_w + 2 * pad + slop);
+    for (breakdown, 0..) |item, index| {
+        const line_w = ctx.text_size(.ui, item.label).width + gap +
+            ctx.text_size(.ui, amount_texts[index]).width +
+            ctx.text_size(.ui, share_texts[index]).width;
+        width = @max(width, line_w + 2 * pad + slop);
+    }
+    if (unpriced_note) |note| {
+        width = @max(width, ctx.text_size(.small, note).width + 2 * pad + slop);
+    }
+    const frame = ctx.metrics.size;
+    if (frame.width > 0) width = @min(width, frame.width);
+
+    var height = 2 * pad + small_height + gap + 2 * (row_height + bar_height) + section_gap;
+    if (unpriced_note != null) height += note_gap + small_height;
+
+    const min_x = @max(0, row.x);
+    const row_right = row.x + row.width;
+    const right_bound = if (frame.width > 0) @min(row_right, frame.width) else row_right;
+    const max_x = @max(min_x, right_bound - width);
+    const x = std.math.clamp(chip.x - pad, min_x, max_x);
+    const y = @max(0, row.y - gap - height);
+
+    const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .anchored().left(x).top(y).layer(.menu).popup_shadow().semantic(.group)
+        .tag("status_cost_popover").flex_col()
+        .w(.{ .fixed = width }).h(.{ .fixed = height })
+        .p(.md).overflow_hidden()
+        .border_1().border_color(.border_focus).overlay_border()
+        .rounded(.card).bg(.surface));
+    defer card.end(ctx);
+
+    var tree_ui = elements.open(ctx);
+    defer tree_ui.close();
+    {
+        var head = try tree_ui.begin(
+            ctx,
+            div().w(.grow).h(.{ .fixed = small_height }).items_center(),
+        );
+        defer head.end(ctx);
+        _ = try ymui.label(ctx, @src(), "Session cost", faint);
+        try head.lower(ctx, div().w(.grow).h(.grow));
+        _ = try ymui.label(ctx, @src(), total_text, faint);
+    }
+    try kit.Gap.put_h(ctx, @src(), gap);
+
+    const bar_width = @max(0, width - 2 * pad);
+    for (breakdown, 0..) |item, index| {
+        if (index > 0) try tree_ui.lower(ctx, kit.Gap.h(section_gap).key(index * 2));
+        try tree_ui.lower(ctx, div().key(index * 2 + 1).w(.grow).h(.{ .fixed = row_height })
+            .items_center()
+            .child(elements.text(item.label).text_color(.muted).whitespace_nowrap())
+            .child(div().w(.grow).h(.grow))
+            .child(elements.text(amount_texts[index]).text_color(.text).whitespace_nowrap())
+            .child(elements.text(share_texts[index]).text_color(.faint_text).whitespace_nowrap()));
+        try draw_cost_bar(ctx, index, item.share, item.color, .{
+            .width = bar_width,
+            .height = bar_height,
+        });
+    }
+    if (unpriced_note) |note| {
+        try kit.Gap.put_h(ctx, @src(), note_gap);
+        _ = try ymui.label(ctx, @src(), note, faint);
+    }
+    return card.id;
+}
+
+/// A 6 px rounded proportion bar for one cost breakdown row.
+fn draw_cost_bar(
+    ctx: *Context,
+    index: usize,
+    fraction: f32,
+    color: ymui.command.ColorToken,
+    size: ymui.metrics.Size,
+) Error!void {
+    if (size.width <= 0 or size.height <= 0) return;
+    const canvas = try ymui.canvas_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .width = .{ .fixed = size.width },
+        .height = .{ .fixed = size.height },
+    });
+    defer ymui.canvas_end(ctx);
+    const track_height = ctx.metrics.px(6, 0);
+    const radius = track_height / 2;
+    const track: ymui.metrics.Rect = .{
+        .y = (size.height - track_height) / 2,
+        .width = size.width,
+        .height = track_height,
+    };
+    try canvas.draw_rect(track, .{ .fill = .border, .radius = radius });
+    if (fraction > 0) {
+        var used = track;
+        used.width = @min(track.width, @max(track.height, track.width * fraction));
+        try canvas.draw_rect(used, .{ .fill = color, .radius = radius });
+    }
 }
 
 /// The ring's diameter and the gap before its text, in logical px at a 20 px line.

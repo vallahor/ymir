@@ -408,7 +408,7 @@ test "status format: the live fields use the configured order" {
     try testing.expect(context.x < more.x);
 }
 
-test "status cost: tree_cost shows total and hover tooltip breaks down main vs subagents" {
+test "status cost: tree_cost shows total and hover popover breaks down main vs subagents" {
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("a");
@@ -419,23 +419,46 @@ test "status cost: tree_cost shows total and hover tooltip breaks down main vs s
     );
     try expect_cost(&app, "\"$1.25\"");
 
-    // Hovering the cost slot shows the Main session / Subagents / Total tooltip.
+    // Hovering the cost slot opens the structured popover card above the status bar.
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
     defer renderer.deinit();
     _ = try renderer.settle(ctx, &app);
+    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+
     try renderer.move_to(ctx, "status_cost");
     _ = try renderer.settle(ctx, &app);
-    renderer.clock_ms += 600;
+    const card_id = ctx.find_tag("status_cost_popover") orelse return error.MissingRegion;
+    const card = ctx.box_of(card_id) orelse return error.MissingBox;
+    const row = ctx.box_of(app.status.row_id) orelse return error.MissingBox;
+    try testing.expect(card.width > 0);
+    try testing.expect(card.height > 0);
+    try testing.expect(card.y + card.height < row.y);
+    try testing.expect(card.x >= 0);
+    try testing.expect(card.x + card.width <= metrics[1].size.width);
+    try testing.expect(app.status.cost_popover.open);
+
+    const record = renderer.recorded();
+    try testing.expect(std.mem.find(u8, record, "\"Session cost\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"$1.25\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"Main session\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"$0.40\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\" · 32%\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"Subagents\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"$0.85\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\" · 68%\"") != null);
+    try testing.expect(std.mem.find(u8, record, "Unpriced calls") == null);
+
+    // Moving onto the open popover card keeps it open.
+    try renderer.move_to(ctx, "status_cost_popover");
     _ = try renderer.settle(ctx, &app);
-    const tip_record = renderer.recorded();
-    try testing.expect(std.mem.find(u8, tip_record, "Main session: $0.40") != null);
-    try testing.expect(std.mem.find(u8, tip_record, "Subagents: $0.85") != null);
-    try testing.expect(std.mem.find(u8, tip_record, "Total: $1.25") != null);
-    try testing.expect(std.mem.find(u8, tip_record, "Unpriced calls") == null);
+    try testing.expect(ctx.find_tag("status_cost_popover") != null);
+    try testing.expect(app.status.cost_popover.open);
 
     // Live update_stats refreshes total cost and includes unpriced calls note when unknown > 0.
+    try renderer.move_to(ctx, "status_cost");
+    _ = try renderer.settle(ctx, &app);
     try update(
         &app,
         "a",
@@ -443,30 +466,97 @@ test "status cost: tree_cost shows total and hover tooltip breaks down main vs s
             "{\"main\":0.60,\"subagents\":1.90,\"total\":2.50,\"unknown\":2}}",
     );
     _ = try renderer.settle(ctx, &app);
-    renderer.clock_ms += 600;
-    _ = try renderer.settle(ctx, &app);
     const updated_record = renderer.recorded();
+    try testing.expect(ctx.find_tag("status_cost_popover") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\"Session cost\"") != null);
     try testing.expect(std.mem.find(u8, updated_record, "\"$2.50\"") != null);
-    try testing.expect(std.mem.find(u8, updated_record, "Main session: $0.60") != null);
-    try testing.expect(std.mem.find(u8, updated_record, "Subagents: $1.90") != null);
-    try testing.expect(std.mem.find(u8, updated_record, "Total: $2.50") != null);
-    try testing.expect(std.mem.find(u8, updated_record, "Unpriced calls: 2") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\"Main session\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\"$0.60\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\" · 24%\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\"Subagents\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\"$1.90\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\" · 76%\"") != null);
+    try testing.expect(std.mem.find(u8, updated_record, "\"Unpriced calls: 2\"") != null);
 
-    // Fallback when tree_cost is null uses status.cost and omits breakdown tooltip.
+    // Moving away closes the popover.
+    try renderer.move_to(ctx, "timeline");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+    try testing.expect(!app.status.cost_popover.open);
+    try testing.expectEqual(ymui.Id.none, app.status.cost_popover.card);
+
+    // Hovering when tree_cost is null uses status.cost and does not open status_cost_popover.
     try read_stats(&app, ",\"stats\":{\"cost\":0.75}");
     try testing.expectEqual(@as(?wire.TreeCost, null), app.status.tree_cost);
     try testing.expectEqual(@as(?f64, 0.75), app.status.effective_cost());
     var tip_buf: [Status.COST_TOOLTIP_BYTES_MAX]u8 = undefined;
     try testing.expectEqual(@as(?[]const u8, null), app.status.cost_tooltip(&tip_buf));
+    _ = try renderer.settle(ctx, &app);
+    try renderer.move_to(ctx, "status_cost");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+    try testing.expect(!app.status.cost_popover.open);
     try expect_cost(&app, "\"$0.75\"");
 
-    // Switching sessions clears tree_cost cleanly.
+    // Switching sessions while the popover is open resets tree_cost and popover state.
     try read_stats(
         &app,
         ",\"stats\":{\"cost\":0.40,\"tree_cost\":" ++
-            "{\"main\":0.40,\"subagents\":0.85,\"total\":1.25}}",
+            "{\"main\":0.40,\"subagents\":0.85,\"total\":1.25,\"unknown\":0}}",
     );
+    _ = try renderer.settle(ctx, &app);
+    try renderer.move_to(ctx, "status_cost");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(app.status.cost_popover.open);
     try app.set_current("b");
     try testing.expectEqual(@as(?wire.TreeCost, null), app.status.tree_cost);
+    try testing.expect(!app.status.cost_popover.open);
+    try testing.expectEqual(ymui.Id.none, app.status.cost_popover.card);
+    _ = try renderer.settle(ctx, &app);
+    try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
     try expect_cost(&app, null);
+}
+
+test "status cost: zero total popover and cell mode fallback render cleanly" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("a");
+    try read_stats(
+        &app,
+        ",\"stats\":{\"cost\":0,\"cost_accounting\":{\"unknown\":0},\"tree_cost\":" ++
+            "{\"main\":0,\"subagents\":0,\"total\":0,\"unknown\":0}}",
+    );
+
+    // Zero total in pixel mode opens cleanly without division by zero.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+        defer renderer.deinit();
+        _ = try renderer.settle(ctx, &app);
+        try renderer.move_to(ctx, "status_cost");
+        _ = try renderer.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("status_cost_popover") != null);
+        const record = renderer.recorded();
+        try testing.expect(std.mem.find(u8, record, "\"Session cost\"") != null);
+        try testing.expect(std.mem.find(u8, record, "\" · 0%\"") != null);
+    }
+
+    // Cell mode (TUI) renders cleanly and falls back to text tooltip instead of pixel popover.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var renderer: ymui.testing.Testing = .init(gpa, metrics[0]);
+        defer renderer.deinit();
+        _ = try renderer.settle(ctx, &app);
+        try renderer.move_to(ctx, "status_cost");
+        _ = try renderer.settle(ctx, &app);
+        renderer.clock_ms += 600;
+        _ = try renderer.settle(ctx, &app);
+        try testing.expectEqual(@as(?ymui.Id, null), ctx.find_tag("status_cost_popover"));
+        try testing.expect(!app.status.cost_popover.open);
+        const record = renderer.recorded();
+        try testing.expect(std.mem.find(u8, record, "\"$0.00\"") != null);
+        try testing.expect(std.mem.find(u8, record, "Main session: $0.00") != null);
+    }
 }
