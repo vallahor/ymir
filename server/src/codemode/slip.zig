@@ -843,7 +843,7 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
     const cases = [_][2][]const u8{
         // a quote inside a quoted string
         .{
-            "text(tools.read{path='it's'})",
+            "text(read{path='it's'})",
             "line 1: the ' before s ends the string '...' early: write [=[it's]=] or \"it's\"",
         },
         .{
@@ -855,7 +855,7 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         .{ "f{a=\"it's \\\"y\\\" \"z\" w\", b=1}", "write \"it's \\\"y\\\" \\\"z\\\" w\"" },
         // a long string's closer inside its text
         .{
-            "tools.edit{path=\"a\", old=[=[x = t[1]=] y]=], new=\"b\"}",
+            "edit{path=\"a\", old=[=[x = t[1]=] y]=], new=\"b\"}",
             "line 1: the [=[ string of line 1 ends at the ]=] on line 1, which its own text " ++
                 "holds: open and close it one level up, [==[ ... ]==]",
         },
@@ -872,20 +872,20 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         },
         // a closer with no opener, a bracket left open
         .{
-            "tools.bash{command=\"ls\"})",
-            "line 1: this ) closes nothing: tools.bash{...} (line 1) already ended at its }; " ++
-                "drop the ), write tools.bash{command=\"ls\"}, or wrap the call: " ++
-                "text(tools.bash{...})",
+            "run{cmd=\"ls\"})",
+            "line 1: this ) closes nothing: run{...} (line 1) already ended at its }; " ++
+                "drop the ), write run{cmd=\"ls\"}, or wrap the call: " ++
+                "text(run{...})",
         },
         .{
             "text(json.encode(load(\"g\")))}",
             "line 1: this } closes nothing: text(...) (line 1) already ended at its ); drop the " ++
                 "}, write …(json.encode(load(\"g\")))",
         },
-        .{ "text(tools.read{path=\"a\", x=\"say \"hi:\" b\"})", "write [=[say \"hi:\" b]=]" },
-        .{ "text(tools.read{path='old':'x'})", "" },
+        .{ "text(read{path=\"a\", x=\"say \"hi:\" b\"})", "write [=[say \"hi:\" b]=]" },
+        .{ "text(read{path='old':'x'})", "" },
         .{
-            "text(tools.grep{pattern=\"case \\\\\"get\\\\\"|x\", glob=\"*.odin\"})",
+            "text(grep{pattern=\"case \\\\\"get\\\\\"|x\", glob=\"*.odin\"})",
             "line 1: the \" before get ends the string \"...\" early: write 'case " ++
                 "\\\\\"get\\\\\"|x', or the text as meant, with no escapes, in a long string " ++
                 "[=[ ... ]=]",
@@ -897,9 +897,9 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
                 "with } after }",
         },
         .{
-            "tools.edit{path=\"a\", old=\"b\"\nlocal x = 1",
+            "edit{path=\"a\", old=\"b\"\nlocal x = 1",
             "line 2: the " ++
-                "{ that opens at line 1 (tools.edit{) is still open at this local: close it " ++
+                "{ that opens at line 1 (edit{) is still open at this local: close it " ++
                 "with } after \"b\", write …s.edit{path=\"a\", old=\"b\"}",
         },
         .{

@@ -74,10 +74,10 @@ fn key_of(text: []const u8) u64 {
     return std.hash.Wyhash.hash(0, text);
 }
 
-const NO_FIELD_HOW = "': tools.NAME{...} returns text; tools.NAME(args, {structured=true}) " ++
+const NO_FIELD_HOW = "': NAME{...} returns text; NAME(args, {structured=true}) " ++
     "returns tool-specific data (plain read: .lines strings, .total; symbol/outline/region " ++
-    "read: .items, no top-level .lines/.text; symbols or kinds+body: item.text; grep: .items; " ++
-    "bash: .exit, .text, .tail, .spill)";
+    "read: .items, no top-level .lines/.text; symbols or kinds+body: item.text; grep: .rows; " ++
+    "run: .exit, .text, .tail, .spill)";
 
 /// The error for a data field of a text that has no such field.
 pub fn no_field(ev: *Eval, key: []const u8) Error {

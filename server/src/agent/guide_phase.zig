@@ -1558,7 +1558,7 @@ test "guide phase: only a call-shaped done line becomes the verify snippet; pros
         "check{paths={\"a}\"}}",
         done_call("Done when: check{paths={\"a}\"}} passes"),
     );
-    try testing.expectEqualStrings("tools.bash(x)", done_call("Done when: tools.bash(x)."));
+    try testing.expectEqualStrings("run(x)", done_call("Done when: run(x)."));
     try testing.expectEqualStrings("", done_call("Done when: tests{unclosed"));
     var state: State = .init(testing.allocator);
     defer state.deinit();

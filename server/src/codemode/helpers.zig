@@ -41,26 +41,14 @@ pub const Helper = enum {
     // data
     pick,
     lines,
-    read_lines,
-    around,
-    region,
-    outline,
-    refs,
-    where,
-    read_all,
-    read_json,
-    jsonl,
     fmt,
     signature,
     contract,
-    replace_all,
-    edit_files,
     // processes and checks
     check,
     tests,
     gate,
     steps,
-    tail,
     wait_for,
     procs,
     disk,
@@ -69,7 +57,6 @@ pub const Helper = enum {
     stacks,
     // the repository and the project's knowledge
     git,
-    git_data,
     search,
     lessons,
     lesson,
@@ -211,47 +198,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "lines(path or text): for line, n in lines(p) do ... end",
         .returns = "an iterator of (line, n)",
     },
-    .read_lines = .{
-        .fields = &.{ "path", "lines" },
-        .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}",
-        .returns = "{path, items={{line, text}}, total, missing, text}",
-    },
-    .around = .{
-        .fields = &.{ "path", "pattern", "before", "after", "max" },
-        .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}",
-        .returns = "the lines around each match as text",
-    },
-    .region = .{
-        .fields = &.{ "path", "line", "region" },
-        .usage = "region{path=\"src/a.odin\", line=120}",
-        .returns = "the definition around the line",
-    },
-    .outline = .{
-        .fields = &.{ "path", "kinds" },
-        .usage = "outline{path=\"src/a.odin\"}",
-        .returns = "the definitions of the file",
-    },
-    .refs = .{
-        .fields = &.{ "name", "path" },
-        .usage = "refs{name=\"old_name\", path=\"src\"}",
-        .returns = "{items, text, source, by_file, summary}",
-    },
-    .where = .{
-        .fields = &.{ "text", "path", "glob", "max" },
-        .usage = "where{text=\"no such file\", path=\"src\"}",
-        .returns = "{items, outside, text}",
-    },
-    .read_all = .{ .fields = null, .usage = "read_all(path)", .returns = "the file's exact bytes" },
-    .read_json = .{
-        .fields = null,
-        .usage = "read_json(path)",
-        .returns = "the file's JSON value",
-    },
-    .jsonl = .{
-        .fields = null,
-        .usage = "jsonl(path): for v in jsonl(p) do ... end",
-        .returns = "an iterator of the JSON value of each line that is not blank",
-    },
     .fmt = .{
         .fields = null,
         .usage = "fmt(format, ...)",
@@ -266,16 +212,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = null,
         .usage = "contract(name): a tool or helper name",
         .returns = "{name, fields, required, usage, returns}",
-    },
-    .replace_all = .{
-        .fields = null,
-        .usage = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?}",
-        .returns = "{total, files, written, text}",
-    },
-    .edit_files = .{
-        .fields = null,
-        .usage = "edit_files{paths or glob, steps, expect?, dry?}",
-        .returns = "{total, files, missing, written, text}",
     },
     .check = .{
         .fields = &.{"paths"},
@@ -297,11 +233,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "steps{{\"build\", \"make\"}, {\"test\", \"make test\", seconds=600}, \"make " ++
             "lint\", seconds=N}",
         .returns = "{ok, failed?, not_run, steps={{name, command, ok, exit, tail}}, text}",
-    },
-    .tail = .{
-        .fields = &.{ "path", "n", "match", "regex" },
-        .usage = "tail{path=\"run.log\", n=30, match=\"ERROR\"}",
-        .returns = "{items={{line, text}}, text, total?}",
     },
     .wait_for = .{
         .fields = &.{
@@ -351,12 +282,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "git" ++
             "{base?, rev?, range?, paths?, names?, log?, show=\"REV:PATH\", " ++
             "blame={path,from?,to?}}",
-        .returns = "the git output as text",
-    },
-    .git_data = .{
-        .fields = &GIT_FIELDS,
-        .usage = "git_data{the fields of git}",
-        .returns = "{text, command}",
+        .returns = "the git output as text (or structured table with {structured=true})",
     },
     .search = .{
         .fields = &.{ "query", "q", "text", "in", "limit", "k", "n" },
@@ -407,7 +333,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "the details of the last call, null without details, nil before any call",
     },
     .wait = .{
-        .fields = &.{ "ids", "mail", "seconds", "call", "timeout" },
+        .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg" },
         .usage = "wait{mail=true, seconds?, call?}",
         .returns = "mail text, or nil and the text after the time",
     },
@@ -641,14 +567,10 @@ pub const Coordination = struct {
 
 /// The items pick keeps when no max is given.
 const PICK_MAX: i64 = 200;
-/// The most lines one read_lines call gives.
-const READ_LINES_MAX: i64 = 400;
 /// The longest wait of wait_for, in seconds.
 const WAIT_S_MAX: i64 = 3600;
 /// The most processes procs gives.
 const PROCS_MAX: usize = 2000;
-/// The most lines tail gives.
-const TAIL_MAX: i64 = 2000;
 /// The output lines steps keeps of each step.
 const STEP_TAIL_LINES: usize = 20;
 /// The lines of a failed step's tail in the steps text.
@@ -680,7 +602,7 @@ const FIELD_SETS = blk: {
     for (std.enums.values(Helper)) |helper| {
         // History has its own argument form but must also pass the literal-call check.
         const fields: []const []const u8 = switch (helper) {
-            .git, .git_data => &(GIT_FIELDS ++ .{"history"}),
+            .git => &(GIT_FIELDS ++ .{"history"}),
             else => ACCEPTED.get(helper),
         };
         var pairs: [fields.len + 1]struct { []const u8 } = undefined;
@@ -712,10 +634,10 @@ pub fn is_field(helper: Helper, key: []const u8) bool {
 const GitAlias = enum { cwd, show };
 
 /// A key the helper takes as one of its fields when that field is not given: cwd= is dir= of
-/// git and git_data.
+/// git.
 pub fn is_alias(helper: Helper, key: []const u8) bool {
     return switch (helper) {
-        .git, .git_data => std.meta.stringToEnum(GitAlias, key) == .cwd,
+        .git => std.meta.stringToEnum(GitAlias, key) == .cwd,
         else => false,
     };
 }
@@ -830,25 +752,13 @@ const Context = struct {
 const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .pick = lua_pick,
     .lines = lua_lines,
-    .read_lines = lua_read_lines,
-    .around = lua_around,
-    .region = lua_region,
-    .outline = lua_outline,
-    .refs = lua_refs,
-    .where = lua_where,
-    .read_all = null,
-    .read_json = null,
-    .jsonl = lua_jsonl,
     .fmt = null,
     .signature = lua_signature,
     .contract = lua_contract,
-    .replace_all = null,
-    .edit_files = null,
     .check = lua_check,
     .tests = lua_tests,
     .gate = lua_gate,
     .steps = lua_steps,
-    .tail = lua_tail,
     .wait_for = lua_wait_for,
     .procs = lua_procs,
     .disk = lua_disk,
@@ -856,7 +766,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .headless = lua_headless,
     .stacks = lua_stacks,
     .git = lua_git,
-    .git_data = lua_git,
     .search = lua_search,
     .lessons = lua_lessons,
     .lesson = lua_lesson,
@@ -893,12 +802,10 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .commitment = null,
 });
 
-/// Binds the native helpers as globals over `tools` (the script's tools table), then sets
-/// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
-/// the other helpers are bound.
+/// Binds the native helpers as bare globals over `helper_tools` (the internal catalog table).
+/// Call it after the other helpers are bound.
 pub fn setup(
     ev: *Eval,
-    tools: TableId,
     helper_tools: TableId,
     catalog_tools: []const catalog_module.Tool,
     read_file: ReadFile,
@@ -1003,13 +910,6 @@ pub fn setup(
         const f = try lib.builtin(ev, entry[0], entry[1]);
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, entry[0], f);
-    }
-    for (TOOL_ALIASES) |name| {
-        if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
-        const global = value.raw_get_str(&ev.o, ev.globals, name);
-        if (global.kind == .function or global.kind == .table) {
-            try value.raw_set_str(&ev.o, ev.arena, tools, name, global);
-        }
     }
     try catalog_globals(ev, catalog_tools, with_catalog);
 }
@@ -1136,16 +1036,7 @@ fn lua_workflow_action(
     return lib.ret1(ev, decoded);
 }
 
-/// The helpers that `tools.NAME` also names when no tool has the name.
-const TOOL_ALIASES = [_][]const u8{
-    "lessons",    "lesson",  "steps",      "gate",      "pick",     "read_lines",
-    "decision",   "claim",   "check",      "around",    "outline",  "region",
-    "refs",       "where",   "read_all",   "read_json", "jsonl",    "replace_all",
-    "edit_files", "search",  "me",         "parent",    "siblings", "db",
-    "query",      "changes", "transcript", "tests",     "headless", "git",
-    "git_data",   "stacks",  "tail",       "wait_for",  "procs",    "store",
-    "load",
-};
+
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
 const StrictTool = enum { msg, plan, claim, read_link, decisions };
@@ -1206,7 +1097,7 @@ pub fn path_shown(ev: *const Eval, v: Value) []const u8 {
 
 pub fn exit_line_text(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return arena.print(
-        "read_all({s}): this is the last line of a tools.bash result (its exit and time), not a " ++
+        "read({s}): this is the last line of a run result (its exit and time), not a " ++
             "path: skip lines that start with \"[exit \"",
         .{path},
     );
@@ -1391,7 +1282,6 @@ const Required = struct { field: []const u8, choice: []const u8 = "" };
 /// The fields the helper needs, each named in the error of the field check when not given.
 fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
     return switch (helper) {
-        .read_lines => &.{ .{ .field = "path" }, .{ .field = "lines" } },
         .msg => &.{.{ .field = "text" }},
         .query => if (get(ev, t, "continue").kind != .nil or
             get(ev, t, "recall").kind != .nil or
@@ -1672,6 +1562,8 @@ const Call = struct {
     /// Lua code called the helper: an error of a helper that `at_caller` names gives the line
     /// of that call, as error(msg, 2) does. Called by pcall or another built-in, no position.
     from_lua: bool,
+    /// Caller passed `{structured=true}` as the second argument (e.g. `git({...}, {structured=true})`).
+    structured: bool = false,
 
     fn of(ev: *Eval, f: FuncId) Call {
         const index = @backingInt(f);
@@ -1807,14 +1699,14 @@ const Call = struct {
     fn path_of(c: Call, path_value: Value) LuaFailure![]const u8 {
         const ev = c.ev;
         if (path_value.kind != .string or path_value.n == 0) return switch (c.helper) {
-            .lines, .jsonl => c.failf("{s}: a path string is required", .{c.name()}),
+            .lines => c.failf("{s}: a path string is required", .{c.name()}),
             else => c.failf(
                 "{s}({s}): a path string is required",
                 .{ c.name(), path_shown(ev, path_value) },
             ),
         };
         const path = try ev.arena.dupe(u8, value.as_str(&ev.o, path_value));
-        if (c.helper != .jsonl and std.mem.startsWith(u8, path, "[exit ")) {
+        if (std.mem.startsWith(u8, path, "[exit ")) {
             return c.fail(try exit_line_text(ev.arena, path));
         }
         return path;
@@ -2299,673 +2191,11 @@ fn lua_line_next(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     return lib.ret2(ev, line, get(ev, t, "n"));
 }
 
-/// jsonl(path): a table of the JSON values of the lines that are not blank, read page by page.
-/// A call gives the next value; t[i] reads up to the i-th. The metatable is the cursor and holds
-/// the count read.
-fn lua_jsonl(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const mt = try c.cursor(lib.arg(args, 0));
-    const values = try new_table(ev);
-    const call = try lib.builtin(ev, "jsonl", jsonl_call);
-    const index = try lib.builtin(ev, "jsonl", jsonl_index);
-    ev.o.natives.items(.state)[ev.o.native_index(@backingInt(call.u.func))] = c.context;
-    ev.o.natives.items(.state)[ev.o.native_index(@backingInt(index.u.func))] = c.context;
-    try put(ev, mt, "__call", call);
-    try put(ev, mt, "__index", index);
-    try put(ev, mt, "count", value.int_value(0));
-    ev.o.tables.items(.mt)[@backingInt(values)] = mt;
-    return lib.ret1(ev, value.table_value(values));
-}
-
-/// The next JSON value of a jsonl table, nil past the last line.
-fn jsonl_pull(ev: *Eval, context: *Context, mt: TableId, from_lua: bool) LuaFailure!Value {
-    // The lines of the file bound the loop.
-    while (try cursor_next(ev, context, mt, "jsonl", from_lua)) |line| {
-        if (!has_text(value.as_str(&ev.o, line))) continue;
-        switch (try json.decode_text(ev, line, line.n)) {
-            .ok => |v| return v,
-            .err => {
-                const path = try text_of(ev, get(ev, mt, "path"));
-                const msg = try ev.arena.print(
-                    "jsonl({s}) line {d}: JSON decode failed",
-                    .{ path, get(ev, mt, "n").u.i },
-                );
-                return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
-            },
-        }
-    }
-    return NIL;
-}
-
-/// Keeps v as the next value of the jsonl table t.
-fn jsonl_keep(ev: *Eval, t: TableId, mt: TableId, v: Value) LuaFailure!void {
-    const count = get(ev, mt, "count").u.i + 1;
-    try put(ev, mt, "count", value.int_value(count));
-    try set_at(ev, t, count, v);
-}
-
-fn jsonl_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const from_lua = ev.builtin_lua;
-    const t = lib.arg(args, 0);
-    assert(t.kind == .table);
-    const mt = meta.table_mt(ev, t.u.t);
-    const v = try jsonl_pull(ev, context_of(ev, f), mt, from_lua);
-    if (v.kind != .nil) try jsonl_keep(ev, t.u.t, mt, v);
-    return lib.ret1(ev, v);
-}
-
-fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const from_lua = ev.builtin_lua;
-    const t = lib.arg(args, 0);
-    const k = lib.arg(args, 1);
-    assert(t.kind == .table);
-    if (k.kind != .int) return lib.ret1(ev, NIL);
-    const mt = meta.table_mt(ev, t.u.t);
-    // Each pull reads a line or ends: the lines of the text bound the loop.
-    while (get(ev, mt, "count").u.i < k.u.i) {
-        const v = try jsonl_pull(ev, context_of(ev, f), mt, from_lua);
-        if (v.kind == .nil) return lib.ret1(ev, NIL);
-        try jsonl_keep(ev, t.u.t, mt, v);
-    }
-    return lib.ret1(ev, value.raw_get(&ev.o, t.u.t, k));
-}
-
-/// The first and last line of one read_lines item: N, "N" or "A-B".
-fn range_of(ev: *Eval, item: Value) ?[2]i64 {
-    if (item.kind == .int) return .{ item.u.i, item.u.i };
-    if (item.kind != .string) return null;
-    const s = std.mem.trim(u8, value.as_str(&ev.o, item), &std.ascii.whitespace);
-    if (all_digits(s)) {
-        const n = std.fmt.parseInt(i64, s, 10) catch return null;
-        return .{ n, n };
-    }
-    const dash = std.mem.findScalar(u8, s, '-') orelse return null;
-    const a = std.mem.trim(u8, s[0..dash], &std.ascii.whitespace);
-    const b = std.mem.trim(u8, s[dash + 1 ..], &std.ascii.whitespace);
-    if (!all_digits(a) or !all_digits(b)) return null;
-    return .{
-        std.fmt.parseInt(i64, a, 10) catch return null,
-        std.fmt.parseInt(i64, b, 10) catch return null,
-    };
-}
-
-fn first_less(_: void, x: [2]i64, y: [2]i64) bool {
-    return x[0] < y[0];
-}
-
-/// read_lines{path, lines}: {path, items={{line, text}}, total, missing, text}; the text has
-/// the numbered lines, then the asked lines past the end.
-fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const t = try c.named(lib.arg(args, 0));
-    const path = get(ev, t, "path");
-    if (path.kind != .string or path.n == 0) return c.fail(
-        comptime SPECS.get(.read_lines).usage ++ ": path is a file",
-    );
-    const want = try c.required(t, "lines");
-    var ranges: std.ArrayList([2]i64) = .empty;
-    if (want.kind == .table) {
-        const count = value.raw_len(&ev.o, want.u.t);
-        var i: i64 = 1;
-        while (i <= count) : (i += 1) {
-            const item = at(ev, want.u.t, i);
-            if (item.kind == .nil) break;
-            try ranges.append(ev.arena, try read_range(c, item));
-        }
-    } else {
-        try ranges.append(ev.arena, try read_range(c, want));
-    }
-    std.mem.sort([2]i64, ranges.items, {}, first_less);
-    var count: i64 = 0;
-    var last: i64 = 0;
-    for (ranges.items) |r| {
-        if (r[1] <= last) continue;
-        const first = @max(r[0], last + 1);
-        const length = r[1] - first + 1;
-        if (length > READ_LINES_MAX - count) return c.failf(
-            "read_lines: more than {d} lines; ask for fewer",
-            .{READ_LINES_MAX},
-        );
-        count += length;
-        last = r[1];
-    }
-    const items = try new_list(ev);
-    const missing = try new_list(ev);
-    var out: std.ArrayList(u8) = .empty;
-    var past: std.ArrayList(u8) = .empty;
-    var total = NIL;
-    last = 0;
-    for (ranges.items) |r| {
-        if (r[1] <= last) continue;
-        const first = @max(r[0], last + 1);
-        const page = try line_span_page(c, path, first, r[1]);
-        if (page.total.kind != .nil) total = page.total;
-        var it: LineIter = .{ .s = page.content };
-        var n = first;
-        while (true) {
-            if (it.next()) |line| {
-                if (out.items.len > 0) try out.append(ev.arena, '\n');
-                try out.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(n)), line });
-                const item = try new_table(ev);
-                try put(ev, item, "line", value.int_value(n));
-                try put_text(ev, item, "text", line);
-                try set_at(ev, items, @intCast(value.raw_len(&ev.o, items) + 1), value.table_value(item));
-            } else {
-                if (past.items.len > 0) try past.appendSlice(ev.arena, ", ");
-                try past.print(ev.arena, "{d}", .{n});
-                try set_at(ev, missing, @intCast(value.raw_len(&ev.o, missing) + 1), value.int_value(n));
-            }
-            if (n == r[1]) break;
-            n += 1;
-        }
-        last = r[1];
-    }
-    if (past.items.len > 0) {
-        if (out.items.len > 0) try out.append(ev.arena, '\n');
-        try out.appendSlice(ev.arena, "[past the end");
-        if (total.kind == .int) try out.print(ev.arena, " ({d} lines)", .{total.u.i});
-        try out.print(ev.arena, ": {s}]", .{past.items});
-    }
-    const result = try new_table(ev);
-    try put(ev, result, "path", path);
-    try put(ev, result, "items", value.table_value(items));
-    try put(ev, result, "total", total);
-    try put(ev, result, "missing", value.table_value(missing));
-    try put_text(ev, result, "text", out.items);
-    return lib.ret1(ev, text_result(ev, result));
-}
-
-const SpanPage = struct { content: []const u8, total: Value };
-
-// reference: src/cm_lib/tools.odin:1080
-fn line_span_page(c: Call, path: Value, first: i64, last: i64) LuaFailure!SpanPage {
-    const ev = c.ev;
-    const fields = try new_table(ev);
-    try put(ev, fields, "path", path);
-    try put(ev, fields, "offset", value.int_value(first));
-    try put(ev, fields, "limit", value.int_value(last - first + 1));
-    try put(ev, fields, "raw", value.TRUE);
-    const page = try c.call_tool("read", value.table_value(fields), true);
-    if (!value.truthy(try get_field(ev, page, "ok"))) {
-        const failure = try text_of(ev, try get_field(ev, page, "text"));
-        return c.context.tool_error(ev, .read, failure);
-    }
-    const content = try get_field(ev, page, "content");
-    if (content.kind != .string) return c.fail("read_lines: read gave no exact content");
-    const next = try get_field(ev, page, "next");
-    const end = try get_field(ev, page, "last");
-    if (next.kind == .int and end.kind == .int and end.u.i < last) return c.failf(
-        "read_lines: incomplete page; ask for fewer lines near {d}",
-        .{next.u.i},
-    );
-    var total = try get_field(ev, page, "total");
-    if (total.kind == .nil and next.kind == .nil and end.kind == .int and end.u.i >= first) {
-        total = end;
-    }
-    return .{ .content = try text_of(ev, content), .total = total };
-}
-
-fn read_range(c: Call, item: Value) LuaFailure![2]i64 {
-    const r = range_of(c.ev, item) orelse return no_range(c, item);
-    if (r[0] < 1 or r[1] < r[0]) return no_range(c, item);
-    return r;
-}
-
-fn no_range(c: Call, item: Value) LuaFailure {
-    return c.failf(
-        "read_lines: {s} is no line or range; lines={{12, \"40-45\"}}",
-        .{try shown(c.ev, item)},
-    );
-}
-
-const Window = struct { first: Value, last: Value };
-const WindowOp = enum { add, subtract };
-
-fn window_op(a: Value, b: Value, op: WindowOp) Value {
-    if (a.kind == .int and b.kind == .int) return value.int_value(switch (op) {
-        .add => a.u.i +% b.u.i,
-        .subtract => a.u.i -% b.u.i,
-    });
-    const x = value.to_float(a);
-    const y = value.to_float(b);
-    return value.float_value(switch (op) {
-        .add => x + y,
-        .subtract => x - y,
-    });
-}
-
-fn window_count(ev: *Eval, v: Value, comptime before: bool) LuaFailure!Value {
-    if (value.to_number(&ev.o, v)) |n| return n;
-    const op = if (before) "sub" else "add";
-    const name = if (before) "before" else "after";
-    const msg = if (v.kind == .string)
-        "attempt to " ++ op ++ " a 'number' with a 'string'"
-    else
-        try ev.arena.print("attempt to perform arithmetic on a {s} value (local '" ++ name ++
-            "')", .{value.type_name(v)});
-    // This arithmetic fails inside the helper, not at the script's call site.
-    const AROUND_ARITHMETIC_LINE = 891;
-    return eval.throw(ev, try ev.arena.print(
-        "[string \"ymir-prelude\"]:{d}: {s}",
-        .{ AROUND_ARITHMETIC_LINE, msg },
-    ));
-}
-
-/// Grep one file without expansion. Only a numeric prefix before the first colon names a hit.
-fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const given = lib.arg(args, 0);
-    const usage = SPECS.get(.around).usage;
-    if (!is_table(ev, given)) return c.fail(usage);
-    const path = get(ev, given.u.t, "path");
-    const pattern = get(ev, given.u.t, "pattern");
-    if (path.kind != .string or pattern.kind != .string) return c.fail(usage);
-    const t = try c.named(given);
-    const one = value.int_value(1);
-    const before = either(get(ev, t, "before"), value.int_value(3));
-    const after = either(get(ev, t, "after"), value.int_value(12));
-    const grep_args = try new_table(ev);
-    try put_text(ev, grep_args, "expand", "none");
-    try put(ev, grep_args, "limit", either(get(ev, t, "max"), value.int_value(20)));
-    // Keep the legacy request field so field validation reports its removal.
-    try put(ev, grep_args, "list", value.TRUE);
-    try put(ev, grep_args, "path", path);
-    try put(ev, grep_args, "pattern", pattern);
-    const found = try c.call_tool("grep", value.table_value(grep_args), false);
-    var lines = std.mem.splitScalar(u8, try tostring(ev, found), '\n');
-    var windows: std.ArrayList(Window) = .empty;
-    while (lines.next()) |line| {
-        const prefix, _ = std.mem.cutScalar(u8, line, ':') orelse continue;
-        const n = value.str_to_number(prefix) orelse continue;
-        const start = window_op(n, try window_count(ev, before, true), .subtract);
-        const first = if (value.lt_num(one, start)) start else one;
-        const last = window_op(n, try window_count(ev, after, false), .add);
-        if (windows.items.len > 0) {
-            const w = &windows.items[windows.items.len - 1];
-            if (!value.lt_num(window_op(w.last, one, .add), first)) {
-                if (value.lt_num(w.last, last)) w.last = last;
-                continue;
-            }
-        }
-        try windows.append(ev.arena, .{ .first = first, .last = last });
-    }
-    if (windows.items.len == 0) return lib.ret1(ev, found);
-    var out: std.ArrayList(u8) = .empty;
-    for (windows.items, 0..) |w, i| {
-        const read_args = try new_table(ev);
-        try put(
-            ev,
-            read_args,
-            "limit",
-            window_op(window_op(w.last, w.first, .subtract), one, .add),
-        );
-        try put(ev, read_args, "offset", w.first);
-        try put(ev, read_args, "path", path);
-        const part = try tostring(ev, try c.call_tool("read", value.table_value(read_args), false));
-        if (i > 0) try out.appendSlice(ev.arena, "\n…\n");
-        try out.appendSlice(ev.arena, part);
-    }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
-}
-
-// ---- code structure: region, outline, refs and where call the read and grep definition forms.
-
-/// The named arguments of a code structure helper; a value that is no table raises its usage.
-fn structure_args(c: Call, given: Value) LuaFailure!TableId {
-    if (!is_table(c.ev, given)) return c.fail(SPECS.get(c.helper).usage);
-    return c.named(given);
-}
-
-/// A string field: its value, or the usage error when it is no string or empty.
-fn text_field(c: Call, t: TableId, field: []const u8) LuaFailure!Value {
-    const v = try c.required(t, field);
-    if (v.kind != .string or v.n == 0) return c.failf(
-        "{s}: {s} is a string; {s}",
-        .{ c.name(), field, SPECS.get(c.helper).usage },
-    );
-    return v;
-}
-
-/// The read tool owns the text, including its rendering of a filtered outline.
-fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const given = try wrapped(ev, lib.arg(args, 0), "path", null);
-    const t = try structure_args(c, given);
-    const path = get(ev, t, "path");
-    if (path.kind != .string) return c.fail(SPECS.get(.outline).usage);
-    const request = try new_table(ev);
-    try put(ev, request, "kinds", get(ev, t, "kinds"));
-    try put(ev, request, "outline", value.TRUE);
-    try put(ev, request, "path", path);
-    const r = try c.call_tool("read", value.table_value(request), false);
-    return lib.ret1(ev, try meta.tostring_meta(ev, r));
-}
-
-fn lua_region(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const t = try structure_args(c, lib.arg(args, 0));
-    const path = get(ev, t, "path");
-    const line = get(ev, t, "line");
-    const n = if (line.kind == .nil) get(ev, t, "region") else line;
-    if (path.kind != .string or (n.kind != .int and n.kind != .float)) {
-        return c.fail(SPECS.get(.region).usage);
-    }
-    const request = try new_table(ev);
-    try put(ev, request, "path", path);
-    try put(ev, request, "region", n);
-    const r = try c.call_tool("read", value.table_value(request), false);
-    return lib.ret1(ev, try meta.tostring_meta(ev, r));
-}
-
-/// The prelude's grep limits of refs and where.
-const REFS_GREP_LIMIT: i64 = 5000;
-const WHERE_GREP_LIMIT: i64 = 2000;
-/// Files the refs summary names.
-const REFS_FILES_SHOWN: usize = 10;
-const REFS_NAME_ERROR = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier";
-const WHERE_TEXT_ERROR = "where{text=\"no such file\", path=\"src\"}: text is the literal text " ++
-    "to find";
-
-const ReferenceKind = enum { definition, call, use };
-
-/// The first grep of where and refs as the reference sends it: a plain literal grep of the path
-/// ("." when it is nil or false) with no expansion; its text lists the hit lines.
-fn literal_grep(
-    c: Call,
-    pattern: Value,
-    path: Value,
-    glob: Value,
-    limit: i64,
-) LuaFailure![]const u8 {
-    const ev = c.ev;
-    const grep_args = try new_table(ev);
-    try put(ev, grep_args, "pattern", pattern);
-    if (value.truthy(path)) try put(ev, grep_args, "path", path) else try put_text(
-        ev,
-        grep_args,
-        "path",
-        ".",
-    );
-    try put(ev, grep_args, "glob", glob);
-    try put(ev, grep_args, "literal", value.TRUE);
-    try put(ev, grep_args, "limit", value.int_value(limit));
-    try put_text(ev, grep_args, "expand", "none");
-    return tostring(ev, try c.call_tool("grep", value.table_value(grep_args), false));
-}
-
-/// The count of the decimal digits at the start of `text`.
-fn digit_count(text: []const u8) usize {
-    for (text, 0..) |ch, index| {
-        if (!std.ascii.isDigit(ch)) return index;
-    }
-    return text.len;
-}
-
 fn contains_text(list: []const []const u8, text: []const u8) bool {
     for (list) |item| {
         if (std.mem.eql(u8, item, text)) return true;
     }
     return false;
-}
-
-/// The extension of a path (its last dot and the word after it), or "".
-fn path_extension(path: []const u8) []const u8 {
-    const dot = std.mem.findScalarLast(u8, path, '.') orelse return "";
-    if (dot == path.len - 1) return "";
-    for (path[dot + 1 ..]) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return "";
-    }
-    return path[dot..];
-}
-
-const RefsFile = struct {
-    path: []const u8,
-    total: u32 = 0,
-    definition: u32 = 0,
-    call: u32 = 0,
-    use: u32 = 0,
-};
-
-fn refs_file_less(_: void, a: RefsFile, b: RefsFile) bool {
-    if (a.total != b.total) return a.total > b.total;
-    return std.mem.order(u8, a.path, b.path) == .lt;
-}
-
-// reference: src/cm_lib/tools.odin:1193
-fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const given = try wrapped(ev, lib.arg(args, 0), "name", null);
-    if (!is_table(ev, given)) return c.fail("refs{...}: give a table with fields name, path");
-    const fields = try c.named(given);
-    const name_value = try c.required(fields, "name");
-    if (name_value.kind != .string or name_value.n == 0) return c.fail(REFS_NAME_ERROR);
-    const name = try text_of(ev, name_value);
-    for (name) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '$') return c.fail(
-            REFS_NAME_ERROR,
-        );
-    }
-    const path = get(ev, fields, "path");
-    const listed = try literal_grep(c, name_value, path, NIL, REFS_GREP_LIMIT);
-    const default_path = if (value.truthy(path)) try tostring(ev, path) else ".";
-    const paths = try new_list(ev);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    // The grep result bounds the scan. Keep the first occurrence of each candidate path.
-    var lines = std.mem.splitScalar(u8, listed, '\n');
-    while (lines.next()) |line| {
-        const location = where_location(line) orelse continue;
-        const candidate = if (location.path.len > 0) location.path else default_path;
-        const entry = try seen.getOrPut(ev.arena, candidate);
-        if (!entry.found_existing) {
-            const index = value.raw_len(&ev.o, paths) + 1;
-            try set_at(ev, paths, index, try value.str_copy(&ev.o, ev.arena, candidate));
-        }
-    }
-    const query = try new_table(ev);
-    try put(ev, query, "name", name_value);
-    try put(ev, query, "paths", value.table_value(paths));
-    const request = try new_table(ev);
-    try put(ev, request, "refs", value.table_value(query));
-    const answer = try c.call_tool("code_outline", value.table_value(request), false);
-    const decoded = try json.decode(ev, answer);
-    if (!is_table(ev, decoded)) return c.failf(
-        "bad argument #1 to 'for iterator' (table expected, got {s})",
-        .{type_word(ev, decoded)},
-    );
-    try summarize_refs(c, decoded.u.t, name_value, name);
-    return lib.ret1(ev, text_result(ev, decoded.u.t));
-}
-
-fn summarize_refs(c: Call, out: TableId, name_value: Value, name: []const u8) LuaFailure!void {
-    const ev = c.ev;
-    const items = get(ev, out, "items");
-    const count = if (is_table(ev, items)) value.raw_len(&ev.o, items.u.t) else 0;
-    var files: std.ArrayList(RefsFile) = .empty;
-    var indices: std.StringHashMapUnmanaged(usize) = .empty;
-    var definition: ?TableId = null;
-    var index: i64 = 1;
-    while (index <= count) : (index += 1) {
-        const item = at(ev, items.u.t, index);
-        const path = try tostring(ev, try get_field(ev, item, "path"));
-        const entry = try indices.getOrPut(ev.arena, path);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = files.items.len;
-            try files.append(ev.arena, .{ .path = path });
-        }
-        const file = &files.items[entry.value_ptr.*];
-        file.total += 1;
-        const kind = try get_field(ev, item, "kind");
-        if (kind.kind != .string) continue;
-        switch (std.meta.stringToEnum(ReferenceKind, try text_of(ev, kind)) orelse continue) {
-            .definition => {
-                file.definition += 1;
-                if (definition == null) definition = item.u.t;
-            },
-            .call => file.call += 1,
-            .use => file.use += 1,
-        }
-    }
-    const answer = if (definition) |item|
-        try lsp_references(c, files.items, item, name_value)
-    else
-        null;
-    var source = get(ev, out, "source");
-    if (answer) |lsp_text| {
-        try put_text(ev, out, "text", lsp_text);
-        source = try value.str_copy(&ev.o, ev.arena, "lsp");
-    } else if (source.kind == .nil) {
-        source = try value.str_copy(&ev.o, ev.arena, "tree-sitter");
-    }
-    try put(ev, out, "source", source);
-    try refs_by_file(ev, out, files.items, count, name, try tostring(ev, source));
-}
-
-fn refs_by_file(
-    ev: *Eval,
-    out: TableId,
-    files: []RefsFile,
-    count: i64,
-    name: []const u8,
-    source: []const u8,
-) LuaFailure!void {
-    std.mem.sort(RefsFile, files, {}, refs_file_less);
-    var summary: std.ArrayList(u8) = .empty;
-    try summary.print(
-        ev.arena,
-        "{d} references of {s} in {d} files ({s})",
-        .{ count, name, files.len, source },
-    );
-    const by_file = try new_list(ev);
-    for (files, 0..) |file, index| {
-        if (index < REFS_FILES_SHOWN) {
-            try summary.appendSlice(ev.arena, if (index == 0) ": " else "; ");
-            try summary.print(ev.arena, "{s} {d} ({d} def, {d} call, {d} use)", .{
-                file.path, file.total, file.definition, file.call, file.use,
-            });
-        }
-        const row = try new_table(ev);
-        try put_text(ev, row, "path", file.path);
-        try put(ev, row, "total", value.int_value(file.total));
-        try put(ev, row, "definition", value.int_value(file.definition));
-        try put(ev, row, "call", value.int_value(file.call));
-        try put(ev, row, "use", value.int_value(file.use));
-        try set_at(ev, by_file, @intCast(index + 1), value.table_value(row));
-    }
-    if (files.len > REFS_FILES_SHOWN) try summary.print(
-        ev.arena,
-        "; {d} more files",
-        .{files.len - REFS_FILES_SHOWN},
-    );
-    try put(ev, out, "by_file", value.table_value(by_file));
-    try put_text(ev, out, "summary", summary.items);
-}
-
-/// An LSP answer replaces only the text and source, and only for one language.
-fn lsp_references(
-    c: Call,
-    files: []const RefsFile,
-    definition: TableId,
-    name: Value,
-) LuaFailure!?[]const u8 {
-    const ev = c.ev;
-    if (!c.has_tool("lsp")) return null;
-    const path = get(ev, definition, "path");
-    const extension = path_extension(try tostring(ev, path));
-    if (extension.len == 0) return null;
-    for (files) |file| {
-        if (!std.mem.eql(u8, path_extension(file.path), extension)) return null;
-    }
-    const request = try new_table(ev);
-    try put_text(ev, request, "action", "references");
-    try put(ev, request, "path", path);
-    try put(ev, request, "line", get(ev, definition, "line"));
-    try put(ev, request, "symbol", name);
-    const answer = try c.call_tool("lsp", value.table_value(request), true);
-    if (!value.truthy(try get_field(ev, answer, "ok"))) return null;
-    const raw_text = try get_field(ev, answer, "text");
-    if (raw_text.kind != .string) return null;
-    const text = try text_of(ev, raw_text);
-    const digits = digit_count(text);
-    if (digits == 0) return null;
-    const suffix = text[digits..];
-    if (std.mem.startsWith(u8, suffix, " reference in") or
-        std.mem.startsWith(u8, suffix, " references in")) return text;
-    return null;
-}
-
-// reference: src/cm_lib/tools.odin:972
-fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const given = lib.arg(args, 0);
-    const fields = try c.named(
-        if (given.kind == .string) try wrapped(ev, given, "text", null) else given,
-    );
-    const needle = try c.required(fields, "text");
-    if (needle.kind != .string or needle.n == 0) return c.fail(WHERE_TEXT_ERROR);
-    const path = get(ev, fields, "path");
-    const listed = try literal_grep(c, needle, path, get(ev, fields, "glob"), WHERE_GREP_LIMIT);
-    const default_path = if (value.truthy(path)) path else try value.str_copy(&ev.o, ev.arena, ".");
-    const hits = try new_list(ev);
-    var count: i64 = 0;
-    var lines = std.mem.splitScalar(u8, listed, '\n');
-    while (lines.next()) |line| {
-        const location = where_location(line) orelse continue;
-        const line_number = if (std.fmt.parseInt(i64, location.digits, 10)) |integer|
-            value.int_value(integer)
-        else |_| blk: {
-            const decimal = std.fmt.parseFloat(f64, location.digits) catch continue;
-            if (!std.math.isFinite(decimal)) continue;
-            break :blk value.float_value(decimal);
-        };
-        const row = try new_table(ev);
-        if (location.path.len == 0) try put(ev, row, "path", default_path) else try put_text(ev, row, "path", location.path);
-        try put(ev, row, "line", line_number);
-        count += 1;
-        try set_at(ev, hits, count, value.table_value(row));
-    }
-    if (count == 0) {
-        const out = try new_table(ev);
-        try put_text(ev, out, "text", listed);
-        try put(ev, out, "items", value.table_value(hits));
-        try put(ev, out, "outside", value.table_value(try new_list(ev)));
-        return lib.ret1(ev, text_result(ev, out));
-    }
-    const query = try new_table(ev);
-    try put(ev, query, "text", needle);
-    try put(ev, query, "hits", value.table_value(hits));
-    try put(ev, query, "max", get(ev, fields, "max"));
-    const request = try new_table(ev);
-    try put(ev, request, "where", value.table_value(query));
-    const answer = try c.call_tool("code_outline", value.table_value(request), false);
-    const decoded = try json.decode(ev, answer);
-    return lib.ret1(ev, if (is_table(ev, decoded)) text_result(ev, decoded.u.t) else decoded);
-}
-
-const WhereLocation = struct { path: []const u8, digits: []const u8 };
-
-fn where_location(text: []const u8) ?WhereLocation {
-    for (text, 0..) |byte, colon| {
-        if (byte != ':') continue;
-        const start = colon + 1;
-        const end = start + digit_count(text[start..]);
-        if (start < end and end < text.len and text[end] == ':') {
-            if (colon == 0) break;
-            return .{ .path = text[0..colon], .digits = text[start..end] };
-        }
-    }
-    const end = digit_count(text);
-    if (end == 0 or end == text.len or text[end] != ':') return null;
-    return .{ .path = "", .digits = text[0..end] };
-}
-
-/// NAME of tools.NAME or async.NAME, else the name itself.
-fn tool_part(name: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, name, "tools.") or std.mem.startsWith(
-        u8,
-        name,
-        "async.",
-    )) return name["tools.".len..];
-    return name;
 }
 
 /// The catalog entry for a bare discovery name, including tools that are not nested
@@ -3154,9 +2384,7 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         .text => |text| text,
         .missing => |why| return eval.throw(ev, why),
     };
-    // tools.NAME, NAME, and SIGNATURE_ALIAS give the same example and share one dedup slot.
-    const bare = tool_part(name);
-    const canonical = SIGNATURE_ALIAS.get(bare) orelse bare;
+    const canonical = SIGNATURE_ALIAS.get(name) orelse name;
     const full = if (try session_example(ev.arena, c.context, canonical)) |example|
         try with_example(ev.arena, name, text, example)
     else
@@ -3196,17 +2424,21 @@ const SCHEMA_TYPES = std.StaticStringMap(SchemaType).initComptime(.{
     .{ "object", .object },
 });
 
-/// Synthesizes a compact copy-paste Lua call `text(tools.<name>{req1=..., ...})` from a tool's
+/// Synthesizes a compact copy-paste Lua call `text(<name>{req1=..., ...})` from a tool's
 /// JSON schema required fields (or up to 2 optional fields when none are required).
 fn synthesize_tool_example(
     arena: Allocator,
     tool: catalog_module.Tool,
 ) Allocator.Error!?[]const u8 {
+    const call_name = if (catalog_module.mcp_display_parts(tool.name, tool.description)) |disp|
+        try arena.print("mcp.{s}.{s}", .{ disp.server, disp.member })
+    else
+        tool.name;
     const parsed = try parse_schema(arena, tool.schema_json);
     const fields = (try schema_fields_of(arena, parsed)) orelse
-        return try arena.print("text(tools.{s}{{}})", .{tool.name});
+        return try arena.print("text({s}{{}})", .{call_name});
     var w: std.ArrayList(u8) = .empty;
-    try w.print(arena, "text(tools.{s}{{", .{tool.name});
+    try w.print(arena, "text({s}{{", .{call_name});
     const list = if (fields.required.len > 0) fields.required else fields.names;
     const max_fields: usize = if (fields.required.len > 0) 4 else 2;
     const cap_fields = @min(list.len, max_fields);
@@ -3277,11 +2509,8 @@ pub fn signature(
     tools: []const catalog_module.Tool,
     name: []const u8,
 ) Allocator.Error!Signature {
-    const bare = tool_part(name);
-    const native = bare.len < name.len;
-    const lookup_name = SIGNATURE_ALIAS.get(bare) orelse bare;
-    const known = if ((native and VERB_TOOLS.has(lookup_name)) or
-        !unified_tool_available(tools, lookup_name))
+    const lookup_name = SIGNATURE_ALIAS.get(name) orelse name;
+    const known = if (!unified_tool_available(tools, lookup_name))
         null
     else
         help.SIGNATURES.get(lookup_name);
@@ -3298,31 +2527,30 @@ pub fn signature(
         try tool_signature(arena, tool, &report);
     } else return .{ .missing = try unknown_tool_text(arena, lookup_name) };
 
-    const helper_args = help.ARGUMENTS.has(bare) or help.ARGS_OF.has(bare);
-    const returns = help.RETURNS.has(bare);
-    if (if (native) returns and !helper_args else returns or helper_args) {
-        const label = if (native) try arena.print("tools.{s}", .{bare}) else bare;
-        try report.print(arena, help.DATA_POINTER, .{label});
+    const helper_args = help.ARGUMENTS.has(name) or help.ARGS_OF.has(name);
+    const returns = help.RETURNS.has(name);
+    if (returns or helper_args) {
+        try report.print(arena, help.DATA_POINTER, .{name});
     }
-    if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
     const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
         .{ "workflow", {} },
         .{ "workflow.start", {} },
         .{ "workflow.run", {} },
         .{ "workflow.resume", {} },
     });
-    if (WORKFLOW_GUIDE_NAMES.has(bare)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
-    try report.appendSlice(arena, @import("root_signature.zig").of(bare));
+    if (WORKFLOW_GUIDE_NAMES.has(name)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
+    try report.appendSlice(arena, @import("root_signature.zig").of(name));
     return .{ .text = report.items };
 }
 
 fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) Allocator.Error!void {
     if (tool.nested_refusal) |reason| return report.print(arena, "{s}: {s}", .{ tool.name, reason });
-    // The codemode catalog gives scout its discovery schema and guide, not the provider ones.
-    const scout = std.mem.eql(u8, tool.name, "scout");
-    try report.print(arena, "tools.{s}(args:", .{tool.name});
-    const schema_json = if (scout) scout_schema(tool) else tool.schema_json;
-    try schema_type(arena, try parse_schema(arena, schema_json), 0, report);
+    if (catalog_module.mcp_display_parts(tool.name, tool.description)) |disp| {
+        try report.print(arena, "mcp.{s}.{s}(args:", .{ disp.server, disp.member });
+    } else {
+        try report.print(arena, "{s}(args:", .{tool.name});
+    }
+    try schema_type(arena, try parse_schema(arena, tool.schema_json), 0, report);
     try report.appendSlice(arena, ", options?:{structured?:boolean}) -> string (default) | ");
     if (help.STRUCTURED.get(tool.name)) |structured| {
         try report.appendSlice(arena, structured);
@@ -3334,15 +2562,10 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
         try report.append(arena, '}');
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
-    // Only scout and the coordination tools add their description; a native tool's form is
-    // the call alone.
-    const ToolInfo = enum { scout, subagent, msg, plan, claim, read_link, decisions };
+    // Only coordination tools add their description; a native tool's form is the call alone.
+    const ToolInfo = enum { subagent, msg, plan, claim, read_link, decisions };
     if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
-        const description = if (info == .scout and shipped_scout(tool))
-            help.SCOUT_QUERY_GUIDE
-        else
-            tool.description;
-        try report.print(arena, "\n{s}", .{description});
+        try report.print(arena, "\n{s}", .{tool.description});
         if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
     }
 }
@@ -3358,29 +2581,22 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const c: Call = .of(ev, f);
     const v = lib.arg(args, 0);
     if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
-    const full_name = try text_of(ev, v);
-    const name = tool_part(full_name);
-    const native = name.len < full_name.len;
+    const name = try text_of(ev, v);
     const args_of = help.ARGS_OF.get(name);
-    const want = if (native) name else args_of orelse name;
+    const want = args_of orelse name;
     const tool = if (discovery_tool(c.context.catalog, want)) |entry|
         (if (entry.nested_refusal == null) entry else null)
     else
         null;
-    const git_verb: ?git_ops.Verb = if (!native and std.mem.startsWith(u8, name, "git."))
+    const git_verb: ?git_ops.Verb = if (std.mem.startsWith(u8, name, "git."))
         std.meta.stringToEnum(git_ops.Verb, name["git.".len..])
     else
         null;
-    const helper_args = if (native or !unified_tool_available(c.context.catalog, name))
+    const helper_args = if (!unified_tool_available(c.context.catalog, name))
         null
     else
         help.ARGUMENTS.get(name);
-    const is_helper = !native and
-        (helper_args != null or args_of != null or git_verb != null or tool == null);
-    if (native and tool == null) return eval.throw(ev, try ev.arena.print(
-        "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools",
-        .{name},
-    ));
+    const is_helper = helper_args != null or args_of != null or git_verb != null or tool == null;
     const has_help = helper_args != null or args_of != null or git_verb != null or
         (unified_tool_available(c.context.catalog, name) and help.SIGNATURES.has(name));
     if (is_helper and !has_help) {
@@ -3399,15 +2615,13 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         const variant = [_]help.Variant{.{ .fields = verb.allowed_fields(), .required = &.{} }};
         try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
     } else {
-        const has_schema = if (tool) |t| try tool_arguments(ev, data, name, t, !native and args_of != null, &report) else false;
+        const has_schema = if (tool) |t| try tool_arguments(ev, data, name, t, args_of != null, &report) else false;
         if (!has_schema) {
             try put(ev, data, "unknown", bool_value(true));
             try report.print(ev.arena, "{s} args: unknown (signature(\"{s}\") describes them)\n", .{ name, name });
         }
     }
-    const own_returns = if (native and (args_of != null or help.ARGUMENTS.has(name)))
-        null
-    else if (git_verb != null)
+    const own_returns = if (git_verb != null)
         "{\"default\":{\"type\":\"table\",\"fields\":[\"ok\",\"exit\",\"action\"," ++
             "\"sha\",\"branch\",\"changed\",\"conflicts\",\"stdout\",\"stderr\",\"text\"]}}"
     else
@@ -3460,25 +2674,12 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
     try put(ev, data, "variants", value.table_value(variants));
 }
 
-// Only the shipped receiver needs a more detailed discovery form than its call schema.
-fn shipped_scout(tool: catalog_module.Tool) bool {
-    return std.mem.eql(u8, tool.schema_json, @import("../scout/tool.zig").SCHEMA);
-}
-
-fn scout_schema(tool: catalog_module.Tool) []const u8 {
-    return if (shipped_scout(tool)) help.SCOUT_QUERY_SCHEMA else tool.schema_json;
-}
-
 fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_module.Tool, args_of: bool, report: *Report) LuaFailure!bool {
     const target = catalog_module.CallName.decode(tool.name);
-    const scout = target == .scout;
-    const schema = try parse_schema(
-        ev.arena,
-        if (scout) scout_schema(tool) else tool.schema_json,
-    );
+    const schema = try parse_schema(ev.arena, tool.schema_json);
     const fields = try schema_fields_of(ev.arena, schema) orelse return false;
-    const source = if (scout) "scout discovery schema" else if (args_of)
-        try ev.arena.print("tools.{s} schema", .{tool.name})
+    const source = if (args_of)
+        try ev.arena.print("{s} schema", .{tool.name})
     else
         "native schema";
     const types = try new_table(ev);
@@ -4882,7 +4083,7 @@ fn gate_output(c: Call, spill: Value) LuaFailure![]const u8 {
     if (path.len == 0) return c.fail("lines: a path string is required");
     if (std.mem.findScalar(u8, path, '\n') != null) return path;
     if (std.mem.startsWith(u8, path, "[exit ")) return c.failf(
-        "read_all({s}): this is the last line of a tools.bash result (its exit and time), not " ++
+        "read({s}): this is the last line of a run result (its exit and time), not " ++
             "a path: skip lines that start with \"[exit \"",
         .{path},
     );
@@ -6734,115 +5935,6 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return lib.ret1(ev, text_result(ev, out));
 }
 
-/// tail{path, n, match, regex} or tail(path): the last lines of a log, or its last matches.
-fn lua_tail(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    var given = lib.arg(args, 0);
-    if (given.kind == .string) {
-        const t = try new_table(ev);
-        try put(ev, t, "path", given);
-        given = value.table_value(t);
-    }
-    const t = try c.named(given);
-    const path = try c.required(t, "path");
-    const n_value = either(get(ev, t, "n"), value.int_value(30));
-    if (n_value.kind != .int or n_value.u.i < 1 or n_value.u.i > TAIL_MAX) return c.fail(
-        "tail: n is a count of lines (30)",
-    );
-    const n = n_value.u.i;
-    // A path that is no text is its text form: a table or a function is its type name, and the
-    // file test of the command names it.
-    const path_text = switch (path.kind) {
-        .string, .int, .float, .bool => try tostring(ev, path),
-        else => value.type_name(path),
-    };
-    const p = try quote(ev.arena, path_text);
-    const pattern = get(ev, t, "match");
-    var command: std.ArrayList(u8) = .empty;
-    try command.print(
-        ev.arena,
-        "[ -f {s} ] || {{ echo \"no such file: \"{s}; exit 2; }}; ",
-        .{ p, p },
-    );
-    if (pattern.kind != .nil) {
-        const flag: []const u8 = if (value.truthy(get(ev, t, "regex"))) "E" else "F";
-        try command.print(
-            ev.arena,
-            "grep -n{s} -e {s} -- {s} | tail -n {d}",
-            .{ flag, try quote(ev.arena, try tostring(ev, pattern)), p, n },
-        );
-    } else {
-        try command.print(ev.arena, "awk 'END{{print NR}}' {s} && tail -n {d} {s}", .{ p, n, p });
-    }
-    const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", command.items);
-    const r = try c.call_tool("bash", value.table_value(bash_args), true);
-    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
-    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
-    const ok = value.truthy(try get_field(ev, r, "ok"));
-    // A failed command gives the whole bash text without a Lua location.
-    if (!ok) {
-        const text_value = try get_field(ev, r, "text");
-        const failed_text = if (text_value.kind == .nil) output else try tostring(ev, text_value);
-        return eval.throw(ev, try ev.arena.print("tail: {s}", .{failed_text}));
-    }
-    const items = try new_list(ev);
-    var count: i64 = 0;
-    var text: std.ArrayList(u8) = .empty;
-    var total: ?i64 = null;
-    var it: LineIter = .{ .s = output };
-    if (pattern.kind == .nil) {
-        const first = it.next();
-        if (first != null and all_digits(first.?)) total = std.fmt.parseInt(
-            i64,
-            first.?,
-            10,
-        ) catch null;
-        if (total == null) return c.failf("tail: {s}", .{output});
-        var got: std.ArrayList([]const u8) = .empty;
-        while (it.next()) |line| try got.append(ev.arena, line);
-        for (got.items, 1..) |line, i| {
-            try add_line(
-                ev,
-                items,
-                &count,
-                &text,
-                total.? - @as(i64, @intCast(got.items.len)) + @as(i64, @intCast(i)),
-                line,
-            );
-        }
-    } else {
-        while (it.next()) |line| {
-            const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-            if (!all_digits(line[0..colon])) continue;
-            const number = std.fmt.parseInt(i64, line[0..colon], 10) catch continue;
-            try add_line(ev, items, &count, &text, number, line[colon + 1 ..]);
-        }
-    }
-    const out = try new_table(ev);
-    try put(ev, out, "items", value.table_value(items));
-    try put_text(ev, out, "text", text.items);
-    if (total) |x| try put(ev, out, "total", value.int_value(x));
-    return lib.ret1(ev, text_result(ev, out));
-}
-
-/// One {line, text} item of tail and its "%6d\t%s" line.
-fn add_line(
-    ev: *Eval,
-    items: TableId,
-    count: *i64,
-    text: *std.ArrayList(u8),
-    number: i64,
-    line: []const u8,
-) LuaFailure!void {
-    const item = try new_table(ev);
-    try put(ev, item, "line", value.int_value(number));
-    try put_text(ev, item, "text", line);
-    count.* += 1;
-    try set_at(ev, items, count.*, value.table_value(item));
-    if (text.items.len > 0) try text.append(ev.arena, '\n');
-    try text.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(@max(number, 0))), line });
-}
 
 /// A whole count from 0 to WAIT_S_MAX (an integral float counts), or null.
 fn whole_seconds(v: Value) ?i64 {
@@ -8497,7 +7589,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         try git_option_ref(c, rev);
         if (symbols) return git_show_symbols_command(c, g, value.as_str(&ev.o, show));
         const from = try git_count(c, t, "from", 1);
-        if (c.helper == .git_data) {
+        if (c.structured) {
             const spec = try quote(arena, value.as_str(&ev.o, show));
             return arena.print(
                 "{s} cat-file -e {s} && {s} cat-file blob {s} | awk -v f={d} '" ++
@@ -8555,17 +7647,17 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             g,
             scope.items,
             if (base.kind == .string) value.as_str(&ev.o, base) else null,
-            log + @as(i64, @intFromBool(c.helper == .git_data or files)),
+            log + @as(i64, @intFromBool(c.structured or files)),
             context,
             hunks,
             files,
             symbols,
-            c.helper == .git_data,
+            c.structured,
         );
         if (dir.kind != .string) return worktree;
         return std.mem.concat(arena, u8, &.{ try git_directory_check(ev, dir, g), worktree });
     }
-    if (c.helper == .git_data or files) {
+    if (c.structured or files) {
         try git_history_records(arena, &command, .{
             .git = g,
             .source = source,
@@ -8583,7 +7675,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         source,
         scope.items,
     );
-    if (c.helper == .git_data or filtered or files or symbols) {
+    if (c.structured or filtered or files or symbols) {
         if (hunks) {
             try command.print(arena, "{s}{{ {s}{s}; }} | head -n {d} | head -c {d}", .{
                 git_report.NEXT,
@@ -8828,13 +7920,17 @@ fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
     const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, text));
     if (!is_table(ev, decoded)) return lib.ret1(ev, decoded);
     // As every data helper: text() of the table shows its text.
-    if (c.helper == .git_data) return lib.ret1(ev, text_result(ev, decoded.u.t));
+    if (c.structured) return lib.ret1(ev, text_result(ev, decoded.u.t));
     return lib.ret1(ev, try get_field(ev, decoded, "text"));
 }
 
-/// git{...} gives text; git_data{...} also exposes the report's records.
+/// git{...} gives text; git({...}, {structured=true}) also exposes the report's records.
 fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
+    var c: Call = .of(ev, f);
+    const opts = lib.arg(args, 1);
+    if (is_table(ev, opts)) {
+        c.structured = value.truthy(get(ev, opts.u.t, "structured"));
+    }
     const given = try wrapped(ev, lib.arg(args, 0), null, null);
     const input = if (is_table(ev, given))
         value.table_value(try git_aliases(ev, given.u.t))
@@ -8908,7 +8004,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     if ((try get_field(ev, r, "spill")).kind == .string) {
         return c.failf("{s}: incomplete git report", .{c.name()});
     }
-    const out = if (c.helper == .git_data) try new_table(ev) else null;
+    const out = if (c.structured) try new_table(ev) else null;
     const report = try git_answer(c, t, output, names.items, out);
     if (out) |table| {
         try put_text(ev, table, "text", report);
@@ -9425,7 +8521,7 @@ fn git_symbol_history_answer(
 ) LuaFailure![]const Value {
     const ev = c.ev;
     const arena = ev.arena;
-    const out = if (c.helper == .git_data) try new_table(ev) else null;
+    const out = if (c.structured) try new_table(ev) else null;
     const items = if (out != null) try new_list(ev) else null;
     const rows = std.mem.trimEnd(u8, raw, "\r\n");
     const count = if (rows.len == 0) 0 else std.mem.count(u8, rows, "\n") + 1;
@@ -9555,7 +8651,7 @@ fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     }
     const runs = try blame_parse(arena, r.output);
     const text = try blame_text(arena, path, range, runs);
-    if (c.helper != .git_data) return lib.ret1(ev, try value.str_copy(&ev.o, arena, text));
+    if (!c.structured) return lib.ret1(ev, try value.str_copy(&ev.o, arena, text));
     const out = try new_table(ev);
     const items = try new_list(ev);
     const section = try git_section(c, out, "blame", items);

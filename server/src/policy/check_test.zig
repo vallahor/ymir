@@ -271,7 +271,7 @@ test "one check: tools become actions, unknown tools are denied" {
     // A subagent's codemode call passes: each of its nested calls meets this check.
     const script = try check(a, &policy, .{
         .tool = "codemode",
-        .args = "{\"code\":\"tools.write{path=\\\"docs/a.md\\\"}\"}",
+        .args = "{\"code\":\"write{path=\\\"docs/a.md\\\"}\"}",
     }, .subagent, .{}, .{});
     try testing.expectEqual(Decision.allow, script.decision);
     const locked = try check(a, &policy, .{

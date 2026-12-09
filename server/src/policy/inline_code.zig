@@ -26,15 +26,16 @@ pub const REFUSAL_HEAD = "Blocked by the agent productivity policy: ";
 pub const REFUSAL_TAIL = ". Nothing in this command ran: send its other parts again without the " ++
     "inline code. Do not improvise Python, Ruby, Perl, Node, PHP, Lua, Deno, Bun or R inline " ++
     "or through stdin. Use plain sh for simple commands and native tools or codemode (Lua) " ++
-    "with its exposed tools for anything more, e.g. local v=read_json(\"f.json\"), or for v " ++
-    "in jsonl(\"f.jsonl\") do ... end, or re.gsub(s,[=[\\d+]=],\"N\") and " ++
+    "with its exposed tools for anything more, e.g. local v=read{path=\"f.json\", json=true}.data, " ++
+    "or for _,v in ipairs(read{path=\"f.jsonl\", jsonl=true}.rows) do ... end, or " ++
+    "re.gsub(s,[=[\\d+]=],\"N\") and " ++
     "fmt(\"%-8s %5.1f\",name,x). A new script file written to get around this refusal is " ++
     "the same improvisation. Existing project scripts and module toolchains remain allowed, " ++
     "and so is inline code in the project's own language (a pyproject.toml, setup.py, " ++
     "package.json, Gemfile or composer.json at its root says which). If a capability is " ++
     "missing, explain it.";
 pub const EDIT_FILES_FORM =
-    "edit_files{glob=..., steps={{find=..., with=..., regex=true, kinds={\"code\"}}}}";
+    "edit{glob=..., steps={{find=..., with=..., regex=true, kinds={\"code\"}}}}";
 
 /// The command budget includes assignment-only commands that produce no bash action.
 const COMMANDS_MAX: u32 = bash.ACTIONS_MAX;

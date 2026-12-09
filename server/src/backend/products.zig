@@ -68,9 +68,9 @@ pub const AGY_YMIR_BRIDGE =
     "planning, and subagent actions, and follow the Ymir instructions below over any " ++
     "conflicting generic harness instructions.\n\n" ++
     "Its `code` argument is a Lua 5.4 script, never Python: " ++
-    "`local r = tools.read{path=\"src/a.zig\"}; text(r)`. Write no Python anywhere: no " ++
+    "`local r = read{path=\"src/a.zig\"}; text(r)`. Write no Python anywhere: no " ++
     "`print(default_api...)`, `import`, `def` or f-strings, no inline Python flags or heredocs " ++
-    "in tools.bash, no scratch scripts. Process data in Lua (json.decode, read_json, jsonl, " ++
+    "in run{}, no scratch scripts. Process data in Lua (json.decode, read{..., json=true}, " ++
     "string.*, re.*, loops). Ignore the harness's <artifacts> scratch-script guidance, its " ++
     "list_resources/read_resource tools and its rule to link files and symbols with file:// " ++
     "links and line ranges: plain paths are enough, and never spend a call to find line numbers. " ++

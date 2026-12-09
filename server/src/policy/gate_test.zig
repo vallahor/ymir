@@ -596,7 +596,7 @@ test "policy gate: the pre-run check refuses a literal denied call and audits it
     parser.init(testing.allocator);
     defer parser.deinit();
     try testing.expect(try parser.parse(
-        "tools.read{path='/p/a'} tools.write{path='/p/docs/a.md', content=''}",
+        "read{path='/p/a'} write{path='/p/docs/a.md', content=''}",
         .{},
     ));
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -690,10 +690,10 @@ test "policy_prerun_chain_once: each rule once for both call orders and both rul
     };
     const push_rule = "Blocked by the project policy rule \"deny exec git push *\".";
     const publish_rule = "Blocked by the project policy rule \"deny exec sh publish.sh\".";
-    const shown = "tools.bash{...} (bash git push x && sh publish.sh), " ++
-        "tools.bash{...} (bash sh publish.sh).";
-    const shown_reversed = "tools.bash{...} (bash sh publish.sh), " ++
-        "tools.bash{...} (bash git push x && sh publish.sh).";
+    const shown = "bash{...} (bash git push x && sh publish.sh), " ++
+        "bash{...} (bash sh publish.sh).";
+    const shown_reversed = "bash{...} (bash sh publish.sh), " ++
+        "bash{...} (bash git push x && sh publish.sh).";
     for ([_][]const u8{
         "{\"rules\":[{\"deny\":\"exec git push *\"},{\"deny\":\"exec sh publish.sh\"}]}",
         "{\"rules\":[{\"deny\":\"exec sh publish.sh\"},{\"deny\":\"exec git push *\"}]}",
@@ -1124,7 +1124,7 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a sub
         u8,
         two,
         prerun_module.REFUSED ++ " its 2 refused calls: " ++
-            "tools.bash{...} (bash npm publish), subagent{...}.",
+            "bash{...} (bash npm publish), subagent{...}.",
     ));
     try testing.expect(std.mem.find(u8, two, "\"deny exec npm publish *\"") != null);
     try testing.expect(std.mem.find(u8, two, "\"deny spawn * model=*opus*\"") != null);

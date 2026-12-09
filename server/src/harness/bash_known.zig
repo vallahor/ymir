@@ -560,7 +560,7 @@ fn write_tests_hint(
     line: u32,
     compile_only: bool,
 ) Writer.Error!void {
-    try w.writeAll("hint: tools.read{path=");
+    try w.writeAll("hint: read{path=");
     try write_quoted(w, path);
     try w.print(
         ",offset={d},limit=15}} opens the {s}",
@@ -886,7 +886,7 @@ fn write_check(
 }
 
 fn write_check_hint(w: *Writer, path: []const u8, line: u32) Writer.Error!void {
-    try w.writeAll("hint: tools.read{path=");
+    try w.writeAll("hint: read{path=");
     try write_quoted(w, path);
     try w.print(
         ",offset={d},limit=15}} opens the first one; check{{paths={{",
@@ -1466,7 +1466,7 @@ test "bash known: a check's diagnostics with their definitions and the check{} h
         "errors\nsrc/m/window.odin:6:8 in window_sum: Error: Undeclared name: xz\n  | s += " ++
         "xs[i]\nsrc/m/window.odin:12:2 in peak: Error: oops\n");
     try testing.expectStringEndsWith(b, "hint: " ++
-        "tools.read{path=\"src/m/window.odin\",offset=1,limit=15} opens the first one; " ++
+        "read{path=\"src/m/window.odin\",offset=1,limit=15} opens the first one; " ++
         "check{paths={\"src/m/window.odin\"}} checks it again after the fix.\n");
     // A library package checked without -no-entry-point: the flag, not the file.
     b = try fixture.block("odin check src/m -vet", "", "{d}/src/m/window.odin(1:1) Error: " ++
@@ -1503,7 +1503,7 @@ test "bash known: a failed odin test run with its frames, a cd and a chain" {
     try expect_contains(b, "m.test_peak: expected peak([]int{1, 2, 9}) to be 12, got 3\n  at " ++
         "src/m/m_test.odin:7 in test_peak (@(test) test_peak :: proc(t: ^testing.T)): " ++
         "testing.expect_value");
-    try expect_contains(b, "hint: tools.read{path=\"src/m/window.odin\",offset=11,limit=15} " ++
+    try expect_contains(b, "hint: read{path=\"src/m/window.odin\",offset=11,limit=15} " ++
         "opens the top frame; a \"tests\" runner in .ymir/checks.json makes tests{} give");
     try testing.expect(b.len <= KNOWN_MAX);
     // Run in src/m (cd && …): the paths stay relative to the session's folder.
@@ -1529,7 +1529,7 @@ test "bash known: the headless runner gives a failed script at its line" {
         "scripts\n", 0);
     try testing.expectStringStartsWith(b, "[tests · tools/headless_check.sh] FAIL 1 of 1 " ++
         "tests\nt/a.txt: expect: no y\n");
-    try expect_contains(b, "tools.read{path=\"t/a.txt\",offset=1,limit=15}");
+    try expect_contains(b, "read{path=\"t/a.txt\",offset=1,limit=15}");
 }
 
 test "bash known: a crash and its leak; a passing chain; a run that does not compile" {

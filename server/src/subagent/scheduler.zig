@@ -322,7 +322,7 @@ pub const LIMIT_PREFIX = "[ymir limit] ";
 /// an approval.
 pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without a " ++
     "kind=review entry, so its report is not an approval. Resume the reviewer to record its " ++
-    "verdict: tools.subagent{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
+    "verdict: msg{{to=\"{s}\", text=\"record your verdict\"}}. " ++
     "A verdict you record yourself must come from your own review of the diff; it shows as " ++
     "recorded by you.";
 
@@ -4068,8 +4068,8 @@ test "subagents scheduler: the end notice: status, result and review come before
     try testing.expectEqualStrings("[ymir_subagent completed] **subagent** " ++
         "(runId `yw_t`, exit 0)\nNo verdict recorded: this review run ended without a " ++
         "kind=review entry, so its " ++
-        "report is not an approval. Resume the reviewer to record its verdict: tools.subagent{" ++
-        "action=\"resume\", id=\"yw_t\", text=\"record your verdict\"}. A verdict you record " ++
+        "report is not an approval. Resume the reviewer to record its verdict: msg{" ++
+        "to=\"yw_t\", text=\"record your verdict\"}. A verdict you record " ++
         "yourself must come from your own review of the diff; it shows as recorded by you." ++
         usage_line, unjudged[0..std.mem.find(u8, unjudged, "\n\nResult").?]);
     // A blocked report: the status and the next step come first.

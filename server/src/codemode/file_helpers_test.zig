@@ -288,7 +288,7 @@ test "file helpers: replace_all refuses a file over the whole read limit" {
     try testing.expect(out.failed);
     try testing.expectEqualStrings(
         "replace_all: big.txt is 1048577 bytes: over the 1048576 limit of a whole read; page it " ++
-            "with tools.read{path=..., offset=N}",
+            "with read{path=..., offset=N}",
         out.text,
     );
     try testing.expectEqual(@as(usize, 0), fake.written.items.len);

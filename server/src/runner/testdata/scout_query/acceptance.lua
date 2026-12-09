@@ -9,19 +9,19 @@ assert(c.args.types.queries:find('id:string',1,true),tostring(c))
 assert(c.returns[2].fields.queries.item.required[1]=='id',tostring(c))
 assert(contains(tostring(c),'partial=true is not absence'),tostring(c))
 local baseline={}
-baseline[#baseline+1]=tools.ls{path='.'}
-for _,p in ipairs({'README.md','AGENTS.md','Makefile','build.sh'}) do baseline[#baseline+1]=tools.read{path=p} end
-baseline[#baseline+1]=tools.read{path='src/pricing/pricing.odin',symbol='price_total'}
-baseline[#baseline+1]=tools.read{path='services/reporting/reporting.odin',symbol='format_report'}
-baseline[#baseline+1]=tools.grep{path='src/pricing',pattern='price_total'}
+baseline[#baseline+1]=grep{path='.'}.text
+for _,p in ipairs({'README.md','AGENTS.md','Makefile','build.sh'}) do baseline[#baseline+1]=read{path=p} end
+baseline[#baseline+1]=read{path='src/pricing/pricing.odin',symbol='price_total'}
+baseline[#baseline+1]=read{path='services/reporting/reporting.odin',symbol='format_report'}
+baseline[#baseline+1]=grep{path='src/pricing',pattern='price_total'}
 local manual=packet(baseline)
 assert(contains(manual,'negative input') and contains(manual,'empty report'),manual)
-local orient=tools.scout({path='.'},{structured=true})
+local orient=scout({path='.'},{structured=true})
 local orientation=packet(orient)
 assert(contains(orientation,'BILLING_ORACLE') and contains(orientation,'Makefile'),orientation)
-local nested=tools.scout({path='services/reporting'},{structured=true})
+local nested=scout({path='services/reporting'},{structured=true})
 assert(contains(packet(nested),'REPORT_ORACLE'),packet(nested))
-local r=tools.scout({path='.',view='full',queries={
+local r=scout({path='.',view='full',queries={
  {id='price',op='symbols',path='src/pricing/pricing.odin',symbol='price_total'},
  {id='price_body',op='body',from='price'},
  {id='price_refs',op='occurrences',from='price'},
@@ -49,11 +49,11 @@ assert(r.retention.status=='available',full)
 local chosen
 for _,target in ipairs(r.retention.targets) do if target.name=='price_total' and contains(target.path,'src/pricing/pricing.odin') then chosen=target.id end end
 assert(chosen,full)
-local expanded=tools.scout({path='.',expand={result_id=r.retention.result_id,targets={chosen},op='body'},view='full'},{structured=true})
+local expanded=scout({path='.',expand={result_id=r.retention.result_id,targets={chosen},op='body'},view='full'},{structured=true})
 local expanded_text=packet(expanded)
 assert(contains(expanded_text,'negative input'),expanded_text)
 assert(not contains(expanded_text,'format_report') and not contains(expanded_text,'empty report'),expanded_text)
-local compact=tools.scout({path='.',view='compact',queries={
+local compact=scout({path='.',view='compact',queries={
  {id='price',op='symbols',path='src/pricing/pricing.odin',symbol='price_total'},
  {id='price_body',op='body',from='price'},
  {id='report',op='symbols',path='services/reporting/reporting.odin',symbol='format_report'}
@@ -61,34 +61,34 @@ local compact=tools.scout({path='.',view='compact',queries={
 assert(not contains(packet(compact),'negative input'),packet(compact))
 local compact_target
 for _,target in ipairs(compact.retention.targets) do if target.name=='price_total' then compact_target=target.id; assert(contains(target.body,'omitted'),packet(compact)) end end
-local compact_expanded=tools.scout({path='.',expand={result_id=compact.retention.result_id,targets={compact_target},op='body'},view='full'},{structured=true})
+local compact_expanded=scout({path='.',expand={result_id=compact.retention.result_id,targets={compact_target},op='body'},view='full'},{structured=true})
 assert(contains(packet(compact_expanded),'negative input') and not contains(packet(compact_expanded),'format_report'),packet(compact_expanded))
-local duplicate=tools.scout({path='.',queries={{id='duplicate',op='symbols',symbol='price_total'},{id='body',op='body',from='duplicate'}}},{structured=true})
+local duplicate=scout({path='.',queries={{id='duplicate',op='symbols',symbol='price_total'},{id='body',op='body',from='duplicate'}}},{structured=true})
 assert(duplicate.queries[2].status=='ambiguous',packet(duplicate))
 text({manual_calls=#baseline,manual_bytes=#manual,orientation_bytes=#orientation,composed_bytes=#full,expanded_bytes=#expanded_text,coverage=r.queries[3].coverage})
-local registry=tools.scout({path='.',queries={
+local registry=scout({path='.',queries={
  {id='price',op='symbols',path='src/pricing/pricing.odin',symbol='price_total',target={path='src/pricing/pricing.odin',name='price_total',first=3},offset=0,limit=1},
  {id='body',op='body',from='price',offset=0,limit=1}
 },run={'body'},view='full'},{structured=true})
 assert(registry.investigation.status=='available',packet(registry))
 local investigation=registry.investigation.id
-local updated=tools.scout({path='.',investigation_id=investigation,queries={
+local updated=scout({path='.',investigation_id=investigation,queries={
  {id='report',op='symbols',path='services/reporting/reporting.odin',symbol='format_report'},
  {id='report_body',op='body',from='report'}
 },run={'report_body'},view='full'},{structured=true})
 assert(updated.investigation.id==investigation,packet(updated))
 assert(#updated.queries==1 and updated.queries[1].id=='report_body' and not contains(packet(updated),'negative input'),packet(updated))
 for i=1,16 do
- local replay=tools.scout({path='.',investigation_id=investigation,run={'body'},view='full'},{structured=true})
+ local replay=scout({path='.',investigation_id=investigation,run={'body'},view='full'},{structured=true})
  assert(replay.investigation.id==investigation and #replay.queries==1 and contains(packet(replay),'negative input'),packet(replay))
 end
-local listed=tools.scout({path='.',investigation_id=investigation,run=json.array{}},{structured=true})
+local listed=scout({path='.',investigation_id=investigation,run=json.array{}},{structured=true})
 assert(#listed.investigation.queries==4 and listed.investigation.queries[1].target.first==3,packet(listed))
 assert(not contains(packet(listed),'negative input') and not contains(packet(listed),'empty report'),packet(listed))
-local uses=tools.scout({path='.',investigation_id=investigation,queries={{id='uses',op='occurrences',from='body',limit=1}},run={'uses'},view='full'},{structured=true})
+local uses=scout({path='.',investigation_id=investigation,queries={{id='uses',op='occurrences',from='body',limit=1}},run={'uses'},view='full'},{structured=true})
 assert(#uses.queries==1 and uses.queries[1].id=='uses' and not contains(packet(uses),'negative input'),packet(uses))
-tools.edit{path='src/pricing/pricing.odin',old='negative input',new='negative amount'}
-local fresh=tools.scout({path='.',investigation_id=investigation,run={'body'},view='full'},{structured=true})
+edit{path='src/pricing/pricing.odin',old='negative input',new='negative amount'}
+local fresh=scout({path='.',investigation_id=investigation,run={'body'},view='full'},{structured=true})
 assert(contains(packet(fresh),'negative amount') and not contains(packet(fresh),'negative input'),packet(fresh))
 text({manual=baseline,orientation=orient,nested=nested,composed=r,expanded=expanded,compact=compact,compact_expanded=compact_expanded,registry=registry,updated=updated,listed=listed,uses=uses,fresh=fresh})
 text('scout-query-normal-acceptance')

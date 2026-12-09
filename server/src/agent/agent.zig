@@ -302,7 +302,7 @@ pub const TOOL_PAYLOAD_DEFAULT_CEILING: usize = 3942;
 const CODEMODE_NAME = @import("../codemode/agent_tool.zig").NAME;
 
 pub const CODEMODE_ONLY_REFUSAL = "Direct tool calls are off for this model: {s} did not run. " ++
-    "Call codemode and run it in the script: tools.{s}{{...}}.";
+    "Call codemode and run it in the script: {s}{{...}}.";
 
 /// The schemas the provider gets in `mode`: in `codemode`, the codemode schema alone; all of
 /// them when the set has no codemode.
@@ -3545,7 +3545,6 @@ fn batch_lane(native: *const Native, name: []const u8) BatchLane {
     };
     const Extra = @import("../runner/model_tools.zig").Extra;
     return switch (std.meta.stringToEnum(Extra, name) orelse return .bash) {
-        .scout => .scout,
         .check, .lsp => .bash,
     };
 }
@@ -5733,7 +5732,7 @@ test "agent core: Responses keeps one native stream after the repeated tool star
     var stream: ProviderStream = .init(gpa);
     defer stream.deinit();
 
-    const args = "{\"code\":\"tools.bash{command='" ++ ResponsesMarker.COMMAND ++ "'}\"}";
+    const args = "{\"code\":\"run{cmd='" ++ ResponsesMarker.COMMAND ++ "'}\"}";
     try reference_responses_frame(
         &stream,
         &collect,
@@ -6215,7 +6214,7 @@ test "reference: codemode output native recovery and outbound projection" {
         // The parent marker is computed, not present in the source/history. The child marker
         // exists only in its file and live child result event.
         const base =
-            \\local raw=tools.read{path='child.txt'}; assert(#raw>0)
+            \\local raw=read{path='child.txt'}; assert(#raw>0)
             \\text(string.char(80,65,82,69,78,84,95,80,82,69,86,73,69,87,95,56,52,53,49))
             \\for i=1,1000 do text('ROW '..i..' '..string.rep('界',20)) end
             \\text('SYNTHETIC OUTPUT END')
@@ -6367,7 +6366,7 @@ test "reference: a selected excerpt stays small in the provider request" {
         .sub_path = "context.txt",
         .data = data.items,
     });
-    const code = "local r=tools.read{path=\"context.txt\",offset=1,limit=80}; " ++
+    const code = "local r=read{path=\"context.txt\",offset=1,limit=80}; " ++
         "for line in string.lines(r) do if string.find(line,\"KEEP\",1,true)" ++
         " then text(line) end end";
     const input = .{ .language = "lua", .code = code };
@@ -6504,7 +6503,7 @@ test "reference: Lua checkpoint and rewind apply after the batch" {
     });
     defer native.deinit();
     try native.history.append_text(.user, "find the bug");
-    try reference_rewind_script(&native, arena, "return tools.checkpoint{goal=\"where is it\"}");
+    try reference_rewind_script(&native, arena, "return checkpoint{goal=\"where is it\"}");
     try native.history.append_text(.assistant, "codemode call");
     try reference_rewind_result(&native.history, "checkpoint set");
     try native.rewind_after();
@@ -6518,7 +6517,7 @@ test "reference: Lua checkpoint and rewind apply after the batch" {
         }
     }
     const report = "bug at parse.odin:42";
-    try reference_rewind_script(&native, arena, "return tools.rewind{report=\"" ++ report ++ "\"}");
+    try reference_rewind_script(&native, arena, "return rewind{report=\"" ++ report ++ "\"}");
     try testing.expectEqualStrings(report, native.rewind.report.items);
     try testing.expectEqual(9, native.history.items().len);
     try native.rewind_after();
@@ -6603,7 +6602,7 @@ test "reference: a sibling edit runs before codemode and the read" {
         .{ .tool_call = .{
             .id = "c1",
             .name = "codemode",
-            .args_json = "{\"code\":\"return tools.bash{command='cat a.txt'}\"}",
+            .args_json = "{\"code\":\"return run{cmd='cat a.txt'}\"}",
         } },
         .{ .tool_call = .{
             .id = "r1",
@@ -7104,7 +7103,7 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
             .id = "root/with/slashes",
             .name = "codemode",
             .args_json =
-            \\{"code":"tools.edit{path='owned.txt', old='old', new='new'}"}
+            \\{"code":"edit{path='owned.txt', old='old', new='new'}"}
             ,
             .args_note = args_note,
         } },
@@ -7233,7 +7232,7 @@ test "codemode retention: keeps an earlier patch after failure and cancel" {
     defer native.deinit();
     for ([_]bool{ false, true }) |stop| {
         var fixture: RetentionRunFixture = .{ .stop_after_edit = stop };
-        const call = "tools.edit{path=\"a\",old=\"a\",new=\"b\"}; ";
+        const call = "edit{path=\"a\",old=\"a\",new=\"b\"}; ";
         const script = if (stop)
             call ++ "while true do end"
         else

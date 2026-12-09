@@ -37,16 +37,13 @@ pub const RUN_ARGV_MAX: usize = 256;
 pub const REFUSED = "Refused before the script ran (no call ran):";
 
 pub const LiteralCall = struct {
-    /// `write` for `tools.write{...}` or bare `write{...}`; `bash` for `run{...}`;
-    /// the helper name for a helper.
+    /// `write` for `write{...}`; `bash` for `run{...}`; the helper name for a helper.
     name: []const u8,
-    /// `tools.NAME` or a bare global alias of a native tool; else a helper.
+    /// True for a native catalog tool; false for a helper.
     native: bool,
     /// The argument table as JSON.
     args: []const u8,
     line: i32,
-    /// True when invoked as a bare top-level global (`read{...}`, `run{...}`).
-    bare: bool = false,
     /// Original callee name when it aliases another policy tool (e.g. `"run"` -> `"bash"`).
     display_name: ?[]const u8 = null,
 };
@@ -144,7 +141,6 @@ pub fn literal_calls_from(
             .native = callee.native,
             .args = args_json,
             .line = node.line,
-            .bare = callee.bare,
             .display_name = callee.display_name,
         });
     }
@@ -154,7 +150,6 @@ pub fn literal_calls_from(
 pub const Callee = struct {
     name: []const u8,
     native: bool,
-    bare: bool = false,
     display_name: ?[]const u8 = null,
     normalize_run_args: bool = false,
     injected_role: ?[]const u8 = null,
@@ -168,7 +163,7 @@ pub const Callee = struct {
     fail_closed_args: bool = false,
 };
 
-const TableKind = enum { tools, subagent, agent, workflow, git, pr, issue };
+const TableKind = enum { subagent, agent, workflow, git, pr, issue };
 
 fn pr_policy_command(verb: forge_helpers.PrVerb) ?[]const u8 {
     return switch (verb) {
@@ -244,17 +239,13 @@ fn issue_display_name(verb: forge_helpers.IssueVerb) []const u8 {
 const WorkflowVerb = @import("../workflow/root.zig").WorkflowAction;
 const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
-/// Native catalog tools also callable as bare top-level globals (`read{...}`, `run{...}`).
+/// Native catalog tools callable as bare top-level globals (`read{...}`, `run{...}`).
 const BareTool = enum {
     read,
     write,
     edit,
-    bash,
     run,
     grep,
-    find,
-    ls,
-    scout,
     lsp,
     skill,
     ask_user,
@@ -267,8 +258,8 @@ const BareTool = enum {
     }
 };
 
-/// `tools.NAME`, `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, a bare native tool
-/// (`read`, `run`, ...), or a global helper `NAME`.
+/// `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, `git.<verb>`, `pr.<verb>`,
+/// `issue.<verb>`, a bare native tool (`read`, `run`, ...), or a global helper `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.full(id);
     switch (node.kind) {
@@ -278,7 +269,6 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                 return .{
                     .name = bare_tool.policy_tool(),
                     .native = true,
-                    .bare = true,
                     .display_name = if (bare_tool == .run) "run" else null,
                     .normalize_run_args = bare_tool == .run,
                 };
@@ -295,12 +285,6 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
             ) orelse return null;
             const field = ast.str_text(@intCast(node.v));
             return switch (table_kind) {
-                .tools => if (std.meta.stringToEnum(BareTool, field) == .run) .{
-                    .name = "bash",
-                    .native = true,
-                    .display_name = "run",
-                    .normalize_run_args = true,
-                } else .{ .name = field, .native = true },
                 .subagent => blk: {
                     const verb = std.meta.stringToEnum(subagent_module.Verb, field) orelse
                         return null;
@@ -364,7 +348,6 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     break :blk .{
                         .name = "bash",
                         .native = true,
-                        .bare = true,
                         .display_name = pr_display_name(verb),
                         .injected_command = cmd,
                         .fail_closed_args = true,
@@ -377,7 +360,6 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     break :blk .{
                         .name = "bash",
                         .native = true,
-                        .bare = true,
                         .display_name = issue_display_name(verb),
                         .injected_command = cmd,
                         .fail_closed_args = true,
@@ -704,14 +686,12 @@ fn needs_posix_quote(word: []const u8) bool {
     return false;
 }
 
-/// `tools.bash{...} (bash git push)` or `run{...} (bash git push)`: the call, then its tool and
-/// its command or path.
+/// `run{...} (bash git push)`: the call, then its tool and its command or path.
 fn call_text(arena: std.mem.Allocator, literal: LiteralCall, tool: []const u8) Error![]const u8 {
-    const prefix = if (literal.native and !literal.bare) "tools." else "";
     const display = literal.display_name orelse literal.name;
     const what = try argument_text(arena, literal.args);
-    if (what.len == 0) return arena.print("{s}{s}{{...}}", .{ prefix, display });
-    return arena.print("{s}{s}{{...}} ({s} {s})", .{ prefix, display, tool, what });
+    if (what.len == 0) return arena.print("{s}{{...}}", .{display});
+    return arena.print("{s}{{...}} ({s} {s})", .{ display, tool, what });
 }
 
 /// The `command` argument, else the `cmd` or `path` argument, else empty.
@@ -867,14 +847,14 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     defer parser.deinit();
     const source =
         \\local p = "docs/a.md"
-        \\tools.read{path="src/a.zig"}
+        \\read{path="src/a.zig"}
         \\for i = 1, 3 do
-        \\  tools.write{path=p, content="x" .. "y"}
+        \\  write{path=p, content="x" .. "y"}
         \\end
-        \\local function f() tools.edit{path="docs/b.md", old="a", new="b"} end
-        \\tools.write{path=compute(), content=""}
+        \\local function f() edit{path="docs/b.md", old="a", new="b"} end
+        \\write{path=compute(), content=""}
         \\msg{to="parent", text="hi"}
-        \\tools.bash{command="git push", opts={1, 2}}
+        \\run{cmd="git push", opts={1, 2}}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -896,7 +876,7 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     try testing.expect(std.mem.find(
         u8,
         main.text,
-        "its 2 refused calls: tools.write{...} (write docs/a.md), tools.edit{...} (edit docs/b.md)",
+        "its 2 refused calls: write{...} (write docs/a.md), edit{...} (edit docs/b.md)",
     ) != null);
     // One rule, named once.
     const first = std.mem.find(u8, main.text, "docs are generated").?;
@@ -929,9 +909,9 @@ test "policy_prerun: a `..` with a local bound to a string is literal; a compute
     defer parser.deinit();
     const source =
         \\local w = "publish"
-        \\tools.bash{command="npm " .. w}
+        \\run{cmd="npm " .. w}
         \\local v = string.lower("PUBLISH")
-        \\tools.bash{command="npm " .. v}
+        \\run{cmd="npm " .. v}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -961,7 +941,7 @@ test "policy_prerun: keep the literal table depth boundary" {
     const source = comptime source: {
         var table: []const u8 = "1";
         for (0..TABLE_DEPTH_MAX) |_| table = "{" ++ table ++ "}";
-        break :source "tools.read" ++ table ++ "; tools.read{" ++ table ++ "}";
+        break :source "read" ++ table ++ "; read{" ++ table ++ "}";
     };
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -976,7 +956,7 @@ test "policy_prerun: one audit row per refused call" {
     parser.init(testing.allocator);
     defer parser.deinit();
     try testing.expect(try parser.parse(
-        "tools.read{path='/h/.ssh/a'} tools.read{path='/h/.ssh/k'} tools.read{path='/p/ok'}",
+        "read{path='/h/.ssh/a'} read{path='/h/.ssh/k'} read{path='/p/ok'}",
         .{},
     ));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1015,10 +995,10 @@ test "policy_prerun: a hard-locked write or edit is refused when it runs, not be
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.write{path='.git/approval-test', content='blocked'}
-        \\tools.edit{path='.git/config', old='a', new='b'}
-        \\tools.read{path='/h/.ssh/k'}
-        \\tools.write{path='docs/a.md', content=''}
+        \\write{path='.git/approval-test', content='blocked'}
+        \\edit{path='.git/config', old='a', new='b'}
+        \\read{path='/h/.ssh/k'}
+        \\write{path='docs/a.md', content=''}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1061,9 +1041,9 @@ test "policy_prerun: a policy deny on a hard-locked write or edit refuses before
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.read{path='README.md'}
-        \\tools.write{path='.git/approval-test', content='x'}
-        \\tools.edit{path='.git/config', old='bare', new='x'}
+        \\read{path='README.md'}
+        \\write{path='.git/approval-test', content='x'}
+        \\edit{path='.git/config', old='bare', new='x'}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1079,8 +1059,8 @@ test "policy_prerun: a policy deny on a hard-locked write or edit refuses before
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     // The policy's deny comes before the hard lock: no call runs, the text names the rule.
-    try testing.expectEqualStrings(REFUSED ++ " its 2 refused calls: tools.write{...} " ++
-        "(write .git/approval-test), tools.edit{...} (edit .git/config). " ++
+    try testing.expectEqualStrings(REFUSED ++ " its 2 refused calls: write{...} " ++
+        "(write .git/approval-test), edit{...} (edit .git/config). " ++
         "Blocked by the global policy rule \"deny file.write **\".", result.text);
     try testing.expectEqual(2, result.refused.len);
     var db = try @import("../store/sqlite.zig").Db.open(":memory:", .read_write_create);
@@ -1110,9 +1090,9 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.bash{command="rm a; chmod 777 b"}
-        \\tools.write{path="docs/a.md", content=""}
-        \\tools.bash{command="rm c"}
+        \\run{cmd="rm a; chmod 777 b"}
+        \\write{path="docs/a.md", content=""}
+        \\run{cmd="rm c"}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1127,12 +1107,12 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     try testing.expect(std.mem.find(
         u8,
         result.text,
-        "its 3 refused calls: tools.bash{...}",
+        "its 3 refused calls: run{...}",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
         result.text,
-        "tools.write{...} (write docs/a.md)",
+        "write{...} (write docs/a.md)",
     ) != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny exec chmod *\"") != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny file.write docs/**\"") != null);
@@ -1147,7 +1127,7 @@ test "policy_prerun: subagent.code and agent.summarize refuse before earlier wri
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.write{path="a.txt", content="b"}
+        \\write{path="a.txt", content="b"}
         \\subagent.code{task="x", scout_skip="none"}
         \\agent.summarize{of="session"}
         \\subagent.code{task="inline", inline=true}
@@ -1174,7 +1154,7 @@ test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier w
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.write{path="a.txt", content="b"}
+        \\write{path="a.txt", content="b"}
         \\agent.orchestrator{goal="x", scout_skip="none"}
         \\agent.oracle{question="q"}
         \\agent.status{}
@@ -1203,7 +1183,7 @@ test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write an
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.write{path="a.txt", content="b"}
+        \\write{path="a.txt", content="b"}
         \\subagent.code{task="x", scout_skip="none"}
         \\workflow.start{code="return 1"}
         \\workflow.run{code="return 1", inline=true}
@@ -1271,7 +1251,7 @@ test "policy_prerun: subagent cancel, handoff and cleanup refuse before write" {
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\tools.write{path="a.txt", content="b"}
+        \\write{path="a.txt", content="b"}
         \\subagent.cancel{id="yw_1"}
         \\subagent.handoff{id="yw_ended", restart=true}
         \\subagent.handoff{id="yw_ended", model="p/claude-opus-4"}
@@ -1327,7 +1307,7 @@ test "policy_prerun: subagent.cleanup allows literal dry=true and fails closed o
         parser.init(testing.allocator);
         defer parser.deinit();
         const source =
-            \\tools.write{path="a.txt", content="b"}
+            \\write{path="a.txt", content="b"}
             \\subagent.cleanup{ids={"yw_a"}, dry=true}
         ;
         try testing.expect(try parser.parse(source, .{}));
@@ -1352,10 +1332,10 @@ test "policy_prerun: subagent.cleanup allows literal dry=true and fails closed o
 
     // Non-literal dry=flag or non-table argument fails closed in prerun before earlier write.
     const non_literal_sources = [_][]const u8{
-        \\tools.write{path="a.txt", content="b"}
+        \\write{path="a.txt", content="b"}
         \\subagent.cleanup{ids={"yw_a"}, dry=flag}
         ,
-        \\tools.write{path="a.txt", content="b"}
+        \\write{path="a.txt", content="b"}
         \\local opts = {ids={"yw_a"}, dry=true}
         \\subagent.cleanup(opts)
         ,
@@ -1388,16 +1368,13 @@ test "policy_prerun: subagent.cleanup allows literal dry=true and fails closed o
     }
 }
 
-test "policy_prerun: bare globals hit the same policy checks and hard locks as tools.*" {
+test "policy_prerun: bare globals hit policy checks and hard locks" {
     var parser: Parser = undefined;
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
         \\read{path="/h/.ssh/k"}
         \\grep{pattern="secret", path="/h/.ssh"}
-        \\find{path="/h/.ssh"}
-        \\ls{path="/h/.ssh"}
-        \\scout{path="/h/.ssh"}
         \\lsp{path="/h/.ssh/a.zig"}
         \\write{path="docs/a.md", content="x"}
         \\edit{path="docs/b.md", old="a", new="b"}
@@ -1408,10 +1385,9 @@ test "policy_prerun: bare globals hit the same policy checks and hard locks as t
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
-    try testing.expectEqual(@as(usize, 10), calls.len);
+    try testing.expectEqual(@as(usize, 7), calls.len);
     for (calls) |c| {
         try testing.expect(c.native);
-        try testing.expect(c.bare);
     }
 
     var policy = try Policy.load(
@@ -1422,8 +1398,8 @@ test "policy_prerun: bare globals hit the same policy checks and hard locks as t
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
-    // 6 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
-    try testing.expectEqual(@as(usize, 8), result.refused.len);
+    // 4 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
+    try testing.expectEqual(@as(usize, 6), result.refused.len);
     try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
     try testing.expect(std.mem.find(u8, result.text, "read{...} (read /h/.ssh/k)") != null);
     try testing.expect(std.mem.find(u8, result.text, "docs are generated") != null);
@@ -1443,7 +1419,7 @@ test "policy_prerun: bare write and edit share locked_at_run and layer deny beha
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     try testing.expectEqual(@as(usize, 2), calls.len);
 
-    // Without a policy-layer deny, hard-locked bare write/edit defer to runtime (like tools.*).
+    // Without a policy-layer deny, hard-locked bare write/edit defer to runtime.
     var open = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
     defer open.deinit();
     const deferred =

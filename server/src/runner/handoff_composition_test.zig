@@ -392,7 +392,7 @@ fn expect_checkout_request(
     const evidence_tail = evidence[evidence_start + "Evidence ".len ..];
     const handle, _ = std.mem.cutScalar(u8, evidence_tail, ' ') orelse
         return error.MissingRecall;
-    const recall = try arena.print("recall: tools.scout{{recall=\"{s}\"}}", .{handle});
+    const recall = try arena.print("recall: query{{recall=\"{s}\"}}", .{handle});
     try expect_contains(evidence, recall);
     try expect_contains(evidence, "investigation_id: scout:");
     try expect_contains(evidence, "fact (");

@@ -57,9 +57,6 @@ const BEHAVIOR = [_][]const u8{
 /// The tools whose intent is fixed before the field check.
 pub const Intent = enum { msg, plan, claim };
 
-/// Tools with codemode-specific field handling outside the coordination intents.
-const SpecialTool = enum { bash };
-
 /// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
 const FieldAlias = enum {
     file,
@@ -145,16 +142,7 @@ const Fields = struct {
 /// Raises the problems as one error, after the fixes went into `t`.
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
     const intent_tool = std.meta.stringToEnum(Intent, name);
-    var schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
-    const special = std.meta.stringToEnum(SpecialTool, name);
-    // Codemode tools.bash accepts dir and env without changing the direct bash tool schema.
-    if (special == .bash) {
-        var extra: std.ArrayList([]const u8) = try .initCapacity(ev.arena, schema.names.len + 2);
-        extra.appendSliceAssumeCapacity(schema.names);
-        if (!contains(schema.names, "dir")) extra.appendAssumeCapacity("dir");
-        if (!contains(schema.names, "env")) extra.appendAssumeCapacity("env");
-        schema.names = extra.items;
-    }
+    const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
     var fields: Fields = .{};
     if (t) |table| {
         try positional(ev, table, schema);
@@ -228,7 +216,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
 }
 
 /// One positional value (t[1], no t[2]) and one required field not given: the value is that
-/// field, as tools.read{"a.c"} for tools.read{path="a.c"}.
+/// field, as read{"a.c"} for read{path="a.c"}.
 fn positional(ev: *Eval, t: TableId, schema: helpers.SchemaFields) LuaFailure!void {
     if (schema.required.len != 1) return;
     const one: Value = .{ .kind = .int, .u = .{ .i = 1 } };
@@ -494,7 +482,7 @@ fn intent(
                     try problems.append(
                         arena,
                         "progress goes to your orchestrator: " ++
-                            "tools.msg{action=\"progress\", to=\"orchestrator\", text=\"...\"}",
+                            "msg{action=\"progress\", to=\"orchestrator\", text=\"...\"}",
                     );
                 } else if (is_str(ev, f, "action", "send") or is_str(ev, f, "action", "call")) {
                     try problems.append(

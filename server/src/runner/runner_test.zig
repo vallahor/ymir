@@ -3270,7 +3270,7 @@ const ScriptCallsAgent = struct {
         .{ .tool_start = .{
             .call_id = "c1",
             .name = "codemode",
-            .args = "{\"code\":\"tools.read{path='a'}\"}",
+            .args = "{\"code\":\"read{path='a'}\"}",
         } },
         .{ .tool_start = .{
             .call_id = "c1/1",
@@ -9211,7 +9211,7 @@ test "runner: nested reads: the wire lines and the stored rows match the capture
     defer fixture.deinit();
     const args = "{\"path\":\"a.lua\"}";
     const output = "path: a.lua\n  1\tlocal n = 9\n";
-    const code = "{\"code\":\"for i=1,2 do tools.read{path='a.lua'} end\"}";
+    const code = "{\"code\":\"for i=1,2 do read{path='a.lua'} end\"}";
     const outputs = [_]agent_seam.Output{
         .{ .tool_start = .{ .call_id = "p", .name = "codemode", .args = code } },
         .{ .tool_start = .{ .call_id = "p/1", .parent = "p", .name = "read", .args = args } },

@@ -83,12 +83,12 @@ const Empty = struct {
 test "db read: native query field defaults" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(tools.db_query, {sql=false}))",
+            .source = "return select(2, pcall(db_query, {sql=false}))",
             .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
                 "LIMIT 5\"}, or schema=true",
         },
         .{
-            .source = "return tools.db_query{name=false,sql='SELECT 1 AS n'," ++
+            .source = "return db_query{name=false,sql='SELECT 1 AS n'," ++
                 "args='bad',schema=1,limit='bad'}",
             .text = "{\"columns\":[\"n\"],\"rows\":[{\"n\":1}],\"count\":1,\"more\":false," ++
                 "\"text\":\"n\\n1\\n(1 row)\"}",
@@ -99,7 +99,7 @@ test "db read: native query field defaults" {
 test "db read: native bind types precede statement preparation" {
     for ([_][]const u8{ "SELECT ? AS n", "SELEC ?" }) |sql| {
         const source = try testing.allocator.print(
-            "return select(2, pcall(tools.db_query, {{sql='{s}',args={{{{1}}}}}}))",
+            "return select(2, pcall(db_query, {{sql='{s}',args={{{{1}}}}}}))",
             .{sql},
         );
         defer testing.allocator.free(source);
@@ -112,14 +112,14 @@ test "db read: native bind types precede statement preparation" {
 
 test "lessons: native search source item is not a name" {
     try expect_calls(&.{.{
-        .source = "return select(2, pcall(tools.search_index, {query='q',['in']={1}}))",
+        .source = "return select(2, pcall(search_index, {query='q',['in']={1}}))",
         .text = "search: unknown source \"\" (lessons, plans, reports)",
     }});
 }
 
 test "lessons: native find quotes the rejected date" {
     try expect_calls(&.{.{
-        .source = "return select(2, pcall(tools.lesson_store, " ++
+        .source = "return select(2, pcall(lesson_store, " ++
             "{action='find',about=string.rep('a',513),since='x'..string.char(7)..'y'}))",
         .text = "lessons: since \"x\\ay\": a day (2026-11-01) or an age (7d)",
     }});
@@ -127,7 +127,7 @@ test "lessons: native find quotes the rejected date" {
 
 test "lessons: native find checks the date before the subject length" {
     try expect_calls(&.{.{
-        .source = "return select(2, pcall(tools.lesson_store, " ++
+        .source = "return select(2, pcall(lesson_store, " ++
             "{action='find',about=string.rep('a',513),since='x'}))",
         .text = "lessons: since \"x\": a day (2026-11-01) or an age (7d)",
     }});
@@ -140,14 +140,14 @@ const LUA_VALUE = "'a\"b\\\\c\\1\\127\u{e9}\u{1f600}\\255'";
 test "quote refusal: msg names the recipient it cannot reach with escapes" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(tools.msg, {action='send', to=" ++ LUA_VALUE ++
+            .source = "return select(2, pcall(msg, {action='send', to=" ++ LUA_VALUE ++
                 ", text='x'}))",
             .text = "msg: nobody to send as \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" " ++
                 "(\"orchestrator\", parent(), a live subagent's id or name, \"*\" or an " ++
                 "array of these)",
         },
         .{
-            .source = "return select(2, pcall(tools.msg, {action='send', to={" ++ LUA_VALUE ++
+            .source = "return select(2, pcall(msg, {action='send', to={" ++ LUA_VALUE ++
                 "}, text='x'}))",
             .text = "a\"b\\c\x01\x7f\u{e9}\u{1f600}\u{fffd}: msg: nobody to send as " ++
                 "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (\"orchestrator\", parent(), " ++
@@ -237,7 +237,7 @@ test "quote refusal: consult, msg and start quote the model, action and skill" {
                 "provider/id",
         },
         .{
-            .source = "return select(2, pcall(tools.msg, {action=" ++ LUA_VALUE ++
+            .source = "return select(2, pcall(msg, {action=" ++ LUA_VALUE ++
                 ", text='x'}))",
             .text = "msg: unknown action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
                 "Actions: progress, send, call, reply, read, forward, sent.",
@@ -291,9 +291,9 @@ test "quote refusal: plan list, step and drop quote the titles" {
         gpa,
         arena,
         tools_catalog,
-        "local t = {tools.plan{action='list'}}\n" ++
-            "t[#t+1] = tools.plan{action='step', step=1, state='skipped'}\n" ++
-            "t[#t+1] = tools.plan{action='step', step=2, state='skipped'}\n" ++
+        "local t = {plan{action='list'}}\n" ++
+            "t[#t+1] = plan{action='step', step=1, state='skipped'}\n" ++
+            "t[#t+1] = plan{action='step', step=2, state='skipped'}\n" ++
             "return table.concat(t, '\\n--\\n')",
         options,
     );
@@ -319,7 +319,7 @@ test "quote refusal: plan list, step and drop quote the titles" {
         gpa,
         arena,
         tools_catalog,
-        "return tools.plan{action='drop'}",
+        "return plan{action='drop'}",
         options,
     );
     try testing.expectEqualStrings(
@@ -332,13 +332,13 @@ test "quote refusal: plan list, step and drop quote the titles" {
 test "quote refusal: search quotes the source and the query" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(tools.search_index, {query='q', ['in']={" ++
+            .source = "return select(2, pcall(search_index, {query='q', ['in']={" ++
                 LUA_VALUE ++ "}}))",
             .text = "search: unknown source \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" " ++
                 "(lessons, plans, reports)",
         },
         .{
-            .source = "return tools.search_index{query=" ++ LUA_VALUE ++ "}",
+            .source = "return search_index{query=" ++ LUA_VALUE ++ "}",
             .text = "{\"items\":[],\"fts\":true,\"text\":\"No hit for \\\"a\\\\\\\"b\\\\\\\\c" ++
                 "\\\\x01\\\\x7f\u{e9}\u{1f600}\u{fffd}\\\".\\n\"}",
         },
@@ -347,7 +347,7 @@ test "quote refusal: search quotes the source and the query" {
 
 test "quote refusal: query quotes a text value of the wrong type" {
     try expect_calls(&.{.{
-        .source = "return select(2, pcall(tools.query, {from='plans', where={id=" ++
+        .source = "return select(2, pcall(query, {from='plans', where={id=" ++
             LUA_VALUE ++ "}}))",
         .text = "Error: query: plans.id takes an integer; got text \"a\\\"b\\\\c\\x01\\x7f" ++
             "\u{e9}\u{1f600}\u{fffd}\"\nNext step: query{from=\"plans\", limit=20}",

@@ -54,56 +54,55 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "return_only", .code = "return {ok=true, list={1, 2}}" },
     .{ .name = "text_and_return", .code = "text(\"head\"); return \"tail\"" },
     .{ .name = "text_non_utf8", .code = "text(\"a\\xffb\")" },
-    .{ .name = "read_page", .code = "text(tools.read{path=\"src/a.go\"})" },
-    .{ .name = "read_range", .code = "text(tools.read{path=\"src/a.go\", offset=4, limit=3})" },
-    .{ .name = "read_past_end", .code = "text(tools.read{path=\"src/b.go\", offset=40, limit=2})" },
-    .{ .name = "read_long_line", .code = "text(tools.read{path=\"data/long.txt\"})" },
-    .{ .name = "read_outline", .code = "text(tools.read{path=\"src/a.go\", outline=true})" },
-    .{ .name = "read_outline_folder", .code = "text(tools.read{path=\"src\", outline=true})" },
-    .{ .name = "read_symbol", .code = "text(tools.read{path=\"src/a.go\", " ++
+    .{ .name = "read_page", .code = "text(read{path=\"src/a.go\"})" },
+    .{ .name = "read_range", .code = "text(read{path=\"src/a.go\", offset=4, limit=3})" },
+    .{ .name = "read_past_end", .code = "text(read{path=\"src/b.go\", offset=40, limit=2})" },
+    .{ .name = "read_long_line", .code = "text(read{path=\"data/long.txt\"})" },
+    .{ .name = "read_outline", .code = "text(read{path=\"src/a.go\", outline=true})" },
+    .{ .name = "read_outline_folder", .code = "text(read{path=\"src\", outline=true})" },
+    .{ .name = "read_symbol", .code = "text(read{path=\"src/a.go\", " ++
         "symbol=\"parse_args\"})" },
-    .{ .name = "read_missing", .code = "text(tools.read{path=\"src/none.go\"})" },
-    .{ .name = "grep_default", .code = "text(tools.grep{pattern=\"parse_args\", path=\"src\"})" },
-    .{ .name = "grep_text_search", .code = "text(tools.grep{pattern=\"TODO\", path=\".\"})" },
-    .{ .name = "grep_none", .code = "text(tools.grep{pattern=\"no_such_name\", path=\"src\"})" },
-    .{ .name = "grep_literal_hint", .code = "text(tools.grep{pattern=\"a|b\", literal=true, " ++
+    .{ .name = "read_missing", .code = "text(read{path=\"src/none.go\"})" },
+    .{ .name = "grep_default", .code = "text(grep{pattern=\"parse_args\", path=\"src\"})" },
+    .{ .name = "grep_text_search", .code = "text(grep{pattern=\"TODO\", path=\".\"})" },
+    .{ .name = "grep_none", .code = "text(grep{pattern=\"no_such_name\", path=\"src\"})" },
+    .{ .name = "grep_literal_hint", .code = "text(grep{pattern=\"a|b\", literal=true, " ++
         "path=\"src\"})" },
-    .{ .name = "grep_plain", .code = "text(tools.grep{pattern=\"parse_args\", path=\"src\"," ++
+    .{ .name = "grep_plain", .code = "text(grep{pattern=\"parse_args\", path=\"src\"," ++
         " expand=\"none\"})" },
-    .{ .name = "grep_context", .code = "text(tools.grep{pattern=\"count\", path=\"src/a.go\"," ++
+    .{ .name = "grep_context", .code = "text(grep{pattern=\"count\", path=\"src/a.go\"," ++
         " context=1})" },
-    .{ .name = "grep_definition", .code = "text(tools.grep{pattern=\"parse_args\", path=\"src\"," ++
+    .{ .name = "grep_definition", .code = "text(grep{pattern=\"parse_args\", path=\"src\"," ++
         " expand=\"definition\"})" },
-    .{ .name = "find", .code = "text(tools.find{pattern=\"*.go\", path=\".\"})" },
-    .{ .name = "find_limit", .code = "text(tools.find{pattern=\"*\", path=\".\", limit=2})" },
-    .{ .name = "ls", .code = "text(tools.ls{path=\".\"})" },
-    .{ .name = "bash", .code = "text(tools.bash{command=\"echo hi; printf 'a\\tb\\n'\"})" },
-    .{ .name = "bash_exit", .code = "text(tools.bash({command=\"echo out; echo err >&2;" ++
+    .{ .name = "find", .code = "text(grep{glob=\"*.go\", path=\".\"})" },
+    .{ .name = "find_limit", .code = "text(grep{path=\".\", limit=2})" },
+    .{ .name = "ls", .code = "text(grep{path=\".\"})" },
+    .{ .name = "bash", .code = "text(run{cmd=\"echo hi; printf 'a\\tb\\n'\"})" },
+    .{ .name = "bash_exit", .code = "text(run({cmd=\"echo out; echo err >&2;" ++
         " exit 3\"}, {structured=false}))" },
-    .{ .name = "edit", .code = "text(tools.edit{path=\"src/b.go\", " ++
+    .{ .name = "edit", .code = "text(edit{path=\"src/b.go\", " ++
         "old=\"helper\", new=\"helper_two\"})" },
-    .{ .name = "write_new", .code = "text(tools.write{path=\"src/c.go\", " ++
+    .{ .name = "write_new", .code = "text(write{path=\"src/c.go\", " ++
         "content=\"package a\\n\\nconst c = 1\\n\"})" },
-    .{ .name = "edit_then_read", .code = "tools.edit{path=\"src/a.go\", old=\"count := 0\"," ++
+    .{ .name = "edit_then_read", .code = "edit{path=\"src/a.go\", old=\"count := 0\"," ++
         " new=\"count := 1\"}; t" ++
-        "ext(tools.read{path=\"src/a.go\", offset=5, " ++
+        "ext(read{path=\"src/a.go\", offset=5, " ++
         "limit=1})" },
     .{ .name = "syntax_error", .code = "text(\"a\"" },
     .{ .name = "script_error", .code = "local t = nil\ntext(t.x)" },
     .{ .name = "unknown_global", .code = "text(lenn(\"x\"))" },
-    .{ .name = "tool_error", .code = "tools.edit{path=\"src/b.go\", old=\"return\", " ++
-        "new=\"return 0 +\"}\ntoo" ++
-        "ls.read{path=\"src/none.go" ++
-        "\"}\ntools.edit{path=\"src/a.go\", old=\"main\", " ++
+    .{ .name = "tool_error", .code = "edit{path=\"src/b.go\", old=\"return\", " ++
+        "new=\"return 0 +\"}\nread{path=\"src/none.go" ++
+        "\"}\nedit{path=\"src/a.go\", old=\"main\", " ++
         "new=\"main2\"}" },
-    .{ .name = "expect_fail", .code = "tools.read{path=\"src/none.go\", expect=\"fail\"}; " ++
-        "tools.edit{path=\"src/a.go\", old=\"func " ++
+    .{ .name = "expect_fail", .code = "read{path=\"src/none.go\", expect=\"fail\"}; " ++
+        "edit{path=\"src/a.go\", old=\"func " ++
         "main()\", new=\"func main2()\"}" },
-    .{ .name = "bash_secret", .code = "text(tools.bash{command=\"echo " ++
+    .{ .name = "bash_secret", .code = "text(run{cmd=\"echo " ++
         "password=abcd1234efgh5678; echo " ++
         "ghp_0123456789abcdefghij0123\"})" },
     .{ .name = "big_output", .code = "for i = 1, 3000 do print(\"line \" .. i) end" },
-    .{ .name = "tool_error_caught", .code = "local ok, e = pcall(tools.read, " ++
+    .{ .name = "tool_error_caught", .code = "local ok, e = pcall(read, " ++
         "{path=\"src/none.go\"}); text(tostring(ok))" },
 };
 
@@ -477,10 +476,10 @@ test "codemode check: format on check keeps the lines from the last commit" {
         \\ "a.fixture":"  first\n  original\n  last\n"}
     , .{});
     const got = try run_case(arena, fixture.object,
-        \\tools.write{path="a.fixture",content="  first\n    edited\n  last\n"}
+        \\write{path="a.fixture",content="  first\n    edited\n  last\n"}
         \\local ok, report = check{"a.fixture"}
         \\text(tostring(ok)); text(report)
-        \\text(tostring(read_all("a.fixture") == "  first\nedited\n  last\n"))
+        \\text(tostring(read{path="a.fixture", whole=true}.content == "  first\nedited\n  last\n"))
     , "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
     try expect_check_report(got.text,
@@ -629,7 +628,7 @@ test "codemode lsp E09: the next provider request gets the bounded syntax-only h
         .{
             .code =
             \\for i = 1, 2 do
-            \\  local result = tools.lsp{action="definition",path="rpc_error.fk",symbol="alpha",expect="fail"}
+            \\  local result = lsp{action="definition",path="rpc_error.fk",symbol="alpha",expect="fail"}
             \\  assert(not string.find(result, "Syntax-only fallback:", 1, true))
             \\  text(result)
             \\end
@@ -639,21 +638,21 @@ test "codemode lsp E09: the next provider request gets the bounded syntax-only h
         },
         .{
             .code =
-            \\text(tools.lsp{action="symbols",path="init.bad",expect="fail"})
+            \\text(lsp{action="symbols",path="init.bad",expect="fail"})
             ,
             .failure = "lsp: reject did not start: initialize:",
             .hint_file = "init.bad",
         },
         .{
             .code =
-            \\text(tools.lsp{action="diagnostics",path="init.bad",expect="fail"})
+            \\text(lsp{action="diagnostics",path="init.bad",expect="fail"})
             ,
             .failure = "lsp: reject did not start: initialize:",
             .hint_file = null,
         },
         .{
             .code =
-            \\text(tools.lsp{action="symbols",path="init.bad",query="alpha",expect="fail"})
+            \\text(lsp{action="symbols",path="init.bad",query="alpha",expect="fail"})
             ,
             .failure = "lsp: reject did not start: initialize:",
             .hint_file = null,
@@ -670,7 +669,7 @@ test "codemode lsp E09: the next provider request gets the bounded syntax-only h
             if (!std.mem.startsWith(u8, line, "Syntax-only fallback:")) continue;
             const file = case.hint_file orelse return error.UnexpectedFallbackHint;
             try testing.expectEqualStrings(try arena.print(
-                "Syntax-only fallback: tools.read{{path=\"ROOT/{s}\",outline=true}} (bounded to this file). " ++
+                "Syntax-only fallback: read{{path=\"ROOT/{s}\",outline=true}} (bounded to this file). " ++
                     "This is not semantic references or passing diagnostics.",
                 .{file},
             ), line);
@@ -789,17 +788,17 @@ test "codemode summary counts the outline of structured grep hits" {
     , .{});
     const path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
     const got = try run_case(arena, fixture.object,
-        \\tools.read{path='missing'}
-        \\local g = tools.grep({pattern='value', path='src'}, {structured=true})
+        \\local g = grep({pattern='value', path='src'}, {structured=true})
         \\text(type(g.items))
+        \\read{path='missing'}
     , path_env);
     try testing.expect(got.is_error);
     try testing.expect(std.mem.startsWith(u8, got.text, "table\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, got.text, "; 2 ok (2 read-only); 0 not run") != null);
     const no_outline = try run_case(arena, fixture.object,
-        \\tools.grep({pattern='absent', path='src'}, {structured=true})
-        \\tools.grep({pattern='value', path='src', body=true}, {structured=true})
-        \\tools.read{path='missing'}
+        \\grep({pattern='absent', path='src'}, {structured=true})
+        \\grep({pattern='value', path='src', body=true}, {structured=true})
+        \\read{path='missing'}
     , path_env);
     try testing.expect(no_outline.is_error);
     try testing.expect(std.mem.find(u8, no_outline.text, "summary: call 3 failed (line 3)") != null);
@@ -817,18 +816,18 @@ test "codemode receiver: a script reads a job's id, state, exit and tail, a fail
     , .{});
     const path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
     const scripts = [_][]const u8{
-        \\local j = tools.bash({command="echo one", background=true}, {structured=true})
+        \\local j = run({cmd="echo one", background=true}, {structured=true})
         \\assert(j.job == "b1", tostring(j.job))
         \\text("receiver ok")
         ,
-        \\local j = tools.bash({command="echo one; echo two", background=true}, {structured=true})
-        \\local r = tools.bash({job=j.job, wait=10}, {structured=true})
+        \\local j = run({cmd="echo one; echo two", background=true}, {structured=true})
+        \\local r = run({job=j.job, wait=10}, {structured=true})
         \\assert(r.state == "ended", tostring(r.state))
         \\assert(r.exit == 0, tostring(r.exit))
         \\assert(r.tail == "one\ntwo", tostring(r.tail))
         \\text("receiver ok")
         ,
-        \\local r = tools.bash({command="echo bad; exit 3"}, {structured=true})
+        \\local r = run({cmd="echo bad; exit 3"}, {structured=true})
         \\assert(r.ok == false, tostring(r.ok))
         \\assert(r.exit == 3, tostring(r.exit))
         \\text("receiver ok")
@@ -896,27 +895,27 @@ test "codemode description examples: each published chain runs on the real tools
     )).?;
     try testing.expect(std.mem.find(u8, why, "%!") == null);
     for ([_][]const u8{
-        "local v=read_json(\"f.json\")",
-        "for v in jsonl(\"f.jsonl\") do ... end",
+        "local v=read{path=\"f.json\", json=true}.data",
+        "for _,v in ipairs(read{path=\"f.jsonl\", jsonl=true}.rows) do ... end",
         "re.gsub(s,[=[\\d+]=],\"N\")",
         "fmt(\"%-8s %5.1f\",name,x)",
     }) |form| try testing.expect(std.mem.find(u8, why, form) != null);
     const examples = [_]Example{
         .{
             .code =
-            \\for _,i in ipairs(tools.grep({pattern=[=[old_name\(]=],path="src"},
+            \\for _,i in ipairs(grep({pattern=[=[old_name\(]=],path="src"},
             \\  {structured=true}).items) do
-            \\  text(tools.read{path=i.path,offset=math.max(i.line-2,1),limit=5})
-            \\  tools.edit{path=i.path,old=i.text,
+            \\  text(read{path=i.path,offset=math.max(i.line-2,1),limit=5})
+            \\  edit{path=i.path,old=i.text,
             \\    new=(i.text:gsub("old_name%(","new_name("))}
             \\end
             ,
-            .after = "text(read_all('src/b.go'))",
+            .after = "text(read{path='src/b.go', whole=true}.content)",
             .want = &.{"package a\n\nfunc b() { new_name() }\n"},
         },
         .{
             .code =
-            \\for _,r in ipairs(read_json("bench.json").runs) do
+            \\for _,r in ipairs(read{path="bench.json", json=true}.data.runs) do
             \\  text(fmt("%-10s %5.1f s %3d errors",r.model,r.seconds,r.errors))
             \\end
             ,
@@ -932,7 +931,7 @@ test "codemode description examples: each published chain runs on the real tools
             \\  last=true}}}
             \\text(edit(opts))
             ,
-            .after = "text(read_all('src/r.c'))",
+            .after = "text(read{path='src/r.c', whole=true}.content)",
             .want = &.{
                 "3 replacements, 2 inserts and 0 deleted lines in 2 files\n" ++
                     "skipped by kind: 1 (comment 1)",
@@ -943,8 +942,8 @@ test "codemode description examples: each published chain runs on the real tools
         },
         .{
             .code =
-            \\local v=read_json("bench.json"); local r=v.runs[1]; local n=0
-            \\for v in jsonl("f.jsonl") do n=n+1 end
+            \\local v=read{path="bench.json", json=true}.data; local r=v.runs[1]; local n=0
+            \\for _,row in ipairs(read{path="f.jsonl", jsonl=true}.rows) do n=n+1 end
             \\local s="v12"; local name,x=r.model,r.seconds
             \\text(r.model.." "..r.seconds.."|"..n.." lines|"..re.gsub(s,[=[\d+]=],"N").." "..
             \\  select(2,re.gsub(s,[=[\d+]=],"N")).."|"..fmt("%-8s %5.1f",name,x))
@@ -965,34 +964,31 @@ test "codemode description examples: each published chain runs on the real tools
         },
         .{
             .code =
-            \\local r=tools.grep({pattern="main",path="src"},{structured=true})
+            \\local r=grep({pattern="main",path="src"},{structured=true})
             \\for _,i in ipairs(r.items) do text(i.path..":"..i.line.." "..i.text) end
             ,
             .want = &.{"src/a.c:2 int main(void)"},
         },
-        .{ .code = "text(ls{path=\"src\"})", .want = &.{"a.c"} },
-        .{ .code = "text(find{path=\"src\",pattern=\"*.c\"})", .want = &.{"a.c"} },
+        .{ .code = "text(grep{path=\"src\"})", .want = &.{"a.c"} },
+        .{ .code = "text(grep{path=\"src\",glob=\"*.c\"})", .want = &.{"a.c"} },
         .{
             .code =
-            \\local r=tools.find({path='src',pattern='*.c',limit=1},{structured=true})
-            \\assert(r.shown==1 and #r.items==1 and r.total==3 and r.truncated,json.encode(r))
-            \\local s=tools.find{path='src',pattern='*.c',limit=1}
-            \\assert(s.total==3 and s.shown==1 and s.truncated and #s.items==1); return 'ok'
-            ,
-            .want = &.{"ok"},
-        },
-        .{
-            .code =
-            \\local a=tools.read{path="src/a.c",offset=1,limit=20}
-            \\local b=tools.read{path="src/r.c",offset=1,limit=20}; text(a); text(b)
+            \\local a=read{path="src/a.c",offset=1,limit=20}
+            \\local b=read{path="src/r.c",offset=1,limit=20}; text(a); text(b)
             ,
             .want = &.{ "int main(void)", "int old_name(void);" },
         },
-        .{ .label = "Small projection: ", .want = &.{"a.c"} },
+        .{
+            .code =
+            \\local r=grep({pattern="main",path="src"},{structured=true})
+            \\text(pick(r,{"path","line"}))
+            ,
+            .want = &.{"a.c"},
+        },
         .{ .label = "Grep->read: ", .want = &.{"int main(void)"} },
         .{
             .code =
-            \\local r=tools.read({path="src/a.go",symbol="old_name"},{structured=true})
+            \\local r=read({path="src/a.go",symbol="old_name"},{structured=true})
             \\assert(r.lines==nil and r.text==nil); local i=r.items[1]
             \\text(i.path..":"..i.first.."-"..i.last)
             ,
@@ -1012,7 +1008,7 @@ test "codemode description examples: each published chain runs on the real tools
         },
         .{
             .code =
-            \\local r=tools.read({path="src/a.go",symbols={"old_name"}},{structured=true})
+            \\local r=read({path="src/a.go",symbols={"old_name"}},{structured=true})
             \\text(r.items[1].text)
             ,
             .want = &.{"func old_name() {}"},
@@ -1021,27 +1017,27 @@ test "codemode description examples: each published chain runs on the real tools
             .code =
             \\local ok,e=pcall(function() return ("plain text").items end)
             \\assert(not ok and e:find("symbol/outline/region read: .items",1,true),e)
-            \\assert(e:find("bash: .exit, .text, .tail, .spill",1,true),e)
+            \\assert(e:find("run: .exit, .text, .tail, .spill",1,true),e)
             \\assert(not e:find(".out",1,true),e)
-            \\local r=tools.bash({command="printf actual"},{structured=true})
+            \\local r=run({cmd="printf actual"},{structured=true})
             \\assert(r.exit==0 and type(r.text)=="string" and r.out==nil); return "ok"
             ,
             .want = &.{"ok"},
         },
         .{
             .code =
-            \\local r=tools.bash({command="make"},{structured=true})
+            \\local r=run({cmd="make"},{structured=true})
             \\assert(r.ok and r.exit==0 and type(r.tail)=="string")
             \\text({ok=r.ok,exit=r.exit,tail=r.tail,spill=r.spill})
             ,
             .want = &.{"build evidence"},
         },
         .{
-            .desc = "tail{path=\"run.log\",n=30,match=\"ERROR\"}",
+            .desc = "read{path=\"run.log\",tail=30,match=\"ERROR\"}",
             .code =
             \\local c="seq 1 40 > run.log; echo ERROR x >> run.log"
-            \\tools.bash{command=c.."; echo EXIT 0 >> run.log"}
-            \\text(tail{path="run.log",n=30,match="ERROR"})
+            \\run{cmd=c.."; echo EXIT 0 >> run.log"}
+            \\text(read{path="run.log",tail=30,match="ERROR"})
             \\text(wait_for{path="run.log",match="EXIT",seconds=120}.line)
             ,
             .want = &.{"EXIT 0"},
@@ -1049,8 +1045,8 @@ test "codemode description examples: each published chain runs on the real tools
         .{ .desc = "procs{match=\"X\"}", .code = "text(procs{match=\"X\"})", .want = &.{"pid"} },
         .{
             .code =
-            \\tools.write{path="src/a.c",content="int x = old_name(1);\n"}
-            \\local r=replace_all{paths={"src/a.c"},find=[=[old_name\(]=],with="new_name(",
+            \\write{path="src/a.c",content="int x = old_name(1);\n"}
+            \\local r=edit{paths={"src/a.c"},find=[=[old_name\(]=],with="new_name(",
             \\  regex=true,expect=1}; text(r.text)
             ,
             .want = &.{"1 replacements in 1 files"},
@@ -1058,10 +1054,10 @@ test "codemode description examples: each published chain runs on the real tools
         .{
             .desc = "local j=run({cmd=\"sleep 9; make\",background=true}," ++
                 "{structured=true}).job; ...; " ++
-                "local r=bash({job=j,wait=120},{structured=true})",
+                "local r=run({job=j,wait=120},{structured=true})",
             .code =
             \\local j=run({cmd="sleep 1; true",background=true},{structured=true}).job
-            \\local r=bash({job=j,wait=120},{structured=true}); text(r.state.." "..r.exit)
+            \\local r=run({job=j,wait=120},{structured=true}); text(r.state.." "..r.exit)
             ,
             .want = &.{"ended 0"},
         },
@@ -1209,8 +1205,8 @@ test "tests helper: named tests count when the runner printed no count; none ran
     });
     const got = try run_configured_case(arena, tree,
         \\local function run(out, rc, packages, names)
-        \\  tools.write{path='out.txt',content=out}
-        \\  tools.write{path='rc.txt',content=rc..'\n'}
+        \\  write{path='out.txt',content=out}
+        \\  write{path='rc.txt',content=rc..'\n'}
         \\  local t=tests{packages=packages,names=names}
         \\  local f=t.failures[1] or {}
         \\  local rows={'ok='..tostring(t.ok),'passed='..t.passed,'failed='..t.failed,
@@ -1263,16 +1259,12 @@ test "codemode find and ls: file names that look like result marks stay paths in
         \\ "No files":"text\n"}
     , .{});
     const got = try run_case(arena, fixture.object,
-        \\for _,name in ipairs({'find','ls'}) do
-        \\  for _,structured in ipairs({false,true}) do
-        \\    local args={path='.'}; if name=='find' then args.pattern='*' end
-        \\    local r=tools[name](args,{structured=structured})
-        \\    assert(r.total==#r.items and r.shown==#r.items and not r.truncated,tostring(r))
-        \\    local found={}; for _,p in ipairs(r.items) do found[p]=true end
-        \\    for _,p in ipairs({'No files.txt','[notes].txt','[cut: notes].txt','No files'}) do
-        \\      assert(found[p],p..': '..tostring(r))
-        \\    end
-        \\  end
+        \\local r = grep{path='.'}
+        \\assert(r.mode=='files' and #r.paths>=4, tostring(r))
+        \\local found = {}
+        \\for _,p in ipairs(r.paths) do found[p] = true end
+        \\for _,p in ipairs({'No files.txt','[notes].txt','[cut: notes].txt','No files'}) do
+        \\  assert(found[p], p..': '..tostring(r))
         \\end
         \\return 'ok'
     , "/usr/bin:/bin:/usr/sbin:/sbin");
@@ -1303,8 +1295,8 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
     // The example ends the chunk on a failed check: it runs in a function, then the disk shows.
     const script = try arena.print(
         \\(function() {s} end)()
-        \\text(read_all("src/a.fixture"))
-        \\text("tested=" .. tostring((pcall(read_all, "tested"))))
+        \\text(read{{path="src/a.fixture", whole=true}}.content)
+        \\text("tested=" .. tostring((pcall(read, {{path="tested", whole=true}}))))
     , .{code});
     for ([_]bool{ true, false }) |pass| {
         var tree: std.json.ObjectMap = .empty;
@@ -1349,21 +1341,21 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
     , .{});
     const got = try run_configured_case(arena, fixture.object,
         \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
-        \\e(tools.write, {path='victim.txt', content=17})
-        \\e(tools.write, {path='new.txt', content=false})
-        \\e(tools.edit, {path='victim.txt', old='preserve sentinel', new=json.null})
-        \\e(tools.edit, {path='victim.txt', edits={{old='preserve', new='changed'},
+        \\e(write, {path='victim.txt', content=17})
+        \\e(write, {path='new.txt', content=false})
+        \\e(edit, {path='victim.txt', old='preserve sentinel', new=json.null})
+        \\e(edit, {path='victim.txt', edits={{old='preserve', new='changed'},
         \\  {old='sentinel', new={}}}})
-        \\e(tools.edit, {path='victim.txt', edits={}})
-        \\e(tools.edit, {path='victim.txt', edits='x'})
-        \\e(tools.edit, {path='victim.txt', edits={'x'}})
-        \\e(tools.write, {path='a\0b', content='x'})
-        \\tools.edit{path='victim.txt', edits={{old='preserve', new='kept'}},
+        \\e(edit, {path='victim.txt', edits={}})
+        \\e(edit, {path='victim.txt', edits='x'})
+        \\e(edit, {path='victim.txt', edits={'x'}})
+        \\e(write, {path='a\0b', content='x'})
+        \\edit{path='victim.txt', edits={{old='preserve', new='kept'}},
         \\  old='sentinel', new='lost'}
-        \\text(read_all('victim.txt'))
-        \\tools.edit{path='victim.txt', old='kept sentinel', new=''}
-        \\tools.write{path='empty.txt', content=''}
-        \\text('[' .. read_all('victim.txt') .. read_all('empty.txt') .. ']')
+        \\text(read{path='victim.txt', whole=true}.content)
+        \\edit{path='victim.txt', old='kept sentinel', new=''}
+        \\write{path='empty.txt', content=''}
+        \\text('[' .. read{path='victim.txt', whole=true}.content .. read{path='empty.txt', whole=true}.content .. ']')
     , .{ .path_env = "/usr/bin:/bin", .double_slash = true, .absent = "repo/new.txt" });
     errdefer std.debug.print("{s}\n", .{got.text});
     const nothing = " Nothing from this call was written to the target file.\n";

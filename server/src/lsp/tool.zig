@@ -144,7 +144,7 @@ pub const LspTool = struct {
             var result = failure(answer.text);
             if (options.script) result.details_json = try navigation_facts(arena, answer);
             if (answer.fallback_path.len > 0) result.nav = try arena.print(
-                "Syntax-only fallback: tools.read{{path={f},outline=true}} (bounded to this file). " ++
+                "Syntax-only fallback: read{{path={f},outline=true}} (bounded to this file). " ++
                     "This is not semantic references or passing diagnostics.",
                 .{std.json.fmt(answer.fallback_path, .{})},
             );

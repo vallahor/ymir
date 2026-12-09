@@ -42,10 +42,6 @@ const HELPER_MEANT = [_]Meant{
 /// choice. db has none here (schema=true needs no sql).
 const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&.{}, .{
     .stacks = &.{"pid"},
-    .where = &.{"text"},
-    .refs = &.{"name"},
-    .tail = &.{"path"},
-    .read_lines = &.{ "path", "lines" },
     .done = &.{"status"},
     .deliver = &.{"verb"},
     .msg = &.{"text"},
@@ -172,17 +168,13 @@ fn table_fields(
     return fields.items;
 }
 
-/// Native catalog tools also callable as bare top-level globals (`read{...}`, `run{...}`).
+/// Unified bare top-level globals backed by catalog tools (`read{...}`, `run{...}`).
 const BareTool = enum {
     read,
     write,
     edit,
-    bash,
     run,
     grep,
-    find,
-    ls,
-    scout,
     lsp,
     skill,
     ask_user,
@@ -238,27 +230,6 @@ fn call_problems(
     else
         callee_node.line;
     const line: u32 = @intCast(@max(line_raw, 0));
-    if (name_check.tools_field(tree, node.a)) |name| {
-        if (defined.has("tools")) return;
-        const needle = try std.mem.concat(arena, u8, &.{ "tools.", name });
-        if (defined.has(needle)) return;
-        const bare = std.meta.stringToEnum(BareTool, name_check.unprefixed(name) orelse name);
-        const lookup = if (bare) |b| b.catalog_name() else name;
-        const is_run = bare == .run;
-        return check_tool_call(
-            arena,
-            tree,
-            node,
-            line,
-            name,
-            lookup,
-            true,
-            is_run,
-            tools,
-            positions,
-            problems,
-        );
-    }
     const callee = tree.full(node.a);
     if (callee.kind == .index) {
         return check_forge_verb_call(arena, tree, node, callee, line, defined, positions, problems);
@@ -279,6 +250,20 @@ fn call_problems(
     }
     if (helpers.helper_of(name)) |helper| {
         if (try literal_fields(arena, tree, node)) |fields| {
+            if ((helper == .plan or helper == .msg) and has_field(fields, "action")) {
+                return check_tool_call(
+                    arena,
+                    tree,
+                    node,
+                    line,
+                    name,
+                    name,
+                    false,
+                    tools,
+                    positions,
+                    problems,
+                );
+            }
             const prefix = try positions.prefix(arena, line, name);
             if (try helper_problem(arena, helper, fields)) |problem| {
                 try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
@@ -293,7 +278,6 @@ fn call_problems(
                 line,
                 name,
                 bare.catalog_name(),
-                false,
                 bare == .run,
                 tools,
                 positions,
@@ -302,20 +286,35 @@ fn call_problems(
         }
         return;
     }
-    const bare = std.meta.stringToEnum(BareTool, name) orelse return;
-    return check_tool_call(
-        arena,
-        tree,
-        node,
-        line,
-        name,
-        bare.catalog_name(),
-        false,
-        bare == .run,
-        tools,
-        positions,
-        problems,
-    );
+    if (std.meta.stringToEnum(BareTool, name)) |bare| {
+        return check_tool_call(
+            arena,
+            tree,
+            node,
+            line,
+            name,
+            bare.catalog_name(),
+            bare == .run,
+            tools,
+            positions,
+            problems,
+        );
+    }
+    // Other listed catalog tools (e.g. read_link, custom tools) are bare globals too.
+    if (tool_of(tools, name) != null) {
+        return check_tool_call(
+            arena,
+            tree,
+            node,
+            line,
+            name,
+            name,
+            false,
+            tools,
+            positions,
+            problems,
+        );
+    }
 }
 
 fn check_tool_call(
@@ -325,17 +324,13 @@ fn check_tool_call(
     line: u32,
     display_name: []const u8,
     lookup_name: []const u8,
-    tools_prefix: bool,
     is_run_alias: bool,
     tools: []const Tool,
     positions: *Positions,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
-    const call_prefix: []const u8 = if (tools_prefix) "tools." else "";
-    const needle = if (tools_prefix)
-        try std.mem.concat(arena, u8, &.{ "tools.", display_name })
-    else
-        display_name;
+    const call_prefix: []const u8 = "";
+    const needle = display_name;
     const options = try options_problem(arena, tree, node, display_name, call_prefix);
     const resolved = tool_of(tools, display_name) orelse tool_of(tools, lookup_name);
     if (resolved) |tool| strict: {
@@ -343,10 +338,7 @@ fn check_tool_call(
         if (std.meta.stringToEnum(tool_fields.Intent, tool.name) != null) break :strict;
         const fields = try literal_fields(arena, tree, node) orelse break :strict;
         const prefix = try positions.prefix(arena, line, needle);
-        const label = if (is_run_alias and std.meta.stringToEnum(BareTool, tool.name) == .bash)
-            display_name
-        else
-            tool.name;
+        const label = if (is_run_alias) display_name else tool.name;
         try tool_problems(
             arena,
             tree,
@@ -457,11 +449,17 @@ fn argument_expect(
     return argument;
 }
 
-/// The catalog tool of `tools.NAME`, also through a client prefix; null: none.
+/// The catalog tool named `name`, or null when absent.
+fn has_field(fields: []const Field, name: []const u8) bool {
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.key, name)) return true;
+    }
+    return false;
+}
+
 fn tool_of(tools: []const Tool, name: []const u8) ?Tool {
-    const base = name_check.unprefixed(name) orelse name;
     for (tools) |tool| {
-        if (std.mem.eql(u8, tool.name, name) or std.mem.eql(u8, tool.name, base)) return tool;
+        if (std.mem.eql(u8, tool.name, name)) return tool;
     }
     return null;
 }
@@ -990,19 +988,19 @@ test "codemode static check: an unknown field of a helper refuses the script" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const u = (try check_source(arena, &parser, "local x = 1\ntail{path='a', nn=3}")).?;
+    const u = (try check_source(arena, &parser, "local x = 1\nprocs{match='a', nn=3}")).?;
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:2:1: tail: unknown field nn; fields: path, n, match, regex",
+        "[string \"codemode\"]:2:1: procs: unknown field nn; fields: match, regex",
         u,
     );
     // Two calls of one helper on one line: each names its own column.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:13: tail: unknown field nn; fields: path, n, match, regex\n" ++
-            "[string \"codemode\"]:1:34: tail: unknown field nn; fields: path, n, match, regex",
+        "[string \"codemode\"]:1:13: procs: unknown field nn; fields: match, regex\n" ++
+            "[string \"codemode\"]:1:36: procs: unknown field nn; fields: match, regex",
         (try check_source(
             arena,
             &parser,
-            "local a = 1 tail{path='a', nn=3} tail{path='b', nn=4}",
+            "local a = 1 procs{match='a', nn=3} procs{match='b', nn=4}",
         )).?,
     );
     // known fields, expect, a computed argument and a positional helper pass
@@ -1011,7 +1009,7 @@ test "codemode static check: an unknown field of a helper refuses the script" {
         try check_source(
             arena,
             &parser,
-            "tail{path='a', n=3, expect='any'} local t = {zz=1} tail(t) pick({zz=1}, 'a')",
+            "procs{match='a', regex=true, expect='any'} local t = {zz=1} procs(t) pick({zz=1}, 'a')",
         ),
     );
     // a local named like a helper is no helper call
@@ -1049,48 +1047,47 @@ test "codemode static check: the literal fields of a strict tool" {
     const arena = arena_state.allocator();
     // A missing required field names its choices.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
+        "[string \"codemode\"]:1:1: probe: mode is required (a, b); fields: limit, mode, " ++
             "on, path, paths",
-        (try check_source(arena, &parser, "tools.probe{path='x'}")).?,
+        (try check_source(arena, &parser, "probe{path='x'}")).?,
     );
     // A typo of a field given too.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tools.probe: unknown field pth (did you mean path? it is " ++
+        "[string \"codemode\"]:1:1: probe: unknown field pth (did you mean path? it is " ++
             "given too); fields: limit, mode, on, path, paths",
-        (try check_source(arena, &parser, "tools.probe{mode='a', path='x', pth='y'}")).?,
+        (try check_source(arena, &parser, "probe{mode='a', path='x', pth='y'}")).?,
     );
     // A typo of an absent field is taken; an unknown field is dropped with a note at run time.
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "tools.probe{mdoe='a', zz=1, expect='any'}"),
+        try check_source(arena, &parser, "probe{mdoe='a', zz=1, expect='any'}"),
     );
     // A literal of a type the schema does not take; a number for a string field is its text.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tools.probe: limit must be an integer, not a boolean\n" ++
-            "[string \"codemode\"]:1:1: tools.probe: on must be a boolean, not a string\n[string " ++
-            "\"codemode\"]:1:1: tools.probe: paths must be an array, not a string",
+        "[string \"codemode\"]:1:1: probe: limit must be an integer, not a boolean\n" ++
+            "[string \"codemode\"]:1:1: probe: on must be a boolean, not a string\n[string " ++
+            "\"codemode\"]:1:1: probe: paths must be an array, not a string",
         (try check_source(
             arena,
             &parser,
-            "tools.probe{mode='a', path=5, limit=true, paths='a', on='yes'}",
+            "probe{mode='a', path=5, limit=true, paths='a', on='yes'}",
         )).?,
     );
-    // Every problem of the script goes into one error, a line each; the client prefix names the
-    // tool.
+    // Every problem of the script goes into one error, a line each.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
-            "on, path, paths\n[string \"codemode\"]:2:1: tools.probe: limit must be an integer, " ++
+        "[string \"codemode\"]:1:1: probe: mode is required (a, b); fields: limit, mode, " ++
+            "on, path, paths\n[string \"codemode\"]:2:1: probe: limit must be an integer, " ++
             "not a table",
         (try check_source(
             arena,
             &parser,
-            "tools.probe{}\ntools.mcp__ymir__probe{mode='b', limit={}}",
+            "probe{}\nprobe{mode='b', limit={}}",
         )).?,
     );
     // A tool that is not strict is not checked.
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "tools.loose{}"),
+        try check_source(arena, &parser, "loose{}"),
     );
 }
 
@@ -1104,7 +1101,7 @@ test "codemode static check: a dynamic shape, pcall and a name the script assign
     // A dynamic value: its type is known only at run time.
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "local v = true tools.probe{mode='a', limit=v}"),
+        try check_source(arena, &parser, "local v = true probe{mode='a', limit=v}"),
     );
     // A positional item and a computed key.
     try testing.expectEqual(
@@ -1112,13 +1109,13 @@ test "codemode static check: a dynamic shape, pcall and a name the script assign
         try check_source(
             arena,
             &parser,
-            "tools.probe{'a'} local k = 'mode' tools.probe{[k]='a'} tail{'a', zz=1}",
+            "probe{'a'} local k = 'mode' probe{[k]='a'} procs{'a', zz=1}",
         ),
     );
     // A call under pcall: the script catches its error.
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "pcall(function() tools.probe{} tail{zz=1} end)"),
+        try check_source(arena, &parser, "pcall(function() probe{} procs{zz=1} end)"),
     );
     // A name the script assigns is its own.
     try testing.expectEqual(
@@ -1126,7 +1123,7 @@ test "codemode static check: a dynamic shape, pcall and a name the script assign
         try check_source(
             arena,
             &parser,
-            "tools.probe = print tools.probe{} tail = print tail{zz=1}",
+            "probe = print probe{} procs = print procs{zz=1}",
         ),
     );
 }
@@ -1170,29 +1167,28 @@ test "codemode static check: a missing required helper field" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:2:1: read_lines: lines is required; fields: path, lines",
-        (try check_source(arena, &parser, "text('a')\nread_lines{path='src/a.go'}")).?,
+        "[string \"codemode\"]:2:1: stacks: pid is required; fields: pid",
+        (try check_source(arena, &parser, "text('a')\nstacks{}")).?,
     );
-    // The whole script: the second call of where on the line takes its next place.
+    // The whole script: the second call of msg on the line takes its next place.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:26: where: text is required; fields: text, path, glob, max",
-        (try check_source(arena, &parser, "text(where{text='zzz'}); where{}")).?,
+        "[string \"codemode\"]:1:23: msg: text is required; fields: to, text, call, reply, urgent",
+        (try check_source(arena, &parser, "text(msg{text='ok'}); msg{}")).?,
     );
     // Unknown fields come before the missing required ones.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tail: unknown field zz; path is required; fields: path, " ++
-            "n, match, regex",
-        (try check_source(arena, &parser, "tail{zz=1}")).?,
+        "[string \"codemode\"]:1:1: stacks: unknown field zz; pid is required; fields: pid",
+        (try check_source(arena, &parser, "stacks{zz=1}")).?,
     );
     // A typo of an absent required field is taken; of a given field it is named.
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "tail{pth='a'}"),
+        try check_source(arena, &parser, "msg{txet='a'}"),
     );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tail: unknown field pth (did you mean path? it is given " ++
-            "too); fields: path, n, match, regex",
-        (try check_source(arena, &parser, "tail{path='a', pth='b'}")).?,
+        "[string \"codemode\"]:1:1: msg: unknown field txet (did you mean text? it is given " ++
+            "too); fields: to, text, call, reply, urgent",
+        (try check_source(arena, &parser, "msg{text='a', txet='b'}")).?,
     );
     // db needs no sql with schema=true; a helper with no required field passes an empty table,
     // also with an options table.
@@ -1244,14 +1240,6 @@ const BARE_TOOLS = [_]Tool{
         .effect = .read,
         .strict = true,
     },
-    .{
-        .name = "scout",
-        .description = "",
-        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
-            "\"queries\":{\"type\":\"array\"}},\"required\":[\"path\"]}",
-        .effect = .read,
-        .strict = true,
-    },
 };
 
 fn check_bare_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]const u8 {
@@ -1267,7 +1255,7 @@ test "codemode static check: bare globals validate required fields, types, and o
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Missing required fields on bare read, write, edit, bash, run, grep, scout.
+    // Missing required fields on bare read, write, edit, run, grep.
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: read: path is required; fields: limit, path",
         (try check_bare_source(arena, &parser, "read{}")).?,
@@ -1281,25 +1269,13 @@ test "codemode static check: bare globals validate required fields, types, and o
         (try check_bare_source(arena, &parser, "edit{old='a', new='b'}")).?,
     );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: bash: command is required; fields: command, timeout",
-        (try check_bare_source(arena, &parser, "bash{}")).?,
-    );
-    try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: run: command is required; fields: command, timeout",
         (try check_bare_source(arena, &parser, "run{}")).?,
     );
-    // Bare grep{} allows omitting pattern (file-list mode), while tools.grep{} still requires it.
+    // Bare grep{} allows omitting pattern (file-list mode).
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check_bare_source(arena, &parser, "grep{path='src'}"),
-    );
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: tools.grep: pattern is required; fields: path, pattern",
-        (try check_bare_source(arena, &parser, "tools.grep{path='src'}")).?,
-    );
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: scout: path is required; fields: path, queries",
-        (try check_bare_source(arena, &parser, "scout{queries={}}")).?,
     );
 
     // Type checks on bare globals including run{cmd=..., argv=...} and options tables.
@@ -1333,7 +1309,7 @@ test "codemode static check: bare globals validate required fields, types, and o
                 "edit{qid='s1', find='a', with='b'} " ++
                 "grep{path='src', glob='*.zig'} " ++
                 "local read = function(t) return t end read{} " ++
-                "pcall(function() tools.grep{} end)",
+                "pcall(function() read{} end)",
         ),
     );
 }

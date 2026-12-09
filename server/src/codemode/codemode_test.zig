@@ -276,19 +276,19 @@ test "codemode parity replay: read all large files" {
         testing.allocator,
         arena,
         catalog,
-        "return #read_all('big.txt')",
+        "return #read{path='big.txt', whole=true}.content",
         opts,
     );
     try testing.expectEqualStrings("4000004", pages.text);
-    try testing.expectEqual(4, pages.nested.len);
+    try testing.expect(!pages.failed);
     const result = try codemode.run(testing.allocator, arena, catalog,
-        \\local s=read_all('big.txt'); assert(#s==4000004, #s)
+        \\local s=read{path='big.txt', whole=true}.content; assert(#s==4000004, #s)
         \\assert(s:sub(1,4)=='a界' and s:sub(-4)=='\nEND' and s:sub(2,9)=='界\n界\n')
         \\local ok,e=pcall(string.gsub,s,'界',''); assert(not ok and
         \\    e:find('3.8 MiB, over the 1 MiB of one pattern call',1,true) and
         \\    e:find('s:sub(1048577, 2097152), ... (4 parts)',1,true), e)
-        \\local ok,e=pcall(read_all,'huge.txt'); assert(not ok and
-        \\    e:find('8388609 bytes, over the 8388608 of read_all, nothing read',1,true) and
+        \\local ok,e=pcall(read,{path='huge.txt', whole=true}); assert(not ok and
+        \\    e:find('8388609 bytes, over the 8388608',1,true) and
         \\    e:find('lines(path)',1,true), e)
         \\local n,last=0,nil; for l,k in lines('big.txt') do n=k; last=l end;
         \\assert(n==1000001 and last=='END', n)
@@ -347,7 +347,7 @@ test "codemode read_all: FIFO fails promptly with a clear error instead of hangi
         testing.allocator,
         arena,
         session.codemode.catalog,
-        "return read_all('pipe.fifo')",
+        "return read{path='pipe.fifo', whole=true}",
         opts,
     );
     watch.done.set(io);
@@ -355,65 +355,6 @@ test "codemode read_all: FIFO fails promptly with a clear error instead of hangi
     try testing.expect(!watch.timed_out.load(.acquire));
     try testing.expect(result.failed);
     try testing.expect(std.mem.find(u8, result.text, "not a regular file") != null);
-}
-
-// no reference test: git grep 'text(.*tools.find\|text(fs)\|text(f)' -- 'src/*_test.odin'
-// expected from: the reference binary, rand-ref-c call 1 (before the agent guide line)
-test "codemode parity replay: show a structured find" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    for ([_][]const u8{
-        ".artifacts", ".git", ".pi",      ".ymir", "assets", "build", "data", "docs",
-        "examples",   "src",  "testdata", "tools",
-    }) |folder| try tmp.dir.createDir(testing.io, folder, .default_dir);
-    for ([_][]const u8{
-        ".gitignore", "AGENTS.md", "README.md", "build.sh", "build_hot_reload.sh",
-        "check.sh",   "test.sh",
-    }) |name| try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
-    const List = struct { folder: []const u8, names: []const []const u8 };
-    for ([_]List{ .{ .folder = "data/jev/calibration-20261108-r1", .names = &.{
-        "analysis-body", "execution-calibration", "execution-validation",
-    } }, .{ .folder = "docs/bench/jev-compact-tool-simulation-20261108", .names = &.{
-        "diagnostic-offline", "diagnostic", "dispatch",  "lifecycle",      "offline",
-        "prepare",            "privacy",    "prototype", "repair-offline",
-    } } }) |list| {
-        try tmp.dir.createDirPath(testing.io, list.folder);
-        for (list.names) |name| try tmp.dir.writeFile(testing.io, .{
-            .sub_path = try arena.print("{s}/{s}.js", .{ list.folder, name }),
-            .data = "",
-        });
-    }
-    var clock = SystemClock.init(testing.io);
-    var harness: FileHarness = undefined;
-    var session: SessionCatalog = undefined;
-    var mcp_set: McpSet = undefined;
-    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
-    defer harness.deinit();
-    defer session.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
-        \\local f=tools.find({path=".",pattern="*.js"},{structured=true})
-        \\text(f)
-        \\text(tools.ls{path="."})
-    , .{ .stop = &stop });
-    try testing.expectEqualStrings(
-        "summary: 12 files in 2 folders\n" ++
-            "\"data/jev/calibration-20261108-r1/\"[3]: " ++
-            "analysis-body.js,execution-calibration.js,execution-validation.js\n" ++
-            "\"docs/bench/jev-compact-tool-simulation-20261108/\"[9]: " ++
-            "diagnostic-offline.js,diagnostic.js,dispatch.js,lifecycle.js,offline.js," ++
-            "prepare.js,privacy.js,prototype.js,repair-offline.js\n\n" ++
-            "dirs[12]: .artifacts,.git,.pi,.ymir,assets,build,data,docs," ++
-            "examples,src,testdata,tools\n" ++
-            "files[7]: .gitignore,AGENTS.md,README.md,build.sh," ++
-            "build_hot_reload.sh,check.sh,test.sh\n",
-        result.text,
-    );
-    try testing.expect(!result.failed);
 }
 
 // reference: src/native_eval/cm_lua_helpers_test.odin:505
@@ -434,8 +375,8 @@ test "codemode parity replay: structured grep past the text default" {
     var stop: std.atomic.Value(bool) = .init(false);
     const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
         \\local lines = {}; for i = 1, 300 do lines[i] = 'hit ' .. i end
-        \\tools.write{path='many.txt', content=table.concat(lines, '\n')}
-        \\local m = tools.grep({pattern='hit',path='many.txt'},{structured=true})
+        \\write{path='many.txt', content=table.concat(lines, '\n')}
+        \\local m = grep({pattern='hit',path='many.txt'},{structured=true})
         \\assert(#m.items==300 and not m.truncated, 'structured grep past the text default: '
         \\    ..#m.items)
         \\return 'ok'
@@ -463,10 +404,10 @@ test "codemode parity replay: structured grep keeps the rows before the script c
     var stop: std.atomic.Value(bool) = .init(false);
     const result = try codemode.run(testing.allocator, arena, session.codemode.catalog,
         \\local wide = 'hit ' .. string.rep('x', 496) .. '\n'
-        \\tools.write{path='wide.txt', content=string.rep(wide, 320)}
-        \\tools.write{path='short.txt', content=string.rep('hit\n', 2100)}
+        \\write{path='wide.txt', content=string.rep(wide, 320)}
+        \\write{path='short.txt', content=string.rep('hit\n', 2100)}
         \\local function show(label, path, limit)
-        \\  local m = tools.grep({pattern='hit',path=path,limit=limit},{structured=true})
+        \\  local m = grep({pattern='hit',path=path,limit=limit},{structured=true})
         \\  text(label .. ' ' .. #m.items .. ' ' .. tostring(m.truncated) .. ' '
         \\    .. m.items[#m.items].line)
         \\end
@@ -488,7 +429,7 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local t = tools.read{path="a.txt", expect="ok"}
+        \\local t = read{path="a.txt", expect="ok"}
         \\print(t)
         \\return 7
     , r.opts());
@@ -504,12 +445,12 @@ test "codemode recent text: data fields of a plain result call its tool again as
     defer r.deinit();
     r.fake.tools = &Fake.WIDE;
     try r.go(
-        \\local r = tools.read{path="lines.txt"}
+        \\local r = read{path="lines.txt"}
         \\text(r.lines[2] .. " " .. #r.lines)
         \\for l in r:lines() do text(l) end
-        \\local g = tools.grep{pattern="x"}
+        \\local g = grep{pattern="x"}
         \\text(#g.items)
-        \\local b = tools.bash{command="x"}
+        \\local b = run{command="x"}
         \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.tail)
         \\text(b.text == b and "same" or "other")
     , r.opts());
@@ -563,21 +504,21 @@ test "codemode executed: the details keep the statements as they ran, each call 
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local a = tools.read{path="a.txt"}
-        \\local b = tools.read{path="b.txt"} local c = 1
+        \\local a = read{path="a.txt"}
+        \\local b = read{path="b.txt"} local c = 1
         \\print(a)
-        \\tools.write{path="a.txt", content="y"}
+        \\write{path="a.txt", content="y"}
         \\print("done", b, c)
     , r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(EXECUTED_HEAD ++
-        \\local a = tools.read{path="a.txt"}
+        \\local a = read{path="a.txt"}
         \\
-        \\local b = tools.read{path="b.txt"}
+        \\local b = read{path="b.txt"}
         \\
         \\local c = 1
         \\print(a)
-        \\tools.write{path="a.txt", content="y"}
+        \\write{path="a.txt", content="y"}
         \\
         \\print("done", b, c)
         \\
@@ -588,13 +529,13 @@ test "codemode executed: a failed run shows the statements that ran and counts t
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local a = tools.read{path="a.txt"}
+        \\local a = read{path="a.txt"}
         \\error("stop")
         \\print(a)
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(EXECUTED_HEAD ++
-        \\local a = tools.read{path="a.txt"}
+        \\local a = read{path="a.txt"}
         \\
         \\error("stop")
         \\-- not run: 1 statements
@@ -627,7 +568,7 @@ test "codemode: past 16 MiB the guide's record keeps a call's short fields only"
     defer r.deinit();
     try r.go(
         \\local s = string.rep('x', 1000000)
-        \\for i = 1, 20 do tools.write{path='f'..i, content=s} end
+        \\for i = 1, 20 do write{path='f'..i, content=s} end
     , r.opts());
     try testing.expect(!r.result.failed);
     const nested = r.result.nested;
@@ -642,8 +583,8 @@ test "codemode: a write in text form keeps its patch and number in the guide's r
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\tools.read{path='a.txt'}
-        \\return tools.write{path='a.txt', content='patched'}
+        \\read{path='a.txt'}
+        \\return write{path='a.txt', content='patched'}
     , r.opts());
     try testing.expect(!r.result.failed);
     const nested = r.result.nested;
@@ -679,12 +620,10 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         },
         // _G reaches it too.
         .{ .source = "return type(_G['TOOL_CATALOG'])", .text = "table" },
-        // A tool the script may not call: its signature says why.
-        .{ .source = "return signature('tools.plan')", .text = "plan: plan is a direct call only" },
         // Case 56: read is listed here. A miss still has no position or excerpt.
         .{
             .source = "return signature('read'):match('^[^|]+')",
-            .text = "tools.read(args:unknown, options?:{structured?:boolean}) -> string (default) ",
+            .text = "read(args:unknown, options?:{structured?:boolean}) -> string (default) ",
         },
         .{
             .source = "signature('nope')",
@@ -856,9 +795,9 @@ test "codemode: a script that names async or await is refused with its hint; loc
     const hint = "\nhint: async/await is gone: call tools directly; independent calls already " ++
         "run in parallel.";
     const refused = [_][]const u8{
-        "text(tools.read{path = \"a\"}) local h = async.read{path = \"x\"}",
-        "text(\"x\") text(await(tools.read{path = \"a\"}))",
-        "local r = tools.read{path = \"a\"} text(r.await)",
+        "text(read{path = \"a\"}) local h = async.read{path = \"x\"}",
+        "text(\"x\") text(await(read{path = \"a\"}))",
+        "local r = read{path = \"a\"} text(r.await)",
         "text(_G.async)",
     };
     for (refused) |source| {
@@ -885,7 +824,7 @@ test "codemode: a script that names async or await is refused with its hint; loc
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.write{path='a'}\nlocal x = = 1", r.opts());
+    try r.go("write{path='a'}\nlocal x = = 1", r.opts());
     try testing.expect(r.result.failed);
     try testing.expect(
         std.mem.startsWith(
@@ -895,12 +834,12 @@ test "codemode: a syntax error, an unknown tool and a long source run no call" {
         ),
     );
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2") != null);
-    try r.go("tools.write{path='a'}\ntools.reed{path='a'}", r.opts());
+    try r.go("write{path='a'}\nreed{path='a'}", r.opts());
     try testing.expect(
         std.mem.startsWith(
             u8,
             r.result.text,
-            "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (field " ++
+            "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (global " ++
                 "'reed')\nno code ran: the check before the run found it\n",
         ),
     );
@@ -914,40 +853,29 @@ test "codemode: a syntax error, an unknown tool and a long source run no call" {
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
-test "codemode: the name check refuses a call of tools.NAME of no tool and a bad literal re pattern" {
+test "codemode: the name check refuses an unknown bare call and a bad literal re pattern" {
     var r: Run = .init();
     defer r.deinit();
     const note = "\nno code ran: the check before the run found it";
-    // tools.NAME of no tool, helper or alias.
-    try r.go("print(1)\ntools.nope{}", r.opts());
+    try r.go("print(1)\nnope{}", r.opts());
     try testing.expect(
         std.mem.startsWith(
             u8,
             r.result.text,
-            "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (field 'nope')" ++
+            "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (global 'nope')" ++
                 note,
         ),
     );
-    // A prefixed alias of a helper is no alias.
-    try r.go("tools.mcp__ymir__pick({}, 'a')", r.opts());
-    try testing.expect(
-        std.mem.startsWith(
-            u8,
-            r.result.text,
-            "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (field " ++
-                "'mcp__ymir__pick')" ++ note,
-        ),
-    );
-    // A read of tools.NAME of no tool is nil and runs.
-    try r.go("return type(tools.nope)", r.opts());
+    // A read of an unknown global is nil and runs.
+    try r.go("return type(nope)", r.opts());
     try testing.expectEqualStrings("nil", r.result.text);
-    // A script's own entry, a helper and an alias of a tool pass.
-    try r.go("tools.mine = function() return 'm' end\nreturn tools.mine()", r.opts());
+    // A script's own function and a helper pass.
+    try r.go("local mine = function() return 'm' end\nreturn mine()", r.opts());
     try testing.expectEqualStrings("m", r.result.text);
-    try r.go("local picked = tools.pick({}, 'a')\nreturn type(picked)", r.opts());
+    try r.go("local picked = pick({}, 'a')\nreturn type(picked)", r.opts());
     try testing.expect(!r.result.failed);
     // A call under pcall is not checked.
-    try r.go("return tostring(pcall(function() return tools.nope() end))", r.opts());
+    try r.go("return tostring(pcall(function() return nope() end))", r.opts());
     try testing.expect(!r.result.failed);
     // A literal pattern the regex engine refuses, and a literal flag it does not know.
     try r.go("print(1)\nre.find('ab', '(a')", r.opts());
@@ -993,55 +921,6 @@ test "codemode: the script library's fs.zip is not there" {
     try testing.expectEqualStrings("true", r.result.text);
 }
 
-test "codemode: discovery follows the helper binding in the tools table" {
-    var r: Run = .init();
-    defer r.deinit();
-    // No check tool: tools.check is the helper. With a catalog wait, tools.wait is its own
-    // route (no effect row), so it is not the wait global; tools.read_mail is the same route.
-    const catalog = Fake.TOOLS ++ [_]Tool{
-        .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
-    };
-    r.fake.tools = &catalog;
-    try r.go("return tostring(tools.check == check)..' '..tostring(tools.wait == wait)..' '.." ++
-        "tostring(tools.read_mail == tools.wait)", r.opts());
-    try testing.expectEqualStrings("true false true", r.result.text);
-    try r.go("return signature('tools.check')", r.opts());
-    try testing.expectEqualStrings(
-        "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.",
-        r.result.text,
-    );
-    try r.go("return select(2, pcall(contract, 'tools.check'))", r.opts());
-    try testing.expectEqualStrings("contract: unknown tool tools.check; ALL_TOOLS lists the tools", r.result.text);
-    try r.go("return contract('tools.wait').name..' '..contract('tools.wait').kind", r.opts());
-    try testing.expectEqualStrings("wait tool", r.result.text);
-    try testing.expectEqual(0, r.fake.calls.items.len);
-}
-
-test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go(
-        "return tostring(tools.mcp__ymir__read == tools.read) .. ' ' .. " ++
-            "tostring(tools.ymir__read == tools.read)",
-        r.opts(),
-    );
-    try testing.expectEqualStrings("true true", r.result.text);
-    // The prefix never gives a helper, and a prefixed name of no tool is nil.
-    try r.go(
-        "return type(tools.ymir__pick) .. ' ' .. type(tools.mcp__ymir__nope) .. ' ' .. " ++
-            "type(tools.pick)",
-        r.opts(),
-    );
-    try testing.expectEqualStrings("nil nil function", r.result.text);
-    // The alias calls the tool.
-    try r.go("tools.mcp__ymir__read{path='a'}", r.opts());
-    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
-    // A tool that is no nested call raises its reason without a position.
-    try r.go("return select(2, pcall(tools.ymir__plan, {}))", r.opts());
-    try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
-}
-
 test "codemode: the skill global calls the skill tool when the catalog has it" {
     var r: Run = .init();
     defer r.deinit();
@@ -1082,10 +961,10 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\print(pcall(tools.bash, {command="x", fail=true}))
-        \\tools.write{path="a.txt", content="1"}
-        \\tools.bash{command="y", fail=true}
-        \\tools.write{path="b.txt"}
+        \\print(pcall(run, {command="x", fail=true}))
+        \\write{path="a.txt", content="1"}
+        \\run{command="y", fail=true}
+        \\write{path="b.txt"}
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
@@ -1099,7 +978,7 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
         \\  1,failed,bash,
         \\  2,ok,write,a.txt
         \\not_run[1]{line,code:raw}:
-        \\  4,tools.write{path="b.txt"}
+        \\  4,write{path="b.txt"}
     , r.result.text);
 }
 
@@ -1108,9 +987,9 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\local b = run({command="t", fail=true}, {structured=true})
         \\print(b.exit)
-        \\local g = tools.read({path="gone.txt"}, {structured=true})
+        \\local g = read({path="gone.txt"}, {structured=true})
         \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
@@ -1125,7 +1004,7 @@ test "codemode: structured bash serializes the run and its metadata" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="bad", fail=true, expect="any"}, {structured=true})
+        \\local b = run({command="bad", fail=true, expect="any"}, {structured=true})
         \\assert(tostring(b) == b.text)
         \\local data = json.decode(json.encode(b))
         \\assert(data.ok == false and data.exit == 1 and data.metadata.exit == 1)
@@ -1157,7 +1036,7 @@ test "codemode: bash validates its completion before it gives the script a run" 
             "assert(d.ok == false and d.error == d.text and d.text == b.text); " ++
                 "local n=0; for k in pairs(d) do n=n+1 end; assert(n==3)";
         const code = try r.arena.allocator().print(
-            "local b=tools.bash({{command='bad',fail=true,expect='any'}},{{structured=true}});" ++
+            "local b=run({{command='bad',fail=true,expect='any'}},{{structured=true}});" ++
                 "local d=json.decode(json.encode(b)); {s}; return 'accepted'",
             .{program},
         );
@@ -1182,10 +1061,10 @@ test "codemode: failed calls include the note for an ignored field" {
         .strict = true,
     }};
     try r.go(
-        \\local ok, err = pcall(tools.read, {path="x", fail=true, colour="red"})
+        \\local ok, err = pcall(read, {path="x", fail=true, colour="red"})
         \\assert(not ok)
         \\print(err)
-        \\tools.read({path="gone.txt", fail=true, colour="blue"}, {structured=true})
+        \\read({path="gone.txt", fail=true, colour="blue"}, {structured=true})
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
@@ -1213,12 +1092,12 @@ test "codemode: a strict tool with a value that is no table runs with no argumen
         .effect = .read,
         .strict = true,
     }};
-    // The field check sees only a table or no argument: a string argument is ignored.
-    try r.go("print(tools.read('src/a.go'))", r.opts());
+    // The field check sees only a table or no argument: a numeric argument is ignored.
+    try r.go("print(read(123))", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
-    try r.go("print(tools.read())", r.opts());
+    try r.go("print(read())", r.opts());
     try testing.expectEqualStrings(
         "[script error]\nread: path is required; fields: path",
         r.result.text,
@@ -1229,29 +1108,29 @@ test "codemode: an unread structured failure stops the next call with an effect;
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="t", fail=true}, {structured=true})
-        \\tools.read{path="a"}
-        \\print(pcall(tools.write, {path="b"}))
+        \\local b = run({command="t", fail=true}, {structured=true})
+        \\read{path="a"}
+        \\print(pcall(write, {path="b"}))
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
-        "line 1: bash failed (expected ok); print(pcall(tools.write, {path=\"b\"})) not run"));
+        "line 1: bash failed (expected ok); print(pcall(write, {path=\"b\"})) not run"));
 }
 
 test "codemode: after an outcome stop only the statements that hold always=true run" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="t", fail=true}, {structured=true})
-        \\tools.write{path="skipped"}
-        \\tools.write{path="restored", always=true}
+        \\local b = run({command="t", fail=true}, {structured=true})
+        \\write{path="skipped"}
+        \\write{path="restored", always=true}
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.fake.calls.items[1], "restored") != null);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
-        "line 1: bash failed (expected ok); tools.write{path=\"skipped\"} not run"));
+        "line 1: bash failed (expected ok); write{path=\"skipped\"} not run"));
     try testing.expect(std.mem.find(u8, r.result.text, "1 ok; 1 not run") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "not_run[1]") != null);
 }
@@ -1260,10 +1139,10 @@ test "codemode: a read outcome field handles the failure; expect fail and any" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\local b = run({command="t", fail=true}, {structured=true})
         \\print(b.ok, b.exit, b.text ~= nil)
-        \\tools.write{path="b"}
-        \\print(tools.bash{command="u", fail=true, expect="any"})
+        \\write{path="b"}
+        \\print(run{command="u", fail=true, expect="any"})
     , r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
@@ -1271,9 +1150,9 @@ test "codemode: a read outcome field handles the failure; expect fail and any" {
         "false 1 true\nbash {\"command\":\"u\",\"fail\":true}",
         r.result.text,
     );
-    try r.go("tools.read({path='a', expect='fail'})", r.opts());
+    try r.go("read({path='a', expect='fail'})", r.opts());
     try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", r.result.text);
-    try r.go("tools.read({path='a', expect='maybe'})", r.opts());
+    try r.go("read({path='a', expect='maybe'})", r.opts());
     try testing.expect(
         std.mem.find(
             u8,
@@ -1286,7 +1165,7 @@ test "codemode: a read outcome field handles the failure; expect fail and any" {
 test "codemode: a successful read helper misses expect=fail" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.pick({expect='fail'},'path')\ntools.write{path='skipped'}", r.opts());
+    try r.go("pick({expect='fail'},'path')\nwrite{path='skipped'}", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "pick passed (expected fail)") != null);
 }
 
@@ -1301,8 +1180,8 @@ test "codemode: a read helper accepts always=true after an outcome stop" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\tools.bash({command="x",fail=true}, {structured=true})
-        \\tools.write{path="skipped"}
+        \\run({command="x",fail=true}, {structured=true})
+        \\write{path="skipped"}
         \\print(type(pick({items={}, always=true}, "path")))
     , r.opts());
     errdefer std.debug.print("codemode output:\n{s}\n", .{r.result.text});
@@ -1316,9 +1195,9 @@ test "codemode: cleanup after an uncaught error keeps the first error" {
     defer r.deinit();
     try r.go(
         \\error("first failure")
-        \\tools.write{path="skip"}
+        \\write{path="skip"}
         \\do local opts = {always=true}; error("cleanup failure") end
-        \\tools.write{path="restore", always=true}
+        \\write{path="restore", always=true}
     , r.opts());
     errdefer std.debug.print("codemode output:\n{s}\n", .{r.result.text});
     try testing.expect(r.result.failed);
@@ -1332,9 +1211,9 @@ test "codemode: an explicit expect=ok failure stops even when read" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local b = tools.bash({command="t", fail=true, expect="ok"}, {structured=true})
+        \\local b = run({command="t", fail=true, expect="ok"}, {structured=true})
         \\print(b.ok)
-        \\tools.write{path="b"}
+        \\write{path="b"}
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
@@ -1348,7 +1227,7 @@ fn refuse_writes(
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (std.mem.eql(u8, call.name, "write")) return arena.print(
-            "{s} its tools.write{{...}} call.",
+            "{s} its write{{...}} call.",
             .{prerun_module.REFUSED},
         );
     }
@@ -1376,13 +1255,13 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     var context: u8 = 0;
     var options = r.opts();
     options.prerun = .{ .context = &context, .check = refuse_writes };
-    try r.go("tools.read{path='a'}\ntools.write{path='b', content='c'}", options);
+    try r.go("read{path='a'}\nwrite{path='b', content='c'}", options);
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, PRERUN_SCRIPT_ERROR));
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     options = r.opts();
     options.gate = .{ .context = &context, .check = gate_bash };
-    try r.go("print(tools.bash{command='ls', expect='any'}) tools.read{path='a'}", options);
+    try r.go("print(run{command='ls', expect='any'}) read{path='a'}", options);
     try testing.expectEqualStrings("refused by rule \"deny exec *\"", r.result.text);
     try testing.expectEqual(2, r.result.ops.len);
     try testing.expectEqual(.refused, r.result.ops[0].outcome);
@@ -1395,8 +1274,8 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
 test "nested dispatch result caps metrics without skipping calls" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.read({path='gone.txt'}, {expect='any'})\n" ++
-        "for i=1,65 do tools.read{path='a'} end", r.opts());
+    try r.go("read({path='gone.txt'}, {expect='any'})\n" ++
+        "for i=1,65 do read{path='a'} end", r.opts());
     try testing.expectEqual(66, r.fake.calls.items.len);
     try testing.expectEqual(64, r.result.ops.len);
     try testing.expectEqual(2, r.result.ops_dropped);
@@ -1412,7 +1291,7 @@ fn refuse_tools(
     _: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
-        if (call.native) return arena.print("{s} its tools.{s}{{...}} call.", .{
+        if (call.native) return arena.print("{s} its {s}{{...}} call.", .{
             prerun_module.REFUSED,
             call.name,
         });
@@ -1426,15 +1305,15 @@ test "codemode: a call of a tool that does not exist gets the name check, not th
     var context: u8 = 0;
     var options = r.opts();
     options.prerun = .{ .context = &context, .check = refuse_tools };
-    try r.go("text(tools.raed{path='a'})", options);
+    try r.go("text(raed{path='a'})", options);
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n"));
-    try testing.expect(std.mem.find(u8, r.result.text, "there is no tool \"raed\"") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "there is no raed") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "no code ran: the check before the run found it") != null);
     try testing.expect(std.mem.find(u8, r.result.text, prerun_module.REFUSED) == null);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     // A tool of the catalog still meets the pre-run check.
-    try r.go("text(tools.read{path='a'})", options);
+    try r.go("text(read{path='a'})", options);
     try testing.expect(std.mem.startsWith(u8, r.result.text, PRERUN_SCRIPT_ERROR));
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
@@ -1467,7 +1346,7 @@ test "codemode: a refused nested test runner never reaches its handler" {
     var context: u8 = 0;
     var options = r.opts();
     options.gate = .{ .context = &context, .check = Probe.refuse };
-    try r.go("return tools.test_run{}", options);
+    try r.go("return test_run{}", options);
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "Blocked by the test probe.") != null);
     try testing.expectEqual(0, r.fake.calls.items.len);
@@ -1513,28 +1392,28 @@ test "codemode: a generic for variable is a local of each iteration" {
 test "codemode: expect in the result options uses the call outcome" {
     // no reference test: git grep -n -F "expect is not a field" a0301b53d -- '*test*'
     // lua-causes.md:895 (census-zig.tsv:1240):
-    // tools.bash({job='b1',wait=1200},{structured=true,expect='any'})
+    // run({job='b1',wait=1200},{structured=true,expect='any'})
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.bash({job='b1',wait=1200},{structured=true,expect='any'})", r.opts());
+    try r.go("run({job='b1',wait=1200},{structured=true,expect='any'})", r.opts());
     try testing.expectEqualStrings("(no output)", r.result.text);
     try testing.expectEqualStrings("bash {\"job\":\"b1\",\"wait\":1200}", r.fake.calls.items[0]);
 
-    try r.go("print(tools.bash({fail=true}, {expect='any'}))", r.opts());
+    try r.go("print(run({fail=true}, {expect='any'}))", r.opts());
     try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
-    try r.go("print(tools.bash({fail=true, expect='fail'}, {expect='fail'}))", r.opts());
+    try r.go("print(run({fail=true, expect='fail'}, {expect='fail'}))", r.opts());
     try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
 
     const conflict = "expect=\"ok\" in the argument table conflicts with expect=\"any\" " ++
         "in the result options table";
-    try r.go("tools.bash({expect='ok'}, {expect='any'})", r.opts());
+    try r.go("run({expect='ok'}, {expect='any'})", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        "[script error]\n[string \"codemode\"]:1:1: tools.bash: " ++ conflict ++
+        "[script error]\n[string \"codemode\"]:1:1: run: " ++ conflict ++
             "\nno code ran: the argument check before the run found 1 problem",
         r.result.text,
     );
-    try r.go("local a = {expect='ok'}; tools.bash(a, {expect='any'})", r.opts());
+    try r.go("local a = {expect='ok'}; run(a, {expect='any'})", r.opts());
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, conflict) != null);
     try testing.expectEqual(3, r.fake.calls.items.len);
@@ -1544,33 +1423,33 @@ test "codemode: expect in the result options uses the call outcome" {
 test "codemode: the options table refuses other fields" {
     var r: Run = .init();
     defer r.deinit();
-    const pre = "[script error]\n[string \"codemode\"]:1:1: tools.read: options must be " ++
+    const pre = "[script error]\n[string \"codemode\"]:1:1: read: options must be " ++
         "{structured=boolean}";
     const ran_none = "\nno code ran: the argument check before the run found 1 problem";
     const refused = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "tools.read({path='a'}, {expect=true})",
-            .text = pre ++ "; expect is not a field of tools.read" ++ ran_none,
+            .source = "read({path='a'}, {expect=true})",
+            .text = pre ++ "; expect is not a field of read" ++ ran_none,
         },
         .{
-            .source = "tools.read({path='a'}, {always=true})",
-            .text = pre ++ "; always is not a field of tools.read" ++ ran_none,
+            .source = "read({path='a'}, {always=true})",
+            .text = pre ++ "; always is not a field of read" ++ ran_none,
         },
         .{
-            .source = "tools.read({path='a'}, {structured=true, colour=1})",
-            .text = pre ++ "; colour is not a field of tools.read" ++ ran_none,
+            .source = "read({path='a'}, {structured=true, colour=1})",
+            .text = pre ++ "; colour is not a field of read" ++ ran_none,
         },
-        .{ .source = "tools.read({path='a'}, {structured='yes'})", .text = pre ++ ran_none },
-        .{ .source = "tools.read({path='a'}, {structured=true}, 3)", .text = pre ++ ran_none },
+        .{ .source = "read({path='a'}, {structured='yes'})", .text = pre ++ ran_none },
+        .{ .source = "read({path='a'}, {structured=true}, 3)", .text = pre ++ ran_none },
         .{
-            .source = "tools.read({path='a'}, {}, {colour=1})",
-            .text = pre ++ "; colour is not a field of tools.read" ++ ran_none,
+            .source = "read({path='a'}, {}, {colour=1})",
+            .text = pre ++ "; colour is not a field of read" ++ ran_none,
         },
         // A value known only at run time: the call refuses it.
         .{
-            .source = "local o = {expect=true}\ntools.read({path='a'}, o)",
+            .source = "local o = {expect=true}\nread({path='a'}, o)",
             .text = "[script error]\noptions must be {structured=boolean}; expect is not a " ++
-                "field of tools.read",
+                "field of read",
         },
     };
     for (refused) |case| {
@@ -1580,7 +1459,7 @@ test "codemode: the options table refuses other fields" {
     }
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     // expect among the fields is the call's outcome.
-    try r.go("print(tools.read{path='a', expect='any'})", r.opts());
+    try r.go("print(read{path='a', expect='any'})", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
     // A helper's second table is no tools.NAME options table: it is not refused.
@@ -1598,24 +1477,24 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
     r.stop.store(false, .release);
-    try r.go("tools.plan{title='x'}", r.opts());
+    try r.go("plan{title='x'}", r.opts());
     try testing.expect(
         std.mem.find(u8, r.result.text, "\nplan: plan is a direct call only") != null,
     );
-    try r.go("tools.read{'a'}", r.opts());
+    try r.go("read{'a'}", r.opts());
     try testing.expectEqualStrings(
         "[script error]\nread: every argument needs a name, as in {path=\"a\", offset=10}; " ++
             "a value without name= was given",
         r.result.text,
     );
-    try r.go("return tools.read{path='a',offset=1,25}", r.opts());
+    try r.go("return read{path='a',offset=1,25}", r.opts());
     try testing.expect(
         std.mem.find(u8, r.result.text, "read: every argument needs a name") != null,
     );
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     // A value that is no table gives the call no arguments.
     // (the options table: "codemode: the options table takes structured=boolean only")
-    try r.go("tools.read('a')", r.opts());
+    try r.go("read(123)", r.opts());
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
 }
@@ -1626,8 +1505,8 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
     var options = r.opts();
     options.calls_max = 11;
     try r.go(
-        "for i = 1, 10 do tools.read{path='f' .. i} end\npcall(tools.bash, " ++
-            "{command='x', fail=true})\ntools.read{path='g'}",
+        "for i = 1, 10 do read{path='f' .. i} end\npcall(run, " ++
+            "{command='x', fail=true})\nread{path='g'}",
         options,
     );
     try testing.expect(
@@ -1652,7 +1531,7 @@ test "codemode: a steer stops the run at its next call with the output so far" {
     var steered: std.atomic.Value(bool) = .init(true);
     var o = r.opts();
     o.steered = &steered;
-    try r.go("text('x')\ntools.read{path='a'}\ntools.read{path='b'}", o);
+    try r.go("text('x')\nread{path='a'}\nread{path='b'}", o);
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
         "x\n\n[stopped]\nsteered: a message came for you; it joins your conversation now",
@@ -1661,7 +1540,7 @@ test "codemode: a steer stops the run at its next call with the output so far" {
     try testing.expectEqual(0, r.fake.calls.items.len);
     // No steer: the calls run.
     steered.store(false, .release);
-    try r.go("tools.read{path='a'}", o);
+    try r.go("read{path='a'}", o);
     try testing.expect(!r.result.failed);
 }
 
@@ -1706,7 +1585,7 @@ test "codemode: nested script call: the observer sees each call start and end, n
     defer observed.lines.deinit(testing.allocator);
     var o = r.opts();
     o.observer = observed.observer();
-    try r.go("tools.read{path='a'}\npcall(tools.bash, {command='x', fail=true})", o);
+    try r.go("read{path='a'}\npcall(run, {command='x', fail=true})", o);
     try testing.expectEqualStrings(
         "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
             "start 2 bash {\"command\":\"x\",\"fail\":true}\nend 2 bash " ++
@@ -1724,7 +1603,7 @@ test "codemode: a structured grep's item shows the wire details, the script its 
     defer observed.lines.deinit(testing.allocator);
     var o = r.opts();
     o.observer = observed.observer();
-    try r.go("local g = tools.grep({pattern='x'}, {structured=true})\ntext(#g.items)", o);
+    try r.go("local g = grep({pattern='x'}, {structured=true})\ntext(#g.items)", o);
     try testing.expectEqualStrings("3", r.result.text);
     try testing.expectEqualStrings(
         "start 1 grep {\"expand\":\"none\",\"limit\":5000,\"list\":true,\"pattern\":\"x\"}\n" ++
@@ -1737,26 +1616,23 @@ test "codemode: parallel is an unknown name: a call gives the unknown-name resul
     var r: Run = .init();
     defer r.deinit();
     // A direct call fails in the check before the run, as the call of any unknown global.
-    try r.go("parallel({function() return tools.read{path=\"a\"} end})", r.opts());
+    try r.go("parallel({function() return read{path=\"a\"} end})", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
         "[script error]\n[string \"codemode\"]:1: " ++
             "attempt to call a nil value (global 'parallel')\n" ++
             "no code ran: the check before the run found it\nhint: there is no parallel: " ++
-            "built-in helpers include text, print, store, load, around, outline, region, " ++
-            "refs, where, claim, check, tests, headless, steps, gate, git, git_data, stacks, " ++
-            "tail, wait_for, procs, search, decision, me, parent, " ++
-            "siblings, db, query, transcript, read_all, " ++
-            "read_json, jsonl, lines, " ++
-            "replace_all, edit_files, signature, outcome, await, fmt; call help(\"...\") to " ++
-            "search all calls.\n" ++
-            ">    1 | parallel({function() return tools.read{path=\"a\"} end})",
+            "built-in helpers include text, print, store, load, claim, " ++
+            "check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
+            "decision, me, parent, siblings, db, query, transcript, lines, signature, outcome, " ++
+            "fmt; call help(\"...\") to search all calls.\n" ++
+            ">    1 | parallel({function() return read{path=\"a\"} end})",
         r.result.text,
     );
     try testing.expectEqual(0, r.fake.calls.items.len);
     // The same call of any other unknown name gives the same text, apart from the name.
     const text = try r.arena.allocator().dupe(u8, r.result.text);
-    try r.go("zzz_unknown({function() return tools.read{path=\"a\"} end})", r.opts());
+    try r.go("zzz_unknown({function() return read{path=\"a\"} end})", r.opts());
     const unknown = try std.mem.replaceOwned(
         u8,
         r.arena.allocator(),
@@ -1771,18 +1647,18 @@ test "codemode: parallel is an unknown name: a call through a local fails at the
     var r: Run = .init();
     defer r.deinit();
     // The check sees no call of the global; the run fails at the call: the global is nil.
-    try r.go("local p = parallel\np({function() return tools.read{path=\"a\"} end})", r.opts());
+    try r.go("local p = parallel\np({function() return read{path=\"a\"} end})", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
         "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (local 'p')\n" ++
             "p is nil: set at line 1 to parallel\nparallel is nil: never set in this script\n" ++
-            ">    2 | p({function() return tools.read{path=\"a\"} end})\n       | ^",
+            ">    2 | p({function() return read{path=\"a\"} end})\n       | ^",
         r.result.text,
     );
     try testing.expectEqual(0, r.fake.calls.items.len);
     // With _G the script gets no check before the run: the call fails as the call of any
     // other unknown name. The other name has the same length, so the marks line up.
-    const source = "text(type(parallel), type(tools.parallel), type(_G.parallel)) " ++
+    const source = "text(type(parallel), type(_G.parallel)) " ++
         "text(json.encode(parallel{}))";
     try r.go(source, r.opts());
     try testing.expect(r.result.failed);
@@ -1806,7 +1682,7 @@ test "codemode: the script's time limit stops the run and names the calls that r
     var o = r.opts();
     o.io = testing.io;
     o.timeout_ms = 1000;
-    try r.go("tools.read{path='a'}\nwhile true do end", o);
+    try r.go("read{path='a'}\nwhile true do end", o);
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
         "[stopped]\ntimed out after 1 s (the script's limit; a call's own timeout=N or " ++
@@ -1814,7 +1690,7 @@ test "codemode: the script's time limit stops the run and names the calls that r
         r.result.text,
     );
     // A call that is no bash does not move the deadline with its own time.
-    try r.go("tools.read{path='a', timeout=120}\nwhile true do end", o);
+    try r.go("read{path='a', timeout=120}\nwhile true do end", o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntimed out after 1 s "));
     // A cancel is no time limit.
     r.stop.store(true, .release);
@@ -1828,7 +1704,7 @@ test "codemode: the call limit stops the run, names it, where it stopped and the
     var o = r.opts();
     o.calls_max = 2;
     try r.go(
-        "tools.read{path='a'}\ntools.read{path='b'}\ntools.read{path='c'}\ntools.read{path='d'}",
+        "read{path='a'}\nread{path='b'}\nread{path='c'}\nread{path='d'}",
         o,
     );
     try testing.expect(r.result.failed);
@@ -1850,12 +1726,12 @@ test "codemode: the call limit stops the run, names it, where it stopped and the
         std.mem.endsWith(
             u8,
             r.result.text,
-            "\nalready ran: read a ok; read b ok\ndid not run: tools.read{path='c'}; " ++
-                "tools.read{path='d'}",
+            "\nalready ran: read a ok; read b ok\ndid not run: read{path='c'}; " ++
+                "read{path='d'}",
         ),
     );
     // pcall does not catch the stop.
-    try r.go("pcall(function() for i = 1, 3 do tools.read{path='x'} end end)\nreturn 'after'", o);
+    try r.go("pcall(function() for i = 1, 3 do read{path='x'} end end)\nreturn 'after'", o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) "));
     try testing.expect(std.mem.find(u8, r.result.text, "after") == null);
 }
@@ -1864,31 +1740,31 @@ test "codemode: an argument error before any call names the calls of a straight-
     var r: Run = .init();
     defer r.deinit();
     // No call ended: no summary; the lists name the calls after the one that raised.
-    try r.go("tools.read{'a'}\ntools.write{path='c'}\ntools.bash{command='x'}", r.opts());
+    try r.go("read{'a'}\nwrite{path='c'}\nrun{command='x'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(0, r.fake.calls.items.len);
     try testing.expect(
         std.mem.endsWith(
             u8,
             r.result.text,
-            "\ndid not run: tools.write{path='c'}; tools.bash{command='x'}",
+            "\ndid not run: write{path='c'}; run{command='x'}",
         ),
     );
     // A loop: the calls the script did not make cannot be told from its source.
-    try r.go("tools.read{'a'}\nfor i = 1, 2 do tools.read{path='f' .. i} end", r.opts());
+    try r.go("read{'a'}\nfor i = 1, 2 do read{path='f' .. i} end", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "did not run") == null);
 }
 
 test "codemode: a syntax error quotes the line of the bracket it left open and names it in the details" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("text(tools.read{path='a'}\nlocal b = 1", r.opts());
+    try r.go("text(read{path='a'}\nlocal b = 1", r.opts());
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[syntax error: no code ran]\n"));
     try testing.expect(
         std.mem.endsWith(
             u8,
             r.result.text,
-            "\n     1 | text(tools.read{path='a'}\n>    2 | local b = 1",
+            "\n     1 | text(read{path='a'}\n>    2 | local b = 1",
         ),
     );
     try testing.expect(
@@ -1994,7 +1870,7 @@ test "codemode agent tool: a language other than lua gets the Lua-only refusal a
     const result = tools.run(r.arena.allocator(), .{
         .id = "c1",
         .name = "codemode",
-        .args_json = "{\"code\":\"tools.read{path='a'}\",\"language\":\"python\"}",
+        .args_json = "{\"code\":\"read{path='a'}\",\"language\":\"python\"}",
     }, &r.stop);
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("codemode runs Lua only: write the code in Lua", result.text);
@@ -2037,7 +1913,7 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     try testing.expect(result.is_error);
     try testing.expectEqualStrings(AgentTool.ARGS_ERROR, result.text);
     result = tools.run(arena, .{ .id = "c2", .name = "codemode", .args_json =
-        \\{"code":"print(tools.bash{command='ls', expect='any'}) print(tools.write{path='b.txt', content='c', expect='any'}) return tools.read{path='a'}"}
+        \\{"code":"print(run{command='ls', expect='any'}) print(write{path='b.txt', content='c', expect='any'}) return read{path='a'}"}
     }, &r.stop);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(
@@ -2296,80 +2172,6 @@ test "codemode agent tool: the spill file of a cut result is open to its owner o
     try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
 }
 
-// no reference test: cm_lua_helpers_test replace_all; no raw call trace
-test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go(
-        \\local r = replace_all{find="old", with="new", glob="*.txt"}
-        \\print(r.total, r.files[1].path, r.written)
-        \\return read_all("a.txt")
-    , r.opts());
-    try testing.expectEqualStrings("1 a.txt true\n\n[returned]\nold x\n", r.result.text);
-    try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
-    try testing.expectEqualStrings(
-        "find {\"limit\":10000,\"pattern\":\"*.txt\"}",
-        r.fake.calls.items[0],
-    );
-    try testing.expectEqualStrings(
-        "read {\"byte\":0,\"path\":\"a.txt\",\"whole\":true}",
-        r.fake.calls.items[1],
-    );
-    try testing.expectEqualStrings(
-        "write {\"content\":\"new x\\n\",\"path\":\"a.txt\"}",
-        r.fake.calls.items[2],
-    );
-    try testing.expectEqualStrings(
-        "read {\"byte\":0,\"bytes\":true,\"path\":\"a.txt\",\"whole\":true}",
-        r.fake.calls.items[3],
-    );
-    try r.go("text(select(2, pcall(replace_all, {expect='1'})))", r.opts());
-    try testing.expectEqualStrings(
-        "replace_all: expect is \"ok\", \"fail\" or \"any\", not \"1\"",
-        r.result.text,
-    );
-    try testing.expectEqual(4, r.fake.calls.items.len);
-    // A helper error raises; the bad table names the usage.
-    try r.go("edit_files{paths={'a.txt'}}", r.opts());
-    try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "edit_files{paths=") != null);
-}
-
-test "codemode: edit_files names what its paths are when they are not a list of paths" {
-    // The cases of cm_lua_helpers_test.odin:457-458 and the other kinds of data.odin:558-560.
-    const Want = struct { paths: []const u8, head: []const u8 };
-    const cases = [_]Want{
-        .{
-            .paths = "'g1.ts'",
-            .head = "edit_files: paths is text, not a list: take " ++
-                "tools.grep(args,{structured=true}).paths; edit_files{paths=",
-        },
-        .{
-            .paths = "{'g1.ts', x='g2.ts'}",
-            .head = "edit_files: paths mixes list items and keys: give a list of paths; " ++
-                "edit_files{paths=",
-        },
-        .{ .paths = "5", .head = "edit_files: paths is a list of paths, not number; edit_files{" },
-        .{
-            .paths = "true",
-            .head = "edit_files: paths is a list of paths, not boolean; edit_files{",
-        },
-    };
-    for (cases) |case| {
-        var r: Run = .init();
-        defer r.deinit();
-        const source = try r.arena.allocator().print(
-            "text(select(2, pcall(edit_files, {{paths={s}, steps={{{{find='a', with='b'}}}}}})))",
-            .{case.paths},
-        );
-        try r.go(source, r.opts());
-        if (std.mem.find(u8, r.result.text, case.head) == null) {
-            std.debug.print("paths {s}\ngot  {s}\n", .{ case.paths, r.result.text });
-            return error.TestExpectedPathsText;
-        }
-    }
-}
-
 // no reference test: git grep -n -E 'stream.*prefetch|prefetch.*stream' a0301b53d -- src
 test "codemode stream prefetch: a write stops later reads from starting early" {
     var r: Run = .init();
@@ -2382,9 +2184,9 @@ test "codemode stream prefetch: a write stops later reads from starting early" {
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"local a = tools.read{path=\\\"a.txt\\\"}\\n" ++
-        "tools.write{path=\\\"a.txt\\\", content=\\\"x\\\"}\\n" ++
-        "local c = tools.read{path=\\\"a.txt\\\", limit=2}\\nprint(a)\\nprint(c)\\n\"}";
+    const args = "{\"code\":\"local a = read{path=\\\"a.txt\\\"}\\n" ++
+        "write{path=\\\"a.txt\\\", content=\\\"x\\\"}\\n" ++
+        "local c = read{path=\\\"a.txt\\\", limit=2}\\nprint(a)\\nprint(c)\\n\"}";
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
         _ = tools.stream(
@@ -2429,7 +2231,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
     defer tool.deinit();
     const tools = tool.tools();
     const args =
-        \\{"code":"local a = tools.read{path=\"a.txt\"}\nif a then\n"}
+        \\{"code":"local a = read{path=\"a.txt\"}\nif a then\n"}
     ;
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
@@ -2446,7 +2248,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
         .{
             .id = "s3",
             .name = "codemode",
-            .args_json = "{\"code\":\"tools.read{path=\\\"z\\\"}\\n",
+            .args_json = "{\"code\":\"read{path=\\\"z\\\"}\\n",
         },
     );
     const result = tools.run(
@@ -2474,7 +2276,7 @@ fn stream_in_pieces(tools: agent_tools.Tools, id: []const u8, args: []const u8) 
     }
 }
 
-const WRITE_LINE = "tools.write{path='b.txt', content='x'}\\n";
+const WRITE_LINE = "write{path='b.txt', content='x'}\\n";
 const WRITE_CALL = "write {\"content\":\"x\",\"path\":\"b.txt\"}";
 
 test "codemode stream on: a write runs before the arguments end, once" {
@@ -2515,7 +2317,7 @@ test "codemode stream on: a script that names params waits for the params after 
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"tools.write{path='b.txt', content=params.c}\\n" ++
+    const args = "{\"code\":\"write{path='b.txt', content=params.c}\\n" ++
         "local n = params.x\\nprint(n)\\n\",\"params\":{\"x\":1,\"c\":\"x\"}}";
     stream_in_pieces(tools, "q1", args);
     // No statement ran with params == nil while the arguments streamed.
@@ -2572,7 +2374,7 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     const tools = tool.tools();
     var observed: Observed = .{};
     defer observed.lines.deinit(testing.allocator);
-    const args = "{\"code\":\"tools.read({path='a'}, {structured=true})\\n" ++ WRITE_LINE ++
+    const args = "{\"code\":\"read({path='a'}, {structured=true})\\n" ++ WRITE_LINE ++
         "local n = 1\\nprint(n)\\n\"}";
     stream_in_pieces(tools, "o2", args);
     // Nothing reaches the observer before the call runs: the call's item has not started.
@@ -2627,8 +2429,8 @@ fn observed_calls(mode: Stream.Mode, code: []const u8) ![]u8 {
 }
 
 test "codemode stream on: each call's item has the output and details of a run with stream off" {
-    const code = "tools.read{path='a'}\\ntools.grep{pattern='x'}\\n" ++
-        "tools.edit{path='b.txt', old='x', new='y'}\\n";
+    const code = "read{path='a'}\\ngrep{pattern='x'}\\n" ++
+        "edit{path='b.txt', old='x', new='y'}\\n";
     const off = try observed_calls(.off, code);
     defer testing.allocator.free(off);
     const on = try observed_calls(.on, code);
@@ -2684,7 +2486,7 @@ test "codemode stream on: an item's text is cut to the tool limit; past the run'
     const tools = tool.tools();
     var ended: Ended = .{};
     defer ended.deinit();
-    const args = "{\"code\":\"for i = 1, 25 do tools.read{path=string.rep('x', 60000)} end\\n\"}";
+    const args = "{\"code\":\"for i = 1, 25 do read{path=string.rep('x', 60000)} end\\n\"}";
     stream_in_pieces(tools, "c1", args);
     const call: agent_tools.Call = .{
         .id = "c1",
@@ -2724,7 +2526,7 @@ test "codemode stream off: nothing starts before the end; the write runs once" {
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"tools.read{path='a'}\\n" ++ WRITE_LINE ++ "\"}";
+    const args = "{\"code\":\"read{path='a'}\\n" ++ WRITE_LINE ++ "\"}";
     stream_in_pieces(tools, "f1", args);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     const result = tools.run(
@@ -2756,7 +2558,7 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"" ++ WRITE_LINE ++ "tools.write{path='c.txt', content='y'}\\n\"}";
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "write{path='c.txt', content='y'}\\n\"}";
     // No layer: the first write runs once the second statement arrives, without the
     // pre-run check; the second one is complete only at the end of the code.
     const second = args.len - 2;
@@ -2772,7 +2574,7 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
     try testing.expect(result.is_error);
     // The first write ran before the layer: the text does not say that no call ran.
     const want = "[string \"codemode\"]:3: the streamed run stopped: " ++
-        codemode.PRERUN_REFUSED_LAYERED ++ "its tools.write{...} call.; lines 1-1 ran";
+        codemode.PRERUN_REFUSED_LAYERED ++ "its write{...} call.; lines 1-1 ran";
     errdefer std.debug.print("{s}\n", .{result.text});
     try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\n" ++ want));
     try testing.expect(std.mem.find(u8, result.text, "no call ran") == null);
@@ -2841,11 +2643,11 @@ test "W4 policy audit at the public codemode receiver" {
     defer session.deinit();
     const tools = session.tools();
     const stop: std.atomic.Value(bool) = .init(false);
-    const write = "tools.write{path='admitted.txt',content='ran'}\n";
-    const literal = "tools.bash{command='rm -f blocked.txt'}";
-    const read = "local first = tools.read{path='blocked.txt'}\n";
+    const write = "write{path='admitted.txt',content='ran'}\n";
+    const literal = "run{command='rm -f blocked.txt'}";
+    const read = "local first = read{path='blocked.txt'}\n";
     const computed = "local cmd=string.format('rm -f %s','blocked.txt')\n" ++
-        "tools.bash{command=cmd}";
+        "run{command=cmd}";
     const rule = "deny exec rm *";
     const policy_text = "Blocked by the session policy rule \"" ++ rule ++ "\".";
     const Route = enum { held, late, dispatch };
@@ -2890,7 +2692,7 @@ test "W4 policy audit at the public codemode receiver" {
                 try testing.expectEqual(0, result.nested.len);
                 try testing.expectEqualStrings(
                     "[script error]\nRefused before the script ran (no call ran): " ++
-                        "its tools.bash{...} (bash rm -f blocked.txt) call. " ++ policy_text,
+                        "its run{...} (bash rm -f blocked.txt) call. " ++ policy_text,
                     result.text,
                 );
             },
@@ -2944,7 +2746,7 @@ fn refuse_deny(
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (std.mem.find(u8, call.args, "DENY") != null) return arena.print(
-            "{s} its tools.{s}{{...}} call. refused by the test policy",
+            "{s} its {s}{{...}} call. refused by the test policy",
             .{ prerun_module.REFUSED, call.name },
         );
     }
@@ -3001,19 +2803,19 @@ test "codemode stream on: a policy layer checks a script that ends in one piece 
     defer r.deinit();
     // The whole source comes at the end of the arguments: no statement runs before the
     // pre-run check, the read too.
-    const args = "{\"code\":\"text(tools.read{path='DENY'})\"}";
+    const args = "{\"code\":\"text(read{path='DENY'})\"}";
     const result = try prerun_stream(&r, args, true, 0, "nil");
     try testing.expect(result.is_error);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "[script error]\nRefused before the script ran (no call ran): its tools.read{...} call. " ++
+        "[script error]\nRefused before the script ran (no call ran): its read{...} call. " ++
             "refused by the test policy",
         result.text,
     );
 }
 
-const PRERUN_HEAD = "local a = tools.read{path='first'}\\nstore('k', 1)\\n" ++ WRITE_LINE ++
-    "local b = tools.read{path='second'}\\ntools.bash{command='";
+const PRERUN_HEAD = "local a = read{path='first'}\\nstore('k', 1)\\n" ++ WRITE_LINE ++
+    "local b = read{path='second'}\\nrun{command='";
 
 test "codemode stream on: a policy layer runs reads early and checks the whole source at its end" {
     var refused: Run = .init();
@@ -3027,7 +2829,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     try testing.expectEqualStrings("read {\"path\":\"first\"}", refused.fake.calls.items[0]);
     const want = "[string \"codemode\"]:5: the streamed run stopped: " ++
         "Refused at the end of the streamed arguments: the earlier read-only calls ran, " ++
-        "no effect ran: its tools.bash{...} call. refused by the test policy; lines 1-1 ran";
+        "no effect ran: its bash{...} call. refused by the test policy; lines 1-1 ran";
     try testing.expect(std.mem.find(u8, late.text, want) != null);
     try testing.expect(std.mem.find(u8, late.text, "no call ran") == null);
 
@@ -3035,12 +2837,12 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     var none: Run = .init();
     defer none.deinit();
     const none_args = "{\"code\":\"store('k', 1)\\n" ++ WRITE_LINE ++
-        "tools.bash{command='DENY'}\"}";
+        "run{command='DENY'}\"}";
     const early = try prerun_stream(&none, none_args, true, 0, "nil");
     try testing.expect(early.is_error);
     try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "[script error]\nRefused before the script ran (no call ran): its tools.bash{...} call. " ++
+        "[script error]\nRefused before the script ran (no call ran): its bash{...} call. " ++
             "refused by the test policy",
         early.text,
     );
@@ -3065,11 +2867,11 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
 test "codemode stream: a late policy refusal summarizes the first held statement" {
     // no reference test: git grep -n 'summary: the script failed at line' -- 'src/*_test.odin'
     // expected from: the reference binary, slow-stream read, read plus output, and mixed cases.
-    const read = "tools.read{path='README.md'}\n";
-    const write = "tools.write{path='docs/blocked.txt', content='x'}\ntext('AFTER')";
+    const read = "read{path='README.md'}\n";
+    const write = "write{path='docs/blocked.txt', content='x'}\ntext('AFTER')";
     const checkpoint = "local checkpoint = 1\n";
     const padding = "hold hold hold hold hold hold hold hold hold hold hold hold hold hold hold ";
-    const mixed = read ++ "tools.bash{command='printf STREAM-HOLD'}\n" ++ checkpoint ++ "-- " ++
+    const mixed = read ++ "run{command='printf STREAM-HOLD'}\n" ++ checkpoint ++ "-- " ++
         padding ++ padding ++ padding ++ padding ++ padding ++ padding ++ "\n" ++ write;
     const cases = [_]struct { code: []const u8, summary: []const u8, first_size: ?usize = null }{
         .{
@@ -3087,7 +2889,7 @@ test "codemode stream: a late policy refusal summarizes the first held statement
             .first_size = 128,
             .summary = "summary: the script failed at line 2 after 1 call; " ++
                 "1 ok (1 read-only); 1 not run\nnot_run[1]{line,code:raw}:\n" ++
-                "  5,tools.write{path='docs/blocked.txt', content='x'}",
+                "  5,write{path='docs/blocked.txt', content='x'}",
         },
     };
     for (cases) |case| {
@@ -3160,12 +2962,12 @@ test "codemode: a mismatched delimiter names the opener" {
     // lua-causes.md:73 (census-zig.tsv:41): ... SSH agent socket" {]=]});
     const cases = [_]struct { source: []const u8, headline: []const u8, hint: []const u8 }{
         .{
-            .source = "local Q='-a'\ntools.bash({command=\"ls \"..Q}})",
+            .source = "local Q='-a'\nrun({command=\"ls \"..Q}})",
             .headline = ":2: ')' expected near '}'",
             .hint = "the '(' opened at line 2 is still open at '}' (expected ')')",
         },
         .{
-            .source = "tools.edit(\n{new=[=[test \"sandbox denies the runner's SSH " ++
+            .source = "edit(\n{new=[=[test \"sandbox denies the runner's SSH " ++
                 "agent socket\" {]=],);",
             .headline = ":2: unexpected symbol near ')'",
             .hint = "the '{' opened at line 2 is still open at ')' (expected '}')",
@@ -3191,13 +2993,13 @@ test "codemode: long literal hint gives the closer after a streamed effect" {
     // lua-causes.md:127 (census-zig.tsv:1324): df -m "$HOME"] =]
     const cases = [_]struct { suffix: []const u8, hint: []const u8 }{
         .{
-            .suffix = "tools.edit{new=[=[test",
+            .suffix = "edit{new=[=[test",
             .hint = "line 2 opens a [=[ long string that no ]=] closes, so the code ends " ++
                 "inside it: end its text with ]=] (if the text holds ]=], use one more = " ++
                 "on both sides).",
         },
         .{
-            .suffix = "tools.bash{command=[=[df -m \"$HOME\"] =]",
+            .suffix = "run{command=[=[df -m \"$HOME\"] =]",
             .hint = "line 2: =] does not close the [=[ string of line 2: close it with ]=] " ++
                 "(the same number of = on both sides).",
         },
@@ -3213,7 +3015,7 @@ test "codemode: long literal hint gives the closer after a streamed effect" {
         defer tool.deinit();
         const tools = tool.tools();
         const code = try std.mem.concat(r.arena.allocator(), u8, &.{
-            "tools.write{path='b.txt', content='x'}\n", case.suffix,
+            "write{path='b.txt', content='x'}\n", case.suffix,
         });
         const args = try std.json.Stringify.valueAlloc(r.arena.allocator(), .{ .code = code }, .{});
         stream_in_pieces(tools, "long", args);
@@ -3239,7 +3041,7 @@ test "codemode: long literal hint names the early close that exposes an unfinish
     // [string "codemode"]:2: unfinished string near <eof>
     var r: Run = .init();
     defer r.deinit();
-    try r.go("text(tools.bash({command=[[cd\n]]'path]]}))", r.opts());
+    try r.go("text(run({command=[[cd\n]]'path]]}))", r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "unfinished string near <eof>") != null);
@@ -3262,7 +3064,7 @@ test "codemode stream on: a syntax error after a statement ran names what ran an
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"" ++ WRITE_LINE ++ "x = = 1\\ntools.read{path='a'}\\n\"}";
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "x = = 1\\nread{path='a'}\\n\"}";
     stream_in_pieces(tools, "y1", args);
     const result = tools.run(
         r.arena.allocator(),
@@ -3357,7 +3159,7 @@ test "codemode stream on: one complete argument object checks names before outpu
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"text('BEFORE')\\ntext(tools.nosuch_tool{path='x'})\\ntext('AFTER')\"}";
+    const args = "{\"code\":\"text('BEFORE')\\ntext(nosuch_tool{path='x'})\\ntext('AFTER')\"}";
     const call: agent_tools.Call = .{ .id = "u1", .name = "codemode", .args_json = args };
     try testing.expect(tools.stream(call));
     const stream = tool.streams[0].stream orelse return error.MissingStream;
@@ -3368,11 +3170,13 @@ test "codemode stream on: one complete argument object checks names before outpu
     try testing.expectEqual(0, r.fake.calls.items.len);
     try testing.expectEqualStrings(
         "[script error]\n" ++
-            "[string \"codemode\"]:2: attempt to call a nil value (field 'nosuch_tool')\n" ++
+            "[string \"codemode\"]:2: attempt to call a nil value (global 'nosuch_tool')\n" ++
             "no code ran: the check before the run found it\n" ++
-            "hint: there is no tool \"nosuch_tool\": ALL_TOOLS lists the tools, " ++
-            "signature(name) shows a call's fields.\n" ++
-            ">    2 | text(tools.nosuch_tool{path='x'})",
+            "hint: there is no nosuch_tool: built-in helpers include text, print, store, load, " ++
+            "claim, check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
+            "decision, me, parent, siblings, db, query, transcript, lines, signature, outcome, " ++
+            "fmt; call help(\"...\") to search all calls.\n" ++
+            ">    2 | text(nosuch_tool{path='x'})",
         result.text,
     );
 }
@@ -3387,7 +3191,7 @@ test "codemode stream on: an interrupt keeps the effects that ran and runs nothi
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"" ++ WRITE_LINE ++ "print(1)\\ntools.read{path='z'}\\n\"}";
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "print(1)\\nread{path='z'}\\n\"}";
     const cut = std.mem.find(u8, args, "'z'}").?;
     stream_in_pieces(tools, "i1", args[0..cut]);
     r.fake.started.waitUncancelable(testing.io);
@@ -3513,7 +3317,7 @@ test "codemode streamed run: a statement that names await stops the run; the one
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
     var r: Run = .init();
     defer r.deinit();
-    const text = "tools.write{path='b.txt', content='x'}\nprint('one')\ntools.nope{}\n";
+    const text = "write{path='b.txt', content='x'}\nprint('one')\nnope{}\n";
     var pieces: Pieces = .{ .text = text, .ends = &.{ 52, text.len }, .fake = &r.fake };
     var s: codemode.Streamed = undefined;
     try codemode.stream_run(
@@ -3533,8 +3337,9 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
     try testing.expect(result.failed);
     try testing.expectEqualStrings(
         "one\n\n[script error]\n[string \"codemode\"]:4: the streamed run stopped: " ++
-            "[string \"codemode\"]:3: attempt to call a nil value (field 'nope')\nhint: there is " ++
-            "no tool \"nope\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.; " ++
+            "[string \"codemode\"]:3: attempt to call a nil value (global 'nope')\nhint: there is " ++
+            "no nope; the closest: store, load, gate. help(\"nope\") or signature(name) shows " ++
+            "a call's fields.; " ++
             "lines 1-2 ran\nsummary: the script failed at line 3 after 1 call; 1 ok; 0 not run\n" ++
             "calls[1]{n,status,tool,arg:raw}:\n  1,ok,write,b.txt",
         result.text,
@@ -3544,9 +3349,9 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
 test "codemode streamed run: an unread failure stops before a later statement with effects" {
     var r: Run = .init();
     defer r.deinit();
-    const first = "local b = tools.bash({command='t', fail=true}, {structured=true})\n" ++
+    const first = "local b = run({command='t', fail=true}, {structured=true})\n" ++
         "print('one')\n";
-    const text = first ++ "tools.write{path='b.txt', content='x'}\n";
+    const text = first ++ "write{path='b.txt', content='x'}\n";
     var pieces: Pieces = .{ .text = text, .ends = &.{ first.len, text.len }, .fake = &r.fake };
     var s: codemode.Streamed = undefined;
     const arena = r.arena.allocator();
@@ -3556,21 +3361,21 @@ test "codemode streamed run: an unread failure stops before a later statement wi
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(result.failed);
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
-        "line 1: bash failed (expected ok); tools.write{path='b.txt', content='x'} not run"));
+        "line 1: bash failed (expected ok); write{path='b.txt', content='x'} not run"));
 }
 
 test "codemode streamed run: keep the first read error and run only independent reads" {
     var r: Run = .init();
     defer r.deinit();
-    const first = "local unused, bad = 1, tools.read{path='first', fail=true}\n";
+    const first = "local unused, bad = 1, read{path='first', fail=true}\n";
     const source = first ++
-        \\local dependent = tools.read{path=bad}
+        \\local dependent = read{path=bad}
         \\text("dependent", dependent)
-        \\text(tools.read{path='independent'})
-        \\tools.read{path='second', fail=true}
+        \\text(read{path='independent'})
+        \\read{path='second', fail=true}
         \\text("still running")
-        \\tools.write{path='blocked'}
-        \\tools.read{path='later'}
+        \\write{path='blocked'}
+        \\read{path='later'}
     ;
     // The parser needs the token after the failed statement to run it in the first piece.
     var pieces: Pieces = .{
@@ -3604,7 +3409,7 @@ test "codemode streamed run: keep the first read error and run only independent 
         \\calls[1]{{n,status,tool,arg:raw}}:
         \\  3,failed,read,second
         \\not_run[1]{{line,code:raw}}:
-        \\  7,tools.write{{path='blocked'}}
+        \\  7,write{{path='blocked'}}
     , .{r.fake.calls.items[0]}), result.text);
 }
 
@@ -3612,8 +3417,8 @@ test "codemode: a read error also blocks an effect in a metamethod" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        \\local t = setmetatable({}, {__index = function() tools.write{path='hidden'} end})
-        \\tools.read{path='first', fail=true}
+        \\local t = setmetatable({}, {__index = function() write{path='hidden'} end})
+        \\read{path='first', fail=true}
         \\text(t.x)
     , r.opts());
     try testing.expect(r.result.failed);
@@ -3645,7 +3450,7 @@ test "codemode name check: a call or a use that fails for sure runs no code" {
     const note = "\nno code ran: the check before the run found it";
     const refused = [_]struct { source: []const u8, has: []const u8 }{
         .{
-            .source = "tools.write{path='a'}\ntext(lenn('x'))",
+            .source = "write{path='a'}\ntext(lenn('x'))",
             .has = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
                 "(global 'lenn')" ++ note ++ "\nhint: there is no lenn",
         },
@@ -3725,7 +3530,7 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
         },
         // A write ran: the statements after it did not run.
         .{
-            .text = "tools.write{path='b.txt', content='x'}\nlenn()\n",
+            .text = "write{path='b.txt', content='x'}\nlenn()\n",
             .end = 39,
             .calls = 1,
             .want = "[script error]\n[string \"codemode\"]:3: the streamed run stopped: " ++
@@ -3766,10 +3571,10 @@ test "codemode notes: the project hints of the nested calls end the result, each
     o.io = testing.io;
     o.root = root;
     try r.go(
-        \\tools.bash{command='./t.sh a'}
-        \\tools.bash{command='./t.sh b'}
-        \\tools.read{path='x', fail=true, expect='fail'}
-        \\tools.read{path='y'}
+        \\run{command='./t.sh a'}
+        \\run{command='./t.sh b'}
+        \\read{path='x', fail=true, expect='fail'}
+        \\read{path='y'}
         \\text('done')
     , o);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "done\n"));
@@ -3780,12 +3585,12 @@ test "codemode notes: the project hints of the nested calls end the result, each
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/notes.json", .data =
         \\{"hints":[{"command":"t","hint":"h1"},{"command":"t","hint":"h2"},{"command":"t","hint":"h3"},{"command":"t","hint":"h4"},{"command":"t","hint":"h5"}]}
     });
-    try r.go("tools.bash{command='t'}", o);
+    try r.go("run{command='t'}", o);
     try testing.expect(
         std.mem.endsWith(u8, r.result.text, "\nhint: h1\nhint: h2\nhint: h3\nhint: h4"),
     );
     // No root: no hint.
-    try r.go("tools.bash{command='t'}", r.opts());
+    try r.go("run{command='t'}", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "hint: h1") == null);
 }
 
@@ -3807,20 +3612,6 @@ const AllThere = struct {
         return path;
     }
 };
-
-test "tool_renamed: tools.ymir_plan raises the new name and calls nothing" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go("tools.ymir_plan{}", r.opts());
-    try testing.expect(r.result.failed);
-    errdefer std.debug.print("{s}\n", .{r.result.text});
-    try testing.expect(std.mem.find(
-        u8,
-        r.result.text,
-        "no tool ymir_plan: it is plan now; call tools.plan{...} in codemode",
-    ) != null);
-    try testing.expectEqual(0, r.fake.calls.items.len);
-}
 
 test "codemode: a stop during the gate's approval wait leaves the call unfinished" {
     const Stopper = struct {
@@ -3844,7 +3635,7 @@ test "codemode: a stop during the gate's approval wait leaves the call unfinishe
     var o = r.opts();
     o.files = all.files();
     o.gate = .{ .context = &stopper, .check = Stopper.check };
-    try r.go("tools.write{path='made.txt', content='x'}", o);
+    try r.go("write{path='made.txt', content='x'}", o);
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
         "[stopped]\ncancelled\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
@@ -3890,7 +3681,7 @@ test "codemode: a call that the cancel ends stays open and out of the guide's re
         testing.allocator,
         arena.allocator(),
         cancel.catalog(),
-        "text(tools.bash{command=\"sleep 6; echo long\"})",
+        "text(run{command=\"sleep 6; echo long\"})",
         .{ .stop = &stop, .files = all.files() },
     );
     try testing.expect(result.failed);
@@ -3911,8 +3702,8 @@ test "codemode notes: a script that rewrote 2 existing files whole gets no note"
     var o = r.opts();
     o.files = all.files();
     try r.go(
-        \\tools.write{path='a.txt', content='4'}
-        \\tools.write{path='b.txt', content='4'}
+        \\write{path='a.txt', content='4'}
+        \\write{path='b.txt', content='4'}
     , o);
     // The result ends with the trace: no replace_all note follows it.
     try testing.expect(std.mem.endsWith(u8, r.result.text, "verified: none in this run"));
@@ -4136,7 +3927,7 @@ test "codemode: a denied write takes active snapshots before the gate but never 
             testing.allocator,
             memory.allocator(),
             disk.catalog(),
-            "tools.write{path='target', content='next'}",
+            "write{path='target', content='next'}",
             .{
                 .stop = &stop,
                 .files = disk.workspace(),
@@ -4168,9 +3959,9 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const source =
-        \\tools.edit{path="a.txt", old="one", new="two"}
-        \\tools.bash({command="fail"}, {structured=true})
-        \\tools.write{path="b.txt", content="new"}
+        \\edit{path="a.txt", old="one", new="two"}
+        \\run({command="fail"}, {structured=true})
+        \\write{path="b.txt", content="new"}
         \\return tostring(mark)
     ;
     var stop: std.atomic.Value(bool) = .init(false);
@@ -4210,7 +4001,7 @@ test "codemode trace: a helper's failed call is a failure of its row; the script
     defer disk.deinit();
     const source =
         \\local r = wait_for{pid=7, seconds=1}
-        \\tools.bash({command="x", expect="any"}, {structured=true})
+        \\run({command="x", expect="any"}, {structured=true})
         \\return r.text
     ;
     const result = try disk.go(arena_state.allocator(), source, true);
@@ -4225,7 +4016,7 @@ test "codemode trace: an early return lists the verification not run" {
     var disk: Disk = .{ .gpa = testing.allocator };
     defer disk.deinit();
     const arena = arena_state.allocator();
-    const source = "tools.bash({command='x', expect='any'}, {structured=true})\n" ++
+    const source = "run({command='x', expect='any'}, {structured=true})\n" ++
         (@as([74]u8, @splat('\n')))[0..] ++ "if not ok then return end\n" ++
         "local r = tests{packages={\"src/runner\",\"src/agent\"}}\ntext(r)";
     const result = try disk.go(arena, source, true);
@@ -4242,8 +4033,8 @@ test "codemode trace: a helper's own call without file or process effect gets no
     defer disk.deinit();
     const source =
         \\pcall(stacks, 3)
-        \\tools.bash({command="x", expect="any"}, {structured=true})
-        \\tools.proc_stack({pid=3, expect="any"})
+        \\run({command="x", expect="any"}, {structured=true})
+        \\proc_stack({pid=3, expect="any"})
         \\return "end"
     ;
     const result = try disk.go(arena_state.allocator(), source, true);
@@ -4261,7 +4052,7 @@ test "codemode revert: e:revert() restores the file one edit changed; a second c
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\local e = tools.edit({path="a.txt", old="one", new="two"}, {structured=true})
+        \\local e = edit({path="a.txt", old="one", new="two"}, {structured=true})
         \\local first = e:revert()
         \\return first.text .. " | " .. e:revert().text
     , true);
@@ -4276,11 +4067,11 @@ test "codemode revert: revert(m) undoes each change since the mark, the last fir
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\tools.edit{path="a.txt", old="one", new="two"}
+        \\edit{path="a.txt", old="one", new="two"}
         \\local m = mark{}
-        \\tools.edit{path="a.txt", old="two", new="three"}
-        \\tools.edit{path="a.txt", old="three", new="four"}
-        \\tools.write{path="b.txt", content="new"}
+        \\edit{path="a.txt", old="two", new="three"}
+        \\edit{path="a.txt", old="three", new="four"}
+        \\write{path="b.txt", content="new"}
         \\return revert(m).text
     , true);
     try testing.expectEqualStrings("two\n", disk.files.get("a.txt").?);
@@ -4296,8 +4087,8 @@ test "codemode revert: a file changed since the script's change is a conflict an
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
         \\local m = mark{}
-        \\tools.edit{path="a.txt", old="one", new="two"}
-        \\tools.bash{command="put a.txt other"}
+        \\edit{path="a.txt", old="one", new="two"}
+        \\run{command="put a.txt other"}
         \\local r = revert(m)
         \\return tostring(r.ok) .. " " .. r.text
     , true);
@@ -4317,8 +4108,8 @@ test "codemode revert: mark{paths} keeps a folder, so a bash change inside it is
     try disk.put("d/x.txt", "x");
     const result = try disk.go(arena_state.allocator(),
         \\local m = mark{paths={"d"}}
-        \\tools.bash{command="put d/x.txt changed"}
-        \\tools.bash{command="put d/new.txt made"}
+        \\run{command="put d/x.txt changed"}
+        \\run{command="put d/new.txt made"}
         \\return m.text .. " | " .. revert(m).text
     , true);
     try testing.expectEqualStrings("x", disk.files.get("d/x.txt").?);
@@ -4342,8 +4133,8 @@ test "codemode revert: a file past the budget, or a run without a workspace, is 
     try disk.put("a.txt", "one\n");
     const script =
         \\local m = mark{}
-        \\tools.write{path="big.txt", content="y"}
-        \\tools.write{path="a.txt", content="y"}
+        \\write{path="big.txt", content="y"}
+        \\write{path="a.txt", content="y"}
         \\return revert(m).text
     ;
     const over = try disk.go(arena_state.allocator(), script, true);
@@ -4371,8 +4162,8 @@ test "codemode revert: the restore of revert{m, always=true} runs after a failur
     try disk.put("a.txt", "one\n");
     _ = try disk.go(arena_state.allocator(),
         \\local m = mark{}
-        \\tools.write{path="a.txt", content="new"}
-        \\local b = tools.bash({command="fail"}, {structured=true})
+        \\write{path="a.txt", content="new"}
+        \\local b = run({command="fail"}, {structured=true})
         \\revert{m, always=true}
     , true);
     try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
@@ -4386,9 +4177,9 @@ test "codemode revert: a reverted edit is no edit in place in the failure summar
     try disk.put("a.txt", "one\n");
     try disk.put("b.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\tools.edit{path="b.txt", old="one", new="two"}
+        \\edit{path="b.txt", old="one", new="two"}
         \\local m = mark{}
-        \\tools.edit{path="a.txt", old="one", new="two"}
+        \\edit{path="a.txt", old="one", new="two"}
         \\revert(m)
         \\error("stop")
     , true);
@@ -4409,7 +4200,7 @@ fn go_kept(r: *Run, slot: *resume_module.Slot, source: []const u8) !void {
 }
 
 const KEPT_SCRIPT =
-    \\local a = tools.read{path="a.txt"}
+    \\local a = read{path="a.txt"}
     \\local n = 41
     \\error("boom")
     \\print(a .. " " .. (n + 1))
@@ -4437,11 +4228,11 @@ test "codemode resume: a failed run is kept; its report names the statements and
 }
 
 const STOP_SCRIPT =
-    \\local a = tools.read{path="a.txt"}
+    \\local a = read{path="a.txt"}
     \\local n = 1
-    \\tools.write{path="b.txt", content=a}
+    \\write{path="b.txt", content=a}
     \\error("boom")
-    \\tools.write{path="c.txt", content="x" .. n}
+    \\write{path="c.txt", content="x" .. n}
 ++ PAD;
 
 test "codemode resume: the report of a kept run names the statements not run by id" {
@@ -4454,7 +4245,7 @@ test "codemode resume: the report of a kept run names the statements not run by 
     try testing.expect(slot.kept != null);
     try expect_has(
         r.result.text,
-        "\nnot_run[1]{id,line,code:raw}:\n  s5,5,tools.write{path=\"c.txt\", content=\"x\" .. n}" ++
+        "\nnot_run[1]{id,line,code:raw}:\n  s5,5,write{path=\"c.txt\", content=\"x\" .. n}" ++
             "\nresume: run r1 kept. If only s4 (the failed statement) must change: one call " ++
             "resume{run=\"r1\", code=[[...]]} runs your code in place of s4, then s5 with the " ++
             "kept locals; s1-s3 do not run again and their effects stay. Keep the local names " ++
@@ -4491,16 +4282,16 @@ test "codemode resume: a script that only reads keeps the run; one with effects 
     try go_kept(&r, &slot, STOP_SCRIPT);
     try testing.expect(slot.kept != null);
     // Reads keep the run.
-    try go_kept(&r, &slot, "local r = tools.read{path=\"a.txt\"}\nprint(r)");
+    try go_kept(&r, &slot, "local r = read{path=\"a.txt\"}\nprint(r)");
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
     // A read script that fails does not replace the kept run.
-    try go_kept(&r, &slot, "local r = tools.read{path=\"a.txt\"}\nerror(\"x\")\nprint(r)" ++ PAD);
+    try go_kept(&r, &slot, "local r = read{path=\"a.txt\"}\nerror(\"x\")\nprint(r)" ++ PAD);
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "run r2 kept") == null);
     try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
     // A script with effects drops it.
-    try go_kept(&r, &slot, "text(\"other\") tools.write{path=\"z.txt\", content=\"z\"}");
+    try go_kept(&r, &slot, "text(\"other\") write{path=\"z.txt\", content=\"z\"}");
     try testing.expect(slot.kept == null);
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[]]}");
     try testing.expect(r.result.failed);
@@ -4598,8 +4389,8 @@ test "codemode resume: an unread outcome that stopped the run gives the insert f
     var slot: resume_module.Slot = .{};
     defer slot.deinit();
     try go_kept(&r, &slot,
-        \\local b = tools.bash({command="x", fail=true}, {structured=true})
-        \\tools.write{path="a.txt", content="y"}
+        \\local b = run({command="x", fail=true}, {structured=true})
+        \\write{path="a.txt", content="y"}
         \\print("end")
     ++ PAD);
     try expect_has(
@@ -4611,7 +4402,7 @@ test "codemode resume: an unread outcome that stopped the run gives the insert f
     );
     try expect_has(
         r.result.text,
-        "\nresume{run=\"r1\", code=[[local b = tools.bash({command=\"x\", fail=true}, " ++
+        "\nresume{run=\"r1\", code=[[local b = run({command=\"x\", fail=true}, " ++
             "{structured=true})]]}",
     );
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[print(b.ok)]]}");
@@ -4679,7 +4470,7 @@ test "codemode resume: the refusals run nothing and name why" {
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try go_kept(&r, &slot, "print(1)");
     try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
-    try go_kept(&r, &slot, "tools.write{path=\"z.txt\", content=\"z\"}");
+    try go_kept(&r, &slot, "write{path=\"z.txt\", content=\"z\"}");
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(
         r.result.text,
@@ -4771,50 +4562,51 @@ test "codemode explore: the first grep or scout of a request ends the result wit
             return (try codemode.run(testing.allocator, a, s.catalog(), source, o)).text;
         }
     }.go;
-    const head = "grep ok\n" ++ explore_module.HEAD ++ "src/a.zig:1-1 function add_two\n1: pub " ++
+    const head = explore_module.HEAD ++ "src/a.zig:1-1 function add_two\n1: pub " ++
         "fn add_two() void {}\n";
     // A failed grep gets no block and leaves it for the next search.
     try testing.expectEqualStrings(
-        "scout ok",
+        "grep ok",
         try run(
             arena,
             &searches,
-            "text(tools.scout{path='src', fail=true, expect='any'})",
+            "text(grep{pattern='x', path='src', max=5, fail=true, expect='any'})",
             options,
         ),
     );
-    // A scout with no path shows earlier evidence: no block.
-    try testing.expectEqualStrings(
-        "scout ok",
-        try run(arena, &searches, "text(tools.scout{recall='s1'})", options),
-    );
-    // The first search of the request: the block is the last note, after one line end.
+    // The first search of the request: the block is appended.
     try testing.expect(
-        std.mem.startsWith(
+        std.mem.find(
             u8,
-            try run(arena, &searches, "text(tools.grep{pattern='x', path='src'})", options),
+            try run(arena, &searches, "text(grep{pattern='x', path='src'})", options),
             head,
-        ),
+        ) != null,
     );
     // Once per request.
-    try testing.expectEqualStrings(
-        "grep ok",
-        try run(arena, &searches, "text(tools.grep{pattern='x', path='src'})", options),
+    try testing.expect(
+        std.mem.find(
+            u8,
+            try run(arena, &searches, "text(grep{pattern='x', path='src'})", options),
+            explore_module.HEAD,
+        ) == null,
     );
     // A new request gets its own block.
     explore.done.store(false, .release);
     try testing.expect(
-        std.mem.startsWith(
+        std.mem.find(
             u8,
-            try run(arena, &searches, "text(tools.grep{pattern='x'})", options),
+            try run(arena, &searches, "text(grep{pattern='x'})", options),
             head,
-        ),
+        ) != null,
     );
     // A request that names no definition gives no block.
     explore = .{ .request = "Fix the bug." };
-    try testing.expectEqualStrings(
-        "grep ok",
-        try run(arena, &searches, "text(tools.grep{pattern='x'})", options),
+    try testing.expect(
+        std.mem.find(
+            u8,
+            try run(arena, &searches, "text(grep{pattern='x'})", options),
+            explore_module.HEAD,
+        ) == null,
     );
 }
 
@@ -4874,15 +4666,18 @@ test "codemode explore: the start evidence takes the brief's one block; its firs
         .root = root,
         .explore = &tool.explore,
     };
-    try testing.expectEqualStrings(
-        "grep ok",
-        (try codemode.run(
-            testing.allocator,
-            arena,
-            searches.catalog(),
-            "text(tools.grep{pattern='x'})",
-            options,
-        )).text,
+    try testing.expect(
+        std.mem.find(
+            u8,
+            (try codemode.run(
+                testing.allocator,
+                arena,
+                searches.catalog(),
+                "text(grep{pattern='x'})",
+                options,
+            )).text,
+            explore_module.HEAD,
+        ) == null,
     );
     // The block was shown: a mapped notice keeps the map line, an unmapped one gets no section.
     try testing.expectEqualStrings(
@@ -4926,14 +4721,14 @@ test "codemode explore: without handoff no start evidence, the brief's first sea
         .root = root,
         .explore = &tool.explore,
     };
-    const block = "grep ok\n" ++ explore_module.HEAD ++ "a.zig:1-1 function add_two\n";
-    const grep = "text(tools.grep{pattern='x'})";
+    const block = explore_module.HEAD ++ "a.zig:1-1 function add_two\n";
+    const grep = "text(grep{pattern='x'})";
     const first = try codemode.run(testing.allocator, arena, searches.catalog(), grep, options);
-    try testing.expect(std.mem.startsWith(u8, first.text, block));
+    try testing.expect(std.mem.find(u8, first.text, block) != null);
     // EXPLORE=none: the first search of a new request gets no block.
     tool.explore.pieces = explore_module.pieces_of("none");
     const again = try codemode.run(testing.allocator, arena, searches.catalog(), grep, options);
-    try testing.expectEqualStrings("grep ok", again.text);
+    try testing.expect(std.mem.find(u8, again.text, explore_module.HEAD) == null);
     try testing.expectEqualStrings("", try tool.start_evidence(arena, false, &stop));
 }
 
@@ -5054,7 +4849,7 @@ test "codemode job bytes: a result past the limit stops the run before the scrip
     var o = r.opts();
     o.job_bytes = 30;
     try r.go(
-        "print(tools.read{path='a'}); print(tools.read{path='a.txt.long.name'}); print('after')",
+        "print(read{path='a'}); print(read{path='a.txt.long.name'}); print('after')",
         o,
     );
     // The result within the limit is taken.
@@ -5128,7 +4923,7 @@ test "codemode mcp_call_budget_ms: wait returns slice_limited, clamps bash, nati
         o.io = testing.io;
         const guard = codemode.CallBudgetGuard.enter(5_500);
         defer guard.exit();
-        try r.go("tools.bash{command='echo hi', timeout=600}", o);
+        try r.go("run{command='echo hi', timeout=600}", o);
         try testing.expect(!r.result.failed);
         try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
         const args = r.fake.calls.items[0];
@@ -5147,7 +4942,7 @@ test "codemode mcp_call_budget_ms: wait returns slice_limited, clamps bash, nati
         o.coordination = .{ .context = &coord, .call = TimeoutCoord.call };
         try r.go(
             \\local v, msg = wait{mail=true, seconds=60}
-            \\tools.bash{command='echo hi', timeout=600}
+            \\run{command='echo hi', timeout=600}
             \\return tostring(v)..":"..msg
         , o);
         try testing.expect(!r.result.failed);
@@ -5738,7 +5533,7 @@ test "remove: a denied rm is a denied remove with the bash text" {
         const target = try std.fs.path.join(arena, &.{ dirs.repo, ".zig-cache" });
         const bash_cmd = try arena.print("rm -rf -- '{s}'", .{target});
         const bash_code = try arena.print(
-            "local r = tools.bash({{command = {f}}}, {{structured = true, expect = \"any\"}})\n" ++
+            "local r = run({{command = {f}}}, {{structured = true, expect = \"any\"}})\n" ++
                 "assert(not r.ok)\nreturn r.text",
             .{std.json.fmt(bash_cmd, .{})},
         );
@@ -5915,7 +5710,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         const stop: std.atomic.Value(bool) = .init(false);
 
         const r_ro = try run_session_cm(arena, tools, &stop,
-            \\return tools.bash{command = "ls README.md"}
+            \\return run{command = "ls README.md"}
         );
         try testing.expect(!r_ro.is_error);
 
@@ -5927,20 +5722,20 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         try testing.expectEqualStrings("ok", strip_trace(r_tests.text));
 
         const r_declared = try run_session_cm(arena, tools, &stop,
-            \\return tools.bash{command = "printf gate-ok"}
+            \\return run{command = "printf gate-ok"}
         );
         try testing.expect(!r_declared.is_error);
         try testing.expectEqualStrings("gate-ok", strip_trace(r_declared.text));
 
         const tmp_note = try arena.print(
-            "return tools.write{{path = {f}, content = \"ok\"}}",
+            "return write{{path = {f}, content = \"ok\"}}",
             .{std.json.fmt(try std.fs.path.join(arena, &.{ scratch, "note.txt" }), .{})},
         );
         const r_tmp_write = try run_session_cm(arena, tools, &stop, tmp_note);
         try testing.expect(!r_tmp_write.is_error);
 
         const r_write = try run_session_cm(arena, tools, &stop,
-            \\local ok, err = pcall(tools.write, {path = "hacked.txt", content = "no"})
+            \\local ok, err = pcall(write, {path = "hacked.txt", content = "no"})
             \\assert(not ok)
             \\return tostring(err)
         );
@@ -5948,7 +5743,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         try testing.expect(std.mem.find(u8, strip_trace(r_write.text), "Blocked") != null);
 
         const r_git_w = try run_session_cm(arena, tools, &stop,
-            \\local ok, err = pcall(tools.bash, {command = "git commit --allow-empty -m no"})
+            \\local ok, err = pcall(run, {command = "git commit --allow-empty -m no"})
             \\assert(not ok)
             \\return tostring(err)
         );
@@ -5956,7 +5751,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         try testing.expect(std.mem.find(u8, strip_trace(r_git_w.text), "Blocked") != null);
 
         const r_git_push = try run_session_cm(arena, tools, &stop,
-            \\local ok, err = pcall(tools.bash, {command = "git push origin main"})
+            \\local ok, err = pcall(run, {command = "git push origin main"})
             \\assert(not ok)
             \\return tostring(err)
         );
@@ -5987,7 +5782,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
         const stop: std.atomic.Value(bool) = .init(false);
 
         const r_c = try run_session_cm(arena, tools, &stop,
-            \\local ok, err = pcall(tools.bash, {command = "printf gate-ok"})
+            \\local ok, err = pcall(run, {command = "printf gate-ok"})
             \\assert(not ok)
             \\return tostring(err)
         );
@@ -6041,15 +5836,15 @@ test "reviewer policy B1: declared check requires exact argv" {
 
     // Positive: exact declared gate command and exact placeholder argv pass.
     const r_ok = try run_session_cm(arena, tools, &stop,
-        \\return tools.bash{command = "printf gate-ok"}
+        \\return run{command = "printf gate-ok"}
     );
     try testing.expect(!r_ok.is_error);
     const r_ph = try run_session_cm(arena, tools, &stop,
-        \\return tools.bash{command = "printf PASS -f=foo"}
+        \\return run{command = "printf PASS -f=foo"}
     );
     try testing.expect(!r_ph.is_error);
     const r_bare = try run_session_cm(arena, tools, &stop,
-        \\return tools.bash{command = "printf CHECK src/a.zig"}
+        \\return run{command = "printf CHECK src/a.zig"}
     );
     try testing.expect(!r_bare.is_error);
 
@@ -6080,7 +5875,7 @@ test "reviewer policy B1: declared check requires exact argv" {
     };
     for (denied_cmds) |cmd| {
         const script = try arena.print(
-            "local ok, err = pcall(tools.bash, {{command = {f}}})\n" ++
+            "local ok, err = pcall(run, {{command = {f}}})\n" ++
                 "assert(not ok, 'expected deny for: ' .. {f})\n" ++
                 "return tostring(err)",
             .{ std.json.fmt(cmd, .{}), std.json.fmt(cmd, .{}) },
@@ -6128,7 +5923,7 @@ test "reviewer policy B3: writes allowed in scratch only, denied in system tmp" 
 
     // Scratch write passes.
     const in_scratch = try arena.print(
-        "return tools.write{{path = {f}, content = \"ok\"}}",
+        "return write{{path = {f}, content = \"ok\"}}",
         .{std.json.fmt(try std.fs.path.join(arena, &.{ scratch, "note.txt" }), .{})},
     );
     const r_ok = try run_session_cm(arena, tools, &stop, in_scratch);
@@ -6136,7 +5931,7 @@ test "reviewer policy B3: writes allowed in scratch only, denied in system tmp" 
 
     // System tmp (tmp != scratch) write is denied.
     const in_tmp = try arena.print(
-        "local ok, err = pcall(tools.write, {{path = {f}, content = \"no\"}})\n" ++
+        "local ok, err = pcall(write, {{path = {f}, content = \"no\"}})\n" ++
             "assert(not ok, 'expected deny for system tmp write')\n" ++
             "return tostring(err)",
         .{std.json.fmt(try std.fs.path.join(arena, &.{ sys_tmp, "escape.txt" }), .{})},
@@ -6195,13 +5990,13 @@ test "reviewer policy N1: allowlist ignores lane worktree checks.json" {
     const stop: std.atomic.Value(bool) = .init(false);
 
     const r_main = try run_session_cm(arena, tools, &stop,
-        \\return tools.bash{command = "printf main-ok"}
+        \\return run{command = "printf main-ok"}
     );
     try testing.expect(!r_main.is_error);
     try testing.expectEqualStrings("main-ok", strip_trace(r_main.text));
 
     const r_lane = try run_session_cm(arena, tools, &stop,
-        \\local ok, err = pcall(tools.bash, {command = "printf lane-evil"})
+        \\local ok, err = pcall(run, {command = "printf lane-evil"})
         \\assert(not ok, 'expected deny for lane worktree check')
         \\return tostring(err)
     );
@@ -6237,7 +6032,7 @@ test "prerun: start{} refuses with removed and names subagent.code, no effect" {
                 "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
         },
         .{
-            .script = "tools.report{status='pass'}",
+            .script = "report{status='pass'}",
             .want = "report{} is removed. Use done{...}.",
         },
     };
@@ -6247,7 +6042,7 @@ test "prerun: start{} refuses with removed and names subagent.code, no effect" {
         const script = try std.mem.concat(
             testing.allocator,
             u8,
-            &.{ "tools.write{path='a', content='b'}\n", case.script },
+            &.{ "write{path='a', content='b'}\n", case.script },
         );
         defer testing.allocator.free(script);
         try r.go(script, r.opts());
@@ -6260,7 +6055,7 @@ test "prerun: start{} refuses with removed and names subagent.code, no effect" {
 test "prerun: start_subagent{} refuses with removed and names subagent.code, no effect" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\nstart_subagent{task='x'}", r.opts());
+    try r.go("write{path='a', content='b'}\nstart_subagent{task='x'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.result.text, "start_subagent{} is removed") != null);
@@ -6271,7 +6066,7 @@ test "prerun: subagent.subagent{} refuses with removed and names subagent.<kind>
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        "tools.write{path='a', content='b'}\nsubagent.subagent{kind='code', task='x'}",
+        "write{path='a', content='b'}\nsubagent.subagent{kind='code', task='x'}",
         r.opts(),
     );
     try testing.expect(r.result.failed);
@@ -6283,31 +6078,11 @@ test "prerun: subagent.subagent{} refuses with removed and names subagent.<kind>
 test "prerun: subagent.reviewer{} refuses with removed and names subagent.review, no effect" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\nsubagent.reviewer{of='run-1'}", r.opts());
+    try r.go("write{path='a', content='b'}\nsubagent.reviewer{of='run-1'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.reviewer{} is removed") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.review{of=...}") != null);
-}
-
-test "prerun: tools.start{} refuses with removed and names subagent.code, no effect" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\ntools.start{task='x'}", r.opts());
-    try testing.expect(r.result.failed);
-    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "start{} is removed") != null);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
-}
-
-test "prerun: tools.start_subagent{} refuses with removed and names subagent.code, no effect" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\ntools.start_subagent{task='x'}", r.opts());
-    try testing.expect(r.result.failed);
-    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "start_subagent{} is removed") != null);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
 }
 
 fn gate_prerun_check(
@@ -6320,7 +6095,7 @@ fn gate_prerun_check(
     return gate.prerun(arena, calls, parent_id);
 }
 
-test "prerun: denied subagent.code refuses before earlier tools.write executes" {
+test "prerun: denied subagent.code refuses before earlier write executes" {
     const Policy = @import("../policy/check.zig").Policy;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -6335,7 +6110,7 @@ test "prerun: denied subagent.code refuses before earlier tools.write executes" 
     var opts = r.opts();
     opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
     try r.go(
-        "tools.write{path='a', content='b'}\nsubagent.code{task='x', scout_skip='none'}",
+        "write{path='a', content='b'}\nsubagent.code{task='x', scout_skip='none'}",
         opts,
     );
     try testing.expect(r.result.failed);
@@ -6343,7 +6118,7 @@ test "prerun: denied subagent.code refuses before earlier tools.write executes" 
     try testing.expect(std.mem.find(u8, r.result.text, "deny spawn subagent *") != null);
 }
 
-test "prerun: denied agent.summarize refuses before earlier tools.write executes" {
+test "prerun: denied agent.summarize refuses before earlier write executes" {
     const Policy = @import("../policy/check.zig").Policy;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -6358,7 +6133,7 @@ test "prerun: denied agent.summarize refuses before earlier tools.write executes
     var opts = r.opts();
     opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
     try r.go(
-        "tools.write{path='a', content='b'}\nagent.summarize{of='session'}",
+        "write{path='a', content='b'}\nagent.summarize{of='session'}",
         opts,
     );
     try testing.expect(r.result.failed);
@@ -6441,9 +6216,9 @@ test "codemode edit aliases: file works when path is absent" {
         testing.allocator,
         r.arena.allocator(),
         r.fake.catalog(),
-        "text(tools.read{file=\"a.zig\"})\n" ++
-            "text(tools.edit{file=\"a.zig\", old=\"a\", new=\"b\"})\n" ++
-            "text(tools.edit{file=\"b.zig\", edits={{old=\"c\", new=\"d\"}}})",
+        "text(read{file=\"a.zig\"})\n" ++
+            "text(edit{file=\"a.zig\", old=\"a\", new=\"b\"})\n" ++
+            "text(edit{file=\"b.zig\", edits={{old=\"c\", new=\"d\"}}})",
         .{ .stop = &r.stop },
     );
     try testing.expect(!ok_res.failed);
@@ -6462,7 +6237,7 @@ test "codemode edit aliases: file works when path is absent" {
         testing.allocator,
         r.arena.allocator(),
         r.fake.catalog(),
-        "tools.read{file=\"a.zig\", path=\"b.zig\"}",
+        "read{file=\"a.zig\", path=\"b.zig\"}",
         .{ .stop = &r.stop },
     );
     try testing.expect(bad.failed);
@@ -6501,7 +6276,7 @@ test "codemode slip and inline refusal: runtime len() hint and blocked python Lu
         testing.allocator,
         r.arena.allocator(),
         r.fake.catalog(),
-        "tools.bash{command=\"python3 -c 'import json; print(json.load(open(\\\"a.json\\\")))'\"}",
+        "run{command=\"python3 -c 'import json; print(json.load(open(\\\"a.json\\\")))'\"}",
         .{
             .stop = &r.stop,
             .prerun = .{ .context = &dummy, .check = Refuse.check, .parent_id = "p1" },
@@ -6580,11 +6355,11 @@ test "codemode run prefetch: parallelizes independent reads, stops at writes, dr
         testing.allocator,
         arena,
         p1.catalog(),
-        "local a = tools.read{path=\"a.zig\"}\n" ++
-            "local b = tools.grep{pattern=\"foo\", path=\"src\"}\n" ++
-            "local c = tools.find{path=\"src\", pattern=\"*.zig\"}\n" ++
-            "tools.write{path=\"a.zig\", content=\"ok\"}\n" ++
-            "local d = tools.read{path=\"after.zig\"}\n" ++
+        "local a = read{path=\"a.zig\"}\n" ++
+            "local b = grep{pattern=\"foo\", path=\"src\"}\n" ++
+            "local c = grep{path=\"src\", pattern=\"*.zig\"}\n" ++
+            "write{path=\"a.zig\", content=\"ok\"}\n" ++
+            "local d = read{path=\"after.zig\"}\n" ++
             "text(a .. \"|\" .. b .. \"|\" .. c .. \"|\" .. d)",
         .{ .stop = &stop },
     );
@@ -6602,8 +6377,8 @@ test "codemode run prefetch: parallelizes independent reads, stops at writes, dr
         testing.allocator,
         arena,
         p2.catalog(),
-        "local a = tools.read{path=\"a.zig\", fail=true}\n" ++
-            "local b = tools.read{path=\"b.zig\"}\n" ++
+        "local a = read{path=\"a.zig\", fail=true}\n" ++
+            "local b = read{path=\"b.zig\"}\n" ++
             "text(a .. b)",
         .{ .stop = &stop },
     );
@@ -6630,7 +6405,7 @@ test "codemode run prefetch: parallelizes independent reads, stops at writes, dr
         testing.allocator,
         arena,
         p3.catalog(),
-        "local a = tools.read{path=\"a.zig\"}\nlocal b = tools.read{path=\"b.zig\"}\n",
+        "local a = read{path=\"a.zig\"}\nlocal b = read{path=\"b.zig\"}\n",
         .{
             .stop = &stop,
             .gate = .{ .context = &dummy, .check = DenyGate.check, .bound_mode = .required },
@@ -6777,6 +6552,32 @@ const Stage2aDiskCatalog = struct {
                 self.gpa.free(res.text);
                 res.text = try std.fmt.allocPrint(self.gpa, "{s}: no such file", .{rel});
                 res.failed = true;
+            }
+        } else if (std.mem.eql(u8, name, "edit")) {
+            const path = json_str(obj, "path");
+            const old_s = json_str(obj, "old");
+            const new_s = json_str(obj, "new");
+            const full = try std.fs.path.join(a, &.{ self.root, path });
+            const orig = std.Io.Dir.cwd().readFileAlloc(
+                self.io,
+                full,
+                a,
+                .limited(4 * 1024 * 1024),
+            ) catch "";
+            if (std.mem.indexOf(u8, orig, old_s)) |idx| {
+                const updated = try std.fmt.allocPrint(
+                    a,
+                    "{s}{s}{s}",
+                    .{ orig[0..idx], new_s, orig[idx + old_s.len ..] },
+                );
+                std.Io.Dir.cwd().writeFile(
+                    self.io,
+                    .{ .sub_path = full, .data = updated },
+                ) catch {
+                    self.gpa.free(res.text);
+                    res.text = try self.gpa.dupe(u8, "edit failed");
+                    res.failed = true;
+                };
             }
         } else if (std.mem.eql(u8, name, "write")) {
             const rel = json_str(obj, "path");
@@ -7027,15 +6828,14 @@ test "codemode stage2a: help capability search, mcp namespace, and recipes with 
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
 
-    // 1. Nested mcp.<server>.<tool> + bracketed mcp["my-srv"].ping + legacy tools.mcp__demo__echo.
+    // 1. Nested mcp.<server>.<tool> + bracketed mcp["my-srv"].ping.
     const mcp_res = try codemode.run(
         gpa,
         arena,
         disk.catalog(),
         \\local a = mcp.demo.echo{msg="one"}
         \\local b = mcp["my-srv"].ping{ok=true}
-        \\local c = tools.mcp__demo__echo{msg="legacy"}
-        \\return a .. "|" .. b .. "|" .. c
+        \\return a .. "|" .. b
     ,
         .{ .stop = &stop, .io = io, .root = root },
     );
@@ -7043,7 +6843,6 @@ test "codemode stage2a: help capability search, mcp namespace, and recipes with 
     try testing.expect(!mcp_res.failed);
     try testing.expect(std.mem.indexOf(u8, mcp_res.text, "mcp:mcp__demo__echo") != null);
     try testing.expect(std.mem.indexOf(u8, mcp_res.text, "mcp:mcp__my-srv__ping") != null);
-    try testing.expect(std.mem.indexOf(u8, mcp_res.text, "legacy") != null);
 
     // 2. recipe.save + list + load + run (happy + schema rejection before execution).
     const recipe_res = try codemode.run(
@@ -7277,7 +7076,7 @@ test "codemode stage2a: wait_loop auto-rewait status indicators and continue{run
             _: ?i64,
         ) std.mem.Allocator.Error!Result {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (helper == .wait) {
+            if (helper == .wait or helper == .subagent_wait) {
                 self.calls += 1;
                 self.now_ms += self.step_ms;
                 if (self.timeouts_left > 0) {
@@ -7413,7 +7212,7 @@ test "codemode stage2a: wait_loop auto-rewait status indicators and continue{run
     }
 }
 
-test "codemode stage2a: backward compatibility for tools.* and legacy helpers" {
+test "codemode stage2a: removed tools.*, bash, async, scout, and legacy helpers are rejected" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -7430,40 +7229,36 @@ test "codemode stage2a: backward compatibility for tools.* and legacy helpers" {
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
 
-    const script =
-        \\tools.write{path="legacy.zig", content="const a = 1;\nconst b = 2;\n"}
-        \\local r1 = tools.read{path="legacy.zig"}
-        \\assert(r1:find("const a = 1;", 1, true))
-        \\local r2 = read_all("legacy.zig")
-        \\assert(r2:find("const b = 2;", 1, true))
-        \\local b1 = tools.bash{command="echo legacy-ok"}
-        \\assert(b1:find("legacy-ok", 1, true))
-        \\local b2 = bash{command="echo bare-bash"}
-        \\assert(b2:find("bare-bash", 1, true))
-        \\local g1 = tools.grep{pattern="const"}
-        \\assert(g1 ~= nil)
-        \\local m1 = tools.mcp__demo__echo{msg="compat"}
-        \\assert(m1:find("compat", 1, true))
-        \\local rep = replace_all{glob="*.zig", find="const a = 1;", with="const a = 9;"}
-        \\assert(rep.written == true and tostring(rep):find("legacy.zig", 1, true))
-        \\local ef = edit_files{
-        \\  paths={"legacy.zig"},
-        \\  steps={{find="const b = 2;", with="const b = 8;"}},
-        \\}
-        \\assert(ef.written == true and tostring(ef):find("legacy.zig", 1, true))
-        \\local te = tools.edit{path="legacy.zig", old="a", new="a"}
-        \\assert(te ~= nil)
-        \\return read_all("legacy.zig")
-    ;
-    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
-        .stop = &stop,
-        .io = io,
-        .root = root,
-    });
-    errdefer std.debug.print("compat err: {s}\n", .{res.text});
-    try testing.expect(!res.failed);
-    try testing.expect(std.mem.indexOf(u8, res.text, "const a = 9;") != null);
-    try testing.expect(std.mem.indexOf(u8, res.text, "const b = 8;") != null);
+    const removed = [_][]const u8{
+        "tools.read{path='a.zig'}",
+        "bash{command='echo hi'}",
+        "async.read{path='a.zig'}",
+        "scout{path='.'}",
+        "read_all('a.zig')",
+        "read_lines{path='a.zig', lines={1}}",
+        "read_json('a.json')",
+        "jsonl('a.jsonl')",
+        "outline{path='a.zig'}",
+        "region{path='a.zig', line=1}",
+        "around{path='a.zig', pattern='x'}",
+        "refs{name='x', path='.'}",
+        "where{text='x', path='.'}",
+        "replace_all{glob='*.zig', find='a', with='b'}",
+        "edit_files{paths={'a.zig'}, steps={{find='a', with='b'}}}",
+        "tail{path='a.log'}",
+        "git_data{}",
+        "find{path='.'}",
+        "ls{path='.'}",
+    };
+    for (removed) |src| {
+        const res = try codemode.run(gpa, arena, disk.catalog(), src, .{
+            .stop = &stop,
+            .io = io,
+            .root = root,
+        });
+        errdefer std.debug.print("removed surface unexpectedly ran ({s}): {s}\n", .{ src, res.text });
+        try testing.expect(res.failed);
+    }
 }
 
 const ForgeMockRoute = struct {
@@ -7713,7 +7508,7 @@ test "codemode prefetch: may_have_prefetch_reads recognizes bare read globals" {
     try testing.expect(codemode.may_have_prefetch_reads("lsp{action=\"hover\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("pr{number=88}"));
     try testing.expect(codemode.may_have_prefetch_reads("issue{number=42}"));
-    try testing.expect(codemode.may_have_prefetch_reads("tools.read{path=\"src/a.zig\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));
     try testing.expect(!codemode.may_have_prefetch_reads("local x = 1 + 2; return x"));
 }
 

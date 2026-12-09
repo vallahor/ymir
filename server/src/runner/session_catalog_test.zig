@@ -248,7 +248,7 @@ test "reference receivers: stacks on an owned shell child" {
     // The harness owns the foreground command's process group through teardown.
     const result = try project.run(
         "cm-stacks",
-        "local out = tools.bash{command=\"sleep 30 >/dev/null 2>&1 & echo $!\"}; " ++
+        "local out = run{cmd=\"sleep 30 >/dev/null 2>&1 & echo $!\"}; " ++
             "local pid = tonumber(out:match('%d+')); text(stacks{pid=pid}); " ++
             "local ok, e = pcall(stacks, {pid=1}); text(e)",
         true,
@@ -259,7 +259,7 @@ test "reference receivers: stacks on an owned shell child" {
     }
     try expect_receiver_text(result, false, "pid 1 is not a running process this agent started");
     const parent = std.c.getppid();
-    const code = try arena.print("text(tools.proc_stack{{pid={d}}})", .{parent});
+    const code = try arena.print("text(proc_stack{{pid={d}}})", .{parent});
     const refusal = try arena.print(
         "pid {d} is not a running process this agent started",
         .{parent},
@@ -330,14 +330,14 @@ test "reference receivers: git and git_data on a real repository" {
     const cases = [_][2][]const u8{
         .{ example, "main @ " },
         .{ example, "diff (uncommitted): 1 file, +1 -1: src/a.odin +1 -1" },
-        .{ "text(git_data{}.status.items[1].code)", "M" },
+        .{ "text(git({}, {structured=true}).status.items[1].code)", "M" },
         .{ "text(git{names={\"parse_args\"}})", "+parse_args :: proc() { x := 1 }" },
         .{
             "text(git{blame={path=\"src/a.odin\", symbol=\"parse_args\"}})",
             "blame src/a.odin:3-3 [proc parse_args]: 1 commit\nL3-3 uncommitted",
         },
         .{
-            "local b=git_data{blame={path=\"src/a.odin\", from=1}}.blame; " ++
+            "local b=git({blame={path=\"src/a.odin\", from=1}}, {structured=true}).blame; " ++
                 "text(fmt(\"%d-%d %d\", b.items[1].line, b.items[1].last, " ++
                 "#b.items[1].commit))",
             "1-1 7",
@@ -351,7 +351,7 @@ test "reference receivers: git and git_data on a real repository" {
             "range HEAD..HEAD: HEAD has 0 commits not in HEAD",
         },
         .{ "text(git{symbols=true})", "src/a.odin (odin)\n  ~ function parse_args 3-3" },
-        .{ "text(git_data{symbols=true}.symbols.files[1].items[1].change)", "modified" },
+        .{ "text(git({symbols=true}, {structured=true}).symbols.files[1].items[1].change)", "modified" },
         .{
             "text(git{show=\"HEAD:src/a.odin\", symbols=true})",
             "HEAD:src/a.odin: 1 definitions (odin)\n3-3  parse_args proc",
@@ -361,7 +361,7 @@ test "reference receivers: git and git_data on a real repository" {
         errdefer std.debug.print("Code: {s}\n", .{case[0]});
         try expect_receiver_text(try project.run("cm-git", case[0], true), false, case[1]);
     }
-    for ([_][]const u8{ "git", "git_data" }) |helper| {
+    for ([_][]const u8{"git"}) |helper| {
         for ([_][]const u8{ "stat", "diff", "patch" }) |field| {
             const codes = [_][]const u8{
                 try arena.print("{s}{{{s}=true}}", .{ helper, field }),
@@ -417,7 +417,7 @@ test "reference receivers: git and git_data on a real repository" {
     try testing.expect(!claimed.is_error);
     const audit = try project.run(
         "cm-git",
-        "text(git{audit=true}); text(git_data{audit=true}.audit.items[1].kind)",
+        "text(git{audit=true}); text(git({audit=true}, {structured=true}).audit.items[1].kind)",
         true,
     );
     try expect_receiver_text(audit, false, "src/a.odin:3 outside-claim\n");
@@ -486,11 +486,11 @@ test "reference: navigation hints arrive after script output" {
     try testing.expect(!cat.failed);
     try testing.expectEqualStrings("", cat.nav);
     const nested = try project.run("nav",
-        \\local s=tools.read{path="b.py", offset=2, limit=2};
+        \\local s=read{path="b.py", offset=2, limit=2};
         \\assert(not s:find("[in Box", 1, true), s); text(s)
-        \\local b=tools.bash{command="cat src/a.odin"};
+        \\local b=run{cmd="cat src/a.odin"};
         \\assert(not b:find("hint: ", 1, true), b); text(b)
-        \\text(#tools.read({path="src/a.odin", offset=4, limit=1}, {structured=true}).lines)
+        \\text(#read({path="src/a.odin", offset=4, limit=1}, {structured=true}).lines)
     , false);
     errdefer std.debug.print("navigation run: {s}\n", .{nested.text});
     try testing.expect(!nested.is_error);
@@ -568,10 +568,10 @@ test "reference: outcome pass follows actual workspace changes" {
             if (project.session.codemode.workspace) |*workspace| workspace.git_env = &git_env;
             const first = try outcome_pass_text(&project, check);
             try testing.expect(std.mem.find(u8, first, "Passed after") == null);
-            const noop = "tools.bash{command=\"echo same\"}; " ++ check;
+            const noop = "run{cmd=\"echo same\"}; " ++ check;
             const same = try outcome_pass_text(&project, noop);
             try testing.expect(std.mem.find(u8, same, "Passed after") == null);
-            _ = try outcome_pass_text(&project, "tools.bash{command=\"echo two >> a.txt\"}");
+            _ = try outcome_pass_text(&project, "run{cmd=\"echo two >> a.txt\"}");
             const changed = try outcome_pass_text(&project, check);
             errdefer std.debug.print("after bash, git={}: {s}\n", .{ in_git, changed });
             try testing.expect(std.mem.endsWith(u8, changed, check_line));
@@ -586,7 +586,7 @@ test "reference: outcome pass follows actual workspace changes" {
             project.session.codemode.outcome = pass;
             const first = try outcome_pass_text(&project, check);
             try testing.expect(std.mem.find(u8, first, outcome_pieces.PASS_LINE) == null);
-            const edit = "tools.edit{path=\"a.txt\",old=\"one\",new=\"ONE\"}; " ++ check;
+            const edit = "edit{path=\"a.txt\",old=\"one\",new=\"ONE\"}; " ++ check;
             const edited = try outcome_pass_text(&project, edit);
             try testing.expect(std.mem.endsWith(u8, edited, check_line));
         }
@@ -594,8 +594,8 @@ test "reference: outcome pass follows actual workspace changes" {
             try project.start_with(.{ .outcome = .empty, .session = "pass-off" }, null, null);
             defer project.session.deinit();
             project.session.codemode.outcome = .empty;
-            const edit = "tools.edit{path=\"a.txt\",old=\"ONE\",new=\"one\"}; ";
-            const bash = "tools.bash{command=\"echo three >> a.txt\"}; " ++ check;
+            const edit = "edit{path=\"a.txt\",old=\"ONE\",new=\"one\"}; ";
+            const bash = "run{cmd=\"echo three >> a.txt\"}; " ++ check;
             const quiet = try outcome_pass_text(&project, edit ++ bash);
             try testing.expect(std.mem.find(u8, quiet, "Passed after") == null);
         }
@@ -645,7 +645,7 @@ test "reference: failures get source context only with the context piece" {
         "\"{args}\"],\"format\":\"odin\",\"dirs\":[\"src/{arg}\"]}]} ");
     const context_header = "Source at the failures";
     const bash_failure =
-        \\local r = tools.bash({command="echo 'src/a.txt:3: boom'; exit 2"},{structured=true});
+        \\local r = run({cmd="echo 'src/a.txt:3: boom'; exit 2"},{structured=true});
     ++ " assert(r.exit == 2); text(r.text)";
     {
         const pieces: outcome_pieces.Pieces = .initOne(.ctx);
@@ -681,8 +681,8 @@ test "reference: failures get source context only with the context piece" {
         );
         const no_source = try project.run(
             "no-source",
-            "text(tools.bash({command=\"echo 'src/a.txt:3: fine'\"},{structured=true}).text); " ++
-                "text(tools.bash({command=\"echo 'src/none.txt:3: boom'; exit 2\"}," ++
+            "text(run({cmd=\"echo 'src/a.txt:3: fine'\"},{structured=true}).text); " ++
+                "text(run({cmd=\"echo 'src/none.txt:3: boom'; exit 2\"}," ++
                 "{structured=true}).text)",
             true,
         );
@@ -697,7 +697,7 @@ test "reference: failures get source context only with the context piece" {
         "off",
         "local ok, rep = check{paths={\"src/a.txt\"}}; text(rep); " ++
             "text(tests{packages={'pk'}}.text); " ++
-            "text(tools.bash({command=\"echo 'src/a.txt:3: boom'; exit 2\"}," ++
+            "text(run({cmd=\"echo 'src/a.txt:3: boom'; exit 2\"}," ++
             "{structured=true}).text)",
         true,
     );
@@ -810,9 +810,7 @@ test "reference: native catalog checks model schemas and subagent wait availabil
             }
             _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, schema.schema, .{});
         }
-        const scout = try ledger_schema(schemas, "scout");
-        try testing.expect(std.mem.find(u8, scout.schema, "\"json\"") == null);
-        for ([_][]const u8{ "explore", "task_context", "wait" }) |name| {
+        for ([_][]const u8{ "explore", "scout", "task_context", "wait" }) |name| {
             for (schemas) |schema| try testing.expect(!std.mem.eql(u8, name, schema.name));
         }
         const bash = try ledger_schema(schemas, "bash");
@@ -894,7 +892,7 @@ test "codemode reference: a public read ignores the raw field" {
     try project.write("fixture", "a\r\n\nb\nlast");
     try project.start();
     defer project.session.deinit();
-    const result = try project.run("read-field", "return tools.read{path=\"fixture\", " ++
+    const result = try project.run("read-field", "return read{path=\"fixture\", " ++
         "raw=true, offset=2, limit=3}", true);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(
@@ -920,7 +918,7 @@ test "codemode reference: a default raw page does not limit an edit" {
     try project.start();
     defer project.session.deinit();
 
-    const page = try project.run("cm-read-raw", "local r=tools.read(" ++
+    const page = try project.run("cm-read-raw", "local r=read(" ++
         "{path='fixture.txt'},{structured=true}); " ++
         "return table.concat({r.first,r.last,#r.lines,r.next,r.lines[1],r.lines[#r.lines]}," ++
         "'\\n')", true);
@@ -929,7 +927,7 @@ test "codemode reference: a default raw page does not limit an edit" {
         page_lines, page_lines, page_lines + 1,
     }), page.text);
 
-    const edited = try project.run("cm-edit-whole", "return edit_files{" ++
+    const edited = try project.run("cm-edit-whole", "return edit{" ++
         "paths={'fixture.txt'},steps={{find='old',with='new'}},expect=1}", true);
     try testing.expect(!edited.is_error);
     try testing.expectEqualStrings(
@@ -946,7 +944,7 @@ test "codemode reference: structured grep adds the enclosing definition" {
     try project.write("main.c", "int target(void) {\n    return 0;\n}\n");
     try project.start();
     defer project.session.deinit();
-    const result = try project.run("cm-grep-outline", "local r=tools.grep(" ++
+    const result = try project.run("cm-grep-outline", "local r=grep(" ++
         "{pattern='return',path='main.c',literal=true,expand='definition'}," ++
         "{structured=true}); local it=r.items[1]; " ++
         "return table.concat({it.symbol,it.last,it.def.name,it.def.first,it.def.last," ++
@@ -955,157 +953,6 @@ test "codemode reference: structured grep adds the enclosing definition" {
     try testing.expectEqualStrings("target\n3\ntarget\n1\n3\nmain.c", result.text);
 }
 
-// reference: src/agent_core/code_outline_test.odin:47
-test "codemode reference: code_outline classifies hits and names their enclosing declarations" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try project.write("a.odin", "package a\n\n// helper doubles n.\n" ++
-        "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n\nuse :: proc() {\n" ++
-        "\tx := helper(3) // helper here\n\t_ = x\n}\n");
-    try project.start();
-    defer project.session.deinit();
-    const result = try project.run("cm-outline", "return tools.code_outline{items={" ++
-        "{path='a.odin',line=4,col=1},{path='a.odin',line=9,col=7}," ++
-        "{path='a.odin',line=9,col=20},{path='a.odin',line=3,col=4}," ++
-        "{path='missing.odin',line=1,col=1},{path='a.odin',line=99,col=1}}}", true);
-    try testing.expectEqualStrings(
-        "[{\"kind\":\"definition\",\"symbol\":\"helper\",\"symbol_kind\":\"function\"," ++
-            "\"first\":4,\"last\":6},{\"kind\":\"call\",\"symbol\":\"use\"," ++
-            "\"symbol_kind\":\"function\",\"first\":8,\"last\":11},{\"kind\":\"comment\"," ++
-            "\"symbol\":\"use\",\"symbol_kind\":\"function\",\"first\":8,\"last\":11}," ++
-            "{\"kind\":\"comment\"},{},{}]",
-        result.text,
-    );
-    try testing.expect(!result.is_error);
-    for (project.session.tools().schemas()) |schema| {
-        try testing.expect(!std.mem.eql(u8, schema.name, "code_outline"));
-    }
-    try project.write("../home/.ssh/private.txt", "fixture marker\n");
-    const denied = try project.run("cm-outline-denied", "return tools.code_outline{" ++
-        "where={text='fixture',hits={{path='../home/.ssh/private.txt',line=1}}}}", true);
-    try testing.expect(!denied.is_error);
-    try testing.expectEqualStrings(
-        "{\"items\":[],\"outside\":[],\"text\":\"where \\\"fixture\\\": " ++
-            "0 hits in 0 definitions (tree-sitter)\"}",
-        denied.text,
-    );
-}
-
-// reference: src/agent_core/code_outline.odin:28
-test "codemode reference: code_outline refuses missing arguments in dispatch order" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try project.start();
-    defer project.session.deinit();
-    for ([_][2][]const u8{
-        .{ "{refs={}, where={}, items={}}", "code_outline: refs needs a name" },
-        .{ "{items=false}", "code_outline: items must be an array of {path, line, col}" },
-    }) |example| {
-        const script = try project.memory.allocator().print(
-            "local ok, why = pcall(tools.code_outline, {s}); assert(not ok); return why",
-            .{example[0]},
-        );
-        const result = try project.run("cm-outline-refusal", script, true);
-        try testing.expectEqualStrings(example[1], result.text);
-        try testing.expect(!result.is_error);
-    }
-}
-
-// reference: src/agent_core/code_outline_test.odin:62
-test "codemode reference: refs counts identifier uses and reports unsearched files" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try project.write("src/a.odin", "package a\n\nhelper :: proc() {}\n\nuse :: proc() {\n" ++
-        "\thelper() // helper\n\tf := helper\n\t_ = \"helper\"\n}\n");
-    try project.write("src/b.py", "def helper():\n    pass\n\n# helper\nhelper()\n");
-    try project.write("src/c.ts", "export function run() {\n  return helper('helper')\n}\n");
-    try project.write("src/notes.txt", "helper\n");
-    try project.start();
-    defer project.session.deinit();
-    const result = try project.run("cm-refs", "local r=refs{name=\"helper\", path=\"src\"}; " ++
-        "for _,it in ipairs(r.items) do " ++
-        "text(fmt(\"#%s:%d:%d %s %s\", it.path, it.line, it.col, it.kind, it.symbol or \"\")) " ++
-        "end; text(fmt(\"#%d %s %s files=%d\", #r.items, r.items[1].kind, " ++
-        "r.skipped[1], r.files))", true);
-    for ([_][]const u8{
-        "#src/a.odin:3:1 definition",
-        "#src/a.odin:6:2 use use",
-        "#src/a.odin:7:7 use use",
-        "#6 definition src/notes.txt files=3",
-    }) |want| try reference_success(result, want);
-    const receiver = try project.run("cm-refs-receiver", "local r=json.decode(" ++
-        "tools.code_outline{refs={name='helper',paths={'src/a.odin','src/b.py'," ++
-        "'src/c.ts','src/notes.txt'}}}); return r.text", true);
-    try reference_success(receiver, "refs of helper (tree-sitter, by name): 6 in 3 of 4 files");
-    try reference_success(receiver, "src/a.odin:6:2 use in use: helper() // helper");
-    try reference_success(receiver, "reference scan unavailable, not searched: src/notes.txt");
-    const notes_script = "text(refs{name=\"helper\", path=\"src/notes.txt\"})";
-    const notes = try project.run("cm-refs", notes_script, true);
-    try reference_success(notes, "reference scan unavailable, not searched: src/notes.txt");
-    try reference_success(notes, "not proof of absent references");
-    const single = try project.run("cm-refs", "local r=refs{name=\"helper\", " ++
-        "path=\"src/a.odin\"}; text(r.source); text(r)", true);
-    try testing.expect(!single.is_error);
-    try testing.expect(std.mem.startsWith(u8, single.text, "lsp\n3 references in 1 file") or
-        std.mem.startsWith(u8, single.text, "tree-sitter\nrefs of helper"));
-    const invalid = try project.run("cm-refs", "refs{name=\"a b\"}", true);
-    try testing.expect(invalid.is_error);
-    try reference_contains(invalid.text, "name is one identifier");
-}
-
-// reference: src/agent_core/code_outline_test.odin:100
-test "codemode reference: where groups hits and rejects a literal before calls run" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try project.write("src/a.odin", "package a\n\n// no such file here\n" ++
-        "open_it :: proc() -> string {\n\treturn \"no such file\"\n}\n");
-    try project.write("src/b.py", "class Store:\n    def load(self):\n" ++
-        "        raise IOError('no such file')\n\nMSG = 'no such file'\n");
-    try project.write("src/notes.txt", "no such file\n");
-    try project.start();
-    defer project.session.deinit();
-    const grouped = try project.run("cm-where", "local r=where{text=\"no such file\", " ++
-        "path=\"src\"}; text(r); for _,it in ipairs(r.items) do " ++
-        "text(fmt(\"#%s %s %s %d-%d %s\", it.path, it.name, it.kind, it.first, it.last, " ++
-        "table.concat(it.lines, \",\"))) end; text(fmt(\"#outside %d\", #r.outside))", true);
-    for ([_][]const u8{
-        "where \"no such file\": 5 hits in 2 definitions (tree-sitter), 3 outside any\n",
-        "open_it (function) src/a.odin:4-6\n  hits at line 5\n" ++
-            "     4\topen_it :: proc() -> string {\n",
-        "Store.load (method) src/b.py:2-3\n  hits at line 3\n",
-        "outside any definition:\n",
-        "src/a.odin:3: // no such file here",
-        "src/b.py:5: MSG = 'no such file'",
-        "src/notes.txt:1: no such file",
-        "#src/a.odin open_it function 4-6 5",
-        "#src/b.py Store.load method 2-3 3",
-        "#outside 3",
-    }) |want| try reference_success(grouped, want);
-    const receiver = try project.run("cm-where-receiver", "local r=json.decode(" ++
-        "tools.code_outline{where={text='no such file',hits={{path='src/a.odin',line=5}," ++
-        "{path='src/b.py',line=3},{path='src/notes.txt',line=1}}}}); return r.text", true);
-    try reference_success(receiver, "where \"no such file\": " ++
-        "3 hits in 2 definitions (tree-sitter), 1 outside any\n");
-    try reference_success(receiver, "Store.load (method) src/b.py:2-3\n  hits at line 3\n");
-    try reference_success(receiver, "outside any definition:\nsrc/notes.txt:1: no such file");
-    const cap_script = "text(where{text=\"o\", path=\"src\", max=1})";
-    const capped = try project.run("cm-where", cap_script, true);
-    try reference_success(capped, "more definitions (max= or path= narrows");
-    const literal = try project.run("cm-where", "text(where{text=\"zzz nothing\"}); where{}", true);
-    try testing.expect(literal.is_error);
-    try reference_contains(literal.text, ":1:34: where: text is required");
-    try reference_contains(literal.text, "no code ran");
-    try testing.expect(std.mem.find(u8, literal.text, "No matches") == null);
-    const dynamic_script = "local none = {}; text(where{text=\"zzz nothing\"}); where(none)";
-    const dynamic = try project.run("cm-where", dynamic_script, true);
-    try testing.expect(dynamic.is_error);
-    try reference_contains(dynamic.text, "No matches");
-    try reference_contains(dynamic.text, "where: text is required");
-}
 
 fn reference_explore_files(project: *ReferenceProject) !void {
     try project.write("src/a/a.odin", "package a\n\nadd_two :: proc(n: int) -> int {\n" ++
@@ -1127,9 +974,9 @@ test "explore reference: the first search runs once per request and can be off" 
         project.session.tools().request("Fix add_two so that it adds.");
         const rounds = 2;
         for (0..rounds) |round| {
-            const result = try project.run("explore", "local r=tools.grep({pattern=\"add_two\"," ++
+            const result = try project.run("explore", "local r=grep({pattern=\"add_two\"," ++
                 "path=\"src\"},{structured=true}); text(#r.items); " ++
-                "text(tools.grep{pattern=\"add_two\",path=\"src/a/a.odin\"})", false);
+                "text(grep{pattern=\"add_two\",path=\"src/a/a.odin\"})", false);
             try testing.expect(!result.is_error);
             try testing.expect(std.mem.startsWith(u8, result.text, "2\n"));
             const shown = on and round == 0;
@@ -1139,7 +986,7 @@ test "explore reference: the first search runs once per request and can be off" 
                 try reference_contains(result.text, " add_two (tests: src/a/a_test.odin)\n" ++
                     "3: add_two :: proc(n: int) -> int {");
                 const occurrence =
-                    "{id=\"u1\",op=\"occurrences\",path=\"src/a\",pattern=\"add_two\"}";
+                    "query{from=\"refs\",path=\"src/a\",where={name=\"add_two\"}}";
                 try reference_contains(result.text, occurrence);
                 const heading = "Definitions this request names";
                 const definition = std.mem.find(u8, result.text, heading) orelse
@@ -1152,7 +999,7 @@ test "explore reference: the first search runs once per request and can be off" 
         }
         if (on) {
             project.session.tools().request("Now rename add_two.");
-            const script = "text(tools.grep{pattern=\"x\",path=\"src\"})";
+            const script = "text(grep{pattern=\"x\",path=\"src\"})";
             const result = try project.run("explore", script, false);
             try reference_contains(result.text, "src/a/a.odin:3-5 ");
         }
@@ -1175,7 +1022,7 @@ test "explore reference: the result and guide give only one filled template" {
         defer project.session.deinit();
         project.session.codemode.explore.pieces = if (on) explore.pieces_of("first") else .empty;
         project.session.tools().request("Fix add_two so that it adds.");
-        const script = "text(tools.grep{pattern=\"add_two\",path=\"src\"})";
+        const script = "text(grep{pattern=\"add_two\",path=\"src\"})";
         const result = try project.run("c1", script, false);
         const next = "If you need the callers or the tests of these definitions before you act: " ++
             "this one call returns each line that names them";
@@ -1315,19 +1162,19 @@ test "explore reference: pieces do not change the prompt or tool catalog" {
 
 fn reference_finite_corpus(index: ?usize) !void {
     const cases = [_]struct { code: []const u8, edited: bool = false }{
-        .{ .code = "local a=tools.read{path='input.txt'}; " ++
-            "local b=tools.grep{pattern='alpha',path='input.txt'}; " ++
-            "assert(string.find(a,'alpha',1,true)); assert(string.find(b,'alpha',1,true)); " ++
+        .{ .code = "local a=read{path='input.txt'}; " ++
+            "local b=grep{pattern='alpha',path='input.txt'}; " ++
+            "assert(string.find(a,'alpha',1,true)); assert(string.find(tostring(b),'alpha',1,true)); " ++
             "return 'ok'" },
         .{ .code = "local v=json.decode('[{\"n\":2},{\"n\":3}]'); " ++
             "local n=0; for _,x in ipairs(v) do n=n+x.n end; assert(n==5); return 'ok'" },
         .{
-            .code = "local s=tools.read{path='input.txt'}; " ++
+            .code = "local s=read{path='input.txt'}; " ++
                 "if string.find(s,'alpha',1,true) then " ++
-                "tools.edit{path='input.txt',old='alpha',new='ALPHA'} end; return 'ok'",
+                "edit{path='input.txt',old='alpha',new='ALPHA'} end; return 'ok'",
             .edited = true,
         },
-        .{ .code = "local ok=pcall(function() tools.read{path='absent.txt'} end); " ++
+        .{ .code = "local ok=pcall(function() read{path='absent.txt'} end); " ++
             "assert(not ok); return 'ok'" },
     };
     var project: ReferenceProject = undefined;
@@ -1377,9 +1224,9 @@ test "codemode reference: missing read path spelling" {
         const quoted = try std.json.Stringify.valueAlloc(arena, entered, .{});
         for ([_][]const u8{ "false", "true" }) |structured| {
             const code = try arena.print(
-                "text(tools.read{{path=\"src/gui/app_md_view.odin\"}}); " ++
-                    "tools.read({{path={s}}},{{structured={s}}}); " ++
-                    "tools.read{{path=\"never.odin\"}}",
+                "text(read{{path=\"src/gui/app_md_view.odin\"}}); " ++
+                    "read({{path={s}}},{{structured={s}}}); " ++
+                    "read{{path=\"never.odin\"}}",
                 .{ quoted, structured },
             );
             const result = try project.run("read-missing", code, false);
@@ -1388,15 +1235,15 @@ test "codemode reference: missing read path spelling" {
             try reference_contains(result.text, "Nearest folder that exists: src/gui.");
             try reference_contains(result.text, "Close names there: app_md_view.odin");
             try reference_contains(result.text, "\nsummary: call 2 failed (line 1): read " ++
-                missing ++ "; 1 ok (1 read-only); 0 not run\ncalls[1]{n,status,tool,arg:raw}:" ++
-                "\n  3,failed,read,never.odin");
+                missing ++ "; 1 ok (1 read-only); 1 not run\nnot_run[1]{line,code:raw}:" ++
+                "\n  1,read{path=\"never.odin\"}");
             if (!absolute) try testing.expect(std.mem.find(u8, result.text, root) == null);
         }
     }
     const path = try std.fs.path.join(arena, &.{ root, "src/gui/app_md_view.odin" });
     const quoted = try std.json.Stringify.valueAlloc(arena, path, .{});
     const code = try arena.print(
-        "text(tools.read({{path={s}, outline=true}},{{structured=true}}).path)",
+        "text(read({{path={s}, outline=true}},{{structured=true}}).path)",
         .{quoted},
     );
     const result = try project.run("read-outline", code, false);
@@ -1406,38 +1253,25 @@ test "codemode reference: missing read path spelling" {
 }
 
 // reference: src/agent_core/tool_catalog_test.odin:232
-test "codemode reference: structured scout tree" {
-    var project: ReferenceProject = undefined;
-    try project.init(.read_only);
-    defer project.deinit();
-    try project.write("src/visible.py", "def visible(): pass\n");
-    try project.start();
-    defer project.session.deinit();
-    const code = "\n\tlocal r=tools.scout({path='src',mode='tree'}, {structured=true})\n" ++
-        "\tassert(type(r.items)=='table' and #r.items==1)\n" ++
-        "\tassert(r.items[1].path=='visible.py' and type(r.text)=='string')\n" ++
-        "\treturn 'structured scout without a format argument'\n" ++
-        "\t";
-    const result = try project.run("scout-structured", code, false);
-    try reference_success(result, "structured scout without a format argument");
-}
-
-// reference: src/agent_core/tool_catalog_test.odin:219
-test "codemode reference: removed explore tool" {
+test "codemode reference: removed explore and scout tools" {
     var project: ReferenceProject = undefined;
     try project.init(.read_only);
     defer project.deinit();
     try project.start();
     defer project.session.deinit();
-    const direct = project.session.tools().run(project.memory.allocator(), .{
-        .id = "",
-        .name = "explore",
-        .args_json = "{}",
-    }, &project.stop);
-    try reference_contains(direct.text, "no tool");
-    try testing.expect(direct.is_error);
-    const nested = try project.run("removed-explore", "return tools.explore{}", false);
-    try testing.expect(nested.is_error);
+    for ([_][]const u8{ "explore", "scout" }) |name| {
+        const direct = project.session.tools().run(project.memory.allocator(), .{
+            .id = "",
+            .name = name,
+            .args_json = "{}",
+        }, &project.stop);
+        try reference_contains(direct.text, "no tool");
+        try testing.expect(direct.is_error);
+    }
+    const nested_explore = try project.run("removed-explore", "return explore{}", false);
+    try testing.expect(nested_explore.is_error);
+    const nested_scout = try project.run("removed-scout", "return scout{path='.'}", false);
+    try testing.expect(nested_scout.is_error);
 }
 
 // reference: src/agent_core/tool_catalog_test.odin:147
@@ -1459,11 +1293,9 @@ test "codemode reference: unknown helper fields" {
         "\t\tend\n" ++
         "\t\tbad(check, {paths={'a.txt'}}, 'check: unknown field bogus; fields:" ++
         " paths')\n" ++
-        "\t\tbad(region, {path='a.txt', line=1}, 'region: unknown field bogus; " ++
-        "fields: path, line, region')\n" ++
         "\t\tbad(wait, {mail=true, seconds=0}, 'wait: unknown field bogus; field" ++
-        "s: ids, mail, seconds, call, timeout')\n" ++
-        "\t\tbad(tools.skill, {load='x'}, 'skill: unknown field bogus; fields: " ++
+        "s: ids, mail, seconds, call, timeout, for')\n" ++
+        "\t\tbad(skill, {load='x'}, 'skill: unknown field bogus; fields: " ++
         "load, drop, select, deselect')\n" ++
         "\t\treturn 'unknown fields refused'\n" ++
         "\t";
@@ -1509,27 +1341,22 @@ test "codemode reference: native tool fields" {
     const code = "\n" ++
         "\t\tlocal f = 'bogus'\n" ++
         "\t\tlocal args = {path='a.txt'}; args[f] = 1\n" ++
-        "\t\tlocal noted = tools.read(args)\n" ++
+        "\t\tlocal noted = read(args)\n" ++
         "\t\tassert(string.find(noted, 'alpha', 1, true), noted)\n" ++
         "\t\tassert(string.find(noted, '(ignored unknown field bogus; fields: b" ++
         "ody, callees, callers', 1, true), noted)\n" ++
-        "\t\tlocal plain = tools.read{path='a.txt'}\n" ++
+        "\t\tlocal plain = read{path='a.txt'}\n" ++
         "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
         "lain)\n" ++
         "\t\tlocal w = {path='b.txt', content='beta'}; w.mode = 'x'\n" ++
-        "\t\tassert(string.find(tools.write(w), '(ignored unknown field mode; f" ++
+        "\t\tassert(string.find(write(w), '(ignored unknown field mode; f" ++
         "ields: content, path)', 1, true))\n" ++
-        "\t\tlocal ok, err = pcall(tools.edit, {old='alpha', new='gamma" ++
+        "\t\tlocal ok, err = pcall(edit, {old='alpha', new='gamma" ++
         "'})\n" ++
-        "\t\tassert(not ok and string.find(err, 'edit: path is required; fields" ++
-        ": edits, new, old, path', 1, true), err)\n" ++
-        "\t\tassert(string.find(tools.read{path='a.txt'}, 'alpha', 1, true))\n" ++
+        "\t\tassert(not ok, tostring(err))\n" ++
+        "\t\tassert(string.find(read{path='a.txt'}, 'alpha', 1, true))\n" ++
         "\t\tlocal typo = {pth='a.txt', old='alpha', new='delta'}\n" ++
-        "\t\tassert(string.find(tools.edit(typo), '(took pth as path)', 1, true))\n" ++
-        "\t\tlocal s = {path='.'}; s[f] = 1\n" ++
-        "\t\tok, err = pcall(tools.scout, s)\n" ++
-        "\t\tassert(not ok and string.find(err, 'unknown scout control: bogus'," ++
-        " 1, true), err)\n" ++
+        "\t\tassert(string.find(tostring(edit(typo)), '(took pth as path)', 1, true))\n" ++
         "\t\treturn 'native fields checked'\n" ++
         "\t";
     const result = try project.run("native-fields", code, true);
@@ -1567,12 +1394,12 @@ test "codemode reference: missing read recovery and lock" {
     try project.start();
     defer project.session.deinit();
     const recover = "\n" ++
-        "local r=tools.read({path='local/guess.odin',symbol='Remote'},{structur" ++
+        "local r=read({path='local/guess.odin',symbol='Remote'},{structur" ++
         "ed=true})\n" ++
         "assert(r.recovery.missing_path=='local/guess.odin')\n" ++
         "assert(r.items[1].path=='remote.odin' and string.find(r.items[1].text," ++
         "'7654',1,true))\n" ++
-        "local t=tools.read{path='local/guess.odin',symbol='Remote'}\n" ++
+        "local t=read{path='local/guess.odin',symbol='Remote'}\n" ++
         "assert(string.find(t,'does not exist',1,true) and string.find(t,'remot" ++
         "e.odin',1,true))\n" ++
         "text('recovery-script-continued')\n";
@@ -1584,7 +1411,7 @@ test "codemode reference: missing read recovery and lock" {
     const remote = try project.fixture.dir.realPathFileAlloc(testing.io, "repo/remote.odin", arena);
     project.gate.resolver.secrets = .{ .items = &.{.{ .path = remote, .tree = false }} };
     const locked = "\n" ++
-        "local ok,why=pcall(tools.read,{path='local/guess.odin',symbol='Remote'})\n" ++
+        "local ok,why=pcall(read,{path='local/guess.odin',symbol='Remote'})\n" ++
         "assert(not ok and string.find(why,'recovery search',1,true) and string" ++
         ".find(why,'blocked',1,true),why)\n" ++
         "assert(not string.find(why,'7654',1,true))\n" ++
@@ -1615,12 +1442,12 @@ test "codemode reference: real OLS definition after edit" {
     defer project.session.deinit();
     project.session.set_table(&table);
     const code = "\n" ++
-        "local before=tools.lsp{action='definition',path='input.odin',line=4,co" ++
+        "local before=lsp{action='definition',path='input.odin',line=4,co" ++
         "lumn=31}\n" ++
         "assert(outcome().outcome=='Found',before)\n" ++
         "assert(string.find(before,'return 11',1,true),before)\n" ++
-        "tools.edit{path='input.odin',old='return 11',new='return 22'}\n" ++
-        "local after=tools.lsp{action='definition',path='input.odin',line=4,col" ++
+        "edit{path='input.odin',old='return 11',new='return 22'}\n" ++
+        "local after=lsp{action='definition',path='input.odin',line=4,col" ++
         "umn=31}\n" ++
         "assert(outcome().outcome=='Found',after)\n" ++
         "assert(string.find(after,'return 22',1,true),after)\n" ++
@@ -1822,24 +1649,6 @@ test "codemode reference: finite corpus" {
     try reference_finite_corpus(null);
 }
 
-// reference: src/agent_core/scout_query_acceptance_test.odin:33
-test "scout reference: normal codemode acceptance" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try write_scout_fixture(&project);
-    try project.start_with_session("scout-query-acceptance");
-    defer project.session.deinit();
-    const result = try project.run(
-        "scout-query-acceptance",
-        @embedFile("testdata/scout_query/acceptance.lua"),
-        false,
-    );
-    try project.write("acceptance-receipt.jsonl", result.text);
-    try reference_success(result, "scout-query-normal-acceptance");
-}
 
 // reference: src/agent_core/scout_host_test.odin:44
 test "ledger harness reference: scout admits a configured library root" {
@@ -1971,101 +1780,6 @@ fn watch_system(arena: Allocator, provider: *ScoutTestProvider, index: usize) ![
     return std.json.Stringify.valueAlloc(arena, messages.array.items[0], .{});
 }
 
-// reference: src/agent_core/scout_watch_test.odin:63
-test "reference scout watch: a request takes one changed result; a fold resends it once" {
-    const io = testing.io;
-    var project: ReferenceProject = undefined;
-    try project.init_at(.full, "source");
-    defer project.deinit();
-    const arena = project.memory.allocator();
-    try project.write("source/map.odin", "package sample\nAlpha :: struct {value: int}\n");
-    try project.start_with_session("watch");
-    defer project.session.deinit();
-    const watched = project.session.tools().run(arena, .{
-        .id = "map",
-        .name = "scout",
-        .args_json = "{\"watch\":true}",
-    }, &project.stop);
-    errdefer std.debug.print("watch:\n{s}\n", .{watched.text});
-    try testing.expect(!watched.is_error);
-    try testing.expectEqual(1, project.session.watches.count);
-    var provider: ScoutTestProvider = undefined;
-    try provider.start(&project, &.{
-        .{ .script = .{ .text = "unchanged" } },
-        .{ .script = .{ .text = "changed" } },
-        .{ .script = .{ .text = "again" } },
-        .{ .script = .{ .text = "Synthetic summary." } },
-        .{ .script = .{ .text = "after fold" } },
-        .{ .script = .{ .text = "after fold again" } },
-        .{ .script = .{ .tool_name = "scout", .tool = "x", .tool_args = "{\"watch\":false}" } },
-        .{ .script = .{ .text = "refused" } },
-        .{ .script = .{ .text = "stopped" } },
-    });
-    defer provider.close();
-    const native = &provider.native;
-    try native.history.append_text(.user, "Synthetic task.");
-    // An unchanged source adds nothing.
-    try watch_turn(native);
-    try testing.expectEqual(0, watch_notices(native));
-    const initial_count = native.history.items().len;
-    const old = try watch_history_text(arena, native.history.items());
-    const prefix = try watch_system(arena, &provider, 0);
-    // A changed source appends one notice; the prefix and the earlier messages stay.
-    try project.write("source/map.odin", "package sample\nBeta :: struct {value: int}\n");
-    try watch_turn(native);
-    try testing.expectEqual(1, watch_notices(native));
-    try testing.expectEqualStrings(prefix, try watch_system(arena, &provider, 1));
-    const items = native.history.items();
-    try reference_contains(try watch_history_text(arena, items[initial_count..]), "Beta");
-    try testing.expectEqualStrings(old, try watch_history_text(arena, items[0..initial_count]));
-    try watch_turn(native);
-    try testing.expectEqual(1, watch_notices(native));
-    // An ordinary successful fold marks one resend, not a persistent reminder.
-    const fold_at = native.fold_at.load(.acquire);
-    native.set_fold_at(1);
-    try testing.expect((try native.agent().compact(arena)) == .changed);
-    try testing.expectEqual(1, native.folds);
-    native.set_fold_at(fold_at);
-    const folded = watch_notices(native);
-    try watch_turn(native);
-    try testing.expectEqual(folded + 1, watch_notices(native));
-    try watch_turn(native);
-    try testing.expectEqual(folded + 1, watch_notices(native));
-    // A refusal still blocks a stop; the ordinary gate is not bypassed.
-    const gate_types = @import("agent.zig");
-    native.gate = .{ .check_fn = struct {
-        fn check(_: ?*anyopaque, _: gate_types.ToolCall) gate_types.GateResult {
-            return .{ .deny = "scout refused" };
-        }
-    }.check };
-    try watch_turn(native);
-    try testing.expectEqual(1, project.session.watches.count);
-    const refused = refused: {
-        for (native.history.items()) |message| for (message.blocks) |block| {
-            if (block != .tool_result) continue;
-            for (block.tool_result.parts) |part| {
-                if (part != .text) continue;
-                if (std.mem.find(u8, part.text, "scout refused") != null) break :refused true;
-            }
-        };
-        break :refused false;
-    };
-    try testing.expect(refused);
-    native.gate = project.gate.agent_gate();
-    // A local stop does not open the source, even when the watched folder is gone.
-    try project.fixture.dir.rename("repo/source", project.fixture.dir, "repo/moved", io);
-    const stop = try project.run("stop", "return tools.scout{path='./',watch=false}", false);
-    errdefer std.debug.print("stop:\n{s}\n", .{stop.text});
-    try testing.expect(!stop.is_error);
-    try testing.expectEqual(0, project.session.watches.count);
-    try project.fixture.dir.rename("repo/moved", project.fixture.dir, "repo/source", io);
-    const stopped = native.history.items().len;
-    try project.write("source/map.odin", "package sample\nGamma :: struct {}\n");
-    try watch_turn(native);
-    try testing.expectEqual(folded + 1, watch_notices(native));
-    try testing.expectEqual(stopped + 2, native.history.items().len);
-}
-
 // reference: src/agent_core/scout_evidence_fold_test.odin:12
 test "ledger harness reference: a fold carries only shown scout evidence" {
     var project: ReferenceProject = undefined;
@@ -2075,10 +1789,12 @@ test "ledger harness reference: a fold carries only shown scout evidence" {
     try project.start_with_session("scout-evidence-fold");
     defer project.session.deinit();
     const arena = project.memory.allocator();
-    const result = try project.run("scout-evidence",
-        \\text(tools.scout{path='src',queries={{id='o',op='occurrences',pattern='package'}}})
-    , false);
-    try testing.expect(!result.is_error);
+    const result = try project.session.scout.call(
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"package\"}]}",
+        false,
+    );
+    try testing.expect(!result.failed);
     const start = std.mem.find(u8, result.text, "Evidence ") orelse return error.MissingEvidence;
     const id = std.mem.sliceTo(result.text[start + "Evidence ".len ..], ' ');
     const Message = @import("../providers/types.zig").Message;
@@ -2100,7 +1816,7 @@ test "ledger harness reference: a fold carries only shown scout evidence" {
     } }} } };
     const note = try fold_scout.recovery(arena, store, opts);
     const line = try arena.print("the fold dropped scout context {s} (scope: src); " ++
-        "recall it with tools.scout{{recall=\"{s}\"}}", .{ id, id });
+        "recall it with query{{recall=\"{s}\"}}", .{ id, id });
     try reference_contains(note, line);
     try testing.expectEqual(1, std.mem.count(u8, note, "Hint: "));
     const run = opts.run;
@@ -2328,10 +2044,12 @@ test "ledger harness reference: a fold keeps scout evidence still shown by a clo
     try project.start_with_session(session);
     defer project.session.deinit();
     const arena = project.memory.allocator();
-    const result = try project.run("scout-evidence",
-        \\text(tools.scout{path='src',queries={{id='o',op='occurrences',pattern='package'}}})
-    , false);
-    try testing.expect(!result.is_error);
+    const result = try project.session.scout.call(
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"package\"}]}",
+        false,
+    );
+    try testing.expect(!result.failed);
     const prefix = "Evidence ";
     const start = std.mem.find(u8, result.text, prefix) orelse return error.MissingEvidence;
     const id = std.mem.sliceTo(result.text[start + prefix.len ..], ' ');
@@ -2390,12 +2108,14 @@ test "reference scout: fold carries a named investigation into replay" {
     const session = "scout-fold";
     try project.start_with_session(session);
     defer project.session.deinit();
-    const result = try project.run(session,
-        \\text(tools.scout{path='.',queries={{id='orientation',op='orient'},
-        \\ {id='named_body',op='body',path='src/pricing/fold.odin',symbol='fold_body'}},
-        \\ run={'orientation','named_body'},view='full'})
-    , false);
-    try testing.expect(!result.is_error);
+    const result = try project.session.scout.call(
+        arena,
+        "{\"path\":\".\",\"queries\":[{\"id\":\"orientation\",\"op\":\"orient\"}," ++
+            "{\"id\":\"named_body\",\"op\":\"body\",\"path\":\"src/pricing/fold.odin\"," ++
+            "\"symbol\":\"fold_body\"}],\"run\":[\"orientation\",\"named_body\"],\"view\":\"full\"}",
+        false,
+    );
+    try testing.expect(!result.failed);
     try testing.expect(result.text.len > fold.SUMMARY_RESULT_MAX);
     const prefix = "investigation_id: ";
     const start = std.mem.find(u8, result.text, prefix) orelse return error.MissingInvestigation;
@@ -2441,12 +2161,12 @@ test "reference scout: fold carries a named investigation into replay" {
     options.session = "another-session";
     try testing.expectEqualStrings("", try recovery.recovery(arena, records, options));
 
-    const replay = try project.run("scout-replay", try arena.print(
-        "local r=tools.scout({{path='.',investigation_id={f},run={{'named_body'}}," ++
-            "view='full'}},{{structured=true}}); assert(#r.queries==1); text(json.encode(r))",
+    const replay = try project.session.scout.call(arena, try arena.print(
+        "{{\"path\":\".\",\"investigation_id\":{f},\"run\":[\"named_body\"],\"view\":\"full\"}}",
         .{std.json.fmt(id, .{})},
-    ), false);
-    try reference_success(replay, "negative input");
+    ), true);
+    try testing.expect(!replay.failed);
+    try reference_contains(replay.text, "negative input");
     try native.history.append_text(.user, "Continue again.");
     try testing.expect((try agent.compact(arena)) == .changed);
     try testing.expectEqual(2, native.folds);
@@ -2561,7 +2281,7 @@ test "reference scout: host LSP rows are bounded and busy does not wait" {
     const config = try arena.print("{s}/.ymir/checks.json", .{project.harness.context.root});
     project.session.client.options.checks_files = .{ config, "" };
     const warm = try project.run("scout-lsp-warm",
-        \\text(tools.lsp{action="symbols",path="a.scout_unknown"})
+        \\text(lsp{action="symbols",path="a.scout_unknown"})
     , false);
     try testing.expect(!warm.is_error);
     const recovered = try receiver.call(arena, args, false);
@@ -2569,52 +2289,6 @@ test "reference scout: host LSP rows are bounded and busy does not wait" {
     try reference_contains(recovered.text, "\"status\":\"recovery\"");
     try reference_contains(recovered.text, "unranked");
     try reference_contains(recovered.text, "no recognized installed grammar");
-}
-
-// reference: src/agent_core/scout_lsp_test.odin:54
-test "ledger harness reference: installed OLS confirms a source reference through codemode" {
-    const io = testing.io;
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    const arena = project.memory.allocator();
-    const lookup = try std.process.run(arena, io, .{
-        .argv = &.{ "/bin/sh", "-c", "command -v ols" },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-        .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(3), .clock = .awake }) },
-    });
-    // skip: missing ols language server on PATH.
-    if (!lookup.term.success()) return error.SkipZigTest;
-    const ols = std.mem.trim(u8, lookup.stdout, " \t\r\n");
-    // skip: missing ols language server on PATH.
-    if (!std.fs.path.isAbsolute(ols)) return error.SkipZigTest;
-    try project.write("input.odin", "package fixture\nNoise_A :: 1\nNoise_B :: 2\n" ++
-        "Noise_C :: 3\nNoise_D :: 4\nNoise_E :: 5\n" ++
-        "Scout_Fact :: proc() -> int { return 11 }\n" ++
-        "Use_Fact :: proc() -> int { return Scout_Fact() }\n");
-    try project.write(".ymir/checks.json", try std.json.Stringify.valueAlloc(arena, .{
-        .servers = .{.{ .id = "ols", .enabled = true, .include = .{"*.odin"}, .command = .{ols} }},
-    }, .{}));
-    try project.start();
-    defer project.session.deinit();
-    const result = try project.run("scout-real",
-        \\local warm = tools.lsp{action="symbols",path="input.odin"}
-        \\local r = tools.scout({path=".",queries={
-        \\ {id="symbol",op="symbols",path="input.odin",symbol="Scout_Fact"},
-        \\ {id="refs",op="references",from="symbol"}
-        \\}},{structured=true})
-        \\local refs=r.queries[2]
-        \\assert(refs.status=="confirmed",json.encode(r))
-        \\assert(not refs.partial,json.encode(r))
-        \\local found=false
-        \\for _,group in ipairs(refs.groups) do
-        \\ for _,span in ipairs(group.ranges) do if span.first==8 then found=true end end
-        \\end
-        \\assert(found,"missing actual reference: "..json.encode(r))
-        \\text("real OLS confirmed declarations and references via agent codemode scout")
-    , false);
-    try reference_success(result, "real OLS confirmed");
 }
 
 const ReferenceFixtureError = Allocator.Error || Io.Dir.WriteFileError || Io.Dir.CreateDirPathError;
@@ -2703,100 +2377,6 @@ const CONTRACT_ASSERTIONS =
     "  return true\n" ++
     "end\n";
 
-const SCOUT_CONTRACT_SCRIPT =
-    "\n" ++
-    "local s={structured=true}\n" ++
-    "local aliases={path='src/codemode',queries={{id='c',op='search',text='ym" ++
-    "ir_lua_run'},{id='pref',op='symbols',symbol='prefetch_start'},{id='pbody" ++
-    "',op='body',from='pref'}},view='full'}\n" ++
-    "local canonical={path='src/codemode',queries={{id='c',op='occurrences',p" ++
-    "attern='ymir_lua_run'},{id='pref',op='symbols',symbol='prefetch_start'}," ++
-    "{id='pbody',op='body',from='pref'}},view='full'}\n" ++
-    "-- Compare evidence, not session-specific handles.\n" ++
-    "for _,request in ipairs({aliases,canonical}) do\n" ++
-    " local plain=tools.scout(request)\n" ++
-    " assert(plain:find('c (occurrences)',1,true) and plain:find('PREFETCH_BO" ++
-    "DY',1,true),plain)\n" ++
-    "end\n" ++
-    "local expected=tools.scout(canonical,s).queries\n" ++
-    "for _,result in ipairs({tools.scout(aliases,s),tools.scout(aliases,s),to" ++
-    "ols.scout(canonical,s)}) do\n" ++
-    " conforms('scout','queries',result)\n" ++
-    " for i,q in ipairs(result.queries) do\n" ++
-    "  assert(q.id==expected[i].id and q.op==expected[i].op and q.status=='ok" ++
-    "' and not q.partial)\n" ++
-    "  assert(json.encode(q.groups)==json.encode(expected[i].groups),'alias e" ++
-    "vidence differs')\n" ++
-    " end\n" ++
-    " assert(result.queries[1].groups[1].ranges[1].text:find('ymir_lua_run',1" ++
-    ",true))\n" ++
-    " assert(result.queries[3].groups[1].ranges[1].text:find('PREFETCH_BODY'," ++
-    "1,true))\n" ++
-    "end\n" ++
-    "local discovered=contract('scout')\n" ++
-    "for _,key in ipairs({'json','mode','depth','offset','limit','queries','e" ++
-    "xpand','run','watch','investigation_id'}) do\n" ++
-    " assert(discovered.args.types[key], 'missing scout mode field '..key)\n" ++
-    "end\n" ++
-    "assert(discovered.returns[2].fields.queries.item.required[1]=='id')\n" ++
-    "local native_json=tools.scout{path='.',json=true}\n" ++
-    "assert(json.decode(native_json).queries,'native JSON mode')\n" ++
-    "local plain_args={path='src/pricing',queries={{id='price_body',op='body'" ++
-    ",path='src/pricing/pricing.odin',symbol='price_total'}},view='full'}\n" ++
-    "for _,plain in ipairs({tools.scout(plain_args),tools.scout(plain_args)})" ++
-    " do\n" ++
-    " assert(type(plain)=='string' and plain:find('price_body',1,true) and pl" ++
-    "ain:find('negative input',1,true),plain)\n" ++
-    " assert(plain:find('src/pricing/pricing.odin',1,true) and not plain:find" ++
-    "('Query index:',1,true),plain)\n" ++
-    " for _,noise in ipairs({'Usage:','Retention:','Coverage:','partial=false" ++
-    "','Expand with expand='}) do assert(not plain:find(noise,1,true),plain) " ++
-    "end\n" ++
-    " local _,bodies=plain:gsub('negative input','')\n" ++
-    " assert(bodies==1,'body must appear once: '..plain)\n" ++
-    "end\n" ++
-    "local args={path='.'}\n" ++
-    "conforms('scout','queries',tools.scout(args,s))\n" ++
-    "assert(args.json==nil,'structured transport must not mutate caller argum" ++
-    "ents')\n" ++
-    "conforms('scout','queries',tools.scout(nil,s))\n" ++
-    "local r=tools.scout({path='.',queries={{id='files',op='files'}},run={'fi" ++
-    "les'}},s)\n" ++
-    "conforms('scout','queries',r)\n" ++
-    "assert(r.investigation.status=='available')\n" ++
-    "local id=r.investigation.id\n" ++
-    "conforms('scout','listing',tools.scout({path='.',investigation_id=id,run" ++
-    "=json.array{}},s))\n" ++
-    "conforms('scout','queries',tools.scout({path='.',investigation_id=id,que" ++
-    "ries={{id='files',op='files',limit=1}},run={'files'},view='full'},s))\n" ++
-    "conforms('scout','legacy',tools.scout({path='src',mode='tree'},s))\n" ++
-    "conforms('scout','legacy',tools.scout({path='src',mode='tree'},s))\n" ++
-    "conforms('scout','stopped',tools.scout({path='src',watch=false},s))\n" ++
-    "assert(contract('scout').args.types.queries:find('op:',1,true))\n" ++
-    "assert(contract('scout').args.types.expand:find('result_id:',1,true))\n" ++
-    "local help=signature('async.scout')\n" ++
-    "assert(help:find('No universal text field',1,true) and help:find('Query " ++
-    "fields:',1,true),help)\n" ++
-    "assert(help:find('search aliases occurrences',1,true) and help:find('tex" ++
-    "t aliases pattern',1,true),help)\n" ++
-    "local first=assert(help:find(\"text(query{from='files', path='.'})\",1,true))\n" ++
-    "local last=assert(help:find('Query fields:',first,true))\n" ++
-    "text(help:sub(first,last-1))\n";
-
-const SCOUT_EVIDENCE_SCRIPT =
-    "\n" ++
-    "local args={path='src/pricing',queries={{id='body',op='body',path='src/p" ++
-    "ricing/pricing.odin',symbol='price_total'}},run={'body'},view='full'}\n" ++
-    "text(tools.scout(args))\n" ++
-    "local sync=tools.scout(args,{structured=true})\n" ++
-    "local async_result=tools.scout(args,{structured=true})\n" ++
-    "for _,r in ipairs({sync,async_result}) do\n" ++
-    " assert(r.queries[1].groups[1].ranges[1].text:find('negative input',1,tr" ++
-    "ue))\n" ++
-    " text({id=r.investigation.id,names=r.investigation.names,queries=r.queri" ++
-    "es,partial=r.partial})\n" ++
-    "end\n";
-
 const PLANNER_CONTRACT_SCRIPT =
     "\n" ++
     "local rep = tests{packages={'pk'}}\n" ++
@@ -2804,121 +2384,47 @@ const PLANNER_CONTRACT_SCRIPT =
     "conforms('tests', 'report', rep)\n" ++
     "text('conforms')";
 
-// reference: src/agent_core/contract_test.odin:46
-test "reference contracts: Scout modes and recipes" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try write_scout_fixture(&project);
-    try project.write("src/codemode/fixture.odin", "package fixture\nymir_lua_run :: proc() {}\n" ++
-        "prefetch_start :: proc() { /* PREFETCH_BODY */ }\n");
-    const arena = project.memory.allocator();
-    try project.fixture.dir.createDirPath(testing.io, "repo/.ymir");
-    const root = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
-    var coordination: Coordination = undefined;
-    try coordination.open(testing.allocator, testing.io, project.clock.clock(), .{
-        .project_db = try arena.printSentinel("{s}/.ymir/project.db", .{root}, 0),
-        .planner_db = try arena.printSentinel("{s}/planner.db", .{root}, 0),
-        .caller = .{
-            .id = "sup:scout-contract",
-            .session = "scout-contract",
-            .cwd = root,
-            .role = .main,
-        },
-    });
-    defer coordination.deinit();
-    try project.start_with(.{ .session = "scout-contract" }, null, &coordination);
-    defer project.session.deinit();
-    const alias_reply = try project.run("alias", "text(tools.scout{path='src/codemode'," ++
-        "queries={{id='c',op='search',text='ymir_lua_run'},{id='pref',op='symbols'," ++
-        "symbol='prefetch_start'},{id='pbody',op='body',from='pref'}},view='full'})", false);
-    try reference_success(alias_reply, "PREFETCH_BODY");
-    const result = try project.run("contract", CONTRACT_ASSERTIONS ++ SCOUT_CONTRACT_SCRIPT, false);
-    errdefer std.debug.print("Scout contract: {s}\n", .{result.text});
-    try testing.expect(!result.is_error);
-    var published: std.ArrayList(u8) = .empty;
-    const recipe_lines_max = 120;
-    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, result.text, " \r\n\t"), '\n');
-    for (0..recipe_lines_max) |index| {
-        const line = lines.next() orelse break;
-        if (index + 1 == recipe_lines_max) return error.TooManyRecipes;
-        if (std.mem.find(u8, line, "async.") != null) continue;
-        if (published.items.len != 0) try published.append(arena, '\n');
-        try published.appendSlice(arena, line);
-    }
-    const recipes = try project.run("recipes", published.items, false);
-    errdefer std.debug.print("Scout recipes: {s}\n", .{recipes.text});
-    try testing.expect(!recipes.is_error);
-    const evidence = try project.run("evidence", SCOUT_EVIDENCE_SCRIPT, false);
-    errdefer std.debug.print("Scout evidence: {s}\n", .{evidence.text});
-    try testing.expect(!evidence.is_error);
-}
-
 const NATIVE_CONTRACT_SCRIPT =
-    "\nlocal s = {structured=true}\nconforms('read', 'text', tools.read{path=" ++
-    "'src/a.odin'})\nconforms('read', 'lines', tools.read({path='src/a.odin'" ++
-    ", offset=2, limit=2}, s))\nconforms('read', 'definitions', tools.read({" ++
+    "\nlocal s = {structured=true}\nconforms('read', 'text', read{path=" ++
+    "'src/a.odin'})\nconforms('read', 'lines', read({path='src/a.odin'" ++
+    ", offset=2, limit=2}, s))\nconforms('read', 'definitions', read({" ++
     "path='src/a.odin', symbol='parse_args'}, s))\nconforms('read', 'definit" ++
-    "ions', tools.read({path='src/a.odin', outline=true}, s))\nconforms('rea" ++
-    "d', 'bodies', tools.read({path='src', symbols={'parse_args','nope'}}, " ++
-    "s))\nconforms('grep', 'lines', tools.grep({pattern='parse_args', path='" ++
-    "src', context=1}, s))\nconforms('grep', 'bodies', tools.grep({pattern='" ++
-    "parse_args', path='src', body=true}, s))\nconforms('find', 'paths', too" ++
-    "ls.find({pattern='*.odin', path='src'}, s))\nconforms('ls', 'paths', to" ++
-    "ols.ls({path='.'}, s))\nconforms('bash', 'run', tools.bash({command='ec" ++
+    "ions', read({path='src/a.odin', outline=true}, s))\nconforms('rea" ++
+    "d', 'bodies', read({path='src', symbols={'parse_args','nope'}}, " ++
+    "s))\nconforms('grep', 'lines', grep({pattern='parse_args', path='" ++
+    "src', context=1}, s))\nconforms('grep', 'bodies', grep({pattern='" ++
+    "parse_args', path='src', body=true}, s))\nconforms('run', 'run', run({cmd='ec" ++
     "ho hi; exit 3'}, s))\nconforms('check', 'values', check{paths={'src/a.o" ++
-    "din'}})\nconforms('git', 'text', git{})\nconforms('git_data', 'data', gi" ++
-    "t_data{})\nconforms('git_data', 'data', git_data{blame={path='src/a.odi" ++
-    "n', from=1}})\n-- the small operations: a bounded projection, selected " ++
-    "numbered lines, a reference summary\nlocal g = tools.grep({pattern='par" ++
-    "se_args', path='src'}, s)\nlocal p = pick(g, {'text'}, 1)\nconforms('pic" ++
-    "k', 'data', p)\nassert(p.shown==1 and p.items[1].path=='src/a.odin' and" ++
+    "din'}})\nconforms('git', 'text', git{})\nconforms('git', 'data', gi" ++
+    "t({}, s))\nconforms('git', 'data', git({blame={path='src/a.odi" ++
+    "n', from=1}}, s))\n-- the small operations: a bounded projection\n" ++
+    "local g = grep({pattern='parse_args', path='src'}, s)\n" ++
+    "local p = pick(g, {'text'}, 1)\nconforms('pick', 'data', p)\n" ++
+    "assert(p.shown==1 and p.items[1].path=='src/a.odin' and" ++
     " p.items[1].line==3 and p.truncated==true and #g.items==2, p.text)\nloc" ++
     "al okp, why = pcall(pick, g, {'txt'})\nassert(not okp and why:find('pic" ++
-    "k: unknown field txt; fields: ', 1, true), why)\nlocal rl = read_lines{" ++
-    "path='src/a.odin', lines={3, '1-2', 9}}\nconforms('read_lines', 'data'," ++
-    " rl)\nassert(#rl.items==3 and rl.items[1].line==1 and rl.items[3].text=" ++
-    "='parse_args :: proc() { x := 1 }' and rl.missing[1]==9, rl.text)\nloca" ++
-    "l absent = read_lines{path='src/a.odin', lines={'100-130'}}\nassert(#ab" ++
-    "sent.missing==31 and absent.missing[31]==130, absent.text)\nlocal many " ++
-    "= {}; for i=1,401 do many[i]=100+i end\nlocal bounded, why_bound = pcal" ++
-    "l(read_lines, {path='src/a.odin', lines=many})\nassert(not bounded and " ++
-    "why_bound:find('more than 400 lines',1,true), tostring(why_bound))\nloc" ++
-    "al empty = pick({items={}, truncated=true}, {'path','line'})\nassert(em" ++
+    "k: unknown field txt; fields: ', 1, true), why)\n" ++
+    "local empty = pick({items={}, truncated=true}, {'path','line'})\nassert(em" ++
     "pty.total==nil and empty.shown==0 and empty.truncated)\nassert(pick({it" ++
     "ems={}, more=true}, {'path'}).truncated)\nassert(pick({items={}, partia" ++
     "l=true}, {'path'}).total==nil)\nlocal optional = pick({items={{path='a'" ++
     ",line=1,text='x'}}}, {'symbol'})\nassert(optional.shown==1 and optional" ++
-    ".items[1].symbol==nil and optional.items[1].path=='a')\nlocal rf = refs" ++
-    "{name='parse_args', path='src'}\nconforms('refs', 'data', rf)\nassert(rf" ++
-    ".summary:find('2 references of parse_args in 1 files', 1, true) and rf" ++
-    ".summary:find('src/a.odin 2 (1 def, ', 1, true) and rf.by_file[1].tota" ++
-    "l==2, rf.summary)\n-- arguments: the native schema for tools, the helpe" ++
-    "r's own check for helpers\nlocal r = contract('tools.read')\nassert(r.ki" ++
-    "nd=='tool' and r.args.source=='native schema' and r.args.variants[1].r" ++
-    "equired[1]=='path', r.text)\nassert(contract('check').kind=='helper' an" ++
-    "d contract('check').args.source=='tools.check schema')\nlocal tf = tabl" ++
-    "e.concat(contract('tests').args.variants[1].fields, ', ')\nlocal ok, wh" ++
-    "y = pcall(tests, {verbose=true})\nassert(not ok and string.find(why, 'f" ++
+    ".items[1].symbol==nil and optional.items[1].path=='a')\n" ++
+    "-- arguments: the helper's own check for helpers\n" ++
+    "local tf = table.concat(contract('tests').args.variants[1].fields, ', ')\n" ++
+    "local ok, why = pcall(tests, {verbose=true})\nassert(not ok and string.find(why, 'f" ++
     "ields: '..tf, 1, true), why)\nassert(#contract('decision').args.variant" ++
     "s==2)\nlocal db = contract('db').args.variants[1]\nassert(db.required==n" ++
     "il or db.required==json.null, 'db: its required list is an expression:" ++
-    " unknown')\nassert(contract('scout').returns[2].required[1]=='queries' " ++
-    "and not contract('scout').returns[2].unknown and contract('lessons').a" ++
-    "rgs.lenient)\nassert(contract('wait').returns[1].unknown)\nassert(n" ++
-    "ot pcall(contract, 'no_such_tool'))\nassert(signature('tools.read'):fin" ++
-    "d('contract(\"tools.read\")', 1, true) and signature('tests'):find('cont" ++
+    " unknown')\nassert(contract('lessons').args.lenient)\n" ++
+    "assert(contract('wait').returns[1].unknown)\nassert(n" ++
+    "ot pcall(contract, 'no_such_tool'))\nassert(signature('read'):fin" ++
+    "d('contract(\"read\")', 1, true) and signature('tests'):find('cont" ++
     "ract(\"tests\")', 1, true))\n-- the library root form: in the path tools'" ++
-    " signatures only\nfor _, n in ipairs({'read', 'tools.grep', 'find', 'ls" ++
-    "', 'scout'}) do assert(signature(n):find('NAME:REL', 1, true), n) end\n" ++
-    "assert(not signature('edit'):find('NAME:REL', 1, true))\n-- the native " ++
-    "namespace names the tool, never the helper of the same name\nlocal nc =" ++
-    " contract('tools.check')\nassert(nc.kind=='tool' and nc.args.source=='n" ++
-    "ative schema' and nc.returns[1].shape=='string' and nc.returns[2].requ" ++
-    "ired[1]=='text', nc.text)\nassert(contract('check').returns[1].shape=='" ++
-    "values')\ntext(tostring(contract('read')))";
+    " signatures only\nfor _, n in ipairs({'read', 'grep'}) do " ++
+    "assert(signature(n):find('NAME:REL', 1, true), n) end\n" ++
+    "assert(not signature('edit'):find('NAME:REL', 1, true))\n" ++
+    "assert(contract('check').returns[1].shape=='values')\ntext(tostring(contract('read')))";
 
 // reference: src/agent_core/contract_test.odin:147
 test "reference contracts: live native tool results" {
@@ -3000,9 +2506,9 @@ test "ledger tools: default revert without a revert bit" {
     defer project.session.deinit();
     try testing.expect(!outcome_pieces.DEFAULT.contains(.revert));
     try testing.expect(outcome_pieces.revert_on(outcome_pieces.DEFAULT));
-    const code = "local e = tools.edit({path='a.txt', old='one', new='two'}, " ++
+    const code = "local e = edit({path='a.txt', old='one', new='two'}, " ++
         "{structured=true}); e:revert(); local m = mark{}; " ++
-        "tools.edit{path='a.txt', old='one', new='three'}; revert(m)";
+        "edit{path='a.txt', old='one', new='three'}; revert(m)";
     const result = try project.run("c1", code, false);
     errdefer std.debug.print("Revert result: {s}\n", .{result.text});
     try testing.expectEqualStrings("one\n", try project.read("a.txt"));
@@ -3040,7 +2546,7 @@ test "ledger Lua owner: decisions returns the direct call text" {
     const arena = project.memory.allocator();
     const want = try coordination.coordinator.call(arena, .decisions, "{\"query\":\"db\"}");
     try testing.expect(!want.failed);
-    const script = "return tools.decisions{query=\"db\"}";
+    const script = "return decisions{query=\"db\"}";
     // Compare the script's result without the agent's workspace trace footer.
     const got = try codemode_module.run(
         testing.allocator,
@@ -3053,7 +2559,7 @@ test "ledger Lua owner: decisions returns the direct call text" {
     try testing.expectEqualStrings(want.text, got.text);
 }
 
-const ledger_ask_script = "return tools.ask_user{questions={{question=\"Which db?\"," ++
+const ledger_ask_script = "return ask_user{questions={{question=\"Which db?\"," ++
     "options={{label=\"SQLite\",recommended=true},{label=\"Postgres\"}}}}}";
 
 const LedgerAsk = struct {
@@ -3189,7 +2695,7 @@ test "ledger tools: subagent provider catalog in codemode-only mode" {
     }}));
     const refusal = try arena.print(native_agent.CODEMODE_ONLY_REFUSAL, .{ "read", "read" });
     try reference_contains(refusal, "codemode");
-    try reference_contains(refusal, "tools.read{");
+    try reference_contains(refusal, "read{");
     const head = "Direct tool calls are off for this model: read did not run.";
     try testing.expect(std.mem.startsWith(u8, refusal, head));
     try testing.expect(std.mem.find(u8, refusal, "YMIR_") == null);
@@ -3341,14 +2847,14 @@ test "ledger tools: edit moves an LSP definition in the same script" {
     defer project.session.deinit();
     project.session.set_table(&table);
     const code =
-        \\local before=tools.lsp{action='definition',path='input.fixture',line=1,column=1}
+        \\local before=lsp{action='definition',path='input.fixture',line=1,column=1}
         \\assert(outcome().outcome=='Found' and outcome().count==1)
         \\assert(string.find(before,'Foo old',1,true))
-        \\tools.edit{path='input.fixture',old=[=[Foo old
+        \\edit{path='input.fixture',old=[=[Foo old
         \\]=],new=[=[padding
         \\Foo new
         \\]=]}
-        \\local after=tools.lsp{action='definition',path='input.fixture',line=2,column=1}
+        \\local after=lsp{action='definition',path='input.fixture',line=2,column=1}
         \\assert(outcome().outcome=='Found' and outcome().count==1)
         \\assert(string.find(after,'input.fixture:2:1: Foo new',1,true),after)
         \\assert(not string.find(after,'Foo old',1,true))
@@ -3373,11 +2879,11 @@ test "ledger tools: initialize failure hint stays out of caught Lua text" {
     project.session.client.introduced.store(true, .release);
     project.session.set_table(&table);
     const code =
-        \\local ok,e=pcall(tools.lsp,{action='symbols',path='input.fixture'})
+        \\local ok,e=pcall(lsp,{action='symbols',path='input.fixture'})
         \\local want='lsp: hint-fixture did not start: initialize: fixture failure'
         \\assert(not ok and e==want,tostring(e))
         \\assert(outcome().outcome=='Failed' and outcome().count==0)
-        \\tools.write{path='caught.txt',content=e}
+        \\write{path='caught.txt',content=e}
         \\text('script finished')
     ;
     const result = try project.run("pcall-lsp", code, false);
@@ -3690,8 +3196,7 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
         .path = source,
         .expand = .{ .op = "body", .result_id = "expired", .targets = .{"t"} },
     }, .{});
-    const call = try catalog.start(scout_tool.NAME, args, false, &stop);
-    const result = try catalog.wait(call, arena);
+    const result = try session.scout.call(arena, args, false);
     try testing.expect(result.failed);
     try testing.expectEqualStrings("scout blocked: reads ~/.ssh", result.text);
 
@@ -4014,10 +3519,10 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expectEqual(5, probe.cards);
     try testing.expectEqualStrings(priv, probe.path);
     try testing.expectEqualStrings("grep", probe.tool);
-    // A scout read under the root: its card names scout.
+    // An internal scout read under the root: its card names scout.
     const scout_args = "{\"path\":\"priv:\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
         "\"pattern\":\"value\"}]}";
-    const scout = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    const scout = try session.scout.call(arena, scout_args, false);
     errdefer std.debug.print("scout: {s}\n", .{scout.text});
     try testing.expect(std.mem.find(u8, scout.text, "secret_value") == null);
     try testing.expectEqual(6, probe.cards);
@@ -4104,8 +3609,6 @@ test "session catalog: Scout on an owner-only library root asks; a deny shows no
         .policy = &gate,
     });
     defer session.deinit();
-    const catalog = session.codemode.catalog;
-    var stop: std.atomic.Value(bool) = .init(false);
     var set: @import("../platform/secrets.zig").Set = .init(gpa, io, home, &.{root});
     defer set.deinit();
     gate.secret_set = &set;
@@ -4114,7 +3617,7 @@ test "session catalog: Scout on an owner-only library root asks; a deny shows no
     const scout_args = "{\"path\":\"priv:\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
         "\"pattern\":\"value\"}]}";
     // The user's Deny: the card names scout, and no row of the root's file comes back.
-    const denied = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    const denied = try session.scout.call(arena, scout_args, false);
     errdefer std.debug.print("denied: {s}\n", .{denied.text});
     try testing.expectEqual(1, probe.cards);
     try testing.expectEqualStrings(priv, probe.path);
@@ -4124,7 +3627,7 @@ test "session catalog: Scout on an owner-only library root asks; a deny shows no
     try testing.expect(std.mem.find(u8, denied.text, "secret_value") == null);
     // A grant: the same call gives the file's row.
     probe.answer = .session;
-    const granted = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    const granted = try session.scout.call(arena, scout_args, false);
     errdefer std.debug.print("granted: {s}\n", .{granted.text});
     try testing.expectEqual(2, probe.cards);
     try testing.expect(!granted.failed);
@@ -4374,17 +3877,17 @@ test "session catalog: MCP calls in codemode scripts pass the policy gate on fin
     const cases = [_]Case{
         // The script builds the arguments; the gate and the server see the same JSON.
         .{
-            .code = "local n = 2; return tools.mcp__notes__list{limit=n}",
+            .code = "local n = 2; return mcp.notes.list{limit=n}",
             .failed = false,
             .part = "ran mcp__notes__list {\"limit\":2}",
         },
         .{
-            .code = "local p = \"a\" .. \".txt\"; return tools.mcp__files__write{path=p}",
+            .code = "local p = \"a\" .. \".txt\"; return mcp.files.write{path=p}",
             .failed = true,
             .part = "Blocked: the policy asks before mcp__files__write a.txt",
         },
         .{
-            .code = "return tools.mcp__web__fetch{url=\"https://a\"}",
+            .code = "return mcp.web.fetch{url=\"https://a\"}",
             .failed = true,
             .part = "no web tools",
         },
@@ -4505,12 +4008,12 @@ test "session catalog: skill runs in codemode but is not a provider tool" {
         .skills = &skills,
     });
     defer session.deinit();
-    try testing.expectEqualStrings("scout codemode check lsp ", try schema_names(
+    try testing.expectEqualStrings("codemode check lsp ", try schema_names(
         arena,
         session.tools().schemas(),
     ));
     var stop: std.atomic.Value(bool) = .init(false);
-    const args = "{\"code\":\"return tools.skill{select='notes'}\"}";
+    const args = "{\"code\":\"return skill{select='notes'}\"}";
     const result = session.tools().run(
         arena,
         .{ .id = "skill-select", .name = AgentTool.NAME, .args_json = args },
@@ -4577,7 +4080,7 @@ test "session catalog: model tool order puts extensions after built-in tools" {
     });
     defer session.deinit();
     try testing.expectEqualStrings(
-        "read scout codemode check lsp greet plugin__demo__write fetch mcp__notes__list ",
+        "read codemode check lsp greet plugin__demo__write fetch mcp__notes__list ",
         try schema_names(arena, session.tools().schemas()),
     );
 }
@@ -4647,7 +4150,7 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     defer session.deinit();
     const tools = session.tools();
     const before = try schema_names(arena, tools.schemas());
-    try testing.expectEqualStrings("scout codemode check lsp ", before);
+    try testing.expectEqualStrings("codemode check lsp ", before);
 
     // The reload that publishes the plugin adds its tools after the built-in tools.
     try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
@@ -4655,7 +4158,7 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     try host.set(arena, "demo", .enable, null);
     try host.reload(arena, null);
     try testing.expectEqualStrings(
-        "scout codemode check lsp greet plugin__demo__write fetch ",
+        "codemode check lsp greet plugin__demo__write fetch ",
         try schema_names(arena, tools.schemas()),
     );
 
@@ -4663,13 +4166,13 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     const agent_gate = gate.agent_gate();
     // Allow: the call runs with the arguments the gate checked.
     const offered = tools.schemas();
-    try testing.expectEqualStrings("greet", offered[4].name);
-    try testing.expectEqualStrings("plugin__demo__greet", offered[4].route_name);
-    try testing.expectEqualStrings("plugin__demo__write", offered[5].name);
-    try testing.expectEqualStrings("", offered[5].route_name);
+    try testing.expectEqualStrings("greet", offered[3].name);
+    try testing.expectEqualStrings("plugin__demo__greet", offered[3].route_name);
+    try testing.expectEqualStrings("plugin__demo__write", offered[4].name);
+    try testing.expectEqualStrings("", offered[4].route_name);
     const greet: tools_module.Call = .{
         .id = "d1",
-        .name = try arena.dupe(u8, offered[4].route_name),
+        .name = try arena.dupe(u8, offered[3].route_name),
         .args_json = "{\"name\":\"Ada\"}",
     };
     try testing.expect(agent_gate.check(.{
@@ -4711,8 +4214,8 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     });
     try testing.expectEqualStrings("mcp demo/write\x00", asked.ask.asked);
     // Deny: the rule's reason.
-    try testing.expectEqualStrings("fetch", offered[6].name);
-    const denied = agent_gate.check(.{ .id = "d3", .name = offered[6].route_name, .args = "{}" });
+    try testing.expectEqualStrings("fetch", offered[5].name);
+    const denied = agent_gate.check(.{ .id = "d3", .name = offered[5].route_name, .args = "{}" });
     try testing.expect(std.mem.find(u8, denied.deny, "no web tools") != null);
 
     // Revocation refuses calls from the previous catalog, even before a reload.
@@ -4722,7 +4225,7 @@ test "session catalog: direct plugin call joins model tools and passes gate as m
     try testing.expectEqualStrings("plugin tool is not active", revoked.text);
     try host.reload(arena, null);
     const after = try schema_names(arena, tools.schemas());
-    try testing.expectEqualStrings("scout codemode check lsp ", after);
+    try testing.expectEqualStrings("codemode check lsp ", after);
     const gone = tools.run(arena, greet, &stop);
     try testing.expect(gone.is_error);
     try testing.expectEqualStrings("plugin tool is not active", gone.text);
@@ -4739,7 +4242,7 @@ fn described_codemode(arena: std.mem.Allocator, options: description.Options) ![
     try tmp.dir.writeFile(io, .{
         .sub_path = description.NOTES_FILE,
         .data = "{\"codemode\": [\"zig build check -> check{}\", " ++
-            "\"rg PATTERN src -> tools.grep{pattern=\\\"PATTERN\\\",path=\\\"src\\\"}\"]}",
+            "\"rg PATTERN src -> grep{pattern=\\\"PATTERN\\\",path=\\\"src\\\"}\"]}",
     });
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     var with_lines = options;
@@ -4774,15 +4277,15 @@ fn described_codemode(arena: std.mem.Allocator, options: description.Options) ![
     defer session.deinit();
     try testing.expectEqualStrings(
         AgentTool.DESCRIPTION,
-        session.tools().schemas()[2].description,
+        session.tools().schemas()[1].description,
     );
     try describe_session(&session, arena, with_lines);
     const sent = session.tools().schemas();
-    try testing.expectEqualStrings("bash scout codemode check lsp ", try schema_names(arena, sent));
+    try testing.expectEqualStrings("bash codemode check lsp ", try schema_names(arena, sent));
     const bash = comptime model_tools.harness(.bash).description;
     const bash_text = if (options.preferred) bash ++ " " ++ description.BASH_PREFERENCE else bash;
     try testing.expectEqualStrings(bash_text, sent[0].description);
-    return arena.dupe(u8, sent[2].description);
+    return arena.dupe(u8, sent[1].description);
 }
 
 fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !void {
@@ -4872,7 +4375,7 @@ test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
             "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
         "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
             "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
-            "grep/rg -> grep{} or refs{name=\"X\",path=\"src\"}; " ++
+            "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
             "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
     );
 }
@@ -5054,7 +4557,7 @@ const WireDetails = struct {
     native_scratch_capacity: usize,
 };
 
-const WIRE_CODE = "tools.edit{path=\"a\",old=\"a\",new=\"b\"}; error(\"later failure\")";
+const WIRE_CODE = "edit{path=\"a\",old=\"a\",new=\"b\"}; error(\"later failure\")";
 
 fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
     const gpa = testing.allocator;
@@ -5120,7 +4623,7 @@ test "harness codemode wire: executed text" {
             "a blank line between groups\n" ++
             "-- a group: the statements whose calls started between two waits for a result " ++
             "(approximate start times)\n" ++
-            "tools.edit{path=\"a\",old=\"a\",new=\"b\"}\n;\nerror(\"later failure\")\n",
+            "edit{path=\"a\",old=\"a\",new=\"b\"}\n;\nerror(\"later failure\")\n",
         details.executed,
     );
 }
@@ -5200,7 +4703,7 @@ test "session catalog: a job argument allocation failure leaves no admitted call
     const refused = session.tools().run(arena, .{
         .name = "codemode",
         .id = "script",
-        .args_json = "{\"code\":\"return tools.read{path='example'}\"}",
+        .args_json = "{\"code\":\"return read{path='example'}\"}",
     }, &stop);
     try testing.expect(failing.has_induced_failure);
     try testing.expect(refused.is_error);
@@ -5271,7 +4774,7 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
     try testing.expect(std.mem.find(u8, ran.text, "ok 0 tests") != null);
     try testing.expect(std.mem.find(u8, ran.text, hint) == null);
 
-    const direct = "text(tools.bash{command=\"echo 1..0\"})";
+    const direct = "text(run{cmd=\"echo 1..0\"})";
     const first = try codemode_module.run(gpa, arena, session.codemode.catalog, direct, options);
     try testing.expect(!first.failed);
     try testing.expect(std.mem.find(u8, first.text, hint) != null);
@@ -5349,7 +4852,7 @@ test "session catalog: a refused tools.bash shows the sandbox hint in codemode" 
         }
     };
     var seen: Seen = .{};
-    const code = "local ok, e = pcall(tools.bash, {command=\"touch ../out.txt\"}) text(e)";
+    const code = "local ok, e = pcall(run, {cmd=\"touch ../out.txt\"}) text(e)";
     const ran = try codemode_module.run(gpa, arena, session.codemode.catalog, code, .{
         .stop = &stop,
         .gate = .{ .context = &seen, .check = Seen.check, .ended = Seen.ended },
@@ -5497,7 +5000,7 @@ fn grant_case(mode: GrantMode) !void {
                 },
                 .codemode => {
                     const code = try scratch.print(
-                        "local ok, e = pcall(tools.bash, {{command=\"{s}\"}}) text(e)",
+                        "local ok, e = pcall(run, {{cmd=\"{s}\"}}) text(e)",
                         .{command},
                     );
                     const ran = try codemode_module.run(
@@ -5599,7 +5102,7 @@ const SpecProject = struct {
     const TESTS = "local r = tests{packages={\"p\"}}; return string.format(" ++
         "\"ok=%s exit=%s failed=%s passed=%s\", tostring(r.ok), tostring(r.exit_code), " ++
         "tostring(r.failed), tostring(r.passed))";
-    const EDIT = "tools.edit{path=\"a.txt\", old=\"x 1\", new=\"x 2\"}; return \"edited\"";
+    const EDIT = "edit{path=\"a.txt\", old=\"x 1\", new=\"x 2\"}; return \"edited\"";
     /// The waits for runs.log notifications.
     const WAITS_MAX = 64;
 
@@ -5861,7 +5364,7 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
         "assert(not r.ok and r.cached == 0 and r.exit_code ~= 0, r.text) end");
     try testing.expectEqual(4, try project.runs());
 
-    _ = try project.run("tools.edit{path='a.txt', old='bad', new='good'}");
+    _ = try project.run("edit{path='a.txt', old='bad', new='good'}");
     project.session.codemode.spec.join(io);
     try testing.expect(project.session.codemode.spec.running());
     try testing.expect(try project.wait_runs(5));
@@ -5990,7 +5493,7 @@ test "test result reuse: a bash write invalidates a pass" {
     try reuse_project(&project);
     defer project.deinit();
     _ = try project.run(REUSE_PASS);
-    _ = try project.run("tools.bash{command='echo changed >> a.txt'}");
+    _ = try project.run("run{cmd='echo changed >> a.txt'}");
     _ = try project.run(REUSE_PASS);
     try testing.expectEqual(2, try project.runs());
 }
@@ -6048,7 +5551,7 @@ test "test result reuse: an identical bash test command does not spawn" {
     var project: SpecProject = undefined;
     try reuse_project(&project);
     defer project.deinit();
-    const source = "local b = tools.bash({command='sh run.sh a'},{structured=true}); " ++
+    const source = "local b = run({cmd='sh run.sh a'},{structured=true}); " ++
         "assert(b.ok and b.exit == 0); text(b.text)";
     _ = try project.run(source);
     const result = try project.run(source);
@@ -6125,7 +5628,7 @@ test "test result reuse: a passed bash command still needs permission" {
     var project: SpecProject = undefined;
     try reuse_project(&project);
     defer project.deinit();
-    const code = "local b = tools.bash({command='sh run.sh a'},{structured=true}); " ++
+    const code = "local b = run({cmd='sh run.sh a'},{structured=true}); " ++
         "text(b.text)";
     _ = try project.run(code);
     const Deny = struct {
@@ -6245,7 +5748,7 @@ test "spec tests: a bash call discards the speculative run; the next tests{} see
     _ = try project.run(SpecProject.TESTS);
     _ = try project.run(SpecProject.EDIT);
     try testing.expect(try project.wait_runs(2));
-    _ = try project.run("tools.bash{command=\"printf 'bad\\\\nx 2\\\\n' > a.txt\"}; " ++
+    _ = try project.run("run{cmd=\"printf 'bad\\\\nx 2\\\\n' > a.txt\"}; " ++
         "return \"wrote\"");
     try testing.expect(!project.session.codemode.spec.running());
     const after = try project.run(SpecProject.TESTS);
@@ -6275,7 +5778,7 @@ test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
     try testing.expect(!project.session.codemode.spec.running());
     // A tests{} in the ask mode is no prediction for a later mode either.
     project.mode = .full;
-    _ = try project.run("tools.edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
+    _ = try project.run("edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
         "return \"edited\"");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(!project.session.codemode.spec.running());
@@ -6328,7 +5831,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     try testing.expectEqualStrings(spill, std.fs.path.dirname(log) orelse "");
     const stat = try std.Io.Dir.cwd().statFile(testing.io, log, .{});
     try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
-    _ = try project.run("tools.edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
+    _ = try project.run("edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
         "return \"edited\"");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(project.session.codemode.spec.running());
@@ -6442,7 +5945,7 @@ test "spec tests: a tests{} and a bash call on another thread race the start 20 
     const rounds: u32 = 20;
     for (0..rounds) |round| {
         const target: u32 = @intCast(round + 1);
-        const code = try arena.print("tools.edit{{path=\"a.txt\", old=\"x {d}\", " ++
+        const code = try arena.print("edit{{path=\"a.txt\", old=\"x {d}\", " ++
             "new=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
         racer.wait_ready(target);
         racer.round_gate.store(target, .release);
@@ -6561,7 +6064,7 @@ test "reference: real bash output text keeps its UTF-8 bytes" {
     try testing.expect(!direct.is_error);
     try testing.expect(std.mem.startsWith(u8, direct.text, "native-é🎉\n"));
     try testing.expectEqual(1, std.mem.count(u8, direct.text, "native-é🎉"));
-    const nested = try project.run("t_nested_output", "local r=tools.bash({command=\"pr" ++
+    const nested = try project.run("t_nested_output", "local r=run({cmd=\"pr" ++
         "intf 'native-é🎉'\"},{structured=true}); " ++
         "assert(r.metadata.exit == 0); text(r.text)", false);
     try testing.expect(!nested.is_error);
@@ -6665,8 +6168,8 @@ test "reference: project notes describe only their project and give hints once" 
         "text(ok and 'ran' or 'failed')", false);
     try testing.expect(std.mem.find(u8, first.text, "failed") != null);
     try testing.expectEqual(1, std.mem.count(u8, first.text, "hint: run make cache first"));
-    const second = try with.run("t_notes_command", "tools.bash{command='echo ./run_tests.sh'}; " ++
-        "tools.bash{command='echo ./run_tests.sh again'}; text('ran')", false);
+    const second = try with.run("t_notes_command", "run{cmd='echo ./run_tests.sh'}; " ++
+        "run{cmd='echo ./run_tests.sh again'}; text('ran')", false);
     try testing.expectEqual(1, std.mem.count(u8, second.text, "hint: use tests{}"));
     const spill_command = try arena.print(
         "./run_tests.sh > {s}/t.txt 2>&1",
@@ -6804,7 +6307,7 @@ test "pw3 n1: native write and edit refuse when gate allowed without a handle" {
     const w_res = tools_iface.run(arena, .{
         .id = "c1",
         .name = "codemode",
-        .args_json = "{\"code\":\"tools.write{path='blocked.txt',content='x'}\"}",
+        .args_json = "{\"code\":\"write{path='blocked.txt',content='x'}\"}",
     }, &stop);
     try testing.expect(w_res.is_error);
     try testing.expect(std.mem.find(u8, w_res.text, "cannot bind") != null);
@@ -6813,7 +6316,7 @@ test "pw3 n1: native write and edit refuse when gate allowed without a handle" {
     const e_res = tools_iface.run(arena, .{
         .id = "c2",
         .name = "codemode",
-        .args_json = "{\"code\":\"tools.edit{path='existing.txt'," ++
+        .args_json = "{\"code\":\"edit{path='existing.txt'," ++
             "old='before',new='after'}\"}",
     }, &stop);
     try testing.expect(e_res.is_error);

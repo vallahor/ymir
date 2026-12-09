@@ -632,7 +632,7 @@ fn retry(
         joined;
     if (std.mem.eql(u8, lines, old) or lines.len + new.len > RETRY_BYTES) return "";
     return arena.print("\nIf the file lines at {s}:{d} are the ones old meant: this edit " ++
-        "replaces them with your new; a failed edit writes nothing.\ntools.edit{{path={f}," ++
+        "replaces them with your new; a failed edit writes nothing.\nedit{{path={f}," ++
         " old={f}, new={f}, near={d}}}", .{
         path,
         from + 1,

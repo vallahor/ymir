@@ -17,12 +17,11 @@ const WALK_DEPTH_MAX = 64;
 const VALUE_DEPTH_MAX = 16;
 const SITES_MAX = 64;
 const LOCALS_MAX = 128;
-const AROUND_LIMIT = 20;
 const GREP_LIMIT = 5000;
 
-const Tool = enum { read, grep, find, ls, git_state, code_outline, search_index };
-const Helper = enum { read_all, read_json, outline, around, git, git_data };
-const Global = enum { tools, async, text, await, _ENV };
+const Tool = enum { read, grep, git_state, code_outline, search_index };
+const Helper = enum { git };
+const Global = enum { text, _ENV };
 const Target = union(enum) { native: Tool, helper: Helper, transparent, effectful, barrier };
 const Schema = union(enum) { unread, invalid, parsed: Object };
 
@@ -204,29 +203,17 @@ const Scan = struct {
     fn target(scan: *const Scan, ast: *const Ast, node: ast_module.Full) Target {
         if (node.kind == .global and node.a == 0) {
             const name = ast.name_text(node.name);
-            if (std.meta.stringToEnum(Helper, name)) |helper| return .{ .helper = helper };
+            if (std.meta.stringToEnum(Helper, name)) |helper| {
+                return if (scan.shadowed.contains(helper)) .barrier else .{ .helper = helper };
+            }
+            if (std.meta.stringToEnum(Tool, name)) |tool| return .{ .native = tool };
             const global = std.meta.stringToEnum(Global, name) orelse return .barrier;
             return switch (global) {
-                .text, .await => .transparent,
+                .text => .transparent,
                 else => .barrier,
             };
         }
-        if (node.kind != .index) return .barrier;
-        const base = unwrapped(ast, node.a);
-        if (base.kind != .global or base.a != 0) return .barrier;
-        const namespace = std.meta.stringToEnum(Global, ast.name_text(base.name)) orelse
-            return .barrier;
-        if (namespace != .tools and namespace != .async) return .barrier;
-        if (ast.get(node.b, .kind) != .string) return .barrier;
-        const key = ast.str_text(@intCast(ast.get(node.b, .v)));
-        const alias = @import("name_check.zig").unprefixed(key);
-        if (namespace == .tools and alias == null) {
-            if (std.meta.stringToEnum(Helper, key)) |helper| {
-                return if (scan.shadowed.contains(helper)) .barrier else .{ .helper = helper };
-            }
-        }
-        const tool = std.meta.stringToEnum(Tool, alias orelse key) orelse return .effectful;
-        return .{ .native = tool };
+        return .barrier;
     }
 
     fn call(
@@ -340,39 +327,7 @@ const GitField = enum {
 fn helper_args(arena: Allocator, helper: Helper, input: Value) Allocator.Error!?Projection {
     var out: Object = .empty;
     const tool: Tool = switch (helper) {
-        .read_all, .read_json => {
-            if (input != .string or input.string.len == 0 or
-                std.mem.startsWith(u8, input.string, "[exit ")) return null;
-            try out.put(arena, "path", input);
-            try out.put(arena, "whole", .{ .bool = true });
-            try out.put(arena, "byte", .{ .integer = 0 });
-            if (helper == .read_all) try out.put(arena, "bytes", .{ .bool = true });
-            return .{ .tool = .read, .value = .{ .object = out }, .whole = true };
-        },
-        .outline => blk: {
-            const path = if (input == .object) get(input.object, "path") else input;
-            if (path != .string) return null;
-            if (input == .object) {
-                if (input.object.get("kinds")) |kinds| try out.put(arena, "kinds", kinds);
-            }
-            try out.put(arena, "path", path);
-            try out.put(arena, "outline", .{ .bool = true });
-            break :blk .read;
-        },
-        .around => blk: {
-            if (input != .object) return null;
-            const path = get(input.object, "path");
-            const pattern = get(input.object, "pattern");
-            if (path != .string or pattern != .string) return null;
-            const limit = get(input.object, "max");
-            try out.put(arena, "path", path);
-            try out.put(arena, "pattern", pattern);
-            try out.put(arena, "limit", if (truth(limit)) limit else .{ .integer = AROUND_LIMIT });
-            try out.put(arena, "expand", .{ .string = "none" });
-            try out.put(arena, "list", .{ .bool = true });
-            break :blk .grep;
-        },
-        .git, .git_data => blk: {
+        .git => blk: {
             if (!truth(input)) break :blk .git_state;
             if (input != .object) return null;
             out = input.object;

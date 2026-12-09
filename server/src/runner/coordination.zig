@@ -289,9 +289,9 @@ fn wait_jobs_refusal(arena: Allocator, numbers: []const u32) Allocator.Error![]c
         jobs.writer.print("b{d}", .{number}) catch return error.OutOfMemory;
     }
     return arena.print("wait refused: your background job {s} still runs, and ending your " ++
-        "turn stops it. Wait for it inside your turn: tools.bash{{job=\"b{d}\", wait=120}} or " ++
+        "turn stops it. Wait for it inside your turn: run{{job=\"b{d}\", wait=120}} or " ++
         "wait_for{{path=..., match=..., seconds=...}} in a script, again until it ends; or kill " ++
-        "it (tools.bash{{job=\"b{d}\", kill=true}}) first.", .{
+        "it (run{{job=\"b{d}\", kill=true}}) first.", .{
         jobs.written(),
         numbers[0],
         numbers[0],
@@ -1427,7 +1427,7 @@ test "msg_send_each: in a script, msg send to an array sends once per id; a bad 
         gpa,
         arena,
         tools_catalog,
-        "text(tools.msg{action='send', text='go on', to={'yw_live'}}.text)",
+        "text(msg{action='send', text='go on', to={'yw_live'}}.text)",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.startsWith(u8, ran.text, "yw_live: Sent to yw_live:\n#"));
@@ -7860,16 +7860,16 @@ test "runner coordination: tools.ask_user takes the reference questions" {
         },
         // No options and no kind: the user's own text answers it. This run has no card.
         .{
-            .source = "return select(2, pcall(tools.ask_user, {questions={{question='Name?'}}}))",
+            .source = "return select(2, pcall(ask_user, {questions={{question='Name?'}}}))",
             .text = ask_card_module.NO_CARD,
         },
         .{
-            .source = "return select(2, pcall(tools.ask_user, {questions={}}))",
+            .source = "return select(2, pcall(ask_user, {questions={}}))",
             .text = "ask_user: no questions",
         },
         // A plain string is a question too.
         .{
-            .source = "return select(2, pcall(tools.ask_user, {questions={'Name?'}}))",
+            .source = "return select(2, pcall(ask_user, {questions={'Name?'}}))",
             .text = ask_card_module.NO_CARD,
         },
     };
@@ -7942,29 +7942,29 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
     const options: codemode.Options = .{ .stop = &stop };
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "return tools.db_query{name='project', sql='SELECT 1 AS n'}",
+            .source = "return db_query{name='project', sql='SELECT 1 AS n'}",
             .text = "{\"columns\":[\"n\"],\"rows\":[{\"n\":1}],\"count\":1,\"more\":false," ++
                 "\"text\":\"n\\n1\\n(1 row)\"}",
         },
         .{
-            .source = "return select(2, pcall(tools.db_query, {}))",
+            .source = "return select(2, pcall(db_query, {}))",
             .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
                 "LIMIT 5\"}, or schema=true",
         },
         .{
-            .source = "return tools.search_index{query='parse'}",
+            .source = "return search_index{query='parse'}",
             .text = "{\"items\":[],\"fts\":true,\"text\":\"No hit for \\\"parse\\\".\\n\"}",
         },
         .{
-            .source = "return select(2, pcall(tools.search_index, {}))",
+            .source = "return select(2, pcall(search_index, {}))",
             .text = "search: query is required (at most 512 bytes)",
         },
         .{
-            .source = "return tools.lesson_store{action='find'}",
+            .source = "return lesson_store{action='find'}",
             .text = "{\"items\":[],\"text\":\"no lesson about this project\"}",
         },
         .{
-            .source = "return select(2, pcall(tools.lesson_store, {action='nope'}))",
+            .source = "return select(2, pcall(lesson_store, {action='nope'}))",
             .text = "lessons: action is find, get or write",
         }, // The wrappers use these receivers even with no separate helper interface.
         // reference: src/cm_lib/tools.odin:649–729; src/agent_core/lessons_test.odin:32–48
@@ -8321,11 +8321,11 @@ test "runner coordination: tools.subagent_look and proc_stack give the reference
             .text = "subagent.status: brief=true requires id",
         },
         .{
-            .source = "return select(2, pcall(tools.proc_stack, {pid=1}))",
+            .source = "return select(2, pcall(proc_stack, {pid=1}))",
             .text = not_started,
         },
         .{
-            .source = "return select(2, pcall(tools.proc_stack, {}))",
+            .source = "return select(2, pcall(proc_stack, {}))",
             .text = "stacks: pid 0 is not a running process this agent started",
         },
         // stacks{} reads the stack through the tool: the same text.
@@ -8400,8 +8400,8 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
     try testing.expect(busy.failed);
     try testing.expectEqualStrings(try arena.print("wait refused: your background job b{d} " ++
         "still runs, and ending your turn stops it. Wait for it inside your turn: " ++
-        "tools.bash{{job=\"b{d}\", wait=120}} or wait_for{{path=..., match=..., seconds=...}} " ++
-        "in a script, again until it ends; or kill it (tools.bash{{job=\"b{d}\", kill=true}}) " ++
+        "run{{job=\"b{d}\", wait=120}} or wait_for{{path=..., match=..., seconds=...}} " ++
+        "in a script, again until it ends; or kill it (run{{job=\"b{d}\", kill=true}}) " ++
         "first.", .{ job, job, job }), busy.text);
     try testing.expectEqual(.none, hook.ending_fn(hook.context, false));
     try testing.expect(coordination.turn_wait() == null);
@@ -8898,7 +8898,7 @@ test "runner coordination: a db miss names the tables or columns, in db{} and to
         },
     };
     for (cases) |case| {
-        for ([_][]const u8{ "db", "tools.db_query" }) |form| {
+        for ([_][]const u8{ "db", "db_query" }) |form| {
             const source = try std.mem.concat(arena, u8, &.{
                 "return select(2, pcall(", form, ", {", case.args, "}))",
             });
@@ -13158,7 +13158,7 @@ test "subagent look: the activity line and the brief give the reference text" {
                 "\"toolName\":\"edit\",\"timestamp\":{d},\"content\":[]}}" },
             .{ .minutes = 5, .data = "{{\"role\":\"assistant\",\"timestamp\":{d},\"content\":" ++
                 "[{{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"codemode\"," ++
-                "\"arguments\":{{\"code\":\"tools.read{{}} tests{{}}\"}}}}]}}" },
+                "\"arguments\":{{\"code\":\"read{{}} tests{{}}\"}}}}]}}" },
             .{ .minutes = 5, .data = "{{\"role\":\"toolResult\",\"toolCallId\":\"c2\"," ++
                 "\"toolName\":\"codemode\",\"timestamp\":{d},\"details\":{{\"calls\":3}}," ++
                 "\"content\":[]}}" },
@@ -14023,7 +14023,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.subagent({role='subagent', task='t', accept={'ok'}, name='late', " ++
+        "return subagent.code({task='t', accept={'ok'}, name='late', " ++
             "scout_skip='no files'}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
@@ -14318,7 +14318,7 @@ test "runner coordination: read_link and decisions calls are trace rows, also wh
     defer arena.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
-        \\local ok, e = pcall(tools.read_link, {link="x"})
+        \\local ok, e = pcall(read_link, {link="x"})
         \\text(tostring(ok) .. " " .. tostring(e))
     , .{ .stop = &stop, .files = .{
         .context = &empty,
@@ -14500,7 +14500,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
     const index = try host.scheduler.start(try row.clone(gpa));
     const script = try arena.print("done{{status='{t}',summary='Verdict: hold'," ++
         "checks={{{{cmd='inspect',exit=0}}}},issues={{'gap'}},not_checked={{'remote'}}}}{s}", .{
-        status, if (case == .later_call) "; text(tools.ls{path='.'})" else "",
+        status, if (case == .later_call) "; text(grep{path='.'})" else "",
     });
     const finding = "New finding: the other branch differs. Which revision should I use?";
     const call: fake.Script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" };
@@ -15677,12 +15677,12 @@ test "ORCH-S1 rework B1: wait{ids, mail=true} through coordination catalog" {
     try testing.expect(!after.failed);
     try testing.expectEqualStrings("No unread messages.", after.text);
 
-    // 3. tools.wait{ids, mail=true} also runs the run+mail wait, not msg read.
+    // 3. wait{ids, mail=true} runs the run+mail wait, not msg read.
     const direct = try codemode.run(
         gpa,
         arena,
         tools_catalog,
-        "return json.encode(tools.wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        "return json.encode(wait{ids={\"yw_done\"}, mail=true, seconds=0})",
         options,
     );
     try testing.expect(!direct.failed);
@@ -16406,8 +16406,7 @@ test "runner coordination: a review run that ended without a verdict says so in 
     const args = "{\"ids\":[\"yw_rev\"],\"seconds\":0}";
     const no_verdict = "No verdict recorded: this review run ended without a kind=review " ++
         "entry, so its report is not an approval. Resume the reviewer to record its verdict: " ++
-        "tools.subagent{action=\\\"resume\\\", id=\\\"yw_rev\\\", " ++
-        "text=\\\"record your verdict\\\"}.";
+        "msg{to=\\\"yw_rev\\\", text=\\\"record your verdict\\\"}.";
     const bare = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!bare.failed);
     try testing.expect(std.mem.find(u8, bare.details_json, "\\n" ++ no_verdict) != null);

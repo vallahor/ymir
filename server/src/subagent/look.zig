@@ -66,9 +66,9 @@ fn call_kinds(name: []const u8, args: ?std.json.Value) Kinds {
             const code = string_of(args, "code");
             return .{
                 .edits = count(code, &.{
-                    "tools.edit", "tools.write", "replace_all{", "edit_files{",
+                    "edit{", "write{",
                 }),
-                .reads = count(code, &.{ "tools.read", "read_all(", "around{" }),
+                .reads = count(code, &.{ "read{", "read(" }),
                 .tests = count(code, &.{ "tests{", "headless{", "test.sh", "headless_check" }),
             };
         },
@@ -98,7 +98,7 @@ fn integer_of(value: ?std.json.Value) i64 {
 }
 
 const EDIT_MARKERS = [_][]const u8{
-    "\"name\":\"edit\"", "\"name\":\"write\"", "tools.edit", "tools.write", "replace_all{",
+    "\"name\":\"edit\"", "\"name\":\"write\"", "edit{", "write{",
     "edit_files{",
 };
 

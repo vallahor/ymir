@@ -504,7 +504,7 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     try fixture.put("long.txt", long);
     const cut_line = try fixture.call(read, "{\"path\":\"long.txt\"}", false);
     try testing.expect(std.mem.endsWith(u8, cut_line.text, "y… [line cut: 2000 of 2005 bytes " ++
-        "shown]\n[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact " ++
+        "shown]\n[1 long lines cut at 2000 bytes; codemode read{path=..., whole=true} gives the exact " ++
         "bytes]\n"));
     const raw = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true}", true);
     try testing.expectEqualStrings(
@@ -520,9 +520,9 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     try fixture.put("big.txt", big);
     const over = try fixture.call(read, "{\"path\":\"big.txt\",\"raw\":true}", true);
     try testing.expect(over.failed);
-    try testing.expectEqualStrings("big.txt is 8388609 bytes, over the 8388608 of read_all, " ++
-        "nothing read: stream it with for l, n in lines(path) do ... end (any size), or page " ++
-        "it with tools.read{path=..., offset=N, limit=M}", over.text);
+    try testing.expectEqualStrings("big.txt is 8388609 bytes, over the 8388608 of " ++
+        "read{whole=true}, nothing read: stream it with for l, n in lines(path) do ... end " ++
+        "(any size), or page it with read{path=..., offset=N, limit=M}", over.text);
     const gone = try fixture.call(read, "{\"path\":\"qqqq.txt\"}", false);
     try testing.expect(gone.failed);
     try testing.expectEqualStrings("cannot read qqqq.txt: Not_Exist\nNearest folder that " ++
@@ -1522,7 +1522,7 @@ test "harness edit: missing old gets hint, near lines, and retry that applies" {
         "\nnearest to old line 2: f.txt:3; the file there now (copy old from it):\n     " ++
         "1\ta\n     2\tfoo(1)\n     3\tbar(2)\n     4\tc\n     5\t" ++
         "\nIf the file lines at f.txt:2 are the ones old meant: this edit replaces them " ++
-        "with your new; a failed edit writes nothing.\ntools.edit{path=\"f.txt\", " ++
+        "with your new; a failed edit writes nothing.\nedit{path=\"f.txt\", " ++
         "old=[=[foo(1)\nbar(2)\n]=], new=[=[foo(1)\nbar(4)\n]=], near=2}" ++
         " Nothing from this call was written to the target file.", miss.text);
     try testing.expectEqualStrings(file, try disk(&fixture, "f.txt"));
@@ -1601,7 +1601,7 @@ test "harness edit: a single miss gives the retry only with near" {
         "applied): No line of old is in the file: read the file again.\n" ++
         "nearest to old line 1: x:1; the file there now (copy old from it):\n     1\tabcdY";
     const retry = "\nIf the file lines at x:1 are the ones old meant: this edit replaces " ++
-        "them with your new; a failed edit writes nothing.\ntools.edit{path=\"x\", " ++
+        "them with your new; a failed edit writes nothing.\nedit{path=\"x\", " ++
         "old=[=[abcdY]=], new=[=[Z]=], near=1}";
     const suffix = " Nothing from this call was written to the target file.";
     for ([_]bool{ true, false }) |near| {
@@ -2289,9 +2289,9 @@ test "harness files: internal byte reads return bounded pieces and the file size
         \\{"path":"large.bin","whole":true,"byte":0,"bytes":true}
     , false);
     try testing.expect(refused.failed);
-    try testing.expectEqualStrings("large.bin is 8388609 bytes, over the 8388608 of read_all, " ++
+    try testing.expectEqualStrings("large.bin is 8388609 bytes, over the 8388608 of read{whole=true}, " ++
         "nothing read: stream it with for l, n in lines(path) do ... end (any size), " ++
-        "or page it with tools.read{path=..., offset=N, limit=M}", refused.text);
+        "or page it with read{path=..., offset=N, limit=M}", refused.text);
     try fixture.put(".env", "refused bytes");
     fixture.context.library_root = fixture.context.root;
     fixture.context.library_name = "lib";
@@ -3766,13 +3766,13 @@ test "harness files: an empty find names the hidden and ignored folders it skipp
         .{
             .args = "{\"pattern\":\"*.db\"}",
             .text = "No files. find skips hidden and ignored folders; here it skipped .state/, " ++
-                "local/, src/.cache/. List one with tools.ls{path=\".state\"} or read a direct " ++
+                "local/, src/.cache/. List one with grep{path=\".state\"} or read a direct " ++
                 "path.",
         },
         .{
             .args = "{\"pattern\":\"*.db\",\"path\":\"src\"}",
             .text = "No files. find skips hidden and ignored folders; here it skipped " ++
-                "src/.cache/. List one with tools.ls{path=\"src/.cache\"} or read a direct path.",
+                "src/.cache/. List one with grep{path=\"src/.cache\"} or read a direct path.",
         },
         .{ .args = "{\"pattern\":\"*.none\",\"path\":\"lib\"}", .text = "No files" },
     };
@@ -3930,7 +3930,7 @@ test "read: the binary check reads the first 8000 bytes of a file" {
     const page = try fixture.call(read, "{\"path\":\"r/n8000\",\"offset\":1,\"limit\":1}", false);
     try testing.expect(!page.failed);
     try testing.expect(std.mem.find(u8, page.text, "\n[1 long lines cut at 2000 bytes; " ++
-        "codemode read_all(path) gives the exact bytes]") != null);
+        "codemode read{path=..., whole=true} gives the exact bytes]") != null);
     const binary = try fixture.call(read, "{\"path\":\"r/n7999\",\"offset\":1,\"limit\":1}", false);
     try testing.expect(binary.failed);
     try testing.expectEqualStrings("r/n7999 is a binary file (8004 bytes)", binary.text);

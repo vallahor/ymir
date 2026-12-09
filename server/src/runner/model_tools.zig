@@ -60,7 +60,7 @@ const EDIT = [2][2]ToolSchema{
     },
 };
 
-pub const Extra = enum { scout, check, lsp };
+pub const Extra = enum { check, lsp };
 
 pub fn extra(kind: Extra) ToolSchema {
     return EXTRA.get(kind);
@@ -159,23 +159,6 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
 });
 
 const EXTRA = std.EnumArray(Extra, ToolSchema).init(.{
-    .scout = .{
-        .name = "scout",
-        .description = "Named id/op queries. Nothing known yet: path=\".\" f" ++
-            "irst. run saves an investigation_id; expand={resul" ++
-            "t_id,targets,op}; recall=\"s3-ab\" reprints a result" ++
-            ". IDs are session-local; structured=true gives dat" ++
-            "a. signature('scout'): ops, recipes.",
-        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"str" ++
-            "ing\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"str" ++
-            "ing\"}},\"queries\":{\"type\":\"array\",\"items\":{\"type\":\"" ++
-            "object\"}},\"view\":{\"enum\":[\"compact\",\"full\"]},\"inve" ++
-            "stigation_id\":{\"type\":\"string\"},\"run\":{\"type\":\"arr" ++
-            "ay\",\"items\":{\"type\":\"string\"}},\"expand\":{\"type\":\"o" ++
-            "bject\"},\"recall\":{\"type\":\"string\"},\"pattern\":{\"typ" ++
-            "e\":\"string\"},\"symbol\":{\"type\":\"string\"},\"watch\":{\"" ++
-            "type\":\"boolean\"}}}",
-    },
     .check = .{
         .name = "check",
         .description = "Check edited code before builds/tests: compiler/ty" ++

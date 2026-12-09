@@ -545,8 +545,8 @@ test "fold outline: refresh edited files in last-edit order and carry previous p
     try testing.expect(!edit.failed);
     const code =
         \\local target = 'helper.zig'
-        \\-- tools.write{path='fake.zig'}
-        \\tools.write({path=target, content=[=[pub fn helper() void {}]=]})
+        \\-- write{path='fake.zig'}
+        \\write({path=target, content=[=[pub fn helper() void {}]=]})
     ;
     const blocks = [_]ToolBlock{
         .{ .tool_call = .{ .id = "1", .name = "write", .args_json = "{\"path\":\"main.zig\"}" } },

@@ -184,15 +184,11 @@ const RouteCallKind = enum {
     deliver,
     edit,
     write,
-    edit_files,
-    replace_all,
     read,
     bash,
     run,
     grep,
-    find,
-    ls,
-    scout,
+    query,
     lsp,
     skill,
     ask_user,
@@ -221,15 +217,11 @@ const CALL_KIND_MAP = std.StaticStringMap(RouteCallKind).initComptime(.{
     .{ "deliver", .deliver },
     .{ "edit", .edit },
     .{ "write", .write },
-    .{ "edit_files", .edit_files },
-    .{ "replace_all", .replace_all },
     .{ "read", .read },
     .{ "bash", .bash },
     .{ "run", .run },
     .{ "grep", .grep },
-    .{ "find", .find },
-    .{ "ls", .ls },
-    .{ "scout", .scout },
+    .{ "query", .query },
     .{ "lsp", .lsp },
     .{ "skill", .skill },
     .{ "ask_user", .ask_user },
@@ -237,7 +229,7 @@ const CALL_KIND_MAP = std.StaticStringMap(RouteCallKind).initComptime(.{
 
 const NativeAction = enum { status, wait, list, cancel, handoff, cleanup };
 
-/// Route-level classification of a direct, `tools.*`, or bare-global call.
+/// Route-level classification of a direct or bare-global call.
 pub const ParsedCall = union(enum) {
     other,
     start: Verb,
@@ -424,7 +416,8 @@ fn hint_clone(
             .start => |v| v,
             else => continue,
         };
-        if (field(args, "scout") != null or field(args, "scout_skip") == null) continue;
+        if (field(args, "query") != null or field(args, "scout") != null or
+            field(args, "scout_skip") == null) continue;
         const scope = guide.scope;
         const covers = scope.len == 0 or
             std.mem.eql(u8, scope, ".") or
@@ -438,7 +431,7 @@ fn hint_clone(
             &.{ guide.scout_id, scope },
         ) catch return error.OutOfMemory;
         out.writer.print(
-            "\nsubagent.{s}{{..., scout={{{{clone=",
+            "\nsubagent.{s}{{..., query={{{{clone=",
             .{verb.label()},
         ) catch return error.OutOfMemory;
         Guide.quote(&out.writer, guide.scout_id) catch return error.OutOfMemory;
@@ -547,15 +540,9 @@ fn call_edits_checkout(arena: Allocator, call: Guide.Call, cwd: []const u8) bool
     return false;
 }
 
-/// Strips the `tools.` prefix so `tools.<name>` and bare `<name>` classify identically.
-pub fn bare_call_name(name: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, name, "tools.")) return name["tools.".len..];
-    return name;
-}
-
-/// Classifies a direct, `tools.*`, or bare-global call into its route category.
+/// Classifies a direct or bare-global call into its route category.
 pub fn classify_call(name: []const u8, args: ?Value) ParsedCall {
-    const kind = CALL_KIND_MAP.get(bare_call_name(name)) orelse return .other;
+    const kind = CALL_KIND_MAP.get(name) orelse return .other;
     return switch (kind) {
         .subagent_native => blk: {
             if (Verb.from_name(text_of(args, "verb"))) |verb| break :blk .{ .start = verb };
@@ -581,8 +568,8 @@ pub fn classify_call(name: []const u8, args: ?Value) ParsedCall {
         .subagent_wait, .wait => .wait,
         .done => .done,
         .deliver => .deliver,
-        .edit, .write, .edit_files, .replace_all => .edit_call,
-        .read, .grep, .find, .ls, .scout, .lsp => .read_call,
+        .edit, .write => .edit_call,
+        .read, .grep, .query, .lsp => .read_call,
         .bash, .run => .exec_call,
         .skill, .ask_user => .other,
         .subagent_list, .subagent_cancel, .subagent_handoff, .subagent_cleanup => .other,

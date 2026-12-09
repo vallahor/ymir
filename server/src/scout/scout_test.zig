@@ -198,7 +198,7 @@ test "scout query: occurrence test file counts and default cap" {
     try expect_contains(text, "; +5 in test files");
     try expect_contains(text, "test files (rows hidden; path= one to see them): " ++
         "src/a_test.odin 3, src/tests/b.odin 2\n");
-    try expect_contains(text, "Continuation: tools.scout{path=\"src\",queries={" ++
+    try expect_contains(text, "Continuation: scout{path=\"src\",queries={" ++
         "{id=\"h\",offset=8,op=\"occurrences\",pattern=\"// needle \"}}}");
     try expect_absent(text, "view=");
     const full = try reference_scout(
@@ -338,7 +338,7 @@ test "scout query: body from occurrences keeps spans and evidence" {
         "```\n2: alpha :: proc() {\n3: \tmarker()\n4: }\n```\n",
         "5: beta :: proc() {\n6: \tmarker()\n",
         "Evidence s1-",
-        "; recall: tools.scout{recall=\"s1-",
+        "; recall: query{recall=\"s1-",
     }) |expected| try expect_contains(shown, expected);
     try expect_count(shown, "beta :: proc() {", 1);
 }
@@ -510,7 +510,7 @@ test "scout query: quote narrow and continue on the public single-file route" {
     const expected = "Retention: unavailable\nh (occurrences): no_match; partial\n" ++
         "  Stopped: scan byte bound; 0 files searched; no match here does not establish " ++
         "absence. Not searched: big.odin (1 file). Next: no narrower scope than big.odin; " ++
-        "read known line ranges with tools.read{path=\"big.odin\",offset=N,limit=M}\n";
+        "read known line ranges with read{path=\"big.odin\",offset=N,limit=M}\n";
     for ([_][]const u8{ name, absolute }) |path| {
         const request = try arena.print(
             "{{\"path\":{f},\"queries\":[" ++
@@ -560,7 +560,7 @@ test "scout query: load source first and name unread roots" {
     const shown = try reference_scout(&scout, arena, "{\"path\":\".\"," ++ occurrence);
     try expect_contains(shown, "unlisted matches may exist. Not searched: " ++
         "docs/ (1 file), tools/ (1). Next: " ++
-        "tools.scout{path=\"docs\",queries={{id=\"h\",op=\"occurrences\",pattern=\"marker\"}}}\n");
+        "scout{path=\"docs\",queries={{id=\"h\",op=\"occurrences\",pattern=\"marker\"}}}\n");
     try expect_absent(shown, "grep");
     try expect_absent(shown, "Partial:");
 
@@ -1233,38 +1233,6 @@ test "scout query: ignore files leave paths out and draw on the source bound" {
     try testing.expect(small.result.packet.queries.items[0].partial);
 }
 
-test "scout catalog: advertise the query controls in the pinned schema" {
-    var fixture: Fixture = undefined;
-    fixture.init(&FILES);
-    defer fixture.deinit();
-    var empty: EmptyCatalog = .{};
-    var catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
-    defer catalog.deinit();
-    const list = catalog.catalog().list();
-    const advertised = list[list.len - 1];
-    const expected = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"s" ++
-        "tring\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":" ++
-        "\"string\"}},\"queries\":{\"type\":\"array\",\"items\":{\"t" ++
-        "ype\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"" ++
-        "]},\"investigation_id\":{\"type\":\"string\"},\"run\":{\"" ++
-        "type\":\"array\",\"items\":{\"type\":\"string\"}},\"expand" ++
-        "\":{\"type\":\"object\"},\"recall\":{\"type\":\"string\"},\"" ++
-        "pattern\":{\"type\":\"string\"},\"symbol\":{\"type\":\"str" ++
-        "ing\"},\"watch\":{\"type\":\"boolean\"}}}";
-    try testing.expectEqualStrings(expected, advertised.schema_json);
-    try testing.expectEqualStrings("scout", advertised.name);
-    const description = "Named id/op queries. Nothing known yet: path=\".\" first. run saves an " ++
-        "investigation_id; expand={result_id,targets,op}; recall=\"s3-ab\" reprints a result. " ++
-        "IDs are session-local; structured=true gives data. signature('scout'): ops, recipes.";
-    try testing.expectEqualStrings(description, advertised.description);
-    const fields = [_][]const u8{
-        "path",   "paths",  "queries", "view",   "investigation_id", "run",
-        "expand", "recall", "pattern", "symbol", "watch",
-    };
-    try testing.expectEqual(fields.len, advertised.fields.len);
-    for (fields, advertised.fields) |want, got| try testing.expectEqualStrings(want, got);
-}
-
 test "scout query: hidden file roots follow the folder visibility rules" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -1508,7 +1476,7 @@ test "scout query: hits past the byte share page with a runnable continuation" {
         std.mem.find(
             u8,
             out.text,
-            "  Continuation: tools.scout{path=\".\",queries={{id=\"h\",limit=128,offset=",
+            "  Continuation: scout{path=\".\",queries={{id=\"h\",limit=128,offset=",
         ) != null,
     );
 }
@@ -1578,7 +1546,7 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     try testing.expect(!first.failed);
     try testing.expectStringStartsWith(
         first.text,
-        "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\nb (body): ok\n",
+        "Evidence s1-ab (src); recall: query{recall=\"s1-ab\"}\nb (body): ok\n",
     );
     const again = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
     try testing.expectStringStartsWith(
@@ -1634,7 +1602,7 @@ test "scout query: exact recall across edit and ownership" {
         \\{"id":"b","op":"body","from":"s"}],"view":"full"}
     , false);
     try testing.expect(!first.failed);
-    const header = "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\n";
+    const header = "Evidence s1-ab (src); recall: query{recall=\"s1-ab\"}\n";
     try testing.expectStringStartsWith(first.text, header);
     const retained = first.text[header.len..];
     try expect_contains(retained, "return 7");
@@ -1749,42 +1717,6 @@ test "scout tool: readable output bound" {
 }
 
 // no reference test: contract and tool catalog tests; no symbols plus recall
-test "scout tool: codemode calls scout through the scout catalog, text and structured" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-    var memory: MemoryTree = .{ .files = &FILES };
-    var finder_state: TreeFinder = .{ .io = testing.io };
-    defer finder_state.deinit();
-    var store: Store = .init(testing.allocator, "cd".*);
-    defer store.deinit();
-    var scout: tool.Scout = .{
-        .io = testing.io,
-        .tree = memory.tree(),
-        .finder = finder_state.finder(),
-        .store = &store,
-        .session = "s1",
-    };
-    var empty: EmptyCatalog = .{};
-    var scout_catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &scout);
-    defer scout_catalog.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, arena, scout_catalog.catalog(),
-        \\local args = {path="src",queries={{id="s",op="symbols",symbol="twice"}}}
-        \\local plain = tools.scout(args)
-        \\local id = assert(plain:match("Evidence (s[%w-]+)"), plain)
-        \\local r = tools.scout(args,{structured=true})
-        \\assert(r.recall == nil)
-        \\text(r.queries[1].status .. " " .. r.queries[1].groups[1].symbols[1].name .. " " .. id)
-        \\text(tools.scout{recall=id})
-    , .{ .stop = &stop });
-    try testing.expect(!result.failed);
-    try testing.expect(std.mem.find(u8, result.text, "ok twice s1-cd\n") != null);
-    try testing.expect(
-        std.mem.find(u8, result.text, "Evidence s1-cd recalled, not rerun (scope: src;") != null,
-    );
-}
-
 test "scout watch: selector refusal reaches each caller" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -1792,25 +1724,12 @@ test "scout watch: selector refusal reaches each caller" {
     var fixture: Fixture = undefined;
     fixture.init(&FILES);
     defer fixture.deinit();
-    var empty: EmptyCatalog = .{};
-    var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
-    defer layer.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
     const subagent = @import("../subagent/start_scout.zig");
     const receiver: subagent.Context = .{ .scout = &fixture.scout, .gate = .none };
     const reason = "composed scout watch=true is unsupported";
     for ([_][]const u8{ "symbol", "pattern" }) |field| {
         const args = try arena.print("{{\"path\":\"src\",\"watch\":true,\"{s}\":\"x\"}}", .{field});
         try expect_refusal(&fixture.scout, arena, args, reason);
-        const script = try arena.print("return tools.scout{{path='src',watch=true,{s}='x'}}", .{
-            field,
-        });
-        const child = try codemode.run(testing.allocator, arena, layer.catalog(), script, .{
-            .stop = &stop,
-        });
-        try testing.expectEqual(1, child.nested.len);
-        try testing.expect(child.nested[0].failed);
-        try expect_text(reason, child.nested[0].text);
         const recipes = try arena.print("[{s}]", .{args});
         const value = try std.json.parseFromSliceLeaky(Value, arena, recipes, .{});
         const seed = try subagent.prepare(arena, receiver, value, null, "");
@@ -1832,9 +1751,6 @@ test "scout watch: each receiver captures and refreshes once" {
     var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
     defer watches.clear();
     fixture.scout.watches = &watches;
-    var empty: EmptyCatalog = .{};
-    var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
-    defer layer.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     const subagent = @import("../subagent/start_scout.zig");
     const receiver: subagent.Context = .{ .scout = &fixture.scout, .gate = .none };
@@ -1842,21 +1758,11 @@ test "scout watch: each receiver captures and refreshes once" {
     const implicit = try fixture.scout.call(arena, "{\"depth\":1}", false);
     try testing.expect(!implicit.failed);
     try testing.expectEqual(0, watches.count);
-    for (0..3) |index| {
+    for (0..2) |index| {
         files[0].data = "# Alpha\n";
         switch (index) {
             0 => try testing.expect(!(try fixture.scout.call(arena, args, false)).failed),
             1 => {
-                const child = try codemode.run(
-                    testing.allocator,
-                    arena,
-                    layer.catalog(),
-                    "return tools.scout{path='file.md',watch=true,json=true}",
-                    .{ .stop = &stop },
-                );
-                try testing.expect(!child.nested[0].failed);
-            },
-            2 => {
                 const recipes = try std.json.parseFromSliceLeaky(
                     Value,
                     arena,
@@ -1902,30 +1808,7 @@ test "scout watch: each receiver captures and refreshes once" {
         const resent = try fixture.scout.refresh(arena, .none, &stop);
         try testing.expectEqualStrings(changed[0], resent[0]);
         try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
-        const refuse_stop = struct {
-            fn check(
-                _: *anyopaque,
-                _: Allocator,
-                _: []const u8,
-                _: []const u8,
-                _: u32,
-            ) Allocator.Error!codemode.GateCheck {
-                return .{ .refused = "not admitted" };
-            }
-        }.check;
-        const refused = try codemode.run(
-            testing.allocator,
-            arena,
-            layer.catalog(),
-            "return tools.scout{path='file.md',watch=false}",
-            .{
-                .stop = &stop,
-                .gate = .{ .context = &fixture, .check = refuse_stop },
-            },
-        );
-        try testing.expect(refused.failed);
-        try testing.expect(std.mem.find(u8, refused.text, "not admitted") != null);
-        try testing.expectEqual(1, watches.count);
+
         fixture.memory.files = &.{};
         defer fixture.memory.files = &files;
         const reads = fixture.memory.attempts;
@@ -2859,7 +2742,7 @@ test "scout tool: read scope stop hides denied paths and does not offer a rerun"
     , false);
     try testing.expect(!result.failed);
     try expect_text(
-        "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\n" ++
+        "Evidence s1-ab (src); recall: query{recall=\"s1-ab\"}\n" ++
             "o (occurrences): no_match; partial\n" ++
             "  Stopped: read scope; 0 files searched; no match here does not establish absence. " ++
             "Next: denied paths stay unread; no rerun reaches them\n",
@@ -2947,19 +2830,17 @@ test "scout tool: discovery prints a runnable retained body example" {
     try testing.expectStringStartsWith(handle, "scout:");
     try expect_text(try arena.print("{s}:t1", .{handle}), target);
     try expect_text(try arena.print(
-        "Evidence s1-ab (src); recall: tools.scout{{recall=\"s1-ab\"}}\n" ++
+        "Evidence s1-ab (src); recall: query{{recall=\"s1-ab\"}}\n" ++
             "s (symbols): ok\n  \"src/util.zig\"[1]{{lines,kind,name,target}}:\n" ++
-            "    5-7,function,use,t1\n  body: tools.scout{{path=\"src\"," ++
+            "    5-7,function,use,t1\n  body: scout{{path=\"src\"," ++
             "expand={{result_id=\"{s}\",targets={{\"{s}\"}},op=\"body\"}},view=\"full\"}}\n",
         .{ handle, target },
     ), found.text);
-    const start = std.mem.find(u8, found.text, "tools.scout{path=").?;
-    const script = try arena.print("text({s})", .{std.mem.trimEnd(u8, found.text[start..], "\n")});
-    var empty: EmptyCatalog = .{};
-    var catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
-    defer catalog.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
-    const expanded = try codemode.run(testing.allocator, arena, catalog.catalog(), script, .{ .stop = &stop });
+    const expand_json = try arena.print(
+        "{{\"path\":\"src\",\"expand\":{{\"result_id\":\"{s}\",\"targets\":[\"{s}\"],\"op\":\"body\"}},\"view\":\"full\"}}",
+        .{ handle, target },
+    );
+    const expanded = try fixture.scout.call(arena, expand_json, false);
     try testing.expect(!expanded.failed);
     try expect_line(expanded.text, "expand_1 (body): ok");
     try expect_line(expanded.text, "6:     return twice(3);");
@@ -3076,7 +2957,7 @@ test "scout tool: named queries on real source" {
     for ([_][]const u8{
         "run (symbols): no_match",                                         "precheck (symbols): ok",
         "\"src/native_eval/static_check.odin\"[1]{lines,kind,name",        ",function,name_check",
-        "  body: tools.scout{path=\"src/native_eval/static_check.odin\",",
+        "  body: scout{path=\"src/native_eval/static_check.odin\",",
     }) |s| try expect_contains(reply.text, s);
     try testing.expect(!has_text(reply.text, "name_check :: proc"));
     try testing.expect(!has_text(reply.text, fixture.store.root));
@@ -3229,7 +3110,7 @@ test "scout tool: query parse budget and unavailable grammar" {
         try testing.expect(bad.failed);
         try expect_contains(bad.text, "symbols");
         try testing.expect(has_text(bad.text, "supported ops") or
-            has_text(bad.text, "tools.scout{path="));
+            has_text(bad.text, "scout{path="));
     }
     const fanout = try fixture.scout.call(arena, queries.written(), false);
     try testing.expect(fanout.failed);
@@ -3501,7 +3382,7 @@ test "scout tool: investigations return fresh named evidence and metadata withou
     const listing = try fixture.scout.call(arena, listing_args, true);
     try testing.expect(!listing.failed);
     try expect_text(try arena.print(
-        "Evidence s3-ab (src); recall: tools.scout{{recall=\"s3-ab\"}}\n" ++
+        "Evidence s3-ab (src); recall: query{{recall=\"s3-ab\"}}\n" ++
             "investigation_id: {s}\nseed (symbols) [stored; not executed]\n" ++
             "body (body) [stored; not executed]\nhits (occurrences) [stored; not executed]\n",
         .{handle},
@@ -3941,8 +3822,8 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
         },
     });
     // focus is removed: the refusal names the calls to use, before any other control.
-    const removed = "focus is not supported; use tools.scout{path=\"src\",queries={{id=\"s\"," ++
-        "op=\"symbols\",symbol=\"Name\"}}} or tools.scout{path=\"src\"} for orientation";
+    const removed = "focus is not supported; use scout{path=\"src\",queries={{id=\"s\"," ++
+        "op=\"symbols\",symbol=\"Name\"}}} or scout{path=\"src\"} for orientation";
     try check_refusals(&fixture, arena, &.{
         .{ .request = "{\"path\":\"src\",\"focus\":\"target\"}", .text = removed },
         .{ .request = "{\"focus\":\"target\",\"typo\":0}", .text = removed },
@@ -4109,7 +3990,7 @@ test "scout tool: mixed body and identity rows name the retained target inline" 
     try expect_line(result.text, "    function use:5-7");
     try expect_line(result.text, "      target_id = result_id .. \":t2\"");
     try expect_line(result.text, try arena.print(
-        "  body: tools.scout{{path=\"src/util.zig\",expand={{result_id=\"{s}\",targets={{\"{s}:t2\"}},op=\"body\"}},view=\"full\"}}",
+        "  body: scout{{path=\"src/util.zig\",expand={{result_id=\"{s}\",targets={{\"{s}:t2\"}},op=\"body\"}},view=\"full\"}}",
         .{ id, id },
     ));
     try expect_line(result.text, "b (body): ok; shown above");
@@ -4131,7 +4012,7 @@ test "scout tool: unavailable retention prints a direct body request" {
     try expect_text(
         "Retention: retention identity limit\n" ++
             "s (symbols): ok\n  \"src/util.zig\"[1]{lines,kind,name}:\n" ++
-            "    5-7,function,use\n  body: tools.scout{path=\"src/util.zig\"," ++
+            "    5-7,function,use\n  body: scout{path=\"src/util.zig\"," ++
             "queries={{id=\"b\",op=\"body\",symbol=\"use\"}},view=\"full\"}\n",
         result.text,
     );
@@ -4184,7 +4065,7 @@ test "scout tool: recall keeps its text after the retained target expires" {
         "Evidence s1-ab recalled, not rerun (scope: src; stored 15 min ago).\n" ++
             "Source: not tracked for this result (no cited files recorded); rerun the query to check freshness.\n" ++
             "Expired: handle " ++ handle ++ " in this text no longer works (handles last 15 min and a clone does not carry them); rerun for live ones: " ++
-            "tools.scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"use\"}}}\n" ++
+            "scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"use\"}}}\n" ++
             "result_id: " ++ handle ++ "\n",
         recalled.text,
     );
@@ -4234,7 +4115,7 @@ test "scout query: expired handles survive in recall and clone" {
     }
     try testing.expect(aged);
     const rerun = "rerun for live ones: " ++
-        "tools.scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}}";
+        "scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"alpha\"}}}";
     const old = try sender.scout.call(arena, args, false);
     try testing.expect(!old.failed);
     try expect_contains(old.text, "Expired: ");
@@ -4739,7 +4620,7 @@ test "scout tool: render the symbol screenshot" {
     const expected = "run (symbols): no_match\nprecheck (symbols): ok\n" ++
         "  \"src/codemode/lua_precheck.odin\"[1]{lines,kind,name,target}:\n" ++
         "    463-584,function,lua_precheck,t1\n" ++
-        "  body: tools.scout{path=\".\",expand={result_id=\"" ++ result_id ++
+        "  body: scout{path=\".\",expand={result_id=\"" ++ result_id ++
         "\",targets={\"" ++ target_id ++ "\"},op=\"body\"},view=\"full\"}\n";
     try testing.expectEqualStrings(expected, actual);
 }

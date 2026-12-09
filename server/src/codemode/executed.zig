@@ -210,8 +210,8 @@ test "codemode executed: a group of two calls names them, a path in the root is 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const source = "local a = tools.read{path=\"/p/src/a.zig\"}\nlocal b = " ++
-        "tools.read{path=\"/elsewhere/b.zig\"}\nprint(a, b)";
+    const source = "local a = read{path=\"/p/src/a.zig\"}\nlocal b = " ++
+        "read{path=\"/elsewhere/b.zig\"}\nprint(a, b)";
     const spans = try line_spans(arena, source);
     const record: Record = .{
         .stmts = &.{
@@ -228,8 +228,8 @@ test "codemode executed: a group of two calls names them, a path in the root is 
     const t = try text(arena, source, record, TEXT_MAX);
     try testing.expectEqualStrings(
         HEAD ++ "-- parallel: read src/a.zig, read /elsewhere/b.zig\nlocal a = " ++
-            "tools.read{path=\"/p/src/a.zig\"}\nlocal b = " ++
-            "tools.read{path=\"/elsewhere/b.zig\"}\n\nprint(a, b)\n",
+            "read{path=\"/p/src/a.zig\"}\nlocal b = " ++
+            "read{path=\"/elsewhere/b.zig\"}\n\nprint(a, b)\n",
         t,
     );
     try expect_lua(t);

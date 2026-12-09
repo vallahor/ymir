@@ -750,7 +750,7 @@ fn block_targets(
         }
         if (n <= d.last) try b.print(
             arena,
-            "[{d} more lines: tools.read{{path={f},offset={d},limit={d}}}]\n",
+            "[{d} more lines: read{{path={f},offset={d},limit={d}}}]\n",
             .{ d.last - n + 1, quoted(d.path), n, d.last - n + 1 },
         );
     }
@@ -771,7 +771,7 @@ fn block_targets(
             bare(x.name);
         try b.print(
             arena,
-            " pick one: tools.read{{path={f},symbol={f}}}\n",
+            " pick one: read{{path={f},symbol={f}}}\n",
             .{ quoted(d.path), quoted(symbol) },
         );
     }
@@ -809,24 +809,21 @@ fn block_targets(
         for (resolved.items[0..@min(resolved.items.len, 2)]) |x| {
             try b.print(
                 arena,
-                "text(refs{{name={f},path={f}}})\n",
-                .{ quoted(bare(x.name)), quoted(folder_of(x.defs[0].path)) },
+                "text(query{{from=\"refs\",path={f},where={{name={f}}}}})\n",
+                .{ quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) },
             );
         }
         return b.items;
     }
     try b.appendSlice(arena, NEXT);
-    // One scout call: the lines that name the first two definitions, each with the definition
-    // it is in, then their lines in the test files (scout patterns are literal: one query per
-    // name).
-    try b.appendSlice(arena, "text(tools.scout{path=\".\",queries={");
+    // Query calls: the lines that name the first two definitions, then their lines in test files.
     var q: u32 = 0;
     for (resolved.items[0..@min(resolved.items.len, 2)]) |x| {
         q += 1;
         try b.print(
             arena,
-            "{s}{{id=\"u{d}\",op=\"occurrences\",path={f},pattern={f}}}",
-            .{ if (q > 1) "," else "", q, quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) },
+            "text(query{{from=\"refs\",path={f},where={{name={f}}}}})\n",
+            .{ quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) },
         );
     }
     for (test_files.items) |path| {
@@ -835,12 +832,11 @@ fn block_targets(
             q += 1;
             try b.print(
                 arena,
-                ",{{id=\"t{d}\",op=\"occurrences\",path={f},pattern={f}}}",
-                .{ q, quoted(path), quoted(bare(x.name)) },
+                "text(query{{from=\"refs\",path={f},where={{name={f}}}}})\n",
+                .{ quoted(path), quoted(bare(x.name)) },
             );
         }
     }
-    try b.appendSlice(arena, "},view=\"full\"})\n");
     return b.items;
 }
 
@@ -937,7 +933,7 @@ fn uses(
             try one.print(arena, "{d}: {s}\n", .{ n, try cut(arena, lines[n - 1]) });
         if (last < d.last) try one.print(
             arena,
-            "[{d} more lines: tools.read{{path={f},offset={d},limit={d}}}]\n",
+            "[{d} more lines: read{{path={f},offset={d},limit={d}}}]\n",
             .{ d.last - last, quoted(d.path), last + 1, d.last - last },
         );
         if (group.items.len + one.items.len > USES_BYTES) continue;
@@ -1181,7 +1177,8 @@ test "harness explore: the first block shows the bodies, the tests, the missing 
         \\No definition under . for: missing_name
         \\
     ++ NEXT ++
-        \\text(tools.scout{path=".",queries={{id="u1",op="occurrences",path="src/a",pattern="add_two"},{id="t2",op="occurrences",path="src/a/a_test.zig",pattern="add_two"}},view="full"})
+        \\text(query{from="refs",path="src/a",where={name="add_two"}})
+        \\text(query{from="refs",path="src/a/a_test.zig",where={name="add_two"}})
         \\
     , text);
 }
@@ -1193,11 +1190,11 @@ test "harness explore: a name with several definitions lists two places and a pi
     const arena = fixture.arena_state.allocator();
     const text = try first_block(arena, &fixture.context, "add_two and twice_named", "", null);
     const several = "twice_named has 2 definitions, bodies not shown: src/b/b.zig:1-1 function; " ++
-        "src/c/c.zig:1-1 function; pick one: tools.read{path=\"src/b/b.zig\",symbol=\"twice_na" ++
+        "src/c/c.zig:1-1 function; pick one: read{path=\"src/b/b.zig\",symbol=\"twice_na" ++
         "med\"}\n";
     try testing.expect(std.mem.find(u8, text, several) != null);
-    // Only the resolved name gets a body and a scout query.
-    try testing.expect(std.mem.find(u8, text, "pattern=\"twice_named\"") == null);
+    // Only the resolved name gets a body and a refs query.
+    try testing.expect(std.mem.find(u8, text, "name=\"twice_named\"") == null);
     // A request whose only name has several definitions gives no block.
     try testing.expectEqualStrings(
         "",
@@ -1221,8 +1218,7 @@ test "harness explore: a nested JSON key is no second definition of a name" {
         \\1: pub fn json_named() void {}
         \\
     ++ NEXT ++
-        "text(tools.scout{path=\".\",queries={{id=\"u1\",op=\"occurrences\",path=\"src/d\"," ++
-        "pattern=\"json_named\"}},view=\"full\"})\n", text);
+        "text(query{from=\"refs\",path=\"src/d\",where={name=\"json_named\"}})\n", text);
 }
 
 test "harness explore: a request without a known name gives no block" {
@@ -1279,7 +1275,11 @@ test "reference read and explore: handoff shows uses, tests and a callers script
         try testing.expect(std.mem.find(u8, long, "42: \tx += 1\n") != null);
     }
     try testing.expect(std.mem.find(u8, body, "tools.grep") == null);
-    try testing.expect(std.mem.endsWith(u8, body, "text(refs{name=\"top\",path=\"src/h\"})\n"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        body,
+        "text(query{from=\"refs\",path=\"src/h\",where={name=\"top\"}})\n",
+    ));
     const first = try block(arena, &fixture.context, ".", &.{"top"}, &.{}, null, .next);
     try testing.expect(std.mem.find(u8, first, wants[1]) == null);
 }
@@ -1306,7 +1306,7 @@ test "harness explore: the start section holds the bodies, what they use, the te
         \\4:     _ = a.add_two(1);
         \\
     ++ HANDOFF_NEXT ++
-        \\text(refs{name="add_two",path="src/a"})
+        \\text(query{from="refs",path="src/a",where={name="add_two"}})
         \\
     ++ HANDOFF_END, try start_section(arena, body, true));
     // Not mapped: no mapped line.

@@ -522,7 +522,7 @@ test "scout scan: exhausted scope shows the read hint" {
             "  Stopped: scan byte bound; 0 files searched; " ++
             "no match here does not establish absence. Not searched: docs/ (1 file). Next: " ++
             "no narrower scope than docs; read known line ranges with " ++
-            "tools.read{path=\"docs\",offset=N,limit=M}\n",
+            "read{path=\"docs\",offset=N,limit=M}\n",
         body,
     );
 }

@@ -527,13 +527,13 @@ test "ledger guide: refused calls keep the changed phase" {
         .{
             .id = "c1",
             .name = "codemode",
-            .args_json = "{\"code\":\"tools.write{path='b.txt',content='two'}\\n" ++
-                "local c = string.format('rm -f %s', 'b.txt')\\ntools.bash{command=c}\"}",
+            .args_json = "{\"code\":\"write{path='b.txt',content='two'}\\n" ++
+                "local c = string.format('rm -f %s', 'b.txt')\\nrun{cmd=c}\"}",
         },
         .{
             .id = "c2",
             .name = "codemode",
-            .args_json = "{\"code\":\"tools.bash{command='rm -f b.txt'}\"}",
+            .args_json = "{\"code\":\"run{cmd='rm -f b.txt'}\"}",
         },
         .{ .id = "b2", .name = "bash", .args_json = "{\"command\":\"sh test.sh\"}" },
     };
@@ -653,7 +653,7 @@ test "ledger native refusals: direct and computed Lua calls agree" {
         try testing.expectEqualStrings(case.expected, verdict.text);
 
         var code: std.Io.Writer.Allocating = .init(arena);
-        try code.writer.writeAll("tools.bash(json.decode(");
+        try code.writer.writeAll("run(json.decode(");
         try codec.write_string(&code.writer, args);
         try code.writer.writeAll("))");
         const script = try std.json.Stringify.valueAlloc(arena, .{ .code = code.written() }, .{});
@@ -703,16 +703,16 @@ test "ledger worktree hint: only executed creation is noted once" {
     const commands = [_][2]types.ToolCall{
         .{
             .{ .id = "list", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree list; git -C absent status\"}" },
-            .{ .id = "list", .name = "codemode", .args_json = "{\"code\":\"text(tools.bash({command=[[git -C absent worktree list; " ++
+            .{ .id = "list", .name = "codemode", .args_json = "{\"code\":\"text(run({cmd=[[git -C absent worktree list; " ++
                 "git -C absent status]]},{structured=true}).text)\"}" },
         },
         .{
             .{ .id = "create", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree add unused\"}" },
             .{ .id = "create", .name = "codemode", .args_json = "{\"code\":\"local cmd = [[git -C absent worktree ]] .. 'add unused'; " ++
-                "local r=tools.bash({command=cmd},{structured=true}); text(r.text)\"}" },
+                "local r=run({cmd=cmd},{structured=true}); text(r.text)\"}" },
         },
     };
-    const example: types.ToolCall = .{ .id = "example", .name = "codemode", .args_json = "{\"code\":\"local example = [[tools.bash{command='git worktree add example'}]]; " ++
+    const example: types.ToolCall = .{ .id = "example", .name = "codemode", .args_json = "{\"code\":\"local example = [[run{cmd='git worktree add example'}]]; " ++
         "text(example)\"}" };
     const again: types.ToolCall = .{ .id = "again", .name = "bash", .args_json = "{\"command\":\"git -C absent worktree add other\"}" };
     for ([_]bool{ false, true }, 0..) |nested, index| {
@@ -780,16 +780,16 @@ const REFERENCE_CATALOG_CALL =
     "  local ok,why=pcall(tools[name],{}); assert(not ok and string.find(why,excluded" ++
     "[name],1,true))\n" ++
     "end\n" ++
-    "local raw=tools.read{path='input.txt'}\n" ++
+    "local raw=read{path='input.txt'}\n" ++
     "local found=false; for line in string.lines(raw) do if string.find(line,'value: " ++
     "string,',1,true) then found=true end end\n" ++
     "assert(found)\n" ++
-    "tools.edit{path='input.txt',old=[=[Item :: struct {\n" ++
+    "edit{path='input.txt',old=[=[Item :: struct {\n" ++
     "  value: string,\n" ++
     "}]=],new=[=[Item :: struct {\n" ++
     "  value: int,\n" ++
     "}]=]}\n" ++
-    "assert(string.find(tools.read{path='input.txt'},'value: int,',1,true))\n" ++
+    "assert(string.find(read{path='input.txt'},'value: int,',1,true))\n" ++
     "return 'native-catalog'\n";
 // reference: src/agent_core/tool_catalog_test.odin:253
 test "ledger catalog dispatch: edit, one confirmation and cancel" {
@@ -811,8 +811,8 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
     const snapshot = tools.run(arena, .{
         .id = "snapshot",
         .name = "codemode",
-        .args_json = "{\"language\":\"lua\",\"code\":\"tools.read{path='input.txt'}; " ++
-            "tools.read{path='input.txt'}; return 'snapshot'\"}",
+        .args_json = "{\"language\":\"lua\",\"code\":\"read{path='input.txt'}; " ++
+            "read{path='input.txt'}; return 'snapshot'\"}",
     }, &stop);
     try testing.expect(!snapshot.is_error);
     const args = try std.json.Stringify.valueAlloc(arena, .{
@@ -831,7 +831,7 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
             .name = "codemode",
             .args_json = "{\"language\":\"lua\",\"code\":" ++
                 "\"assert(not pcall(subagent.code,{})); " ++
-                "tools.write{path='approved.txt',content='once'}\"}",
+                "write{path='approved.txt',content='once'}\"}",
         }}),
         .{ .script = .{ .text = "done" } },
     };
@@ -879,7 +879,7 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
         .id = "cancel",
         .name = "codemode",
         .args_json = "{\"language\":\"lua\",\"code\":" ++
-            "\"tools.write{path='never',content='bad'}\"}",
+            "\"write{path='never',content='bad'}\"}",
     }, &stop);
     try testing.expect(cancelled.is_error);
     try testing.expectError(error.FileNotFound, dir.access(testing.io, "repo/never", .{}));
@@ -952,7 +952,7 @@ test "guide phase reference: git phases" {
         try guide_answer(arena, "", &.{.{
             .id = "c1",
             .name = "codemode",
-            .args_json = "{\"code\":\"tools.edit{path='a.txt',old='one',new='uno'}\"}",
+            .args_json = "{\"code\":\"edit{path='a.txt',old='one',new='uno'}\"}",
         }}),
         try guide_answer(arena, "", &.{.{
             .id = "b2",
@@ -4974,7 +4974,7 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
         try testing.expect(std.mem.find(u8, bodies[0], field) == null);
     }
     try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off for this model: " ++
-        "bash did not run. Call codemode and run it in the script: tools.bash{...}.") != null);
+        "bash did not run. Call codemode and run it in the script: bash{...}.") != null);
     try testing.expect(std.mem.find(u8, bodies[1], "read did not run") != null);
 }
 
@@ -5145,17 +5145,17 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
     const replies = [_]fake.Reply{
         .{ .recorded = one_call("direct", "checkpoint", "{\\\"goal\\\":\\\"refuse\\\"}") },
         .{ .recorded = one_call("blocked", "codemode", "{\\\"code\\\":\\\"return " ++
-            "tools.checkpoint{goal='blocked'}\\\"}") },
+            "checkpoint{goal='blocked'}\\\"}") },
         .{ .recorded = one_call("early", "codemode", "{\\\"code\\\":\\\"return " ++
-            "tools.rewind{report='too early', expect='fail'}\\\"}") },
+            "rewind{report='too early', expect='fail'}\\\"}") },
         .{ .recorded = one_call("mark", "codemode", "{\\\"code\\\":\\\"" ++
-            "text(tools.checkpoint{goal='find it'}); return 'checkpoint script finished'\\\"}") },
+            "text(checkpoint{goal='find it'}); return 'checkpoint script finished'\\\"}") },
         .{ .recorded = one_call("explore", "codemode", "{\\\"code\\\":\\\"" ++
             "return 'unneeded exploration'\\\"}") },
         // The second rewind can still use the checkpoint. Only its report takes effect.
         .{ .recorded = one_call("report", "codemode", "{\\\"code\\\":\\\"" ++
-            "text(tools.rewind{report='discarded first report'}); " ++
-            "return tools.rewind{report='bug at a.zig:7', brief='compact clue', " ++
+            "text(rewind{report='discarded first report'}); " ++
+            "return rewind{report='bug at a.zig:7', brief='compact clue', " ++
             "done=true, files=true, force=true}\\\"}") },
         .{ .script = .{ .text = "done" } },
     };
@@ -5193,7 +5193,7 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         const bodies = h.server.bodies.items;
         try testing.expectEqual(replies.len, bodies.len);
         // The codemode description is the reference's: it adds no checkpoint line.
-        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") == null);
+        try testing.expect(std.mem.find(u8, bodies[0], "checkpoint{goal=...}") == null);
         try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
         try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
         try testing.expect(std.mem.find(u8, bodies[1], "checkpoint did not run") != null);
@@ -5439,7 +5439,7 @@ const StreamProof = struct {
     }
 };
 
-const PROOF_PREFIX = "{\"code\":\"tools.proof{}\\nlocal value = 'stream proof'\\n";
+const PROOF_PREFIX = "{\"code\":\"proof{}\\nlocal value = 'stream proof'\\n";
 const PROOF_TAIL = "return value\"}";
 const PROOF_RESPONSE_START =
     "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":" ++
@@ -5884,7 +5884,7 @@ test "agent core: a streamed run's nested calls show live, while the script stil
     const arena = memory.allocator();
     const args = try std.json.Stringify.valueAlloc(
         arena,
-        "{\"code\":\"tools.proof{}\\ntools.proof{}\\nreturn 'live'\"}",
+        "{\"code\":\"proof{}\\nproof{}\\nreturn 'live'\"}",
         .{},
     );
     const first = try arena.print("{s}" ++
@@ -7761,12 +7761,12 @@ test "fold regions reference: a second note replaces the previous regions" {
     const source = "repo/src/a.odin";
     try dir.writeFile(io, .{ .sub_path = source, .data = REGIONS_SOURCE });
     const replies = [_]fake.Reply{
-        try fold_script(arena, "c1", "tools.edit{path=\"src/a.odin\", old=\"a\", " ++
+        try fold_script(arena, "c1", "edit{path=\"src/a.odin\", old=\"a\", " ++
             "new=\"keep :: proc() {}\"}"),
         // End the turn without using the reply reserved for the fold.
         .{ .script = .{ .text = "done" } },
         .{ .script = .{ .text = "" } },
-        try fold_script(arena, "c2", "tools.edit{path=\"src/a.odin\", old=\"a\", " ++
+        try fold_script(arena, "c2", "edit{path=\"src/a.odin\", old=\"a\", " ++
             "new=\"\\tx := 1\"}"),
         .{ .script = .{ .text = "ok" } },
         .{ .script = .{ .text = "model summary: no block\n\n" ++ REGIONS_HEAD ++
@@ -7881,8 +7881,8 @@ test "fold outline reference: the outline is kept and rebuilt on the next fold" 
     try outline_call(history, "edit", "{\"path\":\"src/a.odin\",\"old\":\"a\"," ++
         "\"new\":\"b\"}", &.{});
     try outline_call(history, "codemode", "{\"code\":\"local p=\\\"src/b.py\\\"\\n" ++
-        "tools.edit{path=p, old=\\\"x\\\", new=\\\"y\\\"}\\n" ++
-        "tools.write{path='notes.txt', content='z'}\"}", &.{
+        "edit{path=p, old=\\\"x\\\", new=\\\"y\\\"}\\n" ++
+        "write{path='notes.txt', content='z'}\"}", &.{
         .{ .tool_call = .{
             .id = "c1.1",
             .name = "edit",
@@ -8786,7 +8786,7 @@ fn foreground_status(route: StatusRoute) !void {
     else
         command;
     const script = try arena.print(
-        "tools.ls{{path='.'}}; return tools.bash{{command=[=[{s}]=]}}",
+        "grep{{path='.'}}; return run{{cmd=[=[{s}]=]}}",
         .{shell},
     );
     var h: Harness = undefined;

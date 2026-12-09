@@ -9,14 +9,12 @@ const Allocator = std.mem.Allocator;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",      "print",    "store",    "load",        "around",
-    "outline",   "region",   "refs",     "where",       "claim",
-    "check",     "tests",    "headless", "steps",       "gate",
-    "git",       "git_data", "stacks",   "tail",        "wait_for",
-    "procs",     "search",   "decision", "me",          "parent",
-    "siblings",  "db",       "query",    "transcript",  "read_all",
-    "read_json", "jsonl",    "lines",    "replace_all", "edit_files",
-    "signature", "outcome",  "await",    "fmt",
+    "text",       "print", "store",    "load",      "claim",
+    "check",      "tests", "headless", "steps",     "gate",
+    "git",        "stacks", "wait_for", "procs",     "search",
+    "decision",   "me",    "parent",   "siblings",  "db",
+    "query",      "transcript", "lines", "signature", "outcome",
+    "fmt",
 };
 
 /// File/volume fact helpers checked for close typos without altering the recorded HELPERS list.
@@ -48,7 +46,7 @@ pub fn hint_for(
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
     if (has(msg, NATIVE_ASYNC_ERROR)) return NATIVE_ASYNC_HINT;
-    if (has(msg, "git: unknown field ") or has(msg, "git_data: unknown field ")) {
+    if (has(msg, "git: unknown field ")) {
         return "git{} includes a diff stat; git{staged=true, hunks=true} shows index-only " ++
             "changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use " ++
             "rev=\"HEAD\" for one commit or range=\"A..B\" for a range. stat/diff/patch are " ++
@@ -273,13 +271,13 @@ pub fn hint_for(
         return "string.lines(s) is an iterator, not a table, so it cannot be indexed. First " ++
             "line: local root; for l in string.lines(r) do root = l; break end.";
     }
-    // #rows or rows[i] where rows = jsonl(p): an iterator is a function
+    // #rows or rows[i] where rows = lines(p): an iterator is a function
     if (has(msg, "attempt to get length of a function value") or has(
         msg,
         "attempt to index a function value (local",
     ) or has(msg, "attempt to index a function value (global")) {
-        return "jsonl, lines, string.lines and gmatch return an iterator (a function), not a " ++
-            "table: collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), " ++
+        return "lines, string.lines and gmatch return an iterator (a function), not a " ++
+            "table: collect it first (local t = {}; for l in lines(p) do t[#t + 1] = l end), " ++
             "then #t and t[i] work.";
     }
     // a loop of reads or edits over many files: one call does many (the call limit's message)
@@ -320,9 +318,9 @@ pub fn hint_for(
             );
         }
     }
-    // read_all(l) for each line of run/bash text reaches its last line, the facts line
+    // read(l) for each line of run{} text reaches its last line, the facts line
     if (has(msg, "([exit ") and has(msg, "cannot read")) {
-        return "that path is the \"[exit 0 · N ms]\" line that ends run{}/bash{} text: list " ++
+        return "that path is the \"[exit 0 · N ms]\" line that ends run{} text: list " ++
             "files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines " ++
             "that start with \"[exit\".";
     }
@@ -332,12 +330,11 @@ pub fn hint_for(
             const logs = try redirect_paths(arena, code);
             if (logs.len > 0) return arena.print(
                 "the command sent its output to a file, so the error shows none: read why it " ++
-                    "failed with tail{{path={s}, n=30}} (or tail{{path=..., match=\"error\"}}).",
+                    "failed with read{{path={s}, tail=30}} (or read{{path=..., tail=30, match=\"error\"}}).",
                 .{logs},
             );
         }
-        if (has(code, "run{") or has(code, "run(") or
-            has(code, "tools.bash") or has(code, "async.bash")) return "a non-zero exit is an " ++
+        if (has(code, "run{") or has(code, "run(")) return "a non-zero exit is an " ++
             "error: end the command with || true, or use local ok, out = pcall(run, " ++
             "{cmd=...}).";
     }
@@ -355,10 +352,7 @@ pub fn hint_for(
             "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
             "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.";
     }
-    // tools.raed{...}: the missing field names a tool the script wrote as tools.NAME or async.NAME
-    if (quoted_after(msg, "a nil value (field '")) |name| {
-        if (try unknown_tool_hint(arena, code, name, known)) |h| return h;
-    }
+
     // s:trim_space(), s:startswith(x): string functions of other languages
     for (
         [_][]const u8{
@@ -449,62 +443,7 @@ const StringFunction =
 /// Global functions of other languages.
 const OtherGlobal = enum { append, push, len, join, split };
 
-/// `tools.NAME` or `async.NAME` the script wrote, where NAME is no tool: the closest tool or
-/// helper; null when the script has no such call.
-fn unknown_tool_hint(
-    arena: Allocator,
-    code: []const u8,
-    name: []const u8,
-    known: []const []const u8,
-) Allocator.Error!?[]const u8 {
-    if (std.mem.eql(u8, name, "lsp_references") and contains(known, "lsp")) {
-        return "there is no tool \"lsp_references\"; use " ++
-            "lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. " ++
-            "Discover the source file first; path must not be a folder.";
-    }
-    const written = has(code, try arena.print("tools.{s}", .{name})) or has(
-        code,
-        try arena.print("async.{s}", .{name}),
-    );
-    if (!written) return null;
-    var best: []const u8 = "";
-    var best_distance: usize = std.math.maxInt(usize);
-    for (known) |k| {
-        const d = edit_distance(name, k);
-        if (d < best_distance) {
-            best = k;
-            best_distance = d;
-        }
-    }
-    for (HELPERS) |h| {
-        const d = edit_distance(name, h);
-        if (d < best_distance) {
-            best = h;
-            best_distance = d;
-        }
-    }
-    // lsp_references: the tool its first word names (lsp), with the rest as an argument
-    for (known) |k| {
-        if (std.mem.startsWith(u8, name, k) and name.len > k.len and name[k.len] == '_') {
-            best = k;
-            best_distance = 0;
-        }
-    }
-    if (best_distance > name.len / 2) return try arena.print(
-        "there is no tool \"{s}\": ALL_TOOLS lists the tools, signature(name) shows a call's " ++
-            "fields.",
-        .{name},
-    );
-    if (contains(&HELPERS, best)) return try arena.print(
-        "there is no tool \"{s}\"; the closest is {s}: call {s}{{...}} directly.",
-        .{ name, best, best },
-    );
-    if (best.len > 0) return try arena.print(
-        "there is no tool \"{s}\"; the closest is {s}: signature(\"{s}\") shows its arguments.",
-        .{ name, best, best },
-    );
-    return null;
-}
+
 
 /// A called global that is nil: a tool called without `tools.`, a function of another language,
 /// or the closest helpers and tools.
@@ -1458,7 +1397,7 @@ fn nudge_tail(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
     return .{
         .kind = .tail,
         .text = try arena.print(
-            "hint: avoid tail in bash. Next step: text(tail{{path={f}, n={d}}})",
+            "hint: avoid tail in bash. Next step: text(read{{path={f}, tail={d}}})",
             .{ std.json.fmt(path, .{}), n },
         ),
     };
@@ -1692,7 +1631,7 @@ fn nudge_jq(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
         .kind = .jq,
         .text = try arena.print(
             "hint: avoid jq in bash. Next step: text(query{{from=\"json\", path={f}}}) or " ++
-                "read_json({f})",
+                "read{{path={f}, json=true}}",
             .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
         ),
     };
@@ -1964,7 +1903,7 @@ test "codemode hint: an unknown global names the closest bare globals" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "there is no lenn; the closest: text, load, refs. help(\"lenn\") or signature(name) " ++
+        "there is no lenn; the closest: text, load, me. help(\"lenn\") or signature(name) " ++
             "shows a call's fields.",
         try hint(
             arena,
@@ -1989,14 +1928,6 @@ test "codemode hint: an unknown global names the closest bare globals" {
             "[string \"codemode\"]:1: attempt to call a nil value (global 'len')",
         ),
     );
-    try testing.expectEqualStrings(
-        "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.",
-        try hint(
-            arena,
-            "tools.raed{}",
-            "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')",
-        ),
-    );
 }
 
 test "codemode hint: an unknown global with no near name lists the helpers in a fixed order" {
@@ -2004,14 +1935,10 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "there is no zzqqxxyyww: built-in helpers include text, print, store, load, around, " ++
-            "outline, " ++
-            "region, refs, where, claim, check, tests, headless, steps, gate, git, git_data, " ++
-            "stacks, tail, wait_for, procs, search, decision, me, " ++
-            "parent, siblings, db, query, " ++
-            "transcript, read_all, read_json, " ++
-            "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
-            "call help(\"...\") to search all calls.",
+        "there is no zzqqxxyyww: built-in helpers include text, print, store, load, claim, " ++
+            "check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
+            "decision, me, parent, siblings, db, query, transcript, lines, signature, outcome, " ++
+            "fmt; call help(\"...\") to search all calls.",
         try hint(
             arena,
             "zzqqxxyyww()",
@@ -2046,10 +1973,10 @@ test "codemode hint: a failed bash names the exit and the log; a long string clo
     );
     try testing.expectEqualStrings(
         "the command sent its output to a file, so the error shows none: read why it failed " ++
-            "with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).",
+            "with read{path=\"build/x.log\", tail=30} (or read{path=..., tail=30, match=\"error\"}).",
         try hint(
             arena,
-            "tools.bash{command='make > build/x.log 2>&1'}",
+            "run{cmd='make > build/x.log 2>&1'}",
             "(no output)\n[exit 2 · 2 ms]",
         ),
     );
@@ -2309,15 +2236,15 @@ test "codemode hint: the length of an iterator" {
         "",
         "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')",
         &.{},
-        "jsonl, lines, string.lines and gmatch return an iterator (a function), not a table: " ++
-            "collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), then #t " ++
+        "lines, string.lines and gmatch return an iterator (a function), not a table: " ++
+            "collect it first (local t = {}; for l in lines(p) do t[#t + 1] = l end), then #t " ++
             "and t[i] work.",
     );
 }
 
 test "codemode hint: the tool call limit" {
     try expect_hint(
-        "for _,f in ipairs(files) do read_all(f) end",
+        "for _,f in ipairs(files) do read{path=f, whole=true} end",
         "tool call limit (65536)",
         &.{},
         "a script has a tool call limit: do many files in one call (grep{} over a folder, " ++
@@ -2349,7 +2276,7 @@ test "codemode hint: code pasted into a quoted string" {
 
 test "codemode hint: an unquoted format string in the shell" {
     try expect_hint(
-        "tools.bash{command='git log --format=%h|%s'}",
+        "run{cmd='git log --format=%h|%s'}",
         "[exit 127 · 3 ms]\nsh: %s: command not found",
         &.{},
         "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and " ++
@@ -2368,11 +2295,11 @@ test "codemode hint: a script call written as a shell command" {
 
 test "codemode hint: the facts line of bash text read as a path" {
     try expect_hint(
-        "for l in string.lines(run{cmd=\"ls\"}) do read_all(l) end",
-        "[string \"codemode\"]:40: read_all([exit 0 · 15 ms]): cannot read /tmp/w/[exit 0 · " ++
+        "for l in string.lines(run{cmd=\"ls\"}) do read(l) end",
+        "[string \"codemode\"]:40: read([exit 0 · 15 ms]): cannot read /tmp/w/[exit 0 · " ++
             "15 ms]: Not_Exist",
         &.{},
-        "that path is the \"[exit 0 · N ms]\" line that ends run{}/bash{} text: list " ++
+        "that path is the \"[exit 0 · N ms]\" line that ends run{} text: list " ++
             "files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines that start " ++
             "with \"[exit\".",
     );
@@ -2398,36 +2325,7 @@ test "codemode hint: lines or items of a text result" {
     );
 }
 
-test "codemode hint: a misspelt tool names the closest tool or helper" {
-    try expect_hint(
-        "tools.raed{path='a'}",
-        "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')",
-        &KNOWN,
-        "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.",
-    );
-    try expect_hint(
-        "tools.replace_al{}",
-        "[string \"codemode\"]:1: attempt to call a nil value (field 'replace_al')",
-        &KNOWN,
-        "there is no tool \"replace_al\"; the closest is replace_all: call " ++
-            "replace_all{...} directly.",
-    );
-    try expect_hint(
-        "tools.lsp_references{}",
-        "[string \"codemode\"]:1: attempt to call a nil value (field 'lsp_references')",
-        &KNOWN,
-        "there is no tool \"lsp_references\"; use " ++
-            "lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. " ++
-            "Discover the source file first; path must not be a folder.",
-    );
-    try expect_hint(
-        "tools.zzzzzzzz{}",
-        "[string \"codemode\"]:1: attempt to call a nil value (field 'zzzzzzzz')",
-        &KNOWN,
-        "there is no tool \"zzzzzzzz\": ALL_TOOLS lists the tools, signature(name) shows a " ++
-            "call's fields.",
-    );
-}
+
 
 test "codemode hint: string functions of other languages" {
     try expect_hint(
@@ -2526,24 +2424,24 @@ test "codemode hint: an unknown global of other languages" {
 
 test "codemode hint: an unknown global names at most 3 near names, helpers before tools at each distance" {
     const known = [_][]const u8{
-        "tail3",
-        "tail4",
-        "tail22x",
+        "gate3",
+        "gate4",
+        "gate22x",
     };
-    // Distance 1: the helper tail, then the tools; the third name ends the list.
+    // Distance 1: the helper gate, then the tools; the third name ends the list.
     try expect_hint(
-        "tail2{}",
-        global_msg("tail2"),
+        "gate2{}",
+        global_msg("gate2"),
         &known,
-        "there is no tail2; the closest: tail, tail3, tail4. help(\"tail2\") or " ++
+        "there is no gate2; the closest: gate, gate3, gate4. help(\"gate2\") or " ++
             "signature(name) shows a call's fields.",
     );
     // A tool at distance 1 comes before a helper at distance 2.
     try expect_hint(
-        "tail22{}",
-        global_msg("tail22"),
+        "gate22{}",
+        global_msg("gate22"),
         &known,
-        "there is no tail22; the closest: tail22x, tail, tail3. help(\"tail22\") or " ++
+        "there is no gate22; the closest: gate22x, gate, gate3. help(\"gate22\") or " ++
             "signature(name) shows a call's fields.",
     );
 }
@@ -2555,7 +2453,7 @@ test "reference contract: codemode audit hints" {
     const arena = memory.allocator();
     const limit = try hint_for(
         arena,
-        "for _,f in ipairs(files) do read_all(f) end",
+        "for _,f in ipairs(files) do read{path=f, whole=true} end",
         "tool call limit (65536)",
         &.{},
     );
@@ -2575,7 +2473,7 @@ test "reference contract: codemode audit hints" {
         "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')",
         &.{},
     );
-    const collect = "for v in jsonl(p) do t[#t + 1] = v end";
+    const collect = "for l in lines(p) do t[#t + 1] = l end";
     try testing.expect(std.mem.find(u8, iterator, collect) != null);
 }
 
@@ -3528,7 +3426,7 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
         .{
             .cmd = "tail -n 40 run.log",
             .kind = .tail,
-            .expect_sub = "tail{path=\"run.log\", n=40}",
+            .expect_sub = "read{path=\"run.log\", tail=40}",
         },
         .{
             .cmd = "sed -n '10,20p' docs/spec.md",

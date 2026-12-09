@@ -1089,27 +1089,24 @@ test "reference contract: prefetch schema misses" {
 // reference: src/codemode/prefetch_test.odin:8
 test "ledger prefetch: literal reads before the edit have canonical arguments" {
     const source =
-        "local x = \"a\"\n-- tools.edit{path=\"in a comment\"}\n" ++
-        "local s = \"tools.bash{}\"\n" ++
-        "text(tools.read{path = \"src/a.odin\", offset = 10, limit = -1})\n" ++
-        "local h = async.grep({pattern = [=[a\\.b]=], path = 'src', " ++
+        "local x = \"a\"\n-- edit{path=\"in a comment\"}\n" ++
+        "local s = \"run{}\"\n" ++
+        "text(read{path = \"src/a.odin\", offset = 10, limit = -1})\n" ++
+        "local h = grep({pattern = [=[a\\.b]=], path = 'src', " ++
         "[\"in\"] = {\"x\", 'y'}, ignoreCase = true})\n" ++
-        \\tools.read{path = x}
-        \\tools.read({path = "q"}, {structured = true})
-        \\read_all("b.txt")
-        \\outline "c.odin"
-        \\around{path = "d.odin", pattern = "p", max = 5}
+        \\read{path = x}
+        \\read({path = "q"}, {structured = true})
+        \\read{path = "c.odin", outline = true}
         \\git{}
-        \\git_data{log = 3}
-        \\tools.ls{path = "a" .. "b"}
-        \\tools.edit{path = "e"}
-        \\tools.read{path = "after"}
+        \\git{log = 3}
+        \\grep{path = "a" .. "b"}
+        \\edit{path = "e"}
+        \\read{path = "after"}
         ;
     const tools = [_]catalog_module.Tool{
         .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read },
         .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
         .{ .name = "git_state", .description = "", .schema_json = "{}", .effect = .read },
-        .{ .name = "ls", .description = "", .schema_json = "{}", .effect = .read },
         .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
     };
     var fixture: PrefetchFixture = .{ .tools = &tools };
@@ -1123,13 +1120,10 @@ test "ledger prefetch: literal reads before the edit have canonical arguments" {
         "grep {\"ignoreCase\":true,\"in\":[\"x\",\"y\"],\"path\":\"src\",\"pattern\":\"a\\\\.b\"}",
         "read {\"path\":\"a\"}",
         "read {\"path\":\"q\",\"raw\":true}",
-        "read {\"byte\":0,\"bytes\":true,\"path\":\"b.txt\",\"whole\":true}",
         "read {\"outline\":true,\"path\":\"c.odin\"}",
-        "grep {\"expand\":\"none\",\"limit\":5,\"list\":true," ++
-            "\"path\":\"d.odin\",\"pattern\":\"p\"}",
         "git_state {}",
         "git_state {\"log\":3}",
-        "ls {\"path\":\"ab\"}",
+        "grep {\"path\":\"ab\"}",
     };
     const calls = stream.reads();
     errdefer std.debug.print("prefetch calls: {any}\n", .{calls});
@@ -1147,82 +1141,68 @@ test "ledger prefetch: AST boundaries" {
     const cases = [_]struct { source: []const u8, want: []const []const u8 = &.{} }{
         .{
             .source = "local p=(\"src/\" .. \"main.odin\"); local n=(12); " ++
-                "tools.read{path=p,offset=n}",
+                "read{path=p,offset=n}",
             .want = &.{"read {\"offset\":12,\"path\":\"src/main.odin\"}"},
         },
         .{
-            .source = "local p=\"a\";local p=(p .. \"b\");read_all(p)",
-            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"ab\",\"whole\":true}"},
-        },
-        .{
-            .source = "local p=\"a\";read_all(p);p=\"b\";read_all(p)",
-            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"a\",\"whole\":true}"},
-        },
-        .{ .source = "local p=\"a\";local p=missing;read_all(p)" },
-        .{ .source = "local tools={};tools.read{path=\"a\"}" },
-        .{ .source = "local async={};async.read{path=\"a\"}" },
-        .{ .source = "local read_all=function() end;read_all(\"a\")" },
-        .{ .source = "local p=\"a\";do local p=\"b\";read_all(p) end;read_all(p)" },
-        .{ .source = "if true then read_all(\"a\") end;read_all(\"b\")" },
-        .{ .source = "for i=1,2 do read_all(\"a\") end;read_all(\"b\")" },
-        .{ .source = "while false do read_all(\"a\") end;read_all(\"b\")" },
-        .{ .source = "local function f() read_all(\"a\") end;read_all(\"b\")" },
-        .{ .source = "function f() read_all(\"a\") end;read_all(\"b\")" },
-        .{
-            .source = "local f=function() read_all(\"never\") end;read_all(\"active\")",
-            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"active\",\"whole\":true}"},
-        },
-        .{ .source = "local a,b=\"a\",\"b\";read_all(a)" },
-        .{
-            .source = "local states, tracking, attempts = {}, {}, {};" ++
-                "tools.read{path=\"a\"};tools.read{path=\"b\"};",
-            .want = &.{},
-        },
-        .{
-            .source = "tools.read{path=\"a\"};gate{};tools.read{path=\"b\"}",
-            .want = &.{"read {\"path\":\"a\"}"},
-        },
-        .{ .source = "local p=unknown();read_all(p);read_all(\"b\")" },
-        .{
-            .source = "unknown(tools.read{path=\"a\"});tools.read{path=\"b\"}",
-            .want = &.{"read {\"path\":\"a\"}"},
-        },
-        .{ .source = "tools.read{path=unknown()};tools.read{path=\"b\"}" },
-        .{ .source = "local x=false and tools.read{path=\"never\"};tools.read{path=\"b\"}" },
-        .{ .source = "local x=true or tools.read{path=\"never\"};tools.read{path=\"b\"}" },
-        .{ .source = "tools.read = function() end;tools.read{path=\"a\"}" },
-        .{ .source = "local t={path=\"a\"};tools.read(t)" },
-        .{ .source = "local path=\"other\";tools.read{[path]=\"a\"}" },
-        .{ .source = "tools:read{path=\"a\"}" },
-        .{ .source = "local k=\"read\";tools[k]{path=\"a\"}" },
-        .{
-            .source = "((tools[\"read\"])){[\"path\"]=(\"a\" .. \"b\")}",
+            .source = "local p=\"a\";local p=(p .. \"b\");read{path=p}",
             .want = &.{"read {\"path\":\"ab\"}"},
         },
         .{
-            .source = "async[\"ymir__read\"]{path=\"a\"}",
+            .source = "local p=\"a\";read{path=p};p=\"b\";read{path=p}",
             .want = &.{"read {\"path\":\"a\"}"},
         },
-        .{ .source = "tools.mcp__ymir__ymir__read{path=\"a\"}" },
-        .{ .source = "read_all(\"a\",tools.edit{path=\"b\"});tools.read{path=\"c\"}" },
+        .{ .source = "local p=\"a\";local p=missing;read{path=p}" },
+        .{ .source = "local read=function() end;read{path=\"a\"}" },
+        .{ .source = "local p=\"a\";do local p=\"b\";read{path=p} end;read{path=p}" },
+        .{ .source = "if true then read{path=\"a\"} end;read{path=\"b\"}" },
+        .{ .source = "for i=1,2 do read{path=\"a\"} end;read{path=\"b\"}" },
+        .{ .source = "while false do read{path=\"a\"} end;read{path=\"b\"}" },
+        .{ .source = "local function f() read{path=\"a\"} end;read{path=\"b\"}" },
+        .{ .source = "function f() read{path=\"a\"} end;read{path=\"b\"}" },
         .{
-            .source = "read_all(\"a\",read_all(\"b\"))",
-            .want = &.{"read {\"byte\":0,\"bytes\":true,\"path\":\"b\",\"whole\":true}"},
+            .source = "local f=function() read{path=\"never\"} end;read{path=\"active\"}",
+            .want = &.{"read {\"path\":\"active\"}"},
         },
-        .{ .source = "tools.read({path=\"a\"},{structured=true,limit=3})" },
-        .{ .source = "tools.read({path=\"a\"},{structured=\"yes\"})" },
-        .{ .source = "tools.read{path=\"a\",[1]=\"mixed\"}" },
+        .{ .source = "local a,b=\"a\",\"b\";read{path=a}" },
         .{
-            .source = "tools.read{path=\"a\",path=\"b\",offset=nil}",
+            .source = "local states, tracking, attempts = {}, {}, {};" ++
+                "read{path=\"a\"};read{path=\"b\"};",
+            .want = &.{},
+        },
+        .{
+            .source = "read{path=\"a\"};gate{};read{path=\"b\"}",
+            .want = &.{"read {\"path\":\"a\"}"},
+        },
+        .{ .source = "local p=unknown();read{path=p};read{path=\"b\"}" },
+        .{
+            .source = "unknown(read{path=\"a\"});read{path=\"b\"}",
+            .want = &.{"read {\"path\":\"a\"}"},
+        },
+        .{ .source = "read{path=unknown()};read{path=\"b\"}" },
+        .{ .source = "local x=false and read{path=\"never\"};read{path=\"b\"}" },
+        .{ .source = "local x=true or read{path=\"never\"};read{path=\"b\"}" },
+        .{ .source = "local t={path=\"a\"};read(t)" },
+        .{ .source = "local path=\"other\";read{[path]=\"a\"}" },
+        .{
+            .source = "((read)){[\"path\"]=(\"a\" .. \"b\")}",
+            .want = &.{"read {\"path\":\"ab\"}"},
+        },
+        .{ .source = "read({path=\"a\"},edit{path=\"b\"});read{path=\"c\"}" },
+        .{ .source = "read({path=\"a\"},{structured=true,limit=3})" },
+        .{ .source = "read({path=\"a\"},{structured=\"yes\"})" },
+        .{ .source = "read{path=\"a\",[1]=\"mixed\"}" },
+        .{
+            .source = "read{path=\"a\",path=\"b\",offset=nil}",
             .want = &.{"read {\"path\":\"b\"}"},
         },
         .{
-            .source = "tools.read{path=\"a\"}; -- tools.edit{}\nlocal s=[==[tools.edit{};" ++
-                "tools.read{path=\"fake\"}]==];tools.read{path=\"b\"}",
+            .source = "read{path=\"a\"}; -- edit{}\nlocal s=[==[edit{};" ++
+                "read{path=\"fake\"}]==];read{path=\"b\"}",
             .want = &.{ "read {\"path\":\"a\"}", "read {\"path\":\"b\"}" },
         },
-        .{ .source = "tools.read{path=\"a\"}; if" },
-        .{ .source = "tools.read{path=\"a\",limit=1.5}" },
+        .{ .source = "read{path=\"a\"}; if" },
+        .{ .source = "read{path=\"a\",limit=1.5}" },
     };
     var parser: Parser = undefined;
     parser.init(testing.allocator);

@@ -37,12 +37,12 @@ pub const SOCKET_NAME = "server.sock";
 pub const AGY_INLINE_PYTHON =
     "codemode: inline Python (python -c, python - <<EOF, a Python heredoc) " ++
     "does not run in this session; no code ran. Do that work in Lua: json.decode, " ++
-    "read_json, jsonl, string.*, re.*, loops. Running a project's own .py file or " ++
-    "its test command is fine.";
+    "read{path=..., json=true}, read{path=..., jsonl=true}, string.*, re.*, loops. " ++
+    "Running a project's own .py file or its test command is fine.";
 
 /// Hint appended to a Lua syntax error when the `lua_hint` call filter is enabled.
 pub const AGY_LUA_HINT =
-    "\nhint: `code` is Lua 5.4, not Python: local r = tools.read{path=\"a.odin\"}; " ++
+    "\nhint: `code` is Lua 5.4, not Python: local r = read{path=\"a.zig\"}; " ++
     "text(r). Long strings: [=[...]=]; no import, def, f-strings or print(default_api...).";
 
 const SYNTAX_ERROR_MARKER = "syntax error: no code ran";
@@ -379,8 +379,8 @@ pub fn is_inline_python_command(command: []const u8) bool {
 }
 
 /// Detects inline Python invocations ONLY inside shell command arguments of a Lua codemode script
-/// (`tools.bash`, `tools.powershell`, and `steps` commands), never in prose string literals
-/// passed to `subagent.code`, `tools.edit`, `tools.grep`, or Lua comments.
+/// (`run` and `steps` commands), never in prose string literals passed to `subagent.code`,
+/// `edit`, `grep`, or Lua comments.
 pub fn is_inline_python(code: []const u8) bool {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
@@ -397,7 +397,7 @@ fn is_inline_python_with_allocator(arena: Allocator, code: []const u8) Allocator
     const tree = &parser.ast;
 
     // Collect constant string bindings of local variables so indirect shell invocations
-    // (`local c = ...; tools.bash{command=c}`) are still caught without flagging prose locals.
+    // (`local c = ...; run{cmd=c}`) are still caught without flagging prose locals.
     var locals: std.AutoHashMapUnmanaged(lua_ast.VarId, []const u8) = .empty;
     const node_count: u32 = @intCast(tree.nodes.len);
     for (0..node_count) |raw_id| {
@@ -451,45 +451,21 @@ fn is_inline_python_with_allocator(arena: Allocator, code: []const u8) Allocator
 }
 
 const ShellCallKind = enum { bash_tool, steps_helper };
-const ShellGlobal = enum { steps, tools };
-const ShellToolField = enum { bash, powershell };
+const ShellGlobal = enum { steps, run };
 const CommandField = enum { command, cmd };
 
 fn shell_call_kind(tree: *const lua_ast.Ast, callee_id: lua_ast.NodeId) ?ShellCallKind {
     const callee = tree.full(callee_id);
-    switch (callee.kind) {
-        .global => {
-            const global = std.meta.stringToEnum(
-                ShellGlobal,
-                tree.name_text(callee.name),
-            ) orelse return null;
-            return switch (global) {
-                .steps => .steps_helper,
-                .tools => null,
-            };
+    return switch (callee.kind) {
+        .global => switch (std.meta.stringToEnum(
+            ShellGlobal,
+            tree.name_text(callee.name),
+        ) orelse return null) {
+            .steps => .steps_helper,
+            .run => .bash_tool,
         },
-        .index => {
-            const base = tree.full(callee.a);
-            const is_tools = switch (base.kind) {
-                .global, .local => std.meta.stringToEnum(
-                    ShellGlobal,
-                    tree.name_text(base.name),
-                ) == .tools,
-                else => false,
-            };
-            if (!is_tools) return null;
-            const key_node = tree.full(callee.b);
-            if (key_node.kind != .string) return null;
-            const field = std.meta.stringToEnum(
-                ShellToolField,
-                tree.str_text(@intCast(key_node.v)),
-            ) orelse return null;
-            return switch (field) {
-                .bash, .powershell => .bash_tool,
-            };
-        },
-        else => return null,
-    }
+        else => null,
+    };
 }
 
 fn check_bash_arg(
@@ -1934,38 +1910,38 @@ test "backend_mcp: call_filters refuse inline_python and append lua_hint on synt
     const io = std.testing.io;
 
     // Direct detector checks (positive and negative cases).
-    try std.testing.expect(is_inline_python("tools.bash{command=\"python -c 'print(1)'\"}"));
-    try std.testing.expect(is_inline_python("tools.bash{command=\"python3.11 -c'x'\"}"));
-    const heredoc_sample = "tools.bash{command=\"python3 - <<EOF\\nprint(1)\\nEOF\"}";
+    try std.testing.expect(is_inline_python("run{cmd=\"python -c 'print(1)'\"}"));
+    try std.testing.expect(is_inline_python("run{cmd=\"python3.11 -c'x'\"}"));
+    const heredoc_sample = "run{cmd=\"python3 - <<EOF\\nprint(1)\\nEOF\"}";
     try std.testing.expect(is_inline_python(heredoc_sample));
-    try std.testing.expect(is_inline_python("tools.bash{command=\"python <<EOF\"}"));
-    try std.testing.expect(is_inline_python("tools.bash{command=\"python3 -\"}"));
+    try std.testing.expect(is_inline_python("run{cmd=\"python <<EOF\"}"));
+    try std.testing.expect(is_inline_python("run{cmd=\"python3 -\"}"));
     try std.testing.expect(is_inline_python_command("python3 -"));
-    try std.testing.expect(is_inline_python("tools.bash{command=[=[python3 -c 'print(1)']=]}"));
-    try std.testing.expect(is_inline_python("tools.powershell{command=\"python -c 'x'\"}"));
+    try std.testing.expect(is_inline_python("run{cmd=[=[python3 -c 'print(1)']=]}"));
+    try std.testing.expect(is_inline_python("run{command=\"python -c 'x'\"}"));
     try std.testing.expect(is_inline_python("steps{{\"run\", \"python3 -c 1\"}}"));
     try std.testing.expect(is_inline_python(
-        "local cmd = \"python3 -c 1\"; tools.bash{command=cmd}",
+        "local cmd = \"python3 -c 1\"; run{cmd=cmd}",
     ));
     try std.testing.expect(is_inline_python(
-        "tools.bash{command=\"echo a && \" .. \"python -c 1\"}",
+        "run{cmd=\"echo a && \" .. \"python -c 1\"}",
     ));
-    try std.testing.expect(!is_inline_python("tools.bash{command=\"python3 tests/run.py\"}"));
-    try std.testing.expect(!is_inline_python("tools.bash{command=\"python -m pytest\"}"));
+    try std.testing.expect(!is_inline_python("run{cmd=\"python3 tests/run.py\"}"));
+    try std.testing.expect(!is_inline_python("run{cmd=\"python -m pytest\"}"));
     try std.testing.expect(!is_inline_python("local python_ver = 3"));
-    // Non-bash string literals, prose briefs, edits, greps, and comments must NOT be refused.
+    // Non-shell string literals, prose briefs, edits, greps, and comments must NOT be refused.
     try std.testing.expect(!is_inline_python(
         "subagent.code{task=\"Never run python3 -c in bash\", " ++
             "accept={\"ok\"}, scout_skip=\"docs\"}",
     ));
     try std.testing.expect(!is_inline_python(
-        "tools.edit{path=\"doc.md\", old=\"a\", new=\"python -c 'print(1)'\"}",
+        "edit{path=\"doc.md\", old=\"a\", new=\"python -c 'print(1)'\"}",
     ));
     try std.testing.expect(!is_inline_python(
-        "tools.grep{pattern=\"python3 -c\", path=\"server\"}",
+        "grep{pattern=\"python3 -c\", path=\"server\"}",
     ));
     try std.testing.expect(!is_inline_python("local note = \"python - <<EOF\"; text(note)"));
-    try std.testing.expect(!is_inline_python("-- python3 -c comment\ntools.read{path=\"a.zig\"}"));
+    try std.testing.expect(!is_inline_python("-- python3 -c comment\nread{path=\"a.zig\"}"));
 
     var ctx: TestRunnerCtx = .{
         .gpa = gpa,
@@ -1989,7 +1965,7 @@ test "backend_mcp: call_filters refuse inline_python and append lua_hint on synt
     const py_reply = (try server.handle_line(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"," ++
             "\"params\":{\"name\":\"codemode\"," ++
-            "\"arguments\":{\"code\":\"tools.bash{command='python3 -c 1'}\"}}}",
+            "\"arguments\":{\"code\":\"run{cmd='python3 -c 1'}\"}}}",
     )).?;
     defer gpa.free(py_reply);
     try std.testing.expectEqual(@as(u32, 0), ctx.call_count.load(.acquire));

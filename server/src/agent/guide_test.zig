@@ -274,7 +274,7 @@ test "guide hint reference search" {
     var scouted: Guide = .init(testing.allocator);
     defer scouted.deinit();
     _ = try hint_batch(&scouted, &arena, HINT_CONTEXT, &.{.{
-        .name = "scout",
+        .name = "query",
         .text = "Evidence s1-ab (scope: src; files as of now).",
     }});
     try expect_no_hint_prefix(prefix, try hint_batch(&scouted, &arena, HINT_CONTEXT, &.{grep}));
@@ -480,7 +480,7 @@ test "guide: a plan create result gives the plan id to the delegation hint" {
     try testing.expectEqualStrings(
         PREFIX ++ (comptime TEXT.get(.delegate)) ++
             "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=1, " ++
-            "step=1, scout={{path=\"<the folder step 1 changes>\"}}})",
+            "step=1, query={{path=\"<the folder step 1 changes>\"}}})",
         try run_batch(&guide, &arena, context, &calls),
     );
 }
@@ -683,7 +683,7 @@ test "guide hint reference clone" {
     var a: Guide = .init(testing.allocator);
     defer a.deinit();
     const scout: Call = .{
-        .name = "scout",
+        .name = "query",
         .args = "{\"path\":\"src\"}",
         .text = "Evidence s1-ab (scope: src; files as of now). Rows are verbatim.",
     };
@@ -694,7 +694,7 @@ test "guide hint reference clone" {
         "only. s1-ab (src) is already in this session: a clone hands it to the next subagent " ++
         "without a rerun. Limit: a clone is the stored result; the subagent sees which files " ++
         "changed since.\nsubagent.code{task=[=[<goal, scope, check, report>]=], " ++
-        "scout={{clone=\"s1-ab\"}}}";
+        "query={{clone=\"s1-ab\"}}}";
     try testing.expectEqualStrings(expected, try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}));
     try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}), "clone="));
     var b: Guide = .init(testing.allocator);
@@ -703,7 +703,7 @@ test "guide hint reference clone" {
     var c: Guide = .init(testing.allocator);
     defer c.deinit();
     _ = try hint_batch(&c, &arena, HINT_CONTEXT, &.{.{
-        .name = "scout",
+        .name = "query",
         .text = "Evidence s2-cd (scope: lib; files as of now).",
     }});
     try testing.expect(!has(try hint_batch(&c, &arena, HINT_CONTEXT, &.{skip}), "clone="));
@@ -734,9 +734,9 @@ test "guide hint reference delegate" {
     try testing.expectEqualStrings(
         prefix ++
             "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=912, step=1, " ++
-            "scout={{path=\"<the folder step 1 changes>\"}}})" ++
+            "query={{path=\"<the folder step 1 changes>\"}}})" ++
             "\ntext(subagent.code{task=[=[<the brief of step 3>]=], plan=912, step=3, " ++
-            "scout={{path=\"<the folder step 3 changes>\"}}})",
+            "query={{path=\"<the folder step 3 changes>\"}}})",
         try hint_batch(&a, &arena, context, &.{create}),
     );
     var c: Guide = .init(testing.allocator);
@@ -744,7 +744,7 @@ test "guide hint reference delegate" {
     var clone_context = HINT_CONTEXT;
     clone_context.plan = 7;
     _ = try hint_batch(&c, &arena, clone_context, &.{.{
-        .name = "scout",
+        .name = "query",
         .args = "{\"path\":\"src\"}",
         .text = "Evidence s1-ab (scope: src; files as of now).",
     }});
@@ -752,7 +752,7 @@ test "guide hint reference delegate" {
         .name = "plan",
         .args = "{\"action\":\"create\",\"title\":\"x\",\"steps\":[\"a\"]}",
     }});
-    try expect_hint_fragment("plan=7, step=1, scout={{clone=\"s1-ab\"}}})", cloned);
+    try expect_hint_fragment("plan=7, step=1, query={{clone=\"s1-ab\"}}})", cloned);
     const no = [_]struct { plan: i64, subagent: bool, calls: []const Call }{
         .{
             .plan = 912,
@@ -1360,7 +1360,7 @@ test "guide: a script's nested edit counts in its batch; a declared run is done 
     const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"a.txt\"}" }};
     const calls = [_]Call{.{
         .name = "codemode",
-        .args = "{\"code\":\"tools.edit{}\"}",
+        .args = "{\"code\":\"edit{}\"}",
         .nested = &edit,
     }};
     const line = try guide.turn(arena, context, &calls, false);
@@ -1453,7 +1453,7 @@ test "guide: a gate seen ended with exit 0 is done; a running one verifies nothi
         &guide,
         arena,
         context,
-        "tools.edit{}; gate{}",
+        "edit{}; gate{}",
         &.{ edit, start, running },
     ));
     try testing.expectEqualStrings(
@@ -1471,7 +1471,7 @@ test "guide: a gate seen ended with exit 0 is done; a running one verifies nothi
     const testdata: Call = .{ .name = "edit", .args = "{\"path\":\"src/p/testdata/x.txt\"}" };
     try testing.expectEqualStrings(
         text.get(.changed),
-        try gate_batch(&guide, arena, context, "tools.edit{}", &.{testdata}),
+        try gate_batch(&guide, arena, context, "edit{}", &.{testdata}),
     );
     try testing.expectEqual(1, guide.phase.changed.items.len);
     try testing.expectEqualStrings("src/p/testdata/x.txt", guide.phase.changed.items[0]);
@@ -1490,7 +1490,7 @@ test "guide: the line after a change holds the filled one-call template; guide o
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     var guide = gc_guide(.empty);
     defer guide.deinit();
-    const script = "{\"code\":\"tools.edit{}\"}";
+    const script = "{\"code\":\"edit{}\"}";
     const plain = [_]Call{.{ .name = "codemode", .args = script }};
     // The piece off: no line.
     try testing.expectEqualStrings(
@@ -2603,7 +2603,7 @@ test "guide: route_clone fires for start verb with scout_skip covered by session
     defer guide.deinit();
 
     const scout = [_]Call{.{
-        .name = "scout",
+        .name = "query",
         .text = "Evidence s7-ab (scope: server/src/agent)\n",
     }};
     _ = try guide.hint(arena, .{
@@ -2623,7 +2623,7 @@ test "guide: route_clone fires for start verb with scout_skip covered by session
     }, &start_skip, false);
     try testing.expect(std.mem.find(u8, out, "s7-ab (server/src/agent)") != null);
     try testing.expect(
-        std.mem.find(u8, out, "subagent.code{..., scout={{clone=\"s7-ab\"}}}") != null,
+        std.mem.find(u8, out, "subagent.code{..., query={{clone=\"s7-ab\"}}}") != null,
     );
 }
 
@@ -2646,7 +2646,7 @@ test "guide: route_clone stays silent when scout passed or no session scout" {
     }, &start_skip, false));
 
     const scout = [_]Call{.{
-        .name = "scout",
+        .name = "query",
         .text = "Evidence s7-ab (scope: server/src/agent)\n",
     }};
     _ = try guide.hint(arena, .{
@@ -2820,7 +2820,7 @@ test "guide: route bench replay produces no route guide line" {
     defer guide.deinit();
 
     const scout_batch = [_]Call{.{
-        .name = "scout",
+        .name = "query",
         .text = "Evidence s1-00 (scope: server/src/agent)\n",
     }};
     _ = try guide.hint(arena, .{
@@ -2869,26 +2869,23 @@ test "guide: route bench replay produces no route guide line" {
     }, &wait_and_done, false));
 }
 
-test "guide: route classifies bare globals identically to tools.* and detects nested edits" {
+test "guide: route classifies bare globals and detects nested edits" {
     const route_mod = @import("guide_route.zig");
-    const Pair = struct { bare: []const u8, prefixed: []const u8, expected: route_mod.ParsedCall };
-    const pairs = [_]Pair{
-        .{ .bare = "read", .prefixed = "tools.read", .expected = .read_call },
-        .{ .bare = "write", .prefixed = "tools.write", .expected = .edit_call },
-        .{ .bare = "edit", .prefixed = "tools.edit", .expected = .edit_call },
-        .{ .bare = "bash", .prefixed = "tools.bash", .expected = .exec_call },
-        .{ .bare = "run", .prefixed = "tools.bash", .expected = .exec_call },
-        .{ .bare = "grep", .prefixed = "tools.grep", .expected = .read_call },
-        .{ .bare = "find", .prefixed = "tools.find", .expected = .read_call },
-        .{ .bare = "ls", .prefixed = "tools.ls", .expected = .read_call },
-        .{ .bare = "scout", .prefixed = "tools.scout", .expected = .read_call },
-        .{ .bare = "lsp", .prefixed = "tools.lsp", .expected = .read_call },
-        .{ .bare = "skill", .prefixed = "tools.skill", .expected = .other },
-        .{ .bare = "ask_user", .prefixed = "tools.ask_user", .expected = .other },
+    const Case = struct { bare: []const u8, expected: route_mod.ParsedCall };
+    const cases = [_]Case{
+        .{ .bare = "read", .expected = .read_call },
+        .{ .bare = "write", .expected = .edit_call },
+        .{ .bare = "edit", .expected = .edit_call },
+        .{ .bare = "bash", .expected = .exec_call },
+        .{ .bare = "run", .expected = .exec_call },
+        .{ .bare = "grep", .expected = .read_call },
+        .{ .bare = "scout", .expected = .read_call },
+        .{ .bare = "lsp", .expected = .read_call },
+        .{ .bare = "skill", .expected = .other },
+        .{ .bare = "ask_user", .expected = .other },
     };
-    for (pairs) |pair| {
-        try testing.expectEqual(pair.expected, route_mod.classify_call(pair.bare, null));
-        try testing.expectEqual(pair.expected, route_mod.classify_call(pair.prefixed, null));
+    for (cases) |case| {
+        try testing.expectEqual(case.expected, route_mod.classify_call(case.bare, null));
     }
 
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2900,14 +2897,14 @@ test "guide: route classifies bare globals identically to tools.* and detects ne
         .route = .{ .role = .main, .inline_verb = .code },
     };
 
-    // tools.edit, bare edit, and nested codemode bare write all fire route_inline identically.
-    const tools_edit = [_]Call{.{
-        .name = "tools.edit",
+    // Bare edit and nested codemode bare write fire route_inline identically.
+    const bare_edit = [_]Call{.{
+        .name = "edit",
         .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
     }};
     var g1: Guide = .init(testing.allocator);
     defer g1.deinit();
-    const out_prefixed = try g1.hint(arena, ctx, &tools_edit, false);
+    const out_prefixed = try g1.hint(arena, ctx, &bare_edit, false);
 
     const bare_nested = [_]Call{.{ .name = "write", .args = "{\"path\":\"/w/src/app.zig\"}" }};
     const codemode_call = [_]Call{.{ .name = "codemode", .nested = &bare_nested }};
@@ -2921,7 +2918,7 @@ test "guide: route classifies bare globals identically to tools.* and detects ne
     const read_only = [_]Call{
         .{ .name = "read", .args = "{\"path\":\"/w/src/app.zig\"}" },
         .{ .name = "grep", .args = "{\"pattern\":\"fn\",\"path\":\"/w/src\"}" },
-        .{ .name = "scout", .args = "{\"path\":\"/w/src\"}" },
+        .{ .name = "query", .args = "{\"path\":\"/w/src\"}" },
         .{ .name = "run", .args = "{\"cmd\":\"git status\"}" },
     };
     var g3: Guide = .init(testing.allocator);

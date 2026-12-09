@@ -1,7 +1,5 @@
-//! The scout tool: `tools.scout{path, queries}` runs scout queries over the project tree, and
-//! `tools.scout{recall=id}` prints a stored result again with the freshness of its files.
+//! Internal scout engine backing `query{}` and subagent handoff cloning/orientation.
 //! A readable result starts with its evidence line: its recall id, kept for this session.
-//! `ScoutCatalog` adds the tool to a tool catalog, so codemode calls it like any other tool.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -667,7 +665,7 @@ pub const Scout = struct {
             try w.print("Evidence {s} (scope: ", .{id});
             try write_label(w, arena, r.scope);
             try w.print(
-                "; clone of parent {s}, not rerun). Recall: tools.scout{{recall={f}}}.\n",
+                "; clone of parent {s}, not rerun). Recall: query{{recall={f}}}.\n",
                 .{ r.short, std.json.fmt(id, .{}) },
             );
         } else {
@@ -1037,7 +1035,7 @@ fn write_expired(
             rerun = "rerun the discovery query, then expand";
         } else if (value == .object) {
             var call: std.Io.Writer.Allocating = .init(arena);
-            try call.writer.writeAll("tools.scout");
+            try call.writer.writeAll("scout");
             try render.lua_value(&call.writer, arena, value, 0);
             if (call.written().len <= RERUN_CALL_BYTES_MAX) rerun = call.written();
         }
@@ -1079,8 +1077,8 @@ fn scout_result(result: @import("../harness/catalog.zig").Result) Result {
 const LIBRARY_RECALL_NEEDS_SCOPE = "library evidence requires read authorization";
 
 /// The answer to the removed focus control: the calls that take its place.
-const FOCUS_REMOVED = "focus is not supported; use tools.scout{path=\"src\",queries={{id=\"s\"," ++
-    "op=\"symbols\",symbol=\"Name\"}}} or tools.scout{path=\"src\"} for orientation";
+const FOCUS_REMOVED = "focus is not supported; use scout{path=\"src\",queries={{id=\"s\"," ++
+    "op=\"symbols\",symbol=\"Name\"}}} or scout{path=\"src\"} for orientation";
 
 fn display_path(
     arena: Allocator,
@@ -1152,116 +1150,10 @@ fn write_evidence(
 ) (std.Io.Writer.Error || Allocator.Error)!void {
     try w.print("Evidence {s} (", .{short});
     try write_label(w, arena, scope);
-    try w.writeAll("); recall: tools.scout{recall=");
+    try w.writeAll("); recall: query{recall=");
     try render.lua_string(w, short);
     try w.writeAll("}\n");
 }
-
-/// Calls in flight in a scout catalog at most; codemode waits for each call before the next.
-const PENDING_MAX: u32 = 8;
-/// Scout call ids carry this bit; the inner catalog's ids never do.
-pub const SCOUT_BIT: u32 = 1 << 31;
-
-/// A tool catalog plus the scout tool. A scout call runs when it starts; its result waits in a
-/// slot until it is waited for.
-pub const ScoutCatalog = struct {
-    gpa: Allocator,
-    inner: Catalog,
-    scout: *Scout,
-    tools: []const Tool,
-    slots: [PENDING_MAX]Slot,
-
-    const Slot = struct {
-        used: bool = false,
-        memory: std.heap.ArenaAllocator,
-        result: Result = .{ .text = "" },
-        ticket: ?Watches.Registration = null,
-    };
-
-    const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
-
-    pub fn init(gpa: Allocator, inner: Catalog, scout: *Scout) Allocator.Error!ScoutCatalog {
-        const inner_tools = inner.list();
-        const tools = try gpa.alloc(Tool, inner_tools.len + 1);
-        @memcpy(tools[0..inner_tools.len], inner_tools);
-        tools[inner_tools.len] = TOOL;
-        var out: ScoutCatalog = .{
-            .gpa = gpa,
-            .inner = inner,
-            .scout = scout,
-            .tools = tools,
-            .slots = undefined,
-        };
-        for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
-        return out;
-    }
-
-    pub fn deinit(scout_catalog: *ScoutCatalog) void {
-        for (&scout_catalog.slots) |*slot| slot.memory.deinit();
-        scout_catalog.gpa.free(scout_catalog.tools);
-        scout_catalog.* = undefined;
-    }
-
-    pub fn catalog(scout_catalog: *ScoutCatalog) Catalog {
-        return .{ .context = scout_catalog, .vtable = &VTABLE };
-    }
-
-    fn list(context: *anyopaque) []const Tool {
-        const scout_catalog: *ScoutCatalog = @ptrCast(@alignCast(context));
-        return scout_catalog.tools;
-    }
-
-    fn start(
-        context: *anyopaque,
-        name: []const u8,
-        args_json: []const u8,
-        options: catalog_module.StartOptions,
-        stop: *const std.atomic.Value(bool),
-    ) catalog_module.StartError!CallId {
-        const scout_catalog: *ScoutCatalog = @ptrCast(@alignCast(context));
-        if (!std.mem.eql(u8, name, NAME)) {
-            const id = try scout_catalog.inner.start_with(name, args_json, options, stop);
-            assert(@backingInt(id) & SCOUT_BIT == 0);
-            return id;
-        }
-        for (&scout_catalog.slots, 0..) |*slot, index| {
-            if (slot.used) continue;
-            _ = slot.memory.reset(.retain_capacity);
-            slot.ticket = null;
-            slot.result = if (stop.load(.acquire))
-                failure("interrupted")
-            else
-                try scout_catalog.scout.execute(
-                    slot.memory.allocator(),
-                    args_json,
-                    options.structured,
-                    &slot.ticket,
-                    .agent,
-                );
-            slot.used = true;
-            return @fromBackingInt(SCOUT_BIT | @as(u32, @intCast(index)));
-        }
-        return error.OutOfMemory;
-    }
-
-    fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
-        const scout_catalog: *ScoutCatalog = @ptrCast(@alignCast(context));
-        const raw: u32 = @backingInt(id);
-        if (raw & SCOUT_BIT == 0) return scout_catalog.inner.wait(id, arena);
-        const index = raw & ~SCOUT_BIT;
-        assert(index < PENDING_MAX);
-        const slot = &scout_catalog.slots[index];
-        assert(slot.used);
-        slot.used = false;
-        const result: Result = .{
-            .text = try arena.dupe(u8, slot.result.text),
-            .details_json = try arena.dupe(u8, slot.result.details_json),
-            .failed = slot.result.failed,
-        };
-        if (slot.ticket) |registration| try scout_catalog.scout.watches.?.accept(&.{registration});
-        return result;
-    }
-};
 
 // reference: src/harness/scout_render_test.odin:113
 test "ledger scout: render bound and status" {

@@ -98,11 +98,19 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "read",
         .kind = .builtin,
-        .summary = "Read file lines, symbols, or outlines without shelling out.",
-        .signature = "read{path, offset?, limit?, symbol?, outline?}",
+        .summary = "Read file slices, whole files, JSON/JSONL, outlines, symbols, regions, " ++
+            "tails, or batch paths/qid.",
+        .signature = "read{path|paths|qid, offset?, limit?, whole?, lines?, json?, jsonl?, " ++
+            "tail?, match?, region?, symbol?, outline?}",
         .example = "text(read{path=\"src/main.zig\", offset=1, limit=80})",
-        .tags = &.{ "file", "cat", "head", "view", "source", "symbol", "outline" },
-        .args = &.{ "path", "offset", "limit", "symbol", "outline" },
+        .tags = &.{
+            "file",   "cat",  "head",    "tail", "view", "source", "symbol", "outline",
+            "region", "json", "jsonl",   "batch",
+        },
+        .args = &.{
+            "path",   "paths",   "qid",     "offset", "limit", "whole", "lines",
+            "json",   "jsonl",   "tail",    "match",  "region", "symbol", "outline",
+        },
     },
     .{
         .name = "edit",
@@ -136,21 +144,16 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "grep",
         .kind = .builtin,
-        .summary = "Search literal or regex patterns across source files.",
-        .signature = "grep{pattern, path?, glob?}",
-        .example = "text(grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"})",
-        .tags = &.{ "search", "rg", "find", "match", "regex", "text" },
-        .args = &.{ "pattern", "path", "glob" },
-    },
-    .{
-        .name = "scout",
-        .kind = .builtin,
-        .summary = "Locate symbols, occurrences, definitions, and enclosing code bodies.",
-        .signature = "scout{path, queries, view?}",
-        .example = "text(scout{path=\"src\", " ++
-            "queries={{id=\"d\", op=\"definition\", symbol=\"run\"}}})",
-        .tags = &.{ "explore", "code", "definition", "body", "references", "orient" },
-        .args = &.{ "path", "paths", "queries", "view", "recall" },
+        .summary = "Search literal or regex patterns across files, or omit pattern to list/find " ++
+            "files; returns {rows, paths, qid, text}.",
+        .signature = "grep{pattern?, path?, glob?, regex?, limit?, context?, depth?}",
+        .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; " ++
+            "text(read{paths=g.qid})",
+        .tags = &.{ "search", "rg", "find", "ls", "list", "match", "regex", "text", "files" },
+        .args = &.{
+            "pattern", "path",  "glob", "ext",     "regex", "case",
+            "count",   "limit", "context", "depth",
+        },
     },
     .{
         .name = "lsp",
@@ -210,13 +213,16 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "query", "kind", "limit" },
     },
     .{
-        .name = "bash",
+        .name = "run",
         .kind = .builtin,
-        .summary = "Run builds, git commits, and project scripts in a shell.",
-        .signature = "bash{command, timeout?, background?}",
-        .example = "text(bash{command=\"zig build check\"})",
-        .tags = &.{ "shell", "command", "build", "exec", "run" },
-        .args = &.{ "command", "timeout", "background", "job", "wait" },
+        .summary = "Run builds, tests, and project scripts (native fast-path for unambiguous " ++
+            "reads; OS-neutral shell fallback with background jobs).",
+        .signature = "run{cmd|argv|job, cwd?, env?, timeout?, background?, wait?}",
+        .example = "text(run{cmd=\"zig build check\"})",
+        .tags = &.{ "shell", "command", "build", "exec", "run", "script", "process", "job" },
+        .args = &.{
+            "cmd", "argv", "cwd", "dir", "env", "timeout", "background", "job", "wait", "kill",
+        },
     },
     .{
         .name = "pr",

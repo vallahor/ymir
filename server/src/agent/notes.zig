@@ -171,15 +171,15 @@ pub const Pattern = enum {
 };
 
 pub const PATTERN_TEXT = std.EnumArray(Pattern, []const u8).init(.{
-    .edit_check = "hint: next time in one codemode script: tools.edit{...}; " ++
+    .edit_check = "hint: next time in one codemode script: edit{...}; " ++
         "local ok,o=check{paths={p}}",
     .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok " ++
-        "and tools.bash{command=\"<test>\"} or o)",
+        "and run{cmd=\"<test>\"} or o)",
     .send_wait = "hint: only when blocked or asked to wait: send then subagent.wait in one " ++
         "codemode script; main delegates and stays available",
     .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
-        "tools.edit{path=p,...}; check{paths={p}}",
-    .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) " ++
+        "edit{path=p,...}; check{paths={p}}",
+    .grep_read = "hint: next time in one codemode script: text(grep{path=p,pattern=...,context=3}) " ++
         "reads each grep hit with context",
     .read_chain = "hint: one read-only call per request costs a round trip each; batch the next " ++
         "reads in one codemode script",
@@ -573,15 +573,15 @@ test "codemode reference: each direct call pattern hints once" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const hint_text = std.EnumArray(Pattern, []const u8).init(.{
-        .edit_check = "hint: next time in one codemode script: tools.edit{...}; " ++
+        .edit_check = "hint: next time in one codemode script: edit{...}; " ++
             "local ok,o=check{paths={p}}",
         .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; " ++
-            "text(ok and tools.bash{command=\"<test>\"} or o)",
+            "text(ok and run{cmd=\"<test>\"} or o)",
         .send_wait = "hint: only when blocked or asked to wait: send then subagent.wait in one " ++
             "codemode script; main delegates and stays available",
         .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
-            "tools.edit{path=p,...}; check{paths={p}}",
-        .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) " ++
+            "edit{path=p,...}; check{paths={p}}",
+        .grep_read = "hint: next time in one codemode script: text(grep{path=p,pattern=...,context=3}) " ++
             "reads each grep hit with context",
         .read_chain = "hint: one read-only call per request costs a round trip each; batch the " ++
             "next reads in one codemode script",
@@ -896,16 +896,16 @@ test "reference contract: pattern hints once per pattern" {
     defer memory.deinit();
     const arena = memory.allocator();
     const expected = std.EnumArray(Pattern, []const u8).init(.{
-        .edit_check = "hint: next time in one codemode script: tools.edit{...}; local " ++
+        .edit_check = "hint: next time in one codemode script: edit{...}; local " ++
             "ok,o=check{paths={p}}",
         .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; " ++
-            "text(ok and tools.bash{command=\"<test>\"} or o)",
+            "text(ok and run{cmd=\"<test>\"} or o)",
         .send_wait = "hint: only when blocked or asked to wait: send then subagent.wait in " ++
             "one codemode script; main delegates and stays available",
         .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
-            "tools.edit{path=p,...}; check{paths={p}}",
+            "edit{path=p,...}; check{paths={p}}",
         .grep_read = "hint: next time in one codemode script: " ++
-            "text(around{path=p,pattern=...}) reads each grep hit with context",
+            "text(grep{path=p,pattern=...,context=3}) reads each grep hit with context",
         .read_chain = "hint: one read-only call per request costs a round trip each; batch " ++
             "the next reads in one codemode script",
     });

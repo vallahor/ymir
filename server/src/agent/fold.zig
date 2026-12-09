@@ -1232,14 +1232,14 @@ test "agent fold: the digest keeps scripts with the most calls and fixed harness
     const arena = arena_state.allocator();
     var span: Span = .{ .arena = arena };
     var long: std.ArrayList(u8) = .empty;
-    for (0..40) |index| try long.print(arena, "text(tools.read{{path=\"f{d}\"}})\n", .{index});
+    for (0..40) |index| try long.print(arena, "text(read{{path=\"f{d}\"}})\n", .{index});
     try span.add("c1", "a()\nb()", 5, false, "ok");
     try span.add("c2", "one()", 1, false, "ok");
     try span.add("c3", "tests{packages={'p'}, verbose=true}", 0, true, UNKNOWN);
     try span.add("c4", "tests{packages={'p'}, verbose=1}", 0, true, UNKNOWN);
     try span.add(
         "c5",
-        "tools.bash{command='make'}",
+        "run{cmd='make'}",
         1,
         true,
         "[tool error: bash]\nFAIL: no such column; fields: x\n[exit 1 · 3 ms]",
@@ -1258,7 +1258,7 @@ test "agent fold: the digest keeps scripts with the most calls and fixed harness
     try testing.expect(got.len <= CODEMODE_MAX);
     // The most calls first; empty lines go.
     try testing.expect(std.mem.startsWith(u8, got, CODEMODE_HEAD ++ "\n- 8 calls:\n  x()\n  " ++
-        "y()\n- 5 calls:\n  a()\n  b()\n- 4 calls:\n  text(tools.read{path=\"f0\"})\n"));
+        "y()\n- 5 calls:\n  a()\n  b()\n- 4 calls:\n  text(read{path=\"f0\"})\n"));
     // A slip fixed by a later script, once.
     try testing.expect(std.mem.endsWith(
         u8,

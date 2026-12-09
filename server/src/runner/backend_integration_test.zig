@@ -777,13 +777,13 @@ test "backend_integration: codemode ask fires once from ymir, never from backend
         "{\"type\":\"control_request\",\"request_id\":\"perm-1\"," ++
             "\"request\":{\"subtype\":\"can_use_tool\"," ++
             "\"tool_name\":\"mcp__ymir__codemode\"," ++
-            "\"input\":{\"code\":\"tools.edit{}\"}}}",
+            "\"input\":{\"code\":\"edit{}\"}}}",
     );
     // Product emits tool_use for mcp__ymir__codemode.
     try driver.feed_line(
         "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"," ++
             "\"id\":\"call-1\",\"name\":\"mcp__ymir__codemode\"," ++
-            "\"input\":{\"code\":\"tools.edit{}\"}}],\"stop_reason\":\"tool_use\"}}",
+            "\"input\":{\"code\":\"edit{}\"}}],\"stop_reason\":\"tool_use\"}}",
     );
 
     // Drain outputs so far: MUST see tool_start and ZERO approval events from backend permission!
@@ -826,7 +826,7 @@ test "backend_integration: codemode ask fires once from ymir, never from backend
             const req =
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"," ++
                 "\"params\":{\"name\":\"codemode\"," ++
-                "\"arguments\":{\"code\":\"tools.edit{}\"}}}";
+                "\"arguments\":{\"code\":\"edit{}\"}}}";
             a.reply = send_mcp_request(a.sock, req, a.gpa) catch null;
         }
     }.run, .{&mcp_args});
@@ -1018,7 +1018,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
     try driver.feed_line(
         "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"," ++
             "\"id\":\"call-1\",\"name\":\"mcp__ymir__codemode\",\"input\":{\"code\":" ++
-            "\"tools.edit{path='owned.txt', old='old', new='new'}\"}}]," ++
+            "\"edit{path='owned.txt', old='old', new='new'}\"}}]," ++
             "\"stop_reason\":\"tool_use\"}}",
     );
     while (driver.agent().next()) |ev| if (ev == .pending) break;
@@ -1027,7 +1027,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
         sock_path,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" ++
             "\"codemode\",\"arguments\":{\"code\":" ++
-            "\"tools.edit{path='owned.txt', old='old', new='new'}\"}}}",
+            "\"edit{path='owned.txt', old='old', new='new'}\"}}}",
         gpa,
     );
     defer gpa.free(reply);
@@ -1086,7 +1086,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
         const body = rows.column_text(1);
         switch (role) {
             .assistant => {
-                if (std.mem.find(u8, body, "tools.edit{path='owned.txt'") != null) {
+                if (std.mem.find(u8, body, "edit{path='owned.txt'") != null) {
                     saw_call = true;
                 }
             },
@@ -2839,7 +2839,7 @@ test "backend_integration: proxied per-call rows record usage, timing, calls and
             "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-5-5\"," ++
                 "\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\"," ++
                 "\"name\":\"mcp__ymir__codemode\",\"input\":{\"code\":" ++
-                "\"return tools.read{path='a.zig'}\"}}],\"usage\":{\"input_tokens\":10," ++
+                "\"return read{path='a.zig'}\"}}],\"usage\":{\"input_tokens\":10," ++
                 "\"output_tokens\":20,\"cache_read_input_tokens\":400," ++
                 "\"cache_creation_input_tokens\":25}}}",
         );
@@ -2933,7 +2933,7 @@ test "backend_integration: proxied per-call rows record usage, timing, calls and
             try testing.expectEqualStrings("toolu_1", p.value.content[1].id orelse "");
             try testing.expectEqualStrings("codemode", p.value.content[1].name orelse "");
             try testing.expectEqualStrings(
-                "return tools.read{path='a.zig'}",
+                "return read{path='a.zig'}",
                 p.value.content[1].arguments.?.code orelse "",
             );
             const u = p.value.usage orelse return error.MissingCallUsage;

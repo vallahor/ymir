@@ -2,12 +2,10 @@
 //! parse tree against the globals the run's setup made. It refuses before any call runs, so no
 //! half-done effects remain. It finds:
 //!   - a call of a global that the globals and the script do not define;
-//!   - a call of `tools.NAME` that is no entry of the tools table, no alias of a tool and no
-//!     old tool name;
 //!   - re.find, re.match, re.gmatch or re.gsub with a literal pattern (and flags) the regex
 //!     engine refuses;
 //!   - `local x = lines(...)` (or string.lines, string.gmatch, re.gmatch), then `#x` or `x[i]`:
-//!     x is an iterator, not a table (jsonl gives a table that reads on, so it passes);
+//!     x is an iterator, not a table;
 //!   - `local x = check{...}`, then `x.field`: x is the first value.
 //! A script that makes globals at run time (_G, _ENV, load) gets no global-name check. Calls
 //! under pcall and xpcall are skipped, as is a local assigned again.
@@ -70,27 +68,8 @@ const ReFunction = enum {
     }
 };
 
-/// The prefixes a client puts before a tool name: `tools.mcp__ymir__read` is `tools.read`.
-const TOOL_PREFIXES = [_][]const u8{ "mcp__ymir__", "ymir__" };
-
-/// NAME without the client prefix of `tools.mcp__ymir__NAME` or `tools.ymir__NAME`, or null.
-/// The prefix form names a catalog tool only, never a helper: the caller checks the name.
-pub fn unprefixed(name: []const u8) ?[]const u8 {
-    for (TOOL_PREFIXES) |prefix| {
-        if (std.mem.startsWith(u8, name, prefix)) return name[prefix.len..];
-    }
-    return null;
-}
-
-fn is_tool(name: []const u8, tool_names: []const []const u8) bool {
-    for (tool_names) |known| {
-        if (std.mem.eql(u8, known, name)) return true;
-    }
-    return false;
-}
-
-/// What a script's own code makes: the globals it assigns, its `tools.NAME` entries (as
-/// "tools.NAME"), and whether it makes globals at run time.
+/// What a script's own code makes: the globals it assigns and whether it makes globals at
+/// run time.
 pub const Defined = struct {
     assigned: std.StringHashMapUnmanaged(void) = .empty,
     runtime_names: bool = false,
@@ -194,13 +173,6 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
             .assign => for (tree.span_ids(node.list2)) |target| {
                 const t = tree.full(target);
                 if (t.kind == .global) try defined.assigned.put(arena, tree.name_text(t.name), {});
-                if (tools_field(tree, target)) |name| {
-                    try defined.assigned.put(
-                        arena,
-                        try std.mem.concat(arena, u8, &.{ "tools.", name }),
-                        {},
-                    );
-                }
             },
             .global => {
                 if (std.meta.stringToEnum(
@@ -263,11 +235,6 @@ const Reach = struct {
     tool_names: []const []const u8,
 };
 
-/// NAME in `tools.NAME` (a constant key on the global tools), else null.
-pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
-    return global_field(tree, id, "tools");
-}
-
 /// FIELD in `<global_name>.FIELD` (a constant key on a global table), else null.
 fn global_field(tree: *const Ast, id: NodeId, global_name: []const u8) ?[]const u8 {
     const node = tree.full(id);
@@ -304,31 +271,14 @@ fn call_problem(
             );
         }
         if (existing.kind != .nil) return null;
-        return try arena.print(
-            "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')",
-            .{ node.line, name },
-        );
-    }
-    if (tools_field(tree, node.a)) |name| {
-        if (defined.has("tools")) return null;
-        if (defined.has(try std.mem.concat(arena, u8, &.{ "tools.", name }))) return null;
-        const tools = value.raw_get_str(reach.objects, reach.globals, "tools");
-        if (tools.kind != .table) return null;
-        if (value.raw_get_str(reach.objects, tools.u.t, name).kind != .nil) return null;
-        if (unprefixed(name)) |base| {
-            if (is_tool(base, reach.tool_names)) return null;
-        }
-        const bare = unprefixed(name) orelse name;
-        if (route.RemovedCall.parse_global(bare)) |removed| {
+        if (harness_catalog.new_name(name)) |now| {
             return try arena.print(
-                "[string \"codemode\"]:{d}: {s}",
-                .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
+                "[string \"codemode\"]:{d}: " ++ harness_catalog.RENAMED_REFUSAL,
+                .{ node.line, name, now, now },
             );
         }
-        // tools.ymir_plan: the run raises the refusal that names the new tool.
-        if (harness_catalog.new_name(bare) != null) return null;
         return try arena.print(
-            "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')",
+            "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')",
             .{ node.line, name },
         );
     }

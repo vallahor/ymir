@@ -235,7 +235,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     const fake = @import("../providers/fake.zig");
     const explore = @import("../harness/explore.zig");
     const script =
-        \\return tools.bash{command="printf '  first\\nlast line  \\n'; sleep 25"}
+        \\return run{cmd="printf '  first\\nlast line  \\n'; sleep 25"}
     ;
     const big: [4096]u8 = @splat('x');
     const cap = try arena.print("--- large.txt\n{s}\n" ++
@@ -520,7 +520,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     const scout_id, _ = std.mem.cutScalar(u8, scout_rows, ' ') orelse return error.MissingScout;
     try testing.expect(std.mem.startsWith(u8, scout_id, "s1-"));
     const expected_scout = try arena.print(
-        scout_head ++ "Evidence {s} (one.txt); recall: tools.scout{{recall=\"{s}\"}}\n" ++
+        scout_head ++ "Evidence {s} (one.txt); recall: query{{recall=\"{s}\"}}\n" ++
             "hit (occurrences): ok; 1 hit in 1 file\n" ++
             "  \"one.txt\"[1]{{line,text:raw}}:\n    1,one\n\n\n</scout_map>\n\n" ++
             "<start_evidence>\nReceiver checkout source data, read at this start " ++
@@ -651,7 +651,7 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
     const fake = @import("../providers/fake.zig");
     const read: fake.Reply = .{ .script = .{
         .tool = try arena.print(
-            "local _, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)\n" ++
+            "local _, e = pcall(read, {{path=[[{s}]]}}) text(e)\n" ++
                 "local denied, why = io.open([[{s}]], 'w')\n" ++
                 "text(tostring(denied)..'|'..tostring(why))\n" ++
                 "local f = assert(io.open('allowed.txt', 'w')); f:write('subagent'); " ++
@@ -1211,14 +1211,14 @@ test "runner process: bash inherits Seatbelt and keeps the outer denial" {
     );
     const fake = @import("../providers/fake.zig");
     const code =
-        \\local first = tools.bash{command="ls fixture.txt"}
+        \\local first = run{cmd="/bin/ls fixture.txt"}
         \\local notice = "ymir: no OS sandbox here (already inside a sandbox (its rules apply)): "
         \\  .. "bash runs with the user's rights; the hard locks and the mode still apply.\n"
         \\assert(first == "fixture.txt\n[stderr]\n" .. notice, first)
-        \\assert(tools.bash{command="ls fixture.txt"} == "fixture.txt\n")
-        \\local job = tools.bash({command="touch blocked-by-outer && exit 8; echo outer-denied",
+        \\assert(run{cmd="/bin/ls fixture.txt"} == "fixture.txt\n")
+        \\local job = run({cmd="touch blocked-by-outer && exit 8; echo outer-denied",
         \\  background=true}, {structured=true})
-        \\local result = tools.bash({job=job.job,wait=5}, {structured=true})
+        \\local result = run({job=job.job,wait=5}, {structured=true})
         \\assert(result.exit == 0, result.text)
         \\assert(result.text:find("outer-denied", 1, true), result.text)
         \\assert(result.text:find("Operation not permitted", 1, true), result.text)

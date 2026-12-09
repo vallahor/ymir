@@ -549,7 +549,7 @@ pub fn hint(
                 &.{ guide.scout_id, scope },
             ) catch return error.OutOfMemory;
             out.writer.writeAll(
-                "\nsubagent.code{task=[=[<goal, scope, check, report>]=], scout={{clone=",
+                "\nsubagent.code{task=[=[<goal, scope, check, report>]=], query={{clone=",
             ) catch return error.OutOfMemory;
             quote(&out.writer, guide.scout_id) catch return error.OutOfMemory;
             out.writer.writeAll("}}}") catch return error.OutOfMemory;
@@ -587,7 +587,7 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
         try guide.tests_read.append(guide.gpa, copy);
         return;
     }
-    if (tool != .scout) return;
+    if (tool != .query) return;
     guide.scouted = true;
     const at = std.mem.find(u8, call.text, "Evidence s") orelse return;
     const rest = call.text[at + "Evidence ".len ..];
@@ -637,7 +637,7 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
         if (count == STEPS_MAX) break;
         w.print(
             "\ntext(subagent.code{{task=[=[<the brief of step {d}>]=], " ++
-                "plan={d}, step={d}, scout={{",
+                "plan={d}, step={d}, query={{",
             .{ number, plan, number },
         ) catch return error.OutOfMemory;
         w.writeByte('{') catch return error.OutOfMemory;
@@ -671,7 +671,7 @@ fn hint_search(
     var files: i64 = 0;
     for (calls) |call| {
         switch (tool_of(call) orelse continue) {
-            .read, .scout, .lsp => return "",
+            .read, .query, .lsp => return "",
             .grep => {},
             else => continue,
         }
@@ -1196,7 +1196,7 @@ const Tool = enum {
     edit,
     bash,
     grep,
-    scout,
+    query,
     lsp,
     plan,
     codemode,
@@ -1376,7 +1376,7 @@ fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u
     };
     const index = last orelse return "";
     for (calls[index + 1 ..]) |call|
-        if (tool_of(call) == .read or tool_of(call) == .scout) return "";
+        if (tool_of(call) == .read or tool_of(call) == .query) return "";
     const call = calls[index];
     // Structured grep already returns the enclosing definitions as item fields.
     if (call.structured) return "";
@@ -1648,7 +1648,7 @@ test "guide: Search uses summary thresholds and skips a batch that reads code" {
         two,
         "text(read{paths=g1.qid}); text(read{paths=g2.qid})",
     ));
-    for ([_][]const u8{ "read", "scout", "lsp" }) |name| {
+    for ([_][]const u8{ "read", "query", "lsp" }) |name| {
         const reads = [_]Call{ grep, .{ .name = name } };
         try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &reads, false));
     }
@@ -1660,7 +1660,7 @@ test "guide: Search uses summary thresholds and skips a batch that reads code" {
     other.args = "{\"pattern\":\"retry\",\"expand\":\"definition\"}";
     try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{other}, false));
     try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{grep}, true));
-    try guide.track(ctx, .{ .name = "scout" });
+    try guide.track(ctx, .{ .name = "query" });
     try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{grep}, false));
 }
 

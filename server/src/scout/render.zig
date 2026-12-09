@@ -290,7 +290,7 @@ fn continuation(
             }
         } else try call.put(arena, "queries", try chain(arena, request, id, id, offset, false));
     } else try call.put(arena, "queries", try chain(arena, request, id, id, offset, false));
-    try w.writeAll("tools.scout");
+    try w.writeAll("scout");
     try lua_value(w, arena, .{ .object = call }, 0);
 }
 
@@ -347,7 +347,7 @@ fn narrow(
     if (scope.len > 0 and try same_scope(arena, checkout, scope, part)) {
         try w.writeAll("no narrower scope than ");
         try label(w, part);
-        try w.writeAll("; read known line ranges with tools.read{path=");
+        try w.writeAll("; read known line ranges with read{path=");
         try lua_string(w, part);
         return w.writeAll(",offset=N,limit=M}");
     }
@@ -359,7 +359,7 @@ fn narrow(
         .{ .string = "full" },
     );
     try call.put(arena, "queries", try chain(arena, request, q.id, "", 0, true));
-    try w.writeAll("tools.scout");
+    try w.writeAll("scout");
     try lua_value(w, arena, .{ .object = call }, 0);
 }
 
@@ -977,7 +977,7 @@ fn render_query(
     var hinted = false;
     if (omitted > 0 and q.status != .ambiguous and names_body) {
         const s = hint.?;
-        try w.writeAll("  body: tools.scout{");
+        try w.writeAll("  body: scout{");
         const id = targets.available.result_id;
         if (id.len > 0 and hint_target.len > 0) {
             try write_roots(w, request);
@@ -1044,7 +1044,7 @@ test "reference scout: quote narrow and continue follow-up calls" {
     const dependency: QueryResult = .{ .id = "b", .op = .body, .focus = "/w/src" };
     try narrow(&text.writer, arena, request, &dependency, checkout);
     try std.testing.expectEqualStrings(
-        "tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"x\"}," ++
+        "scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"x\"}," ++
             "{from=\"h\",id=\"b\",op=\"body\"}},view=\"full\"}",
         text.written(),
     );
@@ -1072,7 +1072,7 @@ test "reference scout: quote narrow and continue follow-up calls" {
         } },
     });
     try std.testing.expectEqualStrings(
-        "tools.scout{investigation_id=\"scout:i\",path=\"src\",queries=" ++
+        "scout{investigation_id=\"scout:i\",path=\"src\",queries=" ++
             "{{id=\"h\",offset=9,op=\"occurrences\",pattern=\"x\"}},run={\"h\"}}",
         text.written(),
     );
@@ -1184,9 +1184,9 @@ test "scout display: use aliases in Lua call roots before escaping" {
     const projected = try packet_module.display_packet(arena, &packet, ESCAPED_ALIASES);
     const rendered = try render(arena, &projected, shown, "");
     const part = "path=\"lib:file\\\"with\\\\tab\\t.zig\"";
-    try testing.expect(std.mem.find(u8, rendered, "Next: tools.scout{" ++ part) != null);
+    try testing.expect(std.mem.find(u8, rendered, "Next: scout{" ++ part) != null);
     const roots = "paths={\"lib:file\\\"with\\\\tab\\t.zig\",\"/outside/other\"}";
-    try testing.expect(std.mem.find(u8, rendered, "Continuation: tools.scout{" ++ roots) != null);
+    try testing.expect(std.mem.find(u8, rendered, "Continuation: scout{" ++ roots) != null);
     const pattern = "pattern=\"/outside/quo\\\"ted\\\\root/file\\\"with\\\\tab\\t.zig\"";
     try testing.expect(std.mem.find(u8, rendered, pattern) != null);
 }

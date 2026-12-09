@@ -22,8 +22,7 @@ pub const NAME = "code_outline";
 pub const DESCRIPTION =
     "Data side of structured grep items (the enclosing declaration and the kind of" ++
     " each {path, line, col}), of refs{} (refs={name, paths}) and of where{} (wher" ++
-    "e={text, hits=[{path, line}], max}). Use tools.grep{...}, {structured=true}, " ++
-    "refs{name, path} or where{text, path}.";
+    "e={text, hits=[{path, line}], max}). Use grep{...} or query{from=\"refs\", ...}.";
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"" ++
     "type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"ty" ++

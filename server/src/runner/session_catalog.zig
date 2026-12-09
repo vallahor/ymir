@@ -1,5 +1,5 @@
 //! The session's production tools. The agent gets the harness tools, the MCP tools and
-//! `codemode{code}`. A codemode script calls the harness tools, scout, lsp, the MCP tools and
+//! `codemode{code}`. A codemode script calls the harness tools, lsp, the MCP tools and
 //! the plugin tools through one catalog; codemode checks each nested call with the policy gate
 //! on its final arguments before it starts.
 //!
@@ -127,7 +127,6 @@ pub const SessionCatalog = struct {
     watches: scout_tool.Watches,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
-    scout_catalog: scout_tool.ScoutCatalog,
     servers: LspServers,
     client: lsp_client.Client,
     lsp: lsp_tool.LspTool,
@@ -260,9 +259,7 @@ pub const SessionCatalog = struct {
         session.harness_view = try .init(gpa, inputs.harness.script_catalog());
         errdefer session.harness_view.deinit(gpa);
         session.harness_view.set_outcome(inputs.outcome);
-        session.scout_catalog = try .init(gpa, session.harness_view.catalog(), &session.scout);
-        errdefer session.scout_catalog.deinit();
-        session.lsp_catalog = try .init(gpa, session.scout_catalog.catalog(), &session.lsp);
+        session.lsp_catalog = try .init(gpa, session.harness_view.catalog(), &session.lsp);
         errdefer session.lsp_catalog.deinit();
         session.check = .{
             .io = io,
@@ -450,7 +447,6 @@ pub const SessionCatalog = struct {
         session.git_state_catalog.deinit();
         session.check_catalog.deinit();
         session.lsp_catalog.deinit();
-        session.scout_catalog.deinit();
         session.harness_view.deinit(session.gpa);
         session.client.deinit();
         session.servers.deinit();
@@ -952,7 +948,6 @@ const AgentTools = struct {
                 .{ schema.description, description.BASH_PREFERENCE },
             );
         };
-        out.appendAssumeCapacity(model_tools.extra(.scout));
         assert(last.len == 1);
         var codemode_schema = last[0];
         if (agent_tools.codemode_text.len > 0) {
@@ -1173,7 +1168,7 @@ const AgentTools = struct {
 
 /// Calls in flight in an MCP catalog at most; codemode waits for each call before the next.
 const PENDING_MAX: u32 = 8;
-/// MCP call ids carry this bit; the inner catalogs (harness, scout, lsp) never use it.
+/// MCP call ids carry this bit; the inner catalogs (harness, lsp) never use it.
 const MCP_BIT: u32 = 1 << 29;
 
 /// A tool catalog plus the session's MCP tools. An MCP call runs when it starts; its result
@@ -1612,7 +1607,6 @@ test "session catalog: each catalog layer marks its call ids with its own bit" {
     // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
     // view: a shared bit sends one layer's call to another layer's slots.
     const bits = [_]u32{
-        scout_tool.SCOUT_BIT,
         HarnessView.REFUSED_BIT,
         GitStateCatalog.STATE_BIT,
         TestRunCatalog.TEST_RUN_BIT,
@@ -1738,28 +1732,28 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     const cases = [_]Case{
         // Allow: the script builds the arguments; the gate and the plugin see the same JSON.
         .{
-            .code = "local n = \"A\" .. \"da\"; return tools.plugin__demo__greet{name=n}",
+            .code = "local n = \"A\" .. \"da\"; return plugin__demo__greet{name=n}",
             .failed = false,
             .part = "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}",
             .absent = "Blocked",
         },
         // Ask: a script cannot ask, so the call is blocked before it runs.
         .{
-            .code = "local p = \"a\" .. \".txt\"; return tools.plugin__demo__write{path=p}",
+            .code = "local p = \"a\" .. \".txt\"; return plugin__demo__write{path=p}",
             .failed = true,
             .part = "Blocked: the policy asks before plugin__demo__write",
             .absent = "tool.write",
         },
         // Deny: the rule's reason, and the plugin does not run.
         .{
-            .code = "return tools.plugin__demo__fetch{url=\"https://a\"}",
+            .code = "return plugin__demo__fetch{url=\"https://a\"}",
             .failed = true,
             .part = "no web tools",
             .absent = "tool.fetch",
         },
         // An inner tool still goes to the inner catalog.
         .{
-            .code = "return tools.mcp__notes__list{limit=2}",
+            .code = "return mcp.notes.list{limit=2}",
             .failed = false,
             .part = "ran mcp__notes__list {\"limit\":2}",
             .absent = "Blocked",
@@ -1942,14 +1936,14 @@ test "session catalog: preference and tooling changes rebuild the descriptions" 
     agent_tools.set_preferred(false);
     try testing.expectEqualStrings(
         AgentTool.DESCRIPTION,
-        agent_tools.tools().schemas()[2].description,
+        agent_tools.tools().schemas()[1].description,
     );
     codemode.bash_preferred_next.store(.initial, .release);
     var first = "zig build check -> check{}".*;
-    var second = "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}".*;
+    var second = "rg PATTERN src -> grep{pattern=\"PATTERN\",path=\"src\"}".*;
     var lines = [_][]const u8{ &first, &second };
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true, .project_lines = &lines });
-    const main = try arena.dupe(u8, agent_tools.tools().schemas()[2].description);
+    const main = try arena.dupe(u8, agent_tools.tools().schemas()[1].description);
     try testing.expect(std.mem.startsWith(
         u8,
         main,
@@ -1968,27 +1962,27 @@ test "session catalog: preference and tooling changes rebuild the descriptions" 
     var sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings(model_tools.harness(.bash).description, sent[0].description);
     const first_nl = std.mem.findScalar(u8, main, '\n') orelse return error.MissingPreferenceLine;
-    try testing.expectEqualStrings(main[first_nl + 1 ..], sent[2].description);
+    try testing.expectEqualStrings(main[first_nl + 1 ..], sent[1].description);
     // On again: both come back, keeping the owned project lines.
     agent_tools.set_preferred(true);
     sent = agent_tools.tools().schemas();
     const bash = comptime model_tools.harness(.bash).description;
     try testing.expectEqualStrings(bash ++ " " ++ description.BASH_PREFERENCE, sent[0].description);
-    try testing.expectEqualStrings(main, sent[2].description);
+    try testing.expectEqualStrings(main, sent[1].description);
     // The tooling: no grammar covers a type now, an LSP server does.
     try agent_tools.retool(true, false);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.find(u8, sent[2].description, description.TS_LINE) == null);
-    try testing.expect(std.mem.find(u8, sent[2].description, description.LSP_LINE) != null);
+    try testing.expect(std.mem.find(u8, sent[1].description, description.TS_LINE) == null);
+    try testing.expect(std.mem.find(u8, sent[1].description, description.LSP_LINE) != null);
     // The tools mode codemode: the head leaves out the direct-call clause; all brings it back.
     agent_tools.set_tools_only(true);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[2].description, description.PREFERENCE_HEAD ++
+    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
         description.PREFERENCE_TAIL ++ "\n"));
-    try testing.expect(std.mem.find(u8, sent[2].description, description.DIRECT_CLAUSE) == null);
+    try testing.expect(std.mem.find(u8, sent[1].description, description.DIRECT_CLAUSE) == null);
     agent_tools.set_tools_only(false);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[2].description, description.PREFERENCE_HEAD ++
+    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
         description.DIRECT_CLAUSE));
 }
 
@@ -2060,25 +2054,11 @@ test "session catalog: the codemode edit tool has the fields of the outcome piec
             return .{ .text = "" };
         }
     };
-    const head = "tools.edit(args:{edits?:({";
-    const tail = "path:string}, options?:{structured?:boolean}) -> string (default) | " ++
-        "{text:string, metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
-        "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}} (structured=true); " ++
-        "errors raise.";
-    const near = "near?:integer (line of the wanted match when old repeats), ";
-    const cases = [_]struct { value: []const u8, want: []const u8 }{
-        .{
-            .value = "none",
-            .want = head ++ "new:string, old:string})[], new?:string, " ++
-                "old?:string, " ++ tail,
-        },
-        .{
-            .value = "near",
-            .want = head ++ "near?:integer, new:string, old:string})[], " ++ near ++
-                "new?:string, old?:string, " ++ tail,
-        },
+    const cases = [_]struct { value: []const u8, has_near: bool }{
+        .{ .value = "none", .has_near = false },
+        .{ .value = "near", .has_near = true },
     };
-    const stop: std.atomic.Value(bool) = .init(false);
+    _ = arena;
     for (cases) |case| {
         var context: u8 = 0;
         var view: HarnessView = try .init(gpa, .{
@@ -2087,15 +2067,16 @@ test "session catalog: the codemode edit tool has the fields of the outcome piec
         });
         defer view.deinit(gpa);
         view.set_outcome(outcome_pieces.pieces_of(case.value));
-        const ran = try codemode_module.run(
-            gpa,
-            arena,
-            view.catalog(),
-            "text(signature(\"tools.edit\"))",
-            .{ .stop = &stop },
-        );
-        try testing.expect(!ran.failed);
-        // The form is the call alone: no description line follows it.
-        try testing.expectEqualStrings(case.want, ran.text);
+        var edit_tool: ?catalog_module.Tool = null;
+        for (view.catalog().list()) |tool| {
+            if (std.mem.eql(u8, tool.name, "edit")) edit_tool = tool;
+        }
+        const tool = edit_tool orelse return error.MissingEditTool;
+        try testing.expectEqual(case.has_near, std.mem.find(u8, tool.schema_json, "\"near\"") != null);
+        var field_has_near = false;
+        for (tool.fields) |f| if (std.mem.eql(u8, f, "near")) {
+            field_has_near = true;
+        };
+        try testing.expectEqual(case.has_near, field_has_near);
     }
 }

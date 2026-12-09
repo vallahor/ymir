@@ -84,7 +84,7 @@ pub fn recovery(
         const label = try scope_label(scratch, record.scope);
         const line = try scratch.print(
             "the fold dropped scout context {s} (scope: {s}); " ++
-                "recall it with tools.scout{{recall=\"{s}\"}}\n",
+                "recall it with query{{recall=\"{s}\"}}\n",
             .{ record.short, label, record.short },
         );
         if (body.items.len + line.len + HINT.len > BODY_BYTES_MAX) continue;
@@ -278,9 +278,9 @@ test "fold scout: golden recovery bytes, filtering and kept evidence" {
         "{\"investigation_id\":\"scout:fixture:1\",\"paths\":[\"/tree/src\"]," ++
         "\"names\":[\"find\",\"body\"]}\n" ++
         "the fold dropped scout context s8-ab (scope: \"lib\\nnew\"); " ++
-        "recall it with tools.scout{recall=\"s8-ab\"}\n" ++
+        "recall it with query{recall=\"s8-ab\"}\n" ++
         "the fold dropped scout context s3-ab (scope: \"lib\\nnew\"); " ++
-        "recall it with tools.scout{recall=\"s3-ab\"}\n" ++
+        "recall it with query{recall=\"s3-ab\"}\n" ++
         "Hint: recall before rerunning; when recall names changed files, rerun a narrower " ++
         "query on that area (occurrences, then symbols or body).\n" ++
         "[/scout recovery metadata]";

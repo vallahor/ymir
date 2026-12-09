@@ -294,8 +294,8 @@ test "fold regions: current edit text and earlier reads of the edited file" {
     try testing.expect(!edit.failed);
     const read =
         \\local path = './a.zig'
-        \\--[=[ tools.read{path='a.zig', symbol='unrelated'} ]=]
-        \\text(tools.read{path=path, symbol='module.helper'})
+        \\--[=[ read{path='a.zig', symbol='unrelated'} ]=]
+        \\text(read{path=path, symbol='module.helper'})
     ;
     const blocks = [_]ToolBlock{
         .{ .tool_call = .{
@@ -377,8 +377,8 @@ test "fold regions: merge padded spans and find an unapplied edit by its first l
         \\local path = 'notes.txt'
         \\local old = 'seven'
         \\local new = 'SEVEN'
-        \\tools.edit {path=path, edits={{old=old, new=new}}}
-        \\tools.edit {path=path, old=[=[
+        \\edit {path=path, edits={{old=old, new=new}}}
+        \\edit {path=path, old=[=[
         \\three
         \\missing]=], new='not applied'}
     ;
@@ -495,17 +495,17 @@ test "reference: fold regions" {
     const access: files.Access = .{ .gate = &gate };
     const span = try region_span(arena, &.{
         .{
-            .code = "tools.read{path=\"src/other.odin\"}",
+            .code = "read{path=\"src/other.odin\"}",
             .name = "read",
             .args = "{\"path\":\"src/other.odin\"}",
         },
         .{
-            .code = "tools.read{path=\"src/a.odin\", offset=3, limit=3}",
+            .code = "read{path=\"src/a.odin\", offset=3, limit=3}",
             .name = "read",
             .args = "{\"path\":\"src/a.odin\",\"offset\":3,\"limit\":3}",
         },
         .{
-            .code = "local p = \"src/a.odin\"\ntools.edit{path=p, old=[=[\treturn " ++
+            .code = "local p = \"src/a.odin\"\nedit{path=p, old=[=[\treturn " ++
                 "{p.x * k, p.y * k}]=], new=[=[\tq := p\n\treturn {q.x * k, q.y * k}]=]}",
             .name = "edit",
             .args = "{\"path\":\"src/a.odin\",\"old\":\"\\treturn {p.x * k, p.y * k}\"," ++
@@ -590,7 +590,7 @@ test "reference: fold regions keep the newest regions under the block limit" {
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.odin", .data = source });
     const span = try region_span(arena, &.{
         .{
-            .code = "tools.edit{path=\"src/a.odin\", old=\"old_big :: proc() {\\n" ++
+            .code = "edit{path=\"src/a.odin\", old=\"old_big :: proc() {\\n" ++
                 "not there\", new=\"not applied\"}",
             .name = "edit",
             .args = "{\"path\":\"src/a.odin\",\"old\":\"old_big :: proc() {\\nnot there\"," ++
@@ -598,19 +598,19 @@ test "reference: fold regions keep the newest regions under the block limit" {
             .failed = true,
         },
         .{
-            .code = "tools.edit{path=\"src/a.odin\", old=\"x\", new=\"" ++ line_a ++ "\"}",
+            .code = "edit{path=\"src/a.odin\", old=\"x\", new=\"" ++ line_a ++ "\"}",
             .name = "edit",
             .args = "{\"path\":\"src/a.odin\",\"old\":\"x\",\"new\":\"\\" ++ line_a[1..] ++
                 "\"}",
         },
         .{
-            .code = "tools.edit{path=\"src/a.odin\", old=\"x\", new=\"" ++ line_b ++ "\"}",
+            .code = "edit{path=\"src/a.odin\", old=\"x\", new=\"" ++ line_b ++ "\"}",
             .name = "edit",
             .args = "{\"path\":\"src/a.odin\",\"old\":\"x\",\"new\":\"\\" ++ line_b[1..] ++
                 "\"}",
         },
         .{
-            .code = "tools.edit{path=\"src/a.odin\", old=\"x\", new='\\tx, y: int,'}",
+            .code = "edit{path=\"src/a.odin\", old=\"x\", new='\\tx, y: int,'}",
             .name = "edit",
             .args = "{\"path\":\"src/a.odin\",\"old\":\"x\",\"new\":\"\\tx, y: int,\"}",
         },

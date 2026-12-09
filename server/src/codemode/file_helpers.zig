@@ -32,7 +32,7 @@ pub const READ_WHOLE_MAX: usize = 1 << 20;
 pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Error![]const u8 {
     return arena.print(
         "{s} is {d} bytes: over the {d} limit of a whole read; page it with " ++
-            "tools.read{{path=..., offset=N}}",
+            "read{{path=..., offset=N}}",
         .{ path, size, READ_WHOLE_MAX },
     );
 }
@@ -755,7 +755,7 @@ fn listed_paths(
             .{@import("../lua/lib.zig").IPAIRS_TEXT_ERROR},
         ) else try fail(
             arena,
-            "{s}: paths is text, not a list: take tools.grep(args,{{structured=true}}).paths; {s}",
+            "{s}: paths is text, not a list: take grep{{...}}.paths; {s}",
             .{ name, usage },
         ),
         else => return try fail(

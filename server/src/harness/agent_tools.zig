@@ -30,7 +30,7 @@ fn unknown_tool(arena: std.mem.Allocator, name: []const u8) tools_module.Result 
     const shown = if (std.mem.startsWith(u8, name, prefix)) name[prefix.len..] else name;
     const text = arena.print(
         "no tool \"{s}\"; Ymir tools (msg, plan, subagent...) run inside codemode as " ++
-            "tools.NAME{{...}}",
+            "bare globals (NAME{{...}})",
         .{shown},
     ) catch return .{ .text = "no such tool", .is_error = true };
     return .{ .text = text, .is_error = true };

@@ -295,9 +295,9 @@ fn oversized_read(
     shown_path: []const u8,
     size: u64,
 ) error{OutOfMemory}!Result {
-    return fail(arena, "{s} is {d} bytes, over the {d} of read_all, nothing read: stream it " ++
-        "with for l, n in lines(path) do ... end (any size), or page it with tools.read{{path=" ++
-        "..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
+    return fail(arena, "{s} is {d} bytes, over the {d} of read{{whole=true}}, nothing read: " ++
+        "stream it with for l, n in lines(path) do ... end (any size), or page it with " ++
+        "read{{path=..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
 }
 
 /// A page starts at a line, or at the byte given by the page before it.
@@ -1258,7 +1258,7 @@ fn write_page(
     );
     try model_text.read_as(w, shown_path, quote_by, first, total, lines);
     if (long_lines > 0) try w.print(
-        "[{d} long lines cut at {d} bytes; codemode read_all(path) gives the exact bytes]\n",
+        "[{d} long lines cut at {d} bytes; codemode read{{path=..., whole=true}} gives the exact bytes]\n",
         .{ long_lines, LINE_BYTES_MAX },
     );
     const last = first + @as(u32, @intCast(lines.len)) -| 1;
@@ -4998,7 +4998,7 @@ fn find_skip_text(
     if (skipped.more > 0) writer.print(" and {d} more", .{skipped.more}) catch
         return error.OutOfMemory;
     const first = try std.mem.concat(arena, u8, &.{ prefix, skipped.names[0] });
-    writer.print(". List one with tools.ls{{path={f}}} or read a direct path.", .{
+    writer.print(". List one with grep{{path={f}}} or read a direct path.", .{
         std.json.fmt(first, .{}),
     }) catch return error.OutOfMemory;
     return out.written();
@@ -6008,7 +6008,7 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
         // A folder the pattern does not match keeps the walk's rules.
         .{ .find = true, .args = "{\"pattern\":\"*.txt\"}", .text = "No files. find skips " ++
             "hidden and ignored folders; here it skipped .hidden/, .ymir/, build/. List one " ++
-            "with tools.ls{path=\".hidden\"} or read a direct path." },
+            "with grep{path=\".hidden\"} or read a direct path." },
         // A negated pattern is no override: it leaves out what it matches from the walk's files.
         .{
             .find = true,
@@ -6019,7 +6019,7 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
             .find = true,
             .args = "{\"pattern\":\"!src\"}",
             .text = "No files. find skips hidden and ignored folders; here it skipped .hidden/, " ++
-                ".ymir/, build/. List one with tools.ls{path=\".hidden\"} or read a direct path.",
+                ".ymir/, build/. List one with grep{path=\".hidden\"} or read a direct path.",
         },
         .{
             .find = false,

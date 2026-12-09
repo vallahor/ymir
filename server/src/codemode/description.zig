@@ -89,9 +89,9 @@ pub const LSP_LINE =
     "folder.\n";
 /// Only when a tree-sitter grammar covers a project file type.
 pub const TS_LINE =
-    "  Structure: read{path=\"src/a.c\",outline=true}, symbols={\"A\",\"B\"}; " ++
-    "refs{name=\"old_name\",path=\"src\"}; region{path=\"src/a.c\",line=12}; " ++
-    "where{text=\"no such file\",path=\"src\"}.\n";
+    "  Structure: read{path=\"src/a.c\",outline=true|region={line=12}|symbols={\"A\",\"B\"}}; " ++
+    "query{from=\"refs\",path=\"src\",where={name=\"old_name\"}}; " ++
+    "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const HEAD_SEARCH =
     "  Search: grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text} " ++
@@ -128,7 +128,7 @@ const HEAD_SEARCH =
     "edit{path=p,edits={{old=\"a = 1\",new=\"a = 2\"}," ++
     "{old=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{paths={p}}; text(report); " ++
     "if not ok then return end; text(run{cmd=\"<test>\"})\n" ++
-    "Small projection: local r=refs{name=\"main\",path=\"src\"}; " ++
+    "Small projection: local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; " ++
     "text(pick(r,{\"path\",\"line\"}))\n" ++
     "Refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
     "with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\"," ++
@@ -141,10 +141,10 @@ const HEAD_SEARCH =
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
     "transcript{id=\"ID\"}.\n" ++
-    "  Logs/procs: tail{path=\"run.log\",n=30,match=\"ERROR\"}; " ++
+    "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
     "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\"}.\n" ++
     "  Bg: local j=run({cmd=\"sleep 9; make\",background=true}," ++
-    "{structured=true}).job; ...; local r=bash({job=j,wait=120}," ++
+    "{structured=true}).job; ...; local r=run({job=j,wait=120}," ++
     "{structured=true}). Foreground run: 120s (timeout=N).\n" ++
     "  Checks/tests: steps{filters={\"name\"}, base?=\"main\"} (pass checks=\"from_run\" " ++
     "to done{}); tests{packages={\"pkg\"}}.\n" ++
@@ -158,9 +158,8 @@ const HEAD_SEARCH =
     "(no +=), #t, .. (tostring for bool/nil), nil, local a,b=f(); field inside call: " ++
     "text(f(x).text).\n" ++
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
-    "issue, http, help, recipe, continue, lsp, pick, around, outline, region, refs, where, " ++
-    "check, claim, git_data, search, stacks, tail, wait_for, procs, me(), parent(), " ++
-    "siblings(), db, transcript{id}.";
+    "issue, http, help, recipe, continue, lsp, pick, check, claim, search, stacks, " ++
+    "wait_for, procs, me(), parent(), siblings(), db, transcript{id}.";
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
@@ -322,7 +321,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
             "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
                 "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
-                "grep/rg -> grep{} or refs{name=\"X\",path=\"src\"}; " ++
+                "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
                 "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
         ),
         .reference,

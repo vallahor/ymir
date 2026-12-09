@@ -15,14 +15,12 @@ pub const Tool = union(enum) {
     helper: @import("helpers.zig").Helper,
     subagent: @import("../subagent/tools.zig").Name,
     native: enum { skill, lsp, git_state, test_run, checkpoint, rewind },
-    scout,
     mcp,
     other,
 
     pub fn from_call(target: catalog.CallName) Tool {
         return switch (target) {
             .builtin => |kind| .{ .builtin = kind },
-            .scout => .scout,
             .mcp => .mcp,
             .other => |spelling| classify: {
                 inline for (.{ .helper, .subagent, .native }) |tag| {
@@ -38,7 +36,7 @@ pub const Tool = union(enum) {
     pub fn name(tool: Tool) []const u8 {
         return switch (tool) {
             inline .builtin, .helper, .subagent, .native => |named| @tagName(named),
-            .scout, .mcp, .other => @tagName(tool),
+            .mcp, .other => @tagName(tool),
         };
     }
 };

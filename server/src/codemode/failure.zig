@@ -29,23 +29,12 @@ pub const STMT_TEXT_MAX: u32 = 100;
 /// The global helpers that only read: a statement with only these is counted, not listed.
 const READS: std.EnumSet(Helper) = .initMany(
     &.{
-        .read_lines,
         .lines,
-        .around,
-        .region,
-        .outline,
-        .refs,
-        .where,
-        .read_all,
-        .read_json,
-        .jsonl,
-        .tail,
         .wait_for,
         .procs,
         .disk,
         .stacks,
         .git,
-        .git_data,
         .search,
         .lessons,
         .query,
@@ -393,11 +382,6 @@ const Walk = struct {
                 const table = ast.full(callee.a);
                 if (table.kind != .global or table.a != 0) return .write;
                 const library = ast.name_text(table.name);
-                if (std.mem.eql(u8, library, "tools")) {
-                    const key = ast.str_text(@intCast(callee.v));
-                    const tool = walk.catalog.find(key) orelse return .write;
-                    return if (tool.effect == .read) .read else .write;
-                }
                 if (std.mem.eql(u8, library, "git")) {
                     const key = ast.str_text(@intCast(callee.v));
                     const verb = std.meta.stringToEnum(git_ops.Verb, key) orelse return .write;
@@ -410,15 +394,18 @@ const Walk = struct {
                 if (callee.a != 0) return .write;
                 const name = ast.name_text(callee.name);
                 if (PURE_GLOBALS.has(name)) return .none;
-                const Builtin = enum { lsp, load, revert };
+                const Builtin = enum { read, grep, lsp, load, help, write, edit, run, revert };
                 if (std.meta.stringToEnum(Builtin, name)) |builtin| return switch (builtin) {
-                    .lsp, .load => .read,
-                    .revert => .write,
+                    .read, .grep, .lsp, .load, .help => .read,
+                    .write, .edit, .run, .revert => .write,
                 };
-                const helper = std.meta.stringToEnum(Helper, name) orelse return .write;
-                if (trace_module.ENTRIES.contains(helper)) return .write;
-                if (READS.contains(helper)) return .read;
-                return .none;
+                if (std.meta.stringToEnum(Helper, name)) |helper| {
+                    if (trace_module.ENTRIES.contains(helper)) return .write;
+                    if (READS.contains(helper)) return .read;
+                    return .none;
+                }
+                const tool = walk.catalog.find(name) orelse return .write;
+                return if (tool.effect == .read) .read else .write;
             },
             else => return .write,
         }
@@ -764,22 +751,18 @@ pub const Site = struct {
 const SITE_TEXT_MAX: usize = 100;
 const SITE_TEXT_KEPT: usize = 97;
 
-/// The helpers that make one call each: a site of their own name.
-const ONE_CALL = std.StaticStringMap(void).initComptime(
-    .{ .{"git"}, .{"git_data"}, .{"read_all"}, .{"read_json"} },
-);
+/// Bare globals and helpers that make one call each: a site of their own name.
+const ONE_CALL = std.StaticStringMap(void).initComptime(.{
+    .{"read"},  .{"write"},     .{"edit"}, .{"grep"},  .{"run"},      .{"lsp"},
+    .{"query"}, .{"git"},       .{"skill"}, .{"http"}, .{"pr"},       .{"issue"},
+    .{"ask_user"}, .{"decisions"},
+});
 /// The words after which the order of the calls cannot be told from the source: a branch, a
 /// loop, a function, or a helper that makes many calls.
 const MANY = std.StaticStringMap(void).initComptime(.{
-    .{"for"},        .{"while"}, .{"repeat"},   .{"function"}, .{"goto"},   .{"if"},
-    .{"and"},        .{"or"},    .{"pcall"},    .{"xpcall"},   .{"around"},
-    .{
-        "replace_all",
-    },
-    .{"edit_files"}, .{"tests"}, .{"headless"}, .{"steps"},    .{"gate"},
-    .{
-        "jsonl",
-    },
+    .{"for"},      .{"while"}, .{"repeat"}, .{"function"}, .{"goto"}, .{"if"},
+    .{"and"},      .{"or"},    .{"pcall"},  .{"xpcall"},   .{"tests"},
+    .{"headless"}, .{"steps"}, .{"gate"},
 
     .{
         "claim",
@@ -839,14 +822,7 @@ pub fn call_sites(arena: Allocator, code: []const u8) Allocator.Error!?[]const S
         if (after_dot) continue;
         if (MANY.has(word)) return null;
         var name: []const u8 = "";
-        if (std.mem.eql(u8, word, "tools") and i + 1 < code.len and code[i] == '.') {
-            var j = i + 1;
-            while (j < code.len and is_word(code[j])) j += 1;
-            name = code[i + 1 .. j];
-            if (std.mem.startsWith(u8, name, "mcp__ymir__")) name = name["mcp__ymir__".len..];
-            if (std.mem.startsWith(u8, name, "ymir__")) name = name["ymir__".len..];
-            i = j;
-        } else if (ONE_CALL.has(word)) {
+        if (ONE_CALL.has(word)) {
             name = word;
         }
         if (name.len == 0) continue;
@@ -865,14 +841,13 @@ pub fn call_sites(arena: Allocator, code: []const u8) Allocator.Error!?[]const S
 }
 
 /// The error is the argument error of the call `name`, raised before the call was made: after
-/// its `[string "codemode"]:N: ` place, it starts with "tools.NAME:" or "NAME:".
+/// its `[string "codemode"]:N: ` place, it starts with "NAME:".
 fn names_call(err: []const u8, name: []const u8) bool {
     var rest = err;
     if (std.mem.startsWith(u8, rest, "[string ")) {
         const place_end = std.mem.find(u8, rest, ": ") orelse return false;
         rest = rest[place_end + 2 ..];
     }
-    if (std.mem.startsWith(u8, rest, "tools.")) rest = rest["tools.".len..];
     return std.mem.startsWith(u8, rest, name) and rest.len > name.len and rest[name.len] == ':';
 }
 
@@ -926,8 +901,8 @@ test "codemode failure: a failed call names its line; ok edits are listed and in
         .{ .name = "read", .what = "none.txt", .failed = true, .read = true, .stmt = 2 },
     };
     const not_run = [_]Stmt{
-        .{ .line = 4, .head = "tools.write{path=\"c.txt\"}", .effect = .write },
-        .{ .line = 5, .head = "text(tools.read{path=\"d\"})", .effect = .read },
+        .{ .line = 4, .head = "write{path=\"c.txt\"}", .effect = .write },
+        .{ .line = 5, .head = "text(read{path=\"d\"})", .effect = .read },
     };
     const text = try rendered(
         .{ .failed = 3, .calls = &calls, .not_run = &not_run, .stopped = 3, .edited = &.{"b.txt"} },
@@ -938,7 +913,7 @@ test "codemode failure: a failed call names its line; ok edits are listed and in
         \\calls[1]{n,status,tool,arg:raw}:
         \\  2,ok,edit,b.txt
         \\not_run[1]{line,code:raw}:
-        \\  4,tools.write{path="c.txt"}
+        \\  4,write{path="c.txt"}
         \\edits in place: b.txt (applied: a retry must not redo them)
     , text);
 }
@@ -1006,34 +981,34 @@ test "codemode failure: call sites of a straight-line script; a loop or a helper
     const a = arena.allocator();
     const sites = (try call_sites(
         a,
-        "local r = tools.read{path='a(b'}\ntext(r)\ntools.mcp__ymir__edit {path='x'} " ++
+        "local r = read{path='a(b'}\ntext(r)\nedit {path='x'} " ++
             "git{}\nx.git(1)",
     )).?;
     try testing.expectEqual(3, sites.len);
     try testing.expectEqualStrings("read", sites[0].name);
-    try testing.expectEqualStrings("tools.read{path='a(b'}", sites[0].text);
+    try testing.expectEqualStrings("read{path='a(b'}", sites[0].text);
     try testing.expectEqualStrings("edit", sites[1].name);
-    try testing.expectEqualStrings("tools.mcp__ymir__edit {path='x'}", sites[1].text);
+    try testing.expectEqualStrings("edit {path='x'}", sites[1].text);
     try testing.expectEqualStrings("git{}", sites[2].text);
-    try testing.expectEqual(null, try call_sites(a, "for i = 1, 2 do tools.read{path=i} end"));
-    try testing.expectEqual(null, try call_sites(a, "tools.read{path='a'} check{}"));
+    try testing.expectEqual(null, try call_sites(a, "for i = 1, 2 do read{path=i} end"));
+    try testing.expectEqual(null, try call_sites(a, "read{path='a'} check{}"));
     // A comment or a string that names a call is no site.
     try testing.expectEqual(
         0,
-        (try call_sites(a, "-- tools.read{path='a'}\nlocal s = 'tools.read{}'")).?.len,
+        (try call_sites(a, "-- read{path='a'}\nlocal s = 'read{}'")).?.len,
     );
     const xs: [100]u8 = @splat('x');
-    const long = (try call_sites(a, "tools.write{content='" ++ xs ++ "'}")).?;
-    try testing.expectEqualStrings("tools.write{content='" ++ xs[0..76] ++ "…", long[0].text);
+    const long = (try call_sites(a, "write{content='" ++ xs ++ "'}")).?;
+    try testing.expectEqualStrings("write{content='" ++ xs[0..82] ++ "…", long[0].text);
 }
 
 test "codemode failure: the did-not-run line after a tool error, after an argument error, and past its limit" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const code = "tools.read{path='a'}\ntools.write{path='b'}\ngit{}";
+    const code = "read{path='a'}\nwrite{path='b'}\ngit{}";
     try testing.expectEqualStrings(
-        "did not run: tools.write{path='b'}; git{}",
+        "did not run: write{path='b'}; git{}",
         try not_run_line(a, code, "x", 1, true, 8),
     );
     // The argument error of the next call, with and without its place and its table.
@@ -1046,7 +1021,7 @@ test "codemode failure: the did-not-run line after a tool error, after an argume
         try not_run_line(
             a,
             code,
-            "[string \"codemode\"]:2: tools.write: the arguments are a table",
+            "[string \"codemode\"]:2: write: the arguments are a table",
             1,
             false,
             8,
@@ -1057,13 +1032,13 @@ test "codemode failure: the did-not-run line after a tool error, after an argume
     // The last call failed: nothing after it.
     try testing.expectEqualStrings("", try not_run_line(a, code, "x", 3, true, 8));
     try testing.expectEqualStrings(
-        "did not run: tools.write{path='b'}; 1 more",
+        "did not run: write{path='b'}; 1 more",
         try not_run_line(a, code, "x", 1, true, 1),
     );
     // A loop: the order is not known.
     try testing.expectEqualStrings(
         "",
-        try not_run_line(a, "for i = 1, 2 do tools.read{path=i} end", "x", 1, true, 8),
+        try not_run_line(a, "for i = 1, 2 do read{path=i} end", "x", 1, true, 8),
     );
 }
 
@@ -1077,7 +1052,7 @@ test "codemode failure: next_step names applied edits, failed tool, and resume l
         .{ .name = "read", .what = "none.txt", .failed = true, .read = true, .stmt = 1 },
     };
     const not_run = [_]Stmt{
-        .{ .line = 4, .head = "tools.write{path=\"c.txt\"}", .effect = .write },
+        .{ .line = 4, .head = "write{path=\"c.txt\"}", .effect = .write },
     };
     const with_edit = try next_step(a, .{
         .failed = 2,
@@ -1089,7 +1064,7 @@ test "codemode failure: next_step names applied edits, failed tool, and resume l
     try testing.expectEqualStrings(
         "Next step: keep the 1 applied edit (do not replay them); " ++
             "fix the failed read call (signature(\"read\") shows its fields) " ++
-            "and resume from line 4 (tools.write{path=\"c.txt\"}).",
+            "and resume from line 4 (write{path=\"c.txt\"}).",
         with_edit,
     );
 

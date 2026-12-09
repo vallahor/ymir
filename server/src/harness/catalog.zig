@@ -77,7 +77,7 @@ const OLD_NAMES: std.StaticStringMap([]const u8) = .initComptime(.{
 });
 
 /// The refusal of a call by an old name: the old name, then the new name twice.
-pub const RENAMED_REFUSAL = "no tool {s}: it is {s} now; call tools.{s}{{...}} in codemode";
+pub const RENAMED_REFUSAL = "no tool {s}: it is {s} now; call {s}{{...}} in codemode";
 
 /// The name now of an old tool name; null for any other name.
 pub fn new_name(name: []const u8) ?[]const u8 {
@@ -443,7 +443,7 @@ test "tool_renamed: every old ymir_* name has its new name; other names have non
     }
     var buffer: [128]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "no tool ymir_link: it is read_link now; call tools.read_link{...} in codemode",
+        "no tool ymir_link: it is read_link now; call read_link{...} in codemode",
         try std.mem.print(&buffer, RENAMED_REFUSAL, .{ "ymir_link", "read_link", "read_link" }),
     );
 }

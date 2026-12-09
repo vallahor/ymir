@@ -2713,7 +2713,7 @@ fn reviewer_task(
     out.writer.print("\nEnd your review in codemode: done{{status=\"pass\",summary=" ++
         "\"all checks passed\",verdict=\"approve\"}} — or verdict=\"changes\" with " ++
         "blockers={{{{path,line,why}}}}. If the step has acceptance criteria, also write " ++
-        "checks={{{{n,pass,note}}}} with tools.plan{{action=\"step\",plan={d},step={d}," ++
+        "checks={{{{n,pass,note}}}} with plan{{action=\"step\",plan={d},step={d}," ++
         "checks=...}}. An approve does not close the step.", .{
         verdict_plan, verdict_step,
     }) catch return error.OutOfMemory;

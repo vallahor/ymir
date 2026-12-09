@@ -138,7 +138,7 @@ test "reference scout render: fixed packet" {
         "s (symbols): ok\n  src/a.odin\n    function alpha:2-4\n" ++
             "```\n2: alpha :: proc() {\n3: \treturn\n4: }\n```\n" ++
             "b (body): ok; shown above\no (occurrences): ok; 5 hits in 4 files, shown 1-2\n" ++
-            "  Continuation: tools.scout{path=\"src\",queries={{id=\"o\",offset=2," ++
+            "  Continuation: scout{path=\"src\",queries={{id=\"o\",offset=2," ++
             "op=\"occurrences\",pattern=\"marker\"}}}\n" ++
             "  \"src/a.odin\"[1]{line,text:raw}:\n    3,return // marker\n" ++
             "  \"src/b.odin\"[1]:\n    7,marker()\n  rest by file: src/c.odin 2, src/d.odin 1\n",
@@ -196,7 +196,7 @@ test "reference scout render: partial empty" {
     const paged = try render.render(arena, &states, paging, "");
     for ([_][]const u8{
         "Ambiguous:",    "bodies omitted", "Retention: unavailable",
-        "Continuation: tools.scout{path=\".\",queries={{id=\"page\",offset=7," ++
+        "Continuation: scout{path=\".\",queries={{id=\"page\",offset=7," ++
             "op=\"occurrences\",pattern=\"y\"}}}",
         "Text omitted.", ":2\n",
     }) |expected| try contains(paged, expected);
@@ -234,6 +234,6 @@ test "reference scout render: partial empty" {
     );
     packet.queries.items[0] = .{ .id = "expand_1", .op = .occurrences, .more = true, .next = 7 };
     const continued = try render.render(arena, &packet, expansion, "");
-    try contains(continued, "Continuation: tools.scout{expand={offset=7," ++
+    try contains(continued, "Continuation: scout{expand={offset=7," ++
         "result_id=\"scout:exact\",targets={\"target\"}}}");
 }

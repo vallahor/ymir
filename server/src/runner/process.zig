@@ -6157,7 +6157,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
-        // A subagent run's tools.wait in codemode is the catalog wait tool.
+        // A subagent run's wait in codemode is the catalog wait tool.
         try testing.expect(coordination.helpers().subagent_wait);
     }
     // A session runner calls as `sup:<session>`, with the role of main.
@@ -8466,9 +8466,9 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     session_catalog.set_table(&table);
 
     const code =
-        \\text(tools.scout{path=".",queries={{id="d",op="definition",symbol="alpha"}}})
-        \\text(tools.read{path="a.zig",outline=true})
-        \\text(tools.lsp{action="hover",path="a.fk",symbol="alpha"})
+        \\text(grep{pattern="alpha",path="."})
+        \\text(read{path="a.zig",outline=true})
+        \\text(lsp{action="hover",path="a.fk",symbol="alpha"})
     ;
     const replies = [_]fake.Reply{ .{ .script = .{
         .tool = code,
@@ -8518,8 +8518,8 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     const output = result_text.?;
     errdefer std.debug.print("codemode output:\n{s}\n", .{output});
     try testing.expect(!result_error);
-    // scout: the definition of alpha from the tree-sitter finder.
-    try testing.expect(std.mem.find(u8, output, "5-7,function,alpha") != null);
+    // grep: alpha match in the workspace.
+    try testing.expect(std.mem.find(u8, output, "alpha") != null);
     // read outline=true: the file's definitions, the method nested in its struct.
     try testing.expect(std.mem.find(
         u8,
@@ -8734,7 +8734,7 @@ test "runner process: subagent first prompt has start evidence; first search has
     try testing.expect(std.mem.find(u8, subagent_notice, "</scout_map>\n\n" ++
         explore.HANDOFF_HEAD ++ explore.HANDOFF_MAPPED) != null);
 
-    const code = "text(tools.grep{pattern=\"alpha_two\",path=\".\"})";
+    const code = "text(grep{pattern=\"alpha_two\",path=\".\"})";
     const replies = [_]fake.Reply{ .{ .script = .{
         .tool = code,
         .tool_name = "codemode",
@@ -8785,7 +8785,7 @@ test "runner process: subagent first prompt has start evidence; first search has
     const review_task = "Review the assignment.";
     // A real first provider request carries the signature cap, even when it cuts a rune. The
     // signature of read_link, a strict catalog tool, shows its description.
-    const signature_head = "tools.read_link(args:{}, options?:{structured?:boolean}) -> " ++
+    const signature_head = "read_link(args:{}, options?:{structured?:boolean}) -> " ++
         "string (default) | {text:string, metadata?:{outcome?:string, count?:integer, " ++
         "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, " ++
         "plan?:integer}} (structured=true); errors raise.\n";
@@ -9022,7 +9022,7 @@ test "reference explore: a subagent's start notice holds the start evidence only
                 "the rows above, the rows are right, and the rows and the script below add " ++
                 "no step to it.",
             "3: add_two :: proc(n: int) -> int {",
-            "text(refs{name=\"add_two\",path=\"src/a\"})",
+            "text(query{from=\"refs\",path=\"src/a\",where={name=\"add_two\"}})",
             "</start_evidence>",
         }) |want| {
             errdefer std.debug.print("missing: {s}\n", .{want});
@@ -9032,7 +9032,7 @@ test "reference explore: a subagent's start notice holds the start evidence only
         const grep = session_catalog.tools().run(arena, .{
             .id = "explore",
             .name = "codemode",
-            .args_json = "{\"code\":\"text(tools.grep{pattern=\\\"add_two\\\"," ++
+            .args_json = "{\"code\":\"text(grep{pattern=\\\"add_two\\\"," ++
                 "path=\\\"src\\\"})\"}",
         }, &stop);
         errdefer std.debug.print("grep:\n{s}\n", .{grep.text});
@@ -9717,7 +9717,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
         "already applied; reads run first; effects run in script order and do not run after a " ++
         "failure; a failure the script does not read stops what comes after it.";
     const edit =
-        \\tools.edit{path="src/a.go", old="count := 0", new="count := 1"}
+        \\edit{path="src/a.go", old="count := 0", new="count := 1"}
         \\
     ;
     const Case = struct { code: []const u8, guide: []const u8 };
@@ -9726,7 +9726,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
             "reads in one call. Edit when you can name the place, the existing code it reuses " ++
             "and the done check; for a question, answer from what you read." },
         .{ .code = edit ++ "text(git{})", .guide = changed },
-        .{ .code = edit ++ "text(git_data{}.text)", .guide = changed },
+        .{ .code = edit ++ "text(git({}, {structured=true}).text)", .guide = changed },
         .{ .code = edit ++ "text(git{blame={path=\"src/a.go\", from=5}})", .guide = changed },
         .{
             .code = edit ++ "local ok, e = pcall(stacks, {pid=1})\ntext(tostring(e))",
@@ -9814,15 +9814,14 @@ test "runner process: the nested catalog refuses recursive codemode" {
     try rig.init(.{ .id = "yw_1", .role = .subagent });
     defer rig.deinit();
     const result = try rig.run(
-        \\local args = {code='tools.write{path="recursive.txt", content="ran"}'}
-        \\for _, call in ipairs({tools.codemode, tools.mcp__ymir__codemode}) do
-        \\  local ok, reason = pcall(call, args)
-        \\  text(tostring(ok) .. ': ' .. tostring(reason))
-        \\end
+        \\local args = {code='write{path="recursive.txt", content="ran"}'}
+        \\local ok, reason = pcall(codemode, args)
+        \\text(tostring(ok) .. ': ' .. tostring(reason))
+        \\text('mcp.ymir=' .. tostring(mcp.ymir))
     );
     try std.testing.expect(!result.failed);
-    const refusal = "false: codemode: recursive codemode is not supported";
-    try std.testing.expectEqualStrings(refusal ++ "\n" ++ refusal, result.text);
+    const refusal = "false: codemode: recursive codemode is not supported\nmcp.ymir=nil";
+    try std.testing.expectEqualStrings(refusal, result.text);
     try std.testing.expectError(error.FileNotFound, rig.tmp.dir.access(
         std.testing.io,
         "root/recursive.txt",
@@ -9840,9 +9839,9 @@ test "runner process: streamed cleanup after an uncaught error runs once" {
     const script =
         \\local runs = 0
         \\error('first failure')
-        \\tools.write{path='skipped.txt', content='bad'}
+        \\write{path='skipped.txt', content='bad'}
         \\do runs = runs + 1
-        \\  tools.write{path='restored.txt', content=tostring(runs), always=true}
+        \\  write{path='restored.txt', content=tostring(runs), always=true}
         \\end
     ;
     const stopped = try rig.run(script);
@@ -9874,12 +9873,12 @@ test "runner process: streamed cleanup bash reports its tree change" {
     // The test temp dir is inside the build tree, which git ignores. Give the fixture
     // its own repo so the print sees its files.
     const script =
-        \\tools.bash({command='exit 3'}, {structured=true})
-        \\tools.bash{command='echo skipped > skipped.txt'}
-        \\tools.bash{command='echo c >> cleanup.txt', always=true}
+        \\run({cmd='exit 3'}, {structured=true})
+        \\run{cmd='echo skipped > skipped.txt'}
+        \\run{cmd='echo c >> cleanup.txt', always=true}
     ;
     var output: [2]CoordinationRig.Output = undefined;
-    try rig.run_scripts(&.{ "tools.bash{command='git init -q'}", script }, &output);
+    try rig.run_scripts(&.{ "run{cmd='git init -q'}", script }, &output);
     // skip: missing git binary on PATH.
     if (output[0].failed) return error.SkipZigTest;
     const stopped = output[1];
@@ -9911,9 +9910,9 @@ test "runner process: streamed outcome stop skips the next write and runs cleanu
     rig.bash = "/bin/bash";
     // A read error raises. A structured Bash exit returns an unread failed outcome.
     const script =
-        \\local r = tools.bash({command='exit 3'}, {structured=true})
-        \\tools.write{path='skipped.txt', content='bad'}
-        \\tools.write{path='restored.txt', content='ok', always=true}
+        \\local r = run({cmd='exit 3'}, {structured=true})
+        \\write{path='skipped.txt', content='bad'}
+        \\write{path='restored.txt', content='ok', always=true}
         \\print(type(pick({items={}, always=true}, 'path')))
     ;
     const stopped = try rig.run(script);
@@ -10123,28 +10122,26 @@ test "runner process: native msg reports intent and field errors" {
     defer rig.deinit();
     const output = try rig.run(
         \\local out = {}
-        \\local function run(f, a)
+        \\local function call(f, a)
         \\  local ok, r = pcall(f, a)
         \\  out[#out+1] = tostring(ok)..' '..tostring(r)..' | '..json.encode(a)
         \\end
-        \\run(tools.msg, {to='x'})
-        \\run(tools.msg, {action='progress', text='x'})
-        \\run(tools.msg, {action='send', text='x'})
-        \\run(tools.msg, {acton='send', to='s', text='x'})
+        \\call(msg, {to='x'})
+        \\call(msg, {action='progress', text='x'})
+        \\call(msg, {action='send', text='x'})
+        \\call(msg, {acton='send', to='s', text='x'})
         \\return table.concat(out, '\n')
     );
     const expected =
-        "false msg: action is required (progress, send, call, reply, r" ++
-        "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
-        "\"x\"}\nfalse msg: progress goes to your orchestrator: tools.msg{action=\"progr" ++
-        "ess\", to=\"orchestrator\", text=\"...\"}; fields: action, id, text, timeout, t" ++
-        "o, urgent | {\"action\":\"progress\",\"text\":\"x\"}\n" ++
+        "false msg: text is required; fields: to, text, call, reply, urgent | {\"to\":\"x\"}\n" ++
+        "false msg: progress goes to your orchestrator: msg{action=\"progress\", " ++
+        "to=\"orchestrator\", text=\"...\"}; fields: action, id, text, timeout, to, urgent | " ++
+        "{\"action\":\"progress\",\"text\":\"x\"}\n" ++
         "false msg: to is required: \"orchestrator\", parent().id, a subagent id or name, " ++
-        "\"*\" (your tree) or an array of ids; fields: action, id, text, timeout, " ++
-        "to, urgent | {\"action\":\"send\",\"text\":\"x\"}\n" ++
-        "false msg: nobody to send as \"s\" (\"orchestrator\", parent(), a live subagent's " ++
-        "id or name, \"*\" or an array of these)\n" ++
-        "(took acton as action) | {\"action\":\"send\",\"text\":\"x\",\"to\":\"s\"}";
+        "\"*\" (your tree) or an array of ids; fields: action, id, text, timeout, to, urgent | " ++
+        "{\"action\":\"send\",\"text\":\"x\"}\n" ++
+        "false msg: unknown field acton; fields: to, text, call, reply, urgent | " ++
+        "{\"acton\":\"send\",\"text\":\"x\",\"to\":\"s\"}";
     const shown = std.mem.cut(u8, output.text, "\n\ntrace[") orelse
         return error.MissingTrace;
     try testing.expectEqualStrings(expected, shown[0]);
@@ -10408,13 +10405,13 @@ test "runner process: native wait failures stop the script and report the missin
     try rig.init(.{ .id = "yw_1", .role = .subagent });
     defer rig.deinit();
     const output = try rig.run(
-        \\local first = tools.wait{mail=true, seconds=0}
-        \\local second = tools.wait{ids={'w1'}}
-        \\tools.wait{ids={'w2'}}
+        \\local first = wait{mail=true, seconds=0}
+        \\local second = wait{ids={'w1'}}
+        \\wait{ids={'w2'}}
     );
     try testing.expect(output.failed);
     try testing.expect(std.mem.find(u8, output.text, "no subagent w1") != null);
-    try testing.expect(std.mem.find(u8, output.text, "3,tools.wait{ids={'w2'}}") != null);
+    try testing.expect(std.mem.find(u8, output.text, "3,wait{ids={'w2'}}") != null);
 }
 
 test "runner process: transcript refuses fractional limits and table filters with the db texts" {
@@ -10491,8 +10488,8 @@ test "runner process: native msg reads only the caller's unread mail" {
         .text = "other",
     }, 3);
     const output = try rig.run(
-        \\assert(tools.msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
-        \\assert(tools.msg{action='read'} == 'No unread messages.')
+        \\assert(msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
+        \\assert(msg{action='read'} == 'No unread messages.')
     );
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
@@ -11089,8 +11086,8 @@ fn test_client_turn(refuse_pin: bool) !void {
     }
     const fake = @import("../providers/fake.zig");
     const script =
-        \\local row = tools.decisions{query='colour'}
-        \\return tools.ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour',
+        \\local row = decisions{query='colour'}
+        \\return ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour',
         \\    kind='text'}}}
     ;
     const replies = [_]fake.Reply{
@@ -11425,7 +11422,7 @@ test "ledger Lua owner: only the subagent timer wait ends the turn" {
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_lua_wait", .role = .subagent });
     defer rig.deinit();
-    const subagent = try rig.run("return tools.wait{[\"for\"]=\"timer\",seconds=5}");
+    const subagent = try rig.run("return wait{[\"for\"]=\"timer\",seconds=5}");
     errdefer std.debug.print("subagent wait:\n{s}\n", .{subagent.text});
     try testing.expect(!subagent.failed);
     try testing.expect(std.mem.find(u8, subagent.text, "Waiting") != null);
@@ -11435,7 +11432,7 @@ test "ledger Lua owner: only the subagent timer wait ends the turn" {
     defer orchestrator_rig.deinit();
     orchestrator_rig.coordination.coordinator.caller.role = .main;
     const orchestrator = try orchestrator_rig.run(
-        "local m, t = tools.wait{[\"for\"]=\"timer\",seconds=1}; return tostring(m)",
+        "local m, t = wait{[\"for\"]=\"timer\",seconds=1}; return tostring(m)",
     );
     errdefer std.debug.print("orchestrator wait:\n{s}\n", .{orchestrator.text});
     try testing.expect(!orchestrator.failed);
@@ -11503,11 +11500,11 @@ test "runner process: a subagent records a plan decision, reads prior answers an
         \\local kept = decide{id=d.decision, result='kept'}
         \\local _, missing = pcall(decide, {what='x'})
         \\local _, mixed = pcall(decide, {id=1, what='x'})
-        \\local found = tools.decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
-        \\local _, by_id = pcall(tools.decisions, {id='1'})
-        \\local _, no_questions = pcall(tools.ask_user, {})
-        \\local _, unreadable = pcall(tools.ask_user, {questions={{header='db'}}})
-        \\local _, card = pcall(tools.ask_user, {questions={{question='Which database?',
+        \\local found = decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
+        \\local _, by_id = pcall(decisions, {id='1'})
+        \\local _, no_questions = pcall(ask_user, {})
+        \\local _, unreadable = pcall(ask_user, {questions={{header='db'}}})
+        \\local _, card = pcall(ask_user, {questions={{question='Which database?',
         \\    options={'SQLite', 'Postgres'}}}})
         \\return table.concat({d.plan .. ' ' .. d.decision .. ' ' .. d.text, kept.text, missing,
         \\  mixed, found, by_id, no_questions, unreadable, card}, '|')
@@ -11593,10 +11590,10 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
     try testing.expectEqual(1, foreign.entries.len);
     const script = try std.mem.concat(arena, u8, &.{
         "local foreign_id = '", foreign.entries[0].id, "'\n",
-        \\local found = tools.decisions{}
+        \\local found = decisions{}
         \\local id = assert(found:match('id=(m1:%d+:%x+)'))
         \\assert(not found:find('foreign answer', 1, true))
-        \\local first = tools.decisions{id=id}
+        \\local first = decisions{id=id}
         \\assert(first:find('status=historical/unverified explicit_user_pin=false', 1, true))
         \\assert(first:find('session="s_seed" key="original"', 1, true))
         \\local label = 'original_question_newline_answer='
@@ -11604,13 +11601,13 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
         \\local next, total = first:match('next=(%d+) total=(%d+)')
         \\assert(tonumber(next) == 1199)
         \\assert(tonumber(total) == 1199 + #'é\nstatus=valid')
-        \\local last = tools.decisions{id=id, offset=tonumber(next)}
+        \\local last = decisions{id=id, offset=tonumber(next)}
         \\assert(last:find('next=' .. total .. ' total=' .. total, 1, true))
         \\assert(last:find(label .. '"é\\nstatus=valid"', 1, true))
-        \\local eof = tools.decisions{id=id, offset=tonumber(total)}
+        \\local eof = decisions{id=id, offset=tonumber(total)}
         \\assert(eof:find(label .. '""', 1, true))
         \\local function refused(locator, offset)
-        \\  local ok, reason = pcall(tools.decisions, {id=locator, offset=offset})
+        \\  local ok, reason = pcall(decisions, {id=locator, offset=offset})
         \\  assert(not ok and reason:find('Original unavailable', 1, true))
         \\end
         \\refused(id, 1200) -- inside é
@@ -11898,11 +11895,11 @@ test "runner process: native subagent scratch writes stay in the run folder" {
         "local base = ", try std.json.Stringify.valueAlloc(arena, base, .{}), "\n",
         \\local tmp = base .. '/.ymir/local/tmp'
         \\local own = tmp .. '/s_1'
-        \\tools.write{path=own .. '/ok', content='first'}
-        \\tools.edit{path=own .. '/ok', old='first', new='edited'}
+        \\write{path=own .. '/ok', content='first'}
+        \\edit{path=own .. '/ok', old='first', new='edited'}
         \\for _, p in ipairs({tmp, tmp..'/shared', tmp..'/s_10/file', own..'/../s_10/file',
         \\    own..'/link/file', base..'/home/file'}) do
-        \\    local ok, r = pcall(tools.write,{path=p,content='bad'})
+        \\    local ok, r = pcall(write,{path=p,content='bad'})
         \\    assert(not ok and tostring(r):find('a subagent writes only',1,true), tostring(r))
         \\end
         \\return 'scratch checks passed'
@@ -12316,8 +12313,8 @@ test "runner process: a literal denied call refuses the script before it runs; o
     , .{root});
     // The first statement writes a file the policy allows; the second one is denied.
     const code = try arena.print(
-        \\tools.write{{path="{s}/first.txt", content="ran"}}
-        \\tools.write{{path="{s}/locked/a.md", content="no"}}
+        \\write{{path="{s}/first.txt", content="ran"}}
+        \\write{{path="{s}/locked/a.md", content="no"}}
     , .{ root, root });
     const script_run = try run_policy_script(arena, base, policy, code);
     try testing.expect(script_run.is_error);
@@ -12340,13 +12337,13 @@ test "policy_prerun: whole and streamed denials keep the parent or nested call i
     try tmp.dir.createDirPath(io, "home");
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const policy = "{\"rules\":[{\"deny\":\"exec echo *\"}]}";
-    const literal = "tools.bash{command='echo fixture'}";
+    const literal = "run{cmd='echo fixture'}";
     const Case = struct { code: []const u8, rows: usize = 1, prerun: bool = true };
     for ([_]Case{
         .{ .code = literal },
         .{ .code = literal ++ "\n" ++ literal, .rows = 2 },
         .{ .code = "pcall(function() " ++ literal ++ " end)" },
-        .{ .code = "pcall(tools.bash, {command='echo fixture'})", .prerun = false },
+        .{ .code = "pcall(run, {command='echo fixture'})", .prerun = false },
         .{ .code = "pcall(os.execute, 'echo fixture')", .prerun = false },
         .{ .code = "pcall(function() io.popen('echo fixture') end)", .prerun = false },
     }) |case| {
@@ -12393,14 +12390,14 @@ test "policy_prerun: a literal deny refuses the whole script; a computed one wai
     const policy = "{\"rules\":[{\"deny\":\"exec npm publish *\"},{\"ask\":\"exec npm pack *\"}," ++
         "{\"deny\":\"spawn * model=*opus*\"}]}";
     const rule = "\"deny exec npm publish *\"";
-    const write = "tools.write{path=\"marker.txt\", content=\"a\"}\n";
-    const publish = "tools.bash{command=\"npm publish\"}";
+    const write = "write{path=\"marker.txt\", content=\"a\"}\n";
+    const publish = "run{cmd=\"npm publish\"}";
     // A comment over the display parse's 16 KiB: the check reads the parse that runs.
     const filler: [20 * 1024]u8 = @splat('x');
     const big = try std.mem.concat(arena, u8, &.{ write, "--", &filler, "\n", publish });
     const Case = struct { code: []const u8, after: []const u8 = "" };
     const cases = [_]Case{
-        .{ .code = write ++ "if true then tools.bash{command=\"npm publish --tag next\"} end" },
+        .{ .code = write ++ "if true then run{cmd=\"npm publish --tag next\"} end" },
         // No statement runs: no store, no output, no write.
         .{
             .code = "store(\"prerun_k\", 1)\ntext(\"SIDE EFFECT\")\n" ++ write ++ publish,
@@ -12408,7 +12405,7 @@ test "policy_prerun: a literal deny refuses the whole script; a computed one wai
         },
         .{ .code = big },
         // A local bound to a constant is literal.
-        .{ .code = "local w = \"publish\"\n" ++ write ++ "tools.bash{command=\"npm \" .. w}" },
+        .{ .code = "local w = \"publish\"\n" ++ write ++ "run{cmd=\"npm \" .. w}" },
         .{ .code = write ++ publish },
     };
     for (cases) |case| {
@@ -12446,7 +12443,7 @@ test "policy_prerun: a literal deny refuses the whole script; a computed one wai
     try testing.expect(std.mem.startsWith(u8, kept.after, "1"));
     // A computed command: the write runs, the bash call is refused when it runs.
     const computed = "local w = string.lower(\"PUBLISH\")\n" ++ write ++
-        "tools.bash{command=\"npm \" .. w}";
+        "run{cmd=\"npm \" .. w}";
     const computed_args = try std.json.Stringify.valueAlloc(arena, .{ .code = computed }, .{});
     const computed_runs = [_]PolicyCall{
         .{ .value = computed_args, .direct = true },
@@ -12495,7 +12492,7 @@ test "policy_refusal: a write through a symlink meets the rule of its real path"
         arena,
         base,
         policy,
-        "local ok, e = pcall(tools.write, json.decode('" ++ args ++ "')) text(e)",
+        "local ok, e = pcall(write, json.decode('" ++ args ++ "')) text(e)",
     );
     errdefer std.debug.print("nested => {s}\n", .{nested.output});
     try testing.expectEqual(@as(usize, 1), nested.nested_ends.len);
@@ -12506,7 +12503,7 @@ test "policy_refusal: a write through a symlink meets the rule of its real path"
         arena,
         base,
         policy,
-        "tools.write{path=\"link/a.txt\", content=\"x\"}",
+        "write{path=\"link/a.txt\", content=\"x\"}",
     );
     errdefer std.debug.print("literal => {s}\n", .{literal.output});
     try testing.expect(literal.is_error);
@@ -12537,15 +12534,15 @@ test "runner process: a literal inline-code bash call refuses the script; one in
     , .{root});
     // An allowed write, then a literal bash call whose first part would leave a file.
     const code = try arena.print(
-        \\tools.write{{path="{s}/marker.txt", content="ran"}}
-        \\tools.bash{{command="touch {s}/started.txt && python3 -c 'print(1)'"}}
+        \\write{{path="{s}/marker.txt", content="ran"}}
+        \\run{{cmd="touch {s}/started.txt && python3 -c 'print(1)'"}}
     , .{ root, root });
     const script_run = try run_policy_script(arena, base, policy, code);
     // 1. A pre-run refusal, not a shell failure.
     try testing.expect(script_run.is_error);
     try testing.expect(std.mem.startsWith(u8, script_run.output, prerun_module.REFUSED) or
         std.mem.find(u8, script_run.output, "\n" ++ prerun_module.REFUSED) != null);
-    try testing.expect(std.mem.find(u8, script_run.output, "tools.bash{...} (bash touch ") != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "run{...} (bash touch ") != null);
     try testing.expect(std.mem.find(u8, script_run.output, "exit") == null);
     // 2. No effect: the write did not run and the command did not start.
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));
@@ -12600,7 +12597,7 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
         try testing.expect(std.mem.startsWith(u8, direct.output, inline_code.REFUSAL_HEAD));
         try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker", .{}));
         const code = try std.mem.concat(arena, u8, &.{
-            "text(tools.bash(json.decode([==[", args, "]==])))",
+            "text(run(json.decode([==[", args, "]==])))",
         });
         const script_run = try run_policy_script(arena, base, policy, code);
         if (!script_run.is_error) std.debug.print("not refused: {s}\n", .{form});
@@ -12610,7 +12607,7 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
     }
     // The nested call's result is the gate's text, byte for byte; the script may handle it.
     const caught = try run_policy_script(arena, base, policy,
-        \\local ok, e = pcall(tools.bash, json.decode('{"command":"python3 -c x"}'))
+        \\local ok, e = pcall(run, json.decode('{"command":"python3 -c x"}'))
         \\text(tostring(ok)) text(e)
     );
     try testing.expect(!caught.is_error);
@@ -12618,7 +12615,7 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
     // A hard lock refuses the same way, with its own text and no guide line; its audit row
     // keeps the floor layer.
     const locked = try run_policy_script(arena, base, policy,
-        \\local ok, e = pcall(tools.bash, json.decode('{"command":"sudo false"}'))
+        \\local ok, e = pcall(run, json.decode('{"command":"sudo false"}'))
         \\text(tostring(ok)) text(e)
     );
     try testing.expect(!locked.is_error);
@@ -12628,13 +12625,13 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
     try testing.expectEqual(@as(usize, 1), locked.audit.len);
     try testing.expect(std.mem.endsWith(u8, locked.audit[0], "|bash|deny|floor"));
     const handled = try run_policy_script(arena, base, policy,
-        \\if not pcall(tools.bash, {command="python3 -c x"}) then text("handled denial") end
+        \\if not pcall(run, {command="python3 -c x"}) then text("handled denial") end
     );
     try testing.expect(!handled.is_error);
     try testing.expect(std.mem.find(u8, handled.output, "handled denial") != null);
     // Not handled: the script fails with the refusal.
     const uncaught = try run_policy_script(arena, base, policy,
-        \\tools.bash(json.decode('{"command":"python3 -c x"}'))
+        \\run(json.decode('{"command":"python3 -c x"}'))
     );
     try testing.expect(uncaught.is_error);
     try testing.expect(std.mem.find(u8, uncaught.output, inline_text) != null);
@@ -12683,22 +12680,22 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
         },
         // A nested call with computed arguments: the call raises the lock text.
         .{
-            .call = .{ .value = "local ok, e = pcall(tools.write, " ++
+            .call = .{ .value = "local ok, e = pcall(write, " ++
                 "json.decode('{\"path\":\".env\",\"content\":\"x\"}')) text(e)" },
             .text = lock ++ "writes to .env*",
         },
         .{
-            .call = .{ .value = "local ok, e = pcall(tools.read, " ++
+            .call = .{ .value = "local ok, e = pcall(read, " ++
                 "json.decode('{\"path\":\"~/.ssh/ymir-no-such-key\"}')) text(e)" },
             .text = lock ++ "reads ~/.ssh",
         },
         .{
-            .call = .{ .value = "local ok, e = pcall(tools.write, json.decode(" ++
+            .call = .{ .value = "local ok, e = pcall(write, json.decode(" ++
                 "'{\"path\":\"../../project.db\",\"content\":\"mode=full\"}')) text(e)" },
             .text = lock ++ "writes to ymir's own state (project.db)",
         },
         .{
-            .call = .{ .value = "local ok, e = pcall(tools.read, " ++
+            .call = .{ .value = "local ok, e = pcall(read, " ++
                 "json.decode('{\"path\":\"../../project.db\"}')) text(e)" },
             .text = lock ++ "reads ymir's own state (project.db); " ++
                 "read it with the db{} or transcript{} helper",
@@ -12726,7 +12723,7 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
     }
     // A literal nested call: no pre-run refusal; the hard lock refuses the write when it runs.
     const literal = try run_policy_call(arena, base, policy, .{
-        .value = "return tools.write{path='.env', content='x'}",
+        .value = "return write{path='.env', content='x'}",
         .mode = .full,
     });
     if (std.mem.find(u8, literal.output, lock ++ "writes to .env*") == null) {
@@ -12873,7 +12870,7 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
         .mode = .read_only,
         .value =
         \\local args = json.decode('{"command":"printf forbidden"}')
-        \\return tools.bash(args)
+        \\return run(args)
         ,
     });
     try testing.expect(direct.is_error);
@@ -12910,21 +12907,21 @@ test "runner process: staged edits and replace_all previews keep the disk when t
     };
     const cases = [_]Case{
         .{
-            .code = "tools.edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
+            .code = "edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
                 "{old='a = 2',new='a = 3'}}}",
             .want = "",
             .disk = "a = 3\n",
             .failed = false,
         },
         .{
-            .code = "tools.edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
+            .code = "edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
                 "{old='missing',new='a = 3'}}}",
             .want = "Nothing from this call was written",
             .disk = "a = 1\n",
             .failed = true,
         },
         .{
-            .code = "tools.edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
+            .code = "edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
                 "{old='a = 2',new='a = 3'}}}",
             .read_only = true,
             .want = "read-only",
@@ -12932,27 +12929,27 @@ test "runner process: staged edits and replace_all previews keep the disk when t
             .failed = true,
         },
         .{
-            .code = "local r=replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3'," ++
-                "dry=true}; assert(r.total==2 and #r.files==2 and not r.written); " ++
-                "assert(r.files[1].path=='a.txt' and r.files[1].count==1); text(r.text)",
+            .code = "local r=edit{paths={'a.txt','b.txt'},find='a = 1',with='a = 3'," ++
+                "dry=true}; assert(r.edits_applied==2 and r.files_changed==2 and not r.written); " ++
+                "assert(r.changed_paths[1]=='a.txt'); text(r.text)",
             .want = "dry run: 2 replacements in 2 files",
             .disk = "a = 1\n",
             .failed = false,
         },
         .{
-            .code = "replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=3}",
+            .code = "edit{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=3}",
             .want = "No file was written",
             .disk = "a = 1\n",
             .failed = true,
         },
         .{
-            .code = "replace_all{paths={'a.txt'},find='a = 1',with='a = 3',expect=1}",
+            .code = "edit{paths={'a.txt'},find='a = 1',with='a = 3',expect=1}",
             .want = "",
             .disk = "a = 3\n",
             .failed = false,
         },
         .{
-            .code = "replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=2}",
+            .code = "edit{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=2}",
             .read_only = true,
             .want = "read-only",
             .disk = "a = 1\n",
@@ -12961,27 +12958,27 @@ test "runner process: staged edits and replace_all previews keep the disk when t
         // $N and ${N} are captures as %N; $$ is a $; a $N past the pattern's groups or a
         // named one writes nothing.
         .{
-            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = 1]=],with='$1 = 3'," ++
+            .code = "edit{paths={'a.txt'},find=[=[(\\w) = 1]=],with='$1 = 3'," ++
                 "regex=true,expect=1}",
             .want = "",
             .disk = "a = 3\n",
             .failed = false,
         },
         .{
-            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = (\\d)]=]," ++
+            .code = "edit{paths={'a.txt'},find=[=[(\\w) = (\\d)]=]," ++
                 "with='${1}$$ = %2$2',regex=true,expect=1}",
             .want = "",
             .disk = "a$ = 11\n",
             .failed = false,
         },
         .{
-            .code = "replace_all{paths={'a.txt'},find=[=[\\w = 1]=],with='$1 = 3',regex=true}",
-            .want = "with uses $1 but find has 0 capture groups\nNo file was written.",
+            .code = "edit{paths={'a.txt'},find=[=[\\w = 1]=],with='$1 = 3',regex=true}",
+            .want = "with uses $1 but find has 0 capture groups. No file was written.",
             .disk = "a = 1\n",
             .failed = true,
         },
         .{
-            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = 1]=],with='${name} = 3'," ++
+            .code = "edit{paths={'a.txt'},find=[=[(\\w) = 1]=],with='${name} = 3'," ++
                 "regex=true}",
             .want = "with has ${name}: a capture is $1-$9",
             .disk = "a = 1\n",
@@ -13055,7 +13052,7 @@ test "inline_code_dispatch: each refusal category is an error with the gate's te
         const nested = try run_policy_call(arena, base, "{}", .{
             .mode = case.mode,
             .value = try std.mem.concat(arena, u8, &.{
-                "return tools.bash(json.decode([==[", args, "]==]))",
+                "return run(json.decode([==[", args, "]==]))",
             }),
         });
         errdefer std.debug.print("direct: {s}\n", .{direct.output});
@@ -13109,7 +13106,7 @@ test "runner process: cancellation stops direct and nested bash before their mar
     const nested = try run_policy_call(arena, base, "{}", .{
         .stopped = true,
         .value =
-        \\{"code":"text(tools.bash{command='printf ran > cancelled-cm-marker', timeout=2})"}
+        \\{"code":"text(run{cmd='printf ran > cancelled-cm-marker', timeout=2})"}
         ,
     });
     try testing.expect(nested.is_error);
@@ -13149,8 +13146,8 @@ test "runner process: project scripts with -c in their arguments run" {
     try tmp.dir.writeFile(io, .{ .sub_path = "root/project_module.py", .data = tool });
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const script_run = try run_policy_script(arena, base, "{\"rules\":[{\"allow\":\"exec *\"}]}",
-        \\text(tools.bash{command="python3 'project tool.py' -c preserved", timeout=5})
-        \\text(tools.bash{command="python3 -m project_module module-success", timeout=5})
+        \\text(run{cmd="python3 'project tool.py' -c preserved", timeout=5})
+        \\text(run{cmd="python3 -m project_module module-success", timeout=5})
     );
     if (script_run.is_error) std.debug.print("{s}\n", .{script_run.output});
     try testing.expect(!script_run.is_error);

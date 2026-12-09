@@ -40,8 +40,6 @@ pub const OPS_MAX: u32 = 1 << 18;
 /// The helpers with effects: a call of one by the script is a call of its statement's row.
 pub const ENTRIES: std.EnumSet(Helper) = .initMany(
     &.{
-        .replace_all,
-        .edit_files,
         .lesson,
         .check,
         .claim,
@@ -55,12 +53,13 @@ pub const ENTRIES: std.EnumSet(Helper) = .initMany(
         .deliver,
         .msg,
         .decision,
+        .decisions,
+        .ask_user,
         .wait,
         .tests,
         .headless,
         .steps,
         .gate,
-        .tail,
         .wait_for,
         .procs,
         .remove,
@@ -288,7 +287,7 @@ pub fn call_start(
     const process = switch (target) {
         .builtin => |kind| kind == .bash,
         .mcp => true,
-        .scout, .other => false,
+        .other => false,
     };
     if (!file and !process and (t.inner > 0 or read_only)) return null;
     if (t.ops.items.len >= OPS_MAX) return null;

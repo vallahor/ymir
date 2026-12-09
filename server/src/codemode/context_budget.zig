@@ -167,7 +167,7 @@ pub fn classify_ops(ops: []const NestedOp) PayloadKind {
                 .bash, .powershell => saw_raw = true,
                 .read, .grep, .find, .ls, .edit, .write => return .code,
             },
-            .scout, .mcp => return .code,
+            .mcp => return .code,
             .native => |kind| switch (kind) {
                 .test_run => saw_raw = true,
                 .lsp, .git_state, .skill, .checkpoint, .rewind => return .code,
@@ -317,7 +317,7 @@ test "codemode context_budget: WindowGuard nests cleanly and classify_ops separa
             .bytes_out = 200,
         },
         .{
-            .tool = .scout,
+            .tool = .mcp,
             .outcome = .ok,
             .duration_ms = 1,
             .bytes_in = 10,

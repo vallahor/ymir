@@ -959,16 +959,16 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
     const script =
-        \\tools.write{path='out.txt', content='written'}
+        \\write{path='out.txt', content='written'}
         \\text('AFTER-WRITE')
-        \\text(tools.write{path='.git/approval-test', content='blocked', expect='any'})
-        \\local function edit() tools.edit{path='out.txt', old='written', new='changed'} end
-        \\assert(not pcall(edit))
+        \\text(write{path='.git/approval-test', content='blocked', expect='any'})
+        \\local function do_edit() edit{path='out.txt', old='written', new='changed'} end
+        \\assert(not pcall(do_edit))
         \\for i=1,2 do
-        \\  text(tools.edit{path='out.txt', old='written', new='changed', expect='any'})
+        \\  text(edit{path='out.txt', old='written', new='changed', expect='any'})
         \\end
         \\text('AFTER-RETRIES')
-        \\edit()
+        \\do_edit()
         \\text('AFTER-EDIT')
     ;
     const fake = @import("../providers/fake.zig");
@@ -1449,10 +1449,10 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
         \\return wait{ids={subagent.run}, seconds=15}
     ;
     const direct_script =
-        \\local started = tools.subagent{role='subagent', task='Check the receiver',
+        \\local started = subagent.code{task='Check the receiver',
         \\    name='Receiver check', accept={'receiver checked'},
         \\    scout_skip='No files are needed', worktree=true}
-        \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
+        \\return wait{ids={started.run}, seconds=15}
     ;
     const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
     // state_flag: a bash call of the session and a script it starts print the state root they
@@ -1465,7 +1465,7 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     const seen_bash = try arena.print("{s}/seen-bash", .{root});
     const seen_script = try arena.print("{s}/seen-script", .{root});
     const state_script = try arena.print(
-        \\tools.bash{{command=[[printf %s "${{YMIR_STATE_DIR-unset}}" > '{s}'
+        \\run{{cmd=[[printf %s "${{YMIR_STATE_DIR-unset}}" > '{s}'
         \\'{s}' script '{s}' > '{s}']]}}
         \\{s}
     , .{ seen_bash, exe_path, seen_lua, seen_script, script });

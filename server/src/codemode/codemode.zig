@@ -559,6 +559,8 @@ const Runner = struct {
     arena: Allocator,
     /// Backing allocator for run-scoped speculative read prefetch, when enabled.
     gpa: ?Allocator = null,
+    /// Internal table of all catalog tools (listed or not) for native wrappers and helpers.
+    helper_tools: ?TableId = null,
     prefetch_source: []const u8 = "",
     local_prefetched: []Prefetched = &.{},
     catalog: Catalog,
@@ -1032,15 +1034,10 @@ fn failed_inline_shell_hint(
 }
 
 pub fn may_have_prefetch_reads(source: []const u8) bool {
-    return std.mem.find(u8, source, "tools.") != null or
-        std.mem.find(u8, source, "read_all") != null or
-        std.mem.find(u8, source, "read_json") != null or
-        std.mem.find(u8, source, "outline") != null or
-        std.mem.find(u8, source, "around") != null or
-        std.mem.find(u8, source, "read{") != null or
+    return std.mem.find(u8, source, "read{") != null or
+        std.mem.find(u8, source, "read(") != null or
         std.mem.find(u8, source, "grep{") != null or
-        std.mem.find(u8, source, "find{") != null or
-        std.mem.find(u8, source, "ls{") != null or
+        std.mem.find(u8, source, "grep(") != null or
         std.mem.find(u8, source, "query{") != null or
         std.mem.find(u8, source, "git{") != null or
         std.mem.find(u8, source, "lsp{") != null or
@@ -1079,7 +1076,7 @@ fn start_run_prefetch(
     for (extracted) |site| {
         if (count >= max_prefetch) break;
         const eligible = switch (site.tool) {
-            .read, .grep, .find, .ls => true,
+            .read, .grep => true,
             .git_state, .code_outline, .search_index => false,
         };
         if (!eligible) continue;
@@ -1234,7 +1231,7 @@ fn prerun_refusal(
 const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
     .{ "read", 0 },          .{ "write", 1 },         .{ "edit", 2 },
     .{ "bash", 3 },          .{ "grep", 4 },          .{ "find", 5 },
-    .{ "ls", 6 },            .{ "scout", 7 },         .{ "ask_user", 8 },
+    .{ "ls", 6 },            .{ "ask_user", 7 },
     .{ "decisions", 9 },     .{ "codemode", 10 },     .{ "msg", 12 },
     .{ "claim", 13 },        .{ "plan", 14 },         .{ "read_link", 15 },
     .{ "consult", 16 },      .{ "checkpoint", 17 },   .{ "rewind", 18 },
@@ -2550,11 +2547,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
     ev.on_stmt_error = recover_statement;
-    const table = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
-    const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
     const helper_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
+    runner.helper_tools = helper_tools;
     const mcp_table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "mcp", value.table_value(mcp_table));
     var has_read = false;
@@ -2568,20 +2562,9 @@ fn setup(ev: *Eval) LuaFailure!void {
         vals[0] = value.int_value(@intCast(index));
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, helper_tools, tool.name, f);
-        if (!tool.listed) continue;
-        const begin = try lib.builtin(ev, tool.name, lua_begin_tool);
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(begin.u.func))] = vals;
-        try value.raw_set_str(&ev.o, ev.arena, handle_tools, tool.name, begin);
-        // Client prefixes name the catalog tool. Only the plain wait name is the helper.
-        if (std.mem.eql(u8, tool.name, "wait")) {
-            try value.raw_set_str(&ev.o, ev.arena, table, "mcp__ymir__wait", f);
-            try value.raw_set_str(&ev.o, ev.arena, table, "ymir__wait", f);
-        } else {
-            try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
-        }
+        if (!tool.listed and tool.nested_refusal == null) continue;
         // Mount connected MCP tools into nested `mcp.<server>.<tool>` namespace using
-        // human-readable server/tool names plus snake_case aliases for hyphenated names
-        // (while keeping hashed raw names and `tools.mcp__<server>__<tool>` as silent aliases).
+        // human-readable server/tool names plus snake_case aliases for hyphenated names.
         if (catalog_module.mcp_display_parts(tool.name, tool.description)) |disp| {
             const srv_tbl = try ensure_mcp_server_table(ev, mcp_table, disp.server);
             try value.raw_set_str(&ev.o, ev.arena, srv_tbl, disp.member, f);
@@ -2613,25 +2596,24 @@ fn setup(ev: *Eval) LuaFailure!void {
                     try value.raw_set_str(&ev.o, ev.arena, raw_tbl, raw_member, f);
                 }
             }
+            continue;
         }
-        const BareTool = enum { skill, read, edit, write, grep, find, ls, bash, powershell };
-        if (std.meta.stringToEnum(BareTool, tool.name)) |bt| switch (bt) {
-            .skill => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "skill", f),
-            .read => has_read = true,
-            .edit => has_edit = true,
-            .write => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "write", f),
-            .grep => has_grep = true,
-            .find => {
-                has_find = true;
-                try value.raw_set_str(&ev.o, ev.arena, ev.globals, "find", f);
-            },
-            .ls => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ls", f),
-            .bash => {
-                has_shell = true;
-                try value.raw_set_str(&ev.o, ev.arena, ev.globals, "bash", f);
-            },
-            .powershell => has_shell = true,
-        };
+        const BareTool = enum { skill, read, edit, write, grep, find, ls, bash, powershell, wait };
+        if (std.meta.stringToEnum(BareTool, tool.name)) |bt| {
+            switch (bt) {
+                .skill => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "skill", f),
+                .read => has_read = true,
+                .edit => has_edit = true,
+                .write => try value.raw_set_str(&ev.o, ev.arena, ev.globals, "write", f),
+                .grep => has_grep = true,
+                .find => has_find = true,
+                .ls, .wait => {},
+                .bash, .powershell => has_shell = true,
+            }
+        } else {
+            // Expose other listed catalog tools (e.g. read_link, custom/test tools) as bare globals.
+            try value.raw_set_str(&ev.o, ev.arena, ev.globals, tool.name, f);
+        }
     }
     if (has_read) try lib.set_fn(ev, ev.globals, "read", lua_unified_read);
     if (has_edit) try lib.set_fn(ev, ev.globals, "edit", lua_unified_edit);
@@ -2643,17 +2625,15 @@ fn setup(ev: *Eval) LuaFailure!void {
     const forge_host = try ev.arena.create(forge_helpers.ForgeHost);
     forge_host.* = make_forge_host(ev, runner);
     try forge_helpers.mount_forge_globals(ev, forge_host, ev.globals);
-    try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
-    try lib.set_fn(ev, ev.globals, "read_json", lua_read_json);
-    try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
-    try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
-    try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
     if (outcome_pieces.revert_on(runner.options.outcome)) {
         try lib.set_fn(ev, ev.globals, "mark", lua_mark);
         try lib.set_fn(ev, ev.globals, "revert", lua_revert);
     }
     for (helpers.COORDINATION) |helper| {
+        if (runner.catalog.find(@tagName(helper))) |t| {
+            if (t.nested_refusal != null) continue;
+        }
         const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@backingInt(helper));
@@ -2663,13 +2643,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     const mail_wait = value.raw_get_str(&ev.o, ev.globals, "wait");
     const subagent_wait = try coordination_builtin(ev, .subagent_wait);
     const subagent_list = try coordination_builtin(ev, .subagent_list);
-    const alias = try lib.builtin(ev, "__index", tools_alias);
-    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
-    ev.o.tables.items(.mt)[@backingInt(table)] = mt;
     try helpers.setup(
         ev,
-        table,
         helper_tools,
         runner.tools,
         read_file,
@@ -2692,8 +2667,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     helpers.bind_discovery(ev, discovery_link(runner.options));
-    try entry_helpers(ev, table);
-    // Mail and run waits share the router. Only tools.wait can end a subagent's turn.
+    // Mail and run waits share the router; subagent sessions also allow wait{} to end the turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
     const wait_values = try ev.arena.dupe(Value, &.{ mail_wait, NIL, subagent_wait });
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_values;
@@ -2710,8 +2684,8 @@ fn setup(ev: *Eval) LuaFailure!void {
             ev.o.natives.items(.vals)[wait_idx] = subagent_values;
         }
     }
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
-    try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
+    try entry_helpers(ev);
     try setup_subagent(ev, wait_any, subagent_list);
     try setup_agent(ev, helper_tools, subagent_list);
     ev.on_watch = watch_read;
@@ -3128,6 +3102,7 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         )),
     }
     const fields = if (given.kind == .table) given.u.t else null;
+    if (fields) |f_id| _ = try helpers.coordination_fields(ev, .wait, value.table_value(f_id));
     const Field = struct {
         fn get(e: *Eval, t: ?TableId, key: []const u8) Value {
             return if (t) |id| value.raw_get_str(&e.o, id, key) else NIL;
@@ -3173,51 +3148,19 @@ fn wait_for_mail(ev: *Eval, target: FuncId, fields: Value) LuaFailure![]const Va
     return eval.call_function(ev, target, &.{fields});
 }
 
-/// Client prefixes name catalog tools, not helpers. Other missing names give nil.
-fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    const t = lib.arg(args, 0);
-    const k = lib.arg(args, 1);
-    assert(t.kind == .table);
-    if (k.kind != .string) return lib.ret1(ev, NIL);
-    const name = value.as_str(&ev.o, k);
-    // tools.ymir_plan: a function that raises the refusal with the new name.
-    const old = name_check.unprefixed(name) orelse name;
-    if (harness_catalog.new_name(old) != null) {
-        const f = try lib.builtin(ev, "renamed", tools_renamed);
-        const vals = try ev.arena.alloc(Value, 1);
-        vals[0] = try value.str_copy(&ev.o, ev.arena, old);
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-        return lib.ret1(ev, f);
-    }
-    const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
-    for (seen_tools(runner_of(ev).tools)) |tool| {
-        if (std.mem.eql(u8, tool.name, base)) return lib.ret1(
-            ev,
-            value.raw_get_str(&ev.o, t.u.t, base),
-        );
-    }
-    return lib.ret1(ev, NIL);
-}
 
-/// tools.X for an old tool name: raises the one-line refusal that names the new one.
-fn tools_renamed(ev: *Eval, _: []const Value, f: FuncId) LuaFailure![]const Value {
-    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    const old = value.as_str(&ev.o, vals[0]);
-    const now = harness_catalog.new_name(old).?;
-    return eval.throw(ev, try ev.arena.print(harness_catalog.RENAMED_REFUSAL, .{ old, now, now }));
-}
 
 /// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
-fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
+fn entry_helpers(ev: *Eval) LuaFailure!void {
     const enabled = runner_of(ev).options.outcome.contains(.expect);
     for (std.enums.values(helpers.Helper)) |helper| {
         if (enabled or Trace.ENTRIES.contains(helper)) {
-            try bind_entry(ev, table, @tagName(helper));
+            try bind_entry(ev, @tagName(helper));
         }
     }
     if (enabled) {
-        const Extra = enum { lsp, mark, revert };
-        for (std.enums.values(Extra)) |extra| try bind_entry(ev, table, @tagName(extra));
+        const Extra = enum { mark, revert };
+        for (std.enums.values(Extra)) |extra| try bind_entry(ev, @tagName(extra));
     }
 }
 
@@ -3230,7 +3173,7 @@ fn wrap_entry(ev: *Eval, name: []const u8, target: Value) LuaFailure!Value {
     return f;
 }
 
-fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
+fn bind_entry(ev: *Eval, name: []const u8) LuaFailure!void {
     const global = value.raw_get_str(&ev.o, ev.globals, name);
     if (global.kind == .table and std.mem.eql(u8, name, "git")) {
         // Wrap the callable git table's underlying __call target AND every git.<verb> method.
@@ -3260,10 +3203,6 @@ fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
     if (global.kind != .function) return;
     const f = try wrap_entry(ev, name, global);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
-    const listed = value.raw_get_str(&ev.o, table, name);
-    if (listed.kind != .function or listed.u.func != global.u.func) return;
-    // tools.wait is set again after this (lua_wait_any).
-    try value.raw_set_str(&ev.o, ev.arena, table, name, f);
 }
 
 /// Report the helper's own outcome, not those of the calls it uses to make its result.
@@ -3325,7 +3264,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 fn entry_expect(
     ev: *Eval,
     name: []const u8,
-    helper: ?helpers.Helper,
+    _: ?helpers.Helper,
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
@@ -3341,7 +3280,7 @@ fn entry_expect(
                 "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
                 .{ name, text },
             );
-            return if (helper == .replace_all) eval.throw(ev, msg) else eval.throw_at_caller(ev, msg);
+            return eval.throw_at_caller(ev, msg);
         };
         form.explicit = true;
     }
@@ -3562,16 +3501,10 @@ const CallForm = struct {
     }
 };
 
-/// tools.NAME(args, options): starts the call, waits for it and gives its result.
+/// Bare catalog tool call: starts the call, waits for it, and returns its result.
 fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    return call_tool(ev, args, f, .value);
+    return call_tool(ev, args, f);
 }
-
-fn lua_begin_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    return call_tool(ev, args, f, .handle);
-}
-
-const ToolReturn = enum { value, handle };
 
 fn call_helper_bash(
     ev: *Eval,
@@ -3589,7 +3522,7 @@ fn call_helper_bash(
     return eval.call_value(ev, bash, args);
 }
 
-fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFailure![]const Value {
+fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const index: usize = @intCast(
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
@@ -3659,25 +3592,20 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (fields.kind == .table) {
         form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
-    const bash_command: ?[]const u8 = if (fields.kind == .table and
-        std.mem.eql(u8, tool.name, "bash"))
-        try compose_bash_tool_command(ev, fields.u.t)
-    else
-        null;
     // The check helper forwards a non-table argument unchanged (reference tools.odin:946).
     const scalar_check = runner.helper_call and given.kind != .nil and given.kind != .table and
         std.meta.stringToEnum(enum { check }, tool.name) != null;
     const args_json = if (scalar_check)
         try ev.arena.dupe(u8, try json.encode(ev, &.{given}))
     else
-        try call_args(ev, &tool, fields, &form, dropped, bash_command);
+        try call_args(ev, &tool, fields, &form, dropped);
     const target: catalog_module.CallName = .decode(tool.name);
     if (tool.nested_refusal) |why| {
         if (runner.start_op(target, args_json.len)) |i| runner.ops[i].outcome = .refused;
         if (why.len == 0) return eval.throw(ev, "[string \"ymir-prelude\"]:799: attempt to concatenate a nil value (field 'reason')");
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
-    if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
+
     const discarded_write = runner.streamed and target.is_patch() and ev.protected == 0 and
         ev.builtin_lua and ev.call_discard and ev.depth == 1;
     const result = try nested_call(
@@ -3749,7 +3677,7 @@ fn call_options(
 fn options_error(ev: *Eval, name: []const u8, field: []const u8) LuaFailure {
     if (field.len == 0) return eval.throw(ev, "options must be {structured=boolean}");
     const message = ev.arena.print(
-        "options must be {{structured=boolean}}; {s} is not a field of tools.{s}",
+        "options must be {{structured=boolean}}; {s} is not a field of {s}",
         .{ field, name },
     ) catch |e| return e;
     return eval.throw(ev, message);
@@ -3807,7 +3735,7 @@ fn removed_control(ev: *Eval, name: []const u8, fields: TableId) LuaFailure!?[]c
     switch (tool) {
         .subagent => {
             if (value.raw_get_str(o, fields, "explore").kind != .nil)
-                return try ev.arena.print("{s}: explore has been removed; use scout", .{name});
+                return try ev.arena.print("{s}: explore has been removed; use query", .{name});
             const action = value.raw_get_str(o, fields, "action");
             if (action.kind == .string and
                 std.meta.stringToEnum(RemovedAction, value.as_str(o, action)) != null)
@@ -3863,8 +3791,8 @@ fn with_lines(
     return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", joined });
 }
 
-/// Keeps the explore block of the request's first grep or scout for the end of the run, once
-/// per request. A scout with no path shows earlier evidence: it gets no block.
+/// Keeps the explore block of the request's first grep or query for the end of the run, once
+/// per request. A query with no path (e.g. Ymir metadata or recall) gets no block.
 fn explore_first(
     runner: *Runner,
     target: catalog_module.CallName,
@@ -3875,7 +3803,7 @@ fn explore_first(
     if (runner.options.root.len == 0 or state.request.len == 0) return;
     if (!state.pieces.contains(.first)) return;
     const path = try call_path(runner.arena, args_json);
-    if (target == .scout and path.len == 0) return;
+    if (target != .builtin and path.len == 0) return;
     if (state.done.swap(true, .acq_rel)) return;
     const context: harness_files.Context = .{
         .io = io,
@@ -4026,7 +3954,7 @@ fn begin_nested(
             .bash, .powershell => try runner.clock.cover(ev.arena, args_json),
             .read, .write, .edit, .grep, .find, .ls => {},
         },
-        .scout, .mcp, .other => {},
+        .mcp, .other => {},
     }
     var traced: ?u32 = null;
     if (runner.trace) |*t| {
@@ -4125,7 +4053,7 @@ fn outcome_print(
     if (runner.options.outcome_changed == null) return null;
     const bash = switch (target) {
         .builtin => |kind| harness_catalog.lane_of(kind) == .bash,
-        .scout, .mcp, .other => false,
+        .mcp, .other => false,
     };
     if (!bash) return null;
     const files = runner.options.files orelse return null;
@@ -4342,8 +4270,8 @@ fn record_nested(
     });
     const searched = switch (target) {
         .builtin => |kind| kind == .grep,
-        .scout => true,
-        .mcp, .other => false,
+        .other => |other_name| std.mem.eql(u8, other_name, "query"),
+        .mcp => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
     const patch = if (target.is_patch() and !result.failed)
@@ -5128,106 +5056,8 @@ fn read_page(ev: *Eval, path: []const u8, first: i64, byte: i64) LuaFailure!help
     return Link.read_page(&link, ev.arena, path, first, byte);
 }
 
-/// read_all(path): the file's exact bytes, never cut.
-fn lua_read_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    const p = lib.arg(args, 0);
-    if (p.kind != .string or p.n == 0) return eval.throw_at_caller(
-        ev,
-        try ev.arena.print(
-            "read_all({s}): a path string is required",
-            .{helpers.path_shown(ev, p)},
-        ),
-    );
-    const path = try ev.arena.dupe(u8, value.as_str(&ev.o, p));
-    if (std.mem.startsWith(u8, path, "[exit ")) {
-        return eval.throw_at_caller(ev, try helpers.exit_line_text(ev.arena, path));
-    }
-    return switch (try read_whole(ev, ev.arena, path, .bytes)) {
-        .data => |bytes| lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, bytes)),
-        .fail => |reason| eval.throw_at_caller(
-            ev,
-            try ev.arena.print("read_all({s}): {s}", .{ path, reason }),
-        ),
-    };
-}
 
-/// read_json(path): the file's JSON value, read as text.
-fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    const raise: *const fn (*Eval, []const u8) LuaFailure =
-        if (ev.builtin_lua) eval.throw_at_caller else eval.throw;
-    const p = lib.arg(args, 0);
-    if (p.kind != .string or p.n == 0) return raise(ev, try ev.arena.print(
-        "read_json({s}): a path string is required",
-        .{helpers.path_shown(ev, p)},
-    ));
-    const path = try ev.arena.dupe(u8, value.as_str(&ev.o, p));
-    if (std.mem.startsWith(u8, path, "[exit ")) {
-        return raise(ev, try helpers.exit_line_text(ev.arena, path));
-    }
-    const content = switch (try read_whole(ev, ev.arena, path, .text)) {
-        .data => |data| data,
-        .fail => |reason| return raise(ev, try ev.arena.print(
-            "read_json({s}): {s}",
-            .{ path, reason },
-        )),
-    };
-    if (content.len > file_helpers.READ_WHOLE_MAX) return raise(ev, try ev.arena.print(
-        "read_json({s}): the file is {s}, over the 1 MiB one JSON value takes; nothing " ++
-            "decoded. A file of JSON lines: for v in jsonl(path) do ... end; any file: " ++
-            "for l, n in lines(path) do ... end; a part of one big value: " ++
-            "tools.bash{{command=\"jq ...\"}}",
-        .{ path, try lua_host.size_text(ev, content.len) },
-    ));
-    const s = try value.str_copy(&ev.o, ev.arena, content);
-    return switch (try json.decode_text(ev, s, s.n)) {
-        .ok => |v| lib.ret1(ev, v),
-        .err => |m| raise(ev, try ev.arena.print("read_json({s}): {s}", .{ path, m })),
-    };
-}
 
-fn lua_replace_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    return file_helper(ev, args, file_helpers.replace_all, file_helpers.REPLACE_USAGE);
-}
-
-fn lua_edit_files(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    return file_helper(ev, args, file_helpers.edit_files, file_helpers.EDIT_FILES_USAGE);
-}
-
-const LSP_USAGE = "lsp" ++
-    "{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", " ++
-    "path=\"src/a.zig\", symbol=\"name\", line=12}";
-
-/// lsp{...}: the lsp tool's answer as a table {text, source, items, truncated}; a failed call
-/// raises its text.
-fn lua_lsp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    const fields = lib.arg(args, 0);
-    if (fields.kind != .table) return eval.throw_at_caller(ev, LSP_USAGE);
-    const runner = runner_of(ev);
-    const tool = runner.catalog.find("lsp") orelse return eval.throw_at_caller(
-        ev,
-        "lsp{}: this session has no lsp tool",
-    );
-    const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
-    const result = try nested_call(
-        ev,
-        runner,
-        .decode(tool.name),
-        args_json,
-        true,
-        tool.effect,
-        .ok,
-    );
-    if (result.failed) return eval.throw_at_caller(ev, result.text);
-    return lib.ret1(
-        ev,
-        try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)),
-    );
-}
 
 /// A file helper over its argument table: its error raises, its result is a table.
 fn file_helper(
@@ -5536,6 +5366,15 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i),
     );
     const name = @tagName(helper);
+    if (helper == .plan or helper == .msg) {
+        const first = lib.arg(args, 0);
+        if (first.kind == .table and value.raw_get_str(&ev.o, first.u.t, "action").kind != .nil) {
+            if (runner.helper_tools) |ht| {
+                const native_fn = value.raw_get_str(&ev.o, ht, name);
+                if (native_fn.kind == .function) return eval.call_value(ev, native_fn, args);
+            }
+        }
+    }
     const fields = if (helper == .subagent_wait)
         try helpers.subagent_wait_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
     else
@@ -6353,7 +6192,7 @@ fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailur
         return eval.throw_at_caller(
             ev,
             try ev.arena.print(
-                "tools.{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
+                "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
                 .{ name, text },
             ),
         );
@@ -6361,54 +6200,43 @@ fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailur
     form.explicit = true;
 }
 
-/// Validates codemode-only `dir` and `env` on `tools.bash{}` and returns the composed
-/// `cd 'DIR' && K='V' ... COMMAND` string, or null when neither field is set.
-fn compose_bash_tool_command(
-    ev: *Eval,
-    t: TableId,
-) LuaFailure!?[]const u8 {
-    const dir_v = value.raw_get_str(&ev.o, t, "dir");
+/// Validates `cwd`/`dir` and `env` on `run{}` and returns the composed
+/// `cd 'DIR' && K='V' ... COMMAND` string.
+fn compose_run_command(ev: *Eval, command: []const u8, t: TableId) LuaFailure![]const u8 {
+    const dir_raw = value.raw_get_str(&ev.o, t, "dir");
+    const cwd_raw = value.raw_get_str(&ev.o, t, "cwd");
+    const dir_v = if (dir_raw.kind != .nil) dir_raw else cwd_raw;
     const env_v = value.raw_get_str(&ev.o, t, "env");
-    if (dir_v.kind == .nil and env_v.kind == .nil) return null;
-    const cmd_v = value.raw_get_str(&ev.o, t, "command");
-    if (cmd_v.kind != .string) {
-        return eval.throw(ev, "bash: dir and env require command");
-    }
     var dir_opt: ?[]const u8 = null;
     if (dir_v.kind != .nil) {
-        if (dir_v.kind != .string) return eval.throw(ev, "bash: dir must be a string");
+        if (dir_v.kind != .string) return eval.throw(ev, "run: cwd/dir must be a string");
         const dir_str = value.as_str(&ev.o, dir_v);
-        if (dir_str.len == 0) return eval.throw(ev, "bash: dir \"\" is not a folder");
+        if (dir_str.len == 0) return eval.throw(ev, "run: cwd/dir \"\" is not a folder");
         dir_opt = dir_str;
     }
     var env_entries: std.ArrayList(steps_lane.EnvEntry) = .empty;
     if (env_v.kind != .nil) {
-        if (env_v.kind != .table) return eval.throw(ev, "bash: env must be a table");
+        if (env_v.kind != .table) return eval.throw(ev, "run: env must be a table");
         var key = NIL;
         // A table has fewer than 2^32 keys: the loop ends at its last one.
         while (value.table_next(&ev.o, env_v.u.t, key)) |next| {
             if (next.k.kind == .nil) break;
             key = next.k;
-            if (next.k.kind != .string) return eval.throw(ev, "bash: env keys must be strings");
+            if (next.k.kind != .string) return eval.throw(ev, "run: env keys must be strings");
             const k = value.as_str(&ev.o, next.k);
             if (!steps_lane.is_valid_env_name(k)) {
                 return eval.throw(ev, try ev.arena.print(
-                    "bash: invalid env name \"{s}\" (must match [A-Za-z_][A-Za-z0-9_]*)",
+                    "run: invalid env name \"{s}\" (must match [A-Za-z_][A-Za-z0-9_]*)",
                     .{k},
                 ));
             }
             if (next.v.kind != .string) {
-                return eval.throw(ev, try ev.arena.print("bash: env.{s} must be a string", .{k}));
+                return eval.throw(ev, try ev.arena.print("run: env.{s} must be a string", .{k}));
             }
             try env_entries.append(ev.arena, .{ .key = k, .val = value.as_str(&ev.o, next.v) });
         }
     }
-    return try steps_lane.compose_bash_command(
-        ev.arena,
-        value.as_str(&ev.o, cmd_v),
-        dir_opt,
-        env_entries.items,
-    );
+    return try steps_lane.compose_bash_command(ev.arena, command, dir_opt, env_entries.items);
 }
 
 /// The arguments as one JSON object, without the codemode fields (expect, always).
@@ -6418,11 +6246,9 @@ fn call_args(
     fields: Value,
     form: *CallForm,
     dropped: []const []const u8,
-    bash_command: ?[]const u8,
 ) LuaFailure![]const u8 {
     // reference: src/native_eval/host.odin:817
-    const scout_json = form.structured and catalog_module.CallName.decode(tool.name) == .scout;
-    if (fields.kind == .nil) return if (scout_json) "{\"json\":true}" else "{}";
+    if (fields.kind == .nil) return "{}";
     const t = fields.u.t;
     const name = tool.name;
     var argument_form: CallForm = .{};
@@ -6430,7 +6256,7 @@ fn call_args(
     if (argument_form.explicit) {
         if (!runner_of(ev).helper_call and form.explicit and form.expect != argument_form.expect) {
             return eval.throw_at_caller(ev, try ev.arena.print(
-                "tools.{s}: " ++ catalog_module.EXPECT_CONFLICT,
+                "{s}: " ++ catalog_module.EXPECT_CONFLICT,
                 .{ name, argument_form.expect, form.expect },
             ));
         }
@@ -6454,21 +6280,6 @@ fn call_args(
             .expect => if (next.v.kind == .string) continue,
         };
         if (is_dropped(dropped, k)) continue;
-        if (std.mem.eql(u8, name, "bash") and
-            (std.mem.eql(u8, k, "dir") or std.mem.eql(u8, k, "env"))) continue;
-        if (bash_command) |cmd_override| {
-            if (std.mem.eql(u8, k, "command")) {
-                try value.raw_set(
-                    &ev.o,
-                    ev.arena,
-                    copy,
-                    next.k,
-                    try value.str_copy(&ev.o, ev.arena, cmd_override),
-                );
-                count += 1;
-                continue;
-            }
-        }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }
@@ -6492,8 +6303,7 @@ fn call_args(
             .bash, .powershell, .find, .ls, .write, .edit => {},
         }
     }
-    if (scout_json) try value.raw_set_str(&ev.o, ev.arena, copy, "json", value.bool_value(true));
-    if (count == 0 and !scout_json and !(direct and target == .builtin and
+    if (count == 0 and !(direct and target == .builtin and
         (target.builtin == .read or target.builtin == .grep))) return "{}";
     if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
@@ -6874,10 +6684,10 @@ fn give_result(
             .powershell => .bash,
             .write, .edit => null,
         },
-        .other, .mcp, .scout => null,
+        .other, .mcp => null,
     };
     const v = if (form.structured)
-        try structured_value(ev, kept, target == .scout, result, text, form)
+        try structured_value(ev, kept, result, text, form)
     else
         try value.str_copy(&ev.o, ev.arena, text);
     const exit_field = form.structured and kept == .bash and
@@ -7022,7 +6832,6 @@ fn completed_bash(
 fn structured_value(
     ev: *Eval,
     kept: ?recent_text.Tool,
-    scout: bool,
     result: Result,
     text: []const u8,
     form: CallForm,
@@ -7075,11 +6884,9 @@ fn structured_value(
         try add_path_list(ev, t, result.text);
         ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     }
-    // reference: src/native_eval/host.odin:584
-    const scout_packet = scout and decoded.kind == .table;
     if (form.raw_read_path != null and !result.failed) {
         t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
-    } else if (!scout_packet and !items_read and !direct_grep and
+    } else if (!items_read and !direct_grep and
         value.raw_get_str(&ev.o, t, "text").kind == .nil)
     {
         try value.raw_set_str(
@@ -8152,7 +7959,7 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
     } },
         \\pcall(done, {status="issues", summary="s"})
         \\text("resumed " .. "Lua")
-        \\tools.write{path="later.txt", content="not written"}
+        \\write{path="later.txt", content="not written"}
         \\store("later", true)
     , .{
         .stop = &stop,
@@ -8467,10 +8274,8 @@ fn has_unified_read_options(ev: *Eval, tbl: TableId) bool {
         "json",
         "jsonl",
         "tail",
-        "region",
         "paths",
         "qid",
-        "symbols",
         "match",
         "match_regex",
         "max_bytes",
@@ -8496,9 +8301,8 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
 
     // Standard path/offset/limit/outline/symbol delegates cleanly to the catalog `read` tool.
     if (fields_val.kind != .table or !has_unified_read_options(ev, fields_val.u.t)) {
-        const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
-        if (tools_tbl.kind == .table) {
-            const read_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "read");
+        if (runner.helper_tools) |ht| {
+            const read_fn = value.raw_get_str(&ev.o, ht, "read");
             if (read_fn.kind == .function) {
                 var fwd: [3]Value = undefined;
                 var n: usize = 0;
@@ -8740,9 +8544,60 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
     return helpers.text_result(ev, out);
 }
 
+fn is_single_file_exact_edit(ev: *Eval, tbl: TableId) bool {
+    const o = &ev.o;
+    if (value.truthy(value.raw_get_str(o, tbl, "dry"))) return false;
+    const multi_keys = [_][]const u8{ "glob", "paths", "qid", "find", "with", "steps", "mode" };
+    for (multi_keys) |k| {
+        if (value.raw_get_str(o, tbl, k).kind != .nil) return false;
+    }
+    return true;
+}
+
 fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const fields = lib.arg(args, 0);
     if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
+    const runner = runner_of(ev);
+    if (is_single_file_exact_edit(ev, fields.u.t)) {
+        if (runner.helper_tools) |ht| {
+            const edit_fn = value.raw_get_str(&ev.o, ht, "edit");
+            if (edit_fn.kind == .function) {
+                const path_v = value.raw_get_str(&ev.o, fields.u.t, "path");
+                const expect_v = value.raw_get_str(&ev.o, fields.u.t, "expect");
+                if (path_v.kind == .string and expect_v.kind == .nil and
+                    runner.catalog.find("claim") != null)
+                {
+                    var link: Link = .{ .ev = ev, .runner = runner };
+                    const p_arr = [_][]const u8{value.as_str(&ev.o, path_v)};
+                    const why = try Link.claim(&link, ev.arena, &p_arr);
+                    if (why.len > 0) return eval.throw_at_caller(ev, why);
+                }
+                const out_vals = try eval.call_value(ev, edit_fn, args);
+                if (args.len > 1 or expect_v.kind != .nil) return out_vals;
+                if (out_vals.len > 0 and out_vals[0].kind == .string) {
+                    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+                    try set_val(ev, out, "ok", value.bool_value(true));
+                    try set_str(ev, out, "mode", "exact");
+                    try set_val(ev, out, "files_changed", value.int_value(1));
+                    const edits_v = value.raw_get_str(&ev.o, fields.u.t, "edits");
+                    const applied: i64 = if (edits_v.kind == .table)
+                        @intCast(@max(1, value.raw_len(&ev.o, edits_v.u.t)))
+                    else
+                        1;
+                    try set_val(ev, out, "edits_applied", value.int_value(applied));
+                    const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                    if (path_v.kind == .string) {
+                        try set_idx_str(ev, paths_tbl, 1, value.as_str(&ev.o, path_v));
+                    }
+                    try set_val(ev, out, "changed_paths", value.table_value(paths_tbl));
+                    try set_val(ev, out, "written", value.bool_value(true));
+                    try set_val(ev, out, "text", out_vals[0]);
+                    return lib.ret1(ev, helpers.text_result(ev, out));
+                }
+                return out_vals;
+            }
+        }
+    }
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -8753,7 +8608,6 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         error.OutOfMemory => return error.OutOfMemory,
         else => return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE),
     };
-    const runner = runner_of(ev);
     const backing = runner.gpa orelse runner.arena;
     var scratch_arena: std.heap.ArenaAllocator = .init(backing);
     defer scratch_arena.deinit();
@@ -8766,6 +8620,16 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     const result = try json.decode(ev, details_str);
     if (result.kind != .table) return lib.ret1(ev, result);
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
+}
+
+fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
+    const native_keys = [_][]const u8{
+        "expand", "body", "context", "ignoreCase", "in", "list", "max", "expect", "always",
+    };
+    for (native_keys) |k| {
+        if (value.raw_get_str(&ev.o, tbl, k).kind != .nil) return true;
+    }
+    return false;
 }
 
 fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -8781,6 +8645,24 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         fields_val = value.table_value(tbl);
     } else if (given.kind != .table) {
         return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
+    }
+
+    if (args.len > 1 or has_native_grep_options(ev, fields_val.u.t)) {
+        if (value.raw_get_str(&ev.o, fields_val.u.t, "pattern").kind != .nil) {
+            if (runner.helper_tools) |ht| {
+                const grep_fn = value.raw_get_str(&ev.o, ht, "grep");
+                if (grep_fn.kind == .function) {
+                    var fwd: [3]Value = undefined;
+                    var n: usize = 1;
+                    fwd[0] = fields_val;
+                    for (args[1..@min(args.len, 3)]) |a| {
+                        fwd[n] = a;
+                        n += 1;
+                    }
+                    return eval.call_value(ev, grep_fn, fwd[0..n]);
+                }
+            }
+        }
     }
 
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
@@ -8815,6 +8697,21 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     try unified_grep.format_error(ev.arena, err, req.path),
                 ),
             };
+        if (req.pattern != null) {
+            try explore_first(runner, .{ .builtin = .grep }, encoded);
+            const summary = try runner.arena.print(
+                "summary: {d} occurrences in {d} files\n",
+                .{ res.total, res.unique_paths.len },
+            );
+            try nested_record(runner, .{
+                .name = "grep",
+                .args_json = encoded,
+                .text = summary,
+                .failed = false,
+                .refused = false,
+                .structured = false,
+            });
+        }
         runner.grep_qid_seq += 1;
         const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
         const store = runner.handle_store();
@@ -8823,23 +8720,18 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     }
 
     // Fallback when running over a fake catalog without a real workspace root.
-    const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
-    if (tools_tbl.kind == .table) {
-        const target = value.raw_get_str(&ev.o, tools_tbl.u.t, gate_tool);
+    if (runner.helper_tools) |ht| {
+        const target = value.raw_get_str(&ev.o, ht, gate_tool);
         if (target.kind == .function) {
-            const opts_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-            try set_val(ev, opts_tbl, "structured", value.bool_value(true));
-            const out_vals = try eval.call_value(
-                ev,
-                target,
-                &.{ fields_val, value.table_value(opts_tbl) },
-            );
+            const out_vals = try eval.call_value(ev, target, &.{fields_val});
             const res_val = if (out_vals.len > 0) out_vals[0] else NIL;
-            if (res_val.kind == .table) {
+            if (res_val.kind == .string) {
+                const out = try value.new_table(&ev.o, ev.arena, 0, .object);
                 runner.grep_qid_seq += 1;
                 const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
-                try set_str(ev, res_val.u.t, "qid", qid);
-                return lib.ret1(ev, helpers.text_result(ev, res_val.u.t));
+                try set_str(ev, out, "qid", qid);
+                try set_val(ev, out, "text", res_val);
+                return lib.ret1(ev, helpers.text_result(ev, out));
             }
             return out_vals;
         }
@@ -8982,19 +8874,19 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             cmd_opt.?;
         shell_cmd_opt = shell_cmd;
 
-        // Enforce PolicyGate BEFORE native classification or shell dispatch.
-        const gate_json = try std.json.Stringify.valueAlloc(
-            ev.arena,
-            .{ .command = shell_cmd },
-            .{},
-        );
-        if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
-
         const plan = try run_dispatch.classify(ev.arena, input);
         const has_root = runner.options.root.len > 0 and runner.options.io != null;
         switch (plan) {
             .native => |fast| {
                 if (!has_background and !has_cwd and !has_env and !has_job and has_root) {
+                    // Enforce PolicyGate BEFORE native fast-path execution; shell fallback
+                    // checks PolicyGate through the catalog shell tool with nested call ids.
+                    const gate_json = try std.json.Stringify.valueAlloc(
+                        ev.arena,
+                        .{ .command = shell_cmd },
+                        .{},
+                    );
+                    if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
                     if (try execute_native_fast_path(ev, runner, fast)) |body| {
                         const hint = try run_dispatch.format_native_hint(ev.arena, fast);
                         const full = if (body.len > 0)
@@ -9017,36 +8909,77 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     }
 
     // Fallback to catalog shell tool (`bash`, or `powershell` on Windows).
-    const tools_tbl = value.raw_get_str(&ev.o, ev.globals, "tools");
-    if (tools_tbl.kind != .table) return eval.throw(ev, "run: shell tool is not available");
-    var shell_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "bash");
+    const ht = runner.helper_tools orelse return eval.throw(ev, "run: shell tool is not available");
+    var shell_fn = value.raw_get_str(&ev.o, ht, "bash");
     if (shell_fn.kind != .function) {
-        shell_fn = value.raw_get_str(&ev.o, tools_tbl.u.t, "powershell");
+        shell_fn = value.raw_get_str(&ev.o, ht, "powershell");
     }
     if (shell_fn.kind != .function) return eval.throw(ev, "run: shell tool is not available");
 
+    const RUN_FIELDS = [_][]const u8{
+        "cmd",     "command", "argv", "cwd",         "dir",         "env",
+        "timeout", "background", "job", "wait",      "kill",        "status_only",
+        "expect",  "always",  "structured",
+    };
+    const RUN_FIELDS_TEXT =
+        "cmd, command, argv, cwd, timeout, background, job, wait, kill, status_only, dir, env";
+    const shell_tool = runner.catalog.find("bash") orelse runner.catalog.find("powershell");
+    const has_schema_props = if (shell_tool) |st|
+        std.mem.indexOf(u8, st.schema_json, "\"properties\"") != null
+    else
+        false;
+    var unknown_keys: std.ArrayList([]const u8) = .empty;
     const bash_args = try value.new_table(&ev.o, ev.arena, 0, .object);
-    if (shell_cmd_opt) |shell_cmd| try set_str(ev, bash_args, "command", shell_cmd);
+    var final_cmd_opt = shell_cmd_opt;
     if (tbl_opt) |tbl| {
-        const passthrough = [_][]const u8{
-            "timeout",    "dir",  "env",         "background", "job",
-            "wait",       "kill", "status_only", "expect",     "always",
-            "structured",
-        };
-        for (passthrough) |k| {
-            const v = value.raw_get_str(&ev.o, tbl, k);
-            if (v.kind != .nil) try set_val(ev, bash_args, k, v);
+        const consumed = [_][]const u8{ "cmd", "command", "argv", "cwd", "dir", "env" };
+        var iter_key = NIL;
+        while (value.table_next(&ev.o, tbl, iter_key)) |entry| {
+            if (entry.k.kind == .nil) break;
+            iter_key = entry.k;
+            if (entry.k.kind != .string) continue;
+            const k = value.as_str(&ev.o, entry.k);
+            var known = false;
+            for (RUN_FIELDS) |f| {
+                if (std.mem.eql(u8, k, f)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known and has_schema_props) {
+                try unknown_keys.append(ev.arena, k);
+                continue;
+            }
+            var is_consumed = false;
+            for (consumed) |c| {
+                if (std.mem.eql(u8, k, c)) {
+                    is_consumed = true;
+                    break;
+                }
+            }
+            if (!is_consumed) try set_val(ev, bash_args, k, entry.v);
         }
-        // Map OS-neutral `cwd` onto `dir` when `dir` is absent.
-        if (value.raw_get_str(&ev.o, tbl, "dir").kind == .nil) {
-            const cwd_v = value.raw_get_str(&ev.o, tbl, "cwd");
-            if (cwd_v.kind != .nil) try set_val(ev, bash_args, "dir", cwd_v);
+        if (has_cwd or has_env) {
+            const raw_cmd = final_cmd_opt orelse
+                return eval.throw_at_caller(ev, "run: cwd/dir and env require cmd or argv");
+            final_cmd_opt = try compose_run_command(ev, raw_cmd, tbl);
         }
     }
-    if (args.len > 1) {
-        return eval.call_value(ev, shell_fn, &.{ value.table_value(bash_args), args[1] });
+    if (final_cmd_opt) |shell_cmd| try set_str(ev, bash_args, "command", shell_cmd);
+    const out_vals = if (args.len > 1)
+        try eval.call_value(ev, shell_fn, &.{ value.table_value(bash_args), args[1] })
+    else
+        try eval.call_value(ev, shell_fn, &.{value.table_value(bash_args)});
+    if (unknown_keys.items.len > 0 and out_vals.len > 0 and out_vals[0].kind == .string) {
+        const plural = if (unknown_keys.items.len == 1) "" else "s";
+        const joined = try std.mem.join(ev.arena, ", ", unknown_keys.items);
+        const note = try ev.arena.print(
+            "{s}\n(ignored unknown field{s} {s}; fields: {s})",
+            .{ value.as_str(&ev.o, out_vals[0]), plural, joined, RUN_FIELDS_TEXT },
+        );
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, note));
     }
-    return eval.call_value(ev, shell_fn, &.{value.table_value(bash_args)});
+    return out_vals;
 }
 
 fn execute_native_fast_path(
@@ -9726,7 +9659,6 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         ls,
         bash,
         powershell,
-        scout,
         skill,
         wait,
         lsp,

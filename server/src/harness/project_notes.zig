@@ -769,7 +769,7 @@ test "project notes: the Source gives the project slot of the agent's notes, the
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, ".ymir");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE, .data =
-        \\{"hints":[{"command":"ls","hint":"list with tools.ls{}"}]}
+        \\{"hints":[{"command":"ls","hint":"list with grep{path='.'}"}]}
     });
     var source: Source = .{ .io = testing.io, .root = root };
     const sources = source.sources();
@@ -780,7 +780,7 @@ test "project notes: the Source gives the project slot of the agent's notes, the
         .is_error = false,
     };
     try testing.expectEqualStrings(
-        "hint: list with tools.ls{}",
+        "hint: list with grep{path='.'}",
         try sources.vtable.project(sources.context, arena, call),
     );
     try testing.expectEqualStrings("", try sources.vtable.nav(sources.context, arena, call));

@@ -6,16 +6,11 @@ const harness_catalog = @import("../harness/catalog.zig");
 
 pub const CallName = union(enum) {
     builtin: harness_catalog.Kind,
-    scout,
     mcp: []const u8,
     other: []const u8,
 
     pub fn decode(text: []const u8) CallName {
         if (harness_catalog.kind_of(text)) |kind| return .{ .builtin = kind };
-        const standalone = std.StaticStringMap(CallName).initComptime(.{
-            .{ "scout", .scout },
-        });
-        if (standalone.get(text)) |known| return known;
         if (std.mem.startsWith(u8, text, "mcp__")) return .{ .mcp = text };
         return .{ .other = text };
     }
@@ -23,7 +18,6 @@ pub const CallName = union(enum) {
     pub fn spelling(name: CallName) []const u8 {
         return switch (name) {
             .builtin => |kind| @tagName(kind),
-            .scout => @tagName(std.meta.Tag(CallName).scout),
             .mcp, .other => |open_name| open_name,
         };
     }
@@ -34,7 +28,7 @@ pub const CallName = union(enum) {
                 .edit, .write => true,
                 .read, .bash, .powershell, .grep, .find, .ls => false,
             },
-            .scout, .mcp, .other => false,
+            .mcp, .other => false,
         };
     }
 };

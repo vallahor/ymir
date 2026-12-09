@@ -198,7 +198,7 @@ test "codemode trim: plain text and invalid UTF-8 become a valid text envelope" 
 
 test "codemode loop brake: the 3rd identical call is refused with a next step" {
     var brake: loop_brake.Brake = .{};
-    const key = loop_brake.canonical_key("text(tools.read{path='a'})");
+    const key = loop_brake.canonical_key("text(read{path='a'})");
     const same: loop_brake.Outcome = .{
         .result = 7,
         .failed = false,
@@ -226,7 +226,7 @@ test "codemode loop brake: the 3rd identical call is refused with a next step" {
 
 test "codemode loop brake: the same failure twice refuses the 3rd as an error loop" {
     var brake: loop_brake.Brake = .{};
-    const key = loop_brake.canonical_key("tools.edit{path='a', old='x', new='y'}");
+    const key = loop_brake.canonical_key("edit{path='a', old='x', new='y'}");
     const failed: loop_brake.Outcome = .{
         .result = 9,
         .failed = true,
@@ -415,11 +415,11 @@ test "codemode discovery: signature() of a session is compact in a later run unt
     const source = "return signature('read')";
     const full = try codemode.run(testing.allocator, arena, Catalog.catalog(), source, options);
     try testing.expect(!full.failed);
-    try testing.expect(std.mem.find(u8, full.text, "tools.read(args:") != null);
+    try testing.expect(std.mem.find(u8, full.text, "read(args:") != null);
     try testing.expect(std.mem.find(u8, full.text, "\nExample: text(read{") != null);
     const compact = try codemode.run(testing.allocator, arena, Catalog.catalog(), source, options);
     try testing.expect(std.mem.find(u8, compact.text, "signature(\"read\"): unchanged") != null);
-    try testing.expect(std.mem.find(u8, compact.text, "tools.read(args:") == null);
+    try testing.expect(std.mem.find(u8, compact.text, "read(args:") == null);
     const asked = try codemode.run(
         testing.allocator,
         arena,
@@ -555,7 +555,7 @@ test "codemode loop brake: streamed runs count calls and 3rd identical runs noth
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"tools.write{path='b.txt', content='x', fail=true}\\nprint(1)\\n\"}";
+    const args = "{\"code\":\"write{path='b.txt', content='x', fail=true}\\nprint(1)\\n\"}";
     const ids = [_][]const u8{ "s1", "s2", "s3" };
     var texts: [3][]const u8 = undefined;
     for (ids, &texts, 0..) |id, *text, i| {
@@ -585,7 +585,7 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
     var calls: Calls = .{ .gpa = testing.allocator };
     defer calls.deinit();
     // The run's own result: an edit that failed changed no state.
-    const failing = "tools.edit{path='a', old='x', new='y', fail=true}";
+    const failing = "edit{path='a', old='x', new='y', fail=true}";
     const ran = try codemode.run(testing.allocator, state.allocator(), calls.catalog(), failing, .{
         .stop = &stop,
     });
@@ -596,7 +596,7 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
         testing.allocator,
         state.allocator(),
         calls.catalog(),
-        "tools.edit{path='a', old='x', new='y'}",
+        "edit{path='a', old='x', new='y'}",
         .{ .stop = &stop },
     );
     try testing.expect(edited.state_changed);
@@ -609,7 +609,7 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"tools.edit{path='a', old='x', new='y', fail=true}\"}";
+    const args = "{\"code\":\"edit{path='a', old='x', new='y', fail=true}\"}";
     const before = calls.count("edit");
     var last: agent_tools.Result = undefined;
     for ([_][]const u8{ "e1", "e2", "e3" }) |id| {
@@ -634,7 +634,7 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
         testing.allocator,
         state.allocator(),
         calls.catalog(),
-        "tools.consult{}\nwhile true do end",
+        "consult{}\nwhile true do end",
         options,
     );
     try testing.expect(std.mem.startsWith(u8, untimed.text, "[stopped]\ntimed out after 1 s"));
@@ -645,7 +645,7 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
         testing.allocator,
         state.allocator(),
         calls.catalog(),
-        "tools.read{path='a'}\nwhile true do end",
+        "read{path='a'}\nwhile true do end",
         options,
     );
     try testing.expect(std.mem.find(u8, timed.text, "(tool_hop)") != null);
@@ -740,7 +740,7 @@ test "codemode trim: JSON nested deeper than DEPTH_MAX is cut as text, without a
     try testing.expect(trim.maybe_json(quoted_brackets));
 }
 
-test "codemode discovery: a changed text is full again; tools.read and read are one lookup" {
+test "codemode discovery: a changed text is full again after fold or schema edit" {
     var dedup: discovery.DiscoveryDedup = .{};
     const first = dedup.begin_run();
     try testing.expectEqual(discovery.Verdict.full, dedup.lookup(.signature, "read", "A", first));
@@ -765,26 +765,24 @@ test "codemode discovery: a changed text is full again; tools.read and read are 
         .session_store = &store,
         .store_allocator = testing.allocator,
     };
-    // tools.read and read share the example and the lookup.
-    const native_source = "return signature('tools.read')";
     const bare_source = "return signature('read')";
     const unchanged_msg = "signature(\"read\"): unchanged";
-    const native = try codemode.run(
+    const initial = try codemode.run(
         testing.allocator,
         arena,
         calls.catalog(),
-        native_source,
+        bare_source,
         options,
     );
-    try testing.expect(std.mem.find(u8, native.text, "\nExample: text(read{") != null);
-    const native_again = try codemode.run(
+    try testing.expect(std.mem.find(u8, initial.text, "\nExample: text(read{") != null);
+    const again = try codemode.run(
         testing.allocator,
         arena,
         calls.catalog(),
-        native_source,
+        bare_source,
         options,
     );
-    try testing.expect(std.mem.find(u8, native_again.text, unchanged_msg) != null);
+    try testing.expect(std.mem.find(u8, again.text, unchanged_msg) != null);
     store.on_fold(testing.io);
     const bare = try codemode.run(
         testing.allocator,
@@ -794,20 +792,14 @@ test "codemode discovery: a changed text is full again; tools.read and read are 
         options,
     );
     try testing.expect(std.mem.find(u8, bare.text, "\nExample: text(read{") != null);
-    // The same lookup: the text that differs from the one seen shows in full, the same is
-    // compact.
     const after_bare = try codemode.run(
         testing.allocator,
         arena,
         calls.catalog(),
-        native_source,
+        bare_source,
         options,
     );
-    if (std.mem.eql(u8, bare.text, native.text)) {
-        try testing.expect(std.mem.find(u8, after_bare.text, unchanged_msg) != null);
-    } else {
-        try testing.expectEqualStrings(native.text, after_bare.text);
-    }
+    try testing.expect(std.mem.find(u8, after_bare.text, unchanged_msg) != null);
 
     // The schema changed mid-session: signature() is full again.
     calls.read_schema =
@@ -911,7 +903,7 @@ test "codemode loop brake: the same script with other params is another call" {
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const code = "text(tools.read{path='a'})";
+    const code = "text(read{path='a'})";
     // The same result 3 times, each with other params: all run.
     for ([_][]const u8{ "1", "2", "3" }) |n| {
         const args = try arena.print("{{\"code\":\"{s}\",\"params\":{{\"i\":{s}}}}}", .{ code, n });
@@ -1210,7 +1202,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         testing.allocator,
         arena,
         BashCatalog.catalog(),
-        "text(tools.bash{command='ls -la server/src'})",
+        "text(run{cmd='ls -la server/src'})",
         opts,
     );
     try testing.expect(!first.failed);
@@ -1222,7 +1214,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         testing.allocator,
         arena,
         BashCatalog.catalog(),
-        "text(tools.bash{command='ls -l docs'})",
+        "text(run{cmd='ls -l docs'})",
         opts,
     );
     try testing.expect(std.mem.find(u8, second.text, "avoid ls") == null);
@@ -1232,7 +1224,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         testing.allocator,
         arena,
         BashCatalog.catalog(),
-        "text(tools.bash{command='sqlite3 data.db \"SELECT 1\"'})",
+        "text(run{cmd='sqlite3 data.db \"SELECT 1\"'})",
         opts,
     );
     try testing.expect(std.mem.find(u8, sql.text, "query{db=\"data.db\"") != null);
@@ -1242,7 +1234,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         testing.allocator,
         arena,
         BashCatalog.catalog(),
-        "text(tools.bash{command='zig build check && make test'})",
+        "text(run{cmd='zig build check && make test'})",
         opts,
     );
     try testing.expect(std.mem.find(u8, build_res.text, "hint: avoid") == null);
@@ -1253,7 +1245,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         testing.allocator,
         arena,
         BashCatalog.catalog(),
-        "text(tools.bash{command='ls -la'})",
+        "text(run{cmd='ls -la'})",
         opts,
     );
     try testing.expect(std.mem.find(u8, after_fold.text, "hint: avoid ls in bash.") != null);
@@ -1384,13 +1376,13 @@ test "codemode discovery: contract dedup, alias dedup, synthesized MCP example, 
         std.mem.find(
             u8,
             mcp_sig.text,
-            "Example: text(tools.mcp_issue_create{title=\"...\", priority=1})",
+            "Example: text(mcp_issue_create{title=\"...\", priority=1})",
         ) != null,
     );
 
     // Core helpers stay concise (<= 500 chars) with copy-paste examples in a session.
     const helpers_list = [_][]const u8{
-        "stat", "disk_free", "read_all", "read_json", "jsonl", "lines", "procs",
+        "stat", "disk_free", "lines", "procs",
     };
     for (helpers_list) |hname| {
         const script = try arena.print("return signature('{s}')", .{hname});
