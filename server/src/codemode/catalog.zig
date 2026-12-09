@@ -88,7 +88,10 @@ pub fn is_lua_ident(s: []const u8) bool {
 
 /// Converts a hyphenated MCP server/tool name (e.g. `resolve-library-id`) into a valid Lua
 /// snake_case identifier alias (`resolve_library_id`), or returns null if unchanged or non-ident.
-pub fn mcp_ident_alias(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!?[]const u8 {
+pub fn mcp_ident_alias(
+    arena: std.mem.Allocator,
+    raw: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
     if (raw.len == 0 or std.mem.indexOfScalar(u8, raw, '-') == null) return null;
     switch (raw[0]) {
         'a'...'z', 'A'...'Z', '_' => {},
