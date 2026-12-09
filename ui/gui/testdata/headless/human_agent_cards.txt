@@ -8,7 +8,7 @@ wait "=Keep entry storage reliable" 3000
 dump
 expect "entry-store-slug · yw_s"
 expect "Description: Preserve saved entries"
-expect "=Worker"
+expect "=Subagent"
 expect "Now:"
 expect-not "INTERNAL ONLY"
 expect-not "/private/source"
