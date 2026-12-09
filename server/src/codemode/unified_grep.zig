@@ -1,0 +1,1555 @@
+//! Unified composable native Zig `grep{}` engine absorbing `find{}` and `ls{}`.
+//! Runs entirely in-process (zero subprocess spawning): prefers in-process `libfff_c` via
+//! `Searcher` when indexed, and falls back to a strictly confined native Zig directory walk
+//! with `search/ignore.zig` rules, `regex/regex.zig`, and `line_finder.zig` / `read_defs.zig`
+//! enclosing symbol enrichment.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const JsonValue = std.json.Value;
+const confine = @import("../search/confine.zig");
+const Ignore = @import("../search/ignore.zig");
+const Searcher = @import("../search/backends.zig");
+const Stop = @import("../search/stop.zig");
+const fff = @import("../search/fff.zig");
+const regex = @import("../regex/regex.zig");
+const Finder = @import("../scout/finder.zig");
+const line_finder = @import("../scout/line_finder.zig");
+const repo_query = @import("../scout/repo_query.zig");
+const read_defs = @import("../harness/read_defs.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
+const context_budget = @import("context_budget.zig");
+const query_session = @import("../runner/query_session.zig");
+
+/// Maximum results returned in a single unified `grep{}` call.
+pub const MAX_RESULTS_CAP: u32 = 2000;
+/// Default max rows in `.content` / `.count` modes when `max` is omitted.
+pub const DEFAULT_MAX_CONTENT: u32 = 100;
+/// Default max rows in `.files` mode when `max` is omitted.
+pub const DEFAULT_MAX_FILES: u32 = 250;
+/// Maximum context lines before/after each content hit.
+pub const CONTEXT_MAX: u32 = 10;
+/// Maximum file size scanned during content grep (4 MiB).
+pub const FILE_BYTES_MAX: usize = 4 << 20;
+/// Maximum bytes probed for binary NUL detection.
+pub const BINARY_PROBE_BYTES: usize = 8192;
+/// Maximum directories visited during a single confined walk.
+pub const WALK_DIRS_MAX: u32 = 16_384;
+/// Maximum candidate files visited during a single walk.
+pub const WALK_FILES_MAX: u32 = 50_000;
+/// Default rendered text byte budget when no `ContextBudget` is active.
+pub const DEFAULT_OUTPUT_BYTES: usize = 16 * 1024;
+/// Maximum snippet bytes rendered per matching line.
+pub const LINE_PREVIEW_BYTES_MAX: usize = 240;
+/// Maximum entries requested from in-process `libfff_c` file search.
+const FFF_FILES_FETCH_MAX: u32 = 4096;
+/// Default deadline for in-process `libfff_c` queries (ms).
+const FFF_DEADLINE_MS: u64 = 5_000;
+
+/// Closed mode enum for unified `grep{}`.
+pub const GrepMode = enum {
+    content,
+    files,
+    count,
+
+    /// Parses a closed `GrepMode` from text, rejecting unknown values.
+    pub fn parse(raw: []const u8) error{InvalidEnum}!GrepMode {
+        return std.meta.stringToEnum(GrepMode, raw) orelse error.InvalidEnum;
+    }
+};
+
+/// Closed case-sensitivity mode enum for content matching.
+pub const CaseMode = enum {
+    sensitive,
+    insensitive,
+    smart,
+
+    /// Parses a closed `CaseMode` from text, rejecting unknown values.
+    pub fn parse(raw: []const u8) error{InvalidEnum}!CaseMode {
+        return std.meta.stringToEnum(CaseMode, raw) orelse error.InvalidEnum;
+    }
+};
+
+const RequestField = enum {
+    pattern,
+    path,
+    glob,
+    ext,
+    regex,
+    case,
+    count,
+    depth,
+    max,
+    context,
+};
+
+/// Typed error set for unified `grep{}` execution and request parsing.
+pub const GrepError = Allocator.Error || error{
+    InvalidRequest,
+    InvalidEnum,
+    InvalidRegex,
+    ConfinedPath,
+    MissingPath,
+    Canceled,
+    Timeout,
+    IoError,
+};
+
+/// Typed request for unified `grep{}` (absorbing `find{}` and `ls{}`).
+pub const GrepRequest = struct {
+    pattern: ?[]const u8 = null,
+    path: []const u8 = "",
+    glob: ?[]const u8 = null,
+    ext: ?[]const u8 = null,
+    regex: bool = true,
+    case: CaseMode = .smart,
+    count: bool = false,
+    depth: ?u32 = null,
+    max: ?u32 = null,
+    context: u32 = 0,
+
+    /// Resolves the closed `GrepMode` from the request fields.
+    pub fn resolve_mode(self: GrepRequest) GrepMode {
+        const pat = self.pattern orelse return .files;
+        if (pat.len == 0) return .files;
+        return if (self.count) .count else .content;
+    }
+};
+
+/// Runtime context for executing a unified `grep{}` call.
+pub const GrepContext = struct {
+    io: Io,
+    root_path: []const u8,
+    searcher: ?*Searcher = null,
+    finder: ?Finder = null,
+    stop: ?*const std.atomic.Value(bool) = null,
+    deadline_ms: ?i64 = null,
+    max_output_bytes: ?usize = null,
+};
+
+/// Context line attached before or after a content match.
+pub const ContextLine = struct {
+    line: u32,
+    text: []const u8,
+};
+
+/// One content match row with enclosing symbol and kind metadata.
+pub const ContentRow = struct {
+    path: []const u8,
+    line: u32,
+    col: u32,
+    text: []const u8,
+    symbol: ?[]const u8 = null,
+    kind: ?[]const u8 = null,
+    before: []const ContextLine = &.{},
+    after: []const ContextLine = &.{},
+};
+
+/// One matched file row in `.files` mode (absorbing `find{}` and `ls{}`).
+pub const FileRow = struct {
+    path: []const u8,
+    size: u64,
+    ext: []const u8,
+};
+
+/// One per-file hit count row in `.count` mode.
+pub const CountRow = struct {
+    path: []const u8,
+    count: u32,
+};
+
+/// Mode-tagged rows returned by unified `grep{}`.
+pub const Rows = union(GrepMode) {
+    content: []const ContentRow,
+    files: []const FileRow,
+    count: []const CountRow,
+
+    /// Returns the number of rows in the active variant.
+    pub fn len(self: Rows) usize {
+        return switch (self) {
+            .content => |items| items.len,
+            .files => |items| items.len,
+            .count => |items| items.len,
+        };
+    }
+};
+
+/// Structured result of a unified `grep{}` call.
+pub const GrepResult = struct {
+    mode: GrepMode,
+    rows: Rows,
+    unique_paths: []const []const u8,
+    total: u32,
+    truncated: bool,
+    text: []const u8,
+
+    /// Registers `unique_paths` and summary text into `VirtualHandleStore` as `qid`.
+    pub fn register_handle(
+        self: *const GrepResult,
+        store: *query_session.VirtualHandleStore,
+        qid: []const u8,
+        spec_json: []const u8,
+    ) Allocator.Error![]const u8 {
+        const returned: u32 = @intCast(@min(self.rows.len(), std.math.maxInt(u32)));
+        return store.save_with_id(
+            qid,
+            .repo,
+            spec_json,
+            self.text,
+            "{}",
+            0,
+            returned,
+            returned,
+            self.truncated,
+            self.unique_paths,
+        );
+    }
+};
+
+/// Parses a `GrepRequest` from a raw JSON object string, rejecting unknown keys and enum values.
+pub fn parse_request_json(arena: Allocator, raw_json: []const u8) GrepError!GrepRequest {
+    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, raw_json, .{
+        .allocate = .alloc_if_needed,
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRequest,
+    };
+    return parse_request_value(parsed);
+}
+
+/// Parses a `GrepRequest` from a decoded `std.json.Value` object.
+pub fn parse_request_value(val: JsonValue) GrepError!GrepRequest {
+    if (val != .object) return error.InvalidRequest;
+    var req: GrepRequest = .{};
+    var it = val.object.iterator();
+    while (it.next()) |entry| {
+        const field = std.meta.stringToEnum(RequestField, entry.key_ptr.*) orelse {
+            return error.InvalidRequest;
+        };
+        const v = entry.value_ptr.*;
+        if (v == .null) continue;
+        switch (field) {
+            .pattern => {
+                if (v != .string) return error.InvalidRequest;
+                req.pattern = v.string;
+            },
+            .path => {
+                if (v != .string) return error.InvalidRequest;
+                req.path = v.string;
+            },
+            .glob => {
+                if (v != .string) return error.InvalidRequest;
+                req.glob = v.string;
+            },
+            .ext => {
+                if (v != .string) return error.InvalidRequest;
+                req.ext = v.string;
+            },
+            .regex => {
+                if (v != .bool) return error.InvalidRequest;
+                req.regex = v.bool;
+            },
+            .case => {
+                if (v != .string) return error.InvalidEnum;
+                req.case = try CaseMode.parse(v.string);
+            },
+            .count => {
+                if (v != .bool) return error.InvalidRequest;
+                req.count = v.bool;
+            },
+            .depth => {
+                req.depth = try parse_u32(v, 0, 256);
+            },
+            .max => {
+                req.max = try parse_u32(v, 1, MAX_RESULTS_CAP);
+            },
+            .context => {
+                req.context = try parse_u32(v, 0, CONTEXT_MAX);
+            },
+        }
+    }
+    return req;
+}
+
+fn parse_u32(v: JsonValue, min_val: u32, max_val: u32) GrepError!u32 {
+    if (v != .integer) return error.InvalidRequest;
+    if (v.integer < min_val or v.integer > max_val) return error.InvalidRequest;
+    return @intCast(v.integer);
+}
+
+/// Formats an actionable `Error:` / `Next step:` message for a `GrepError` without leaking roots.
+pub fn format_error(
+    arena: Allocator,
+    err: GrepError,
+    target_path: []const u8,
+) Allocator.Error![]const u8 {
+    return switch (err) {
+        error.ConfinedPath => std.fmt.allocPrint(
+            arena,
+            "Error: path escapes workspace root: {s}\n" ++
+                "Next step: pass a relative path inside the workspace root.",
+            .{target_path},
+        ),
+        error.MissingPath => std.fmt.allocPrint(
+            arena,
+            "Error: path not found: {s}\n" ++
+                "Next step: run grep{{}} with no pattern to list workspace files.",
+            .{target_path},
+        ),
+        error.InvalidEnum => std.fmt.allocPrint(
+            arena,
+            "Error: invalid enum value in grep request.\n" ++
+                "Next step: use case=\"sensitive\"|\"insensitive\"|\"smart\".",
+            .{},
+        ),
+        error.InvalidRegex => std.fmt.allocPrint(
+            arena,
+            "Error: invalid regex pattern.\n" ++
+                "Next step: fix the pattern or pass regex=false for literal matching.",
+            .{},
+        ),
+        error.InvalidRequest => std.fmt.allocPrint(
+            arena,
+            "Error: invalid grep request arguments.\n" ++
+                "Next step: pass pattern?, path?, glob?, ext?, regex?, case?, count?, " ++
+                "depth?, max?.",
+            .{},
+        ),
+        error.Canceled => std.fmt.allocPrint(
+            arena,
+            "Error: grep canceled.\nNext step: retry with a narrower path= or glob=.",
+            .{},
+        ),
+        error.Timeout => std.fmt.allocPrint(
+            arena,
+            "Error: grep deadline exceeded.\n" ++
+                "Next step: narrow scope with path=, glob=, or ext=.",
+            .{},
+        ),
+        error.IoError => std.fmt.allocPrint(
+            arena,
+            "Error: I/O failure reading {s}.\n" ++
+                "Next step: verify permissions and retry on a narrower path=.",
+            .{target_path},
+        ),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// Executes a unified `grep{}` request over `ctx` using in-process search (zero subprocesses).
+pub fn execute(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    req: GrepRequest,
+) GrepError!GrepResult {
+    assert(ctx.root_path.len > 0);
+    try check_limits(ctx);
+
+    const mode = req.resolve_mode();
+    if (req.count and mode == .files) return error.InvalidRequest;
+
+    var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
+    const parts = confine.parts_of(req.path, confine.NATIVE, &parts_buf) catch {
+        return error.ConfinedPath;
+    };
+    const norm_base = try join_parts(arena, parts);
+
+    var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch {
+        return error.IoError;
+    };
+    defer root_dir.close(ctx.io);
+
+    const opened = confine.open_entry(ctx.io, root_dir, norm_base) catch |err| switch (err) {
+        error.Missing => return error.MissingPath,
+        error.Absolute,
+        error.Drive,
+        error.Parent,
+        error.NulByte,
+        error.TooLong,
+        error.TooDeep,
+        error.Skipped,
+        => return error.ConfinedPath,
+        error.Canceled => return error.Canceled,
+        error.Refused => return error.IoError,
+    };
+
+    const max_rows = resolve_max_rows(mode, req.max);
+    const out_budget = resolve_output_budget(ctx);
+
+    // Pre-validate regex before walking so an invalid regex fails fast even on empty trees.
+    var regex_cache: regex.Cache = .empty;
+    defer regex_cache.deinit(arena);
+    const ignore_case = if (req.pattern) |pat| resolve_ignore_case(req.case, pat) else false;
+    if (mode != .files and req.regex) {
+        try validate_regex(arena, req.pattern.?, ignore_case, &regex_cache);
+    }
+
+    const candidates = switch (opened) {
+        .file => |file| blk: {
+            var f = file;
+            const st = f.stat(ctx.io) catch {
+                f.close(ctx.io);
+                return error.IoError;
+            };
+            f.close(ctx.io);
+            if (!matches_filters(norm_base, req.glob, req.ext)) {
+                break :blk &[_]CandidateFile{};
+            }
+            const one = try arena.alloc(CandidateFile, 1);
+            one[0] = .{ .rel_path = norm_base, .size = st.size };
+            break :blk one;
+        },
+        .folder => |dir| blk: {
+            var d = dir;
+            d.close(ctx.io);
+            break :blk try discover_files(arena, ctx, root_dir, norm_base, req);
+        },
+    };
+
+    return switch (mode) {
+        .files => try run_files_mode(arena, candidates, max_rows, out_budget),
+        .content => try run_content_mode(
+            arena,
+            ctx,
+            root_dir,
+            candidates,
+            req,
+            ignore_case,
+            &regex_cache,
+            max_rows,
+            out_budget,
+        ),
+        .count => try run_count_mode(
+            arena,
+            ctx,
+            root_dir,
+            candidates,
+            req,
+            ignore_case,
+            &regex_cache,
+            max_rows,
+            out_budget,
+        ),
+    };
+}
+
+const CandidateFile = struct {
+    rel_path: []const u8,
+    size: u64,
+};
+
+fn check_limits(ctx: *const GrepContext) GrepError!void {
+    if (ctx.stop) |flag| {
+        if (flag.load(.acquire)) return error.Canceled;
+    }
+    if (ctx.deadline_ms) |limit_ms| {
+        const now_ms = Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
+        if (now_ms > limit_ms) return error.Timeout;
+    }
+}
+
+fn make_stop(ctx: *const GrepContext) Stop {
+    const limit_ms = ctx.deadline_ms orelse return Stop.after_ms(
+        ctx.io,
+        ctx.stop,
+        FFF_DEADLINE_MS,
+    );
+    const now_ms = Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
+    const remaining = limit_ms -| now_ms;
+    if (remaining <= 0) {
+        return .{
+            .io = ctx.io,
+            .flag = ctx.stop,
+            .deadline = .fromNow(ctx.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+        };
+    }
+    return Stop.after_ms(
+        ctx.io,
+        ctx.stop,
+        @min(FFF_DEADLINE_MS, @as(u64, @intCast(remaining))),
+    );
+}
+
+fn resolve_max_rows(mode: GrepMode, requested: ?u32) u32 {
+    if (requested) |n| return std.math.clamp(n, 1, MAX_RESULTS_CAP);
+    if (context_budget.active()) |budget| {
+        return switch (mode) {
+            .files => @min(budget.query_default_rows * 4, MAX_RESULTS_CAP),
+            .content, .count => @min(budget.query_default_rows, MAX_RESULTS_CAP),
+        };
+    }
+    return switch (mode) {
+        .files => DEFAULT_MAX_FILES,
+        .content, .count => DEFAULT_MAX_CONTENT,
+    };
+}
+
+fn resolve_output_budget(ctx: *const GrepContext) usize {
+    if (ctx.max_output_bytes) |b| return @max(b, 256);
+    if (context_budget.active()) |budget| return budget.query_inline_bytes;
+    return DEFAULT_OUTPUT_BYTES;
+}
+
+fn resolve_ignore_case(mode: CaseMode, pattern: []const u8) bool {
+    return switch (mode) {
+        .sensitive => false,
+        .insensitive => true,
+        .smart => !has_ascii_upper(pattern),
+    };
+}
+
+fn has_ascii_upper(text: []const u8) bool {
+    for (text) |ch| {
+        if (std.ascii.isUpper(ch)) return true;
+    }
+    return false;
+}
+
+fn validate_regex(
+    arena: Allocator,
+    pattern: []const u8,
+    ignore_case: bool,
+    cache: *regex.Cache,
+) GrepError!void {
+    var offsets: std.ArrayList(i64) = .empty;
+    defer offsets.deinit(arena);
+    _ = regex.exec_cached(
+        arena,
+        "",
+        pattern,
+        if (ignore_case) "i" else "",
+        0,
+        1,
+        &offsets,
+        false,
+        regex.INTS_MAX,
+        -1,
+        cache,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRegex,
+    };
+}
+
+fn join_parts(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
+    if (parts.len == 0) return "";
+    var total_len: usize = parts.len - 1;
+    for (parts) |p| total_len += p.len;
+    const buf = try arena.alloc(u8, total_len);
+    var pos: usize = 0;
+    for (parts, 0..) |p, idx| {
+        if (idx > 0) {
+            buf[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(buf[pos .. pos + p.len], p);
+        pos += p.len;
+    }
+    return buf;
+}
+
+fn join_rel(arena: Allocator, base: []const u8, child: []const u8) Allocator.Error![]const u8 {
+    if (base.len == 0) return arena.dupe(u8, child);
+    if (child.len == 0) return arena.dupe(u8, base);
+    return std.mem.concat(arena, u8, &.{ base, "/", child });
+}
+
+fn relative_depth(base: []const u8, rel_path: []const u8) u32 {
+    const sub = if (base.len > 0 and std.mem.startsWith(u8, rel_path, base) and
+        rel_path.len > base.len and rel_path[base.len] == '/')
+        rel_path[base.len + 1 ..]
+    else
+        rel_path;
+    var depth: u32 = 1;
+    for (sub) |ch| {
+        if (ch == '/') depth += 1;
+    }
+    return depth;
+}
+
+fn extension_of(path: []const u8) []const u8 {
+    const base = if (std.mem.findScalarLast(u8, path, '/')) |idx| path[idx + 1 ..] else path;
+    const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
+    if (dot == 0 or dot + 1 >= base.len) return "";
+    return base[dot + 1 ..];
+}
+
+fn ext_matches(path: []const u8, ext_filter: []const u8) bool {
+    const file_ext = extension_of(path);
+    if (file_ext.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, ext_filter, ',');
+    while (parts.next()) |raw_part| {
+        var part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len > 0 and part[0] == '.') part = part[1..];
+        if (part.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(file_ext, part)) return true;
+    }
+    return false;
+}
+
+fn matches_filters(rel_path: []const u8, glob_opt: ?[]const u8, ext_opt: ?[]const u8) bool {
+    if (ext_opt) |ext_pat| {
+        if (ext_pat.len > 0 and !ext_matches(rel_path, ext_pat)) return false;
+    }
+    if (glob_opt) |glob_pat| {
+        if (glob_pat.len > 0 and !repo_query.glob_match(glob_pat, rel_path)) return false;
+    }
+    return true;
+}
+
+fn discover_files(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    norm_base: []const u8,
+    req: GrepRequest,
+) GrepError![]const CandidateFile {
+    if (ctx.searcher) |searcher| {
+        if (try try_fff_discover(arena, ctx, searcher, norm_base, req)) |found| {
+            return found;
+        }
+    }
+    return walk_confined(arena, ctx, root_dir, norm_base, req);
+}
+
+/// Fast path over in-process `libfff_c` (`Searcher.search_files`). Zero subprocesses.
+fn try_fff_discover(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    searcher: *Searcher,
+    norm_base: []const u8,
+    req: GrepRequest,
+) GrepError!?[]const CandidateFile {
+    const start_abs = if (norm_base.len == 0)
+        ctx.root_path
+    else
+        try std.fs.path.join(arena, &.{ ctx.root_path, norm_base });
+    const stop = make_stop(ctx);
+    const found = searcher.search_files(
+        arena,
+        start_abs,
+        "",
+        FFF_FILES_FETCH_MAX,
+        stop,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.Timeout => return error.Timeout,
+    } orelse return null;
+
+    if (found.total_matched > found.files.len) return null;
+    if (found.files.len == 0 or found.files.len >= FFF_FILES_FETCH_MAX) return null;
+
+    var out: std.ArrayList(CandidateFile) = .empty;
+    for (found.files) |hit| {
+        const rel = try join_rel(arena, norm_base, hit.relative_path);
+        var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
+        _ = confine.parts_of(rel, confine.NATIVE, &parts_buf) catch continue;
+        if (req.depth) |max_depth| {
+            if (relative_depth(norm_base, rel) > max_depth) continue;
+        }
+        if (!matches_filters(rel, req.glob, req.ext)) continue;
+        try out.append(arena, .{ .rel_path = rel, .size = hit.size });
+    }
+    std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
+    return out.items;
+}
+
+const WalkFrame = struct {
+    rel_dir: []const u8,
+    depth: u32,
+    folder: Ignore.Folder,
+};
+
+fn is_skipped_dir_name(name: []const u8) bool {
+    const Skipped = enum { @".git" };
+    return std.meta.stringToEnum(Skipped, name) != null;
+}
+
+fn walk_confined(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    norm_base: []const u8,
+    req: GrepRequest,
+) GrepError![]const CandidateFile {
+    var ignore: Ignore = .{};
+
+    const start_abs = if (norm_base.len == 0)
+        ctx.root_path
+    else
+        try std.fs.path.join(arena, &.{ ctx.root_path, norm_base });
+    const in_git = try Ignore.in_repository(arena, ctx.io, start_abs);
+
+    var stack: std.ArrayList(WalkFrame) = .empty;
+    try stack.append(arena, .{
+        .rel_dir = norm_base,
+        .depth = 0,
+        .folder = .{ .levels = Ignore.LEVELS_NONE, .git = in_git },
+    });
+
+    var out: std.ArrayList(CandidateFile) = .empty;
+    var dirs_visited: u32 = 0;
+
+    while (stack.items.len > 0) {
+        try check_limits(ctx);
+        if (dirs_visited >= WALK_DIRS_MAX or out.items.len >= WALK_FILES_MAX) break;
+        dirs_visited += 1;
+
+        const frame = stack.pop().?;
+        var dir = confine.open_dir(ctx.io, root_dir, frame.rel_dir) catch continue;
+        defer dir.close(ctx.io);
+
+        var folder = frame.folder;
+        try load_folder_ignores(arena, ctx.io, dir, frame.rel_dir, &ignore, &folder);
+
+        var child_dirs: std.ArrayList([]const u8) = .empty;
+        var child_files: std.ArrayList(CandidateFile) = .empty;
+
+        var iter = dir.iterate();
+        while (iter.next(ctx.io) catch null) |entry| {
+            if (entry.kind == .sym_link) continue;
+            if (entry.name.len > 0 and entry.name[0] == '.') continue;
+            const child_rel = try join_rel(arena, frame.rel_dir, entry.name);
+            const is_dir = entry.kind == .directory;
+
+            if (is_dir and is_skipped_dir_name(entry.name)) continue;
+
+            const decision = ignore.decision(folder.levels, child_rel, is_dir);
+            if (decision == true) continue;
+
+            if (is_dir) {
+                if (req.depth) |max_depth| {
+                    if (frame.depth + 1 >= max_depth) continue;
+                }
+                try child_dirs.append(arena, child_rel);
+            } else if (entry.kind == .file) {
+                if (!matches_filters(child_rel, req.glob, req.ext)) continue;
+                const st = dir.statFile(ctx.io, entry.name, .{}) catch continue;
+                try child_files.append(arena, .{ .rel_path = child_rel, .size = st.size });
+            }
+        }
+
+        std.mem.sortUnstable(CandidateFile, child_files.items, {}, candidate_less);
+        for (child_files.items) |cf| {
+            if (out.items.len >= WALK_FILES_MAX) break;
+            try out.append(arena, cf);
+        }
+
+        std.mem.sortUnstable([]const u8, child_dirs.items, {}, path_desc);
+        for (child_dirs.items) |sub_dir| {
+            try stack.append(arena, .{
+                .rel_dir = sub_dir,
+                .depth = frame.depth + 1,
+                .folder = folder,
+            });
+        }
+    }
+
+    std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
+    return out.items;
+}
+
+fn load_folder_ignores(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    rel_dir: []const u8,
+    ignore: *Ignore,
+    folder: *Ignore.Folder,
+) Allocator.Error!void {
+    const kinds = [_]Ignore.Kind{ .rg, .dot, .git };
+    for (kinds) |kind| {
+        if (kind == .git and !folder.git) continue;
+        if (!ignore.reserve()) continue;
+        const name = Ignore.FILE_NAMES.get(kind);
+        const bytes = dir.readFileAlloc(io, name, arena, .limited(64 * 1024)) catch {
+            ignore.release();
+            continue;
+        };
+        const level = ignore.enter_text(
+            arena,
+            bytes,
+            rel_dir,
+            folder.levels.get(kind),
+            null,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => unreachable,
+        } orelse continue;
+        folder.levels.set(kind, level);
+    }
+}
+
+fn candidate_less(_: void, a: CandidateFile, b: CandidateFile) bool {
+    return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
+}
+
+fn path_desc(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .gt;
+}
+
+fn run_files_mode(
+    arena: Allocator,
+    candidates: []const CandidateFile,
+    max_rows: u32,
+    out_budget: usize,
+) Allocator.Error!GrepResult {
+    const total: u32 = @intCast(@min(candidates.len, std.math.maxInt(u32)));
+    const keep = @min(candidates.len, @as(usize, max_rows));
+    var rows: std.ArrayList(FileRow) = try .initCapacity(arena, keep);
+    var paths: std.ArrayList([]const u8) = try .initCapacity(arena, keep);
+
+    for (candidates[0..keep]) |cand| {
+        const ext = try lower_copy(arena, extension_of(cand.rel_path));
+        rows.appendAssumeCapacity(.{
+            .path = cand.rel_path,
+            .size = cand.size,
+            .ext = ext,
+        });
+        paths.appendAssumeCapacity(cand.rel_path);
+    }
+
+    var truncated = candidates.len > keep;
+    const text = try format_files_text(arena, rows.items, total, out_budget, &truncated);
+    return .{
+        .mode = .files,
+        .rows = .{ .files = rows.items },
+        .unique_paths = paths.items,
+        .total = total,
+        .truncated = truncated,
+        .text = text,
+    };
+}
+
+fn lower_copy(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (text.len == 0) return "";
+    const out = try arena.alloc(u8, text.len);
+    for (text, out) |ch, *dst| dst.* = std.ascii.toLower(ch);
+    return out;
+}
+
+fn run_content_mode(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    req: GrepRequest,
+    ignore_case: bool,
+    regex_cache: *regex.Cache,
+    max_rows: u32,
+    out_budget: usize,
+) GrepError!GrepResult {
+    const pattern = req.pattern.?;
+    const ctx_lines = @min(req.context, CONTEXT_MAX);
+
+    var rows: std.ArrayList(ContentRow) = .empty;
+    var unique: std.ArrayList([]const u8) = .empty;
+    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var total_hits: u32 = 0;
+    var truncated = false;
+
+    for (candidates) |cand| {
+        try check_limits(ctx);
+        const bytes = read_confined_text(arena, ctx.io, root_dir, cand.rel_path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            } orelse continue;
+
+        const lines = try line_finder.split_lines(arena, bytes);
+        var entries_opt: ?[]const read_defs.Entry = null;
+        var defs_computed = false;
+
+        for (lines, 0..) |line_text, idx| {
+            const col_opt = try match_line(
+                arena,
+                line_text,
+                pattern,
+                req.regex,
+                ignore_case,
+                regex_cache,
+            );
+            const col = col_opt orelse continue;
+
+            total_hits +|= 1;
+            const seen = try seen_paths.getOrPut(arena, cand.rel_path);
+            if (!seen.found_existing) {
+                try unique.append(arena, cand.rel_path);
+            }
+
+            if (rows.items.len >= max_rows) {
+                truncated = true;
+                continue;
+            }
+
+            if (!defs_computed) {
+                defs_computed = true;
+                entries_opt = try extract_entries(arena, ctx.finder, cand.rel_path, bytes);
+            }
+
+            const line_num: u32 = @intCast(idx + 1);
+            var sym_name: ?[]const u8 = null;
+            var sym_kind: ?[]const u8 = null;
+            if (entries_opt) |entries| {
+                if (read_defs.innermost(entries, line_num, false)) |enc| {
+                    sym_name = enc.name;
+                    sym_kind = @tagName(enc.kind);
+                }
+            }
+
+            const before = if (ctx_lines > 0)
+                try collect_context(arena, lines, idx, ctx_lines, true)
+            else
+                &[_]ContextLine{};
+            const after = if (ctx_lines > 0)
+                try collect_context(arena, lines, idx, ctx_lines, false)
+            else
+                &[_]ContextLine{};
+
+            try rows.append(arena, .{
+                .path = cand.rel_path,
+                .line = line_num,
+                .col = col,
+                .text = line_text,
+                .symbol = sym_name,
+                .kind = sym_kind,
+                .before = before,
+                .after = after,
+            });
+        }
+    }
+
+    const text = try format_content_text(
+        arena,
+        rows.items,
+        total_hits,
+        out_budget,
+        &truncated,
+    );
+    return .{
+        .mode = .content,
+        .rows = .{ .content = rows.items },
+        .unique_paths = unique.items,
+        .total = total_hits,
+        .truncated = truncated,
+        .text = text,
+    };
+}
+
+fn run_count_mode(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    req: GrepRequest,
+    ignore_case: bool,
+    regex_cache: *regex.Cache,
+    max_rows: u32,
+    out_budget: usize,
+) GrepError!GrepResult {
+    const pattern = req.pattern.?;
+    var rows: std.ArrayList(CountRow) = .empty;
+    var unique: std.ArrayList([]const u8) = .empty;
+    var total_hits: u32 = 0;
+    var truncated = false;
+
+    for (candidates) |cand| {
+        try check_limits(ctx);
+        const bytes = read_confined_text(arena, ctx.io, root_dir, cand.rel_path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            } orelse continue;
+
+        const lines = try line_finder.split_lines(arena, bytes);
+        var file_hits: u32 = 0;
+        for (lines) |line_text| {
+            const col_opt = try match_line(
+                arena,
+                line_text,
+                pattern,
+                req.regex,
+                ignore_case,
+                regex_cache,
+            );
+            if (col_opt != null) file_hits += 1;
+        }
+        if (file_hits == 0) continue;
+
+        total_hits +|= file_hits;
+        try unique.append(arena, cand.rel_path);
+        if (rows.items.len < max_rows) {
+            try rows.append(arena, .{ .path = cand.rel_path, .count = file_hits });
+        } else {
+            truncated = true;
+        }
+    }
+
+    const text = try format_count_text(
+        arena,
+        rows.items,
+        total_hits,
+        unique.items.len,
+        out_budget,
+        &truncated,
+    );
+    return .{
+        .mode = .count,
+        .rows = .{ .count = rows.items },
+        .unique_paths = unique.items,
+        .total = total_hits,
+        .truncated = truncated,
+        .text = text,
+    };
+}
+
+fn read_confined_text(
+    arena: Allocator,
+    io: Io,
+    root_dir: Io.Dir,
+    rel_path: []const u8,
+) (Allocator.Error || error{ Canceled, IoError })!?[]const u8 {
+    var file = confine.open_file(io, root_dir, rel_path) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    defer file.close(io);
+
+    const st = file.stat(io) catch return null;
+    if (st.size > FILE_BYTES_MAX) return null;
+
+    var reader_buf: [8192]u8 = undefined;
+    var reader = file.reader(io, &reader_buf);
+    const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return null;
+    return bytes;
+}
+
+fn match_line(
+    arena: Allocator,
+    line_text: []const u8,
+    pattern: []const u8,
+    use_regex: bool,
+    ignore_case: bool,
+    cache: *regex.Cache,
+) GrepError!?u32 {
+    if (!use_regex) {
+        const idx = if (ignore_case)
+            std.ascii.findIgnoreCase(line_text, pattern)
+        else
+            std.mem.find(u8, line_text, pattern);
+        return if (idx) |pos| @intCast(pos + 1) else null;
+    }
+    var offsets: std.ArrayList(i64) = .empty;
+    defer offsets.deinit(arena);
+    _ = regex.exec_cached(
+        arena,
+        line_text,
+        pattern,
+        if (ignore_case) "i" else "",
+        0,
+        1,
+        &offsets,
+        false,
+        regex.INTS_MAX,
+        -1,
+        cache,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooLong,
+        error.UnknownFlag,
+        error.PosixClass,
+        error.NestTooDeep,
+        error.ProgramTooBig,
+        error.BadRegex,
+        error.Lookaround,
+        => return error.InvalidRegex,
+        else => return null,
+    };
+    if (offsets.items.len == 0 or offsets.items[0] < 0) return null;
+    return @intCast(offsets.items[0] + 1);
+}
+
+fn extract_entries(
+    arena: Allocator,
+    finder_opt: ?Finder,
+    rel_path: []const u8,
+    bytes: []const u8,
+) Allocator.Error!?[]const read_defs.Entry {
+    if (finder_opt) |finder| {
+        const defs = (try TreeFinder.cached_defs(finder, arena, rel_path, bytes, null)) orelse
+            return null;
+        return try read_defs.entries_of(arena, rel_path, defs, 0);
+    }
+    const syntax = line_finder.syntax_of(rel_path) orelse return null;
+    const defs = try line_finder.defs(arena, syntax, bytes);
+    if (defs.len == 0) return null;
+    return try read_defs.entries_of(arena, rel_path, defs, 0);
+}
+
+fn collect_context(
+    arena: Allocator,
+    lines: []const []const u8,
+    match_idx: usize,
+    radius: u32,
+    is_before: bool,
+) Allocator.Error![]const ContextLine {
+    if (is_before) {
+        const start = match_idx -| radius;
+        const count = match_idx - start;
+        if (count == 0) return &.{};
+        const out = try arena.alloc(ContextLine, count);
+        for (0..count) |i| {
+            const line_idx = start + i;
+            out[i] = .{ .line = @intCast(line_idx + 1), .text = lines[line_idx] };
+        }
+        return out;
+    }
+    const start = match_idx + 1;
+    const end = @min(lines.len, start + radius);
+    const count = end -| start;
+    if (count == 0) return &.{};
+    const out = try arena.alloc(ContextLine, count);
+    for (0..count) |i| {
+        const line_idx = start + i;
+        out[i] = .{ .line = @intCast(line_idx + 1), .text = lines[line_idx] };
+    }
+    return out;
+}
+
+fn clip_preview(text: []const u8) []const u8 {
+    if (text.len <= LINE_PREVIEW_BYTES_MAX) return text;
+    var cut = LINE_PREVIEW_BYTES_MAX;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    return text[0..cut];
+}
+
+fn format_files_text(
+    arena: Allocator,
+    rows: []const FileRow,
+    total: u32,
+    budget: usize,
+    truncated: *bool,
+) Allocator.Error![]const u8 {
+    if (rows.len == 0) return "No matching files.";
+    var out: std.ArrayList(u8) = .empty;
+    const footer_reserve: usize = 160;
+    const soft_cap = budget -| footer_reserve;
+    var shown: usize = 0;
+
+    for (rows) |row| {
+        const line = try std.fmt.allocPrint(arena, "{s} ({d} B)\n", .{ row.path, row.size });
+        if (shown > 0 and out.items.len + line.len > soft_cap) {
+            truncated.* = true;
+            break;
+        }
+        try out.appendSlice(arena, line);
+        shown += 1;
+    }
+
+    if (truncated.* or shown < total) {
+        truncated.* = true;
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated: showing {d} of {d} files]\n" ++
+                "Next step: narrow with path=, glob=, ext=, depth=, or raise max=.\n",
+            .{ shown, total },
+        );
+        try out.appendSlice(arena, note);
+    }
+    return out.items;
+}
+
+fn format_content_text(
+    arena: Allocator,
+    rows: []const ContentRow,
+    total: u32,
+    budget: usize,
+    truncated: *bool,
+) Allocator.Error![]const u8 {
+    if (rows.len == 0) return "No matches.";
+    var out: std.ArrayList(u8) = .empty;
+    const footer_reserve: usize = 160;
+    const soft_cap = budget -| footer_reserve;
+    var shown: usize = 0;
+
+    for (rows) |row| {
+        var block: std.ArrayList(u8) = .empty;
+        for (row.before) |ctx_line| {
+            const pre = try std.fmt.allocPrint(
+                arena,
+                "{s}-{d}-{s}\n",
+                .{ row.path, ctx_line.line, clip_preview(ctx_line.text) },
+            );
+            try block.appendSlice(arena, pre);
+        }
+        const preview = clip_preview(row.text);
+        const hit_line = if (row.symbol) |sym|
+            try std.fmt.allocPrint(
+                arena,
+                "{s}:{d}:{d} [{s}] {s}\n",
+                .{ row.path, row.line, row.col, sym, preview },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "{s}:{d}:{d}: {s}\n",
+                .{ row.path, row.line, row.col, preview },
+            );
+        try block.appendSlice(arena, hit_line);
+        for (row.after) |ctx_line| {
+            const post = try std.fmt.allocPrint(
+                arena,
+                "{s}-{d}-{s}\n",
+                .{ row.path, ctx_line.line, clip_preview(ctx_line.text) },
+            );
+            try block.appendSlice(arena, post);
+        }
+
+        if (shown > 0 and out.items.len + block.items.len > soft_cap) {
+            truncated.* = true;
+            break;
+        }
+        try out.appendSlice(arena, block.items);
+        shown += 1;
+    }
+
+    if (truncated.* or shown < total) {
+        truncated.* = true;
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated: showing {d} of {d} matches]\n" ++
+                "Next step: narrow with path=, glob=, ext=, or raise max=.\n",
+            .{ shown, total },
+        );
+        try out.appendSlice(arena, note);
+    }
+    return out.items;
+}
+
+fn format_count_text(
+    arena: Allocator,
+    rows: []const CountRow,
+    total_hits: u32,
+    total_files: usize,
+    budget: usize,
+    truncated: *bool,
+) Allocator.Error![]const u8 {
+    if (rows.len == 0) return "No matches.";
+    var out: std.ArrayList(u8) = .empty;
+    const footer_reserve: usize = 160;
+    const soft_cap = budget -| footer_reserve;
+    var shown: usize = 0;
+
+    for (rows) |row| {
+        const line = try std.fmt.allocPrint(arena, "{s}: {d}\n", .{ row.path, row.count });
+        if (shown > 0 and out.items.len + line.len > soft_cap) {
+            truncated.* = true;
+            break;
+        }
+        try out.appendSlice(arena, line);
+        shown += 1;
+    }
+
+    if (truncated.* or shown < total_files) {
+        truncated.* = true;
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated: showing {d} of {d} files ({d} total matches)]\n" ++
+                "Next step: narrow with path=, glob=, ext=, or raise max=.\n",
+            .{ shown, total_files, total_hits },
+        );
+        try out.appendSlice(arena, note);
+    }
+    return out.items;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const TestFixture = struct {
+    tmp: testing.TmpDir,
+    root_buf: [Io.Dir.max_path_bytes]u8 = undefined,
+    root_path: []const u8 = "",
+
+    fn init(fixture: *TestFixture) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        const len = try fixture.tmp.dir.realPath(testing.io, &fixture.root_buf);
+        fixture.root_path = fixture.root_buf[0..len];
+    }
+
+    fn deinit(fixture: *TestFixture) void {
+        fixture.tmp.cleanup();
+    }
+
+    fn write(fixture: *TestFixture, sub_path: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(sub_path)) |parent| {
+            try fixture.tmp.dir.createDirPath(testing.io, parent);
+        }
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = sub_path, .data = data });
+    }
+
+    fn ctx(fixture: *const TestFixture) GrepContext {
+        return .{ .io = testing.io, .root_path = fixture.root_path };
+    }
+};
+
+test "unified_grep: content search regex, literal, case modes, symbol enrichment, and context" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    try fx.write("src/alpha.zig",
+        \\const std = @import("std");
+        \\
+        \\pub fn send_packet(x: u32) u32 {
+        \\    const token = x + 1;
+        \\    return token;
+        \\}
+        \\
+    );
+    try fx.write("src/beta.zig",
+        \\pub fn SEND_PACKET() void {}
+        \\pub fn helper() void {
+        \\    const regex_meta = "a+b";
+        \\    _ = regex_meta;
+        \\}
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Smart case lowercase matches both lower and upper; encloses symbol/kind.
+    const res_smart = try execute(arena, &c, .{
+        .pattern = "send_packet",
+        .case = .smart,
+        .context = 1,
+    });
+    try testing.expectEqual(GrepMode.content, res_smart.mode);
+    try testing.expectEqual(@as(u32, 2), res_smart.total);
+    try testing.expectEqual(@as(usize, 2), res_smart.rows.content.len);
+    try testing.expectEqualStrings("src/alpha.zig", res_smart.rows.content[0].path);
+    try testing.expectEqual(@as(u32, 3), res_smart.rows.content[0].line);
+    try testing.expectEqual(@as(u32, 8), res_smart.rows.content[0].col);
+    try testing.expectEqualStrings("send_packet", res_smart.rows.content[0].symbol.?);
+    try testing.expectEqualStrings("function", res_smart.rows.content[0].kind.?);
+    try testing.expectEqual(@as(usize, 1), res_smart.rows.content[0].before.len);
+    try testing.expectEqual(@as(usize, 1), res_smart.rows.content[0].after.len);
+
+    // Case sensitive matches only exact casing.
+    const res_sens = try execute(arena, &c, .{
+        .pattern = "send_packet",
+        .case = .sensitive,
+    });
+    try testing.expectEqual(@as(u32, 1), res_sens.total);
+    try testing.expectEqualStrings("src/alpha.zig", res_sens.rows.content[0].path);
+
+    // Literal mode matches regex metacharacters verbatim.
+    const res_lit = try execute(arena, &c, .{
+        .pattern = "a+b",
+        .regex = false,
+    });
+    try testing.expectEqual(@as(u32, 1), res_lit.total);
+    try testing.expectEqualStrings("src/beta.zig", res_lit.rows.content[0].path);
+    try testing.expectEqualStrings("helper", res_lit.rows.content[0].symbol.?);
+}
+
+test "unified_grep: file-list mode absorbs find and ls with depth, glob, and ext" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    try fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    try fx.write("README.md", "# root\n");
+    try fx.write("src/a.zig", "pub fn a() void {}\n");
+    try fx.write("src/b.md", "notes\n");
+    try fx.write("src/deep/c.zig", "pub fn c() void {}\n");
+    try fx.write(".gitignore", "ignored.zig\n");
+    try fx.write("ignored.zig", "pub fn nope() void {}\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Omitted pattern -> .files mode; respects .gitignore.
+    const all_files = try execute(arena, &c, .{});
+    try testing.expectEqual(GrepMode.files, all_files.mode);
+    try testing.expectEqual(@as(u32, 4), all_files.total);
+    for (all_files.rows.files) |row| {
+        try testing.expect(std.mem.find(u8, row.path, "ignored.zig") == null);
+    }
+
+    // depth=1 under root behaves like ls{} (direct files only).
+    const top_only = try execute(arena, &c, .{ .depth = 1 });
+    try testing.expectEqual(@as(usize, 1), top_only.rows.files.len);
+    try testing.expectEqualStrings("README.md", top_only.rows.files[0].path);
+    try testing.expectEqualStrings("md", top_only.rows.files[0].ext);
+
+    // glob + ext combined filtering.
+    const filtered = try execute(arena, &c, .{
+        .glob = "src/**/*.zig",
+        .ext = ".zig",
+    });
+    try testing.expectEqual(@as(usize, 2), filtered.rows.files.len);
+    try testing.expectEqualStrings("src/a.zig", filtered.rows.files[0].path);
+    try testing.expectEqualStrings("src/deep/c.zig", filtered.rows.files[1].path);
+
+    // Comma-separated ext filtering.
+    const multi_ext = try execute(arena, &c, .{
+        .path = "src",
+        .ext = "zig, md",
+    });
+    try testing.expectEqual(@as(usize, 3), multi_ext.rows.files.len);
+}
+
+test "unified_grep: count mode and unique_paths dedup with VirtualHandleStore" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    try fx.write("a.zig", "hit one\nhit two\nhit three\n");
+    try fx.write("b.zig", "no match here\n");
+    try fx.write("c.zig", "hit four\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Content mode deduplicates multiple matches in a.zig into unique_paths.
+    const res_content = try execute(arena, &c, .{ .pattern = "hit" });
+    try testing.expectEqual(@as(u32, 4), res_content.total);
+    try testing.expectEqual(@as(usize, 2), res_content.unique_paths.len);
+    try testing.expectEqualStrings("a.zig", res_content.unique_paths[0]);
+    try testing.expectEqualStrings("c.zig", res_content.unique_paths[1]);
+
+    // Count mode reports per-file counts and total hits.
+    const res_count = try execute(arena, &c, .{ .pattern = "hit", .count = true });
+    try testing.expectEqual(GrepMode.count, res_count.mode);
+    try testing.expectEqual(@as(u32, 4), res_count.total);
+    try testing.expectEqual(@as(usize, 2), res_count.rows.count.len);
+    try testing.expectEqualStrings("a.zig", res_count.rows.count[0].path);
+    try testing.expectEqual(@as(u32, 3), res_count.rows.count[0].count);
+    try testing.expectEqualStrings("c.zig", res_count.rows.count[1].path);
+    try testing.expectEqual(@as(u32, 1), res_count.rows.count[1].count);
+
+    // Register unique_paths into VirtualHandleStore for qid composition.
+    var handles = query_session.VirtualHandleStore.init(testing.allocator);
+    defer handles.deinit();
+    const qid = try res_content.register_handle(&handles, "q1-ab", "{\"pattern\":\"hit\"}");
+    try testing.expectEqualStrings("q1-ab", qid);
+    const saved = handles.get("q1-ab").?;
+    try testing.expectEqual(@as(usize, 2), saved.paths.len);
+    try testing.expectEqualStrings("a.zig", saved.paths[0]);
+    try testing.expectEqualStrings("c.zig", saved.paths[1]);
+}
+
+test "unified_grep: truncation by max and byte budget appends Next step" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    try fx.write(
+        "big.txt",
+        "hit payload line number one with extra text\n" ++
+            "hit payload line number two with extra text\n" ++
+            "hit payload line number three with extra text\n" ++
+            "hit payload line number four with extra text\n" ++
+            "hit payload line number five with extra text\n",
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c = fx.ctx();
+
+    const capped = try execute(arena, &c, .{ .pattern = "hit", .max = 2 });
+    try testing.expect(capped.truncated);
+    try testing.expectEqual(@as(u32, 5), capped.total);
+    try testing.expectEqual(@as(usize, 2), capped.rows.content.len);
+    try testing.expect(std.mem.find(u8, capped.text, "Next step:") != null);
+
+    // Byte budget truncation also triggers Next step:.
+    c.max_output_bytes = 256;
+    const budget_hit = try execute(arena, &c, .{ .pattern = "hit" });
+    try testing.expect(budget_hit.truncated);
+    try testing.expect(std.mem.find(u8, budget_hit.text, "Next step:") != null);
+}
+
+test "unified_grep: confinement rejection, invalid enums, and invalid regex" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write("ok.txt", "hello\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Invalid closed enums rejected strictly.
+    try testing.expectError(error.InvalidEnum, CaseMode.parse("bogus"));
+    try testing.expectError(error.InvalidEnum, GrepMode.parse("bogus"));
+    try testing.expectError(
+        error.InvalidEnum,
+        parse_request_json(arena, "{\"pattern\":\"x\",\"case\":\"invalid\"}"),
+    );
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"unknown_key\":true}"),
+    );
+
+    // Confinement rejects traversal and absolute paths.
+    try testing.expectError(
+        error.ConfinedPath,
+        execute(arena, &c, .{ .path = "../outside" }),
+    );
+    try testing.expectError(
+        error.ConfinedPath,
+        execute(arena, &c, .{ .path = "/etc/passwd" }),
+    );
+
+    // Missing path returns error.MissingPath and actionable formatted error.
+    try testing.expectError(
+        error.MissingPath,
+        execute(arena, &c, .{ .path = "does_not_exist" }),
+    );
+    const err_text = try format_error(arena, error.MissingPath, "does_not_exist");
+    try testing.expect(std.mem.find(u8, err_text, "Next step:") != null);
+
+    // Invalid regex rejected cleanly.
+    try testing.expectError(
+        error.InvalidRegex,
+        execute(arena, &c, .{ .pattern = "[unclosed", .regex = true }),
+    );
+
+    // Single-file target works in both content and files modes.
+    const single_hit = try execute(arena, &c, .{ .path = "ok.txt", .pattern = "hello" });
+    try testing.expectEqual(@as(u32, 1), single_hit.total);
+    try testing.expectEqualStrings("ok.txt", single_hit.unique_paths[0]);
+
+    // ContextBudget scaling applies when active.
+    const guard = context_budget.WindowGuard.enter(64 * 1024);
+    defer guard.exit();
+    const compact_res = try execute(arena, &c, .{});
+    try testing.expectEqual(GrepMode.files, compact_res.mode);
+}

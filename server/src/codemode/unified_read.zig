@@ -1,0 +1,1688 @@
+//! Unified & batch native Zig `read{}` engine absorbing `read_all`, `read_lines`, `read_json`,
+//! `jsonl`, `outline`, `region`, `tail`, and batch `paths={...}` / `qid` reading in one call.
+//! Enforces strict path confinement via `search/confine.zig`, bounds output via `ContextBudget`,
+//! and emits actionable `Error:` / `Next step:` guidance without leaking absolute host roots.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const JsonValue = std.json.Value;
+const confine = @import("../search/confine.zig");
+const regex = @import("../regex/regex.zig");
+const Finder = @import("../scout/finder.zig");
+const line_finder = @import("../scout/line_finder.zig");
+const read_defs = @import("../harness/read_defs.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
+const context_budget = @import("context_budget.zig");
+const query_session = @import("../runner/query_session.zig");
+
+/// Default line limit for `.slice` reads when `limit` is omitted.
+pub const DEFAULT_SLICE_LINES: u32 = 200;
+/// Default line limit per file in `.batch` mode when `limit` is omitted.
+pub const DEFAULT_BATCH_LINES: u32 = 120;
+/// Default context radius around `region.line` when no enclosing definition is found.
+pub const DEFAULT_REGION_CONTEXT: u32 = 10;
+/// Maximum file size read into memory (8 MiB).
+pub const FILE_BYTES_MAX: usize = 8 << 20;
+/// Bytes probed at file start for binary NUL detection.
+pub const BINARY_PROBE_BYTES: usize = 8192;
+/// Maximum files processed in a single `.batch` call.
+pub const BATCH_FILES_MAX: usize = 64;
+/// Default total rendered output byte cap when no `ContextBudget` is active.
+pub const DEFAULT_OUTPUT_BYTES: usize = 24 * 1024;
+/// Maximum lines returned by a single `tail` call.
+pub const TAIL_LINES_MAX: u32 = 2000;
+
+/// Closed mode enum for unified `read{}`.
+pub const ReadMode = enum {
+    slice,
+    whole,
+    lines,
+    json,
+    jsonl,
+    outline,
+    symbol,
+    region,
+    tail,
+    batch,
+
+    /// Parses a closed `ReadMode` from text, rejecting unknown values.
+    pub fn parse(raw: []const u8) error{InvalidEnum}!ReadMode {
+        return std.meta.stringToEnum(ReadMode, raw) orelse error.InvalidEnum;
+    }
+};
+
+/// Line-targeted region request (`region={line, context?}`).
+pub const RegionSpec = struct {
+    line: u32,
+    context: u32 = 0,
+};
+
+/// Typed error set for unified `read{}`.
+pub const ReadError = Allocator.Error || error{
+    MissingTarget,
+    InvalidCombination,
+    InvalidEnum,
+    UnknownHandle,
+    ConfinedPath,
+    MissingFile,
+    BinaryFile,
+    FileTooLarge,
+    InvalidJson,
+    SymbolNotFound,
+    InvalidRegex,
+    IoError,
+};
+
+/// Typed request for unified & batch `read{}`.
+pub const ReadRequest = struct {
+    path: ?[]const u8 = null,
+    paths: []const []const u8 = &.{},
+    qid: ?[]const u8 = null,
+    offset: ?u32 = null,
+    limit: ?u32 = null,
+    whole: bool = false,
+    lines: bool = false,
+    json: bool = false,
+    jsonl: bool = false,
+    outline: bool = false,
+    symbol: ?[]const u8 = null,
+    symbols: []const []const u8 = &.{},
+    region: ?RegionSpec = null,
+    tail: ?u32 = null,
+    match: ?[]const u8 = null,
+    match_regex: bool = false,
+    max_bytes: ?usize = null,
+
+    /// Validates option combinations and resolves the closed `ReadMode`.
+    pub fn resolve_mode(self: ReadRequest) ReadError!ReadMode {
+        const has_path = if (self.path) |p| p.len > 0 else false;
+        const has_paths = self.paths.len > 0;
+        const has_qid = if (self.qid) |q| q.len > 0 else false;
+        const targets: u8 =
+            @as(u8, @intFromBool(has_path)) +
+            @as(u8, @intFromBool(has_paths)) +
+            @as(u8, @intFromBool(has_qid));
+        if (targets == 0) return error.MissingTarget;
+        if (targets > 1) return error.InvalidCombination;
+
+        if (self.offset) |off| if (off == 0) return error.InvalidCombination;
+        if (self.limit) |lim| if (lim == 0) return error.InvalidCombination;
+        if (self.tail) |n| if (n == 0 or n > TAIL_LINES_MAX) return error.InvalidCombination;
+        if (self.region) |reg| if (reg.line == 0) return error.InvalidCombination;
+        if (self.match != null and self.tail == null) return error.InvalidCombination;
+        if (self.match_regex and self.match == null) return error.InvalidCombination;
+
+        const has_symbol = (self.symbol != null and self.symbol.?.len > 0) or
+            self.symbols.len > 0;
+        const mode_flags: u8 =
+            @as(u8, @intFromBool(self.whole)) +
+            @as(u8, @intFromBool(self.lines)) +
+            @as(u8, @intFromBool(self.json)) +
+            @as(u8, @intFromBool(self.jsonl)) +
+            @as(u8, @intFromBool(self.outline)) +
+            @as(u8, @intFromBool(has_symbol)) +
+            @as(u8, @intFromBool(self.region != null)) +
+            @as(u8, @intFromBool(self.tail != null));
+        if (mode_flags > 1) return error.InvalidCombination;
+
+        const has_window = self.offset != null or self.limit != null;
+
+        if (has_paths or has_qid) {
+            if (self.whole or self.lines or self.json or self.jsonl or has_symbol or
+                self.region != null or self.tail != null)
+            {
+                return error.InvalidCombination;
+            }
+            if (self.outline and has_window) return error.InvalidCombination;
+            return .batch;
+        }
+
+        if (self.whole) {
+            if (has_window) return error.InvalidCombination;
+            return .whole;
+        }
+        if (self.lines) return .lines;
+        if (self.json) {
+            if (has_window) return error.InvalidCombination;
+            return .json;
+        }
+        if (self.jsonl) return .jsonl;
+        if (self.outline) {
+            if (has_window) return error.InvalidCombination;
+            return .outline;
+        }
+        if (has_symbol) {
+            if (has_window) return error.InvalidCombination;
+            return .symbol;
+        }
+        if (self.region != null) {
+            if (has_window) return error.InvalidCombination;
+            return .region;
+        }
+        if (self.tail != null) {
+            if (has_window) return error.InvalidCombination;
+            return .tail;
+        }
+        return .slice;
+    }
+};
+
+/// Runtime context for executing a unified `read{}` call.
+pub const ReadContext = struct {
+    io: Io,
+    root_path: []const u8,
+    allowed_roots: []const []const u8 = &.{},
+    handles: ?*const query_session.VirtualHandleStore = null,
+    finder: ?Finder = null,
+    max_output_bytes: ?usize = null,
+};
+
+/// One structural definition entry returned in `.outline` mode.
+pub const OutlineItem = struct {
+    name: []const u8,
+    kind: []const u8,
+    first: u32,
+    last: u32,
+    depth: u32,
+    parent: ?[]const u8 = null,
+    signature: []const u8 = "",
+};
+
+/// Per-entry payload variant matching the resolved `ReadMode`.
+pub const Payload = union(enum) {
+    text: []const u8,
+    lines: []const []const u8,
+    json_value: JsonValue,
+    jsonl_values: []const JsonValue,
+    outline: []const OutlineItem,
+};
+
+/// One file entry in a `ReadResult`.
+pub const ReadEntry = struct {
+    path: []const u8,
+    first: u32,
+    last: u32,
+    total: u32,
+    truncated: bool = false,
+    payload: Payload,
+};
+
+/// Structured result returned by unified `read{}`.
+pub const ReadResult = struct {
+    mode: ReadMode,
+    entries: []const ReadEntry,
+    truncated: bool,
+    text: []const u8,
+};
+
+/// Formats an actionable `Error:` / `Next step:` message without leaking absolute root paths.
+pub fn format_error(
+    arena: Allocator,
+    err: ReadError,
+    target: []const u8,
+) Allocator.Error![]const u8 {
+    return switch (err) {
+        error.MissingTarget => std.fmt.allocPrint(
+            arena,
+            "Error: read requires path=, paths=, or qid=.\n" ++
+                "Next step: pass read{{path=\"...\"}} or read{{paths={{...}}}}.",
+            .{},
+        ),
+        error.InvalidCombination => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options combined.\n" ++
+                "Next step: choose one mode (offset/limit, whole, lines, json, jsonl, " ++
+                "outline, symbol, region, or tail).",
+            .{},
+        ),
+        error.InvalidEnum => std.fmt.allocPrint(
+            arena,
+            "Error: unknown read mode.\n" ++
+                "Next step: use a valid mode option.",
+            .{},
+        ),
+        error.UnknownHandle => std.fmt.allocPrint(
+            arena,
+            "Error: unknown or expired handle: {s}\n" ++
+                "Next step: re-run grep{{}} or query{{}} to obtain a fresh qid.",
+            .{target},
+        ),
+        error.ConfinedPath => std.fmt.allocPrint(
+            arena,
+            "Error: path escapes workspace confinement: {s}\n" ++
+                "Next step: pass a relative path inside the workspace root.",
+            .{target},
+        ),
+        error.MissingFile => blk: {
+            const parent = std.fs.path.dirname(target) orelse "";
+            if (parent.len > 0) {
+                break :blk std.fmt.allocPrint(
+                    arena,
+                    "Error: file not found: {s}\n" ++
+                        "Next step: run grep{{path=\"{s}\"}} to list matching files.",
+                    .{ target, parent },
+                );
+            }
+            break :blk std.fmt.allocPrint(
+                arena,
+                "Error: file not found: {s}\n" ++
+                    "Next step: run grep{{}} to list files in the workspace.",
+                .{target},
+            );
+        },
+        error.BinaryFile => std.fmt.allocPrint(
+            arena,
+            "Error: binary file cannot be read as text: {s}\n" ++
+                "Next step: inspect metadata or target a text file instead.",
+            .{target},
+        ),
+        error.FileTooLarge => std.fmt.allocPrint(
+            arena,
+            "Error: file exceeds read byte cap: {s}\n" ++
+                "Next step: use grep{{path=\"{s}\", pattern=\"...\"}} to locate lines first.",
+            .{ target, target },
+        ),
+        error.InvalidJson => std.fmt.allocPrint(
+            arena,
+            "Error: invalid JSON in {s}\n" ++
+                "Next step: read{{path=\"{s}\", offset=1, limit=50}} to inspect raw lines.",
+            .{ target, target },
+        ),
+        error.SymbolNotFound => std.fmt.allocPrint(
+            arena,
+            "Error: symbol not found in {s}\n" ++
+                "Next step: run read{{path=\"{s}\", outline=true}} to list defined symbols.",
+            .{ target, target },
+        ),
+        error.InvalidRegex => std.fmt.allocPrint(
+            arena,
+            "Error: invalid regex pattern for tail match.\n" ++
+                "Next step: fix the pattern or set match_regex=false for literal matching.",
+            .{},
+        ),
+        error.IoError => std.fmt.allocPrint(
+            arena,
+            "Error: I/O error reading {s}\n" ++
+                "Next step: verify the path is a readable regular file.",
+            .{target},
+        ),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// Executes a unified or batch `read{}` request under strict workspace confinement.
+pub fn execute(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    req: ReadRequest,
+) ReadError!ReadResult {
+    assert(ctx.root_path.len > 0);
+    const mode = try req.resolve_mode();
+    const budget = resolve_output_budget(ctx, req.max_bytes);
+
+    var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch {
+        return error.IoError;
+    };
+    defer root_dir.close(ctx.io);
+
+    if (mode == .batch) {
+        return run_batch(arena, ctx, root_dir, req, budget);
+    }
+
+    const raw_path = req.path.?;
+    const loaded = try load_confined_file(arena, ctx, root_dir, raw_path);
+    return switch (mode) {
+        .slice => run_slice(arena, loaded, req, budget),
+        .whole => run_whole(arena, loaded, budget),
+        .lines => run_lines(arena, loaded, req, budget),
+        .json => run_json(arena, loaded, budget),
+        .jsonl => run_jsonl(arena, loaded, req, budget),
+        .outline => run_outline(arena, ctx, loaded, budget),
+        .symbol => run_symbol(arena, ctx, loaded, req, budget),
+        .region => run_region(arena, ctx, loaded, req.region.?, budget),
+        .tail => run_tail(arena, loaded, req, budget),
+        .batch => unreachable,
+    };
+}
+
+const LoadedFile = struct {
+    display_path: []const u8,
+    bytes: []const u8,
+    lines: []const []const u8,
+};
+
+fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
+    const base = if (ctx.max_output_bytes) |b|
+        b
+    else if (context_budget.active()) |cb|
+        cb.inline_code_bytes
+    else
+        DEFAULT_OUTPUT_BYTES;
+    const chosen = if (req_cap) |r| @min(base, r) else base;
+    return @max(chosen, 128);
+}
+
+fn load_confined_file(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    root_dir: Io.Dir,
+    raw_path: []const u8,
+) ReadError!LoadedFile {
+    if (raw_path.len == 0) return error.ConfinedPath;
+
+    // Fast path: relative path confined to workspace root.
+    if (!std.fs.path.isAbsolute(raw_path)) {
+        var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
+        const parts = confine.parts_of(raw_path, confine.NATIVE, &parts_buf) catch {
+            return error.ConfinedPath;
+        };
+        if (parts.len == 0) return error.ConfinedPath;
+        const norm = try join_parts(arena, parts);
+        const bytes = try read_file_under_dir(arena, ctx.io, root_dir, norm);
+        const lines = try line_finder.split_lines(arena, bytes);
+        return .{ .display_path = norm, .bytes = bytes, .lines = lines };
+    }
+
+    // Absolute path: allowed ONLY when strictly inside one of `ctx.allowed_roots`.
+    for (ctx.allowed_roots) |allowed_root| {
+        if (relative_under_allowed(allowed_root, raw_path)) |rel| {
+            var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
+            const parts = confine.parts_of(rel, confine.NATIVE, &parts_buf) catch {
+                return error.ConfinedPath;
+            };
+            if (parts.len == 0) return error.ConfinedPath;
+            const norm = try join_parts(arena, parts);
+            var allowed_dir = Io.Dir.openDirAbsolute(ctx.io, allowed_root, .{}) catch {
+                return error.IoError;
+            };
+            defer allowed_dir.close(ctx.io);
+            const bytes = try read_file_under_dir(arena, ctx.io, allowed_dir, norm);
+            const lines = try line_finder.split_lines(arena, bytes);
+            return .{ .display_path = norm, .bytes = bytes, .lines = lines };
+        }
+    }
+    return error.ConfinedPath;
+}
+
+fn relative_under_allowed(allowed_root: []const u8, abs_path: []const u8) ?[]const u8 {
+    if (allowed_root.len == 0) return null;
+    const trimmed_root = std.mem.trimEnd(u8, allowed_root, "/\\");
+    if (trimmed_root.len == 0) return null;
+    if (!std.mem.startsWith(u8, abs_path, trimmed_root)) return null;
+    if (abs_path.len <= trimmed_root.len) return null;
+    const sep = abs_path[trimmed_root.len];
+    if (sep != '/' and sep != '\\') return null;
+    return abs_path[trimmed_root.len + 1 ..];
+}
+
+fn read_file_under_dir(
+    arena: Allocator,
+    io: Io,
+    base_dir: Io.Dir,
+    rel_path: []const u8,
+) ReadError![]const u8 {
+    var file = confine.open_file(io, base_dir, rel_path) catch |err| switch (err) {
+        error.Missing => return error.MissingFile,
+        error.Absolute,
+        error.Drive,
+        error.Parent,
+        error.NulByte,
+        error.TooLong,
+        error.TooDeep,
+        error.Skipped,
+        => return error.ConfinedPath,
+        error.Refused, error.Canceled => return error.IoError,
+    };
+    defer file.close(io);
+
+    const st = file.stat(io) catch return error.IoError;
+    if (st.size > FILE_BYTES_MAX) return error.FileTooLarge;
+
+    var reader_buf: [8192]u8 = undefined;
+    var reader = file.reader(io, &reader_buf);
+    const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return error.FileTooLarge,
+            else => return error.IoError,
+        };
+
+    const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return error.BinaryFile;
+    return bytes;
+}
+
+fn join_parts(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
+    var total_len: usize = parts.len - 1;
+    for (parts) |p| total_len += p.len;
+    const buf = try arena.alloc(u8, total_len);
+    var pos: usize = 0;
+    for (parts, 0..) |p, idx| {
+        if (idx > 0) {
+            buf[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(buf[pos .. pos + p.len], p);
+        pos += p.len;
+    }
+    return buf;
+}
+
+fn format_numbered_range(
+    arena: Allocator,
+    lines: []const []const u8,
+    first_1: u32,
+    last_1: u32,
+    budget: usize,
+    actual_last: *u32,
+    truncated: *bool,
+) Allocator.Error![]const u8 {
+    if (lines.len == 0 or first_1 == 0 or first_1 > last_1) {
+        actual_last.* = 0;
+        return "";
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var line_num = first_1;
+    var shown: u32 = 0;
+    while (line_num <= last_1 and line_num <= lines.len) : (line_num += 1) {
+        const formatted = try std.fmt.allocPrint(
+            arena,
+            "{d}\t{s}\n",
+            .{ line_num, lines[line_num - 1] },
+        );
+        if (shown > 0 and out.items.len + formatted.len > budget) {
+            truncated.* = true;
+            break;
+        }
+        try out.appendSlice(arena, formatted);
+        actual_last.* = line_num;
+        shown += 1;
+    }
+    return out.items;
+}
+
+fn run_slice(
+    arena: Allocator,
+    loaded: LoadedFile,
+    req: ReadRequest,
+    budget: usize,
+) Allocator.Error!ReadResult {
+    const total: u32 = @intCast(loaded.lines.len);
+    const offset = req.offset orelse 1;
+    const limit = req.limit orelse DEFAULT_SLICE_LINES;
+    const first: u32 = if (total == 0 or offset > total) 0 else offset;
+    const target_last: u32 = if (first == 0)
+        0
+    else
+        @min(total, first +| limit -| 1);
+
+    var actual_last: u32 = 0;
+    var truncated = target_last < total and first > 0;
+    const reserve: usize = 160;
+    const body = try format_numbered_range(
+        arena,
+        loaded.lines,
+        first,
+        target_last,
+        budget -| reserve,
+        &actual_last,
+        &truncated,
+    );
+
+    const text = try render_single_header(
+        arena,
+        loaded.display_path,
+        first,
+        actual_last,
+        total,
+        body,
+        truncated,
+    );
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = actual_last,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .text = body },
+    };
+    return .{ .mode = .slice, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn run_whole(
+    arena: Allocator,
+    loaded: LoadedFile,
+    budget: usize,
+) Allocator.Error!ReadResult {
+    const total: u32 = @intCast(loaded.lines.len);
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var truncated = false;
+    const content = if (loaded.bytes.len > cap) blk: {
+        truncated = true;
+        break :blk utf8_prefix(loaded.bytes, cap);
+    } else loaded.bytes;
+
+    const first: u32 = if (total > 0) 1 else 0;
+    const last: u32 = if (truncated) count_lines_in(content) else total;
+    const text = if (truncated)
+        try std.fmt.allocPrint(
+            arena,
+            "{s}\n[truncated whole read at {d} of {d} bytes]\n" ++
+                "Next step: use read{{path=\"{s}\", offset={d}, limit=200}} to continue.\n",
+            .{ content, content.len, loaded.bytes.len, loaded.display_path, last + 1 },
+        )
+    else
+        content;
+
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = last,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .text = content },
+    };
+    return .{ .mode = .whole, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn run_lines(
+    arena: Allocator,
+    loaded: LoadedFile,
+    req: ReadRequest,
+    budget: usize,
+) Allocator.Error!ReadResult {
+    const total: u32 = @intCast(loaded.lines.len);
+    const offset = req.offset orelse 1;
+    const first: u32 = if (total == 0 or offset > total) 0 else offset;
+    const target_last: u32 = if (first == 0)
+        0
+    else if (req.limit) |lim|
+        @min(total, first +| lim -| 1)
+    else
+        total;
+
+    const slice = if (first == 0)
+        &[_][]const u8{}
+    else
+        loaded.lines[first - 1 .. target_last];
+
+    var actual_last: u32 = target_last;
+    var truncated = target_last < total and first > 0;
+    const reserve: usize = 160;
+    const body = try format_numbered_range(
+        arena,
+        loaded.lines,
+        first,
+        target_last,
+        budget -| reserve,
+        &actual_last,
+        &truncated,
+    );
+    const text = try render_single_header(
+        arena,
+        loaded.display_path,
+        first,
+        actual_last,
+        total,
+        body,
+        truncated,
+    );
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = target_last,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .lines = slice },
+    };
+    return .{ .mode = .lines, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn run_json(
+    arena: Allocator,
+    loaded: LoadedFile,
+    budget: usize,
+) ReadError!ReadResult {
+    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, loaded.bytes, .{
+        .allocate = .alloc_if_needed,
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+
+    const compact = std.json.Stringify.valueAlloc(arena, parsed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const reserve: usize = 128;
+    const cap = budget -| reserve;
+    var truncated = false;
+    const text = if (compact.len > cap) blk: {
+        truncated = true;
+        const prefix = utf8_prefix(compact, cap);
+        break :blk try std.fmt.allocPrint(
+            arena,
+            "{s}\n[truncated JSON at {d} of {d} bytes]\n" ++
+                "Next step: query{{from=\"json\", path=\"{s}\"}} to filter keys.\n",
+            .{ prefix, prefix.len, compact.len, loaded.display_path },
+        );
+    } else compact;
+
+    const total: u32 = @intCast(loaded.lines.len);
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = if (total > 0) 1 else 0,
+        .last = total,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .json_value = parsed },
+    };
+    return .{ .mode = .json, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn run_jsonl(
+    arena: Allocator,
+    loaded: LoadedFile,
+    req: ReadRequest,
+    budget: usize,
+) ReadError!ReadResult {
+    var records: std.ArrayList(JsonValue) = .empty;
+    var record_lines: std.ArrayList(u32) = .empty;
+
+    for (loaded.lines, 0..) |raw_line, idx| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0) continue;
+        const val = std.json.parseFromSliceLeaky(JsonValue, arena, trimmed, .{
+            .allocate = .alloc_if_needed,
+            .duplicate_field_behavior = .use_last,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidJson,
+        };
+        try records.append(arena, val);
+        try record_lines.append(arena, @intCast(idx + 1));
+    }
+
+    const total_records = records.items.len;
+    const start_idx: usize = if (req.offset) |off| @min(off - 1, total_records) else 0;
+    const end_idx: usize = if (req.limit) |lim|
+        @min(start_idx +| lim, total_records)
+    else
+        total_records;
+    const selected = records.items[start_idx..end_idx];
+
+    var truncated = end_idx < total_records;
+    var out: std.ArrayList(u8) = .empty;
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var shown: usize = 0;
+
+    for (selected, 0..) |rec, idx| {
+        const encoded = std.json.Stringify.valueAlloc(arena, rec, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const row = try std.fmt.allocPrint(
+            arena,
+            "{d}\t{s}\n",
+            .{ record_lines.items[start_idx + idx], encoded },
+        );
+        if (shown > 0 and out.items.len + row.len > cap) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(arena, row);
+        shown += 1;
+    }
+
+    if (truncated) {
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated JSONL: showing {d} of {d} records]\n" ++
+                "Next step: use read{{path=\"{s}\", jsonl=true, offset={d}, limit=50}}.\n",
+            .{ shown, total_records, loaded.display_path, start_idx + shown + 1 },
+        );
+        try out.appendSlice(arena, note);
+    }
+
+    const first: u32 = if (selected.len > 0) record_lines.items[start_idx] else 0;
+    const last: u32 = if (selected.len > 0) record_lines.items[end_idx - 1] else 0;
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = last,
+        .total = @intCast(loaded.lines.len),
+        .truncated = truncated,
+        .payload = .{ .jsonl_values = selected },
+    };
+    return .{ .mode = .jsonl, .entries = entries, .truncated = truncated, .text = out.items };
+}
+
+fn extract_defs(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    loaded: LoadedFile,
+) Allocator.Error![]const read_defs.Entry {
+    if (ctx.finder) |finder| {
+        if (try TreeFinder.cached_defs(
+            finder,
+            arena,
+            loaded.display_path,
+            loaded.bytes,
+            null,
+        )) |defs| {
+            return read_defs.entries_of(arena, loaded.display_path, defs, 0);
+        }
+    }
+    const syntax = line_finder.syntax_of(loaded.display_path) orelse return &.{};
+    const defs = try line_finder.defs(arena, syntax, loaded.bytes);
+    if (defs.len == 0) return &.{};
+    return read_defs.entries_of(arena, loaded.display_path, defs, 0);
+}
+
+fn run_outline(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    loaded: LoadedFile,
+    budget: usize,
+) Allocator.Error!ReadResult {
+    const def_entries = try extract_defs(arena, ctx, loaded);
+    const items = try arena.alloc(OutlineItem, def_entries.len);
+    for (def_entries, items) |entry, *dst| {
+        const sig = if (entry.signature.len > 0)
+            entry.signature
+        else
+            read_defs.signature(loaded.lines, entry.first);
+        dst.* = .{
+            .name = entry.name,
+            .kind = @tagName(entry.kind),
+            .first = entry.first,
+            .last = entry.last,
+            .depth = entry.depth,
+            .parent = if (entry.parent.len > 0) entry.parent else null,
+            .signature = sig,
+        };
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    const header = try std.fmt.allocPrint(
+        arena,
+        "outline: {s} ({d} symbols, {d} lines)\n",
+        .{ loaded.display_path, items.len, loaded.lines.len },
+    );
+    try out.appendSlice(arena, header);
+
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var truncated = false;
+    var shown: usize = 0;
+
+    for (items) |item| {
+        const row = try std.fmt.allocPrint(
+            arena,
+            "  {d}-{d}\t{s}\t{s}\n",
+            .{ item.first, item.last, item.kind, item.name },
+        );
+        if (shown > 0 and out.items.len + row.len > cap) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(arena, row);
+        shown += 1;
+    }
+
+    if (truncated) {
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated outline: showing {d} of {d} symbols]\n" ++
+                "Next step: read{{path=\"{s}\", symbol=\"<name>\"}} for a specific definition.\n",
+            .{ shown, items.len, loaded.display_path },
+        );
+        try out.appendSlice(arena, note);
+    }
+
+    const total: u32 = @intCast(loaded.lines.len);
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = if (total > 0) 1 else 0,
+        .last = total,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .outline = items },
+    };
+    return .{ .mode = .outline, .entries = entries, .truncated = truncated, .text = out.items };
+}
+
+fn run_symbol(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    loaded: LoadedFile,
+    req: ReadRequest,
+    budget: usize,
+) ReadError!ReadResult {
+    const def_entries = try extract_defs(arena, ctx, loaded);
+    var wanted: std.ArrayList([]const u8) = .empty;
+    if (req.symbol) |sym| {
+        if (sym.len > 0) try wanted.append(arena, sym);
+    }
+    for (req.symbols) |sym| {
+        if (sym.len > 0) try wanted.append(arena, sym);
+    }
+
+    var matched: std.ArrayList(read_defs.Entry) = .empty;
+    for (def_entries) |entry| {
+        for (wanted.items) |name| {
+            if (std.mem.eql(u8, entry.name, name)) {
+                try matched.append(arena, entry);
+                break;
+            }
+        }
+    }
+    if (matched.items.len == 0) return error.SymbolNotFound;
+
+    var out: std.ArrayList(u8) = .empty;
+    var truncated = false;
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var first_line: u32 = std.math.maxInt(u32);
+    var last_line: u32 = 0;
+
+    for (matched.items, 0..) |entry, idx| {
+        const start = doc_start_line(loaded.lines, entry);
+        const end = @min(entry.last, @as(u32, @intCast(loaded.lines.len)));
+        if (start < first_line) first_line = start;
+        if (end > last_line) last_line = end;
+
+        const heading = try std.fmt.allocPrint(
+            arena,
+            "# {s}:{d}-{d} ({s} {s})\n",
+            .{ loaded.display_path, start, end, @tagName(entry.kind), entry.name },
+        );
+        var actual_end: u32 = 0;
+        const remaining = cap -| (out.items.len + heading.len);
+        if (idx > 0 and remaining < 32) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(arena, heading);
+        const snippet = try format_numbered_range(
+            arena,
+            loaded.lines,
+            start,
+            end,
+            remaining,
+            &actual_end,
+            &truncated,
+        );
+        try out.appendSlice(arena, snippet);
+        if (truncated) break;
+    }
+
+    if (truncated) {
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated symbol output]\n" ++
+                "Next step: read{{path=\"{s}\", offset={d}, limit=200}} for full lines.\n",
+            .{ loaded.display_path, first_line },
+        );
+        try out.appendSlice(arena, note);
+    }
+
+    const total: u32 = @intCast(loaded.lines.len);
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first_line,
+        .last = last_line,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .text = out.items },
+    };
+    return .{ .mode = .symbol, .entries = entries, .truncated = truncated, .text = out.items };
+}
+
+fn run_region(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    loaded: LoadedFile,
+    spec: RegionSpec,
+    budget: usize,
+) Allocator.Error!ReadResult {
+    const total: u32 = @intCast(loaded.lines.len);
+    const def_entries = try extract_defs(arena, ctx, loaded);
+
+    var first: u32 = 0;
+    var target_last: u32 = 0;
+    if (total > 0) {
+        const clamped_line = @min(spec.line, total);
+        if (read_defs.innermost(def_entries, clamped_line, true)) |enc| {
+            const doc_start = doc_start_line(loaded.lines, enc);
+            first = @max(@as(u32, 1), doc_start -| spec.context);
+            target_last = @min(total, enc.last +| spec.context);
+        } else {
+            const radius = if (spec.context > 0) spec.context else DEFAULT_REGION_CONTEXT;
+            first = @max(@as(u32, 1), clamped_line -| radius);
+            target_last = @min(total, clamped_line +| radius);
+        }
+    }
+
+    var actual_last: u32 = 0;
+    var truncated = false;
+    const reserve: usize = 160;
+    const body = try format_numbered_range(
+        arena,
+        loaded.lines,
+        first,
+        target_last,
+        budget -| reserve,
+        &actual_last,
+        &truncated,
+    );
+    const text = try render_single_header(
+        arena,
+        loaded.display_path,
+        first,
+        actual_last,
+        total,
+        body,
+        truncated,
+    );
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = actual_last,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .text = body },
+    };
+    return .{ .mode = .region, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn run_tail(
+    arena: Allocator,
+    loaded: LoadedFile,
+    req: ReadRequest,
+    budget: usize,
+) ReadError!ReadResult {
+    const count = req.tail.?;
+    const total: u32 = @intCast(loaded.lines.len);
+
+    var regex_cache: regex.Cache = .empty;
+    defer regex_cache.deinit(arena);
+    if (req.match) |pat| {
+        if (req.match_regex) {
+            var offsets: std.ArrayList(i64) = .empty;
+            defer offsets.deinit(arena);
+            _ = regex.exec_cached(
+                arena,
+                "",
+                pat,
+                "",
+                0,
+                1,
+                &offsets,
+                false,
+                regex.INTS_MAX,
+                -1,
+                &regex_cache,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidRegex,
+            };
+        }
+    }
+
+    var matched_indices: std.ArrayList(u32) = .empty;
+    for (loaded.lines, 0..) |line_text, idx| {
+        if (req.match) |pat| {
+            const ok = try tail_line_matches(arena, line_text, pat, req.match_regex, &regex_cache);
+            if (!ok) continue;
+        }
+        try matched_indices.append(arena, @intCast(idx + 1));
+    }
+
+    const keep_start = matched_indices.items.len -| count;
+    const kept = matched_indices.items[keep_start..];
+    var truncated = false;
+    var out: std.ArrayList(u8) = .empty;
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var shown: usize = 0;
+
+    for (kept) |line_num| {
+        const formatted = try std.fmt.allocPrint(
+            arena,
+            "{d}\t{s}\n",
+            .{ line_num, loaded.lines[line_num - 1] },
+        );
+        if (shown > 0 and out.items.len + formatted.len > cap) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(arena, formatted);
+        shown += 1;
+    }
+
+    const first: u32 = if (kept.len > 0) kept[0] else 0;
+    const last: u32 = if (shown > 0) kept[shown - 1] else 0;
+    const text = try render_single_header(
+        arena,
+        loaded.display_path,
+        first,
+        last,
+        total,
+        out.items,
+        truncated,
+    );
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = last,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .text = out.items },
+    };
+    return .{ .mode = .tail, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn tail_line_matches(
+    arena: Allocator,
+    line_text: []const u8,
+    pattern: []const u8,
+    use_regex: bool,
+    cache: *regex.Cache,
+) ReadError!bool {
+    if (!use_regex) return std.mem.find(u8, line_text, pattern) != null;
+    var offsets: std.ArrayList(i64) = .empty;
+    defer offsets.deinit(arena);
+    _ = regex.exec_cached(
+        arena,
+        line_text,
+        pattern,
+        "",
+        0,
+        1,
+        &offsets,
+        false,
+        regex.INTS_MAX,
+        -1,
+        cache,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooLong,
+        error.UnknownFlag,
+        error.PosixClass,
+        error.NestTooDeep,
+        error.ProgramTooBig,
+        error.BadRegex,
+        error.Lookaround,
+        => return error.InvalidRegex,
+        else => return false,
+    };
+    return offsets.items.len > 0 and offsets.items[0] >= 0;
+}
+
+fn run_batch(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    root_dir: Io.Dir,
+    req: ReadRequest,
+    budget: usize,
+) ReadError!ReadResult {
+    const raw_paths: []const []const u8 = if (req.qid) |qid| blk: {
+        const store = ctx.handles orelse return error.UnknownHandle;
+        const handle = store.get(qid) orelse return error.UnknownHandle;
+        const copies = try arena.alloc([]const u8, handle.paths.len);
+        for (handle.paths, copies) |p, *dst| dst.* = p;
+        break :blk copies;
+    } else req.paths;
+
+    if (raw_paths.len == 0) return error.MissingTarget;
+
+    var entries: std.ArrayList(ReadEntry) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    const reserve: usize = 192;
+    const soft_cap = budget -| reserve;
+    var truncated = raw_paths.len > BATCH_FILES_MAX;
+    const files_limit = @min(raw_paths.len, BATCH_FILES_MAX);
+    const per_file_limit = req.limit orelse DEFAULT_BATCH_LINES;
+    const per_file_offset = req.offset orelse 1;
+
+    for (raw_paths[0..files_limit], 0..) |raw_path, idx| {
+        if (idx > 0 and out.items.len >= soft_cap) {
+            truncated = true;
+            break;
+        }
+        const loaded = try load_confined_file(arena, ctx, root_dir, raw_path);
+        const remaining = soft_cap -| out.items.len;
+
+        if (req.outline) {
+            const sub = try run_outline(arena, ctx, loaded, @max(remaining, 128));
+            if (idx > 0 and out.items.len + sub.text.len > soft_cap) {
+                truncated = true;
+                break;
+            }
+            try out.appendSlice(arena, sub.text);
+            try entries.append(arena, sub.entries[0]);
+            if (sub.truncated) truncated = true;
+            continue;
+        }
+
+        const total: u32 = @intCast(loaded.lines.len);
+        const first: u32 = if (total == 0 or per_file_offset > total) 0 else per_file_offset;
+        const target_last: u32 = if (first == 0)
+            0
+        else
+            @min(total, first +| per_file_limit -| 1);
+
+        const header = try std.fmt.allocPrint(
+            arena,
+            "=== {s} ({d} lines) ===\n",
+            .{ loaded.display_path, total },
+        );
+        if (idx > 0 and out.items.len + header.len + 24 > soft_cap) {
+            truncated = true;
+            break;
+        }
+
+        var actual_last: u32 = 0;
+        var file_trunc = target_last < total and first > 0;
+        const body_cap = soft_cap -| (out.items.len + header.len);
+        const body = try format_numbered_range(
+            arena,
+            loaded.lines,
+            first,
+            target_last,
+            @max(body_cap, 64),
+            &actual_last,
+            &file_trunc,
+        );
+        if (file_trunc) truncated = true;
+
+        try out.appendSlice(arena, header);
+        try out.appendSlice(arena, body);
+        try entries.append(arena, .{
+            .path = loaded.display_path,
+            .first = first,
+            .last = actual_last,
+            .total = total,
+            .truncated = file_trunc,
+            .payload = .{ .text = body },
+        });
+    }
+
+    if (truncated) {
+        const note = try std.fmt.allocPrint(
+            arena,
+            "[truncated batch read: showing {d} of {d} files within budget]\n" ++
+                "Next step: read remaining paths individually or pass outline=true.\n",
+            .{ entries.items.len, raw_paths.len },
+        );
+        try out.appendSlice(arena, note);
+    }
+
+    return .{
+        .mode = .batch,
+        .entries = entries.items,
+        .truncated = truncated,
+        .text = out.items,
+    };
+}
+
+fn render_single_header(
+    arena: Allocator,
+    display_path: []const u8,
+    first: u32,
+    last: u32,
+    total: u32,
+    body: []const u8,
+    truncated: bool,
+) Allocator.Error![]const u8 {
+    if (!truncated) {
+        return std.fmt.allocPrint(
+            arena,
+            "{s}:{d}-{d} of {d}\n{s}",
+            .{ display_path, first, last, total, body },
+        );
+    }
+    return std.fmt.allocPrint(
+        arena,
+        "{s}:{d}-{d} of {d}\n{s}[truncated]\n" ++
+            "Next step: read{{path=\"{s}\", offset={d}, limit=200}} to continue.\n",
+        .{ display_path, first, last, total, body, display_path, last + 1 },
+    );
+}
+
+fn utf8_prefix(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var cut = max;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    return text[0..cut];
+}
+
+fn doc_start_line(lines: []const []const u8, entry: read_defs.Entry) u32 {
+    if (entry.doc > 0) return entry.first - @min(entry.doc, entry.first -| 1);
+    var start = entry.first;
+    while (start > 1) {
+        const prev = std.mem.trimStart(u8, lines[start - 2], " \t");
+        if (!is_doc_comment_line(prev)) break;
+        start -= 1;
+    }
+    return start;
+}
+
+fn is_doc_comment_line(trimmed: []const u8) bool {
+    return std.mem.startsWith(u8, trimmed, "///") or
+        std.mem.startsWith(u8, trimmed, "//") or
+        std.mem.startsWith(u8, trimmed, "--") or
+        (trimmed.len > 0 and trimmed[0] == '#');
+}
+
+fn count_lines_in(bytes: []const u8) u32 {
+    if (bytes.len == 0) return 0;
+    var count: u32 = 1;
+    for (bytes) |b| {
+        if (b == '\n') count += 1;
+    }
+    if (bytes[bytes.len - 1] == '\n' and count > 1) count -= 1;
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const TestFixture = struct {
+    tmp: testing.TmpDir,
+    root_buf: [Io.Dir.max_path_bytes]u8 = undefined,
+    root_path: []const u8 = "",
+
+    fn init(fixture: *TestFixture) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        try fixture.tmp.dir.createDirPath(testing.io, "workspace");
+        var ws = try fixture.tmp.dir.openDir(testing.io, "workspace", .{});
+        defer ws.close(testing.io);
+        const len = try ws.realPath(testing.io, &fixture.root_buf);
+        fixture.root_path = fixture.root_buf[0..len];
+    }
+
+    fn deinit(fixture: *TestFixture) void {
+        fixture.tmp.cleanup();
+    }
+
+    fn write_ws(fixture: *TestFixture, sub_path: []const u8, data: []const u8) !void {
+        var ws = try fixture.tmp.dir.openDir(testing.io, "workspace", .{});
+        defer ws.close(testing.io);
+        if (std.fs.path.dirname(sub_path)) |parent| {
+            try ws.createDirPath(testing.io, parent);
+        }
+        try ws.writeFile(testing.io, .{ .sub_path = sub_path, .data = data });
+    }
+
+    fn write_outside(fixture: *TestFixture, sub_path: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(sub_path)) |parent| {
+            try fixture.tmp.dir.createDirPath(testing.io, parent);
+        }
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = sub_path, .data = data });
+    }
+
+    fn ctx(fixture: *const TestFixture) ReadContext {
+        return .{ .io = testing.io, .root_path = fixture.root_path };
+    }
+};
+
+test "unified_read: slice, whole, and lines modes" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("notes.txt", "line1\nline2\nline3\nline4\nline5\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Slice with offset & limit.
+    const r_slice = try execute(arena, &c, .{ .path = "notes.txt", .offset = 2, .limit = 2 });
+    try testing.expectEqual(ReadMode.slice, r_slice.mode);
+    try testing.expectEqual(@as(u32, 2), r_slice.entries[0].first);
+    try testing.expectEqual(@as(u32, 3), r_slice.entries[0].last);
+    try testing.expectEqual(@as(u32, 5), r_slice.entries[0].total);
+    try testing.expect(r_slice.truncated);
+    try testing.expect(std.mem.find(u8, r_slice.text, "2\tline2") != null);
+    try testing.expect(std.mem.find(u8, r_slice.text, "Next step:") != null);
+
+    // Whole mode returns full raw content.
+    const r_whole = try execute(arena, &c, .{ .path = "notes.txt", .whole = true });
+    try testing.expectEqual(ReadMode.whole, r_whole.mode);
+    try testing.expect(!r_whole.truncated);
+    try testing.expectEqualStrings(
+        "line1\nline2\nline3\nline4\nline5\n",
+        r_whole.entries[0].payload.text,
+    );
+
+    // Lines mode returns structured string array.
+    const r_lines = try execute(arena, &c, .{ .path = "notes.txt", .lines = true, .offset = 4 });
+    try testing.expectEqual(ReadMode.lines, r_lines.mode);
+    const items = r_lines.entries[0].payload.lines;
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("line4", items[0]);
+    try testing.expectEqualStrings("line5", items[1]);
+}
+
+test "unified_read: json and jsonl modes with invalid JSON rejection" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("config.json", "{\"port\":8080,\"ok\":true}\n");
+    try fx.write_ws("events.jsonl", "{\"id\":1}\n\n{\"id\":2}\n{\"id\":3}\n");
+    try fx.write_ws("broken.json", "{not valid json");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Valid JSON object.
+    const r_json = try execute(arena, &c, .{ .path = "config.json", .json = true });
+    try testing.expectEqual(ReadMode.json, r_json.mode);
+    const obj = r_json.entries[0].payload.json_value.object;
+    try testing.expectEqual(@as(i64, 8080), obj.get("port").?.integer);
+
+    // Valid JSONL with limit=2 skips blank lines and marks truncated.
+    const r_jsonl = try execute(arena, &c, .{
+        .path = "events.jsonl",
+        .jsonl = true,
+        .limit = 2,
+    });
+    try testing.expectEqual(ReadMode.jsonl, r_jsonl.mode);
+    try testing.expect(r_jsonl.truncated);
+    const recs = r_jsonl.entries[0].payload.jsonl_values;
+    try testing.expectEqual(@as(usize, 2), recs.len);
+    try testing.expectEqual(@as(i64, 1), recs[0].object.get("id").?.integer);
+    try testing.expectEqual(@as(i64, 2), recs[1].object.get("id").?.integer);
+
+    // Invalid JSON rejected cleanly.
+    try testing.expectError(
+        error.InvalidJson,
+        execute(arena, &c, .{ .path = "broken.json", .json = true }),
+    );
+}
+
+test "unified_read: outline, symbol, and region modes" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("src/mod.zig",
+        \\const std = @import("std");
+        \\
+        \\/// Computes double of x.
+        \\pub fn double(x: u32) u32 {
+        \\    return x * 2;
+        \\}
+        \\
+        \\pub fn triple(x: u32) u32 {
+        \\    return x * 3;
+        \\}
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Outline lists both functions.
+    const r_out = try execute(arena, &c, .{ .path = "src/mod.zig", .outline = true });
+    try testing.expectEqual(ReadMode.outline, r_out.mode);
+    const defs = r_out.entries[0].payload.outline;
+    try testing.expectEqual(@as(usize, 2), defs.len);
+    try testing.expectEqualStrings("double", defs[0].name);
+    try testing.expectEqualStrings("function", defs[0].kind);
+    try testing.expectEqualStrings("triple", defs[1].name);
+
+    // Symbol mode extracts exact symbol + doc comment.
+    const r_sym = try execute(arena, &c, .{ .path = "src/mod.zig", .symbol = "double" });
+    try testing.expectEqual(ReadMode.symbol, r_sym.mode);
+    try testing.expect(std.mem.find(u8, r_sym.text, "Computes double") != null);
+    try testing.expect(std.mem.find(u8, r_sym.text, "return x * 2;") != null);
+    try testing.expect(std.mem.find(u8, r_sym.text, "triple") == null);
+
+    // Missing symbol returns error.SymbolNotFound.
+    try testing.expectError(
+        error.SymbolNotFound,
+        execute(arena, &c, .{ .path = "src/mod.zig", .symbol = "nonexistent" }),
+    );
+
+    // Region mode resolves enclosing definition for line inside double().
+    const r_reg = try execute(arena, &c, .{
+        .path = "src/mod.zig",
+        .region = .{ .line = 5 },
+    });
+    try testing.expectEqual(ReadMode.region, r_reg.mode);
+    try testing.expect(r_reg.entries[0].first <= 4);
+    try testing.expectEqual(@as(u32, 6), r_reg.entries[0].last);
+    try testing.expect(std.mem.find(u8, r_reg.text, "return x * 2;") != null);
+}
+
+test "unified_read: tail mode with literal match and regex match" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("app.log",
+        \\INFO boot
+        \\ERROR disk full
+        \\INFO retry 1
+        \\ERROR timeout 42
+        \\ERROR timeout 99
+        \\INFO done
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Plain tail=2 returns last 2 lines.
+    const r_tail = try execute(arena, &c, .{ .path = "app.log", .tail = 2 });
+    try testing.expectEqual(ReadMode.tail, r_tail.mode);
+    try testing.expectEqual(@as(u32, 5), r_tail.entries[0].first);
+    try testing.expectEqual(@as(u32, 6), r_tail.entries[0].last);
+
+    // tail=2 with literal match="ERROR" returns last 2 ERROR lines.
+    const r_match = try execute(arena, &c, .{
+        .path = "app.log",
+        .tail = 2,
+        .match = "ERROR",
+    });
+    try testing.expect(std.mem.find(u8, r_match.text, "timeout 42") != null);
+    try testing.expect(std.mem.find(u8, r_match.text, "timeout 99") != null);
+    try testing.expect(std.mem.find(u8, r_match.text, "disk full") == null);
+
+    // tail with regex match.
+    const r_rx = try execute(arena, &c, .{
+        .path = "app.log",
+        .tail = 1,
+        .match = "timeout [0-9]+",
+        .match_regex = true,
+    });
+    try testing.expect(std.mem.find(u8, r_rx.text, "timeout 99") != null);
+}
+
+test "unified_read: batch multi-file read with budget cap and qid handle resolution" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("a.txt", "alpha line 1\nalpha line 2\n");
+    try fx.write_ws("b.txt", "beta line 1\nbeta line 2\n");
+    try fx.write_ws("c.txt", "gamma line 1\ngamma line 2\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var handles = query_session.VirtualHandleStore.init(testing.allocator);
+    defer handles.deinit();
+    _ = try handles.save_with_id(
+        "q7-xy",
+        .repo,
+        "{}",
+        "summary",
+        "{}",
+        0,
+        3,
+        3,
+        false,
+        &.{ "a.txt", "b.txt", "c.txt" },
+    );
+
+    var c = fx.ctx();
+    c.handles = &handles;
+
+    // Batch read via qid resolves all 3 files in one call.
+    const r_qid = try execute(arena, &c, .{ .qid = "q7-xy" });
+    try testing.expectEqual(ReadMode.batch, r_qid.mode);
+    try testing.expect(!r_qid.truncated);
+    try testing.expectEqual(@as(usize, 3), r_qid.entries.len);
+    try testing.expectEqualStrings("a.txt", r_qid.entries[0].path);
+    try testing.expectEqualStrings("c.txt", r_qid.entries[2].path);
+
+    // Batch read with tight budget cap truncates cleanly with Next step:.
+    c.max_output_bytes = 256;
+    const r_capped = try execute(arena, &c, .{
+        .paths = &.{ "a.txt", "b.txt", "c.txt" },
+    });
+    try testing.expectEqual(ReadMode.batch, r_capped.mode);
+    try testing.expect(r_capped.truncated);
+    try testing.expect(r_capped.entries.len < 3);
+    try testing.expect(std.mem.find(u8, r_capped.text, "Next step:") != null);
+
+    // Unknown qid returns error.UnknownHandle.
+    try testing.expectError(
+        error.UnknownHandle,
+        execute(arena, &c, .{ .qid = "q99-zz" }),
+    );
+}
+
+test "unified_read: confinement rejection, missing file Next step, and invalid combinations" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("inside.txt", "safe\n");
+    try fx.write_outside("outside.txt", "secret\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    // Traversal and absolute paths rejected.
+    try testing.expectError(
+        error.ConfinedPath,
+        execute(arena, &c, .{ .path = "../outside.txt" }),
+    );
+    try testing.expectError(
+        error.ConfinedPath,
+        execute(arena, &c, .{ .path = "/etc/passwd" }),
+    );
+
+    // Symlink escaping workspace rejected on POSIX.
+    if (builtin.os.tag != .windows) {
+        var ws = try fx.tmp.dir.openDir(testing.io, "workspace", .{});
+        defer ws.close(testing.io);
+        try ws.symLink(testing.io, "../outside.txt", "escape.txt", .{});
+        try testing.expectError(
+            error.ConfinedPath,
+            execute(arena, &c, .{ .path = "escape.txt" }),
+        );
+    }
+
+    // Missing file returns MissingFile and formatted Next step without leaking root_path.
+    try testing.expectError(
+        error.MissingFile,
+        execute(arena, &c, .{ .path = "src/missing.zig" }),
+    );
+    const err_text = try format_error(arena, error.MissingFile, "src/missing.zig");
+    try testing.expect(std.mem.find(u8, err_text, "Next step:") != null);
+    try testing.expect(std.mem.find(u8, err_text, fx.root_path) == null);
+
+    // Invalid option combinations rejected strictly.
+    try testing.expectError(error.MissingTarget, (ReadRequest{}).resolve_mode());
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .paths = &.{"inside.txt"} }).resolve_mode(),
+    );
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .whole = true, .json = true }).resolve_mode(),
+    );
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .match = "err" }).resolve_mode(),
+    );
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .tail = 0 }).resolve_mode(),
+    );
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .region = .{ .line = 0 } }).resolve_mode(),
+    );
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .whole = true, .offset = 2 }).resolve_mode(),
+    );
+    try testing.expectError(error.InvalidEnum, ReadMode.parse("unknown_mode"));
+
+    // Binary file rejected cleanly.
+    try fx.write_ws("bin.dat", "abc\x00def");
+    try testing.expectError(
+        error.BinaryFile,
+        execute(arena, &c, .{ .path = "bin.dat", .whole = true }),
+    );
+
+    // Whole mode with tight max_bytes truncates cleanly with Next step:.
+    const long_data: [400]u8 = @splat('a');
+    try fx.write_ws("long.txt", &long_data);
+    const r_trunc = try execute(arena, &c, .{
+        .path = "long.txt",
+        .whole = true,
+        .max_bytes = 200,
+    });
+    try testing.expect(r_trunc.truncated);
+    try testing.expect(std.mem.find(u8, r_trunc.text, "Next step:") != null);
+
+    // Multi-symbol read and batch outline work cleanly.
+    try fx.write_ws("s1.zig", "pub fn alpha() void {}\npub fn beta() void {}\n");
+    try fx.write_ws("s2.zig", "pub fn gamma() void {}\n");
+    const r_syms = try execute(arena, &c, .{
+        .path = "s1.zig",
+        .symbols = &.{ "alpha", "beta" },
+    });
+    try testing.expect(std.mem.find(u8, r_syms.text, "alpha") != null);
+    try testing.expect(std.mem.find(u8, r_syms.text, "beta") != null);
+
+    const r_bout = try execute(arena, &c, .{
+        .paths = &.{ "s1.zig", "s2.zig" },
+        .outline = true,
+    });
+    try testing.expectEqual(ReadMode.batch, r_bout.mode);
+    try testing.expectEqual(@as(usize, 2), r_bout.entries.len);
+    try testing.expectEqual(@as(usize, 2), r_bout.entries[0].payload.outline.len);
+    try testing.expectEqual(@as(usize, 1), r_bout.entries[1].payload.outline.len);
+}

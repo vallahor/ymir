@@ -241,3 +241,8 @@ fn unique_paths(ev: *Eval, items: TableId) Failure!TableId {
     }
     return paths;
 }
+
+test {
+    _ = @import("unified_grep.zig");
+    _ = @import("unified_read.zig");
+}
