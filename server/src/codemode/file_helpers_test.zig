@@ -826,7 +826,11 @@ test "unified_edit: negative cases and atomic rollback write no files" {
         },
         .{
             .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"oldText\":\"a\",\"new\":\"b\"}",
-            .needle = "not both",
+            .needle = "duplicate old text field",
+        },
+        .{
+            .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"old_text\":\"a\",\"new\":\"b\"}",
+            .needle = "duplicate old text field",
         },
         .{
             .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"new\":\"b\"," ++

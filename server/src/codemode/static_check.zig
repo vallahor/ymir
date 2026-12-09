@@ -533,12 +533,26 @@ fn tool_problems(
     const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return;
     var have: std.StringHashMapUnmanaged(void) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
+    const is_bare = call_prefix.len == 0;
+    const bare_kind: ?BareTool = if (is_bare)
+        std.meta.stringToEnum(BareTool, display_name)
+    else
+        null;
     for (fields) |field| {
         if (tool_fields.is_option(field.key)) continue;
         if (is_run_alias and std.meta.stringToEnum(RunField, field.key) != null) {
             try have.put(arena, field.key, {});
             try have.put(arena, "command", {});
             continue;
+        }
+        if (bare_kind) |bk| {
+            if (bare_satisfies_required(bk, field.key)) |req_key| {
+                try have.put(arena, req_key, {});
+            }
+            if (is_bare_unified_field(bk, field.key)) {
+                try have.put(arena, field.key, {});
+                continue;
+            }
         }
         try have.put(arena, field.key, {});
         if (!contains(schema.names, field.key)) try unknown.append(arena, field.key);
@@ -563,6 +577,7 @@ fn tool_problems(
     }
     for (schema.required) |k| {
         if (have.contains(k)) continue;
+        if (bare_kind == .grep and std.mem.eql(u8, k, "pattern")) continue;
         const choices = try tool_fields.choices_of(arena, schema, k);
         try found.append(arena, if (choices.len > 0)
             try arena.print("{s} is required ({s})", .{ k, choices })
@@ -613,6 +628,51 @@ fn tool_problems(
     }
     std.mem.sort([]const u8, types.items, {}, text_less);
     try problems.appendSlice(arena, types.items);
+}
+
+const BareReadField = enum { whole, lines, json, jsonl, tail, paths, qid, batch };
+const BareEditField = enum {
+    mode,
+    old,
+    new,
+    old_text,
+    new_text,
+    glob,
+    paths,
+    qid,
+    find,
+    with,
+    regex,
+    kinds,
+    steps,
+    expect,
+    dry,
+};
+const BareGrepField = enum { regex, glob, limit, kind, path, pattern };
+
+/// Returns the legacy required field satisfied by a bare unified target field, if any.
+fn bare_satisfies_required(bare: BareTool, key: []const u8) ?[]const u8 {
+    return switch (bare) {
+        .read => if (std.meta.stringToEnum(BareReadField, key)) |rf| switch (rf) {
+            .paths, .qid, .batch => "path",
+            else => null,
+        } else null,
+        .edit => if (std.meta.stringToEnum(BareEditField, key)) |ef| switch (ef) {
+            .glob, .paths, .qid => "path",
+            else => null,
+        } else null,
+        else => null,
+    };
+}
+
+/// True when `key` is a canonical unified field on bare `read{}`, `edit{}`, or `grep{}`.
+fn is_bare_unified_field(bare: BareTool, key: []const u8) bool {
+    return switch (bare) {
+        .read => std.meta.stringToEnum(BareReadField, key) != null,
+        .edit => std.meta.stringToEnum(BareEditField, key) != null,
+        .grep => std.meta.stringToEnum(BareGrepField, key) != null,
+        else => false,
+    };
 }
 
 /// The type of a literal value node; null: a value known only at run time.
@@ -1189,9 +1249,14 @@ test "codemode static check: bare globals validate required fields, types, and o
         "[string \"codemode\"]:1:1: run: command is required; fields: command, timeout",
         (try check_bare_source(arena, &parser, "run{}")).?,
     );
+    // Bare grep{} allows omitting pattern (file-list mode), while tools.grep{} still requires it.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "grep{path='src'}"),
+    );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: grep: pattern is required; fields: path, pattern",
-        (try check_bare_source(arena, &parser, "grep{path='src'}")).?,
+        "[string \"codemode\"]:1:1: tools.grep: pattern is required; fields: path, pattern",
+        (try check_bare_source(arena, &parser, "tools.grep{path='src'}")).?,
     );
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: scout: path is required; fields: path, queries",
@@ -1216,15 +1281,20 @@ test "codemode static check: bare globals validate required fields, types, and o
         (try check_bare_source(arena, &parser, "run({cmd='ls'}, {structured='yes'})")).?,
     );
 
-    // Valid run{cmd=...}, run{argv={...}}, run{command=...}, local shadowing, and pcall pass.
+    // Valid unified bare calls (read/edit/grep/run), local shadowing, and pcall pass.
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check_bare_source(
             arena,
             &parser,
             "run{command='ls'} run{cmd='ls'} run{argv={'ls', 'src'}} " ++
+                "read{paths={'a.zig'}, whole=true} read{qid='s1'} " ++
+                "edit{path='a.zig', old='a', new='b'} " ++
+                "edit{glob='src/*.zig', find='a', with='b', expect=2} " ++
+                "edit{qid='s1', find='a', with='b'} " ++
+                "grep{path='src', glob='*.zig'} " ++
                 "local read = function(t) return t end read{} " ++
-                "pcall(function() grep{} end)",
+                "pcall(function() tools.grep{} end)",
         ),
     );
 }

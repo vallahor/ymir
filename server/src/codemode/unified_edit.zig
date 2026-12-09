@@ -231,6 +231,8 @@ const TopField = enum {
     new,
     oldText,
     newText,
+    old_text,
+    new_text,
     near,
     edits,
     glob,
@@ -250,6 +252,8 @@ const ExactItemField = enum {
     new,
     oldText,
     newText,
+    old_text,
+    new_text,
     near,
 };
 
@@ -420,49 +424,57 @@ fn parse_exact_item(
             if (std.meta.stringToEnum(ExactItemField, key) == null) {
                 return .{ .err = try arena.print(
                     "Error: edit {d}: unknown field \"{s}\".\n" ++
-                        "Next step: use old/new (or oldText/newText) and optional near.",
+                        "Next step: use old, new, and optional near.",
                     .{ number, key },
                 ) };
             }
         }
     }
     const old_short = get(obj, "old");
-    const old_long = get(obj, "oldText");
-    if (old_short != null and old_long != null) {
+    const old_camel = get(obj, "oldText");
+    const old_snake = get(obj, "old_text");
+    const old_count = @as(u8, @intFromBool(old_short != null)) +
+        @as(u8, @intFromBool(old_camel != null)) +
+        @as(u8, @intFromBool(old_snake != null));
+    if (old_count > 1) {
         return .{ .err = try arena.print(
-            "Error: edit {d}: specify either old or oldText, not both.\n" ++
-                "Next step: keep one of old or oldText.",
+            "Error: edit {d}: duplicate old text field.\n" ++
+                "Next step: pass only old=\"...\".",
             .{number},
         ) };
     }
     const new_short = get(obj, "new");
-    const new_long = get(obj, "newText");
-    if (new_short != null and new_long != null) {
+    const new_camel = get(obj, "newText");
+    const new_snake = get(obj, "new_text");
+    const new_count = @as(u8, @intFromBool(new_short != null)) +
+        @as(u8, @intFromBool(new_camel != null)) +
+        @as(u8, @intFromBool(new_snake != null));
+    if (new_count > 1) {
         return .{ .err = try arena.print(
-            "Error: edit {d}: specify either new or newText, not both.\n" ++
-                "Next step: keep one of new or newText.",
+            "Error: edit {d}: duplicate new text field.\n" ++
+                "Next step: pass only new=\"...\".",
             .{number},
         ) };
     }
-    const old_val = old_short orelse old_long;
-    const new_val = new_short orelse new_long;
+    const old_val = old_short orelse old_camel orelse old_snake;
+    const new_val = new_short orelse new_camel orelse new_snake;
     const old_str = string_of(old_val) orelse {
         return .{ .err = try arena.print(
-            "Error: edit {d}: missing required string field old (or oldText).\n" ++
-                "Next step: provide the exact existing text in old=\"...\" (or oldText=\"...\").",
+            "Error: edit {d}: missing required string field old.\n" ++
+                "Next step: provide the exact existing text in old=\"...\".",
             .{number},
         ) };
     };
     if (old_str.len == 0) {
         return .{ .err = try arena.print(
-            "Error: edit {d}: old/oldText must not be empty.\n" ++
+            "Error: edit {d}: old must not be empty.\n" ++
                 "Next step: provide the non-empty exact bytes to replace.",
             .{number},
         ) };
     }
     const new_str = string_of(new_val) orelse {
         return .{ .err = try arena.print(
-            "Error: edit {d}: missing required string field new (or newText).\n" ++
+            "Error: edit {d}: missing required string field new.\n" ++
                 "Next step: provide the replacement text in new=\"...\" (empty string deletes).",
             .{number},
         ) };
@@ -743,7 +755,18 @@ fn check_mode_fields(
         const tf = std.meta.stringToEnum(TopField, key).?;
         const allowed = switch (mode) {
             .exact => switch (tf) {
-                .mode, .path, .old, .new, .oldText, .newText, .near, .edits, .dry => true,
+                .mode,
+                .path,
+                .old,
+                .new,
+                .oldText,
+                .newText,
+                .old_text,
+                .new_text,
+                .near,
+                .edits,
+                .dry,
+                => true,
                 else => false,
             },
             .replace => switch (tf) {
@@ -800,7 +823,8 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
     } else null;
 
     const has_exact = get(o, "edits") != null or get(o, "old") != null or
-        get(o, "oldText") != null or get(o, "new") != null or get(o, "newText") != null;
+        get(o, "oldText") != null or get(o, "old_text") != null or
+        get(o, "new") != null or get(o, "newText") != null or get(o, "new_text") != null;
     const has_replace = get(o, "find") != null or get(o, "with") != null;
     const has_steps = get(o, "steps") != null;
 
@@ -834,7 +858,8 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                     "Next step: pass path=\"src/a.zig\" with old/new or edits={{...}}." };
             }
             const has_single = get(o, "old") != null or get(o, "oldText") != null or
-                get(o, "new") != null or get(o, "newText") != null or get(o, "near") != null;
+                get(o, "old_text") != null or get(o, "new") != null or
+                get(o, "newText") != null or get(o, "new_text") != null or get(o, "near") != null;
             if (get(o, "edits")) |ev| {
                 if (has_single) {
                     return .{ .err = "Error: edit{}: specify either edits={{...}} or top-level " ++
@@ -1068,7 +1093,7 @@ fn format_ambiguous(
     const suffix = if (capped) "+" else "";
     try w.print(
         arena,
-        "Error: edit {d}: old/oldText matches {d}{s} times in {s} (lines ",
+        "Error: edit {d}: old matches {d}{s} times in {s} (lines ",
         .{ number, offsets.len, suffix, path },
     );
     const shown_nums = @min(offsets.len, 10);
@@ -1087,7 +1112,7 @@ fn format_ambiguous(
     }
     try w.print(
         arena,
-        "\nNext step: include more surrounding lines in old/oldText to make the match unique, " ++
+        "\nNext step: include more surrounding lines in old to make the match unique, " ++
             "pass near={d}, or use find/with to replace all occurrences.",
         .{first_line},
     );
@@ -1103,13 +1128,13 @@ fn format_missing(
 ) Allocator.Error![]const u8 {
     const stage = if (number > 1) " after earlier staged edits" else "";
     const clue = if (ed.new.len > 0 and std.mem.find(u8, original, ed.new) != null)
-        " Note: new/newText already appears in the file."
+        " Note: new already appears in the file."
     else
         "";
     return arena.print(
-        "Error: edit {d}: old/oldText not found in {s}{s} (must match exact bytes, " ++
+        "Error: edit {d}: old not found in {s}{s} (must match exact bytes, " ++
             "whitespace included).{s} No file was written.\n" ++
-            "Next step: read {s} with tools.read{{path=\"{s}\"}} and retry with exact bytes.",
+            "Next step: read {s} with read{{path=\"{s}\"}} and retry with exact bytes.",
         .{ number, path, stage, clue, path, path },
     );
 }
@@ -1147,7 +1172,7 @@ fn exec_exact(arena: Allocator, files: Files, plan: ExactPlan) Failure!ExecResul
                 .text = try arena.print(
                     "Error: edit{{}}: cannot read \"{s}\": {s}.\n" ++
                         "Next step: verify the file path or create it with " ++
-                        "tools.write{{path=\"{s}\", content=\"...\"}}.",
+                        "write{{path=\"{s}\", content=\"...\"}}.",
                     .{ plan.path, read.err, plan.path },
                 ),
             },
