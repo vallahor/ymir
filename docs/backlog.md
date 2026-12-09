@@ -71,6 +71,15 @@ Last update: 2026-11-23.
 
 ## Tooling and housekeeping
 
+- **AST search, declarative rules, and impact measurement** (M). Add native Zig Tree-sitter structural
+  search under `server/src/syntax/` (exposed as `scout{op="ast"}` and codemode `ast_search{}` with
+  S-expression queries, `inside`/`not_inside`/`any`/`all`, and literal pre-filtering) and declarative
+  project rules (`.ymir/rules/*.zon` with actionable replacement guidance, companion shortcut bans, and
+  no inline suppressions). Wire per-file rule checks into `check{paths={...}}`
+  (`server/src/codemode/check_items.zig`) and `zig build ast_lint` / subagent `accept`. Measure before
+  enabling by default: native latency microbench (< 5 ms/file, < 150 ms repo scan) plus paired A/B/C
+  runs tracking 0-violation completion, hidden-rule shortcut counts, rounds/tool calls/first-edit
+  position, rework rate, and cost per clean pass.
 - **Smoke log** (S). With `> file 2>&1`, the build runner writes stderr at offset 0 and hides the first ok
   lines. A pipe shows all of them.
 - **Gate without `YMIR_FFF_LIB`** (S). The gate does not test the fff search backend.
