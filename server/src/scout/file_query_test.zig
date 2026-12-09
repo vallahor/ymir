@@ -423,4 +423,275 @@ test "file_query: path containment, bounds truncation, and execute_json" {
     try testing.expectEqual(@as(usize, 1), paged.shown);
     const expected_shown = "shown: 1 of 3 rows (limit=3 shows all)";
     try testing.expect(std.mem.find(u8, paged.text, expected_shown) != null);
+
+    // Single-file Mode 2 respects files_max == 0 and total_bytes_max cap
+    const zero_files = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .path = "a.json",
+    }, .{ .files_max = 0 });
+    try testing.expect(!zero_files.failed);
+    try testing.expectEqual(@as(usize, 0), zero_files.files_scanned);
+    try testing.expect(zero_files.truncated);
+
+    const tiny_total = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .path = "a.json",
+    }, .{ .total_bytes_max = 2 });
+    try testing.expect(!tiny_total.failed);
+    try testing.expectEqual(@as(usize, 0), tiny_total.files_scanned);
+    try testing.expect(tiny_total.truncated);
+}
+
+test "file_query: env masks quoted+comment, multiline quoted, key/url patterns, and blocks non-env bypass" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, ".env",
+        \\CUSTOM_QUOTED="sk-live-secret-comment" # prod
+        \\SINGLE_QUOTED='ghp_inline_secret_xyz' # dev
+        \\MULTILINE_BLOB="-----BEGIN RSA PRIVATE KEY-----
+        \\MIIEowIBAAKCAQEA==
+        \\FAKE_KEY=raw-multiline-leak
+        \\-----END RSA PRIVATE KEY-----" # trailing comment
+        \\KEY=exact-key-secret
+        \\PASS=exact-pass-secret
+        \\DB_PASS=db-pass-secret
+        \\SSH_PASSPHRASE=phrase-secret
+        \\MYSQL_PWD=pwd-secret
+        \\GIT_URL=https://ghp_url_token@github.com/org/repo
+        \\EMBEDDED_TOK="Bearer SK-LIVE-UPPER-123"
+        \\SAFE_LABEL="hello world" # harmless
+        \\
+    );
+    try write_file(io, tmp.dir, "sub/.env.local", "SECRET_TOKEN=sub-dir-secret\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .env,
+        .path = ".env",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 11), res.total);
+
+    const secrets = [_][]const u8{
+        "sk-live-secret-comment",
+        "ghp_inline_secret_xyz",
+        "MIIEowIBAAKCAQEA",
+        "FAKE_KEY",
+        "raw-multiline-leak",
+        "exact-key-secret",
+        "exact-pass-secret",
+        "db-pass-secret",
+        "phrase-secret",
+        "pwd-secret",
+        "ghp_url_token",
+        "SK-LIVE-UPPER-123",
+    };
+    for (secrets) |sec| {
+        try testing.expect(std.mem.find(u8, res.text, sec) == null);
+    }
+
+    for (res.rows) |r| {
+        const k = r.get("key").?.string;
+        const mv = r.get("masked_value").?.string;
+        if (std.mem.eql(u8, k, "SAFE_LABEL")) {
+            try testing.expectEqualStrings("hello world", mv);
+        } else {
+            try testing.expectEqualStrings(file_query.REDACTED_VALUE, mv);
+        }
+    }
+
+    // Non-env table bypasses must be rejected in Mode 1 (explicit_files) and Mode 2 (single-file)
+    const bypass_mode1_root = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .toml,
+        .files = &.{".env"},
+    }, .{});
+    try testing.expect(bypass_mode1_root.failed);
+    try testing.expectEqual(@as(usize, 0), bypass_mode1_root.total);
+
+    const bypass_mode1_sub = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .sections,
+        .files = &.{"sub/.env.local"},
+    }, .{});
+    try testing.expect(bypass_mode1_sub.failed);
+    try testing.expectEqual(@as(usize, 0), bypass_mode1_sub.total);
+
+    const bypass_mode2_root = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .csv,
+        .path = ".env",
+    }, .{});
+    try testing.expect(bypass_mode2_root.failed);
+    try testing.expectEqual(@as(usize, 0), bypass_mode2_root.total);
+
+    const bypass_mode2_sub = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .path = "sub/.env.local",
+    }, .{});
+    try testing.expect(bypass_mode2_sub.failed);
+    try testing.expectEqual(@as(usize, 0), bypass_mode2_sub.total);
+}
+
+test "file_query: zon parses tuples/arrays of structs and guards non-finite floats" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "items.zon",
+        \\.{
+        \\    .items = .{
+        \\        .{ .a = 1, .name = "first" },
+        \\        .{ .b = 2, .name = "second" },
+        \\    },
+        \\    .nan_val = nan,
+        \\}
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .zon,
+        .path = "items.zon",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 5), res.total);
+
+    var found_a = false;
+    var found_b = false;
+    var found_nan = false;
+    for (res.rows) |r| {
+        const k = r.get("key").?.string;
+        if (std.mem.eql(u8, k, "items[0].a")) {
+            found_a = true;
+            try testing.expectEqual(@as(i64, 1), r.get("value").?.int);
+        } else if (std.mem.eql(u8, k, "items[1].b")) {
+            found_b = true;
+            try testing.expectEqual(@as(i64, 2), r.get("value").?.int);
+        } else if (std.mem.eql(u8, k, "nan_val")) {
+            found_nan = true;
+            try testing.expectEqualStrings("string", r.get("type").?.string);
+            try testing.expectEqualStrings("nan", r.get("value").?.string);
+        }
+    }
+    try testing.expect(found_a);
+    try testing.expect(found_b);
+    try testing.expect(found_nan);
+}
+
+test "file_query: sum agg handles i64 overflow and compare_cell_json rejects non-finite nan" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "big.jsonl",
+        \\{"grp": "a", "n": 9223372036854775807}
+        \\{"grp": "a", "n": 1}
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const agg = try parse_json(arena,
+        \\{ "total": { "sum": "n" } }
+    );
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .jsonl,
+        .path = "big.jsonl",
+        .group = &.{"grp"},
+        .agg = agg,
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), res.total);
+    try testing.expect(res.rows[0].get("total").? == .float);
+    try testing.expect(res.rows[0].get("total").?.float > 9.0e18);
+
+    // Non-finite "nan" comparison must not match finite rows
+    const where_nan = try parse_json(arena,
+        \\{ "n": { "lte": "nan" } }
+    );
+    const nan_res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .jsonl,
+        .path = "big.jsonl",
+        .where = where_nan,
+    }, .{});
+    try testing.expect(!nan_res.failed);
+    try testing.expectEqual(@as(usize, 0), nan_res.total);
+}
+
+test "file_query: csv caps columns per record and deduplicates headers" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var csv_buf: std.Io.Writer.Allocating = .init(arena);
+    defer csv_buf.deinit();
+    const num_cols: usize = 300;
+    for (0..num_cols) |i| {
+        if (i > 0) try csv_buf.writer.writeByte(',');
+        try csv_buf.writer.print("c{d}", .{i});
+    }
+    try csv_buf.writer.writeByte('\n');
+    for (0..num_cols) |i| {
+        if (i > 0) try csv_buf.writer.writeByte(',');
+        try csv_buf.writer.print("{d}", .{i});
+    }
+    try csv_buf.writer.writeByte('\n');
+    for (0..num_cols) |i| {
+        if (i > 0) try csv_buf.writer.writeByte(',');
+        try csv_buf.writer.print("{d}", .{i + 1000});
+    }
+    try csv_buf.writer.writeByte('\n');
+
+    try write_file(io, tmp.dir, "wide.csv", csv_buf.written());
+
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .csv,
+        .path = "wide.csv",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.total);
+    // 256 capped data columns + path + line + raw = 259
+    try testing.expectEqual(@as(usize, 259), res.columns.len);
+    try testing.expectEqual(@as(i64, 0), res.rows[0].get("c0").?.int);
+    try testing.expectEqual(@as(i64, 255), res.rows[0].get("c255").?.int);
+    try testing.expect(res.rows[0].get("c256") == null);
+    try testing.expectEqual(@as(i64, 1000), res.rows[1].get("c0").?.int);
+}
+
+test "file_query: sections trailing newline does not inflate final end_line" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "doc.md",
+        \\# First
+        \\line 2
+        \\## Second
+        \\line 4
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .sections,
+        .path = "doc.md",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.total);
+    try testing.expectEqual(@as(i64, 2), res.rows[0].get("end_line").?.int);
+    try testing.expectEqual(@as(i64, 4), res.rows[1].get("end_line").?.int);
 }

@@ -81,6 +81,7 @@ pub const Bounds = struct {
 };
 
 const JSON_DEPTH_MAX: u32 = 32;
+const CSV_COLS_MAX: usize = 256;
 const SNIPPET_BYTES_MAX: usize = 200;
 const RAW_LINE_BYTES_MAX: usize = 400;
 pub const REDACTED_VALUE: []const u8 = "[REDACTED]";
@@ -374,6 +375,13 @@ pub fn discover_files(
                     .{clean},
                 ) };
             };
+            if (!allow_hidden_env and is_env_basename(clean)) {
+                return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "env files require the \"env\" table: \"{s}\"",
+                    .{clean},
+                ) };
+            }
             const data = read_confined_file(
                 io,
                 arena,
@@ -415,6 +423,13 @@ pub fn discover_files(
     if (!is_glob) {
         const clean = trim_leading_dot_slash(spec);
         if (clean.len > 0 and !std.mem.eql(u8, clean, ".")) {
+            if (!allow_hidden_env and is_env_basename(clean)) {
+                return .{ .error_text = try std.fmt.allocPrint(
+                    arena,
+                    "env files require the \"env\" table: \"{s}\"",
+                    .{clean},
+                ) };
+            }
             const kind = confine.kind_of(io, root_dir, clean) catch |err| switch (err) {
                 error.Missing => return .{ .files = &.{} },
                 error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
@@ -429,12 +444,14 @@ pub fn discover_files(
                 ) },
             };
             if (kind == .file) {
+                if (bounds.files_max == 0) return .{ .files = &.{}, .truncated = true };
+                const read_cap = @min(bounds.file_bytes_max, bounds.total_bytes_max);
                 const data = read_confined_file(
                     io,
                     arena,
                     root_dir,
                     clean,
-                    bounds.file_bytes_max,
+                    read_cap,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.TooBig => return .{ .files = &.{}, .truncated = true },
@@ -490,6 +507,7 @@ pub fn discover_files(
         &ignore,
         root_levels,
         bounds,
+        0,
         &dirs_visited,
         &total_bytes,
         &truncated,
@@ -539,6 +557,12 @@ fn glob_static_prefix(spec: []const u8) []const u8 {
     return clean[0..slash];
 }
 
+fn is_env_basename(path: []const u8) bool {
+    const sep = std.mem.lastIndexOfAny(u8, path, "/\\");
+    const base = if (sep) |i| path[i + 1 ..] else path;
+    return base.len >= 4 and std.ascii.eqlIgnoreCase(base[0..4], ".env");
+}
+
 fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     const clean = trim_leading_dot_slash(path);
     return arena.dupe(u8, clean);
@@ -562,12 +586,19 @@ fn load_dir_ignore(
             };
             defer file.close(io);
             var reader = file.reader(io, &.{});
-            const text = reader.interface.allocRemaining(arena, .limited(64 * 1024)) catch {
+            const text = reader.interface.allocRemaining(arena, .limited(64 * 1024)) catch |err| {
                 ignore.release();
-                continue;
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                }
             };
-            const lvl = ignore.enter_text(arena, text, rel_base, levels.get(kind), null) catch {
-                continue;
+            const lvl = ignore.enter_text(arena, text, rel_base, levels.get(kind), null) catch |err| {
+                ignore.release();
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                }
             };
             if (lvl) |l| levels.set(kind, l);
         }
@@ -586,12 +617,13 @@ fn walk_directory(
     ignore: *Ignore,
     parent_levels: Ignore.Levels,
     bounds: Bounds,
+    depth: usize,
     dirs_visited: *usize,
     total_bytes: *usize,
     truncated: *bool,
     out: *std.ArrayList(DiscoveredFile),
 ) Allocator.Error!void {
-    if (dirs_visited.* >= bounds.walk_dirs_max) {
+    if (depth >= confine.PARTS_MAX or dirs_visited.* >= bounds.walk_dirs_max) {
         truncated.* = true;
         return;
     }
@@ -656,6 +688,7 @@ fn walk_directory(
                 ignore,
                 levels,
                 bounds,
+                depth + 1,
                 dirs_visited,
                 total_bytes,
                 truncated,
@@ -735,7 +768,10 @@ fn parse_json_file(
 ) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, content, " \t\r\n");
     if (trimmed.len == 0) return;
-    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, trimmed, .{}) catch return;
+    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     try flatten_json_value(arena, path, "", parsed, 0, rows, rows_max);
 }
 
@@ -871,7 +907,10 @@ fn parse_jsonl_file(
         pos = if (nl < content.len) nl + 1 else content.len;
         if (raw_line.len == 0) continue;
 
-        const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, raw_line, .{}) catch continue;
+        const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, raw_line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         var row: Row = .empty;
         try row.put(arena, "path", .{ .string = path });
         try row.put(arena, "line", .{ .int = line_num });
@@ -948,7 +987,7 @@ fn parse_sections_file(
     // Split into lines once so we can compute end_line and snippets cleanly.
     var lines: std.ArrayList([]const u8) = .empty;
     var pos: usize = 0;
-    while (pos <= content.len) {
+    while (pos < content.len) {
         const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
         const line = std.mem.trimEnd(u8, content[pos..nl], "\r");
         try lines.append(arena, line);
@@ -1251,13 +1290,17 @@ const ZonParser = struct {
             try row.put(self.arena, "type", .{ .string = "number" });
             try self.rows.append(self.arena, row);
         } else |_| if (std.fmt.parseFloat(f64, tok)) |flt_v| {
-            var row: Row = .empty;
-            try row.put(self.arena, "path", .{ .string = self.path });
-            try row.put(self.arena, "line", .{ .int = @intCast(start_line) });
-            try row.put(self.arena, "key", .{ .string = key_prefix });
-            try row.put(self.arena, "value", .{ .float = flt_v });
-            try row.put(self.arena, "type", .{ .string = "number" });
-            try self.rows.append(self.arena, row);
+            if (std.math.isFinite(flt_v)) {
+                var row: Row = .empty;
+                try row.put(self.arena, "path", .{ .string = self.path });
+                try row.put(self.arena, "line", .{ .int = @intCast(start_line) });
+                try row.put(self.arena, "key", .{ .string = key_prefix });
+                try row.put(self.arena, "value", .{ .float = flt_v });
+                try row.put(self.arena, "type", .{ .string = "number" });
+                try self.rows.append(self.arena, row);
+            } else {
+                try self.emit(start_line, key_prefix, tok, "string");
+            }
         } else |_| {
             try self.emit(start_line, key_prefix, tok, "string");
         }
@@ -1265,12 +1308,16 @@ const ZonParser = struct {
 
     fn try_parse_field_name(self: *ZonParser) ?[]const u8 {
         if (self.pos >= self.src.len or self.src[self.pos] != '.') return null;
+        const saved_pos = self.pos;
+        const saved_line = self.line;
         self.pos += 1;
         if (self.pos < self.src.len and self.src[self.pos] == '@') {
             self.pos += 1;
             if (self.pos < self.src.len and self.src[self.pos] == '"') {
                 return self.scan_quoted_string();
             }
+            self.pos = saved_pos;
+            self.line = saved_line;
             return null;
         }
         const start = self.pos;
@@ -1279,7 +1326,11 @@ const ZonParser = struct {
         {
             self.pos += 1;
         }
-        if (self.pos == start) return null;
+        if (self.pos == start) {
+            self.pos = saved_pos;
+            self.line = saved_line;
+            return null;
+        }
         return self.src[start..self.pos];
     }
 
@@ -1476,10 +1527,15 @@ fn parse_csv_file(
     }
 
     if (dynamic_cols.items.len == 0) {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try seen.put(arena, "path", {});
+        try seen.put(arena, "line", {});
+        try seen.put(arena, "raw", {});
         try dynamic_cols.append(arena, "path");
         try dynamic_cols.append(arena, "line");
         for (headers.items) |h| {
-            if (!contains_col(dynamic_cols.items, h)) try dynamic_cols.append(arena, h);
+            const gop = try seen.getOrPut(arena, h);
+            if (!gop.found_existing) try dynamic_cols.append(arena, h);
         }
         try dynamic_cols.append(arena, "raw");
     }
@@ -1528,6 +1584,7 @@ fn next_csv_record(
     var fields: std.ArrayList([]const u8) = .empty;
 
     while (true) {
+        const keep = fields.items.len < CSV_COLS_MAX;
         if (pos.* < src.len and src[pos.*] == '"') {
             // RFC-4180 quoted field
             pos.* += 1;
@@ -1537,7 +1594,7 @@ fn next_csv_record(
                 const c = src[pos.*];
                 if (c == '"') {
                     if (pos.* + 1 < src.len and src[pos.* + 1] == '"') {
-                        buf.writer.writeByte('"') catch return error.OutOfMemory;
+                        if (keep) buf.writer.writeByte('"') catch return error.OutOfMemory;
                         pos.* += 2;
                         continue;
                     }
@@ -1545,10 +1602,10 @@ fn next_csv_record(
                     break;
                 }
                 if (c == '\n') line_num.* += 1;
-                buf.writer.writeByte(c) catch return error.OutOfMemory;
+                if (keep) buf.writer.writeByte(c) catch return error.OutOfMemory;
                 pos.* += 1;
             }
-            try fields.append(arena, try buf.toOwnedSlice());
+            if (keep) try fields.append(arena, try buf.toOwnedSlice());
             // Skip trailing spaces before delimiter
             while (pos.* < src.len and src[pos.*] == ' ') pos.* += 1;
         } else {
@@ -1560,7 +1617,7 @@ fn next_csv_record(
             {
                 pos.* += 1;
             }
-            try fields.append(arena, src[f_start..pos.*]);
+            if (keep) try fields.append(arena, src[f_start..pos.*]);
         }
 
         if (pos.* < src.len and src[pos.*] == ',') {
@@ -1596,9 +1653,10 @@ fn parse_csv_cell(s: []const u8) CellValue {
 // ============================================================================
 
 const EXTRA_SENSITIVE_KEY_PARTS: []const []const u8 = &.{
-    "auth",      "cert",      "pem",     "dsn",     "jwt",  "bearer",
-    "salt",      "signing",   "webhook", "private", "_key", "key_",
-    "access_id", "client_id",
+    "auth",      "cert",    "pem",        "dsn",     "jwt",  "bearer",
+    "salt",      "signing", "webhook",    "private", "_key", "key_",
+    "_pass",     "pass_",   "passphrase", "_pwd",    "pwd_", "access_id",
+    "client_id",
 };
 
 const SENSITIVE_VALUE_PREFIXES: []const []const u8 = &.{
@@ -1610,18 +1668,23 @@ const SENSITIVE_VALUE_PREFIXES: []const []const u8 = &.{
 /// policy plus `.env`-specific credential patterns.
 pub fn is_sensitive_env(key: []const u8, value: []const u8) bool {
     if (!db_read.readable_column(key)) return true;
+    if (std.ascii.eqlIgnoreCase(key, "key") or std.ascii.eqlIgnoreCase(key, "pass")) return true;
     for (EXTRA_SENSITIVE_KEY_PARTS) |part| {
         if (std.ascii.findIgnoreCase(key, part) != null) return true;
     }
     for (SENSITIVE_VALUE_PREFIXES) |prefix| {
-        if (std.mem.startsWith(u8, value, prefix)) return true;
+        if (std.ascii.findIgnoreCase(value, prefix) != null) return true;
     }
-    // Connection URLs with embedded credentials (scheme://user:pass@host)
-    if (std.mem.find(u8, value, "://")) |scheme_end| {
+    // Connection URLs with embedded userinfo (scheme://user:pass@host or scheme://token@host)
+    var search_pos: usize = 0;
+    while (std.mem.findPos(u8, value, search_pos, "://")) |scheme_end| {
         const after_scheme = value[scheme_end + 3 ..];
-        if (std.mem.findScalar(u8, after_scheme, '@')) |at_idx| {
-            if (std.mem.findScalar(u8, after_scheme[0..at_idx], ':') != null) return true;
+        const authority_end = std.mem.findAny(u8, after_scheme, "/?# \t\r\n") orelse after_scheme.len;
+        const authority = after_scheme[0..authority_end];
+        if (std.mem.findScalar(u8, authority, '@')) |at_idx| {
+            if (at_idx > 0) return true;
         }
+        search_pos = scheme_end + 3;
     }
     return false;
 }
@@ -1633,33 +1696,96 @@ fn parse_env_file(
     rows: *std.ArrayList(Row),
     rows_max: usize,
 ) Allocator.Error!void {
-    var line_num: i64 = 0;
+    var line_num: i64 = 1;
     var pos: usize = 0;
     while (pos < content.len and rows.items.len < rows_max) {
-        const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
-        var line = std.mem.trim(u8, content[pos..nl], " \t\r");
-        line_num += 1;
-        pos = if (nl < content.len) nl + 1 else content.len;
-
-        if (line.len == 0 or line[0] == '#') continue;
-        if (std.mem.startsWith(u8, line, "export ")) {
-            line = std.mem.trimStart(u8, line[7..], " \t");
+        while (pos < content.len and (content[pos] == ' ' or content[pos] == '\t')) pos += 1;
+        if (pos >= content.len) break;
+        if (content[pos] == '\n') {
+            pos += 1;
+            line_num += 1;
+            continue;
         }
-        const eq_idx = std.mem.findScalar(u8, line, '=') orelse continue;
-        const key = std.mem.trim(u8, line[0..eq_idx], " \t");
-        if (key.len == 0) continue;
+        if (content[pos] == '\r') {
+            pos += 1;
+            if (pos < content.len and content[pos] == '\n') pos += 1;
+            line_num += 1;
+            continue;
+        }
+        const entry_line = line_num;
+        const nl = std.mem.findScalarPos(u8, content, pos, '\n') orelse content.len;
+        if (content[pos] == '#') {
+            pos = if (nl < content.len) nl + 1 else content.len;
+            if (nl < content.len) line_num += 1;
+            continue;
+        }
 
-        var raw_val = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
-        if (raw_val.len >= 2 and ((raw_val[0] == '"' and raw_val[raw_val.len - 1] == '"') or
-            (raw_val[0] == '\'' and raw_val[raw_val.len - 1] == '\'')))
+        var key_start = pos;
+        const line_slice = std.mem.trimEnd(u8, content[pos..nl], "\r");
+        if (std.mem.startsWith(u8, line_slice, "export ") or
+            std.mem.startsWith(u8, line_slice, "export\t"))
         {
-            raw_val = raw_val[1 .. raw_val.len - 1];
-        } else {
-            // Strip inline `# comment` on unquoted values
-            if (std.mem.find(u8, raw_val, " #")) |c_idx| {
-                raw_val = std.mem.trimEnd(u8, raw_val[0..c_idx], " \t");
+            key_start += 6;
+            while (key_start < nl and (content[key_start] == ' ' or content[key_start] == '\t')) {
+                key_start += 1;
             }
         }
+
+        const eq_rel = std.mem.findScalar(u8, content[key_start..nl], '=') orelse {
+            pos = if (nl < content.len) nl + 1 else content.len;
+            if (nl < content.len) line_num += 1;
+            continue;
+        };
+        const eq_abs = key_start + eq_rel;
+        const key = std.mem.trim(u8, content[key_start..eq_abs], " \t\r");
+
+        var val_pos = eq_abs + 1;
+        while (val_pos < nl and (content[val_pos] == ' ' or content[val_pos] == '\t')) val_pos += 1;
+
+        var raw_val: []const u8 = "";
+        if (val_pos < nl and (content[val_pos] == '"' or content[val_pos] == '\'')) {
+            const quote = content[val_pos];
+            val_pos += 1;
+            const val_start = val_pos;
+            var val_end = content.len;
+            while (val_pos < content.len) {
+                const c = content[val_pos];
+                if (quote == '"' and c == '\\' and val_pos + 1 < content.len) {
+                    if (content[val_pos + 1] == '\n') line_num += 1;
+                    val_pos += 2;
+                    continue;
+                }
+                if (c == '\n') {
+                    line_num += 1;
+                    val_pos += 1;
+                    continue;
+                }
+                if (c == quote) {
+                    val_end = val_pos;
+                    val_pos += 1;
+                    break;
+                }
+                val_pos += 1;
+            }
+            raw_val = content[val_start..val_end];
+            // Advance past any trailing inline comment or whitespace on the closing line
+            const close_nl = std.mem.findScalarPos(u8, content, val_pos, '\n') orelse content.len;
+            pos = if (close_nl < content.len) close_nl + 1 else content.len;
+            if (close_nl < content.len) line_num += 1;
+        } else {
+            raw_val = std.mem.trimEnd(u8, content[val_pos..nl], " \t\r");
+            if (raw_val.len > 0 and raw_val[0] == '#') {
+                raw_val = "";
+            } else if (std.mem.find(u8, raw_val, " #")) |c_idx| {
+                raw_val = std.mem.trimEnd(u8, raw_val[0..c_idx], " \t");
+            } else if (std.mem.find(u8, raw_val, "\t#")) |c_idx| {
+                raw_val = std.mem.trimEnd(u8, raw_val[0..c_idx], " \t");
+            }
+            pos = if (nl < content.len) nl + 1 else content.len;
+            if (nl < content.len) line_num += 1;
+        }
+
+        if (key.len == 0) continue;
 
         const is_set = raw_val.len > 0;
         const masked: []const u8 = if (!is_set)
@@ -1671,7 +1797,7 @@ fn parse_env_file(
 
         var row: Row = .empty;
         try row.put(arena, "path", .{ .string = path });
-        try row.put(arena, "line", .{ .int = line_num });
+        try row.put(arena, "line", .{ .int = entry_line });
         try row.put(arena, "key", .{ .string = key });
         try row.put(arena, "masked_value", .{ .string = masked });
         try row.put(arena, "is_set", .{ .boolean = is_set });
@@ -1902,13 +2028,17 @@ fn compare_cell_json(cell: CellValue, val: JsonValue) ?std.math.Order {
             return std.math.order(cn, @as(f64, @floatFromInt(n)));
         },
         .float => |f| {
+            if (!std.math.isFinite(f)) return null;
             const cn = cell.as_number() orelse return null;
+            if (!std.math.isFinite(cn)) return null;
             return std.math.order(cn, f);
         },
         .string => |s| {
             if (cell == .string) return std.mem.order(u8, cell.string, s);
             const f = std.fmt.parseFloat(f64, s) catch return null;
+            if (!std.math.isFinite(f)) return null;
             const cn = cell.as_number() orelse return null;
+            if (!std.math.isFinite(cn)) return null;
             return std.math.order(cn, f);
         },
         else => return null,
@@ -2029,7 +2159,14 @@ fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
                 const c = m.get(spec.field) orelse continue;
                 switch (c) {
                     .int => |v| {
-                        int_total += v;
+                        if (all_int) {
+                            const sum, const overflow = @addWithOverflow(int_total, v);
+                            if (overflow != 0) {
+                                all_int = false;
+                            } else {
+                                int_total = sum;
+                            }
+                        }
                         total += @floatFromInt(v);
                     },
                     else => {
