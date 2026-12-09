@@ -237,6 +237,7 @@ pub const SessionCatalog = struct {
         } else null;
         session.scout = .{
             .library_roots = &inputs.harness.library_roots,
+            .searcher = &inputs.harness.search,
             .io = io,
             .tree = session.disk.tree(),
             .finder = session.trees.finder(),
