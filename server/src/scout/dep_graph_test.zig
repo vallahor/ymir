@@ -1,0 +1,214 @@
+const std = @import("std");
+const testing = std.testing;
+const dep_graph = @import("dep_graph.zig");
+
+fn write_file(io: std.Io, dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
+    if (std.mem.lastIndexOfScalar(u8, rel, '/')) |slash| {
+        try dir.createDirPath(io, rel[0..slash]);
+    }
+    try dir.writeFile(io, .{ .sub_path = rel, .data = content });
+}
+
+fn parse_json(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+}
+
+test "dep_graph: imports resolves paths and supports reverse deps, fan-in, fan-out" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "src/util.zig",
+        \\const std = @import("std");
+        \\pub fn helper() void {}
+        \\
+    );
+    try write_file(io, tmp.dir, "src/main.zig",
+        \\const std = @import("std");
+        \\const util = @import("util.zig");
+        \\const escape = @import("../../../etc/passwd");
+        \\pub fn main() void { util.helper(); }
+        \\
+    );
+    try write_file(io, tmp.dir, "web/lib.ts",
+        \\export function greet() { return "hi"; }
+        \\
+    );
+    try write_file(io, tmp.dir, "web/app.ts",
+        \\import { greet } from "./lib";
+        \\export * from "./lib";
+        \\const fs = require("fs");
+        \\greet();
+        \\
+    );
+    try write_file(io, tmp.dir, "py/pkg/helpers.py", "def run(): pass\n");
+    try write_file(io, tmp.dir, "py/pkg/main.py",
+        \\import os
+        \\from .helpers import run
+        \\
+    );
+    try write_file(io, tmp.dir, "native/local.h", "#pragma once\n");
+    try write_file(io, tmp.dir, "native/mod.c",
+        \\#include <stdio.h>
+        \\#include "local.h"
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. All imports with resolved_path check
+    const all = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = ".",
+    }, .{});
+    try testing.expect(!all.failed);
+    try testing.expect(all.total >= 10);
+
+    var resolved_zig = false;
+    var resolved_ts = false;
+    var resolved_py = false;
+    var resolved_c = false;
+    var escaped_blocked = false;
+    for (all.rows) |r| {
+        const target = r.get("target").?.string;
+        const resolved = r.get("resolved_path").?.string;
+        const path = r.get("path").?.string;
+        if (std.mem.eql(u8, path, "src/main.zig") and std.mem.eql(u8, target, "util.zig")) {
+            try testing.expectEqualStrings("src/util.zig", resolved);
+            resolved_zig = true;
+        }
+        if (std.mem.eql(u8, path, "src/main.zig") and
+            std.mem.eql(u8, target, "../../../etc/passwd"))
+        {
+            try testing.expectEqualStrings("", resolved);
+            escaped_blocked = true;
+        }
+        if (std.mem.eql(u8, path, "web/app.ts") and std.mem.eql(u8, target, "./lib")) {
+            try testing.expectEqualStrings("web/lib.ts", resolved);
+            resolved_ts = true;
+        }
+        if (std.mem.eql(u8, path, "py/pkg/main.py") and std.mem.eql(u8, target, ".helpers")) {
+            try testing.expectEqualStrings("py/pkg/helpers.py", resolved);
+            resolved_py = true;
+        }
+        if (std.mem.eql(u8, path, "native/mod.c") and std.mem.eql(u8, target, "local.h")) {
+            try testing.expectEqualStrings("native/local.h", resolved);
+            resolved_c = true;
+        }
+    }
+    try testing.expect(resolved_zig);
+    try testing.expect(resolved_ts);
+    try testing.expect(resolved_py);
+    try testing.expect(resolved_c);
+    try testing.expect(escaped_blocked);
+
+    // 2. Reverse deps: who imports `src/util.zig`?
+    const rev_where = try parse_json(arena,
+        \\{ "resolved_path": "src/util.zig" }
+    );
+    const rev = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "src/*.zig",
+        .where = rev_where,
+    }, .{});
+    try testing.expectEqual(@as(usize, 1), rev.total);
+    try testing.expectEqualStrings("src/main.zig", rev.rows[0].get("path").?.string);
+
+    // 3. Fan-in by target (`std` is imported by both util.zig and main.zig)
+    const fan_in = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "src/*.zig",
+        .group = &.{"target"},
+        .agg = try parse_json(arena, "{\"count\": \"*\"}"),
+        .order = &.{"-count"},
+    }, .{});
+    try testing.expectEqualStrings("std", fan_in.rows[0].get("target").?.string);
+    try testing.expectEqual(@as(i64, 2), fan_in.rows[0].get("count").?.int);
+
+    // 4. Fan-out by path (`src/main.zig` has 3 imports, `src/util.zig` has 1)
+    const fan_out = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "src/*.zig",
+        .group = &.{"path"},
+        .agg = try parse_json(arena, "{\"count\": \"*\"}"),
+        .order = &.{"-count"},
+    }, .{});
+    try testing.expectEqualStrings("src/main.zig", fan_out.rows[0].get("path").?.string);
+    try testing.expectEqual(@as(i64, 3), fan_out.rows[0].get("count").?.int);
+}
+
+test "dep_graph: callers supports glob, explicit files slice, and TOON fx2 grouped formatting" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try write_file(io, tmp.dir, "src/a.zig",
+        \\pub fn run_a() void {
+        \\    target_fn(1);
+        \\    other_fn();
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "src/b.zig",
+        \\pub fn run_b() void {
+        \\    mod.target_fn(2);
+        \\}
+        \\
+    );
+    try write_file(io, tmp.dir, "src/c.zig",
+        \\pub fn run_c() void {
+        \\    target_fn(3);
+        \\}
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Glob caller search with TOON/fx2 grouped header `"path"[n]{line,enclosing,snippet:raw}:`
+    const res = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .path = "src/*.zig",
+        .callee = "target_fn",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 3), res.total);
+    try testing.expect(std.mem.find(u8, res.text, "summary: 3 callers rows in 3 files") != null);
+    const expected_hdr = "\"src/a.zig\"[1]{line,enclosing,snippet:raw}:";
+    try testing.expect(std.mem.find(u8, res.text, expected_hdr) != null);
+    try testing.expect(std.mem.find(u8, res.text, "\"src/b.zig\"[1]:") != null);
+    try testing.expect(std.mem.find(u8, res.text, "run_a") != null);
+    try testing.expect(std.mem.find(u8, res.text, "run_b") != null);
+
+    // 2. Explicit `files` slice (qid pipelining) scans ONLY specified files
+    const piped = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .callers,
+        .files = &.{ "src/a.zig", "src/b.zig" },
+        .callee = "target_fn",
+    }, .{});
+    try testing.expect(!piped.failed);
+    try testing.expectEqual(@as(usize, 2), piped.files_scanned);
+    try testing.expectEqual(@as(usize, 2), piped.total);
+
+    // 3. JSON entry point + path traversal rejection
+    const json_req = try parse_json(arena,
+        \\{
+        \\  "from": "callers",
+        \\  "path": "src/*.zig",
+        \\  "callee": "other_fn"
+        \\}
+    );
+    const jres = try dep_graph.execute_json(io, arena, tmp.dir, json_req, .{});
+    try testing.expect(!jres.failed);
+    try testing.expectEqual(@as(usize, 1), jres.total);
+    try testing.expectEqualStrings("other_fn", jres.rows[0].get("callee").?.string);
+
+    const bad = try dep_graph.execute(io, arena, tmp.dir, .{
+        .table = .imports,
+        .path = "../escape",
+    }, .{});
+    try testing.expect(bad.failed);
+}

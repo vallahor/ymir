@@ -43,6 +43,15 @@ pub fn is_repo_entity(name: []const u8) bool {
 pub const CommentKind = enum { doc, block, line };
 pub const RefKind = enum { definition, call, use };
 pub const PairKind = enum { string, number, boolean, null, object, array };
+pub const ImportKind = enum {
+    zig_import,
+    import,
+    export_from,
+    require,
+    use,
+    include,
+    using,
+};
 
 pub const SymbolRow = struct {
     path: []const u8,
@@ -85,6 +94,7 @@ pub const ImportRow = struct {
     target: []const u8,
     alias: []const u8,
     text: []const u8,
+    kind: ImportKind = .import,
 };
 
 pub const RefRow = struct {
@@ -420,6 +430,25 @@ pub fn extract_imports(
         }
     }
     return rows.items;
+}
+
+/// Extracts bounded imports across languages using Tree-sitter when a built-in grammar
+/// is available and falling back to line-based extraction otherwise.
+pub fn extract_imports_with_fallback(
+    arena: Allocator,
+    path: []const u8,
+    source: []const u8,
+    stop: ?Stop,
+) Allocator.Error![]const ImportRow {
+    const bounded = if (source.len > SOURCE_BYTES_MAX) source[0..SOURCE_BYTES_MAX] else source;
+    const info = language_for_path(path);
+    if (info.builtin) |builtin| {
+        if (parse_tree_with_stop(builtin, bounded, stop)) |tree| {
+            defer ts.ts_tree_delete(tree);
+            return extract_imports(arena, path, bounded, tree, builtin);
+        }
+    }
+    return fallback_extract_imports(arena, path, bounded);
 }
 
 /// Extracts normalized identifier reference rows across built-in code grammars.
@@ -1357,6 +1386,8 @@ fn extract_import_node(
         import_spec,
         use_declaration,
         import_statement,
+        export_statement,
+        call_expression,
         import_from_statement,
         preproc_include,
         function_call,
@@ -1380,6 +1411,7 @@ fn extract_import_node(
                 .target = target,
                 .alias = alias,
                 .text = line_txt,
+                .kind = .zig_import,
             };
         },
         .go => {
@@ -1393,6 +1425,7 @@ fn extract_import_node(
                 .target = try unquote_string(arena, ts.text(path_node, source)),
                 .alias = if (!ts.ts_node_is_null(name_node)) ts.text(name_node, source) else "",
                 .text = line_txt,
+                .kind = .import,
             };
         },
         .rust => {
@@ -1408,6 +1441,7 @@ fn extract_import_node(
                 .target = std.mem.trim(u8, raw, " \t\r\n;"),
                 .alias = "",
                 .text = line_txt,
+                .kind = .use,
             };
         },
         .python => {
@@ -1423,6 +1457,7 @@ fn extract_import_node(
                     .target = std.mem.trim(u8, raw, " \t\r\n"),
                     .alias = "",
                     .text = line_txt,
+                    .kind = .import,
                 };
             }
             if (import_kind == .import_from_statement) {
@@ -1437,21 +1472,38 @@ fn extract_import_node(
                     .target = std.mem.trim(u8, raw, " \t\r\n"),
                     .alias = "",
                     .text = line_txt,
+                    .kind = .import,
                 };
             }
             return null;
         },
         .javascript, .typescript, .tsx => {
-            if (import_kind != .import_statement) return null;
-            const src_n = ts.ts_node_child_by_field_name(node, "source", 6);
-            if (ts.ts_node_is_null(src_n)) return null;
-            return .{
-                .path = path,
-                .line = start_line,
-                .target = try unquote_string(arena, ts.text(src_n, source)),
-                .alias = "",
-                .text = line_txt,
-            };
+            if (import_kind == .import_statement or import_kind == .export_statement) {
+                const src_n = ts.ts_node_child_by_field_name(node, "source", 6);
+                if (ts.ts_node_is_null(src_n)) return null;
+                return .{
+                    .path = path,
+                    .line = start_line,
+                    .target = try unquote_string(arena, ts.text(src_n, source)),
+                    .alias = "",
+                    .text = line_txt,
+                    .kind = if (import_kind == .export_statement) .export_from else .import,
+                };
+            }
+            if (import_kind == .call_expression) {
+                const callee = callee_of(node, kind, source) orelse return null;
+                if (std.meta.stringToEnum(RequireCallee, callee) != .require) return null;
+                const target = try first_string_child(arena, node, source) orelse return null;
+                return .{
+                    .path = path,
+                    .line = start_line,
+                    .target = target,
+                    .alias = "",
+                    .text = line_txt,
+                    .kind = .require,
+                };
+            }
+            return null;
         },
         .c, .cpp => {
             if (import_kind != .preproc_include) return null;
@@ -1464,6 +1516,7 @@ fn extract_import_node(
                 .target = raw,
                 .alias = "",
                 .text = line_txt,
+                .kind = .include,
             };
         },
         .lua => {
@@ -1477,6 +1530,7 @@ fn extract_import_node(
                 .target = target,
                 .alias = "",
                 .text = line_txt,
+                .kind = .require,
             };
         },
         .java => {
@@ -1487,6 +1541,7 @@ fn extract_import_node(
                 .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
                 .alias = "",
                 .text = line_txt,
+                .kind = .import,
             };
         },
         .csharp => {
@@ -1497,6 +1552,7 @@ fn extract_import_node(
                 .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
                 .alias = "",
                 .text = line_txt,
+                .kind = .using,
             };
         },
         .php => {
@@ -1507,6 +1563,7 @@ fn extract_import_node(
                 .target = std.mem.trim(u8, ts.text(node, source), " \t\r\n;"),
                 .alias = "",
                 .text = line_txt,
+                .kind = .use,
             };
         },
         .ruby => {
@@ -1520,6 +1577,7 @@ fn extract_import_node(
                 .target = target,
                 .alias = "",
                 .text = line_txt,
+                .kind = .require,
             };
         },
         else => return null,
@@ -1850,6 +1908,8 @@ pub fn fallback_extract_imports(
     source: []const u8,
 ) Allocator.Error![]const ImportRow {
     var rows: std.ArrayList(ImportRow) = .empty;
+    const syntax = line_finder.syntax_of(path);
+    var in_go_import_block = false;
     var line_num: u32 = 0;
     var pos: usize = 0;
     while (pos <= source.len and rows.items.len < ROWS_PER_FILE_MAX) {
@@ -1857,21 +1917,271 @@ pub fn fallback_extract_imports(
         const line = std.mem.trim(u8, source[pos..nl], " \t\r");
         line_num += 1;
         const next_pos = if (nl < source.len) nl + 1 else source.len + 1;
-        if (std.mem.startsWith(u8, line, "import ")) {
-            const target = std.mem.trim(u8, line[7..], " \t;\"'");
-            if (target.len > 0) {
+        defer pos = next_pos;
+
+        if (line.len == 0) continue;
+        if (syntax) |s| {
+            if (is_fallback_comment(s, line)) continue;
+        } else if (std.mem.startsWith(u8, line, "//") or std.mem.startsWith(u8, line, "# ")) {
+            continue;
+        }
+
+        // Go grouped import ( ... ) block
+        if (in_go_import_block) {
+            if (std.mem.startsWith(u8, line, ")")) {
+                in_go_import_block = false;
+                continue;
+            }
+            if (extract_quoted_literal(line)) |q| {
+                const alias = std.mem.trim(u8, line[0..q.open_idx], " \t");
+                if (q.value.len > 0) {
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .target = q.value,
+                        .alias = alias,
+                        .text = line,
+                        .kind = .import,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Zig: @import("...")
+        if (std.mem.find(u8, line, "@import(")) |idx| {
+            if (extract_quoted_literal(line[idx + 8 ..])) |q| {
+                if (q.value.len > 0) {
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .target = q.value,
+                        .alias = fallback_zig_alias(line[0..idx]),
+                        .text = line,
+                        .kind = .zig_import,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // C/C++: #include "..." or #include <...>
+        if (std.mem.startsWith(u8, line, "#include")) {
+            const rest = std.mem.trim(u8, line[8..], " \t");
+            if (rest.len >= 3 and (rest[0] == '"' or rest[0] == '<')) {
+                const close: u8 = if (rest[0] == '"') '"' else '>';
+                if (std.mem.findScalarPos(u8, rest, 1, close)) |end_idx| {
+                    const target = rest[1..end_idx];
+                    if (target.len > 0) {
+                        try rows.append(arena, .{
+                            .path = path,
+                            .line = line_num,
+                            .target = target,
+                            .alias = "",
+                            .text = line,
+                            .kind = .include,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Rust: use ...; or pub use ...;
+        if (extract_rust_use(line)) |target| {
+            try rows.append(arena, .{
+                .path = path,
+                .line = line_num,
+                .target = target,
+                .alias = "",
+                .text = line,
+                .kind = .use,
+            });
+            continue;
+        }
+
+        // Python: from <mod> import ...
+        if (std.mem.startsWith(u8, line, "from ")) {
+            if (std.mem.find(u8, line[5..], " import ")) |imp_idx| {
+                const target = std.mem.trim(u8, line[5 .. 5 + imp_idx], " \t");
+                if (target.len > 0) {
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .target = target,
+                        .alias = "",
+                        .text = line,
+                        .kind = .import,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // TS/JS: export ... from "..."
+        if (std.mem.startsWith(u8, line, "export ")) {
+            if (find_from_clause_target(line)) |target| {
                 try rows.append(arena, .{
                     .path = path,
                     .line = line_num,
                     .target = target,
                     .alias = "",
                     .text = line,
+                    .kind = .export_from,
                 });
             }
+            continue;
         }
-        pos = next_pos;
+
+        // TS/JS/Lua/Ruby: require("...") or require('...')
+        if (std.mem.find(u8, line, "require(")) |req_idx| {
+            if (req_idx == 0 or !is_fallback_ident_byte(line[req_idx - 1])) {
+                if (extract_quoted_literal(line[req_idx + 8 ..])) |q| {
+                    if (q.value.len > 0) {
+                        try rows.append(arena, .{
+                            .path = path,
+                            .line = line_num,
+                            .target = q.value,
+                            .alias = "",
+                            .text = line,
+                            .kind = .require,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Go / TS/JS / Python: import ...
+        if (std.mem.startsWith(u8, line, "import(") or std.mem.startsWith(u8, line, "import (")) {
+            if (std.mem.findScalar(u8, line, ')') == null) {
+                in_go_import_block = true;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "import ")) {
+            const rest = std.mem.trim(u8, line[7..], " \t");
+            if (find_from_clause_target(line)) |target| {
+                try rows.append(arena, .{
+                    .path = path,
+                    .line = line_num,
+                    .target = target,
+                    .alias = "",
+                    .text = line,
+                    .kind = .import,
+                });
+            } else if (extract_quoted_literal(rest)) |q| {
+                const alias = std.mem.trim(u8, rest[0..q.open_idx], " \t");
+                if (q.value.len > 0) {
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .target = q.value,
+                        .alias = alias,
+                        .text = line,
+                        .kind = .import,
+                    });
+                }
+            } else {
+                const raw = std.mem.trim(u8, rest, " \t;\"'");
+                const target = if (std.mem.find(u8, raw, " as ")) |as_idx|
+                    std.mem.trim(u8, raw[0..as_idx], " \t")
+                else
+                    raw;
+                if (target.len > 0) {
+                    try rows.append(arena, .{
+                        .path = path,
+                        .line = line_num,
+                        .target = target,
+                        .alias = "",
+                        .text = line,
+                        .kind = .import,
+                    });
+                }
+            }
+        }
     }
     return rows.items;
+}
+
+const QuotedLiteral = struct {
+    open_idx: usize,
+    value: []const u8,
+};
+
+fn extract_quoted_literal(text: []const u8) ?QuotedLiteral {
+    for (text, 0..) |c, i| {
+        if (c == '"' or c == '\'') {
+            var j = i + 1;
+            while (j < text.len) : (j += 1) {
+                if (text[j] == '\\' and j + 1 < text.len) {
+                    j += 1;
+                    continue;
+                }
+                if (text[j] == c) {
+                    return .{ .open_idx = i, .value = text[i + 1 .. j] };
+                }
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
+fn find_from_clause_target(line: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, line, pos, " from ")) |idx| {
+        if (extract_quoted_literal(line[idx + 6 ..])) |q| {
+            if (q.value.len > 0) return q.value;
+        }
+        pos = idx + 6;
+    }
+    return null;
+}
+
+fn fallback_zig_alias(prefix: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, prefix, " \t=");
+    if (trimmed.len == 0) return "";
+    var end = trimmed.len;
+    while (end > 0 and !is_fallback_ident_byte(trimmed[end - 1])) end -= 1;
+    var start = end;
+    while (start > 0 and is_fallback_ident_byte(trimmed[start - 1])) start -= 1;
+    const name = trimmed[start..end];
+    if (std.mem.eql(u8, name, "const") or
+        std.mem.eql(u8, name, "pub") or
+        std.mem.eql(u8, name, "var"))
+    {
+        return "";
+    }
+    return name;
+}
+
+fn extract_rust_use(line: []const u8) ?[]const u8 {
+    var rest = line;
+    if (std.mem.startsWith(u8, rest, "pub(")) {
+        const close = std.mem.findScalar(u8, rest, ')') orelse return null;
+        rest = std.mem.trimStart(u8, rest[close + 1 ..], " \t");
+    } else if (std.mem.startsWith(u8, rest, "pub ")) {
+        rest = std.mem.trimStart(u8, rest[4..], " \t");
+    }
+    if (!std.mem.startsWith(u8, rest, "use ")) return null;
+    const target = std.mem.trim(u8, rest[4..], " \t;");
+    if (target.len == 0) return null;
+    return target;
+}
+
+fn is_fallback_ident_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn is_fallback_comment(syntax: line_finder.Syntax, line: []const u8) bool {
+    return switch (syntax) {
+        .zig, .go, .js, .rust, .c, .odin => std.mem.startsWith(u8, line, "//") or
+            std.mem.startsWith(u8, line, "/*"),
+        .python, .shell, .ruby => std.mem.startsWith(u8, line, "#"),
+        .lua => std.mem.startsWith(u8, line, "--"),
+        .markdown => false,
+    };
 }
 
 pub fn fallback_extract_refs(
