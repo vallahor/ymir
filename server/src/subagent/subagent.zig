@@ -10,6 +10,7 @@ const result_module = @import("result.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const link = @import("link.zig");
 const input_check = @import("input_check.zig");
+const forge_ref = @import("forge_ref.zig");
 pub const strategy = @import("strategy.zig");
 
 const Tool = catalog_module.Tool;
@@ -70,7 +71,7 @@ pub const SUBAGENT_FIELDS = [_][]const u8{
     "accept",   "checks", "goal",  "since",      "scope",   "audience",
     "inline",   "step",   "plan",  "brief",      "model",   "effort",
     "worktree", "group",  "scout", "scout_skip", "lessons", "policy",
-    "metadata",
+    "metadata", "issue",  "pr",    "fix",
 };
 
 const COMMON_PROPS =
@@ -98,7 +99,13 @@ const COMMON_PROPS =
     "\"brief\":{\"type\":\"string\"}," ++
     "\"lessons\":{\"type\":\"string\"}," ++
     "\"policy\":{\"type\":\"object\"}," ++
-    "\"metadata\":{\"type\":\"object\"}";
+    "\"metadata\":{\"type\":\"object\"}," ++
+    "\"issue\":{\"description\":\"GitHub issue ref (#N, owner/repo#N, or URL)\"," ++
+    "\"type\":[\"string\",\"integer\"]}," ++
+    "\"pr\":{\"description\":\"GitHub pull request ref (#N, owner/repo#N, or URL)\"," ++
+    "\"type\":[\"string\",\"integer\"]}," ++
+    "\"fix\":{\"description\":\"GitHub PR or issue ref to fix (#N, owner/repo#N, or URL)\"," ++
+    "\"type\":[\"string\",\"integer\"]}";
 
 pub const SINGLE_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"role\",\"task\"],\"properties\":{" ++
@@ -468,6 +475,7 @@ pub fn decode_start_with_options(
 
     // 2. Validate kind: subagent kinds for subagent role, reviewer kinds for reviewer role.
     var resolved_kind: ?TaskKind = fixed_kind;
+    var explicit_kind_given = false;
     if (obj.get("kind")) |given_kind| {
         if (given_kind != .null) {
             if (sub_role == .specialist) return .{ .refused = KIND_SUBAGENT_ONLY_ERROR };
@@ -488,9 +496,44 @@ pub fn decode_start_with_options(
                 if (k == .summarize) return .{ .refused = KIND_SUMMARIZE_ERROR };
                 resolved_kind = k;
             }
+            explicit_kind_given = true;
             _ = obj.swapRemove("kind");
         } else if (fixed_kind == null) {
             _ = obj.swapRemove("kind");
+        }
+    }
+
+    // 2b. Validate optional GitHub target fields (`issue`, `pr`, `fix`).
+    const saved_issue = take_non_null(obj, "issue");
+    const saved_pr = take_non_null(obj, "pr");
+    const saved_fix = take_non_null(obj, "fix");
+    const has_forge_target = saved_issue != null or saved_pr != null or saved_fix != null;
+    if (has_forge_target) {
+        const raw_target: forge_ref.RawTarget = .{
+            .issue = if (saved_issue) |v| json_to_raw_target(v) orelse
+                return .{ .refused = FORGE_TARGET_TYPE_ERROR } else null,
+            .pr = if (saved_pr) |v| json_to_raw_target(v) orelse
+                return .{ .refused = FORGE_TARGET_TYPE_ERROR } else null,
+            .fix = if (saved_fix) |v| json_to_raw_target(v) orelse
+                return .{ .refused = FORGE_TARGET_TYPE_ERROR } else null,
+        };
+        switch (try forge_ref.parse_target(arena, raw_target)) {
+            .spec => {},
+            .failure => |why| return .{ .refused = why },
+        }
+        const initial_verb = start_verb_of(sub_role, resolved_kind);
+        if (saved_fix != null) {
+            if (sub_role != .subagent or (initial_verb != .code and initial_verb != .fix)) {
+                return .{ .refused = FORGE_FIX_VERB_ERROR };
+            }
+            if (!explicit_kind_given and (resolved_kind == null or resolved_kind == .code)) {
+                resolved_kind = .fix;
+            }
+        } else {
+            switch (initial_verb) {
+                .fix, .code, .investigate, .review => {},
+                else => return .{ .refused = FORGE_TARGET_VERB_ERROR },
+            }
         }
     }
 
@@ -504,9 +547,30 @@ pub fn decode_start_with_options(
             if (v == .string and v.string.len == 0) _ = obj.swapRemove("task");
         }
     }
-    if (try input_check.validate_json(arena, start_verb, obj.*, options)) |detail| {
+    var check_options = options;
+    var injected_task = false;
+    var injected_of = false;
+    if (has_forge_target) {
+        check_options.require_accept = false;
+        check_options.require_scout = false;
+        const missing_task = if (obj.get("task")) |v|
+            v == .null or (v == .string and v.string.len == 0)
+        else
+            true;
+        if (missing_task) {
+            try obj.put(arena, "task", .{ .string = "github target" });
+            injected_task = true;
+        }
+        if (start_verb == .review and obj.get("of") == null) {
+            try obj.put(arena, "of", .{ .string = "github-target" });
+            injected_of = true;
+        }
+    }
+    if (try input_check.validate_json(arena, start_verb, obj.*, check_options)) |detail| {
         return .{ .refused = try input_check.refusal_text(arena, detail) };
     }
+    if (injected_task) _ = obj.swapRemove("task");
+    if (injected_of) _ = obj.swapRemove("of");
 
     if (sub_role == .reviewer and resolved_kind == null) resolved_kind = .review;
     const of_text: []const u8 = if (obj.get("of")) |of_val|
@@ -557,6 +621,9 @@ pub fn decode_start_with_options(
     // 7. Build normalized payload for Coordinator.start_with_options.
     _ = obj.swapRemove("inline");
     _ = obj.swapRemove("specialist");
+    if (saved_issue) |v| try obj.put(arena, "issue", v);
+    if (saved_pr) |v| try obj.put(arena, "pr", v);
+    if (saved_fix) |v| try obj.put(arena, "fix", v);
     if (resolved_kind) |k| {
         try obj.put(arena, "kind", .{ .string = @tagName(k) });
     } else {
@@ -616,6 +683,30 @@ pub fn decode_agent_summarize(
         .specialist = "",
         .payload_json = payload_json,
     } };
+}
+
+const FORGE_TARGET_TYPE_ERROR =
+    "Error: GitHub target (issue, pr, or fix) must be a string or integer.\n" ++
+    "Next step: pass issue=\"#123\", pr=\"#456\", or fix=\"#123\".";
+const FORGE_TARGET_VERB_ERROR =
+    "Error: issue/pr target is only valid on fix, code, investigate, or review.\n" ++
+    "Next step: use subagent.fix{issue=\"#123\"} or subagent.fix{pr=\"#456\"}.";
+const FORGE_FIX_VERB_ERROR =
+    "Error: fix target is only valid on subagent.code or subagent.fix.\n" ++
+    "Next step: use subagent.code{fix=\"#123\"} or subagent.fix{issue=\"#123\"}.";
+
+fn take_non_null(obj: *std.json.ObjectMap, key: []const u8) ?std.json.Value {
+    const val = obj.get(key) orelse return null;
+    _ = obj.swapRemove(key);
+    return if (val == .null) null else val;
+}
+
+fn json_to_raw_target(val: std.json.Value) ?forge_ref.RawValue {
+    return switch (val) {
+        .string => |s| .{ .text = s },
+        .integer => |n| .{ .number = n },
+        else => null,
+    };
 }
 
 fn known_specialist(name: []const u8) bool {

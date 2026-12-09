@@ -14,6 +14,7 @@ const planner = @import("planner.zig");
 const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
 const Coordinator = @import("tools.zig");
+const forge_github = @import("forge_github.zig");
 
 const Run = run_module.Run;
 
@@ -4683,4 +4684,237 @@ test "S7 C24: no_scout fires typed InputRefusal; auto-scout still works" {
         "Scout derived from the files the task names.",
     ) != null);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+}
+
+const ForgeMockRoute = struct {
+    url_suffix: []const u8,
+    response: forge_github.HttpResponse,
+};
+
+const ForgeMockFetcher = struct {
+    routes: []const ForgeMockRoute,
+    calls: u32 = 0,
+
+    fn fetcher(self: *ForgeMockFetcher) forge_github.HttpFetcher {
+        return .{ .context = self, .send_fn = send };
+    }
+
+    fn send(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        request: forge_github.HttpRequest,
+        _: ?*const forge_github.Token,
+    ) std.mem.Allocator.Error!forge_github.HttpResponse {
+        const self: *ForgeMockFetcher = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        for (self.routes) |route| {
+            if (std.mem.endsWith(u8, request.url, route.url_suffix)) {
+                return route.response;
+            }
+        }
+        return .{ .status = 404, .body = "{\"message\":\"Not Found\"}" };
+    }
+};
+
+const FORGE_ISSUE_42_JSON =
+    "{\"number\":42,\"title\":\"Fix crash on empty input\",\"state\":\"open\"," ++
+    "\"body\":\"Reproduce with empty buffer\",\"user\":{\"login\":\"alice\"}," ++
+    "\"labels\":[{\"name\":\"bug\"}]," ++
+    "\"html_url\":\"https://github.com/acme/widget/issues/42\"}";
+
+const FORGE_ISSUE_42_COMMENTS_JSON =
+    "[{\"id\":101,\"user\":{\"login\":\"bob\"}," ++
+    "\"body\":\"Confirmed on latest commit\"," ++
+    "\"html_url\":\"https://github.com/acme/widget/issues/42#issuecomment-101\"," ++
+    "\"created_at\":\"2026-12-01T10:00:00Z\"}]";
+
+const FORGE_PR_88_JSON =
+    "{\"number\":88,\"title\":\"Add smooth scrolling\",\"state\":\"open\",\"draft\":false," ++
+    "\"body\":\"Improves viewport scroll clamping\",\"user\":{\"login\":\"alice\"}," ++
+    "\"head\":{\"ref\":\"feat/scroll\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}," ++
+    "\"base\":{\"ref\":\"main\"},\"labels\":[{\"name\":\"ui\"}]," ++
+    "\"html_url\":\"https://github.com/acme/widget/pull/88\"}";
+
+const FORGE_PR_88_REVIEWS_JSON =
+    "[{\"id\":501,\"user\":{\"login\":\"bob\"},\"path\":\"src/scroll.zig\"," ++
+    "\"line\":42,\"body\":\"Clamp negative delta before casting\"}]";
+
+const FORGE_PR_88_CHECKS_JSON =
+    "{\"check_runs\":[{\"name\":\"ci-scroll-test\",\"status\":\"completed\"," ++
+    "\"conclusion\":\"failure\"," ++
+    "\"details_url\":\"https://github.com/acme/widget/runs/99\"}]}";
+
+const FORGE_ISSUE_123_JSON =
+    "{\"number\":123,\"title\":\"Handle malformed config\",\"state\":\"open\"," ++
+    "\"body\":\"Return error instead of panicking\",\"user\":{\"login\":\"alice\"}," ++
+    "\"labels\":[{\"name\":\"config\"}]," ++
+    "\"html_url\":\"https://github.com/acme/widget/issues/123\"}";
+
+test "forge target: subagent.fix{issue} hydrates brief, auto-names, and starts without task/scout" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    var mock: ForgeMockFetcher = .{
+        .routes = &.{
+            .{ .url_suffix = "/repos/acme/widget/issues/42", .response = .{
+                .status = 200,
+                .body = FORGE_ISSUE_42_JSON,
+            } },
+            .{ .url_suffix = "/repos/acme/widget/issues/42/comments?per_page=30", .response = .{
+                .status = 200,
+                .body = FORGE_ISSUE_42_COMMENTS_JSON,
+            } },
+        },
+    };
+    rig.coordinator.forge_env = .{
+        .fetcher = mock.fetcher(),
+        .repo_override = .{ .owner = "acme", .name = "widget" },
+    };
+
+    const res = try rig.go(
+        "local r = subagent.fix{issue='#42'}; " ++
+            "assert(r.target_ref == '#42'); " ++
+            "assert(r.target_kind == 'issue'); " ++
+            "assert(r.target_number == 42); " ++
+            "return r.text",
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "[#42]") != null);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqualStrings("fix-issue-42", run.name);
+    try testing.expectEqual(run_module.TaskKind.fix, run.kind);
+    try testing.expect(std.mem.find(u8, run.task, "<github_context>") != null);
+    try testing.expect(std.mem.find(u8, run.task, "Fix crash on empty input") != null);
+    try testing.expect(std.mem.find(u8, run.task, "Confirmed on latest commit") != null);
+}
+
+test "forge target: subagent.fix{pr, task} hydrates PR checks, review comments, and user task" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    var mock: ForgeMockFetcher = .{
+        .routes = &.{
+            .{ .url_suffix = "/repos/acme/widget/pulls/88", .response = .{
+                .status = 200,
+                .body = FORGE_PR_88_JSON,
+            } },
+            .{ .url_suffix = "/repos/acme/widget/pulls/88/comments?per_page=30", .response = .{
+                .status = 200,
+                .body = FORGE_PR_88_REVIEWS_JSON,
+            } },
+            .{
+                .url_suffix = "/repos/acme/widget/commits/" ++
+                    "0123456789abcdef0123456789abcdef01234567/check-runs?per_page=30",
+                .response = .{ .status = 200, .body = FORGE_PR_88_CHECKS_JSON },
+            },
+        },
+    };
+    rig.coordinator.forge_env = .{
+        .fetcher = mock.fetcher(),
+        .repo_override = .{ .owner = "acme", .name = "widget" },
+    };
+
+    const res = try rig.go(
+        "local r = subagent.fix{pr='#88', task='fix the failing CI test'}; " ++
+            "assert(r.target_ref == 'PR #88'); " ++
+            "assert(r.target_kind == 'pr'); " ++
+            "assert(r.target_number == 88); " ++
+            "return r.text",
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "[PR #88]") != null);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqualStrings("fix-pr-88", run.name);
+    try testing.expectEqual(run_module.TaskKind.fix, run.kind);
+    try testing.expect(std.mem.find(u8, run.task, "fix the failing CI test") != null);
+    try testing.expect(std.mem.find(u8, run.task, "ci-scroll-test") != null);
+    try testing.expect(std.mem.find(u8, run.task, "Clamp negative delta") != null);
+    try testing.expect(std.mem.find(u8, run.task, "<github_context>") != null);
+}
+
+test "forge target: subagent.code{fix} falls back from 404 PR to issue and defaults kind to fix" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    var mock: ForgeMockFetcher = .{
+        .routes = &.{
+            .{ .url_suffix = "/repos/acme/widget/issues/123", .response = .{
+                .status = 200,
+                .body = FORGE_ISSUE_123_JSON,
+            } },
+            .{ .url_suffix = "/repos/acme/widget/issues/123/comments?per_page=30", .response = .{
+                .status = 200,
+                .body = "[]",
+            } },
+        },
+    };
+    rig.coordinator.forge_env = .{
+        .fetcher = mock.fetcher(),
+        .repo_override = .{ .owner = "acme", .name = "widget" },
+    };
+
+    const res = try rig.go(
+        "local r = subagent.code{fix='#123'}; " ++
+            "assert(r.target_ref == '#123'); " ++
+            "assert(r.target_kind == 'issue'); " ++
+            "return r.text",
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqualStrings("fix-issue-123", run.name);
+    try testing.expectEqual(run_module.TaskKind.fix, run.kind);
+    try testing.expect(std.mem.find(u8, run.task, "Handle malformed config") != null);
+    try testing.expect(mock.calls >= 2);
+}
+
+test "forge target: conflicting, malformed, and 404 targets fail cleanly without starting runs" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    var mock: ForgeMockFetcher = .{ .routes = &.{} };
+    rig.coordinator.forge_env = .{
+        .fetcher = mock.fetcher(),
+        .repo_override = .{ .owner = "acme", .name = "widget" },
+    };
+
+    // 1. Conflicting issue + pr rejected at decode without HTTP calls.
+    const conflict = try rig.go(
+        "local ok, why = pcall(subagent.fix, {issue='#42', pr='#88'}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expect(!conflict.failed);
+    try testing.expect(std.mem.find(u8, conflict.text, "Error:") != null);
+    try testing.expect(std.mem.find(u8, conflict.text, "Next step:") != null);
+    try testing.expectEqual(@as(u32, 0), mock.calls);
+
+    // 2. Malformed ref rejected at decode without HTTP calls.
+    const bad_ref = try rig.go(
+        "local ok, why = pcall(subagent.fix, {issue='not-a-valid-ref'}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expect(!bad_ref.failed);
+    try testing.expect(std.mem.find(u8, bad_ref.text, "Error:") != null);
+    try testing.expect(std.mem.find(u8, bad_ref.text, "Next step:") != null);
+    try testing.expectEqual(@as(u32, 0), mock.calls);
+
+    // 3. API 404 returns actionable error and starts zero runs.
+    const not_found = try rig.go(
+        "local ok, why = pcall(subagent.fix, {issue='#999'}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expect(!not_found.failed);
+    try testing.expect(std.mem.find(u8, not_found.text, "Error:") != null);
+    try testing.expect(std.mem.find(u8, not_found.text, "404") != null);
+    try testing.expect(std.mem.find(u8, not_found.text, "Next step:") != null);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }

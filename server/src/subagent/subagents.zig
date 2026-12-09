@@ -91,4 +91,5 @@ test {
     _ = @import("strategy_test.zig");
     _ = @import("forge_github.zig");
     _ = @import("forge_ref.zig");
+    _ = @import("../codemode/forge_helpers.zig");
 }

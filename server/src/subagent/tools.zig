@@ -9,6 +9,7 @@
 const Coordinator = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const catalog_module = @import("../codemode/catalog.zig");
@@ -44,6 +45,8 @@ const git_facts = @import("git_facts.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
+const forge_github = @import("forge_github.zig");
+const forge_ref = @import("forge_ref.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -86,6 +89,14 @@ wait_scope: ?catalog_module.WaitScope = null,
 /// The caller's policy in force, which a subagent's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
+/// Optional GitHub forge overrides; production resolves repo from git origin and token from env.
+forge_env: ForgeEnv = .{},
+
+pub const ForgeEnv = struct {
+    fetcher: ?forge_github.HttpFetcher = null,
+    repo_override: ?forge_github.RepoRef = null,
+    token_override: ?[]const u8 = null,
+};
 
 pub const Name = enum {
     subagent,
@@ -1092,6 +1103,9 @@ const StartArgs = struct {
     audience: []const u8 = "",
     plan: ?std.json.Value = null,
     brief: []const u8 = "",
+    issue: ?std.json.Value = null,
+    pr: ?std.json.Value = null,
+    fix: ?std.json.Value = null,
 };
 
 const METADATA_VERSION = 1;
@@ -1171,7 +1185,7 @@ pub fn start_child_json(
     for ([_][]const u8{
         "task",     "kind",    "name",  "step",       "of",    "model",    "effort",
         "worktree", "group",   "scout", "scout_skip", "query", "metadata", "policy",
-        "agent",    "lessons",
+        "agent",    "lessons", "issue", "pr",         "fix",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -1454,18 +1468,36 @@ fn start_with_options(
         // The run row is the record of the first start: a repeat starts nothing.
         if (try db_module.run_get(coordinator.db, arena, request_run)) |first| {
             // The row keeps no name source: a repeat gives no rename line.
-            return started_result(arena, &first, false, args);
+            return started_result(arena, &first, false, args, null);
         }
     }
     try coordinator.may_call(arena, .start);
-    if (explicit_kind != .eval and explicit_kind != .summarize and blank_task(args.task))
+    const hydrated_target: ?forge_ref.HydratedTarget = switch (try coordinator.hydrate_forge_args(
+        arena,
+        args,
+    )) {
+        .none => null,
+        .target => |target_info| target_info,
+        .failure => |why| return .{ .text = why, .failed = true },
+    };
+    const effective_explicit_kind: ?run_module.TaskKind = explicit_kind orelse
+        if (args.fix != null and args.fix.? != .null) .fix else null;
+    const effective_task: []const u8 = if (hydrated_target) |ht| ht.brief else args.task;
+    if (effective_explicit_kind != .eval and
+        effective_explicit_kind != .summarize and
+        blank_task(effective_task))
+    {
         return coordinator.refuse(arena, "subagent start: the task is empty", .{});
+    }
     if (options != null) if (args.scout) |given| {
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
             return .{ .text = "subagent: scout must contain 1..4 selected slices", .failed = true };
     };
     // A name never refuses a start: an unusable one gives way to the step title or the task.
     var name = try subagent_name.standard(arena, args.name) orelse "";
+    if (name.len == 0) if (hydrated_target) |ht| {
+        name = ht.lane_name;
+    };
     var step_kind: ?run_module.TaskKind = null;
     if (args.step != 0) {
         const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
@@ -1476,7 +1508,7 @@ fn start_with_options(
         sub_role,
         declared.role,
         args.of,
-        explicit_kind,
+        effective_explicit_kind,
         step_kind,
     ) catch return coordinator.refuse(
         arena,
@@ -1484,7 +1516,7 @@ fn start_with_options(
         .{},
     );
     const task_kind = resolve_task_kind(
-        explicit_kind,
+        effective_explicit_kind,
         step_kind,
         role,
         declared.specialty,
@@ -1584,16 +1616,25 @@ fn start_with_options(
         }
         break :review_cwd coordinator.caller.cwd;
     } else coordinator.caller.cwd;
+    const effective_scout_skip: ?[]const u8 = if (args.scout_skip != null)
+        args.scout_skip
+    else if (hydrated_target != null and args.scout == null and args.query == null)
+        "hydrated from GitHub target"
+    else
+        null;
     const scout_text: []const u8 = if (is_eval or is_summarize) "" else blk: {
         const scout = try start_scout.prepare_with(
             arena,
             coordinator.scout,
             args.scout,
-            args.scout_skip,
-            args.task,
+            effective_scout_skip,
+            effective_task,
             .{
                 .root = if (is_review) run_cwd else null,
-                .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
+                .skip_policy = if (is_review or hydrated_target != null)
+                    .allow_named_source
+                else
+                    .refuse_named_source,
                 .verb = start_verb,
                 .query = args.query,
             },
@@ -1620,8 +1661,8 @@ fn start_with_options(
         }
     else
         &.{};
-    const name_source = if (!blank_task(args.task))
-        args.task
+    const name_source = if (!blank_task(effective_task))
+        effective_task
     else if (!blank_task(args.goal))
         args.goal
     else if (target) |of|
@@ -1703,16 +1744,16 @@ fn start_with_options(
     else if (args.of.len != 0)
         try coordinator.reviewer_task(
             arena,
-            args.task,
+            effective_task,
             if (target) |of| of.plan else 0,
             if (target) |of| of.step else 0,
             step_plan,
             args.step,
         )
     else if (args.step != 0)
-        try coordinator.step_task(arena, args.task, id, step_plan, args.step, task_kind)
+        try coordinator.step_task(arena, effective_task, id, step_plan, args.step, task_kind)
     else
-        args.task;
+        effective_task;
     const run_model = if (explicit_model.len > 0)
         explicit_model
     else if (is_summarize)
@@ -1761,7 +1802,147 @@ fn start_with_options(
             coordinator.clock.wall_ms(),
         );
     }
-    return started_result(arena, &run, named.source == .fallback, args);
+    const hydrated_meta: ?HydratedMeta = if (hydrated_target) |ht| .{
+        .kind = ht.kind,
+        .number = ht.number,
+        .repo = ht.repo,
+        .chip = switch (ht.kind) {
+            .pr => try arena.print("PR #{d}", .{ht.number}),
+            .issue => try arena.print("#{d}", .{ht.number}),
+        },
+    } else null;
+    var effective_args = args;
+    effective_args.scout_skip = effective_scout_skip;
+    return started_result(arena, &run, named.source == .fallback, effective_args, hydrated_meta);
+}
+
+const HydratedMeta = struct {
+    kind: forge_ref.ResolvedKind,
+    number: u32,
+    repo: forge_github.RepoRef,
+    chip: []const u8,
+};
+
+const ForgeHydrateResult = union(enum) {
+    none,
+    target: forge_ref.HydratedTarget,
+    failure: []const u8,
+};
+
+fn raw_target_from_json(value: ?std.json.Value) error{BadTarget}!?forge_ref.RawValue {
+    const v = value orelse return null;
+    return switch (v) {
+        .null => null,
+        .string => |s| .{ .text = s },
+        .integer => |n| .{ .number = n },
+        else => error.BadTarget,
+    };
+}
+
+fn hydrate_forge_args(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args: StartArgs,
+) Allocator.Error!ForgeHydrateResult {
+    const raw_issue = raw_target_from_json(args.issue) catch return .{
+        .failure = "Error: GitHub issue target must be a string or integer.\n" ++
+            "Next step: pass issue=\"#123\" or issue=123.",
+    };
+    const raw_pr = raw_target_from_json(args.pr) catch return .{
+        .failure = "Error: GitHub PR target must be a string or integer.\n" ++
+            "Next step: pass pr=\"#456\" or pr=456.",
+    };
+    const raw_fix = raw_target_from_json(args.fix) catch return .{
+        .failure = "Error: GitHub fix target must be a string or integer.\n" ++
+            "Next step: pass fix=\"#123\" or fix=123.",
+    };
+    if (raw_issue == null and raw_pr == null and raw_fix == null) return .none;
+
+    const spec = switch (try forge_ref.parse_target(arena, .{
+        .issue = raw_issue,
+        .pr = raw_pr,
+        .fix = raw_fix,
+    })) {
+        .spec => |s| s,
+        .failure => |why| return .{ .failure = why },
+    };
+
+    const default_repo: ?forge_github.RepoRef = coordinator.forge_env.repo_override orelse
+        try coordinator.resolve_origin_repo(arena);
+
+    var token_buf: forge_github.Token = .{};
+    defer token_buf.clear();
+    const token_ptr: ?*const forge_github.Token = blk: {
+        const raw_token = coordinator.resolve_forge_token() orelse break :blk null;
+        token_buf = forge_github.Token.init(raw_token) catch break :blk null;
+        break :blk &token_buf;
+    };
+
+    const user_task: ?[]const u8 = if (!blank_task(args.task)) args.task else null;
+    if (coordinator.forge_env.fetcher) |fetcher| {
+        return switch (try forge_ref.hydrate_target(
+            arena,
+            fetcher,
+            default_repo,
+            spec,
+            token_ptr,
+            user_task,
+        )) {
+            .target => |t| .{ .target = t },
+            .failure => |why| .{ .failure = why },
+        };
+    }
+
+    const io = coordinator.io orelse return .{
+        .failure = "Error: cannot hydrate GitHub target without an HTTP transport.\n" ++
+            "Next step: configure coordinator I/O or inject a mock forge fetcher in tests.",
+    };
+    var http_client: std.http.Client = .{ .allocator = arena, .io = io };
+    defer http_client.deinit();
+    var std_fetcher: forge_github.StdHttpFetcher = .{ .client = &http_client };
+    return switch (try forge_ref.hydrate_target(
+        arena,
+        std_fetcher.fetcher(),
+        default_repo,
+        spec,
+        token_ptr,
+        user_task,
+    )) {
+        .target => |t| .{ .target = t },
+        .failure => |why| .{ .failure = why },
+    };
+}
+
+fn resolve_origin_repo(
+    coordinator: *const Coordinator,
+    arena: Allocator,
+) Allocator.Error!?forge_github.RepoRef {
+    const io = coordinator.io orelse return null;
+    const cwd = if (coordinator.caller.cwd.len > 0)
+        coordinator.caller.cwd
+    else if (coordinator.root.len > 0)
+        coordinator.root
+    else
+        return null;
+    const origin = try git(arena, io, cwd, &.{ "remote", "get-url", "origin" }) orelse
+        return null;
+    return forge_github.repo_from_origin(origin) catch null;
+}
+
+fn resolve_forge_token(coordinator: *const Coordinator) ?[]const u8 {
+    if (coordinator.forge_env.token_override) |tok| {
+        return if (tok.len > 0) tok else null;
+    }
+    if (builtin.is_test) return null;
+    if (std.c.getenv("GITHUB_TOKEN")) |ptr| {
+        const val = std.mem.span(ptr);
+        if (val.len > 0) return val;
+    }
+    if (std.c.getenv("GH_TOKEN")) |ptr| {
+        const val = std.mem.span(ptr);
+        if (val.len > 0) return val;
+    }
+    return null;
 }
 
 /// The task of a subagent started for step `n` of plan `plan_id`: its own task, the done contract,
@@ -2545,6 +2726,7 @@ fn started_result(
     run: *const Run,
     unnamed: bool,
     args: StartArgs,
+    hydrated_meta: ?HydratedMeta,
 ) Allocator.Error!Result {
     const id = run.id;
     const tree = if (run.worktree)
@@ -2570,12 +2752,28 @@ fn started_result(
         try arena.print("subagent, {t}", .{run.role})
     else
         @tagName(run.role);
+    const target_tag = if (hydrated_meta) |meta|
+        try arena.print(" [{s}]", .{meta.chip})
+    else
+        "";
+    const details_json = if (hydrated_meta) |meta| blk: {
+        const repo_slug = try arena.print("{s}/{s}", .{ meta.repo.owner, meta.repo.name });
+        break :blk try std.json.Stringify.valueAlloc(arena, .{
+            .run = id,
+            .role = @tagName(run.role),
+            .target_ref = meta.chip,
+            .target_kind = @tagName(meta.kind),
+            .target_number = meta.number,
+            .target_repo = repo_slug,
+        }, .{});
+    } else try arena.print("{{\"run\":\"{s}\",\"role\":\"{t}\"}}", .{ id, run.role });
     return .{
         .text = try arena.print(
-            "Started {s} ({s}) {s}. You get a message when it ends; keep working meanwhile.{s}{s}",
-            .{ id, role_tag, tree, note, rename },
+            "Started {s} ({s}){s} {s}. You get a message when it ends; " ++
+                "keep working meanwhile.{s}{s}",
+            .{ id, role_tag, target_tag, tree, note, rename },
         ),
-        .details_json = try arena.print("{{\"run\":\"{s}\",\"role\":\"{t}\"}}", .{ id, run.role }),
+        .details_json = details_json,
     };
 }
 
