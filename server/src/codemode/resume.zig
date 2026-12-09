@@ -19,12 +19,14 @@ const Effect = @import("catalog.zig").Effect;
 const Eval = eval.Eval;
 const Value = value.Value;
 
-/// A kept run goes this long after its stop.
+/// A kept failed run goes this long after its stop.
 pub const KEEP_TTL_MS: i64 = 10 * 60 * 1000;
+/// A kept waiting run stays resumable longer so `continue{run="rN"}` does not race expiry.
+pub const WAIT_TTL_MS: i64 = 30 * 60 * 1000;
 /// A run whose memory is larger is not kept.
 pub const KEEP_ARENA_MAX: usize = 64 << 20;
-/// A run is kept only when the failed statement and the text after it hold this many bytes:
-/// the text a resume does not send again.
+/// A failed run is kept only when the failed statement and the text after it hold this many
+/// bytes: the text a resume does not send again. Waiting runs are always kept.
 pub const RESUME_MIN_REST: usize = 1024;
 /// The stop report's example holds a statement up to this many bytes.
 pub const EXAMPLE_MAX: usize = 600;
@@ -34,8 +36,32 @@ pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", co
 pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
     "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or " ++
     "resume{run=\"rN\", oldText=[[...]], newText=[[...]]} in place of code (no replace)";
+pub const CONTINUE_ALONE = "continue{} is a whole script: send continue{run=\"rN\"} as the " ++
+    "only statement";
+pub const CONTINUE_USAGE = "continue: send continue{run=\"rN\"} with a constant run id string";
 /// The head of a resume that did not run: a script error, as for any script.
 pub const REFUSED_HEAD = "script error";
+
+/// Why a run is kept: a failed statement needing a fix, or a waiting statement held at threshold.
+pub const KeepKind = enum {
+    failed,
+    waiting,
+};
+
+/// Whether a stopped run should stay in the session slot. Waiting runs are always kept regardless
+/// of `RESUME_MIN_REST` so even a 1-line wait block resumes via `continue{run="rN"}`.
+pub fn should_keep(
+    kind: KeepKind,
+    rest_bytes: usize,
+    arena_bytes: usize,
+    guard_over: bool,
+) bool {
+    if (guard_over or arena_bytes > KEEP_ARENA_MAX) return false;
+    return switch (kind) {
+        .waiting => true,
+        .failed => rest_bytes >= RESUME_MIN_REST,
+    };
+}
 
 const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement) must change: " ++
     "one call resume{{run=\"r{d}\", code=[[...]]}} runs your code in place of s{d}{s}; {s}. " ++
@@ -55,6 +81,7 @@ pub const Why = enum {
     fold,
     end,
     ttl,
+    wait_ttl,
     done,
     stop,
     memory,
@@ -66,6 +93,7 @@ pub const Why = enum {
             .fold => "a fold dropped it",
             .end => "the session ended",
             .ttl => "10 minutes passed since the stop",
+            .wait_ttl => "30 minutes passed since the wait paused",
             .done => "its resume ran to the end",
             .stop => "its resume stopped where it cannot resume",
             .memory => "its memory passed 64 MiB",
@@ -87,6 +115,8 @@ pub const Kept = struct {
     /// The main chunk's slots at the stop.
     slots: []const Value = &.{},
     id: u32 = 0,
+    /// Why this run is kept: failed statement vs waiting statement held at threshold.
+    kind: KeepKind = .failed,
     /// The stop: the statement that failed (or whose outcome stopped the run), and the
     /// statement that did not start after an outcome stop (`insert`), 0-based.
     at: u32 = 0,
@@ -113,6 +143,14 @@ pub const Kept = struct {
     /// The source of the run as it ran last.
     pub fn source(k: *const Kept) []const u8 {
         return k.tree.source;
+    }
+
+    /// Expiry window for this kept run.
+    pub fn ttl_ms(k: *const Kept) i64 {
+        return switch (k.kind) {
+            .failed => KEEP_TTL_MS,
+            .waiting => WAIT_TTL_MS,
+        };
     }
 };
 
@@ -174,17 +212,28 @@ pub const Slot = struct {
     pub fn take(slot: *Slot, arena: Allocator, id: u32, now_ms: ?i64) Allocator.Error!Taken {
         const k = slot.kept orelse return .{ .refused = try gone(arena, id, slot.why.text()) };
         if (k.id != id) return .{
-            .refused = try arena.print(
-                "run r{d} is gone (the kept run is r{d}); send resume{{run=\"r{d}\", ...}} or " ++
-                    "the whole script",
-                .{ id, k.id, k.id },
-            ),
+            .refused = switch (k.kind) {
+                .failed => try arena.print(
+                    "run r{d} is gone (the kept run is r{d}); send resume{{run=\"r{d}\", ...}} " ++
+                        "or the whole script",
+                    .{ id, k.id, k.id },
+                ),
+                .waiting => try arena.print(
+                    "run r{d} is gone (the kept wait run is r{d}); send " ++
+                        "continue{{run=\"r{d}\"}} or the whole script",
+                    .{ id, k.id, k.id },
+                ),
+            },
         };
         if (now_ms) |now| {
             if (k.stamp_ms) |stamp| {
-                if (now - stamp > KEEP_TTL_MS) {
-                    slot.drop(.ttl);
-                    return .{ .refused = try gone(arena, id, Why.ttl.text()) };
+                if (now - stamp > k.ttl_ms()) {
+                    const why: Why = switch (k.kind) {
+                        .failed => .ttl,
+                        .waiting => .wait_ttl,
+                    };
+                    slot.drop(why);
+                    return .{ .refused = try gone(arena, id, why.text()) };
                 }
             }
         }
@@ -199,8 +248,26 @@ fn gone(arena: Allocator, id: u32, why: []const u8) Allocator.Error![]const u8 {
 
 // ---- the call
 
+/// Which global call form triggered resumption.
+pub const CallKind = enum {
+    resume_call,
+    continue_call,
+};
+
+/// How a resumed run executes against the kept script.
+pub const ResumeMode = enum {
+    /// Replace statements with `code`.
+    replace,
+    /// Patch text from the failed statement on with `oldText`/`newText`.
+    patch,
+    /// Re-execute the kept waiting statement verbatim with preserved locals.
+    continue_wait,
+};
+
 pub const Args = struct {
     id: u32,
+    mode: ResumeMode = .replace,
+    call: CallKind = .resume_call,
     code: []const u8 = "",
     replace: []const u8 = "",
     /// oldText and newText in place of code.
@@ -210,26 +277,58 @@ pub const Args = struct {
 };
 
 pub const Form = union(enum) {
-    /// Not a resume: the script runs whole.
+    /// Not a resume or continue: the script runs whole.
     other,
-    /// The arguments are wrong (RESUME_USAGE).
+    /// The arguments are wrong (RESUME_USAGE / CONTINUE_USAGE).
     usage,
-    /// resume inside a longer script (RESUME_ALONE).
+    /// resume or continue inside a longer script (RESUME_ALONE / CONTINUE_ALONE).
     alone,
     args: Args,
 };
 
-/// A script that starts with the resume call: its arguments stream to the end before any
-/// statement runs (stream.zig).
-pub fn is_resume(code: []const u8) bool {
+/// Parsed arguments of a bare `continue{run="rN"}` call.
+pub const ContinueSpec = struct {
+    id: u32,
+
+    pub fn to_args(spec: ContinueSpec) Args {
+        return .{ .id = spec.id, .mode = .continue_wait, .call = .continue_call };
+    }
+};
+
+pub const ContinueForm = union(enum) {
+    /// Not a continue call.
+    other,
+    /// Invalid arguments (CONTINUE_USAGE).
+    usage,
+    /// continue inside a longer script (CONTINUE_ALONE).
+    alone,
+    spec: ContinueSpec,
+};
+
+fn starts_with_call(code: []const u8, name: []const u8) bool {
     const text = std.mem.trimStart(u8, code, " \t\r\n");
-    const name = "resume";
     if (!std.mem.startsWith(u8, text, name) or text.len == name.len) return false;
     return switch (text[name.len]) {
         '{', '(', ' ', '\t', '\n', '\r' => true,
         else => false,
     };
 }
+
+/// A script that starts with `continue{...}`: its arguments stream to the end before running.
+pub fn is_continue(code: []const u8) bool {
+    return starts_with_call(code, "continue");
+}
+
+/// A script that starts with `resume{...}` or `continue{...}`: its arguments stream to the end
+/// before any statement runs (stream.zig).
+pub fn is_resume(code: []const u8) bool {
+    return starts_with_call(code, "resume") or starts_with_call(code, "continue");
+}
+
+const CALLS = std.StaticStringMap(CallKind).initComptime(.{
+    .{ "resume", .resume_call },
+    .{ "continue", .continue_call },
+});
 
 const Field = enum { run, code, replace, old_text, new_text };
 const FIELDS = std.StaticStringMap(Field).initComptime(.{
@@ -240,27 +339,74 @@ const FIELDS = std.StaticStringMap(Field).initComptime(.{
     .{ "newText", .new_text },
 });
 
-/// What a script is: the one statement resume{...} with constant strings, another use of
-/// the global resume, or another script. The texts live in `arena`.
-pub fn form(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!Form {
-    if (std.mem.find(u8, code, "resume") == null) return .other;
+const SingleCall = struct {
+    node: NodeId,
+    kind: CallKind,
+};
+
+/// Parses a bare `continue{run="rN"}` script. Returns `.other` for scripts that do not reference
+/// the global `continue`, `.alone` if mixed with other statements, and `.usage` on bad arguments.
+pub fn parse_continue(
+    gpa: Allocator,
+    arena: Allocator,
+    code: []const u8,
+) Allocator.Error!ContinueForm {
+    if (std.mem.find(u8, code, "continue") == null) return .other;
     var parser: Parser = undefined;
     parser.init(gpa);
     defer parser.deinit();
     if (!try parser.parse(code, .{})) return .other;
     const tree = &parser.ast;
+    if (!has_global(tree, .continue_call)) return .other;
+    const single = only_call(tree) orelse return .alone;
+    if (single.kind != .continue_call) return .alone;
+    return switch (try args_of(arena, tree, single.node, .continue_call)) {
+        .args => |args| .{ .spec = .{ .id = args.id } },
+        .usage => .usage,
+        .alone => .alone,
+        .other => .other,
+    };
+}
+
+/// What a script is: the one statement `resume{...}` or `continue{run="rN"}` with constant
+/// strings, another use of the global resume/continue, or another script. Texts live in `arena`.
+pub fn form(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!Form {
+    if (std.mem.find(u8, code, "resume") == null and
+        std.mem.find(u8, code, "continue") == null) return .other;
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (!try parser.parse(code, .{})) return .other;
+    const tree = &parser.ast;
+    if (!has_any_control_global(tree)) return .other;
+    const single = only_call(tree) orelse return .alone;
+    return args_of(arena, tree, single.node, single.kind);
+}
+
+fn has_global(tree: *const Ast, target: CallKind) bool {
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, id| {
         if (kind != .global) continue;
         const name = tree.get(@intCast(id), .name);
-        if (name != 0 and std.mem.eql(u8, tree.name_text(name), "resume")) break;
-    } else return .other;
-    const call = only_call(tree) orelse return .alone;
-    return args_of(arena, tree, call);
+        if (name == 0) continue;
+        if (CALLS.get(tree.name_text(name)) == target) return true;
+    }
+    return false;
 }
 
-/// The call node of a chunk that is one call of the global resume; null: another chunk.
-fn only_call(tree: *const Ast) ?NodeId {
+fn has_any_control_global(tree: *const Ast) bool {
+    const kinds = tree.nodes.items(.kind);
+    for (kinds, 0..) |kind, id| {
+        if (kind != .global) continue;
+        const name = tree.get(@intCast(id), .name);
+        if (name == 0) continue;
+        if (CALLS.get(tree.name_text(name)) != null) return true;
+    }
+    return false;
+}
+
+/// The call node of a chunk that is one call of global `resume` or `continue`; null otherwise.
+fn only_call(tree: *const Ast) ?SingleCall {
     const nodes = tree.nodes.slice();
     const statements = tree.span_ids(tree.get(tree.body, .list));
     if (statements.len != 1) return null;
@@ -270,11 +416,23 @@ fn only_call(tree: *const Ast) ?NodeId {
     if (nodes.items(.kind)[call] != .call) return null;
     const callee = tree.get(call, .a);
     if (nodes.items(.kind)[callee] != .global) return null;
-    if (!std.mem.eql(u8, tree.name_text(tree.get(callee, .name)), "resume")) return null;
-    return call;
+    const call_kind = CALLS.get(tree.name_text(tree.get(callee, .name))) orelse return null;
+    return .{ .node = call, .kind = call_kind };
 }
 
-fn args_of(arena: Allocator, tree: *const Ast, call: NodeId) Allocator.Error!Form {
+fn parse_run_id(run: []const u8) ?u32 {
+    if (run.len < 2 or run[0] != 'r') return null;
+    const id = std.fmt.parseInt(u32, run[1..], 10) catch return null;
+    if (id == 0) return null;
+    return id;
+}
+
+fn args_of(
+    arena: Allocator,
+    tree: *const Ast,
+    call: NodeId,
+    call_kind: CallKind,
+) Allocator.Error!Form {
     const nodes = tree.nodes.slice();
     const kinds = nodes.items(.kind);
     const list = tree.span_ids(tree.get(call, .list));
@@ -284,7 +442,7 @@ fn args_of(arena: Allocator, tree: *const Ast, call: NodeId) Allocator.Error!For
     const keys = tree.span_ids(tree.get(table, .list2));
     if (keys.len != values.len) return .usage;
     var run: []const u8 = "";
-    var args: Args = .{ .id = 0 };
+    var args: Args = .{ .id = 0, .call = call_kind };
     var has_code = false;
     var has_new = false;
     for (keys, values) |key, item| {
@@ -308,13 +466,28 @@ fn args_of(arena: Allocator, tree: *const Ast, call: NodeId) Allocator.Error!For
             },
         }
     }
-    if (has_code == args.patch) return .usage;
-    if (args.patch and (!has_new or args.replace.len > 0 or args.old_text.len == 0)) return .usage;
-    if (!args.patch and has_new) return .usage;
-    if (run.len < 2 or run[0] != 'r') return .usage;
-    args.id = std.fmt.parseInt(u32, run[1..], 10) catch return .usage;
-    if (args.id == 0) return .usage;
-    return .{ .args = args };
+    args.id = parse_run_id(run) orelse return .usage;
+    switch (call_kind) {
+        .continue_call => {
+            if (has_code or args.patch or has_new or args.replace.len > 0) return .usage;
+            args.mode = .continue_wait;
+            return .{ .args = args };
+        },
+        .resume_call => {
+            if (!has_code and !args.patch) {
+                if (has_new or args.replace.len > 0) return .usage;
+                args.mode = .continue_wait;
+                return .{ .args = args };
+            }
+            if (has_code and args.patch) return .usage;
+            if (args.patch and (!has_new or args.replace.len > 0 or args.old_text.len == 0)) {
+                return .usage;
+            }
+            if (!args.patch and has_new) return .usage;
+            args.mode = if (args.patch) .patch else .replace;
+            return .{ .args = args };
+        },
+    }
 }
 
 /// The statements `replace` names over `n`: [a, b), 0-based. "sA", "sA-sB" or "sA-" (through
@@ -365,44 +538,67 @@ pub fn prepare(
     const n: u32 = @intCast(spans.len);
     assert(k.at < n);
     assert(k.point < n);
-    var a: u32 = k.point;
-    var b: u32 = if (k.insert) k.point else k.point + 1;
-    if (args.replace.len > 0) {
-        const r = range(args.replace, n) orelse return .{
-            .refused = try arena.print(
-                "resume: replace=\"{s}\" is not one of s1-s{d} (\"s4\", \"s4-s6\", \"s4-\"); " ++
-                    "run r{d} is kept: send replace=\"s{d}\" or leave it out",
-                .{ args.replace, n, k.id, k.point + 1 },
-            ),
-        };
-        a = r[0];
-        b = r[1];
-    }
-    var from = @min(a, k.point);
+    var from: u32 = k.point;
     var source: []const u8 = "";
-    if (args.patch) {
-        // One text patch of the stopped statement and the rest: a long statement is not sent
-        // again.
-        from = k.point;
-        const tail = old[spans[k.point].start..];
-        const count = std.mem.count(u8, tail, args.old_text);
-        if (count != 1) return .{
-            .refused = try arena.print(
-                "resume: oldText matches {d} times in s{d}-s{d} (the text from the failed " ++
-                    "statement on); run r{d} is kept: send an oldText that matches once there",
-                .{ count, k.point + 1, n, k.id },
-            ),
-        };
-        const i = spans[k.point].start + std.mem.find(u8, tail, args.old_text).?;
-        source = try std.mem.concat(
-            memory,
-            u8,
-            &.{ old[0..i], args.new_text, old[i + args.old_text.len ..] },
-        );
+    if (args.mode == .continue_wait) {
+        if (k.kind != .waiting) {
+            return switch (args.call) {
+                .resume_call => .{ .refused = RESUME_USAGE },
+                .continue_call => .{
+                    .refused = try arena.print(
+                        "continue: run r{d} is a failed run, not a waiting run; send " ++
+                            "resume{{run=\"r{d}\", code=[[...]]}} or oldText/newText",
+                        .{ k.id, k.id },
+                    ),
+                },
+            };
+        }
+        // Re-execute the kept waiting statement verbatim with preserved locals; `old` already
+        // lives in `memory`.
+        source = old;
     } else {
-        const pre = if (a < n) spans[a].start else old.len;
-        const post = if (b < n) spans[b].start else old.len;
-        source = try std.mem.concat(memory, u8, &.{ old[0..pre], args.code, "\n", old[post..] });
+        var a: u32 = k.point;
+        var b: u32 = if (k.insert) k.point else k.point + 1;
+        if (args.replace.len > 0) {
+            const r = range(args.replace, n) orelse return .{
+                .refused = try arena.print(
+                    "resume: replace=\"{s}\" is not one of s1-s{d} (\"s4\", \"s4-s6\", " ++
+                        "\"s4-\"); run r{d} is kept: send replace=\"s{d}\" or leave it out",
+                    .{ args.replace, n, k.id, k.point + 1 },
+                ),
+            };
+            a = r[0];
+            b = r[1];
+        }
+        from = @min(a, k.point);
+        if (args.patch) {
+            // One text patch of the stopped statement and the rest: a long statement is not sent
+            // again.
+            from = k.point;
+            const tail = old[spans[k.point].start..];
+            const count = std.mem.count(u8, tail, args.old_text);
+            if (count != 1) return .{
+                .refused = try arena.print(
+                    "resume: oldText matches {d} times in s{d}-s{d} (the text from the failed " ++
+                        "statement on); run r{d} is kept: send an oldText that matches once there",
+                    .{ count, k.point + 1, n, k.id },
+                ),
+            };
+            const i = spans[k.point].start + std.mem.find(u8, tail, args.old_text).?;
+            source = try std.mem.concat(
+                memory,
+                u8,
+                &.{ old[0..i], args.new_text, old[i + args.old_text.len ..] },
+            );
+        } else {
+            const pre = if (a < n) spans[a].start else old.len;
+            const post = if (b < n) spans[b].start else old.len;
+            source = try std.mem.concat(
+                memory,
+                u8,
+                &.{ old[0..pre], args.code, "\n", old[post..] },
+            );
+        }
     }
     if (source.len > ast_module.SOURCE_MAX) return .{
         .refused = try arena.print(
@@ -525,6 +721,7 @@ pub const Stop = struct {
     at: u32,
     point: u32,
     insert: bool,
+    kind: KeepKind = .failed,
 };
 
 /// The resume line of a kept run, with an example call.
@@ -536,6 +733,20 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
     var w: std.ArrayList(u8) = .empty;
     const id = stop.id;
     const done = try done_text(arena, stop.point);
+    if (stop.kind == .waiting) {
+        const a = stop.point + 1;
+        const then = if (a < n) try arena.print(
+            ", then {s} with the kept locals",
+            .{try span_text(arena, a + 1, n)},
+        ) else "";
+        try w.print(
+            arena,
+            "continue: run r{d} kept at waiting statement s{d}. Send continue{{run=\"r{d}\"}} " ++
+                "to re-run s{d} verbatim{s}; {s}. {s}",
+            .{ id, a, id, a, then, done, END_LINE },
+        );
+        return w.items;
+    }
     const before = if (stop.point == 0) "" else try arena.print(
         " that does not repeat {s}",
         .{try span_text(arena, 1, stop.point)},
@@ -612,7 +823,12 @@ fn level(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return equals.items;
 }
 
+test {
+    _ = @import("wait_loop.zig");
+}
+
 const testing = std.testing;
+const lua_host = @import("../lua/host.zig");
 
 test "codemode resume keeps a read detour and drops each effect class" {
     var slot: Slot = .{};
@@ -775,4 +991,305 @@ test "codemode resume: a new script that parses the kept statements or their loc
     defer moved.deinit();
     try testing.expect(try moved.parse("local a  = 1\nprint(a)", .{}));
     try testing.expectEqualStrings("s1", (try drift(arena, &old.ast, &moved.ast, 1, 2)).?);
+}
+
+test "codemode resume: waiting runs are always kept regardless of RESUME_MIN_REST" {
+    try testing.expect(!should_keep(.failed, 20, 4096, false));
+    try testing.expect(should_keep(.failed, RESUME_MIN_REST, 4096, false));
+    try testing.expect(should_keep(.waiting, 20, 4096, false));
+    try testing.expect(should_keep(.waiting, 0, 4096, false));
+    // Over-memory runs are rejected for both failed and waiting kinds.
+    try testing.expect(!should_keep(.waiting, 20, KEEP_ARENA_MAX + 1, false));
+    try testing.expect(!should_keep(.waiting, 20, 4096, true));
+}
+
+test "codemode resume: continue{run} and bare resume{run} parsing and rejections" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = testing.allocator;
+
+    // Valid continue{run="r4"} via both parse_continue and form.
+    const spec = (try parse_continue(gpa, arena, "continue{run=\"r4\"}")).spec;
+    try testing.expectEqual(@as(u32, 4), spec.id);
+    const as_args = spec.to_args();
+    try testing.expectEqual(ResumeMode.continue_wait, as_args.mode);
+    try testing.expectEqual(CallKind.continue_call, as_args.call);
+
+    const cont_form = (try form(gpa, arena, "continue{run=\"r4\"}")).args;
+    try testing.expectEqual(@as(u32, 4), cont_form.id);
+    try testing.expectEqual(ResumeMode.continue_wait, cont_form.mode);
+    try testing.expectEqual(CallKind.continue_call, cont_form.call);
+
+    // Bare resume{run="r5"} parses as continue_wait (validated against KeepKind in prepare).
+    const bare_resume = (try form(gpa, arena, "resume{run=\"r5\"}")).args;
+    try testing.expectEqual(@as(u32, 5), bare_resume.id);
+    try testing.expectEqual(ResumeMode.continue_wait, bare_resume.mode);
+    try testing.expectEqual(CallKind.resume_call, bare_resume.call);
+
+    // Non-continue scripts and local shadowing return .other.
+    try testing.expect(try parse_continue(gpa, arena, "print('x')") == .other);
+    try testing.expect(try parse_continue(gpa, arena, "local continue = 1 print(continue)") ==
+        .other);
+    try testing.expect(try form(gpa, arena, "local continue = 1 print(continue)") == .other);
+
+    // Invalid continue forms: extra fields, bad id, non-table, mixed statements.
+    try testing.expect(try parse_continue(gpa, arena, "continue{run=\"r1\", code=[[x]]}") ==
+        .usage);
+    try testing.expect(try form(gpa, arena, "continue{run=\"r1\", code=[[x]]}") == .usage);
+    try testing.expect(try parse_continue(gpa, arena, "continue{run=\"r0\"}") == .usage);
+    try testing.expect(try parse_continue(gpa, arena, "continue{run=\"1\"}") == .usage);
+    try testing.expect(try parse_continue(gpa, arena, "continue('r1')") == .usage);
+    try testing.expect(try parse_continue(gpa, arena, "print(1)\ncontinue{run=\"r1\"}") == .alone);
+    try testing.expect(try form(gpa, arena, "print(1)\ncontinue{run=\"r1\"}") == .alone);
+    try testing.expect(try form(gpa, arena, "resume{run=\"r1\", replace=\"s1\"}") == .usage);
+
+    // Streaming prefix detection covers continue{...} as well as resume{...}.
+    try testing.expect(is_continue("  \ncontinue{run=\"r4\"}"));
+    try testing.expect(is_resume("  \ncontinue{run=\"r4\"}"));
+    try testing.expect(!is_continue("continued()"));
+    try testing.expect(!is_continue("print(1)\ncontinue{run=\"r4\"}"));
+}
+
+test "codemode resume: waiting run drops on fold, WAIT_TTL_MS, and effects" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slot: Slot = .{};
+    defer slot.deinit();
+
+    // Waiting run survives past KEEP_TTL_MS (10 min) up to WAIT_TTL_MS (30 min).
+    const w1 = try Kept.create(testing.allocator, 1 << 20);
+    w1.id = slot.next_id();
+    w1.kind = .waiting;
+    w1.stamp_ms = 1_000;
+    slot.put(w1);
+
+    // Read detour keeps it; wrong id suggests continue{run="r1"}.
+    slot.on_call(.read);
+    try testing.expect(slot.kept == w1);
+    try testing.expectEqualStrings(
+        "run r9 is gone (the kept wait run is r1); send continue{run=\"r1\"} or the whole script",
+        (try slot.take(arena, 9, 1_000 + KEEP_TTL_MS + 60_000)).refused,
+    );
+
+    // At 15 minutes (past KEEP_TTL_MS, within WAIT_TTL_MS), take succeeds.
+    const taken = (try slot.take(arena, 1, 1_000 + KEEP_TTL_MS + 5 * 60 * 1000)).kept;
+    slot.put_back(taken);
+
+    // Past WAIT_TTL_MS (30 min), take drops with Why.wait_ttl.
+    try testing.expectEqualStrings(
+        "run r1 is gone (30 minutes passed since the wait paused); send the whole script again",
+        (try slot.take(arena, 1, 1_000 + WAIT_TTL_MS + 1)).refused,
+    );
+    try testing.expect(slot.kept == null);
+    try testing.expectEqual(Why.wait_ttl, slot.why);
+
+    // Fold drops a kept waiting run.
+    const w2 = try Kept.create(testing.allocator, 1 << 20);
+    w2.id = slot.next_id();
+    w2.kind = .waiting;
+    slot.put(w2);
+    slot.drop(.fold);
+    try testing.expectEqual(Why.fold, slot.why);
+    try testing.expect(slot.kept == null);
+
+    // New effect (.write / .process / .agents) drops a kept waiting run.
+    const w3 = try Kept.create(testing.allocator, 1 << 20);
+    w3.id = slot.next_id();
+    w3.kind = .waiting;
+    slot.put(w3);
+    slot.on_call(.process);
+    try testing.expectEqual(Why.call, slot.why);
+    try testing.expect(slot.kept == null);
+}
+
+const TestHost = struct {
+    out: std.ArrayList(u8) = .empty,
+    arena: Allocator,
+
+    const VTABLE: lua_host.Host.VTable = .{
+        .out = out_fn,
+        .stop = stop_fn,
+    };
+
+    fn host(self: *TestHost) lua_host.Host {
+        return .{ .ctx = self, .vtable = &VTABLE };
+    }
+
+    fn out_fn(ctx: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Writer.Error!void {
+        const self: *TestHost = @ptrCast(@alignCast(ctx));
+        if (kind == .err) return;
+        self.out.appendSlice(self.arena, text) catch return error.WriteFailed;
+        self.out.append(self.arena, '\n') catch return error.WriteFailed;
+    }
+
+    fn stop_fn(_: *anyopaque) bool {
+        return false;
+    }
+};
+
+test "codemode resume: continue{run} re-executes waiting statement verbatim with kept locals" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = testing.allocator;
+
+    var slot: Slot = .{};
+    defer slot.deinit();
+    var owned = true;
+    const k = try Kept.create(gpa, 1 << 20);
+    errdefer if (owned) k.destroy();
+    const memory = k.memory.allocator();
+
+    // s1-s3 initialize locals, closure, and `setup_runs` (must run once only).
+    // s4 (index 3) is the single waiting statement: first pass pauses, second pass succeeds.
+    // s5 (index 4) prints the preserved locals and captured closure result.
+    const script = try memory.dupe(
+        u8,
+        "local job = \"build-42\"\n" ++
+            "local get_job = function() return job end\n" ++
+            "setup_runs = (setup_runs or 0) + 1\n" ++
+            "if (function() wait_tries = (wait_tries or 0) + 1; " ++
+            "return wait_tries < 2 end)() then error(\"waiting\") end\n" ++
+            "print(job .. \":\" .. get_job() .. \":\" .. tostring(setup_runs) .. \":\" .. " ++
+            "tostring(wait_tries))",
+    );
+    var p1: Parser = undefined;
+    p1.init(memory);
+    try testing.expect(try p1.parse(script, .{}));
+    try testing.expectEqual(@as(usize, 5), p1.ast.top_spans.items.len);
+
+    var th: TestHost = .{ .arena = arena };
+    const end1 = try engine.run_tree_at(
+        k.guard.allocator(),
+        &k.ev,
+        th.host(),
+        p1.ast,
+        .{ .keep = true },
+    );
+    try testing.expect(end1 == .failed);
+    k.tree = p1.ast;
+    k.slots = k.ev.kept_slots.?;
+    k.id = slot.next_id();
+    k.kind = .waiting;
+    k.at = 3;
+    k.point = 3;
+    slot.put(k);
+    owned = false;
+
+    // Verify stop_text for waiting runs mentions continue{run="r1"}.
+    const hint = try stop_text(arena, &k.tree, .{
+        .id = k.id,
+        .at = k.at,
+        .point = k.point,
+        .insert = false,
+        .kind = .waiting,
+    });
+    try testing.expect(std.mem.find(u8, hint, "continue{run=\"r1\"}") != null);
+
+    // Reject continue/bare resume if kind were .failed.
+    k.kind = .failed;
+    var p_bad: Parser = undefined;
+    p_bad.init(memory);
+    const bad_cont = try prepare(
+        gpa,
+        arena,
+        memory,
+        k,
+        (try parse_continue(gpa, arena, "continue{run=\"r1\"}")).spec.to_args(),
+        &p_bad,
+    );
+    try testing.expect(bad_cont == .refused);
+    try testing.expect(std.mem.find(u8, bad_cont.refused, "not a waiting run") != null);
+    const bad_bare = try prepare(
+        gpa,
+        arena,
+        memory,
+        k,
+        (try form(gpa, arena, "resume{run=\"r1\"}")).args,
+        &p_bad,
+    );
+    try testing.expectEqualStrings(RESUME_USAGE, bad_bare.refused);
+    k.kind = .waiting;
+
+    // Parse continue{run="r1"}, take kept run, prepare, restore slots, and resume_tree.
+    const taken = (try slot.take(arena, 1, null)).kept;
+    defer taken.destroy();
+    const cont_args = (try parse_continue(gpa, arena, "continue{run=\"r1\"}")).spec.to_args();
+    var p2: Parser = undefined;
+    p2.init(taken.memory.allocator());
+    const ready = (try prepare(
+        gpa,
+        arena,
+        taken.memory.allocator(),
+        taken,
+        cont_args,
+        &p2,
+    )).ready;
+    try testing.expectEqual(@as(u32, 3), ready.from);
+
+    const slots = try first_slots(&taken.ev, &taken.tree, &p2.ast, ready.boundary, taken.slots);
+    const end2 = try engine.resume_tree(
+        &taken.ev,
+        th.host(),
+        p2.ast,
+        ready.from,
+        slots,
+        .{ .keep = true },
+    );
+    try testing.expectEqual(engine.End.done, end2);
+    // setup_runs stayed 1 (s1 did not re-run), wait_tries became 2 (s2 re-ran verbatim),
+    // and both `job` and the closure `get_job()` saw the kept local.
+    try testing.expectEqualStrings("build-42:build-42:1:2\n", th.out.items);
+}
+
+test "codemode resume: 1-line waiting run resumes verbatim via bare resume{run}" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = testing.allocator;
+
+    const k = try Kept.create(gpa, 1 << 20);
+    defer k.destroy();
+    const memory = k.memory.allocator();
+
+    // Short 1-statement waiting script (< RESUME_MIN_REST, point == 0).
+    const script = try memory.dupe(
+        u8,
+        "if (function() tries = (tries or 0) + 1; return tries < 2 end)() then " ++
+            "error(\"wait\") else print(\"ok:\" .. tries) end",
+    );
+    try testing.expect(script.len < RESUME_MIN_REST);
+    try testing.expect(should_keep(.waiting, script.len, 0, false));
+
+    var p1: Parser = undefined;
+    p1.init(memory);
+    try testing.expect(try p1.parse(script, .{}));
+    try testing.expectEqual(@as(usize, 1), p1.ast.top_spans.items.len);
+    var th: TestHost = .{ .arena = arena };
+    try testing.expect(try engine.run_tree_at(
+        k.guard.allocator(),
+        &k.ev,
+        th.host(),
+        p1.ast,
+        .{ .keep = true },
+    ) == .failed);
+    k.tree = p1.ast;
+    k.slots = k.ev.kept_slots.?;
+    k.id = 2;
+    k.kind = .waiting;
+    k.at = 0;
+    k.point = 0;
+
+    // Bare resume{run="r2"} works on a waiting run too.
+    const args = (try form(gpa, arena, "resume{run=\"r2\"}")).args;
+    var p2: Parser = undefined;
+    p2.init(memory);
+    const ready = (try prepare(gpa, arena, memory, k, args, &p2)).ready;
+    try testing.expectEqual(@as(u32, 0), ready.from);
+    const slots = try first_slots(&k.ev, &k.tree, &p2.ast, ready.boundary, k.slots);
+    const end2 = try engine.resume_tree(&k.ev, th.host(), p2.ast, ready.from, slots, .{});
+    try testing.expectEqual(engine.End.done, end2);
+    try testing.expectEqualStrings("ok:2\n", th.out.items);
 }

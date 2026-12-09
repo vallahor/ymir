@@ -146,6 +146,35 @@ pub fn quiet(keepwarm: *Keepwarm, now_ms: i64, wait_ms: u32) void {
     keepwarm.quiet_until_ms = now_ms + if (wait_ms > 0) @as(i64, wait_ms) else KEEPWARM_429_MS;
 }
 
+/// Read-only keepwarm state snapshot for wait progress indicators and notices.
+pub const Snapshot = struct {
+    active: bool = false,
+    pings: u32 = 0,
+    errors: u32 = 0,
+    next_ping_ms: ?i64 = null,
+};
+
+/// Number of keepwarm pings completed in the current round.
+pub fn ping_count(keepwarm: *const Keepwarm) u32 {
+    return keepwarm.round.pings;
+}
+
+/// True when keepwarm is enabled and eligible to ping at `now_ms`.
+pub fn is_active(keepwarm: *const Keepwarm, now_ms: i64) bool {
+    return keepwarm.enabled and keepwarm.may_start(now_ms);
+}
+
+/// Read-only snapshot of the current keepwarm round at `now_ms`.
+pub fn snapshot(keepwarm: *const Keepwarm, now_ms: i64) Snapshot {
+    const active = keepwarm.is_active(now_ms);
+    return .{
+        .active = active,
+        .pings = keepwarm.round.pings,
+        .errors = keepwarm.round.errors,
+        .next_ping_ms = if (active) keepwarm.next_ms() else null,
+    };
+}
+
 fn add(sum: *types.Usage, usage: types.Usage) void {
     sum.input += usage.input;
     sum.output += usage.output;
@@ -215,4 +244,34 @@ test "agent keepwarm: the interval, the worth and the stop rules" {
     var off: Keepwarm = .{};
     off.remember(0, 0, warm, false);
     try testing.expect(!off.may_start(0));
+}
+
+test "agent keepwarm: ping_count, is_active, and snapshot reflect current round state" {
+    const warm: types.Usage = .{ .input = 10, .cache_read = 50_000 };
+    var kw: Keepwarm = .{ .enabled = true };
+    try testing.expect(!kw.is_active(1_000));
+    try testing.expectEqual(@as(u32, 0), kw.ping_count());
+    try testing.expectEqual(Snapshot{}, kw.snapshot(1_000));
+
+    kw.remember(1_000, 1_000, warm, false);
+    try testing.expect(kw.is_active(1_000));
+    const before = kw.snapshot(1_000);
+    try testing.expect(before.active);
+    try testing.expectEqual(@as(u32, 0), before.pings);
+    try testing.expectEqual(@as(u32, 0), before.errors);
+    try testing.expectEqual(@as(?i64, 271_000), before.next_ping_ms);
+
+    try testing.expect(kw.pinged(271_000, warm));
+    try testing.expectEqual(@as(u32, 1), kw.ping_count());
+    const after = kw.snapshot(271_000);
+    try testing.expect(after.active);
+    try testing.expectEqual(@as(u32, 1), after.pings);
+    try testing.expectEqual(@as(?i64, 541_000), after.next_ping_ms);
+
+    kw.forget();
+    try testing.expect(!kw.is_active(271_000));
+    const gone = kw.snapshot(271_000);
+    try testing.expect(!gone.active);
+    try testing.expectEqual(@as(?i64, null), gone.next_ping_ms);
+    try testing.expectEqual(@as(u32, 1), gone.pings);
 }
