@@ -2365,3 +2365,36 @@ test "sidebar: Waiting on you derives live count, routes clicks, and hides when 
     try s.frame();
     try T.expect(!s.shown("waiting_on_you"));
 }
+
+test "sidebar subagent card: suppresses detail and prior tooltips so never two hovers" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{RUNNING});
+    try s.frame();
+
+    // Hover directly over the subagent detail line (which carries status_tip) and wait past 500 ms.
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0") orelse return error.NoRow).?;
+    try s.t.script.push(.{ .motion = .{
+        .position = .{ .x = row.x + 36, .y = row.y + row.height - 6 },
+    } });
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+
+    try T.expect(s.shown("subagent_card"));
+    try T.expectEqual(null, s.ctx.tooltip_request);
+    try T.expectEqual(.idle, s.ctx.tooltip_state.phase);
+
+    // Warm handoff: if another tooltip was already visible, moving onto the subagent row
+    // dismisses it immediately instead of leaving a closing tooltip beside the hover card.
+    s.ctx.tooltip_state.phase = .visible;
+    s.ctx.tooltip_state.owner = s.ctx.find_tag("session_0") orelse return error.NoSession;
+    try s.t.script.push(.{ .motion = .{ .position = .{ .x = row.x + 40, .y = row.y + 8 } } });
+    try s.frame();
+
+    try T.expect(s.shown("subagent_card"));
+    try T.expectEqual(null, s.ctx.tooltip_request);
+    try T.expectEqual(.idle, s.ctx.tooltip_state.phase);
+}

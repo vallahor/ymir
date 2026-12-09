@@ -1245,6 +1245,13 @@ pub const Context = struct {
         return ctx.store.peek(T, .{ .id = id, .slot = slot });
     }
 
+    /// Dismisses any pending, visible, or closing tooltip so a richer hover overlay
+    /// replaces it cleanly without drawing two hovers at once.
+    pub fn clear_tooltip(ctx: *Context) void {
+        ctx.tooltip_request = null;
+        tips.clear_state(&ctx.tooltip_state);
+    }
+
     fn span_of(ctx: *const Context, slice: clay.StringSlice) Span {
         if (slice.length == 0) return .empty;
         const base = @intFromPtr(ctx.text.items.ptr);
