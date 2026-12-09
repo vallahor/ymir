@@ -3083,21 +3083,79 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         .text => |text| text,
         .missing => |why| return eval.throw(ev, why),
     };
-    // tools.NAME and NAME give the same example and are the same lookup.
+    // tools.NAME, NAME, and SIGNATURE_ALIAS give the same example and share one dedup slot.
     const bare = tool_part(name);
-    const full = if (session_example(c.context, bare)) |example|
+    const canonical = SIGNATURE_ALIAS.get(bare) orelse bare;
+    const full = if (try session_example(ev.arena, c.context, canonical)) |example|
         try with_example(ev.arena, name, text, example)
     else
         text;
-    const ref = try discovery_ref(ev, c.context, .signature, bare, full, args);
+    const ref = try discovery_ref(ev, c.context, .signature, canonical, full, args);
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ref orelse full));
 }
 
-/// The copy-paste call of a bare tool name (help.EXAMPLES) in a run of an agent session; a run
-/// without a session gives the recorded signature() and contract() texts unchanged.
-fn session_example(context: *const Context, name: []const u8) ?[]const u8 {
+/// The copy-paste call of a bare tool name (help.EXAMPLES, or synthesized from schema required
+/// fields for catalog/MCP tools) in a run of an agent session; a run without a session gives
+/// the recorded signature() and contract() texts unchanged.
+fn session_example(
+    arena: Allocator,
+    context: *const Context,
+    name: []const u8,
+) Allocator.Error!?[]const u8 {
     if (context.discovery == null) return null;
-    return help.EXAMPLES.get(name);
+    if (help.EXAMPLES.get(name)) |ex| return ex;
+    const tool = discovery_tool(context.catalog, name) orelse return null;
+    if (tool.nested_refusal != null) return null;
+    return synthesize_tool_example(arena, tool);
+}
+
+const SchemaType = enum { string, integer, number, boolean, array, object };
+
+const SCHEMA_TYPES = std.StaticStringMap(SchemaType).initComptime(.{
+    .{ "string", .string },
+    .{ "integer", .integer },
+    .{ "number", .number },
+    .{ "boolean", .boolean },
+    .{ "array", .array },
+    .{ "object", .object },
+});
+
+/// Synthesizes a compact copy-paste Lua call `text(tools.<name>{req1=..., ...})` from a tool's
+/// JSON schema required fields (or up to 2 optional fields when none are required).
+fn synthesize_tool_example(
+    arena: Allocator,
+    tool: catalog_module.Tool,
+) Allocator.Error!?[]const u8 {
+    const parsed = try parse_schema(arena, tool.schema_json);
+    const fields = (try schema_fields_of(arena, parsed)) orelse
+        return try arena.print("text(tools.{s}{{}})", .{tool.name});
+    var w: std.ArrayList(u8) = .empty;
+    try w.print(arena, "text(tools.{s}{{", .{tool.name});
+    const list = if (fields.required.len > 0) fields.required else fields.names;
+    const max_fields: usize = if (fields.required.len > 0) 4 else 2;
+    const cap_fields = @min(list.len, max_fields);
+    var added: usize = 0;
+    for (list[0..cap_fields]) |field| {
+        const prop = fields.properties.get(field) orelse continue;
+        if (added > 0) try w.appendSlice(arena, ", ");
+        try w.print(arena, "{s}=", .{field});
+        const kind_v = schema_get(prop, "type");
+        const placeholder = if (kind_v == .string)
+            if (SCHEMA_TYPES.get(kind_v.string)) |st| switch (st) {
+                .string => "\"...\"",
+                .integer, .number => "1",
+                .boolean => "true",
+                .array => "{\"...\"}",
+                .object => "{}",
+            } else "\"...\""
+        else
+            "\"...\"";
+        try w.appendSlice(arena, placeholder);
+        added += 1;
+        if (w.items.len >= 140) break;
+    }
+    try w.appendSlice(arena, "})");
+    return w.items;
 }
 
 /// A signature with its `Example:` line before the library root line that ends it.
@@ -3256,11 +3314,12 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     try put_text(ev, out, "kind", if (is_helper) "helper" else "tool");
     try put(ev, out, "args", value.table_value(data));
     try put(ev, out, "returns", returns);
-    if (session_example(c.context, name)) |example| {
+    const canonical = SIGNATURE_ALIAS.get(name) orelse name;
+    if (try session_example(ev.arena, c.context, canonical)) |example| {
         try put_text(ev, out, "example", example);
         try report.print(ev.arena, "\nExample: {s}", .{example});
     }
-    const ref = try discovery_ref(ev, c.context, .contract, name, report.items, args);
+    const ref = try discovery_ref(ev, c.context, .contract, canonical, report.items, args);
     try put_text(ev, out, "text", ref orelse report.items);
     return lib.ret1(ev, text_result(ev, out));
 }

@@ -19,6 +19,9 @@ pub const HELPERS = [_][]const u8{
     "signature", "outcome",  "await",    "fmt",
 };
 
+/// File/volume fact helpers checked for close typos without altering the recorded HELPERS list.
+const EXTRA_HELPERS = [_][]const u8{ "stat", "disk_free" };
+
 /// The longest name the edit distance compares; a longer one is near no name.
 const NAME_MAX = 64;
 /// The closest names a hint gives.
@@ -78,8 +81,46 @@ pub fn hint_for(
             "takes a plain structured read: tools.read({path=..., offset=N, limit=M}, " ++
             "{structured=true}).lines (with symbol= its items give first and last).";
     }
-    // the syntax of other languages: !x and a != b, if c do, a one-bracket multi-line string
+    // the syntax of other languages: !x and a != b, if c do, const/let/var, // comments,
+    // Python def/import, JS => arrows
     if (has(msg, "near '!'")) return "Lua has no !: write not x, and a ~= b for a != b.";
+    if (has(msg, "near '/'")) {
+        if (syntax_line(code, msg)) |named| {
+            if (has(named.text, "//")) {
+                return "Error: Lua syntax error (// comment).\n" ++
+                    "Next step: replace // with -- for line comments in Lua.";
+            }
+        }
+    }
+    if (has(msg, "syntax error near") or has(msg, "expected near") or
+        has(msg, "unexpected symbol near"))
+    {
+        if (syntax_line(code, msg)) |named| {
+            const trimmed = std.mem.trim(u8, named.text, " \t\r");
+            if (std.mem.startsWith(u8, trimmed, "const ") or
+                std.mem.startsWith(u8, trimmed, "let ") or
+                std.mem.startsWith(u8, trimmed, "var "))
+            {
+                return "Error: Lua syntax error (const/let/var declaration).\n" ++
+                    "Next step: declare variables with local x = ... in Lua.";
+            }
+            if (std.mem.startsWith(u8, trimmed, "def ")) {
+                return "Error: Lua syntax error (Python def).\n" ++
+                    "Next step: define functions with local function name(args) ... end.";
+            }
+            if (std.mem.startsWith(u8, trimmed, "import ") or
+                std.mem.startsWith(u8, trimmed, "from "))
+            {
+                return "Error: Lua syntax error (import is not Lua; no require/io/os).\n" ++
+                    "Next step: call built-in helpers " ++
+                    "(query{}, tools.read{}, stat{}, disk_free{}) directly.";
+            }
+            if (has(trimmed, "=>")) {
+                return "Error: Lua syntax error (arrow function =>).\n" ++
+                    "Next step: write function(x) return ... end in Lua.";
+            }
+        }
+    }
     if (has(msg, "function arguments expected")) return "a method takes its call: s:trim(), not " ++
         "s:trim (s.trim is the function, to test that it exists).";
     if (has(msg, "'then' expected near 'do'")) return "Lua's if takes then: if c then ... end " ++
@@ -485,6 +526,13 @@ fn unknown_global_hint(
     var count: u32 = 0;
     for (0..NEAR_DISTANCE_MAX + 1) |d| {
         for (HELPERS) |h| {
+            if (count < NEAR_MAX and edit_distance(name, h) == d) {
+                if (count > 0) try near.appendSlice(arena, ", ");
+                try near.appendSlice(arena, h);
+                count += 1;
+            }
+        }
+        for (EXTRA_HELPERS) |h| {
             if (count < NEAR_MAX and edit_distance(name, h) == d) {
                 if (count > 0) try near.appendSlice(arena, ", ");
                 try near.appendSlice(arena, h);
@@ -971,6 +1019,736 @@ pub fn timeout_advice(
             "work into more codemode calls, or run the long step with background=true and " ++
             "wait_for{{...}}.", .{limit_s}),
     };
+}
+
+/// Formats a Lua syntax error into an actionable `Error:` + `Next step:` block.
+pub fn syntax_error_prompt(
+    arena: Allocator,
+    message: []const u8,
+    hint_text: []const u8,
+) Allocator.Error![]const u8 {
+    const first_nl = std.mem.findScalar(u8, message, '\n') orelse message.len;
+    const headline = std.mem.trim(u8, message[0..first_nl], " \t\r");
+    const step = if (hint_text.len > 0)
+        hint_text
+    else
+        "fix the syntax at the marked line (check matching ()/{}/[=[...]=], Lua keywords " ++
+            "then/do/end/not/~=/and/or, and quote reserved table keys as [\"key\"] = val), " ++
+            "then retry.";
+    return std.fmt.allocPrint(
+        arena,
+        "Error: Lua syntax error (no code ran): {s}\nNext step: {s}",
+        .{ headline, step },
+    );
+}
+
+/// Read-only shell wrappers in `tools.bash{command=...}` that native helpers cover directly.
+pub const BashWrapper = enum {
+    cat,
+    head,
+    tail,
+    sed,
+    ls,
+    du,
+    wc,
+    stat,
+    df,
+    find,
+    grep,
+    jq,
+    sqlite3,
+    git_status,
+    git_diff,
+    git_log,
+    git_show,
+    git_blame,
+};
+
+pub const BashNudge = struct {
+    kind: BashWrapper,
+    text: []const u8,
+};
+
+const BASH_PARTS_MAX: usize = 256;
+const BASH_WORDS_MAX: usize = 64;
+
+const ShellBin = enum {
+    cat,
+    head,
+    tail,
+    sed,
+    ls,
+    du,
+    wc,
+    stat,
+    df,
+    find,
+    fd,
+    rg,
+    grep,
+    jq,
+    sqlite3,
+    git,
+};
+
+const SHELL_BINS = std.StaticStringMap(ShellBin).initComptime(.{
+    .{ "cat", .cat },
+    .{ "head", .head },
+    .{ "tail", .tail },
+    .{ "sed", .sed },
+    .{ "ls", .ls },
+    .{ "du", .du },
+    .{ "wc", .wc },
+    .{ "stat", .stat },
+    .{ "df", .df },
+    .{ "find", .find },
+    .{ "fd", .fd },
+    .{ "rg", .rg },
+    .{ "grep", .grep },
+    .{ "jq", .jq },
+    .{ "sqlite3", .sqlite3 },
+    .{ "git", .git },
+});
+
+const ShellPrefix = enum { env, command, time };
+
+const SHELL_PREFIXES = std.StaticStringMap(ShellPrefix).initComptime(.{
+    .{ "env", .env },
+    .{ "command", .command },
+    .{ "time", .time },
+});
+
+const GitSubcmd = enum { status, diff, log, show, blame };
+
+const GIT_SUBCMDS = std.StaticStringMap(GitSubcmd).initComptime(.{
+    .{ "status", .status },
+    .{ "diff", .diff },
+    .{ "log", .log },
+    .{ "show", .show },
+    .{ "blame", .blame },
+});
+
+const GitGlobalOpt = enum { value, flag };
+
+const GIT_GLOBAL_OPTS = std.StaticStringMap(GitGlobalOpt).initComptime(.{
+    .{ "-C", .value },
+    .{ "-c", .value },
+    .{ "--git-dir", .value },
+    .{ "--work-tree", .value },
+    .{ "--namespace", .value },
+    .{ "--super-prefix", .value },
+    .{ "--attr-source", .value },
+    .{ "-p", .flag },
+    .{ "--paginate", .flag },
+    .{ "-P", .flag },
+    .{ "--no-pager", .flag },
+    .{ "--bare", .flag },
+    .{ "--no-optional-locks", .flag },
+    .{ "--no-advice", .flag },
+});
+
+const BashSegEnd = struct { end: usize, width: usize };
+
+fn bash_seg_end(command: []const u8, start: usize) BashSegEnd {
+    assert(start <= command.len);
+    var i = start;
+    var single = false;
+    var double = false;
+    while (i < command.len) : (i += 1) {
+        const c = command[i];
+        if (single) {
+            if (c == '\'') single = false;
+            continue;
+        }
+        if (double) {
+            if (c == '\\' and i + 1 < command.len) {
+                i += 1;
+                continue;
+            }
+            if (c == '"') double = false;
+            continue;
+        }
+        if (c == '\\' and i + 1 < command.len) {
+            i += 1;
+            continue;
+        }
+        if (c == '\'') {
+            single = true;
+            continue;
+        }
+        if (c == '"') {
+            double = true;
+            continue;
+        }
+        const next_same = i + 1 < command.len and command[i + 1] == c;
+        switch (c) {
+            ';', '\n' => return .{ .end = i, .width = 1 },
+            '|' => return .{ .end = i, .width = if (next_same) 2 else 1 },
+            '&' => if (next_same) return .{ .end = i, .width = 2 },
+            else => {},
+        }
+    }
+    return .{ .end = command.len, .width = 0 };
+}
+
+fn bash_words(arena: Allocator, segment: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < segment.len and out.items.len < BASH_WORDS_MAX) {
+        while (i < segment.len and std.ascii.isWhitespace(segment[i])) : (i += 1) {}
+        if (i >= segment.len) break;
+        if (segment[i] == '#') break;
+        var word: std.ArrayList(u8) = .empty;
+        while (i < segment.len) {
+            const c = segment[i];
+            if (std.ascii.isWhitespace(c)) break;
+            if (c == '\'') {
+                i += 1;
+                while (i < segment.len and segment[i] != '\'') : (i += 1) {
+                    try word.append(arena, segment[i]);
+                }
+                if (i < segment.len) i += 1;
+            } else if (c == '"') {
+                i += 1;
+                while (i < segment.len and segment[i] != '"') : (i += 1) {
+                    if (segment[i] == '\\' and i + 1 < segment.len) i += 1;
+                    try word.append(arena, segment[i]);
+                }
+                if (i < segment.len) i += 1;
+            } else if (c == '\\' and i + 1 < segment.len) {
+                i += 1;
+                try word.append(arena, segment[i]);
+                i += 1;
+            } else {
+                try word.append(arena, c);
+                i += 1;
+            }
+        }
+        try out.append(arena, word.items);
+    }
+    return out.items;
+}
+
+fn is_env_assign(word: []const u8) bool {
+    const eq = std.mem.findScalar(u8, word, '=') orelse return false;
+    if (eq == 0) return false;
+    const first = word[0];
+    if (!(std.ascii.isAlphabetic(first) or first == '_')) return false;
+    for (word[1..eq]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn has_redirect_token(words: []const []const u8) bool {
+    for (words) |w| {
+        if (std.mem.startsWith(u8, w, ">") or std.mem.startsWith(u8, w, "<<")) return true;
+        if (std.mem.find(u8, w, ">>") != null or std.mem.find(u8, w, "<<") != null) return true;
+    }
+    return false;
+}
+
+fn base_name(word: []const u8) []const u8 {
+    if (std.mem.findScalarLast(u8, word, '/')) |slash| return word[slash + 1 ..];
+    return word;
+}
+
+fn safe_path_arg(word: []const u8) []const u8 {
+    if (word.len == 0 or word.len > 120) return "";
+    for (word) |c| {
+        if (c < 0x20 or c == '$' or c == '`' or c == '\n') return "";
+    }
+    return word;
+}
+
+fn parse_positive_int(text: []const u8) ?u32 {
+    const trimmed = std.mem.trimStart(u8, text, "+");
+    const n = std.fmt.parseInt(u32, trimmed, 10) catch return null;
+    return if (n > 0) n else null;
+}
+
+fn nudge_segment(arena: Allocator, segment: []const u8) Allocator.Error!?BashNudge {
+    const raw = try bash_words(arena, segment);
+    var start: usize = 0;
+    while (start < raw.len) {
+        const w = raw[start];
+        if (is_env_assign(w)) {
+            start += 1;
+            continue;
+        }
+        if (SHELL_PREFIXES.has(base_name(w))) {
+            start += 1;
+            while (start < raw.len and std.mem.startsWith(u8, raw[start], "-")) : (start += 1) {}
+            continue;
+        }
+        break;
+    }
+    if (start >= raw.len) return null;
+    const words = raw[start..];
+    const bin = SHELL_BINS.get(base_name(words[0])) orelse return null;
+    return switch (bin) {
+        .cat => nudge_cat(arena, words),
+        .head => nudge_head(arena, words),
+        .tail => nudge_tail(arena, words),
+        .sed => nudge_sed(arena, words),
+        .ls => nudge_ls(arena, words),
+        .du => nudge_du(arena, words),
+        .wc => nudge_wc(arena, words),
+        .stat => nudge_stat(arena, words),
+        .df => nudge_df(arena, words),
+        .find, .fd => nudge_find(arena, words),
+        .rg, .grep => nudge_grep(arena, words),
+        .jq => nudge_jq(arena, words),
+        .sqlite3 => nudge_sqlite3(arena, words),
+        .git => nudge_git(arena, words),
+    };
+}
+
+fn first_positional(words: []const []const u8, value_flags: []const []const u8) []const u8 {
+    var i: usize = 1;
+    var after_sep = false;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (!after_sep) {
+            if (std.mem.eql(u8, w, "--")) {
+                after_sep = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, w, "-") and w.len > 1) {
+                for (value_flags) |vf| {
+                    if (std.mem.eql(u8, w, vf)) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, w, ">") or std.mem.startsWith(u8, w, "<")) continue;
+        return safe_path_arg(w);
+    }
+    return "";
+}
+
+fn nudge_cat(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    if (has_redirect_token(words)) return null;
+    const path = first_positional(words, &.{});
+    if (path.len == 0) return null;
+    return .{
+        .kind = .cat,
+        .text = try arena.print(
+            "hint: avoid cat in bash. Next step: text(tools.read{{path={f}, offset=1, limit=80}})",
+            .{std.json.fmt(path, .{})},
+        ),
+    };
+}
+
+fn nudge_head(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var n: u32 = 10;
+    var path: []const u8 = "";
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (std.mem.eql(u8, w, "-n") and i + 1 < words.len) {
+            if (parse_positive_int(words[i + 1])) |v| n = v;
+            i += 1;
+        } else if (std.mem.startsWith(u8, w, "-n") and w.len > 2) {
+            if (parse_positive_int(w[2..])) |v| n = v;
+        } else if (std.mem.startsWith(u8, w, "-") and w.len > 1) {
+            if (parse_positive_int(w[1..])) |v| n = v;
+        } else if (path.len == 0) {
+            path = safe_path_arg(w);
+        }
+    }
+    if (path.len == 0) return null;
+    return .{
+        .kind = .head,
+        .text = try arena.print(
+            "hint: avoid head in bash. Next step: " ++
+                "text(tools.read{{path={f}, offset=1, limit={d}}})",
+            .{ std.json.fmt(path, .{}), n },
+        ),
+    };
+}
+
+fn nudge_tail(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var n: u32 = 30;
+    var path: []const u8 = "";
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (std.mem.eql(u8, w, "-f") or std.mem.eql(u8, w, "-F") or
+            std.mem.eql(u8, w, "--follow")) return null;
+        if (std.mem.eql(u8, w, "-n") and i + 1 < words.len) {
+            if (parse_positive_int(words[i + 1])) |v| n = v;
+            i += 1;
+        } else if (std.mem.startsWith(u8, w, "-n") and w.len > 2) {
+            if (parse_positive_int(w[2..])) |v| n = v;
+        } else if (std.mem.startsWith(u8, w, "-") and w.len > 1) {
+            if (parse_positive_int(w[1..])) |v| n = v;
+        } else if (path.len == 0) {
+            path = safe_path_arg(w);
+        }
+    }
+    if (path.len == 0) return null;
+    return .{
+        .kind = .tail,
+        .text = try arena.print(
+            "hint: avoid tail in bash. Next step: text(tail{{path={f}, n={d}}})",
+            .{ std.json.fmt(path, .{}), n },
+        ),
+    };
+}
+
+fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var quiet = false;
+    var in_place = false;
+    var expr: []const u8 = "";
+    var path: []const u8 = "";
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (std.mem.eql(u8, w, "-n")) {
+            quiet = true;
+        } else if (std.mem.eql(u8, w, "-i") or std.mem.startsWith(u8, w, "-i")) {
+            in_place = true;
+            if (std.mem.eql(u8, w, "-i") and i + 1 < words.len and words[i + 1].len == 0) i += 1;
+        } else if ((std.mem.eql(u8, w, "-e") or std.mem.eql(u8, w, "-f")) and i + 1 < words.len) {
+            if (expr.len == 0 and std.mem.eql(u8, w, "-e")) expr = words[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, w, "-") and w.len > 1) {
+            continue;
+        } else if (expr.len == 0) {
+            expr = w;
+        } else if (path.len == 0) {
+            path = safe_path_arg(w);
+        }
+    }
+    if (in_place) {
+        const target = if (path.len > 0) path else "src/file.zig";
+        return .{
+            .kind = .sed,
+            .text = try arena.print(
+                "hint: avoid sed -i in bash. Next step: tools.edit{{path={f}, " ++
+                    "oldText=[=[...]=], newText=[=[...]=]}} or replace_all{{...}}",
+                .{std.json.fmt(target, .{})},
+            ),
+        };
+    }
+    if (quiet and expr.len > 1 and std.mem.endsWith(u8, expr, "p") and path.len > 0) {
+        const range = expr[0 .. expr.len - 1];
+        const comma = std.mem.findScalar(u8, range, ',');
+        if (parse_positive_int(range[0 .. comma orelse range.len])) |a| {
+            const b = if (comma) |at| (parse_positive_int(range[at + 1 ..]) orelse a) else a;
+            if (b >= a) {
+                return .{
+                    .kind = .sed,
+                    .text = try arena.print(
+                        "hint: avoid sed in bash. Next step: text(tools.read{{path={f}, " ++
+                            "offset={d}, limit={d}}})",
+                        .{ std.json.fmt(path, .{}), a, b - a + 1 },
+                    ),
+                };
+            }
+        }
+    }
+    if (path.len == 0) return null;
+    return .{
+        .kind = .sed,
+        .text = try arena.print(
+            "hint: avoid sed in bash. Next step: text(tools.read{{path={f}, offset=1, limit=80}})",
+            .{std.json.fmt(path, .{})},
+        ),
+    };
+}
+
+fn nudge_ls(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    const path = first_positional(words, &.{ "-I", "--ignore", "-w", "--width" });
+    const target = if (path.len > 0) path else ".";
+    return .{
+        .kind = .ls,
+        .text = try arena.print(
+            "hint: avoid ls in bash. Next step: text(tools.ls{{path={f}}}) or " ++
+                "text(query{{from=\"files\", path={f}}})",
+            .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
+        ),
+    };
+}
+
+fn nudge_du(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    const path = first_positional(words, &.{ "-d", "--max-depth", "--exclude" });
+    const target = if (path.len > 0) path else ".";
+    return .{
+        .kind = .du,
+        .text = try arena.print(
+            "hint: avoid du in bash. Next step: text(stat{{path={f}}}.text) or " ++
+                "text(query{{from=\"files\", path={f}}})",
+            .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
+        ),
+    };
+}
+
+fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var bytes_only = false;
+    for (words[1..]) |w| {
+        if (std.mem.eql(u8, w, "-c") or std.mem.eql(u8, w, "--bytes")) bytes_only = true;
+    }
+    const path = first_positional(words, &.{});
+    if (path.len == 0) {
+        return .{
+            .kind = .wc,
+            .text = "hint: avoid wc in bash. Next step: " ++
+                "text(tools.read({path=\"src/file.zig\", limit=1}, {structured=true}).total)",
+        };
+    }
+    if (bytes_only) {
+        return .{
+            .kind = .wc,
+            .text = try arena.print(
+                "hint: avoid wc -c in bash. Next step: text(stat{{path={f}}}.size)",
+                .{std.json.fmt(path, .{})},
+            ),
+        };
+    }
+    return .{
+        .kind = .wc,
+        .text = try arena.print(
+            "hint: avoid wc in bash. Next step: " ++
+                "text(tools.read({{path={f}, limit=1}}, {{structured=true}}).total)",
+            .{std.json.fmt(path, .{})},
+        ),
+    };
+}
+
+fn nudge_stat(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    const path = first_positional(words, &.{ "-f", "-c", "--format", "--printf" });
+    const target = if (path.len > 0) path else "src/file.zig";
+    return .{
+        .kind = .stat,
+        .text = try arena.print(
+            "hint: avoid stat in bash. Next step: text(stat{{path={f}}}.text)",
+            .{std.json.fmt(target, .{})},
+        ),
+    };
+}
+
+fn nudge_df(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    const path = first_positional(words, &.{ "-t", "-x", "-B", "--output" });
+    if (path.len > 0) {
+        return .{
+            .kind = .df,
+            .text = try arena.print(
+                "hint: avoid df in bash. Next step: text(disk_free{{path={f}}}.text)",
+                .{std.json.fmt(path, .{})},
+            ),
+        };
+    }
+    return .{
+        .kind = .df,
+        .text = "hint: avoid df in bash. Next step: text(disk_free{}.text)",
+    };
+}
+
+fn nudge_find(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    const path = first_positional(words, &.{ "-name", "-iname", "-type", "-maxdepth", "-e" });
+    const target = if (path.len > 0) path else ".";
+    return .{
+        .kind = .find,
+        .text = try arena.print(
+            "hint: avoid find/fd in bash. Next step: " ++
+                "text(query{{from=\"files\", path={f}, glob=\"*.zig\"}})",
+            .{std.json.fmt(target, .{})},
+        ),
+    };
+}
+
+fn nudge_grep(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var pattern: []const u8 = "";
+    var path: []const u8 = "";
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if ((std.mem.eql(u8, w, "-e") or std.mem.eql(u8, w, "-g") or
+            std.mem.eql(u8, w, "--glob") or std.mem.eql(u8, w, "-t") or
+            std.mem.eql(u8, w, "-m") or std.mem.eql(u8, w, "-C") or
+            std.mem.eql(u8, w, "-A") or std.mem.eql(u8, w, "-B")) and i + 1 < words.len)
+        {
+            if (std.mem.eql(u8, w, "-e") and pattern.len == 0) {
+                pattern = safe_path_arg(words[i + 1]);
+            }
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, w, "-") and w.len > 1) continue;
+        if (pattern.len == 0) {
+            pattern = safe_path_arg(w);
+        } else if (path.len == 0) {
+            path = safe_path_arg(w);
+        }
+    }
+    const pat = if (pattern.len > 0) pattern else "PATTERN";
+    const dir = if (path.len > 0) path else ".";
+    return .{
+        .kind = .grep,
+        .text = try arena.print(
+            "hint: avoid grep/rg in bash. Next step: " ++
+                "text(tools.grep{{pattern={f}, path={f}}})",
+            .{ std.json.fmt(pat, .{}), std.json.fmt(dir, .{}) },
+        ),
+    };
+}
+
+fn nudge_jq(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var filter_seen = false;
+    var path: []const u8 = "";
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if ((std.mem.eql(u8, w, "--arg") or std.mem.eql(u8, w, "--argjson")) and
+            i + 2 < words.len)
+        {
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, w, "-f") and i + 1 < words.len) {
+            filter_seen = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, w, "-") and w.len > 1) continue;
+        if (!filter_seen) {
+            filter_seen = true;
+        } else if (path.len == 0) {
+            path = safe_path_arg(w);
+        }
+    }
+    const target = if (path.len > 0) path else "config.json";
+    return .{
+        .kind = .jq,
+        .text = try arena.print(
+            "hint: avoid jq in bash. Next step: text(query{{from=\"json\", path={f}}}) or " ++
+                "read_json({f})",
+            .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
+        ),
+    };
+}
+
+fn nudge_sqlite3(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    const db_path = first_positional(words, &.{ "-cmd", "-separator", "-newline", ".mode" });
+    const target = if (db_path.len > 0) db_path else "app.db";
+    return .{
+        .kind = .sqlite3,
+        .text = try arena.print(
+            "hint: avoid sqlite3 in bash. Next step: text(query{{db={f}, from=\"...\"}}) or " ++
+                "text(db{{path={f}, sql=\"...\"}})",
+            .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
+        ),
+    };
+}
+
+fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (GIT_GLOBAL_OPTS.get(w)) |opt| {
+            if (opt == .value and i + 1 < words.len) i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, w, "--git-dir=") or
+            std.mem.startsWith(u8, w, "--work-tree=") or
+            (std.mem.startsWith(u8, w, "-C") and w.len > 2)) continue;
+        break;
+    }
+    if (i >= words.len) return null;
+    const sub = GIT_SUBCMDS.get(words[i]) orelse return null;
+    const rest = words[i + 1 ..];
+    return switch (sub) {
+        .status => .{
+            .kind = .git_status,
+            .text = "hint: avoid git status in bash. Next step: text(query{from=\"status\"})",
+        },
+        .diff => blk: {
+            for (rest) |arg| {
+                if (std.mem.eql(u8, arg, "--")) break;
+                if (std.mem.eql(u8, arg, "--cached") or std.mem.eql(u8, arg, "--staged")) {
+                    break :blk null;
+                }
+            }
+            break :blk .{
+                .kind = .git_diff,
+                .text = "hint: avoid git diff in bash. Next step: " ++
+                    "text(query{from=\"diff\", base=\"HEAD\"}) or text(git{hunks=true})",
+            };
+        },
+        .log => .{
+            .kind = .git_log,
+            .text = "hint: avoid git log in bash. Next step: " ++
+                "text(query{from=\"commits\", limit=20})",
+        },
+        .show => blk: {
+            var spec: []const u8 = "";
+            for (rest) |arg| {
+                if (std.mem.startsWith(u8, arg, "-")) continue;
+                spec = safe_path_arg(arg);
+                break;
+            }
+            if (spec.len > 0 and std.mem.findScalar(u8, spec, ':') != null) {
+                break :blk .{
+                    .kind = .git_show,
+                    .text = try arena.print(
+                        "hint: avoid git show in bash. Next step: text(git{{show={f}}})",
+                        .{std.json.fmt(spec, .{})},
+                    ),
+                };
+            }
+            const rev = if (spec.len > 0) spec else "HEAD";
+            break :blk .{
+                .kind = .git_show,
+                .text = try arena.print(
+                    "hint: avoid git show in bash. Next step: " ++
+                        "text(query{{from=\"commits\", rev={f}}}) or text(git{{rev={f}}})",
+                    .{ std.json.fmt(rev, .{}), std.json.fmt(rev, .{}) },
+                ),
+            };
+        },
+        .blame => blk: {
+            var path: []const u8 = "";
+            var k: usize = 0;
+            while (k < rest.len) : (k += 1) {
+                const arg = rest[k];
+                if (std.mem.eql(u8, arg, "-L") and k + 1 < rest.len) {
+                    k += 1;
+                    continue;
+                }
+                if (std.mem.startsWith(u8, arg, "-")) continue;
+                path = safe_path_arg(arg);
+                break;
+            }
+            const target = if (path.len > 0) path else "src/file.zig";
+            break :blk .{
+                .kind = .git_blame,
+                .text = try arena.print(
+                    "hint: avoid git blame in bash. Next step: " ++
+                        "text(query{{from=\"blame\", path={f}}})",
+                    .{std.json.fmt(target, .{})},
+                ),
+            };
+        },
+    };
+}
+
+/// Returns a concise `hint: ... Next step: <Lua>` replacement when `command` wraps a
+/// read-only file, directory, disk, sqlite, or git query in `tools.bash{command=...}`.
+pub fn bash_wrapper_nudge(arena: Allocator, command: []const u8) Allocator.Error!?BashNudge {
+    var start: usize = 0;
+    var parts: usize = 0;
+    while (parts < BASH_PARTS_MAX and start < command.len) : (parts += 1) {
+        const seg = bash_seg_end(command, start);
+        if (try nudge_segment(arena, command[start..seg.end])) |nudge| return nudge;
+        if (seg.width == 0) break;
+        start = seg.end + seg.width;
+    }
+    return null;
 }
 
 const testing = std.testing;
@@ -2559,4 +3337,188 @@ test "codemode hint: unified query recovery hints" {
     );
     try testing.expect(std.mem.find(u8, having_op, "closest: 'ge'") != null);
     try testing.expect(std.mem.find(u8, having_op, "Next step: query{") != null);
+}
+
+test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skips builds/writes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const positive = [_]struct {
+        cmd: []const u8,
+        kind: BashWrapper,
+        expect_sub: []const u8,
+    }{
+        .{ .cmd = "cat README.md", .kind = .cat, .expect_sub = "tools.read{path=\"README.md\"" },
+        .{ .cmd = "head -n 25 notes.txt", .kind = .head, .expect_sub = "limit=25" },
+        .{
+            .cmd = "tail -n 40 run.log",
+            .kind = .tail,
+            .expect_sub = "tail{path=\"run.log\", n=40}",
+        },
+        .{
+            .cmd = "sed -n '10,20p' docs/spec.md",
+            .kind = .sed,
+            .expect_sub = "offset=10, limit=11",
+        },
+        .{
+            .cmd = "sed -i 's/a/b/' src/a.zig",
+            .kind = .sed,
+            .expect_sub = "tools.edit{path=\"src/a.zig\"",
+        },
+        .{ .cmd = "ls -la server/src", .kind = .ls, .expect_sub = "tools.ls{path=\"server/src\"}" },
+        .{ .cmd = "du -sh build", .kind = .du, .expect_sub = "stat{path=\"build\"}.text" },
+        .{
+            .cmd = "wc -l src/main.zig",
+            .kind = .wc,
+            .expect_sub = "tools.read({path=\"src/main.zig\", limit=1}, {structured=true}).total",
+        },
+        .{
+            .cmd = "wc -c src/main.zig",
+            .kind = .wc,
+            .expect_sub = "stat{path=\"src/main.zig\"}.size",
+        },
+        .{
+            .cmd = "stat -f %z src/main.zig",
+            .kind = .stat,
+            .expect_sub = "stat{path=\"src/main.zig\"}.text",
+        },
+        .{ .cmd = "df -h .", .kind = .df, .expect_sub = "disk_free{path=\".\"}.text" },
+        .{ .cmd = "df -h", .kind = .df, .expect_sub = "disk_free{}.text" },
+        .{
+            .cmd = "find src -name '*.zig'",
+            .kind = .find,
+            .expect_sub = "query{from=\"files\", path=\"src\"",
+        },
+        .{ .cmd = "fd main src", .kind = .find, .expect_sub = "query{from=\"files\"" },
+        .{
+            .cmd = "rg TODO server/src",
+            .kind = .grep,
+            .expect_sub = "tools.grep{pattern=\"TODO\", path=\"server/src\"}",
+        },
+        .{
+            .cmd = "jq '.port' config.json",
+            .kind = .jq,
+            .expect_sub = "query{from=\"json\", path=\"config.json\"}",
+        },
+        .{
+            .cmd = "sqlite3 app.db 'SELECT 1'",
+            .kind = .sqlite3,
+            .expect_sub = "query{db=\"app.db\"",
+        },
+        .{
+            .cmd = "git -C repo status -sb",
+            .kind = .git_status,
+            .expect_sub = "query{from=\"status\"}",
+        },
+        .{ .cmd = "git diff HEAD", .kind = .git_diff, .expect_sub = "query{from=\"diff\"" },
+        .{
+            .cmd = "git log -n 5 --oneline",
+            .kind = .git_log,
+            .expect_sub = "query{from=\"commits\"",
+        },
+        .{
+            .cmd = "git show HEAD:src/main.zig",
+            .kind = .git_show,
+            .expect_sub = "git{show=\"HEAD:src/main.zig\"}",
+        },
+        .{
+            .cmd = "git show d631fa05",
+            .kind = .git_show,
+            .expect_sub = "query{from=\"commits\", rev=\"d631fa05\"}",
+        },
+        .{
+            .cmd = "git blame -L 1,10 src/a.zig",
+            .kind = .git_blame,
+            .expect_sub = "query{from=\"blame\", path=\"src/a.zig\"}",
+        },
+        .{ .cmd = "FOO=1 env ls -la src", .kind = .ls, .expect_sub = "tools.ls{path=\"src\"}" },
+        .{ .cmd = "echo ok && du -sh docs", .kind = .du, .expect_sub = "stat{path=\"docs\"}.text" },
+    };
+    for (positive) |case| {
+        const got = (try bash_wrapper_nudge(arena, case.cmd)) orelse {
+            std.debug.print("missing nudge for: {s}\n", .{case.cmd});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqual(case.kind, got.kind);
+        try testing.expect(std.mem.find(u8, got.text, "Next step: ") != null);
+        try testing.expect(std.mem.find(u8, got.text, case.expect_sub) != null);
+    }
+
+    const negative = [_][]const u8{
+        "zig build check",
+        "zig build test_server -Dfilter=codemode",
+        "git commit -m 'msg'",
+        "git merge main",
+        "git diff --cached",
+        "git diff --staged --stat",
+        "cat > out.txt",
+        "cat <<EOF\nhello\nEOF",
+        "tail -f run.log",
+        "make test",
+    };
+    for (negative) |cmd| {
+        try testing.expectEqual(@as(?BashNudge, null), try bash_wrapper_nudge(arena, cmd));
+    }
+}
+
+test "codemode hint: syntax Error/Next step guidance and stat/disk_free typo hints" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const slash = try hint(
+        arena,
+        "// comment\nreturn 1",
+        "[string \"codemode\"]:1: unexpected symbol near '/'",
+    );
+    try testing.expect(std.mem.startsWith(u8, slash, "Error: "));
+    try testing.expect(std.mem.find(u8, slash, "\nNext step: ") != null);
+    try testing.expect(std.mem.find(u8, slash, "--") != null);
+
+    const decl = try hint(arena, "const x = 1", "[string \"codemode\"]:1: syntax error near 'x'");
+    try testing.expect(std.mem.startsWith(u8, decl, "Error: "));
+    try testing.expect(std.mem.find(u8, decl, "local x = ...") != null);
+
+    const py_def = try hint(
+        arena,
+        "def foo():\n  pass",
+        "[string \"codemode\"]:1: syntax error near 'foo'",
+    );
+    try testing.expect(std.mem.startsWith(u8, py_def, "Error: "));
+    try testing.expect(std.mem.find(u8, py_def, "local function") != null);
+
+    const py_imp = try hint(arena, "import os", "[string \"codemode\"]:1: syntax error near 'os'");
+    try testing.expect(std.mem.startsWith(u8, py_imp, "Error: "));
+    try testing.expect(std.mem.find(u8, py_imp, "Next step: ") != null);
+
+    const arrow = try hint(
+        arena,
+        "local f = x => x + 1",
+        "[string \"codemode\"]:1: unexpected symbol near '>'",
+    );
+    try testing.expect(std.mem.startsWith(u8, arrow, "Error: "));
+    try testing.expect(std.mem.find(u8, arrow, "function(x)") != null);
+
+    const prompt = try syntax_error_prompt(
+        arena,
+        "[string \"codemode\"]:2: syntax error near 'end'",
+        "",
+    );
+    try testing.expect(std.mem.startsWith(u8, prompt, "Error: Lua syntax error (no code ran): "));
+    try testing.expect(std.mem.find(u8, prompt, "\nNext step: ") != null);
+
+    const stat_typo = try hint(
+        arena,
+        "stats{path='a'}",
+        "[string \"codemode\"]:1: attempt to call a nil value (global 'stats')",
+    );
+    try testing.expect(std.mem.find(u8, stat_typo, "closest: stat") != null);
+
+    const df_typo = try hint(
+        arena,
+        "diskfree{}",
+        "[string \"codemode\"]:1: attempt to call a nil value (global 'diskfree')",
+    );
+    try testing.expect(std.mem.find(u8, df_typo, "closest: disk_free") != null);
 }

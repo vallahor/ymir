@@ -86,13 +86,24 @@ fn fit_plain(
         try std.fmt.allocPrint(
             arena,
             "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
-                "full output saved to {s}]\n",
-            .{ label, max_bytes, input.len, input.len -| max_bytes, spill_path },
+                "full output saved to {s}; Next step: filter in Lua " ++
+                "(for l in lines({f}) do ... end) or tools.read{{path={f}, offset=1, limit=80}}]\n",
+            .{
+                label,
+                max_bytes,
+                input.len,
+                input.len -| max_bytes,
+                spill_path,
+                std.json.fmt(spill_path, .{}),
+                std.json.fmt(spill_path, .{}),
+            },
         )
     else
         try std.fmt.allocPrint(
             arena,
-            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining)]\n",
+            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
+                "Next step: filter or project in Lua before emitting, " ++
+                "e.g. pick(r, {{\"path\", \"line\"}})]\n",
             .{ label, max_bytes, input.len, input.len -| max_bytes },
         );
     const room = max_bytes -| tail.len;
@@ -109,13 +120,24 @@ fn fit_plain(
         try std.fmt.allocPrint(
             arena,
             "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
-                "full output saved to {s}]\n",
-            .{ label, kept.len, input.len, remaining, spill_path },
+                "full output saved to {s}; Next step: filter in Lua " ++
+                "(for l in lines({f}) do ... end) or tools.read{{path={f}, offset=1, limit=80}}]\n",
+            .{
+                label,
+                kept.len,
+                input.len,
+                remaining,
+                spill_path,
+                std.json.fmt(spill_path, .{}),
+                std.json.fmt(spill_path, .{}),
+            },
         )
     else
         try std.fmt.allocPrint(
             arena,
-            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining)]\n",
+            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
+                "Next step: filter or project in Lua before emitting, " ++
+                "e.g. pick(r, {{\"path\", \"line\"}})]\n",
             .{ label, kept.len, input.len, remaining },
         );
     const final_keep = if (kept.len + notice.len <= max_bytes)

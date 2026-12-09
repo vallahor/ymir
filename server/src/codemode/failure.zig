@@ -710,6 +710,44 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     }
 }
 
+/// Actionable `Next step:` guidance for a partial script failure: tells the caller not to redo
+/// applied edits and points to the failed tool or first remaining write statement.
+pub fn next_step(arena: Allocator, f: Failure) Allocator.Error![]const u8 {
+    assert(f.failed <= f.calls.len);
+    var first_write: ?Stmt = null;
+    for (f.not_run) |st| {
+        if (st.effect == .write) {
+            first_write = st;
+            break;
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "Next step: ");
+    if (f.edited.len > 0) {
+        try out.print(
+            arena,
+            "keep the {d} applied {s} (do not replay them); ",
+            .{ f.edited.len, plural(f.edited.len, "edit", "edits") },
+        );
+    }
+    if (f.failed > 0) {
+        const failed_call = f.calls[f.failed - 1];
+        try out.print(
+            arena,
+            "fix the failed {s} call (signature({f}) shows its fields)",
+            .{ failed_call.name, std.json.fmt(failed_call.name, .{}) },
+        );
+    } else {
+        try out.print(arena, "fix the Lua error at line {d}", .{f.stopped});
+    }
+    if (first_write) |st| {
+        try out.print(arena, " and resume from line {d} ({s}).", .{ st.line, st.head });
+    } else {
+        try out.append(arena, '.');
+    }
+    return out.items;
+}
+
 /// A tool call as the script wrote it: its tool name and its source text.
 pub const Site = struct {
     name: []const u8,
@@ -1021,4 +1059,40 @@ test "codemode failure: the did-not-run line after a tool error, after an argume
         "",
         try not_run_line(a, "for i = 1, 2 do tools.read{path=i} end", "x", 1, true, 8),
     );
+}
+
+test "codemode failure: next_step names applied edits, failed tool, and resume line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const calls = [_]Call{
+        .{ .name = "edit", .what = "b.txt", .failed = false, .stmt = 0, .path = "b.txt" },
+        .{ .name = "read", .what = "none.txt", .failed = true, .read = true, .stmt = 1 },
+    };
+    const not_run = [_]Stmt{
+        .{ .line = 4, .head = "tools.write{path=\"c.txt\"}", .effect = .write },
+    };
+    const with_edit = try next_step(a, .{
+        .failed = 2,
+        .calls = &calls,
+        .not_run = &not_run,
+        .stopped = 2,
+        .edited = &.{"b.txt"},
+    });
+    try testing.expectEqualStrings(
+        "Next step: keep the 1 applied edit (do not replay them); " ++
+            "fix the failed read call (signature(\"read\") shows its fields) " ++
+            "and resume from line 4 (tools.write{path=\"c.txt\"}).",
+        with_edit,
+    );
+
+    const lua_err = try next_step(a, .{
+        .failed = 0,
+        .calls = calls[0..1],
+        .not_run = &.{},
+        .stopped = 7,
+        .edited = &.{},
+    });
+    try testing.expectEqualStrings("Next step: fix the Lua error at line 7.", lua_err);
 }

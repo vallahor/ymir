@@ -1126,6 +1126,49 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "local r = tools.bash({command=\"zig build check\"}, {structured=true}) " ++
             "print(r.exit, r.tail)",
     },
+    .{ "stat", "local s = stat{path=\"src/main.zig\"}; text(s.text)" },
+    .{ "disk_free", "local d = disk_free{}; text(d.text)" },
+    .{ "git", "text(git{paths={\"src/main.zig\"}, hunks=true})" },
+    .{
+        "git_data",
+        "local g = git_data{log=5}; text(pick(g.commits, {\"hash\", \"subject\"}))",
+    },
+    .{ "check", "local ok, report = check{paths={\"src/main.zig\"}}; text(report)" },
+    .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
+    .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
+    .{ "lsp", "text(tools.lsp{action=\"references\", path=\"src/main.zig\", symbol=\"main\"})" },
+    .{ "scout", "text(tools.scout{path=\"src\", symbol=\"main\"})" },
+    .{ "pick", "text(pick(r, {\"path\", \"line\"}))" },
+    .{ "tail", "text(tail{path=\"run.log\", n=30, match=\"ERROR\"})" },
+    .{ "wait_for", "text(wait_for{path=\"run.log\", match=\"EXIT\", seconds=120})" },
+    .{ "procs", "text(procs{match=\"zig\"})" },
+    .{
+        "replace_all",
+        "text(replace_all{find=\"old_name\", with=\"new_name\", glob=\"src/**/*.zig\", expect=3})",
+    },
+    .{
+        "edit_files",
+        "text(edit_files{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, expect=2})",
+    },
+    .{ "read_all", "local s = read_all(\"src/main.zig\"); text(s)" },
+    .{ "read_json", "local cfg = read_json(\"config.json\"); text(cfg.port)" },
+    .{ "jsonl", "for row in jsonl(\"events.jsonl\") do print(row.id) end" },
+    .{
+        "lines",
+        "for l, n in lines(\"run.log\") do if l:find(\"ERR\", 1, true) then print(n, l) end end",
+    },
+    .{ "re", "local m = re.find(\"fn (%w+)\", line); if m then print(m) end" },
+    .{ "db", "text(db{path=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
+    .{ "plan", "text(plan{step=1, state=\"done\", brief=\"verified\"})" },
+    .{
+        "done",
+        "done{status=\"pass\", summary=\"verified\", checks={{cmd=\"zig build check\", exit=0}}}",
+    },
+    .{ "msg", "msg{text=\"ready for review\"}" },
+    .{
+        "subagent",
+        "local s = subagent.code{task=\"fix foo\", scout_skip=\"scoped\"}; text(s.text)",
+    },
 });
 pub const ARGS_OF = std.StaticStringMap([]const u8).initComptime(.{.{ "check", "check" }});
 pub const PLAN_ACTIONS =

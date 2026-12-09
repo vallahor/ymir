@@ -669,6 +669,8 @@ pub const SessionStore = struct {
     brake: loop_brake.Brake = .{},
     /// The signature() and contract() texts the session's runs gave (discovery.zig).
     discovery: discovery.DiscoveryDedup = .{},
+    /// Bash wrapper nudges already shown in this session (reset on fold).
+    bash_nudges_shown: std.EnumSet(hint_module.BashWrapper) = .empty,
 
     /// A fold dropped the history: the brake's streak and the shown texts go with it.
     pub fn on_fold(store: *SessionStore, io: std.Io) void {
@@ -676,6 +678,7 @@ pub const SessionStore = struct {
         defer store.mutex.unlock(io);
         store.brake.reset();
         store.discovery.reset_on_fold();
+        store.bash_nudges_shown = .empty;
     }
 
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
@@ -3885,7 +3888,18 @@ fn record_nested(
         }
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
-    if (result.nav.len > 0 and runner.runner_depth == 0) try keep_nav(runner, result.nav);
+    if (result.nav.len > 0 and runner.runner_depth == 0) {
+        try keep_nav(runner, result.nav);
+    } else if (runner.runner_depth == 0 and !result.failed and !call.refused and
+        !original.refused and std.mem.eql(u8, name, "bash"))
+    {
+        if (runner.options.session_store) |store| {
+            if (runner.options.io) |io| {
+                const nudge = try bash_wrapper_nudge_once(runner.arena, store, io, args_json);
+                if (nudge.len > 0) try keep_nav(runner, nudge);
+            }
+        }
+    }
     if (runner.options.root.len > 0 and runner.options.notes) {
         if (runner.options.io) |io| try keep_hints(
             runner,
@@ -7069,6 +7083,33 @@ fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []cons
     return names;
 }
 
+/// Returns a per-session deduped bash wrapper nudge for a `tools.bash` args JSON object, or "".
+fn bash_wrapper_nudge_once(
+    arena: Allocator,
+    store: *SessionStore,
+    io: std.Io,
+    args_json: []const u8,
+) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    if (parsed != .object) return "";
+    const cmd_val = parsed.object.get("command") orelse return "";
+    if (cmd_val != .string or cmd_val.string.len == 0) return "";
+    const nudge = (try hint_module.bash_wrapper_nudge(arena, cmd_val.string)) orelse return "";
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    if (store.bash_nudges_shown.contains(nudge.kind)) return "";
+    store.bash_nudges_shown.insert(nudge.kind);
+    return nudge.text;
+}
+
 /// The text of a script that did not parse: `text`, the hint, then the lines the error names
 /// (the line of a bracket left open, and the error's line): the model and the client see where.
 fn syntax_text(
@@ -7292,7 +7333,7 @@ fn timed_out_text(runner: *const Runner) Allocator.Error![]const u8 {
         .deadline_moved = clock.deadline - (clock.started_ms + runner.options.timeout_ms) >=
             COVER_MIN_MS,
     });
-    if (kind == .compute_lua) return head;
+    if (kind == .compute_lua and runner.options.session_store == null) return head;
     return arena.print("{s}\n{s}", .{ head, try hint_module.timeout_advice(arena, kind, limit_s) });
 }
 

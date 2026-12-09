@@ -1151,3 +1151,310 @@ test "codemode trim: standalone text that is no JSON, and codemode's own result,
     try testing.expect(own.text.len > cap.CAP);
     try testing.expectEqual('[', own.text[0]);
 }
+
+test "codemode bash nudges: session emits once per wrapper kind, resets on fold, skips builds" {
+    const BashCatalog = struct {
+        const TOOLS = [_]catalog_module.Tool{.{
+            .name = "bash",
+            .description = "",
+            .schema_json = "{\"type\":\"object\",\"properties\":" ++
+                "{\"command\":{\"type\":\"string\"}}}",
+            .effect = .write,
+        }};
+
+        fn catalog() catalog_module.Catalog {
+            return .{
+                .context = undefined,
+                .vtable = &.{ .list = list, .start = start, .wait = wait },
+            };
+        }
+
+        fn list(_: *anyopaque) []const catalog_module.Tool {
+            return &TOOLS;
+        }
+
+        fn start(
+            _: *anyopaque,
+            name: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            if (!std.mem.eql(u8, name, "bash")) return error.UnknownTool;
+            return @fromBackingInt(@intCast(1));
+        }
+
+        fn wait(
+            _: *anyopaque,
+            _: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!catalog_module.Result {
+            return .{ .text = "ok\n", .failed = false };
+        }
+    };
+
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .session_store = &store,
+        .store_allocator = testing.allocator,
+    };
+
+    const first = try codemode.run(
+        testing.allocator,
+        arena,
+        BashCatalog.catalog(),
+        "text(tools.bash{command='ls -la server/src'})",
+        opts,
+    );
+    try testing.expect(!first.failed);
+    try testing.expect(std.mem.find(u8, first.text, "hint: avoid ls in bash. Next step:") != null);
+    try testing.expect(std.mem.find(u8, first.text, "tools.ls{path=\"server/src\"}") != null);
+
+    // Second ls in the same session is deduped.
+    const second = try codemode.run(
+        testing.allocator,
+        arena,
+        BashCatalog.catalog(),
+        "text(tools.bash{command='ls -l docs'})",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, second.text, "avoid ls") == null);
+
+    // Different wrapper kind still nudges once.
+    const sql = try codemode.run(
+        testing.allocator,
+        arena,
+        BashCatalog.catalog(),
+        "text(tools.bash{command='sqlite3 data.db \"SELECT 1\"'})",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, sql.text, "query{db=\"data.db\"") != null);
+
+    // Build commands and git diff --cached emit no nudge.
+    const build_res = try codemode.run(
+        testing.allocator,
+        arena,
+        BashCatalog.catalog(),
+        "text(tools.bash{command='zig build check && git diff --cached'})",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, build_res.text, "hint: avoid") == null);
+
+    // Fold resets per-session nudge dedup.
+    store.on_fold(testing.io);
+    const after_fold = try codemode.run(
+        testing.allocator,
+        arena,
+        BashCatalog.catalog(),
+        "text(tools.bash{command='ls -la'})",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, after_fold.text, "hint: avoid ls in bash.") != null);
+}
+
+test "codemode discovery: contract dedup, alias dedup, synthesized MCP example, and snippet caps" {
+    const McpCatalog = struct {
+        const TOOLS = [_]catalog_module.Tool{
+            .{
+                .name = "read",
+                .description = "",
+                .schema_json = "{\"type\":\"object\",\"properties\":" ++
+                    "{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+                .effect = .read,
+            },
+            .{
+                .name = "mcp_issue_create",
+                .description = "",
+                .schema_json = "{\"type\":\"object\",\"properties\":" ++
+                    "{\"title\":{\"type\":\"string\"},\"priority\":{\"type\":\"integer\"}}," ++
+                    "\"required\":[\"title\",\"priority\"]}",
+                .effect = .write,
+            },
+        };
+
+        fn catalog() catalog_module.Catalog {
+            return .{
+                .context = undefined,
+                .vtable = &.{ .list = list, .start = start, .wait = wait },
+            };
+        }
+
+        fn list(_: *anyopaque) []const catalog_module.Tool {
+            return &TOOLS;
+        }
+
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            return error.UnknownTool;
+        }
+
+        fn wait(
+            _: *anyopaque,
+            _: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!catalog_module.Result {
+            unreachable;
+        }
+    };
+
+    const help = @import("help.zig");
+    for (help.EXAMPLES.values()) |ex| {
+        try testing.expect(ex.len > 0 and ex.len <= 160);
+    }
+
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .session_store = &store,
+        .store_allocator = testing.allocator,
+    };
+
+    // contract() deduplicates across runs and supports {full=true} and fold reset.
+    const c1 = try codemode.run(
+        testing.allocator,
+        arena,
+        McpCatalog.catalog(),
+        "text(contract('read'))",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, c1.text, "Example: text(tools.read{") != null);
+    const c2 = try codemode.run(
+        testing.allocator,
+        arena,
+        McpCatalog.catalog(),
+        "text(contract('read'))",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, c2.text, "contract(\"read\"): unchanged") != null);
+    const c_full = try codemode.run(
+        testing.allocator,
+        arena,
+        McpCatalog.catalog(),
+        "text(contract('read', {full=true}))",
+        opts,
+    );
+    try testing.expectEqualStrings(c1.text, c_full.text);
+
+    // SIGNATURE_ALIAS shares one dedup slot (re.find -> re).
+    const r1 = try codemode.run(
+        testing.allocator,
+        arena,
+        McpCatalog.catalog(),
+        "return signature('re.find')",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, r1.text, "\nExample: local m = re.find(") != null);
+    const r2 = try codemode.run(
+        testing.allocator,
+        arena,
+        McpCatalog.catalog(),
+        "return signature('re')",
+        opts,
+    );
+    try testing.expect(std.mem.find(u8, r2.text, "signature(\"re\"): unchanged") != null);
+
+    // MCP / catalog tools not in help.EXAMPLES get a synthesized Example from required fields.
+    const mcp_sig = try codemode.run(
+        testing.allocator,
+        arena,
+        McpCatalog.catalog(),
+        "return signature('mcp_issue_create')",
+        opts,
+    );
+    try testing.expect(mcp_sig.text.len <= 500);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            mcp_sig.text,
+            "Example: text(tools.mcp_issue_create{title=\"...\", priority=1})",
+        ) != null,
+    );
+
+    // Core helpers stay concise (<= 500 chars) with copy-paste examples in a session.
+    const helpers_list = [_][]const u8{
+        "stat", "disk_free", "read_all", "read_json", "jsonl", "lines", "procs",
+    };
+    for (helpers_list) |hname| {
+        const script = try arena.print("return signature('{s}')", .{hname});
+        const sig = try codemode.run(testing.allocator, arena, McpCatalog.catalog(), script, opts);
+        try testing.expect(!sig.failed);
+        try testing.expect(sig.text.len <= 500);
+        try testing.expect(std.mem.find(u8, sig.text, "\nExample: ") != null);
+    }
+}
+
+test "codemode error-as-prompt: syntax, session compute_lua timeout, and plain trim" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(testing.allocator);
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .session_store = &store,
+        .store_allocator = testing.allocator,
+        .timeout_ms = 1000,
+    };
+
+    const syn = try codemode.run(
+        testing.allocator,
+        arena,
+        Catalog.catalog(),
+        "const x = 1\nreturn x",
+        opts,
+    );
+    try testing.expect(syn.failed);
+    try testing.expect(std.mem.find(u8, syn.text, "Error: Lua syntax error") != null);
+    try testing.expect(
+        std.mem.find(u8, syn.text, "Next step: declare variables with local") != null,
+    );
+
+    // Session compute_lua timeout includes Error: and Next step: lines.
+    const timed = try codemode.run(
+        testing.allocator,
+        arena,
+        Catalog.catalog(),
+        "while true do end",
+        opts,
+    );
+    try testing.expect(timed.failed);
+    try testing.expect(std.mem.find(u8, timed.text, "Error: the script's own Lua") != null);
+    try testing.expect(std.mem.find(u8, timed.text, "(compute_lua)") != null);
+    try testing.expect(std.mem.find(u8, timed.text, "\nNext step: ") != null);
+
+    // Plain-text window truncation includes Next step Lua slicing/filtering guidance within budget.
+    var raw: std.ArrayList(u8) = .empty;
+    while (raw.items.len < 20 * 1024) {
+        try raw.appendSlice(arena, "log line 0123456789abcdef0123456789abcdef\n");
+    }
+    const with_spill = try trim.fit_for_window(arena, raw.items, 32_768, .raw, "/spill/out.txt");
+    try testing.expect(with_spill == .cut);
+    try testing.expect(std.mem.find(u8, with_spill.cut.json, "Next step: filter in Lua") != null);
+    try testing.expect(std.mem.find(u8, with_spill.cut.json, "/spill/out.txt") != null);
+
+    const no_spill = try trim.fit_for_window(arena, raw.items, 32_768, .raw, "");
+    try testing.expect(no_spill == .cut);
+    try testing.expect(
+        std.mem.find(u8, no_spill.cut.json, "Next step: filter or project in Lua") != null,
+    );
+}
